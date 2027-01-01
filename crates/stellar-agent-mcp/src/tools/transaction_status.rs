@@ -1,82 +1,37 @@
 //! `stellar_transaction_status` MCP tool: reconciles one submission against
 //! the chain.
 //!
-//! This is how an agent resolves `submission.tx_timeout`. The submission was
-//! recorded before it was sent, so the wallet holds a receipt and, under a
-//! policy with a stateful criterion, a spending-window reservation for it;
-//! for an ordinary testnet exposure, asking the chain what happened records a
-//! reported success on both.
-//! Re-simulating or resubmitting the same intent never resolves it: the
-//! transaction may still apply, and the sequence it consumes may already be
-//! spent by it.
+//! An agent resolves `submission.tx_timeout` here. Simulating or submitting the
+//! same intent again never resolves it, because the first transaction may still
+//! apply and consume its sequence. No path of this tool sends a transaction.
 //!
-//! The tool reconciles a submission by its receipt, or by its reservation when
-//! the receipt is missing, the way `stellar-agent tx status` does. A reported
-//! failure or missing transaction does not release possible spending, and a
-//! reported success writes no submitted row. A reservation ends once its
-//! accounting horizon has passed, with the outcome unknown. A pending or
-//! ambiguous `record` then carries `release_code`
-//! `submission.accounting_expired`, and a record with another status keeps its
-//! status and code. That expiry owes
-//! one `submission_accounting_expired` audit event, which the call delivers
-//! from the verified window state. The receipt is display data: `record`
-//! carries `settlement_evidence: "unavailable"`, and no receipt status writes
-//! an audit row. A hold that remains is reported as `reservation`. One marked
-//! `operator_required` ends at its accounting horizon when it has a time
-//! bound. Once its execution bound has passed, the operator's
-//! `stellar-agent tx receipt clear --acknowledge` clears an eligible receipt,
-//! and the bounded spend stays charged through the horizon. An untimed hold
-//! clears with `--acknowledge --acknowledge-unbounded`. No step sends the
-//! transaction again.
+//! [`submission_flow`] reconciles the receipt, or the reservation when the
+//! receipt is missing, the way `stellar-agent tx status` does. An endpoint's
+//! report of a failed or missing transaction releases no charged spending. A
+//! reservation ends at its accounting horizon, with the outcome unknown.
 //!
-//! For a managed mainnet attempt, `recovery` carries the same typed results
-//! as `stellar-agent tx status`. `retry_recovery`, default false, starts one
-//! new bounded evidence run for a stopped mainnet attempt and resets its run
-//! count to one. It never resubmits and authorizes no successor.
+//! A protected transaction is settled only with the verified policy and
+//! enablement of the startup write context. Without them the answer comes from
+//! the stored state and stays UNKNOWN. A failed freshness check refuses with
+//! `network.protected_write_refused`.
 //!
-//! On mainnet the lookup reconciles, recovers and releases only when the
-//! startup mainnet write context has a verified policy, enablement record,
-//! and explicit profiles directory. The operation requires build support and
-//! successful halt and freshness checks. It uses the startup snapshot clients
-//! whose hosts the record binds. A failed freshness check answers
-//! `network.mainnet_write_forbidden`, as the value tools do.
-//! Without those startup prerequisites the lookup runs none of those steps and answers
-//! from the stored state, with UNKNOWN for every wallet-owned mainnet
-//! subject without a checked decision. A testnet target whose retained
-//! operation opened with protected provenance runs none of them either: its
-//! protected settlement through this server is deferred, and it answers
-//! from its cached results with no primary lookup. An ordinary testnet
-//! target reconciles as before.
-//!
-//! `business_id` selects a retained operation by its business id, on either
-//! network, alone or with a `tx_hash` of one of its attempts. The selectors
-//! are resolved from the authenticated window before settlement readiness and
-//! any recovery, and `operation` projects the stored record afterwards.
-//!
-//! # Why a read tool is not read-only
-//!
-//! The lookup changes wallet state: it records a reported success on the
-//! receipt and the reservation, and ends a reservation whose accounting
-//! horizon has passed. A reported failure leaves both as they were. An untimed
-//! reservation's receipt that already records another outcome keeps
-//! it. Both annotations say so, because the pairing is legal but unusual:
-//! `read_only_hint = false` because state changes, and
-//! `ToolValueKind::ReadOnly` because no value moves as a result of the call.
+//! The annotations look contradictory. `read_only_hint` is `false`, because
+//! the lookup updates receipts and reservations. The value kind is
+//! `ReadOnly`, because the call moves no value.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_mcp_macros::mcp_tool_router;
-use stellar_agent_network::policy_state::{
-    OperationProjection, PersistedWindowStore, StatusSelectors,
-};
-use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
+use stellar_agent_network::policy_state::{OperationProjection, StatusSelectors};
+use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest};
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::business_error_result;
 
@@ -84,25 +39,21 @@ use crate::tools::common::business_error_result;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTransactionStatusArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// The transaction hash to reconcile, 64 lowercase hex characters. This is
-    /// the `details.tx_hash` a `submission.tx_timeout` response carries.
-    /// Optional when `business_id` is given.
+    #[doc = "64 lowercase hex characters, such as `error.details.tx_hash` of a failed call. May be \
+        missing when `business_id` is given."]
     #[serde(default)]
     pub tx_hash: Option<String>,
 
-    /// The business id of a retained operation to report, on either network.
-    /// With `tx_hash`, both must name the same operation. An unknown id gives
-    /// `operation.unknown`.
+    #[doc = "Name of the operation to look up. May be missing when `tx_hash` is given; when both \
+        are given, they must name one operation."]
     #[serde(default)]
     pub business_id: Option<String>,
 
-    /// Starts one new bounded recovery run for this hash's stopped mainnet
-    /// attempt, also before its retry time or after its runs are exhausted.
-    /// The run collects evidence only and never sends a transaction.
-    /// Defaults to false.
+    #[doc = "`true` starts one new round of checks for an operation of a protected profile whose \
+        checks have stopped. It never sends anything. Default: false."]
     #[serde(default)]
     pub retry_recovery: bool,
 }
@@ -120,46 +71,24 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_transaction_status",
-        description = "Reconcile one submitted transaction against the chain and update the \
-                       wallet's record of it. Pass the tx_hash from a submission.tx_timeout \
-                       response. Every wallet-owned mainnet transaction stays UNKNOWN without \
-                       a checked decision, including without enablement or an operation record. \
-                       Only a genuinely unrecorded hash uses the primary status answer. Claims \
-                       without a receipt and cleared exposures use the same checked recovery; \
-                       operator clear never proves sequence release or permits business-ID retry. \
-                       Endpoint success, failure, and absence are reports. Possible \
-                       spending remains charged through the later of the signed deadline and \
-                       the first success observation, plus every affected window; untimed \
-                       exposure requires explicit operator acknowledgement. \
-                       Accounting expiry leaves the outcome unknown, records \
-                       submission.accounting_expired in record.release_code of a pending or \
-                       ambiguous record, keeps any other status and code, and writes no failed \
-                       value-action row. record is display data: settlement_evidence is \
-                       unavailable, and settlement_decision_id only locates an accounting \
-                       decision. A hold that remains is returned as \
-                       reservation {envelope_hash, operator_required}; operator_required means no \
-                       endpoint answer resolves it. A time-bounded hold still ends at its \
-                       accounting horizon; otherwise only the operator's tx receipt clear \
-                       resolves it, with --acknowledge-unbounded as well for an untimed hold. \
-                       For a managed mainnet attempt, recovery carries each attempt's typed \
-                       result (Included, NeverApplicable or NeedsEvidence), retry class, \
-                       earliest_retry_ms and next_action. retry_recovery (default false) starts \
-                       one new bounded evidence run for a stopped attempt, also before its retry \
-                       time or after RetriesExhausted; it never resubmits and authorizes no \
-                       successor. \
-                       Select by tx_hash, business_id, or both naming one operation; neither \
-                       gives validation.usage_error. On either network an unknown business_id \
-                       gives operation.unknown, and operation carries the stored state, \
-                       attempts, last transition, hold and result, or null for an unrecorded \
-                       hash. A business_id without an exposed hash reads no network. A testnet \
-                       operation that opened with mainnet-equivalent protections answers from \
-                       its cached results with no primary lookup; its settlement here is \
-                       deferred. \
-                       This is the only way to resolve a timed-out submission: never \
-                       re-simulate or resubmit, because \
-                       the transaction may still apply and its sequence may already be spent. \
-                       read_only_hint=false (the wallet's record changes); the call moves no \
-                       value. destructive_hint=false.",
+        description = "Find out what became of a transaction that the wallet sent. Call it when an \
+            outcome is open. chain_status SUCCESS or FAILED is the outcome; \
+            FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
+            NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
+            UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
+            operation.approval.state stays pending after the owner approved; \
+            stellar_approval_status says whether they did. \
+            If operation.approval.state is revoked or stellar_approval_status reports rejected, \
+            the owner said no: stop and ask what they want instead. \
+            If operation.approval.state is invalidated, nothing was sent: tell the owner, and if \
+            they still want the action, prepare it again with another business_id. \
+            Whenever operation.state is sending or sent_outcome_unknown, an attempt is open, \
+            even when the answer for a hash is final: never send again. \
+            While it is open, next_action in recovery says what to do. Wait, TargetedStatus or \
+            none: ask again after earliest_retry_ms, or later when it is missing. RetryRecovery: \
+            ask with retry_recovery true. EvidenceRequired: tell the owner; the setup of the \
+            profile can be incomplete. When reservation.operator_required is true, only the owner \
+            can resolve it: tell them.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_transaction_status(
@@ -174,16 +103,6 @@ impl WalletServer {
             return error.into_result();
         }
 
-        if args
-            .tx_hash
-            .as_deref()
-            .is_some_and(|hash| !is_tx_hash(hash))
-        {
-            return Ok(business_error_result(
-                "validation.address_invalid",
-                "tx_hash must be 64 lowercase hex characters",
-            ));
-        }
         let selectors =
             match StatusSelectors::parse(args.tx_hash.as_deref(), args.business_id.as_deref()) {
                 Ok(selectors) => selectors,
@@ -206,11 +125,7 @@ impl WalletServer {
                 },
             );
         };
-        // Settlement of a mainnet target requires the startup write context,
-        // verified policy, enablement and profiles directory, plus build,
-        // halt and freshness checks, and uses the startup snapshot clients. A
-        // testnet target with protected opening provenance is looked up
-        // without settlement.
+        // Checked on each call, because the profile can change after startup.
         let settle = match submission_flow::status_requirements(&self.profile, window, &target) {
             Ok(requirements) => match self.settlement_allowed_for(requirements) {
                 Ok(settle) => settle,
@@ -221,8 +136,8 @@ impl WalletServer {
         let client = match self.context.primary_client() {
             Ok(client) => client,
             Err(err) => {
-                // An unreadable window file refuses before a client failure,
-                // as the window is read first.
+                // The window is read first on the normal path, so an unreadable
+                // window file keeps its code ahead of the client failure.
                 if let Err(error) = window.pending_reservations(&self.profile) {
                     return Ok(status_error_result(StatusFailure::WindowUnreadable(error)));
                 }
@@ -237,35 +152,22 @@ impl WalletServer {
                 self.audit_binding,
             )
         };
+        let oracle = settle.then(|| self.settlement_oracle()).flatten();
+        let request = StatusRequest {
+            profile: &self.profile,
+            profile_name: &profile_name,
+            tx_hash,
+            window,
+            client: &client,
+            oracle: oracle.as_ref(),
+            retry_recovery: args.retry_recovery,
+            surface: stellar_agent_network::RecoverySurface::McpStatus,
+        };
+        let approval_dir = || self.resolve_approval_dir();
         let looked_up = if settle {
-            let oracle = self.settlement_oracle();
-            let request = status_request(
-                &args,
-                tx_hash,
-                &self.profile,
-                &profile_name,
-                window,
-                &client,
-                oracle.as_ref(),
-            );
-            submission_flow::transaction_status(request, || self.resolve_approval_dir(), writer)
-                .await
+            submission_flow::transaction_status(request, approval_dir, writer).await
         } else {
-            let request = status_request(
-                &args,
-                tx_hash,
-                &self.profile,
-                &profile_name,
-                window,
-                &client,
-                None,
-            );
-            submission_flow::transaction_status_unsettled(
-                request,
-                || self.resolve_approval_dir(),
-                writer,
-            )
-            .await
+            submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
         };
         let outcome = match looked_up {
             Ok(outcome) => outcome,
@@ -288,7 +190,7 @@ fn success_result(view: serde_json::Value) -> CallToolResult {
     let json_out = Envelope::ok(view)
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
-    CallToolResult::success(vec![Content::text(json_out)])
+    CallToolResult::success(vec![ContentBlock::text(json_out)])
 }
 
 /// The hash view, or null hash keys when no exposed hash was targeted, with
@@ -314,27 +216,8 @@ fn selected_view(
     view
 }
 
-fn status_request<'a>(
-    args: &'a StellarTransactionStatusArgs,
-    tx_hash: &'a str,
-    profile: &'a stellar_agent_core::profile::schema::Profile,
-    profile_name: &'a str,
-    window: &'a PersistedWindowStore,
-    client: &'a stellar_agent_network::StellarRpcClient,
-    oracle: Option<&'a stellar_agent_network::StellarRpcClient>,
-) -> StatusRequest<'a> {
-    StatusRequest {
-        profile,
-        profile_name,
-        tx_hash,
-        window,
-        client,
-        oracle,
-        retry_recovery: args.retry_recovery,
-    }
-}
-
-/// The success payload; `recovery` appears only with managed results or a refusal.
+/// The success payload. `recovery` appears only with managed results or a
+/// refusal.
 fn status_view(tx_hash: &str, outcome: &submission_flow::StatusOutcome) -> serde_json::Value {
     let mut view = json!({
         "tx_hash": tx_hash,
@@ -364,67 +247,41 @@ impl WalletServer {
     }
 }
 
-/// Renders the wallet's record of a submission.
+/// Renders the wallet's record of a submission, which is display data.
 ///
-/// The record is display data. `settlement_evidence` is always
-/// `"unavailable"`: no receipt field authenticates a settlement.
-/// `release_code` names a display observation or the accounting disposition
-/// of a submission whose outcome is unknown, such as
-/// `submission.accounting_expired` once its accounting horizon passed; it is
-/// not a chain outcome. `settlement_decision_id` locates the authenticated
-/// accounting decision a projection recorded; a copied identifier proves
-/// nothing. A reported failure or missing transaction does not release
-/// possible spending.
+/// `settlement_evidence` is always `"unavailable"`, because no receipt field
+/// authenticates a settlement. `release_code` names a display observation or an
+/// accounting disposition such as `submission.accounting_expired`, never a chain
+/// outcome. `settlement_decision_id` locates the accounting decision and proves
+/// nothing by itself.
 fn receipt_view(receipt: &SubmissionReceipt, reservation_open: bool) -> serde_json::Value {
-    json!({
-        "settlement_evidence": "unavailable",
-        "settlement_decision_id": receipt.settlement_decision_id,
-        "reservation_open": reservation_open,
-        "envelope_hash": receipt.envelope_hash,
-        "status": receipt.status.label(),
-        "failure_code": match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        "release_code": receipt.release_code.map(ReleaseEvidence::code),
-        "ledger": receipt.ledger,
-        "source_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        "sequence": receipt.sequence,
-        "submitted": receipt.submitted,
-    })
+    let projected =
+        submission_flow::ReceiptStatusProjection::from_receipt(receipt, reservation_open);
+    let mut record = json!(projected);
+    for key in [
+        "failure_code",
+        "ledger",
+        "release_code",
+        "settlement_decision_id",
+    ] {
+        if record.get(key).is_none() {
+            record[key] = serde_json::Value::Null;
+        }
+    }
+    record
 }
 
 fn status_error_result(error: StatusFailure) -> CallToolResult {
-    match error {
-        StatusFailure::WindowUnreadable(e) => business_error_result(
-            e.submission_code(),
-            format!("the spending-window file could not be read: {e}"),
-        ),
-        StatusFailure::ReceiptStoreOpen { detail } => {
-            business_error_result("submission.record_unavailable", detail)
-        }
-        StatusFailure::ApprovalDirUnavailable(e) => {
-            business_error_result("submission.record_unavailable", e.to_string())
-        }
-        StatusFailure::ReceiptStoreRead(e) => business_error_result(
-            "submission.record_unavailable",
-            format!("the submission receipt store could not be read: {e}"),
-        ),
-        StatusFailure::ClockUnavailable(_) => {
-            business_error_result("wallet.clock_error", "the system clock is unavailable")
-        }
-        StatusFailure::ReconcileRefused(e) => {
-            business_error_result(e.submission_code(), e.to_string())
-        }
-        StatusFailure::RepairRefused(e) => business_error_result(e.code(), e.message()),
-        StatusFailure::ChainQueryFailed(e) => business_error_result(
-            "network.rpc_unreachable",
-            format!("the endpoint could not be asked about this transaction: {e}"),
-        ),
-        StatusFailure::SelectorRefused(e) => business_error_result(e.code(), e.message()),
-    }
+    let (code, message) = error.to_wire_error(
+        |_| "the system clock is unavailable".to_owned(),
+        |e| {
+            (
+                e.code(),
+                format!("the endpoint could not be asked about this transaction: {e}"),
+            )
+        },
+    );
+    business_error_result(code, message)
 }
 
 #[cfg(test)]
@@ -503,25 +360,11 @@ mod tests {
         }
     }
 
-    /// The argument defaults to false, rejects other types and reaches the
-    /// library request; the payload is the shared recovery projection.
+    /// Checks argument types, defaults and the shared recovery projection.
     #[test]
-    #[serial_test::serial]
     fn status_recovery_result_and_retry_argument() {
-        use stellar_agent_network::policy_state::{
-            PersistedWindowStore, RecoveryRefusal, RecoveryReport,
-        };
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        use stellar_agent_network::policy_state::{RecoveryRefusal, RecoveryReport};
         let parse = |value| serde_json::from_value::<Args>(value);
-        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-            "svc", "acct", "n-svc", "n-acct",
-        )
-        .with_noop_engine()
-        .build();
-        let window = PersistedWindowStore::for_profile("status-argument");
-        let client =
-            stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").expect("client");
         for (value, expected) in [
             (
                 json!({"chain_id": "stellar:mainnet", "tx_hash": HASH}),
@@ -538,8 +381,6 @@ mod tests {
         ] {
             let args = parse(value).expect("arguments");
             assert_eq!(args.retry_recovery, expected);
-            let request = super::status_request(&args, HASH, &profile, "p", &window, &client, None);
-            assert_eq!(request.retry_recovery, expected);
         }
         for wrong in [json!("true"), json!(1), json!(null)] {
             assert!(
@@ -564,6 +405,7 @@ mod tests {
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
+            message: None,
         });
         let view = super::status_view(HASH, &outcome(recovery.clone()));
         assert_eq!(view["chain_status"], "UNKNOWN");

@@ -22,12 +22,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use stellar_agent_core::profile::receipt::{ReceiptStore, SubmissionReceipt};
+use stellar_agent_test_support::signed_envelope::{
+    MAINNET_PASSPHRASE, envelope_hash, transaction_hash_hex,
+};
 
-use super::common::tests::fresh_business_id;
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, Tool, X402Run, authorizations, fixture_entries, ledger, mount_rpc,
     observe, put, stored_approval, wire, x402_args,
 };
+use super::common::tests::{fresh_business_id, window_state};
 use super::x402_authenticated_mainnet_tests::{HOME, Run as AuthenticatedRun, signings};
 
 /// The operation records of the fixture's window file.
@@ -45,11 +49,6 @@ fn record(f: &Fixture, business_id: &str) -> Value {
         .collect();
     assert_eq!(found.len(), 1, "one record under {business_id}: {found:?}");
     found[0].clone()
-}
-
-/// The operations section of the fixture's window file.
-fn operations(f: &Fixture) -> Value {
-    ledger(f).map_or(Value::Null, |state| state["operations"].clone())
 }
 
 /// The fixture's audit log as written.
@@ -88,16 +87,24 @@ fn assert_replay(context: &str, result: &Value, business_id: &str, stored: &Valu
 struct Effects {
     seed_reads: u32,
     authorizations: Vec<Value>,
+    receipts: Vec<SubmissionReceipt>,
+    entries: Value,
     operations: Value,
     audit: String,
 }
 
 impl Effects {
     fn of(f: &Fixture) -> Self {
+        let window = ledger(f).unwrap_or_default();
         Self {
             seed_reads: f.seed_reads.load(Ordering::SeqCst),
             authorizations: authorizations(f),
-            operations: operations(f),
+            receipts: ReceiptStore::open(&f.server.profile_name_for_approval())
+                .unwrap()
+                .all()
+                .unwrap(),
+            entries: window["entries"].clone(),
+            operations: window["operations"].clone(),
             audit: audit_text(f),
         }
     }
@@ -131,7 +138,6 @@ fn fresh_commit_args(run: &ClassicRun) -> Value {
     run.commit_args_for(
         run.args["envelope_xdr"].as_str().unwrap(),
         &run.entry.approval_nonce,
-        run.args["approval_attestation"].as_str().unwrap(),
     )
 }
 
@@ -143,7 +149,7 @@ const BEFORE_LOOKUP: [&str; 1] = ["getNetwork"];
 /// `approval` is set.
 fn x402_args_under(
     f: &Fixture,
-    approval: Option<(&str, &str)>,
+    approval: Option<&str>,
     business_id: &str,
 ) -> crate::server::X402CreatePaymentArgs {
     let mut args = x402_args(f, approval);
@@ -153,7 +159,7 @@ fn x402_args_under(
 
 /// Runs the x402 preparation call under `business_id` and attests its
 /// pending approval.
-async fn x402_prepare_under(run: &X402Run, business_id: &str) -> (String, String) {
+async fn x402_prepare_under(run: &X402Run, business_id: &str) -> String {
     let prepared = run
         .pay_with(x402_args_under(&run.f, None, business_id))
         .await;
@@ -163,15 +169,15 @@ async fn x402_prepare_under(run: &X402Run, business_id: &str) -> (String, String
         .as_str()
         .unwrap()
         .to_owned();
-    let entry = stored_approval(&run.f, &nonce).unwrap();
-    (nonce, run.f.attest(&entry))
+    run.f.attest(&stored_approval(&run.f, &nonce).unwrap());
+    nonce
 }
 
 /// The authenticated x402 arguments of `run` for [`HOME`] under
 /// `business_id`.
 fn authenticated_args_under(
     run: &AuthenticatedRun,
-    approval: Option<(&str, &str)>,
+    approval: Option<&str>,
     business_id: &str,
 ) -> crate::server::X402AuthenticatedPaymentArgs {
     let mut args = run.args(HOME, approval);
@@ -181,10 +187,7 @@ fn authenticated_args_under(
 
 /// Runs the authenticated preparation call under `business_id` and attests
 /// its pending approval.
-async fn authenticated_prepare_under(
-    run: &AuthenticatedRun,
-    business_id: &str,
-) -> (String, String) {
+async fn authenticated_prepare_under(run: &AuthenticatedRun, business_id: &str) -> String {
     let prepared = run
         .call(authenticated_args_under(run, None, business_id))
         .await;
@@ -194,8 +197,8 @@ async fn authenticated_prepare_under(
         .as_str()
         .unwrap()
         .to_owned();
-    let entry = stored_approval(&run.f, &nonce).unwrap();
-    (nonce, run.f.attest(&entry))
+    run.f.attest(&stored_approval(&run.f, &nonce).unwrap());
+    nonce
 }
 
 /// The payment requirements of `f` for `amount` base units, as the tools
@@ -216,7 +219,7 @@ fn requirements_for(f: &Fixture, amount: &str) -> String {
 /// their result.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     for tool in Tool::ALL {
@@ -238,12 +241,35 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
         assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
         let stored = record(&run.f, &id);
         let before = Effects::of(&run.f);
+        let sent = run.control.sent();
+        let hash = transaction_hash_hex(&sent[0], MAINNET_PASSPHRASE);
+        let digest = envelope_hash(&sent[0]);
+        let holds = run
+            .f
+            .server
+            .window_store
+            .pending_reservations(run.f.server.security_profile())
+            .unwrap();
+        assert_eq!(before.receipts.len(), 1);
+        assert_eq!(before.receipts[0].tx_hash, hash);
+        assert_eq!(before.receipts[0].envelope_hash, digest);
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].tx_hash, hash);
+        assert_eq!(holds[0].id, digest);
+        let check_replay = |context: &str, result: &Value| {
+            assert_replay(context, result, &id, &stored);
+            let operation = &result["data"]["operation"];
+            assert_eq!(operation.get("tx_hash"), Some(&json!(hash)));
+            for key in ["ledger", "error_code"] {
+                assert_eq!(operation.get(key), Some(&Value::Null), "{key}");
+            }
+        };
 
         run.control.clear();
         run.oracle_control.clear();
         let prepared = wire(&tool.prepare(&run.f.server, &prepare_args(&run, &id)).await);
         let context = format!("{tool:?} prepare");
-        assert_replay(&context, &prepared, &id, &stored);
+        check_replay(&context, &prepared);
         assert_eq!(
             run.control.methods(),
             BEFORE_LOOKUP,
@@ -251,10 +277,11 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
         );
         assert_eq!(Effects::of(&run.f), before, "{context}");
 
+        assert!(run.oracle_control.sent().is_empty(), "{context}");
         run.oracle_control.clear();
         let recommitted = run.commit().await;
         let context = format!("{tool:?} commit");
-        assert_replay(&context, &recommitted, &id, &stored);
+        check_replay(&context, &recommitted);
         assert_eq!(
             run.control.methods(),
             BEFORE_LOOKUP,
@@ -268,11 +295,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let id = fresh_business_id();
     let approval = x402_prepare_under(&run, &id).await;
     let paid = run
-        .pay_with(x402_args_under(
-            &run.f,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .pay_with(x402_args_under(&run.f, Some(&approval), &id))
         .await;
     assert_eq!(paid["ok"], true, "x402: {paid}");
     assert_eq!(paid["data"]["business_id"], id.as_str(), "x402: {paid}");
@@ -280,11 +303,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     assert_eq!(stored["state"], "payload_released", "x402: {stored}");
     let before = Effects::of(&run.f);
     let retried = run
-        .pay_with(x402_args_under(
-            &run.f,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .pay_with(x402_args_under(&run.f, Some(&approval), &id))
         .await;
     assert_replay("x402", &retried, &id, &stored);
     assert_eq!(run.simulations(), 0, "x402: nothing is simulated");
@@ -294,11 +313,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let id = fresh_business_id();
     let approval = authenticated_prepare_under(&run, &id).await;
     let paid = run
-        .call(authenticated_args_under(
-            &run,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .call(authenticated_args_under(&run, Some(&approval), &id))
         .await;
     assert_eq!(paid["ok"], true, "authenticated x402: {paid}");
     assert_eq!(
@@ -312,11 +327,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let posts = run.double.posts().await;
     run.control.clear();
     let retried = run
-        .call(authenticated_args_under(
-            &run,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .call(authenticated_args_under(&run, Some(&approval), &id))
         .await;
     assert_replay("authenticated x402", &retried, &id, &stored);
     assert!(signings().is_empty(), "authenticated x402: nothing signs");
@@ -334,7 +345,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
 /// that bounds a rebuilt envelope's time bounds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn retried_prepare_returns_the_stored_envelope() {
     for tool in Tool::ALL {
@@ -368,7 +379,7 @@ async fn retried_prepare_returns_the_stored_envelope() {
 /// byte-identical.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -431,14 +442,14 @@ async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
 }
 
 /// A claim of the same balance by another claimant under the business id of a
-/// retained claim refuses with `operation.business_id_conflict`. The claimant
+/// retained claim refuses with `auth.enrolled_signer_mismatch`. The claimant
 /// is the effective source, so the retry names another source account. Nothing
 /// is read past the probe and nothing signs, mints or sends.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
+async fn a_claim_by_another_claimant_refuses_before_the_business_id_lookup() {
     let id = fresh_business_id();
     let run = classic_run(Tool::Claim, &id).await;
     let committed = run.commit().await;
@@ -455,8 +466,14 @@ async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
     let result = wire(&Tool::Claim.prepare(&run.f.server, &args).await);
     assert_eq!(result["ok"], false, "{result}");
     assert_eq!(
-        result["error"]["code"], "operation.business_id_conflict",
+        result["error"]["code"], "auth.enrolled_signer_mismatch",
         "{result}"
+    );
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(run.f.envelope.source())
     );
     assert_eq!(
         run.control.methods(),
@@ -539,7 +556,7 @@ fn entries_with_second_balance(f: &Fixture) -> Vec<Value> {
 /// under an unknown id keeps the ledger's refusal.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _};
@@ -585,7 +602,7 @@ async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
 /// automatic run for it and stores a stop with an automatic retry time.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_retained_claim_replays_after_its_predicate_expires() {
     let id = fresh_business_id();
@@ -697,7 +714,7 @@ async fn a_retained_claim_replays_after_its_predicate_expires() {
 /// completes.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_retry_while_sending_replays_without_signing() {
     for tool in Tool::ALL {
@@ -739,7 +756,7 @@ async fn a_retry_while_sending_replays_without_signing() {
 /// attempt in `Sending` with no exposure.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn begin_attempt_commits_sending_before_the_signature() {
     for tool in Tool::ALL {
@@ -779,15 +796,9 @@ async fn begin_attempt_commits_sending_before_the_signature() {
     }
 }
 
-/// The window state at `path`, as the fixture's store wrote it.
-fn window_state(path: &std::path::Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(serde_json::from_slice(&bytes[32..]).unwrap())
-}
-
 /// The first attempt of the record under `business_id` in `state`, and
 /// the authorization that attempt links, when both exist.
-fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
+pub(super) fn attempt_and_intent(state: &Value, business_id: &str) -> Option<(Value, Value)> {
     let record = state["operations"]["records"]
         .as_array()?
         .iter()
@@ -811,20 +822,16 @@ fn transition_rows(f: &Fixture, operation_id: &Value) -> Vec<Value> {
 }
 
 /// An x402 run prepared under `business_id`, with its approval.
-async fn x402_run_under(business_id: &str) -> (X402Run, (String, String)) {
+async fn x402_run_under(business_id: &str) -> (X402Run, String) {
     let run = X402Run::new().await;
     let approval = x402_prepare_under(&run, business_id).await;
     (run, approval)
 }
 
 /// The payment call of `run` under `business_id` with `approval`.
-async fn x402_pay_under(run: &X402Run, approval: &(String, String), business_id: &str) -> Value {
-    run.pay_with(x402_args_under(
-        &run.f,
-        Some((&approval.0, &approval.1)),
-        business_id,
-    ))
-    .await
+async fn x402_pay_under(run: &X402Run, approval: &str, business_id: &str) -> Value {
+    run.pay_with(x402_args_under(&run.f, Some(approval), business_id))
+        .await
 }
 
 /// The x402 attempt is committed as `Sending` after the intent mint and before
@@ -961,6 +968,28 @@ async fn x402_exposure_commits_after_consumption_before_signed_simulation() {
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn x402_payload_and_error_outcomes() {
+    use super::x402_create_payment::approval_tests::{RECORD_FAILURES, check_record_fault};
+    for expected in RECORD_FAILURES {
+        let id = fresh_business_id();
+        let (run, approval) = x402_run_under(&id).await;
+        check_record_fault(
+            &run.f.server,
+            &id,
+            expected,
+            x402_pay_under(&run, &approval, &id),
+        )
+        .await;
+        if expected == stellar_agent_network::policy_state::OperationState::NotSent {
+            assert!(record(&run.f, &id)["attempts"][0].get("exposure").is_none());
+            assert!(run.control.state_at_signed_simulation().is_empty());
+        }
+        drop(run);
+        let run = AuthenticatedRun::new().await;
+        let approval = run.prepare().await;
+        let args = run.args(HOME, Some(&approval));
+        let id = args.business_id.clone().unwrap();
+        check_record_fault(&run.f.server, &id, expected, run.call(args)).await;
+    }
     let id = fresh_business_id();
     let (run, approval) = x402_run_under(&id).await;
     let paid = x402_pay_under(&run, &approval, &id).await;
@@ -1015,7 +1044,7 @@ async fn x402_payload_and_error_outcomes() {
 /// commit under the preparation's id then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn commit_with_another_business_id_refuses_with_mismatch() {
     for tool in Tool::ALL {
@@ -1117,7 +1146,7 @@ async fn assert_foreign_envelope_conflicts(run: &ClassicRun, context: &str) {
 /// the refusal comes before the approval is verified or its nonce consumed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1127,6 +1156,39 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
         let committed = run.commit().await;
         assert_eq!(committed["ok"], true, "{tool:?}: {committed}");
         assert_eq!(record(&run.f, &id)["state"], "sent_outcome_unknown");
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let changes = match tool {
+            Tool::Pay => vec![
+                ("destination", json!(other)),
+                ("amount_in_stroops", json!("11")),
+                ("memo_id", json!(7)),
+            ],
+            Tool::CreateAccount => vec![
+                ("destination", json!(other)),
+                ("starting_balance", json!("2 XLM")),
+                ("source", json!(other)),
+            ],
+            Tool::Trustline => vec![("from", json!(other))],
+            Tool::Claim => vec![],
+        };
+        let before = Effects::of(&run.f);
+        for (field, value) in changes {
+            let mut args = run.args.clone();
+            args[field] = value;
+            let result = run.commit_with(args).await;
+            assert_eq!(
+                result["error"]["code"], "simulation.divergence",
+                "{tool:?} {field}: {result}"
+            );
+            // The source is compared with the envelope before the first request.
+            let asked: &[&str] = if field == "source" {
+                &[]
+            } else {
+                &BEFORE_LOOKUP
+            };
+            assert_eq!(run.control.methods(), asked, "{tool:?} {field}");
+            assert_eq!(Effects::of(&run.f), before);
+        }
         assert_foreign_envelope_conflicts(&run, &format!("{tool:?}")).await;
     }
 }
@@ -1138,7 +1200,7 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
 /// record's own commit then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_waiting_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1166,7 +1228,6 @@ async fn compacted_run(
     ClassicRun,
     std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
 ) {
-    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     let id = business_id.to_owned();
     let run = ClassicRun::with(
         tool,
@@ -1188,6 +1249,19 @@ async fn compacted_run(
             bounds.max_time.0 -= 1;
         }
     });
+    compact(run).await
+}
+
+/// Ends the commit of `run` as `not_sent` before any send, and holds the clock
+/// past the terminal retention. The guard holds the clock.
+async fn compact(
+    run: ClassicRun,
+) -> (
+    ClassicRun,
+    std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
+) {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+    let tool = run.tool;
     let business_id = run.args["business_id"].as_str().unwrap().to_owned();
     let business_id = business_id.as_str();
     // Advance the authorization clock during the pre-sign oracle observation
@@ -1219,7 +1293,7 @@ async fn compacted_run(
     let first = run.commit().await;
     run.oracle_control.clear();
     assert_eq!(
-        first["error"]["code"], "network.mainnet_authorization_refused",
+        first["error"]["code"], "network.protected_authorization_refused",
         "{tool:?}: {first}"
     );
     assert_eq!(record(&run.f, business_id)["state"], "not_sent", "{tool:?}");
@@ -1237,6 +1311,17 @@ async fn compacted_run(
     (run, clock)
 }
 
+/// The conflict of a compacted payment.
+const CLOSED_PAYMENT: &str = "An operation with this business_id is already closed and may have paid. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one.";
+
+pub(super) fn assert_closed_payment(result: &Value) {
+    assert_eq!(
+        result["error"]["code"], "operation.business_id_conflict",
+        "{result}"
+    );
+    assert_eq!(result["error"]["message"], CLOSED_PAYMENT);
+}
+
 /// A commit under the business id of a tombstone, with other request facts in
 /// an envelope no record binds, refuses with `operation.business_id_conflict`.
 /// The tombstone keeps only its slot kind and intent digest, and the
@@ -1244,7 +1329,7 @@ async fn compacted_run(
 /// nothing mints.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
     for tool in Tool::ALL {
@@ -1258,19 +1343,27 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
             result["error"]["code"], "operation.business_id_conflict",
             "{tool:?}: {result}"
         );
+        match tool {
+            Tool::Pay => assert_closed_payment(&result),
+            Tool::CreateAccount => assert_eq!(
+                result["error"]["message"],
+                stellar_agent_core::error::ValidationError::OperationBusinessIdConflict.to_string()
+            ),
+            _ => {}
+        }
         assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }
 }
 
 /// A commit retried under the business id of a tombstone whose slot kind is
-/// not `Envelope` refuses with `operation.business_id_conflict`. The
-/// tombstone's digest is the envelope's identity, yet only an envelope
-/// tombstone answers a classic commit. Nothing is read past the probe and
+/// not `Envelope` refuses with `operation.business_id_conflict`. A canonical
+/// trustline answers when its envelope names the operation, a canonical account
+/// creation when its arguments do too. Nothing is read past the probe and
 /// nothing mints.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
     use stellar_agent_network::policy_state::{
@@ -1283,7 +1376,9 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             Err("the slot-kind step appends no audit row".to_owned())
         }
     }
-    for tool in Tool::ALL {
+    for (tool, slot) in Tool::ALL.into_iter().map(|t| (t, SlotKind::X402)).chain(
+        [Tool::Claim, Tool::Trustline, Tool::CreateAccount].map(|t| (t, SlotKind::Canonical)),
+    ) {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, None).await;
         let id = run.args["business_id"].as_str().unwrap().to_owned();
@@ -1294,17 +1389,73 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
             &mut audit,
             "slot-kind",
         )
-        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), SlotKind::X402)
+        .set_tombstone_slot_kind_for_test(&BusinessId::parse(&id).unwrap(), slot)
         .unwrap();
         assert!(stored, "{tool:?}: the tombstone exists");
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let change = |field: &str, value| {
+            let mut args = run.args.clone();
+            args[field] = value;
+            args
+        };
+        let creation = tool == Tool::CreateAccount && slot == SlotKind::Canonical;
+        let line = tool == Tool::Trustline && slot == SlotKind::Canonical;
+        let calls = if creation {
+            // Terms and envelope agree with each other, not with the record.
+            let mut consistent = run.crafted(|tx| {
+                let mut operations = tx.operations.to_vec();
+                if let stellar_xdr::OperationBody::CreateAccount(op) = &mut operations[0].body {
+                    op.starting_balance = 20_000_000;
+                }
+                tx.operations = operations.try_into().unwrap();
+            });
+            consistent["starting_balance"] = json!("2 XLM");
+            vec![
+                change("envelope_xdr", Value::Null),
+                change("source", json!(other)),
+                change("destination", json!(other)),
+                change("starting_balance", json!("2 XLM")),
+                consistent,
+            ]
+        } else if line {
+            let memo = run.crafted_xdr(|tx| tx.memo = stellar_xdr::Memo::Id(7));
+            vec![
+                change("envelope_xdr", Value::Null),
+                change("envelope_xdr", json!("invalid")),
+                change("envelope_xdr", json!(memo)),
+                change("from", json!(other)),
+            ]
+        } else {
+            vec![run.args.clone()]
+        };
+        // `crafted` writes the audit row of its own approval.
         let before = Effects::of(&run.f);
-        let result = run.commit().await;
-        assert_eq!(result["ok"], false, "{tool:?}: {result}");
-        assert_eq!(
-            result["error"]["code"], "operation.business_id_conflict",
-            "{tool:?}: {result}"
-        );
-        assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
+        for args in calls {
+            let result = run.commit_with(args).await;
+            assert_eq!(result["ok"], false, "{tool:?}: {result}");
+            assert_eq!(
+                result["error"]["code"], "operation.business_id_conflict",
+                "{tool:?}: {result}"
+            );
+            let message = match (tool, slot) {
+                (Tool::Pay, _) => CLOSED_PAYMENT,
+                (_, SlotKind::X402) => {
+                    "business_id cannot be matched to this request; check the status of the operation under this business_id before you use another business_id"
+                }
+                (Tool::Claim, _) => {
+                    "An operation with this business_id is already closed. Its terms can no longer be compared with this call. Ask stellar_transaction_status for this business_id before using a new one."
+                }
+                (Tool::Trustline | Tool::CreateAccount, _) => {
+                    "An operation with this business_id is already closed. Supply the original envelope to compare its terms with the retained digest. Ask stellar_transaction_status for this business_id before using a new one."
+                }
+            };
+            assert_eq!(result["error"]["message"], message, "{tool:?} {slot:?}");
+            assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{tool:?}");
+        }
+        if creation || line {
+            let replay = run.commit().await;
+            assert_eq!(replay["data"]["status"], "replayed", "{replay}");
+        }
         assert_eq!(Effects::of(&run.f), before, "{tool:?}");
     }
 }
@@ -1315,7 +1466,7 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
 /// probe, minted or sent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_its_tombstone_replays() {
     for tool in Tool::ALL {
@@ -1339,29 +1490,29 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 /// A commit retried under the business id of a tombstone whose preparation
 /// named an explicit fee answers with the stored operation. The explicit fee
 /// differs from the cap bound, so only the identity under the envelope's own
-/// fee per operation matches the tombstone. A claim names no fee.
+/// fee per operation matches the tombstone.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     use stellar_agent_network::fees::ClassicFeeChoice;
     const FEE: &str = "137";
-    for tool in [Tool::Pay, Tool::CreateAccount, Tool::Trustline] {
+    for tool in Tool::ALL {
         let id = fresh_business_id();
         let (run, _clock) = compacted_run(tool, &id, Some(FEE)).await;
         let profile = run.f.server.security_profile();
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let cap = stellar_agent_network::operation_entry::fee_bound(
             profile.classic_max_fee_per_op_stroops,
             guard
                 .policy
-                .mainnet()
+                .protections()
                 .map(|body| body.classic_max_fee_per_op_stroops),
             ClassicFeeChoice::ProfileDefault,
         )
@@ -1380,12 +1531,66 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     }
 }
 
+/// A contract payment retried with its prepared envelope under its tombstone
+/// answers with the stored operation, for a preparation without a fee and for
+/// one with an explicit fee. The bid is the envelope's fee less the resource
+/// fee, so the total alone matches neither.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_contract_commit_retried_under_its_tombstone_replays() {
+    for fee in [None, Some("137")] {
+        let run = super::canonical_commit_tests::contract_run(fee).await;
+        let (run, _clock) = compact(run).await;
+        let before = Effects::of(&run.f);
+        let result = run.commit().await;
+        assert_eq!(result["data"]["status"], "replayed", "{fee:?}: {result}");
+        assert_eq!(
+            result["data"]["operation"]["state"], "not_sent",
+            "{fee:?}: {result}"
+        );
+        assert_eq!(run.control.methods(), BEFORE_LOOKUP, "{fee:?}");
+        assert_eq!(Effects::of(&run.f), before, "{fee:?}");
+    }
+}
+
+/// The envelope of a contract payment supplies no fee to a commit for a G
+/// address. Its bid equals the explicit fee of the compacted classic payment,
+/// and the call names every other term of that payment, yet it conflicts.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_contract_envelope_matches_no_classic_tombstone() {
+    use stellar_agent_core::{approval, profile::caip2::Caip2, sac_payment::SacPaymentContext};
+    use stellar_xdr::WriteXdr as _;
+    let run = ClassicRun::with(
+        Tool::Pay,
+        |raw| raw,
+        |_| {},
+        |args| args["fee"] = json!("137"),
+    )
+    .await;
+    let (run, _clock) = compact(run).await;
+    let context = SacPaymentContext::new(Caip2::Mainnet, approval::IntentAsset::Native).unwrap();
+    let mut transfer = approval::fixtures::sac_transfer(&context);
+    transfer.tx.fee = 500_137;
+    let mut args = run.args.clone();
+    args["envelope_xdr"] = json!(
+        stellar_xdr::TransactionEnvelope::Tx(transfer)
+            .to_xdr_base64(stellar_xdr::Limits::none())
+            .unwrap()
+    );
+    assert_closed_payment(&run.commit_with(args).await);
+}
+
 /// The identities a commit's envelope carries are those of its tool's kind
 /// alone. For each kind the prepared envelope yields the digest its record
 /// binds under that kind, and no identity under any other kind.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn commit_identities_follow_the_tool_kind() {
     use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationStatus};
@@ -1406,7 +1611,7 @@ async fn commit_identities_follow_the_tool_kind() {
         let guard = run
             .f
             .server
-            .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+            .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
             .ok()
             .unwrap();
         let envelope = run.args["envelope_xdr"].as_str().unwrap();
@@ -1447,7 +1652,7 @@ fn with_raw_id(mut args: Value, raw: Option<&str>) -> Value {
 /// reads past the endpoint probe, mints or opens a record.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_call_without_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -1505,7 +1710,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         (Some(""), "validation.business_id_required"),
         (Some("two words"), "validation.business_id_invalid"),
     ] {
-        let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+        let mut args = x402_args(&run.f, Some(&run.nonce));
         args.business_id = raw.map(str::to_owned);
         let result = run.pay_with(args).await;
         assert_eq!(result["error"]["code"], code, "x402 {raw:?}: {result}");
@@ -1513,7 +1718,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         assert_eq!(Effects::of(&run.f), before, "x402 {raw:?}");
     }
     let invalid = |business_id: Option<String>| {
-        let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+        let mut args = x402_args(&run.f, Some(&run.nonce));
         args.payment_required = "{}".to_owned();
         args.business_id = business_id;
         args
@@ -1533,7 +1738,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         (None, "validation.business_id_required"),
         (Some("two words"), "validation.business_id_invalid"),
     ] {
-        let mut args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let mut args = run.args(HOME, Some(&approval));
         args.business_id = raw.map(str::to_owned);
         run.control.clear();
         let result = run.call(args).await;
@@ -1547,7 +1752,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         assert_eq!(Effects::of(&run.f), before, "authenticated x402 {raw:?}");
     }
     let invalid = |business_id: Option<String>| {
-        let mut args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let mut args = run.args(HOME, Some(&approval));
         args.payment_required = "{}".to_owned();
         args.business_id = business_id;
         args
@@ -1683,7 +1888,6 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
                     chain_id: "stellar:testnet".to_owned(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     business_id: Some(raw.to_owned()),
                 })
                 .await
@@ -1698,7 +1902,6 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
                         home_domain: HOME.to_owned(),
                         address: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some(raw.to_owned()),
                     },
                 )
@@ -1733,7 +1936,7 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
 /// run that sends no transaction.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn transaction_status_forwards_retry_on_a_managed_attempt() {
     let id = fresh_business_id();
@@ -1855,7 +2058,7 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
 /// leaving persisted state unchanged.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mcp_unready_recorded_operation_replays_without_readiness() {
     for mode in ["unhealthy", "stale"] {
@@ -1902,9 +2105,9 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
         {
             let run = X402Run::new().await;
             let id = fresh_business_id();
-            let (nonce, attestation) = x402_prepare_under(&run, &id).await;
+            let nonce = x402_prepare_under(&run, &id).await;
             let first = run
-                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .pay_with(x402_args_under(&run.f, Some(&nonce), &id))
                 .await;
             assert_eq!(first["ok"], true, "x402 create {mode}: {first}");
             let before = Effects::of(&run.f);
@@ -1918,7 +2121,7 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
                 _ => unreachable!(),
             }
             let replayed = run
-                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .pay_with(x402_args_under(&run.f, Some(&nonce), &id))
                 .await;
             assert_eq!(
                 replayed["ok"], true,
@@ -1940,13 +2143,9 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
         {
             let run = AuthenticatedRun::new().await;
             let id = fresh_business_id();
-            let (nonce, attestation) = authenticated_prepare_under(&run, &id).await;
+            let nonce = authenticated_prepare_under(&run, &id).await;
             let first = run
-                .call(authenticated_args_under(
-                    &run,
-                    Some((&nonce, &attestation)),
-                    &id,
-                ))
+                .call(authenticated_args_under(&run, Some(&nonce), &id))
                 .await;
             assert_eq!(first["ok"], true, "x402 auth {mode}: {first}");
             let before = Effects::of(&run.f);
@@ -1960,11 +2159,7 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
                 _ => unreachable!(),
             }
             let replayed = run
-                .call(authenticated_args_under(
-                    &run,
-                    Some((&nonce, &attestation)),
-                    &id,
-                ))
+                .call(authenticated_args_under(&run, Some(&nonce), &id))
                 .await;
             assert_eq!(replayed["ok"], true, "x402 auth {mode} replay: {replayed}");
             assert_eq!(

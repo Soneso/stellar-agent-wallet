@@ -27,6 +27,9 @@
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::{Sep47DiscoverArgs, Sep48PreviewInvocationArgs, WalletServer};
+use stellar_agent_test_support::rpc_credential::{
+    answer_with_status, assert_hides_endpoint_and_credential,
+};
 use stellar_agent_test_support::{KeyedLedgerEntriesResponder, xdr_fixtures};
 
 // The SEP-41 token fixture Wasm, committed for `stellar-agent-sep48`'s own
@@ -198,4 +201,149 @@ async fn discover_empty_instance_entries_returns_discovery_failed_envelope() {
         code, "sep47.discovery_failed",
         "an empty instance-entries RPC response must surface sep47.discovery_failed"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The RPC credential of the profile
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Calls both tools for `contract` and returns each answer with its tool.
+async fn call_both(
+    server: &WalletServer,
+    contract: &str,
+) -> [(
+    &'static str,
+    Result<rmcp::model::CallToolResult, rmcp::ErrorData>,
+); 2] {
+    [
+        (
+            "stellar_sep47_discover",
+            server
+                .call_stellar_sep47_discover(Sep47DiscoverArgs {
+                    contract_id: contract.to_owned(),
+                    chain_id: "stellar:testnet".to_owned(),
+                })
+                .await,
+        ),
+        (
+            "stellar_sep48_preview_invocation",
+            server
+                .call_stellar_sep48_preview_invocation(Sep48PreviewInvocationArgs {
+                    transaction_xdr: None,
+                    contract_id: Some(contract.to_owned()),
+                    // Mode B passes no arguments, and `decimals` takes none.
+                    function: Some("decimals".to_owned()),
+                    chain_id: "stellar:testnet".to_owned(),
+                })
+                .await,
+        ),
+    ]
+}
+
+/// Both tools read a contract from an endpoint that answers HTTP 401 to a
+/// request without the credential, and every request carries it.
+#[tokio::test]
+#[serial_test::serial]
+async fn both_tools_send_the_primary_credential() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+    let contract = contract_strkey(23);
+    let wasm = seeded(WASM_BYTES, "primary_credential");
+    let wasm_hash = sha256(&wasm);
+    let endpoint = KeyedLedgerEntriesResponder::new()
+        .with_entry(xdr_fixtures::ledger_entry_from_response_json(
+            &xdr_fixtures::contract_instance_ledger_entries_json(&contract, wasm_hash),
+        ))
+        .with_entry(xdr_fixtures::ledger_entry_from_response_json(
+            &xdr_fixtures::contract_code_ledger_entries_json(wasm_hash, &wasm),
+        ))
+        .serve()
+        .await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&endpoint).await;
+    let mut profile = testnet_profile_with_rpc(&endpoint.uri());
+    crate::common::bind_rpc_credential(
+        &mut profile,
+        stellar_agent_core::profile::schema::ProviderRole::Primary,
+        true,
+    );
+    let server = WalletServer::new(profile).expect("WalletServer::new");
+
+    for (tool, answer) in call_both(&server, &contract).await {
+        let answer = answer.unwrap_or_else(|error| panic!("{tool}: {error}"));
+        assert_ne!(answer.is_error, Some(true), "{tool}: {answer:?}");
+    }
+    let trace = crate::common::credential_trace(&endpoint).await;
+    assert!(!trace.is_empty());
+    assert!(trace.iter().all(|(_, keyed)| *keyed), "{trace:?}");
+}
+
+/// Without a usable client both tools answer the fault and send no request.
+#[tokio::test]
+#[serial_test::serial]
+async fn both_tools_report_a_primary_client_fault() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    for fault in crate::common::PrimaryClientFault::ALL {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+        let endpoint = KeyedLedgerEntriesResponder::new().serve().await;
+        let mut profile = testnet_profile_with_rpc(&endpoint.uri());
+        fault.apply(&mut profile);
+        let server = WalletServer::new(profile).expect("WalletServer::new");
+        for (tool, answer) in call_both(&server, &contract_strkey(24)).await {
+            fault.assert_answer(tool, answer);
+        }
+        assert!(crate::common::received_methods(&endpoint).await.is_empty());
+    }
+}
+
+/// An endpoint that refuses the configured credential gives its own code from
+/// both tools, and the text names no endpoint and no key. HTTP 500 keeps the
+/// code of the tool.
+#[tokio::test]
+#[serial_test::serial]
+async fn both_tools_report_a_refused_credential() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+    let endpoint = KeyedLedgerEntriesResponder::new().serve().await;
+    let mut profile = testnet_profile_with_rpc(&endpoint.uri());
+    crate::common::bind_rpc_credential(
+        &mut profile,
+        stellar_agent_core::profile::schema::ProviderRole::Primary,
+        true,
+    );
+    let server = WalletServer::new(profile).expect("WalletServer::new");
+
+    const REFUSED: [&str; 2] = ["network.rpc_credential_refused"; 2];
+    for (status, codes) in [
+        (401, REFUSED),
+        (403, REFUSED),
+        (500, ["sep47.discovery_failed", "sep48.spec_fetch_failed"]),
+    ] {
+        let _answer = answer_with_status(
+            &endpoint,
+            serde_json::json!({"method": "getLedgerEntries"}),
+            status,
+        )
+        .await;
+        for ((tool, answer), expected) in call_both(&server, &contract_strkey(25))
+            .await
+            .into_iter()
+            .zip(codes)
+        {
+            let answer = answer.unwrap_or_else(|error| panic!("{tool}: {error}"));
+            let (code, _, text) = crate::common::assert_business_envelope(&answer);
+            assert_eq!(code, expected, "{tool} {status}: {text}");
+            if status != 500 {
+                assert_hides_endpoint_and_credential(&text, &endpoint);
+            }
+        }
+    }
+    let trace = crate::common::credential_trace(&endpoint).await;
+    assert_eq!(trace.len(), 6);
+    assert!(trace.iter().all(|(_, keyed)| *keyed), "{trace:?}");
 }

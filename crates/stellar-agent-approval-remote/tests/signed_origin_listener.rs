@@ -24,11 +24,14 @@ use stellar_agent_approval_remote::{
     test_helpers::{PinnedLeaf, pinned_leaf},
     tls,
 };
-use stellar_agent_approval_ui::{DecisionContext, MainnetPresenceConfig, PageIdentity};
+use stellar_agent_approval_ui::{
+    DecisionContext, PageIdentity, PresenceConfig, presence::test_support::assert_busy_page,
+};
 use stellar_agent_core::approval::{
     ApprovalContext, PendingApproval, PendingApprovalStore, RemoteApprovalAuthority,
-    mainnet_fixtures::{MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
+    protected_fixtures::{ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID},
 };
+use stellar_agent_loopback_http::brand::TRUST_LINE_SELF_HOSTED;
 use stellar_agent_test_support::{
     keyring_mock,
     webauthn::{TestAuthenticator, fixture_authenticator},
@@ -51,8 +54,14 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords 
         Ok(false)
     }
 
-    fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
-        Ok(())
+    fn precheck(
+        &self,
+        _: &PendingApproval,
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::error::WalletError,
+    > {
+        Ok(None)
     }
 
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
@@ -69,7 +78,7 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords 
 }
 
 struct Fixture {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     entry: PendingApproval,
     leaf: PinnedLeaf,
     files: tempfile::TempDir,
@@ -109,7 +118,7 @@ impl Fixture {
             )
             .unwrap();
         }
-        let mut fixture = MainnetConsentFixture::with_profile("signed-listener", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("signed-listener", |profile| {
             // Use the fixture's real actual-chain signed-policy support.
             let mut value = serde_json::to_value(&*profile).unwrap();
             value["chain_id"] = json!(chain.caip2_str());
@@ -152,11 +161,12 @@ impl Fixture {
             remote.bind.parse().unwrap(),
             &remote,
             RemoteApprovalAuthority::for_profile(self.fixture.name()).unwrap(),
-            decision.with_mainnet_authority(self.fixture.authority()),
+            decision.with_presence_authority(self.fixture.authority()),
         )
         .await?;
         Ok(if one_shot {
-            config.with_one_shot(MainnetPresenceConfig {
+            config.with_one_shot(PresenceConfig {
+                business_id: None,
                 intent: None,
                 entry: self.entry.clone(),
                 context,
@@ -207,9 +217,11 @@ impl Fixture {
                 self.fixture.name(),
                 profile,
             ),
-            self.audit
-                .clone()
-                .unwrap_or_else(|| Arc::new(Mutex::new(self.fixture.audit_writer()))),
+            stellar_agent_approval_ui::decision::shared_writer(
+                self.audit
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Mutex::new(self.fixture.audit_writer()))),
+            ),
             None,
         )
         .with_consent_recording(Arc::new(NoDurableRecords));
@@ -438,8 +450,9 @@ fn edit_profile(
     profile
 }
 
-fn one_shot(f: &Fixture) -> MainnetPresenceConfig {
-    MainnetPresenceConfig {
+fn one_shot(f: &Fixture) -> PresenceConfig {
+    PresenceConfig {
+        business_id: None,
         intent: None,
         entry: f.entry.clone(),
         context: ApprovalContext::from_profile(f.fixture.name(), f.fixture.profile()),
@@ -451,7 +464,7 @@ fn one_shot(f: &Fixture) -> MainnetPresenceConfig {
 
 /// A second loadable signed profile, so name refusals cannot hide a missing file.
 fn provision_foreign(f: &Fixture) {
-    use stellar_agent_core::{approval::mainnet_fixtures, profile::schema::KeyringEntryRef};
+    use stellar_agent_core::{approval::protected_fixtures, profile::schema::KeyringEntryRef};
     let mut profile = f.fixture.profile().clone();
     profile.policy_owner_key_id = KeyringEntryRef::default_owner_key("foreign");
     profile.policy_window_state_key_id =
@@ -470,9 +483,9 @@ fn provision_foreign(f: &Fixture) {
         &f.fixture.home().join("profiles"),
     )
     .unwrap();
-    let body = mainnet_fixtures::policy_body_with_origin(
+    let body = protected_fixtures::policy_body_with_origin(
         "foreign",
-        mainnet_fixtures::ENDPOINT_HOST,
+        protected_fixtures::ENDPOINT_HOST,
         1,
         &[&fixture_authenticator()],
         Some((SIGNED_ORIGIN, &f.leaf.pin)),
@@ -485,7 +498,7 @@ fn provision_foreign(f: &Fixture) {
     };
     std::fs::write(
         f.fixture.home().join("policies/foreign.toml"),
-        mainnet_fixtures::signed_policy_text(&body, &owner),
+        protected_fixtures::signed_policy_text(&body, &owner),
     )
     .unwrap();
     stellar_agent_core::policy::v1::verified::load_verified_policy(
@@ -503,18 +516,18 @@ fn provision_foreign(f: &Fixture) {
         stellar_agent_core::policy::v1::verified::PinMode::Advance,
     )
     .unwrap();
-    let enablement = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+    let enablement = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
         &profile.policy_window_state_key_id,
     );
     keyring_core::Entry::new(&enablement.service, &enablement.account)
         .unwrap()
-        .set_password(mainnet_fixtures::ENABLEMENT_NONCE)
+        .set_password(protected_fixtures::ENABLEMENT_NONCE)
         .unwrap();
     RemoteApprovalAuthority::for_profile("foreign")
         .unwrap()
         .load_current()
         .unwrap();
-    stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign")
+    stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("foreign")
         .unwrap()
         .load_current()
         .unwrap();
@@ -622,16 +635,16 @@ async fn remote_start_checks_every_profile_before_bind() {
                             )
                             .unwrap()
                         }
-                        "authority" => config.decision_context.mainnet_authority = Some(
-                            stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                        "authority" => config.decision_context.presence_authority = Some(
+                            stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                                 "foreign",
                             )
                             .unwrap(),
                         ),
                         "missing authority" => {
-                            config.decision_context.mainnet_authority = None;
+                            config.decision_context.presence_authority = None;
                             if chain.is_mainnet() {
-                                expected = "internal.unexpected_state";
+                                expected = "approval.presence_remote_unsupported";
                             }
                         }
                         "chain" => {
@@ -702,7 +715,7 @@ async fn remote_start_checks_every_profile_before_bind() {
                         }
                         "inner context" => one.context.profile_name = "foreign".into(),
                         "inner authority" => {
-                            one.authority = stellar_agent_core::approval::MainnetApprovalAuthority::for_profile("foreign").unwrap();
+                            one.authority = stellar_agent_core::approval::PresenceApprovalAuthority::for_profile("foreign").unwrap();
                         }
                         "inner store" => one.store_path = f.files.path().join("foreign.json"),
                         "entry" => {
@@ -737,7 +750,7 @@ async fn remote_profile_directory_refuses_identical_copy() {
             })
         };
         let (_, _, mut decision) = f.unauthorized_parts_for_profile(&profile);
-        decision.mainnet_authority = protected.then(|| f.fixture.authority());
+        decision.presence_authority = protected.then(|| f.fixture.authority());
         let dir = f.files.path().join("foreign-profiles");
         stellar_agent_core::profile::loader::save_to_dir(f.fixture.name(), &profile, &dir).unwrap();
         let canonical = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
@@ -778,12 +791,12 @@ async fn remote_standard_one_shot_reports_unsupported_before_inner_checks() {
         p["version"] = json!(2);
     });
     config.decision_context.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
-    config.decision_context.mainnet_authority = None;
+    config.decision_context.presence_authority = None;
     let before = stellar_agent_approval_remote::consent_bind_attempts();
     let result = start_remote_serve(config.with_one_shot(one_shot(&f))).await;
     assert!(matches!(
         result,
-        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+        Err(RemoteServeStartError::PresenceUnsupported)
     ));
     assert_eq!(
         stellar_agent_approval_remote::consent_bind_attempts(),
@@ -847,23 +860,24 @@ async fn remote_preparation_refuses_before_provisioning() {
             provision_foreign(&f);
             let (mut remote, _, mut decision) = f.unauthorized_parts();
             let mut authority = RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap();
-            decision.mainnet_authority = Some(f.fixture.authority());
+            decision.presence_authority = Some(f.fixture.authority());
             let mut expected = "approval.presence_policy_unavailable";
             match change {
                 "missing authority" => {
-                    decision.mainnet_authority = None;
+                    decision.presence_authority = None;
                     if chain.is_mainnet() {
-                        expected = "internal.unexpected_state";
+                        expected = "approval.presence_remote_unsupported";
                     }
                 }
                 "missing origin" => {
                     f.fixture.sign_policy(&[&fixture_authenticator()]);
-                    expected = "internal.unexpected_state";
+                    expected = "approval.presence_remote_unsupported";
                 }
                 "enablement" => {
-                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                        &f.fixture.profile().policy_window_state_key_id,
-                    );
+                    let entry =
+                        stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                            &f.fixture.profile().policy_window_state_key_id,
+                        );
                     keyring_core::Entry::new(&entry.service, &entry.account)
                         .unwrap()
                         .delete_credential()
@@ -926,8 +940,8 @@ async fn remote_preparation_refuses_before_provisioning() {
                     expected = "internal.unexpected_state";
                 }
                 "foreign authority" => {
-                    decision.mainnet_authority = Some(
-                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                    decision.presence_authority = Some(
+                        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                             "foreign",
                         )
                         .unwrap(),
@@ -975,7 +989,7 @@ async fn remote_preparation_refuses_before_provisioning() {
         f.fixture.name(),
         authority.load_current().unwrap().profile(),
     );
-    decision.mainnet_authority = Some(f.fixture.authority());
+    decision.presence_authority = Some(f.fixture.authority());
     let before = stellar_agent_approval_remote::consent_bind_attempts();
     let error = RemoteServeConfig::from_profile(
         "127.0.0.1:0".parse().unwrap(),
@@ -1040,9 +1054,10 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
                 "rp" => f.edit_remote(|r| r["rp_id"] = json!("foreign.example")),
                 "disabled" => f.edit_remote(|r| r["enabled"] = json!(false)),
                 "enablement" => {
-                    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
-                        &f.fixture.profile().policy_window_state_key_id,
-                    );
+                    let entry =
+                        stellar_agent_core::profile::schema::protections_enablement_entry_ref(
+                            &f.fixture.profile().policy_window_state_key_id,
+                        );
                     keyring_core::Entry::new(&entry.service, &entry.account)
                         .unwrap()
                         .delete_credential()
@@ -1064,7 +1079,7 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
                         .key_pem
                         .into_bytes()
                 }
-                "authority" => config.decision_context.mainnet_authority = None,
+                "authority" => config.decision_context.presence_authority = None,
                 _ => unreachable!(),
             }
             let before = stellar_agent_approval_remote::consent_bind_attempts();
@@ -1090,33 +1105,52 @@ async fn remote_prepared_start_rechecks_profile_policy_and_leaf() {
     }
 }
 
+/// Turns the testnet fixture `f` into a standard profile and prepares its
+/// listener.
+async fn standard_config(f: &Fixture) -> RemoteServeConfig {
+    let (_, _, mut decision) = f.unauthorized_parts();
+    let profile = edit_profile(f, |p| {
+        p["protections"] = json!("standard");
+        p["version"] = json!(2);
+    });
+    decision.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
+    RemoteServeConfig::from_profile(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.remote_approval.as_ref().unwrap(),
+        RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap(),
+        decision,
+    )
+    .await
+    .unwrap()
+}
+
+/// The standard testnet listener makes the transport checks of the signed
+/// one, for the origin of its own bound port.
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_standard_transport_admits_only_its_origin() {
+    let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
+    let handle = start_remote_serve(standard_config(&f).await).await.unwrap();
+    let browser = Browser::new(handle.local_addr(), handle.public_origin());
+    assert_admits_only_its_origin(&browser).await;
+    assert_http1_only(&f, &browser, "/", "standard testnet").await;
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn remote_standard_prepared_tls_uses_current_bytes() {
     for change in ["pair", "invalid", "stray authority"] {
         let f = Fixture::on_chain(stellar_agent_core::profile::caip2::Caip2::Testnet);
-        let (_, _, mut decision) = f.unauthorized_parts();
-        let profile = edit_profile(&f, |p| {
-            p["protections"] = json!("standard");
-            p["version"] = json!(2);
-        });
-        decision.context = ApprovalContext::from_profile(f.fixture.name(), &profile);
-        let mut config = RemoteServeConfig::from_profile(
-            "127.0.0.1:0".parse().unwrap(),
-            profile.remote_approval.as_ref().unwrap(),
-            RemoteApprovalAuthority::for_profile(f.fixture.name()).unwrap(),
-            decision,
-        )
-        .await
-        .unwrap();
+        let mut config = standard_config(&f).await;
         let replacement = pinned_leaf(SIGNED_RP_ID, &rcgen::PKCS_ECDSA_P256_SHA256);
         config.tls.cert_pem = replacement.cert_pem.as_bytes().to_vec();
         config.tls.key_pem = replacement.key_pem.as_bytes().to_vec();
         if change == "invalid" {
             config.tls.key_pem.clear();
-            refuses_without_bind(config, "internal.unexpected_state").await;
+            refuses_without_bind(config, "approve.remote_tls_unavailable").await;
         } else if change == "stray authority" {
-            config.decision_context.mainnet_authority = Some(f.fixture.authority());
+            config.decision_context.presence_authority = Some(f.fixture.authority());
             refuses_without_bind(config, "approval.presence_policy_unavailable").await;
         } else {
             let handle = start_remote_serve(config).await.unwrap();
@@ -1229,7 +1263,7 @@ async fn remote_standalone_presence_refuses_before_bind() {
                 }
                 "authority" => {
                     one.authority =
-                        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(
+                        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(
                             "foreign",
                         )
                         .unwrap();
@@ -1379,56 +1413,16 @@ async fn protected_remote_transport_uses_signed_authority() {
                 decision.store_path,
                 decision.attestation_key_entry_ref,
                 decision.owner,
-                decision.audit_writer,
+                decision.row_sink,
                 None,
             )
-            .with_mainnet_authority(f.fixture.authority());
+            .with_presence_authority(f.fixture.authority());
         }
         let handle = start_remote_serve(config).await.unwrap();
         let mut browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
-        assert_http1_only(&f, handle.local_addr().port(), "protected testnet").await;
-        let response = browser
-            .request("POST", "/login/challenge")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers().contains_key("content-security-policy"));
-        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-        for field in ["host", "origin"] {
-            for foreign in [false, true] {
-                let mut request = browser
-                    .request("POST", "/login/challenge")
-                    .header("forwarded", format!("host={SIGNED_RP_ID}:8443;proto=https"))
-                    .header("x-forwarded-host", format!("{SIGNED_RP_ID}:8443"))
-                    .header("x-forwarded-proto", "https")
-                    .build()
-                    .unwrap();
-                if foreign {
-                    request.headers_mut().insert(
-                        field,
-                        if field == "host" {
-                            "foreign.example:8443"
-                        } else {
-                            "https://foreign.example:8443"
-                        }
-                        .parse()
-                        .unwrap(),
-                    );
-                } else {
-                    request.headers_mut().remove(field);
-                }
-                assert_eq!(
-                    browser.client.execute(request).await.unwrap().status(),
-                    if field == "host" {
-                        StatusCode::MISDIRECTED_REQUEST
-                    } else {
-                        StatusCode::FORBIDDEN
-                    },
-                    "{field}, foreign={foreign}"
-                );
-            }
-        }
+        let path = format!("/approvals/{}", f.entry.approval_nonce);
+        assert_http1_only(&f, &browser, &path, "protected testnet").await;
+        assert_admits_only_its_origin(&browser).await;
         browser.login(1).await;
         for path in ["/enroll", "/static/enroll.js"] {
             assert_eq!(
@@ -1584,9 +1578,9 @@ async fn signed_origin_serves_at_a_nondefault_port() {
     for origin in [SIGNED_ORIGIN, "https://approve.example.invalid"] {
         let f = Fixture::new();
         if origin != SIGNED_ORIGIN {
-            let body = stellar_agent_core::approval::mainnet_fixtures::policy_body_with_origin(
+            let body = stellar_agent_core::approval::protected_fixtures::policy_body_with_origin(
                 f.fixture.name(),
-                stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+                stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
                 f.fixture.sequence() + 1,
                 &[&fixture_authenticator()],
                 Some((origin, &f.leaf.pin)),
@@ -1805,7 +1799,9 @@ async fn signed_origin_offers_only_http1_over_alpn() {
             unprepared_or_late_config(&f, construction).await
         };
         let handle = start_remote_serve(config).await.unwrap();
-        assert_http1_only(&f, handle.local_addr().port(), construction).await;
+        let browser = Browser::new(handle.local_addr(), SIGNED_ORIGIN);
+        let path = format!("/approvals/{}", f.entry.approval_nonce);
+        assert_http1_only(&f, &browser, &path, construction).await;
         handle.shutdown().await.unwrap();
     }
 }
@@ -1826,13 +1822,13 @@ async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteSer
             bind,
             &remote.rp_id,
             authority,
-            decision.with_mainnet_authority(f.fixture.authority()),
+            decision.with_presence_authority(f.fixture.authority()),
             tls,
         );
     }
     assert!(matches!(
         RemoteServeConfig::from_profile(bind, &remote, authority, decision).await,
-        Err(RemoteServeStartError::MainnetPresenceUnsupported)
+        Err(RemoteServeStartError::PresenceUnsupported)
     ));
     let mut config = f.config(false).await.unwrap();
     config.tls = tls::ProvisionedTls {
@@ -1843,15 +1839,66 @@ async fn unprepared_or_late_config(f: &Fixture, construction: &str) -> RemoteSer
     config
 }
 
-async fn assert_http1_only(f: &Fixture, port: u16, construction: &str) {
+/// `browser`'s listener answers a write with the right `Host` and `Origin`,
+/// refuses a foreign or missing one of either, and reads no forwarding header.
+async fn assert_admits_only_its_origin(browser: &Browser) {
+    let authority = browser.origin.trim_start_matches("https://");
+    let response = browser
+        .request("POST", "/login/challenge")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key("content-security-policy"));
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    for field in ["host", "origin"] {
+        for foreign in [false, true] {
+            let mut request = browser
+                .request("POST", "/login/challenge")
+                .header("forwarded", format!("host={authority};proto=https"))
+                .header("x-forwarded-host", authority)
+                .header("x-forwarded-proto", "https")
+                .build()
+                .unwrap();
+            if foreign {
+                request.headers_mut().insert(
+                    field,
+                    if field == "host" {
+                        "foreign.example:8443"
+                    } else {
+                        "https://foreign.example:8443"
+                    }
+                    .parse()
+                    .unwrap(),
+                );
+            } else {
+                request.headers_mut().remove(field);
+            }
+            assert_eq!(
+                browser.client.execute(request).await.unwrap().status(),
+                if field == "host" {
+                    StatusCode::MISDIRECTED_REQUEST
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{field}, foreign={foreign}"
+            );
+        }
+    }
+}
+
+/// The listener of `browser` negotiates only HTTP/1.1 and serves its sign-in
+/// page at `path`.
+async fn assert_http1_only(f: &Fixture, browser: &Browser, path: &str, construction: &str) {
     use stellar_agent_approval_remote::test_helpers::{alpn_get, alpn_handshake};
+    let port = browser.address.port();
     let reply = alpn_get(
         port,
         SIGNED_RP_ID,
         &f.leaf.issuer_pem,
         &[b"h2", b"http/1.1"],
-        SIGNED_ORIGIN.trim_start_matches("https://"),
-        &format!("/approvals/{}", f.entry.approval_nonce),
+        browser.origin.trim_start_matches("https://"),
+        path,
     )
     .await
     .unwrap_or_else(|error| panic!("{construction}: {error}"));
@@ -1910,16 +1957,13 @@ async fn signed_policy_without_an_approval_origin_refuses_before_bind() {
     assert!(
         current
             .policy()
-            .mainnet()
+            .protections()
             .is_some_and(|body| body.approval_origin.is_none()),
         "the re-signed policy names no approval origin"
     );
     let result = start_remote_serve(unprepared_or_late_config(&f, "unprepared").await).await;
     assert!(
-        matches!(
-            result,
-            Err(RemoteServeStartError::MainnetPresenceUnsupported)
-        ),
+        matches!(result, Err(RemoteServeStartError::PresenceUnsupported)),
         "{:?}",
         result.err()
     );
@@ -2099,14 +2143,14 @@ async fn signed_origin_persistence_refuses_a_stale_listener() {
     let nonce = f.entry.approval_nonce.clone();
     let (csrf, assertion) = browser.assertion(&nonce, 2).await;
     let policy = f.fixture.current_policy();
-    let body = stellar_agent_core::approval::mainnet_fixtures::policy_body_with_origin(
+    let body = stellar_agent_core::approval::protected_fixtures::policy_body_with_origin(
         f.fixture.name(),
-        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
         policy.sequence() + 1,
         &[&fixture_authenticator()],
         Some((SIGNED_ORIGIN, &f.leaf.pin)),
     );
-    let text = stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(
+    let text = stellar_agent_core::approval::protected_fixtures::signed_policy_text(
         &body,
         &ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
     );
@@ -2234,7 +2278,7 @@ async fn sign_counter_create_check_update_matrix() {
             .unwrap();
         let expected = stellar_agent_core::approval::witness::ApprovalExpectation {
             kind: stellar_agent_core::approval::witness::ApprovedKind::Payment,
-            subject: stellar_agent_core::approval::mainnet_consent_subject(
+            subject: stellar_agent_core::approval::presence_consent_subject(
                 entry,
                 &f.fixture.binding(),
             )
@@ -2296,7 +2340,7 @@ async fn one_shot_listener_serves_only_the_selected_id() {
             &other.approval_nonce,
         )
     };
-    let digest = stellar_agent_core::approval::mainnet_consent_view_digest(
+    let digest = stellar_agent_core::approval::presence_consent_view_digest(
         &other,
         &f.fixture.binding(),
         &f.fixture.current_policy(),
@@ -2769,6 +2813,16 @@ async fn signed_origin_login_continues_to_the_selected_id() {
     );
     assert!(html.contains("/static/signed-login.js"));
     assert!(!html.contains("/bootstrap/"));
+    let script = browser
+        .request("GET", "/static/signed-login.js")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script.text().await.unwrap(),
+        include_str!("../src/web/login.js")
+    );
     browser.login(1).await;
     let response = browser
         .request("GET", &format!("/approvals/{nonce}"))
@@ -2795,346 +2849,6 @@ async fn signed_origin_login_continues_to_the_selected_id() {
     let tasks = handle.listener_tasks();
     handle.shutdown().await.unwrap();
     assert!(tasks[0].is_finished(), "listener stopped after shutdown");
-}
-
-#[test]
-fn public_remote_approval_docs_cover_signed_origin_and_counters() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cases: &[(&str, &str, &[&str])] = &[
-        (
-            "crates/stellar-agent-approval-remote/src/lib.rs",
-            "",
-            &[
-                "policy credentials",
-                "counter",
-                "commit",
-                "reload",
-                "one entry",
-            ],
-        ),
-        (
-            "crates/stellar-agent-approval-remote/src/tls.rs",
-            "",
-            &[
-                "configured paths",
-                "SPKI",
-                "fingerprint",
-                "public CA",
-                "private CA",
-                "reload",
-                "proxies",
-            ],
-        ),
-        (
-            "crates/stellar-agent-core/src/approval/presence.rs",
-            "",
-            &["Localhost", "strict increase", "commit"],
-        ),
-        (
-            "docs/remote-approval.md",
-            "## Trust model",
-            &[
-                "approval.mainnet_remote_unsupported",
-                "version 5",
-                "version 2",
-            ],
-        ),
-        (
-            "docs/remote-approval.md",
-            "### The `[remote_approval]` profile block",
-            &[
-                "cert_path",
-                "key_path",
-                "absolute",
-                "working directory",
-                "incomplete",
-            ],
-        ),
-        (
-            "docs/remote-approval.md",
-            "## Signed-origin protected consent",
-            &[
-                "SPKI",
-                "actual stored requirements",
-                "before binding",
-                "canonical profile",
-                "redacted HTTP 404",
-                "CLI serving, credential enrollment and installation provisioning work in both builds",
-                "fingerprint",
-                "allowlist",
-                "zero",
-                "commit",
-                "public-CA",
-                "private CA",
-                "proxies",
-                "restart",
-                "reload",
-                "approve.remote_tls_unavailable",
-                "approval.cert_pin_mismatch",
-                "approval.origin_profile_mismatch",
-                "--confirm-remote-exposure",
-                "--no-open",
-                "stderr",
-                "token",
-                "interruption",
-                "approval.listener_busy",
-            ],
-        ),
-        (
-            "docs/remote-approval.md",
-            "## Starting the standard-testnet listener",
-            &["absent", "provisions"],
-        ),
-        (
-            "docs/profiles.md",
-            "#### Approval origin configuration",
-            &[
-                "cert_path",
-                "key_path",
-                "absolute",
-                "working directory",
-                "SPKI",
-                "allowlist",
-                "zero",
-                "commit",
-                "restart",
-                "local-only",
-            ],
-        ),
-        (
-            "docs/profiles.md",
-            "#### Approval credentials",
-            &["HTTPS", "display"],
-        ),
-        (
-            "docs/profiles.md",
-            "### Policy and setup diagnostics",
-            &[
-                "approve.remote_tls_unavailable",
-                "approval.cert_pin_mismatch",
-                "approval.origin_profile_mismatch",
-                "approval.listener_busy",
-            ],
-        ),
-        (
-            "docs/cli-reference/index.md",
-            "## Mainnet write behavior",
-            &["HTTPS", "display"],
-        ),
-        (
-            "docs/cli-reference/profile-and-governance.md",
-            "## `approve`",
-            &["signed approval origin"],
-        ),
-        (
-            "docs/cli-reference/profile-and-governance.md",
-            "### `approve --id <NONCE> --profile <name>`",
-            &["stderr"],
-        ),
-        (
-            "docs/cli-reference/profile-and-governance.md",
-            "### `approve serve --remote`",
-            &[
-                "approval.mainnet_remote_unsupported",
-                "cert_path",
-                "key_path",
-                "working directory",
-                "counters",
-                "restart",
-                "--confirm-remote-exposure",
-                "--no-open",
-                "stderr",
-                "interruption",
-                "approval.listener_busy",
-            ],
-        ),
-        (
-            "docs/concepts.md",
-            "### The attestation",
-            &[
-                "version 2",
-                "counters",
-                "zero",
-                "commit",
-                "HTTPS",
-                "display",
-                "verification ceremony succeeded",
-                "The browser displays the transaction",
-                "need not display",
-                "without enforcing",
-                "zero may follow zero",
-                "`--open-by-operator`",
-            ],
-        ),
-        (
-            "docs/getting-started.md",
-            "## Mainnet configurations and scope",
-            &["HTTPS", "display"],
-        ),
-        (
-            "docs/mcp.md",
-            "### Classic mainnet authorization",
-            &["signed approval origin"],
-        ),
-        (
-            "docs/mcp.md",
-            "#### Mainnet x402 calls",
-            &["HTTPS", "local inbox"],
-        ),
-        (
-            "docs/maintainers/security-internals.md",
-            "#### Mainnet presence consent",
-            &[
-                "SPKI",
-                "forwarded",
-                "counters",
-                "webauthn_assertion_invalid",
-                "approval.presence_invalid",
-                "restart",
-                "HTTPS",
-                "display",
-                "`cert_spki_sha256`",
-                "policy's pin and digest",
-                "holding the attestation HMAC key",
-                "misleading local page remains a risk",
-                "exposes that seed",
-                "operator read or understood",
-                "does not certify authenticator hardware",
-                "A compromised authenticator or browser",
-                "clone detection",
-                "Without a signed approval origin",
-                "Headless consent",
-                "using an owner-pinned credential",
-                "without opening a browser or requiring a display",
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/SKILL.md",
-            "",
-            &["signed-origin HTTPS"],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/approvals-and-audit.md",
-            "### Classic mainnet confirmation",
-            &["HTTPS", "display"],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/profiles-and-keys.md",
-            "#### Approval origin configuration",
-            &[
-                "cert_path",
-                "key_path",
-                "absolute",
-                "working directory",
-                "SPKI",
-                "allowlist",
-                "zero",
-                "commit",
-                "restart",
-                "local-only",
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/profiles-and-keys.md",
-            "#### Approval credentials",
-            &["HTTPS", "display"],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/cli-reference.md",
-            "### Mainnet write behavior",
-            &["HTTPS", "display"],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/cli-reference.md",
-            "### `approve serve --remote`",
-            &[
-                "approval.mainnet_remote_unsupported",
-                "cert_path",
-                "key_path",
-                "working directory",
-                "counters",
-                "restart",
-                "--confirm-remote-exposure",
-                "--no-open",
-                "stderr",
-                "interruption",
-                "approval.listener_busy",
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/protocols.md",
-            "### `stellar_x402_create_payment`",
-            &["HTTPS"],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/troubleshooting.md",
-            "### Policy and setup diagnostics",
-            &[
-                "approve.remote_tls_unavailable",
-                "approval.cert_pin_mismatch",
-                "approval.origin_profile_mismatch",
-                "approval.listener_busy",
-            ],
-        ),
-        (
-            "crates/stellar-agent-approval-remote/README.md",
-            "",
-            &[
-                "policy credentials",
-                "counter",
-                "commit",
-                "cert_path",
-                "key_path",
-                "SPKI",
-                "fingerprint",
-                "public CA",
-                "private CA",
-                "restart",
-                "proxies",
-                "--no-open",
-                "token",
-                "one entry",
-                "approval.listener_busy",
-            ],
-        ),
-    ];
-    for (path, heading, tokens) in cases {
-        let text = std::fs::read_to_string(root.join(path)).unwrap();
-        let section = if heading.is_empty() {
-            if path.ends_with(".rs") {
-                text.lines()
-                    .take_while(|line| line.starts_with("//!") || line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                text.clone()
-            }
-        } else {
-            let (_, tail) = text
-                .split_once(heading)
-                .unwrap_or_else(|| panic!("{path}: missing section {heading}"));
-            tail.lines()
-                .skip(1)
-                .take_while(|line| !line.starts_with('#'))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        .to_ascii_lowercase();
-        for token in *tokens {
-            assert!(
-                section.contains(&token.to_ascii_lowercase()),
-                "{path}: {heading}: missing {token}"
-            );
-        }
-        assert!(
-            !text.contains("no listener in this release serves"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("They grant no runtime remote approval support"),
-            "{path}"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3190,9 +2904,25 @@ async fn assert_busy(response: Response, route: &str) {
     assert!(!response.headers().contains_key("set-cookie"), "{route}");
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"error": "store_busy", "retriable": true}),
+        json!({
+            "error": "store_busy",
+            "message": stellar_agent_approval_ui::STORE_BUSY_MESSAGE,
+            "retriable": true,
+        }),
         "{route}"
     );
+}
+
+/// Asserts the busy answer of the session read `path` of the entry `nonce`: the
+/// busy page for a page, and the retriable busy body for data and scripts.
+async fn assert_busy_read(response: Response, path: &str, nonce: &str) {
+    if path == "/inbox" || path.ends_with(nonce) {
+        let (status, headers) = (response.status(), response.headers().clone());
+        let html = response.text().await.unwrap();
+        assert_busy_page(status, &headers, &html, TRUST_LINE_SELF_HOSTED, nonce);
+    } else {
+        assert_busy(response, path).await;
+    }
 }
 
 /// The exclusive policy-state guard of the fixture's window-state entry,
@@ -3225,11 +2955,12 @@ fn session_paths(nonce: &str) -> [String; 9] {
 }
 
 /// While a policy-state writer holds the lock, every route that loads the
-/// policy answers the retriable busy body: login challenge and assertion,
-/// session reads and assets, and consent mutations. No counter, session or
-/// approval changes. After the release, the session reads answer again with
-/// the same cookie. The consent challenge, the consent assertion and the
-/// login assertion then succeed with their same bodies.
+/// policy answers busy: a page load with the busy page, and the login
+/// challenge and assertion, the other session reads, the assets and the consent
+/// mutations with the retriable busy body. No counter, session or approval
+/// changes. After the release, the session reads answer again with the same
+/// cookie. The consent challenge, the consent assertion and the login assertion
+/// then succeed with their same bodies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn signed_origin_routes_answer_busy_beside_a_policy_writer() {
@@ -3278,7 +3009,8 @@ async fn signed_origin_routes_answer_busy_beside_a_policy_writer() {
         )
         .await;
         for path in session_paths(&nonce) {
-            assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+            let response = browser.request("GET", &path).send().await.unwrap();
+            assert_busy_read(response, &path, &nonce).await;
         }
         assert_busy(
             browser
@@ -3506,7 +3238,8 @@ async fn a_rolled_back_policy_answers_busy_then_drops_the_session() {
 
     let writer = policy_writer(&f);
     for path in session_paths(&nonce) {
-        assert_busy(browser.request("GET", &path).send().await.unwrap(), &path).await;
+        let response = browser.request("GET", &path).send().await.unwrap();
+        assert_busy_read(response, &path, &nonce).await;
     }
     assert!(has_session(&handle));
     drop(writer);

@@ -1,110 +1,44 @@
-//! `stellar_sep53_verify_message` MCP tool — SEP-53 message verification.
+//! `stellar_sep53_verify_message` MCP tool: verifies a SEP-53 message signature.
 //!
-//! Verifies a SEP-53 message signature by recomputing
-//! `SHA-256("Stellar Signed Message:\n" ‖ message)` and ed25519-verifying
-//! against the supplied public key and base64 signature.
-//!
-//! Per `sep-0053.md` lines :106-115.
-//!
-//! This is a pure verification tool: it does NOT access the keyring, sign
-//! anything, or interact with the Stellar network.
+//! The tool reads no signing key and sends no request.
 
 use base64::Engine as _;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep53_verify_message` MCP tool.
-///
-/// # Schema
-///
-/// - `message` — the original message, same encoding as when it was signed.
-/// - `message_encoding` — optional; `"utf8"` (default) or `"base64"`. Must
-///   match what was used during signing.
-/// - `signature` — base64-standard-encoded 64-byte ed25519 signature.
-/// - `public_key` — G-strkey of the signer to verify against.
-/// - `chain_id`: CAIP-2 chain identifier. `chain_id` is required and must match
-///   the profile. Verification itself does not depend on the chain.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep53VerifyMessageArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Required for dispatch-gate compatibility even though SEP-53 message
-    /// verification is chain-agnostic.
-    pub chain_id: String,
+struct Sep53VerifyMessageArgs {
+    #[doc = help::chain_id!()]
+    chain_id: String,
 
-    /// The original message in the same encoding used when signing.
-    pub message: String,
+    /// The message exactly as it was signed, in the form that `message_encoding` names.
+    message: String,
 
-    /// Message encoding: `"utf8"` (default) or `"base64"`.
-    ///
-    /// Must match the encoding used when calling `stellar_sep53_sign_message`.
+    #[doc = help::message_encoding!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_encoding: Option<String>,
+    message_encoding: Option<String>,
 
-    /// Standard base64-encoded 64-byte ed25519 signature to verify.
-    pub signature: String,
+    /// The signature: 64 bytes as base64.
+    signature: String,
 
-    /// G-strkey of the public key to verify the signature against.
-    pub public_key: String,
+    /// G address of the account that is said to have signed.
+    public_key: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies a SEP-53 message signature.
+/// Router of the `stellar_sep53_verify_message` tool.
 ///
-/// Implements `stellar_sep53_verify_message`. Pure verification — no keyring
-/// access, no network calls, no state mutation.
-///
-/// Recomputes `SHA-256("Stellar Signed Message:\n" ‖ message_bytes)` and
-/// ed25519-verifies the 64-byte signature against the supplied G-strkey.
-///
-/// Returns:
-/// - `{ "valid": true }` on successful verification.
-/// - An error envelope on failure (invalid key, invalid signature bytes,
-///   wrong key/message, or oversized message).
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = true` — pure verification; no keyring access or state change.
-/// - `destructiveHint = false` — does not modify any state.
-///
-/// # SEP-53 reference
-///
-/// `sep-0053.md` lines :106-115.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile (dispatch-gate check).
-/// - `public_key` is not a valid G-strkey.
-/// - `signature` is not valid base64 or not exactly 64 bytes.
-/// - The message is too large.
-/// - Signature verification fails.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "message": "Hello, World!",
-///   "signature": "fO5dbYhXUhBM...",
-///   "public_key": "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L"
-/// }
-/// ```
+/// The answer is `{ "valid": true }` or a tool error. A signature that does not
+/// verify is an error too, so `valid` is never `false`.
 #[mcp_tool_router]
 #[tool_router(router = sep53_verify_message_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -116,10 +50,9 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep53_verify_message",
-        description = "Verify a SEP-53 message signature (SHA-256('Stellar Signed Message:\\n' + message) → ed25519 verify). \
-                       Inputs: message, signature (base64), public_key (G-strkey), chain_id, message_encoding ('utf8'|'base64'). \
-                       Returns { valid: true } on success or an error envelope on failure. \
-                       read_only_hint=true; destructive_hint=false (pure verification, no keyring access).",
+        description = "Check whether an account signed a message (SEP-53). valid true: it did. \
+            sep53.verify_failed: it did not, or the message was changed; do not trust it. A valid \
+            signature proves who signed, not that the content is true.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep53_verify_message(
@@ -132,7 +65,7 @@ impl WalletServer {
             "message_encoding": args.message_encoding.as_deref().unwrap_or("utf8"),
             "public_key_len": args.public_key.len(),
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep53_verify_message", &args_value, &args.chain_id)
             .await
@@ -140,34 +73,16 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Decode the message bytes (same logic as sign tool). Every failure
-        // below is a business refusal on caller-supplied input, not a
-        // JSON-RPC protocol fault, so it surfaces via the documented result
-        // envelope with a `sep53.*` wire code.
-        let encoding = args.message_encoding.as_deref().unwrap_or("utf8");
-        let message_bytes: Vec<u8> = match encoding {
-            "base64" => match base64::engine::general_purpose::STANDARD.decode(&args.message) {
-                Ok(bytes) => bytes,
-                // The decoder's error quotes an offending byte of the
-                // message, so the refusal names the field and the form only.
-                Err(_) => {
-                    return Ok(crate::tools::common::business_error_result(
-                        "sep53.invalid_message_base64",
-                        "message must be standard padded base64 when message_encoding is \
-                         'base64'",
-                    ));
-                }
-            },
-            "utf8" => args.message.as_bytes().to_vec(),
-            _ => {
-                return Ok(crate::tools::common::business_error_result(
-                    "sep53.invalid_encoding",
-                    "message_encoding must be 'utf8' or 'base64'",
-                ));
-            }
+        // Every failure below is about caller input, so it is a tool error with
+        // a `sep53.*` code.
+        let message_bytes = match crate::tools::sep53_sign_message::decode_sep53_message(
+            &args.message,
+            args.message_encoding.as_deref().unwrap_or("utf8"),
+        ) {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(refusal),
         };
 
-        // Parse the G-strkey public key.
         let public_key = match stellar_strkey::ed25519::PublicKey::from_string(&args.public_key) {
             Ok(pk) => pk,
             Err(e) => {
@@ -178,7 +93,6 @@ impl WalletServer {
             }
         };
 
-        // Decode the base64 signature.
         let sig_bytes = match base64::engine::general_purpose::STANDARD.decode(&args.signature) {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -189,7 +103,6 @@ impl WalletServer {
             }
         };
 
-        // Validate the signature is exactly 64 bytes.
         let sig_arr: [u8; 64] = match sig_bytes.try_into() {
             Ok(arr) => arr,
             Err(_) => {
@@ -200,14 +113,13 @@ impl WalletServer {
             }
         };
 
-        // Perform SEP-53 verification.
         match stellar_agent_sep53::verify_message(&message_bytes, &sig_arr, &public_key) {
             Ok(()) => {
                 let envelope = stellar_agent_core::envelope::Envelope::ok(json!({ "valid": true }));
                 let json_str = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
             }
             Err(err) => Ok(crate::tools::common::business_error_result(
                 "sep53.verify_failed",
@@ -217,11 +129,7 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 impl WalletServer {
     /// Calls `stellar_sep53_verify_message` with the given args, bypassing the
     /// rmcp transport.
@@ -238,9 +146,8 @@ impl WalletServer {
     ///
     /// # Feature gate
     ///
-    /// Gated on the `test-helpers` feature or `#[cfg(test)]`.
-    #[doc(hidden)]
-    pub async fn call_stellar_sep53_verify_message(
+    /// Available in unit tests.
+    async fn call_stellar_sep53_verify_message(
         &self,
         args: Sep53VerifyMessageArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -248,10 +155,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -31,12 +31,13 @@
 //!     via the ungated `resolve_action` path (structural invariant).
 //! 11. **mainnet_sign_payment_refuses_before_any_approval_is_queued**: on a
 //!     mainnet profile without complete signed setup the payment action answers
-//!     `network.mainnet_write_forbidden`, queues no approval, writes no grant,
+//!     the entry refusal of the build, queues no approval, writes no grant,
 //!     and sends no request. It runs on the Noop engine, an allow-all engine,
 //!     and a denying engine. The denying engine pins that the refusal precedes
 //!     the toolset's own dispatch gate.
 //! 12. **mainnet_rule_create_refuses_before_any_approval_is_queued**: the same
-//!     for the rule-create action over a pending rule proposal.
+//!     for the rule-create action over a pending rule proposal, which every
+//!     build answers with `network.mainnet_write_forbidden`.
 //! 13. **mainnet_read_only_toolset_action_is_refused_under_the_default_engine**:
 //!     the dispatcher refuses the read-only action with `policy.engine_required`
 //!     on mainnet and sends no request.
@@ -272,14 +273,18 @@ async fn mainnet_sign_payment_refuses_at_entry() {
     for action in ["stellar_pay", "stellar_pay_commit"] {
         let mut args = payment_invoke(action, DEST_G, 10);
         args.chain_id = Some("stellar:mainnet".into());
-        assert_mainnet_write_forbidden(&server.call_stellar_toolset_invoke(args).await.unwrap());
+        let result = server.call_stellar_toolset_invoke(args).await.unwrap();
+        assert_eq!(
+            crate::common::assert_business_envelope(&result).0,
+            crate::common::UNADMITTED_MAINNET_CODE
+        );
     }
     assert_eq!(
         count_pending_approvals(approval.path(), TEST_PROFILE_NAME),
         0
     );
 }
-fn single_rule_engine(
+pub(crate) fn single_rule_engine(
     profile: &str,
     tool: &str,
     criteria: Vec<Box<dyn stellar_agent_core::policy::v1::criteria::Criterion>>,
@@ -676,6 +681,32 @@ fn granted_payment_server(approval_dir: &std::path::Path) -> (WalletServer, Temp
     );
     let server = build_allow_server(approval_dir, &grant_file, toolsets_dir.path());
     (server, toolsets_dir)
+}
+
+/// Without the attestation key no grant of a toolset verifies. The refusal
+/// names the key, and no `approval_nonce`, which a grant does not take.
+#[tokio::test]
+#[serial]
+async fn a_toolset_payment_without_the_attestation_key_names_no_argument() {
+    let _root = crate::common::isolated_data_root();
+    let approval_dir = TempDir::new().unwrap();
+    let (server, _toolsets) = granted_payment_server(approval_dir.path());
+    let key = testnet_profile().attestation_key_id;
+    keyring_core::Entry::new(&key.service, &key.account)
+        .unwrap()
+        .delete_credential()
+        .unwrap();
+    let mut invoke = payment_invoke("stellar_pay_commit", DEST_G, 1);
+    invoke.args["envelope_xdr"] = payment_envelope_xdr(SOURCE_G, DEST_G, 1).into();
+    let result = server.call_stellar_toolset_invoke(invoke).await.unwrap();
+    let (code, message, _) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "policy.approval_required");
+    assert!(message.contains("attestation key"), "{message}");
+    assert!(!message.contains("approval_nonce"), "{message}");
+    assert_eq!(
+        count_pending_approvals(approval_dir.path(), TEST_PROFILE_NAME),
+        0
+    );
 }
 
 /// A profile without a verified policy queues policy-required payment consent
@@ -1151,7 +1182,6 @@ async fn assert_approved_submission_audit(
     key: &[u8; 32],
     unlisted_budget: bool,
 ) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::attestation::{compute_attestation_v4, envelope_sha256};
     use stellar_agent_test_support::xdr_fixtures::{
         account_entry_xdr_with_seq, account_ledger_key_xdr,
@@ -1221,6 +1251,7 @@ async fn assert_approved_submission_audit(
     // This approval belongs to the audit profile and its current installation.
     stellar_agent_toolsets_runtime::record_first_invoke_grant(
         name,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_NAME,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "1.0.0",
@@ -1290,7 +1321,7 @@ async fn assert_approved_submission_audit(
             crate::common::assert_business_envelope(&queued).0,
             "policy.approval_required"
         );
-        let (approval_nonce, attestation) = {
+        let approval_nonce = {
             let mut store =
                 PendingApprovalStore::open(approval_dir.join(format!("{name}.toml"))).unwrap();
             let pending = store.snapshot(now_unix_ms().unwrap());
@@ -1316,15 +1347,13 @@ async fn assert_approved_submission_audit(
                     stellar_agent_core::approval::AttestedApprover::Local,
                 )
                 .unwrap();
-            (nonce, URL_SAFE_NO_PAD.encode(blob))
+            nonce
         };
         payload["approval_nonce"] = serde_json::json!(&approval_nonce);
-        payload["approval_attestation"] = serde_json::json!(attestation);
         Some(approval_nonce)
     } else {
         assert_eq!(count_pending_approvals(approval_dir, name), 0);
         payload["approval_nonce"] = "invented-nonce".into();
-        payload["approval_attestation"] = "forged".into();
         None
     };
     let submitted = server
@@ -1412,6 +1441,7 @@ fn insert_valid_grant(
     let process_uid = process_uid_for_attestation().expect("process uid");
     let now_ms = now_unix_ms().expect("now_unix_ms");
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         toolset_name.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),
@@ -1776,6 +1806,7 @@ async fn without_sign_payment_capability_refused() {
     let result = server.call_stellar_toolset_invoke(args).await;
     assert!(result.is_err(), "must fail: toolset has no sign-payment");
     let err = result.unwrap_err();
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     let msg = error_message(&err);
     // Must fail with capability-not-declared, not get through to the gated path.
     assert!(
@@ -1849,8 +1880,8 @@ async fn grant_store_empty_after_synthetic_install() {
 // Test 1: first invoke (no grant) → FirstInvokeApprovalRequired + nonce
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// First invoke with no current grant returns `toolset.first_invoke_approval_required`
-/// and includes `approval_nonce` in the error payload.
+/// First invoke with no current grant returns `toolset.first_invoke_approval_required`,
+/// queues the approval that `approval_nonce` names, and tells who approves it and how.
 #[tokio::test]
 #[serial]
 async fn first_invoke_returns_approval_required() {
@@ -1882,32 +1913,16 @@ async fn first_invoke_returns_approval_required() {
         }),
     };
 
-    let result = server.call_stellar_toolset_invoke(args).await;
-    assert!(result.is_err(), "first invoke must fail with gate fired");
-    let err = result.unwrap_err();
-    let msg = error_message(&err);
-
-    assert!(
-        msg.contains("first_invoke_approval_required"),
-        "expected first_invoke_approval_required; got: {msg}"
-    );
-
-    // The payload must include approval_nonce.
+    let err = server.call_stellar_toolset_invoke(args).await.unwrap_err();
+    assert_first_invoke_queued(&err, approval_dir.path());
     let payload = error_payload(&err);
-    let nonce = payload
-        .get("approval_nonce")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert!(
-        !nonce.is_empty(),
-        "approval_nonce must be present in error payload"
-    );
-
-    // A ToolsetFirstInvokeGate pending approval was queued.
-    let pending_count = count_pending_approvals(approval_dir.path(), TEST_PROFILE_NAME);
+    let nonce = payload["approval_nonce"].as_str().unwrap();
     assert_eq!(
-        pending_count, 1,
-        "exactly one ToolsetFirstInvokeGate pending approval must have been queued"
+        payload["message"],
+        format!(
+            "toolset.first_invoke_approval_required: the owner runs `stellar-agent approve --id \
+             {nonce} --profile {TEST_PROFILE_NAME}`, then re-invoke"
+        )
     );
 }
 
@@ -2335,8 +2350,7 @@ async fn forged_grant_does_not_suppress_the_first_invoke_gate() {
             "asset": "native",
             "amount": "1 XLM",
             "chain_id": "stellar:testnet",
-            "approval_nonce": "invented-nonce",
-            "approval_attestation": "aGVsbG8gd29ybGQ"
+            "approval_nonce": "invented-nonce"
         }),
     };
 
@@ -2818,15 +2832,6 @@ fn build_mainnet_server(
     server
 }
 
-/// Asserts the canonical mainnet refusal envelope.
-fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResult) {
-    let (code, _message, _text) = crate::common::assert_business_envelope(result);
-    assert_eq!(
-        code, "network.mainnet_write_forbidden",
-        "a mainnet signing action must answer the canonical refusal code"
-    );
-}
-
 /// Asserts the mock endpoint received no request.
 async fn assert_no_requests(rpc: &wiremock::MockServer) {
     let received = rpc
@@ -2841,7 +2846,7 @@ async fn assert_no_requests(rpc: &wiremock::MockServer) {
 }
 
 /// The sign-payment action on a mainnet context, with no grant installed,
-/// answers `network.mainnet_write_forbidden` before the first-invoke gate. No
+/// answers the entry refusal of the build before the first-invoke gate. No
 /// first-invoke approval and no payment approval is queued, no grant is
 /// written, and no request is sent. The verdict of the policy engine does not
 /// matter, so the case runs on the Noop engine, an allow-all engine, and a
@@ -2904,7 +2909,10 @@ async fn mainnet_sign_payment_case(engine: CaseEngine) {
         .call_stellar_toolset_invoke(args)
         .await
         .expect("the mainnet refusal is a business envelope");
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::common::assert_business_envelope(&result).0,
+        crate::common::UNADMITTED_MAINNET_CODE
+    );
     assert_eq!(
         count_pending_approvals(approval_dir.path(), &server.profile_name_for_approval()),
         0,
@@ -2985,7 +2993,10 @@ async fn mainnet_rule_create_case(engine: CaseEngine) {
         .call_stellar_toolset_invoke(args)
         .await
         .expect("the mainnet refusal is a business envelope");
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::common::assert_business_envelope(&result).0,
+        "network.mainnet_write_forbidden"
+    );
     assert_eq!(
         std::fs::read(&store_path).expect("read approval store"),
         store_before,

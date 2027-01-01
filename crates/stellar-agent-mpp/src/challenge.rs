@@ -1,4 +1,4 @@
-//! Bounded challenge parsing, selection, and Stellar charge validation.
+//! Reads payment challenges and selects the one to pay.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -11,7 +11,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     CHARGE_INTENT, STELLAR_METHOD, TESTNET_NETWORK,
-    context::{HttpRequestContext, McpRequestContext, RequestContext},
+    context::{HttpRequestContext, McpRequestContext, RequestContext, is_token_byte},
     error::{MppError, MppErrorCode},
     json::{canonical_json, parse_strict_json},
     limits::{
@@ -20,44 +20,44 @@ use crate::{
     },
 };
 
-/// Transport-tagged MPP challenge input.
+/// An MPP payment demand and the request that it is for.
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ChallengeInput {
-    /// One or more raw `WWW-Authenticate` field values and their HTTP context.
+    /// A server demands the payment with HTTP 402.
     Http {
-        /// Raw header field values. Each must be bounded and independently valid.
+        /// Every `WWW-Authenticate` value of the 402 answer, unchanged.
         www_authenticate: Vec<String>,
-        /// Optional challenge identifier used to resolve multiple supported options.
+        /// `id` of the challenge to pay. Needed only when several fit.
         selected_challenge_id: Option<String>,
-        /// Request context the challenge authorizes.
+        /// The HTTP request that the payment is for.
         context: HttpRequestContext,
     },
-    /// Native JSON challenge objects and their MCP context.
+    /// An MCP server demands the payment.
     Mcp {
-        /// Native challenge objects from the payment-required error.
+        /// The challenge objects of the payment error, unchanged.
         challenges: Vec<Value>,
-        /// Optional challenge identifier used to resolve multiple supported options.
+        /// `id` of the challenge to pay. Needed only when several fit.
         selected_challenge_id: Option<String>,
-        /// Original MCP operation context.
+        /// The MCP request that the payment is for.
         context: McpRequestContext,
     },
 }
 
-/// Exact selected challenge representation used in credentials.
+/// The selected challenge as the credential returns it to the payee.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ChallengeEcho(Value);
 
 impl ChallengeEcho {
-    /// Returns the selected challenge object exactly as retained for its
-    /// transport credential.
+    /// Returns the challenge. An HTTP challenge is an object of its parameters, with
+    /// their names in lower case.
     #[must_use]
     pub const fn as_value(&self) -> &Value {
         &self.0
     }
 
-    /// Returns the selected challenge identifier.
+    /// Returns the identifier of the challenge.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.0.get("id").and_then(Value::as_str)
@@ -70,7 +70,7 @@ impl fmt::Debug for ChallengeEcho {
     }
 }
 
-/// Validated Stellar charge terms.
+/// The terms of a charge, checked by [`select_and_validate`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StellarChargeRequest {
     amount: i128,
@@ -82,82 +82,84 @@ pub struct StellarChargeRequest {
 }
 
 impl StellarChargeRequest {
-    /// Returns the positive amount in token base units.
+    /// Returns the positive amount in the smallest units of the token.
     #[must_use]
     pub const fn amount(&self) -> i128 {
         self.amount
     }
 
-    /// Returns the canonical decimal amount exactly as challenged.
+    /// Returns the amount as the challenge wrote it, without a leading zero.
     #[must_use]
     pub fn amount_decimal(&self) -> &str {
         &self.amount_decimal
     }
 
-    /// Returns the SEP-41 token contract C-strkey.
+    /// Returns the C-strkey of the token contract.
     #[must_use]
     pub fn currency(&self) -> &str {
         &self.currency
     }
 
-    /// Returns the recipient G- or C-strkey.
+    /// Returns the G- or C-strkey of the recipient.
     #[must_use]
     pub fn recipient(&self) -> &str {
         &self.recipient
     }
 
-    /// Returns the optional payment description.
+    /// Returns the payee's description of the payment.
     #[must_use]
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
-    /// Returns the optional merchant reconciliation identifier.
+    /// Returns the payee's own reference for the payment.
     #[must_use]
     pub fn external_id(&self) -> Option<&str> {
         self.external_id.as_deref()
     }
 }
 
-/// Fully selected, validated, and context-bound sponsored charge challenge.
+/// A challenge with the request that it belongs to, checked by
+/// [`select_and_validate`].
+///
+/// Deserializing one checks nothing. Do it only with data that the wallet has
+/// authenticated, and never with data from a payee or a host.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SelectedChallenge {
     echo: ChallengeEcho,
     request: StellarChargeRequest,
     context: RequestContext,
-    /// Expiry of this selection as a Unix timestamp. Admission sets it to the
-    /// challenge's own `expires`; a stored record keeps the value written with it.
-    /// The name is part of the stored authorization record.
+    /// Unix seconds. The name is part of the stored record.
     effective_expires_at: i64,
     challenge_digest: [u8; 32],
 }
 
 impl SelectedChallenge {
-    /// Returns the exact challenge echo.
+    /// Returns the challenge for the credential.
     #[must_use]
     pub const fn echo(&self) -> &ChallengeEcho {
         &self.echo
     }
 
-    /// Returns the validated payment terms.
+    /// Returns the checked terms.
     #[must_use]
     pub const fn request(&self) -> &StellarChargeRequest {
         &self.request
     }
 
-    /// Returns the normalized transport request context.
+    /// Returns the request that the challenge belongs to.
     #[must_use]
     pub const fn context(&self) -> &RequestContext {
         &self.context
     }
 
-    /// Returns the expiry of this selection as a Unix timestamp.
+    /// Returns the expiry of the challenge in Unix seconds.
     #[must_use]
     pub const fn effective_expires_at(&self) -> i64 {
         self.effective_expires_at
     }
 
-    /// Returns the SHA-256 digest of the exact selected challenge object.
+    /// Returns the SHA-256 of the challenge as the credential returns it.
     #[must_use]
     pub const fn challenge_digest(&self) -> &[u8; 32] {
         &self.challenge_digest
@@ -176,22 +178,29 @@ impl fmt::Debug for SelectedChallenge {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct RequestWire {
     amount: String,
     currency: String,
     recipient: String,
     description: Option<String>,
     external_id: Option<String>,
-    method_details: Option<MethodDetailsWire>,
+    method_details: MethodDetailsWire,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct MethodDetailsWire {
     network: String,
     fee_payer: Option<bool>,
     credential_types: Option<Vec<String>>,
+    /// A new number announces a breaking change of the method. Absent means 1.
+    #[serde(default = "first_version")]
+    version: Value,
+}
+
+fn first_version() -> Value {
+    Value::from(1_u64)
 }
 
 struct Candidate {
@@ -200,18 +209,28 @@ struct Candidate {
     context: RequestContext,
 }
 
-/// Parses all Payment challenges, selects exactly one supported Stellar charge,
-/// and validates its request and request-context binding.
+/// Selects the one supported Stellar charge and checks its terms.
 ///
-/// `now_unix` is injected so expiry tests and calling processes use one clock
-/// observation.
+/// Every challenge in the input must parse and carry a `request` within the
+/// limits, also one that is not selected. The terms, the other fields and the
+/// expiry are checked only for the selected one. If it carries a digest of the
+/// HTTP body, the request context must have the same digest.
+///
+/// `now_unix` is in seconds. Use the same clock reading for the whole prepare.
 ///
 /// # Errors
 ///
-/// Returns a stable `mpp.*` error for malformed, unsupported, ambiguous,
-/// expired, or context-mismatched input. A challenge without an `expires`
-/// member and a challenge expiring more than
-/// [`MAX_CHALLENGE_LIFETIME_SECS`] ahead of `now_unix` are refused as invalid.
+/// - `mpp.challenge_invalid` for a malformed challenge or context encoding, an
+///   unknown selected identifier, or an expiry that is missing or more than
+///   [`MAX_CHALLENGE_LIFETIME_SECS`] ahead
+/// - `mpp.input_too_large` when a limit is exceeded
+/// - `mpp.challenge_mismatch` for an invalid context or another body digest
+/// - `mpp.challenge_ambiguous` when more than one supported charge is left
+/// - `mpp.unsupported_method`, `mpp.unsupported_intent` or
+///   `mpp.unsupported_mode` when the wallet cannot pay the charge
+/// - `mpp.network_forbidden` for a network other than testnet
+/// - `mpp.challenge_expired` when less than [`MIN_CHALLENGE_LIFETIME_SECS`]
+///   remain
 pub fn select_and_validate(
     input: &ChallengeInput,
     now_unix: i64,
@@ -242,8 +261,7 @@ pub fn select_and_validate(
     };
     validate_selected_id(selected_id)?;
 
-    // Retained pre-filter so an empty selection can be classified with the
-    // same precision on both transports.
+    // Kept to say why nothing matched.
     let echoes: Vec<Value> = candidates
         .iter()
         .map(|candidate| candidate.echo.0.clone())
@@ -284,6 +302,15 @@ pub fn select_and_validate(
 fn validate_candidate(candidate: Candidate, now_unix: i64) -> Result<SelectedChallenge, MppError> {
     let object = candidate.echo.0.as_object().ok_or_else(invalid_challenge)?;
     validate_required_challenge_fields(object)?;
+    // Serde also fills a struct from an array by position. This refuses an
+    // array as the request or as `methodDetails`.
+    if !candidate
+        .request_value
+        .get("methodDetails")
+        .is_some_and(Value::is_object)
+    {
+        return Err(invalid_challenge());
+    }
     let request: RequestWire =
         serde_json::from_value(candidate.request_value).map_err(|_error| {
             MppError::new(
@@ -294,7 +321,11 @@ fn validate_candidate(candidate: Candidate, now_unix: i64) -> Result<SelectedCha
     let terms = validate_request(request)?;
     validate_digest_binding(object, &candidate.context)?;
     let effective_expires_at = challenge_expiry(object, now_unix)?;
-    let challenge_digest = Sha256::digest(canonical_json(&candidate.echo.0)?).into();
+    // The digest covers the bytes that the credential carries. The canonical
+    // form writes numbers as doubles, so different challenges could share one
+    // digest.
+    let echo_bytes = serde_json::to_vec(&candidate.echo.0).map_err(|_error| invalid_challenge())?;
+    let challenge_digest = Sha256::digest(echo_bytes).into();
     Ok(SelectedChallenge {
         echo: candidate.echo,
         request: terms,
@@ -313,11 +344,13 @@ fn parse_http_candidates(
     let mut candidates = Vec::new();
     for field in fields {
         if field.len() > MAX_HEADER_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
-        total = total.checked_add(field.len()).ok_or_else(input_too_large)?;
+        total = total
+            .checked_add(field.len())
+            .ok_or_else(MppError::input_too_large)?;
         if total > MAX_CHALLENGE_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
         for params in parse_payment_header(field)? {
             let request_encoded = params.get("request").ok_or_else(invalid_challenge)?;
@@ -328,9 +361,10 @@ fn parse_http_candidates(
                 .decode(request_encoded)
                 .map_err(|_error| invalid_challenge())?;
             if request_bytes.len() > MAX_REQUEST_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             let request_value = parse_strict_json(&request_bytes)?;
+            // Only the canonical form is accepted, so that the text has one reading.
             if canonical_json(&request_value)? != request_bytes {
                 return Err(invalid_challenge());
             }
@@ -346,7 +380,7 @@ fn parse_http_candidates(
         }
     }
     if candidates.len() > MAX_CHALLENGES {
-        return Err(input_too_large());
+        return Err(MppError::input_too_large());
     }
     Ok(candidates)
 }
@@ -363,9 +397,9 @@ fn parse_mcp_candidates(
             let canonical = canonical_json(challenge)?;
             total = total
                 .checked_add(canonical.len())
-                .ok_or_else(input_too_large)?;
+                .ok_or_else(MppError::input_too_large)?;
             if total > MAX_CHALLENGE_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             let object = challenge.as_object().ok_or_else(invalid_challenge)?;
             let request_value = object
@@ -373,10 +407,9 @@ fn parse_mcp_candidates(
                 .filter(|value| value.is_object())
                 .cloned()
                 .ok_or_else(invalid_challenge)?;
-            // The native transport has no header-size ceiling, so the decoded
-            // request bound is enforced here directly.
+            // No header limit applies here.
             if canonical_json(&request_value)?.len() > MAX_REQUEST_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             Ok(Candidate {
                 echo: ChallengeEcho(challenge.clone()),
@@ -392,7 +425,7 @@ fn validate_challenge_count(count: usize) -> Result<(), MppError> {
         return Err(invalid_challenge());
     }
     if count > MAX_CHALLENGES {
-        return Err(input_too_large());
+        return Err(MppError::input_too_large());
     }
     Ok(())
 }
@@ -449,10 +482,8 @@ fn parse_token(bytes: &[u8], start: usize) -> Result<(String, usize), MppError> 
     token_run(bytes, start, MAX_FIELD_BYTES)
 }
 
-// Auth-param VALUES are structurally bounded by the header-field limit during
-// parsing; per-field semantic caps (short fields, long fields, the encoded
-// request) are enforced after selection so the `request` parameter can carry
-// its full encoded payload.
+/// Reads a value up to the header limit. The limit of each field applies after
+/// the selection, because `request` is longer than any other field.
 fn parse_value_token(bytes: &[u8], start: usize) -> Result<(String, usize), MppError> {
     token_run(bytes, start, MAX_HEADER_BYTES)
 }
@@ -478,9 +509,6 @@ fn parse_auth_value(bytes: &[u8], start: usize) -> Result<(String, usize), MppEr
     while let Some(&byte) = bytes.get(index) {
         match byte {
             b'"' => {
-                if value.len() > MAX_HEADER_BYTES {
-                    return Err(input_too_large());
-                }
                 let text = String::from_utf8(value).map_err(|_error| invalid_challenge())?;
                 return Ok((text, index + 1));
             }
@@ -516,27 +544,6 @@ const fn skip_ows(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
-const fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
 fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(), MppError> {
     for field in ["id", "realm", "method", "intent"] {
         let value = object
@@ -551,9 +558,8 @@ fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(),
     if let Some(value) = object.get("opaque") {
         validate_long_field(value.as_str().ok_or_else(invalid_challenge)?)?;
     }
-    // Unknown members are retained only for exact challenge echo; bound each
-    // one so the echo cannot smuggle oversized data past the named limits.
-    // `request` and `expires`/`digest` carry their own dedicated bounds.
+    // Unknown members return to the payee in the credential. The limit keeps
+    // them from making the stored record and the credential large.
     for (key, value) in object {
         if matches!(
             key.as_str(),
@@ -569,7 +575,7 @@ fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(),
             continue;
         }
         if canonical_json(value)?.len() > MAX_LONG_FIELD_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
     }
     Ok(())
@@ -589,7 +595,13 @@ fn validate_request(request: RequestWire) -> Result<StellarChargeRequest, MppErr
     ) {
         return Err(invalid_challenge());
     }
-    let details = request.method_details.ok_or_else(invalid_challenge)?;
+    let details = request.method_details;
+    if details.version.as_u64() != Some(1) {
+        return Err(MppError::new(
+            MppErrorCode::UnsupportedMode,
+            "unsupported Stellar charge version",
+        ));
+    }
     if details.network != TESTNET_NETWORK {
         return Err(MppError::new(
             MppErrorCode::NetworkForbidden,
@@ -635,13 +647,7 @@ fn parse_amount(value: &str) -> Result<i128, MppError> {
     {
         return Err(invalid_challenge());
     }
-    let amount = value
-        .parse::<i128>()
-        .map_err(|_error| invalid_challenge())?;
-    if amount <= 0 {
-        return Err(invalid_challenge());
-    }
-    Ok(amount)
+    value.parse::<i128>().map_err(|_error| invalid_challenge())
 }
 
 fn validate_digest_binding(
@@ -670,13 +676,12 @@ fn validate_digest_binding(
     }
 }
 
-/// Returns the challenge's own expiry after admitting it.
+/// Checks the expiry of a challenge and returns it in Unix seconds.
 ///
-/// The expiry belongs to the exact challenge behind the replay identity, so
-/// it is the same at every prepare of that challenge. Nothing defaults or
-/// clips it: an admitted challenge expires within
-/// [`MAX_CHALLENGE_LIFETIME_SECS`] of its prepare, which is the bound the
-/// store's replay horizon relies on after it loses a record.
+/// It is never defaulted or shortened, so every prepare of a challenge sees the
+/// same expiry. The replay protection after a lost record relies on the upper
+/// limit: a challenge from before the loss has expired when
+/// [`MAX_CHALLENGE_LIFETIME_SECS`] have passed.
 fn challenge_expiry(object: &Map<String, Value>, now_unix: i64) -> Result<i64, MppError> {
     let maximum = now_unix
         .checked_add(MAX_CHALLENGE_LIFETIME_SECS)
@@ -698,7 +703,10 @@ fn challenge_expiry(object: &Map<String, Value>, now_unix: i64) -> Result<i64, M
             "challenge expires more than six minutes ahead",
         ));
     }
-    if expiry.saturating_sub(now_unix) < MIN_CHALLENGE_LIFETIME_SECS {
+    let remaining = expiry
+        .checked_sub(now_unix)
+        .ok_or_else(MppError::state_unavailable)?;
+    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
         return Err(MppError::new(
             MppErrorCode::ChallengeExpired,
             "challenge is expired or too close to expiry",
@@ -754,8 +762,11 @@ fn validate_short_field(value: &str) -> Result<(), MppError> {
 }
 
 fn validate_long_field(value: &str) -> Result<(), MppError> {
-    if value.len() > MAX_LONG_FIELD_BYTES || value.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(input_too_large());
+    if value.len() > MAX_LONG_FIELD_BYTES {
+        return Err(MppError::input_too_large());
+    }
+    if value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(invalid_challenge());
     }
     Ok(())
 }
@@ -764,15 +775,8 @@ const fn invalid_challenge() -> MppError {
     MppError::new(MppErrorCode::ChallengeInvalid, "invalid payment challenge")
 }
 
-const fn input_too_large() -> MppError {
-    MppError::new(
-        MppErrorCode::InputTooLarge,
-        "MPP input exceeds a named limit",
-    )
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         clippy::needless_pass_by_value,
@@ -780,6 +784,8 @@ mod tests {
     )]
 
     use super::*;
+    use crate::{CredentialOutput, build_credential, credential::tests::decode_authorization};
+    use base64::engine::general_purpose::STANDARD;
     use proptest::prelude::*;
 
     const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
@@ -798,7 +804,7 @@ mod tests {
         .expect("valid context")
     }
 
-    fn request() -> Value {
+    pub(crate) fn request() -> Value {
         serde_json::json!({
             "amount": "10000000",
             "currency": CONTRACT,
@@ -810,9 +816,8 @@ mod tests {
         })
     }
 
-    fn http_input() -> ChallengeInput {
-        let encoded =
-            URL_SAFE_NO_PAD.encode(canonical_json(&request()).expect("canonical request"));
+    fn http_input(request: Value) -> ChallengeInput {
+        let encoded = URL_SAFE_NO_PAD.encode(canonical_json(&request).expect("canonical request"));
         ChallengeInput::Http {
             www_authenticate: vec![format!(
                 "Payment id=\"challenge-1\", realm=\"api.example.com\", method=\"stellar\", intent=\"charge\", request={encoded}, expires=\"{EXPIRES}\""
@@ -832,7 +837,7 @@ mod tests {
         .expect("valid context")
     }
 
-    fn mcp_challenge(request: Value) -> Value {
+    pub(crate) fn mcp_challenge(request: Value) -> Value {
         serde_json::json!({
             "id": "challenge-1",
             "realm": "server",
@@ -843,7 +848,10 @@ mod tests {
         })
     }
 
-    fn mcp_input(challenges: Vec<Value>, selected_challenge_id: Option<&str>) -> ChallengeInput {
+    pub(crate) fn mcp_input(
+        challenges: Vec<Value>,
+        selected_challenge_id: Option<&str>,
+    ) -> ChallengeInput {
         ChallengeInput::Mcp {
             challenges,
             selected_challenge_id: selected_challenge_id.map(str::to_owned),
@@ -853,7 +861,8 @@ mod tests {
 
     #[test]
     fn selects_valid_sponsored_http_charge() {
-        let selected = select_and_validate(&http_input(), 1_700_000_000).expect("valid challenge");
+        let selected =
+            select_and_validate(&http_input(request()), 1_700_000_000).expect("valid challenge");
         assert_eq!(selected.request().amount(), 10_000_000);
         assert_eq!(selected.echo().id(), Some("challenge-1"));
         assert_eq!(selected.effective_expires_at(), 1_700_000_300);
@@ -997,9 +1006,6 @@ mod tests {
             .remove("methodDetails");
         cases.push((value, "mpp.challenge_invalid"));
         let mut value = request();
-        value["unexpected"] = Value::Bool(true);
-        cases.push((value, "mpp.challenge_invalid"));
-        let mut value = request();
         value["methodDetails"]["network"] = Value::String("stellar:pubnet".to_owned());
         cases.push((value, "mpp.network_forbidden"));
         for fee_payer in [Value::Bool(false), Value::Null] {
@@ -1015,7 +1021,34 @@ mod tests {
         cases.push((value, "mpp.input_too_large"));
         let mut value = request();
         value["externalId"] = Value::String("bad\nreference".to_owned());
+        cases.push((value, "mpp.challenge_invalid"));
+        let mut value = request();
+        value["externalId"] = Value::String("\n".repeat(MAX_LONG_FIELD_BYTES + 1));
         cases.push((value, "mpp.input_too_large"));
+        for version in [
+            Value::Null,
+            serde_json::json!(2),
+            serde_json::json!(1.0),
+            serde_json::json!(1.5),
+            serde_json::json!("1"),
+        ] {
+            let mut value = request();
+            value["methodDetails"]["version"] = version;
+            cases.push((value, "mpp.unsupported_mode"));
+        }
+        let mut value = request();
+        value["methodDetails"]["version"] = serde_json::json!(2);
+        value["methodDetails"]["network"] = Value::String("stellar:pubnet".to_owned());
+        cases.push((value, "mpp.unsupported_mode"));
+        for details in [
+            Value::Null,
+            serde_json::json!(["stellar:testnet", true, null]),
+            serde_json::json!(["stellar:testnet", true, null, 1]),
+        ] {
+            let mut value = request();
+            value["methodDetails"] = details;
+            cases.push((value, "mpp.challenge_invalid"));
+        }
 
         for (request, expected) in cases {
             let error = select_and_validate(
@@ -1025,6 +1058,125 @@ mod tests {
             .expect_err("invalid request");
             assert_eq!(error.code(), expected);
         }
+
+        // Only HTTP can carry an array as the whole request.
+        let valid = request();
+        let array = serde_json::json!([
+            valid["amount"],
+            valid["currency"],
+            valid["recipient"],
+            null,
+            null,
+            valid["methodDetails"]
+        ]);
+        let error = select_and_validate(&http_input(array), 1_700_000_000).expect_err("array");
+        assert_eq!(error.code(), "mpp.challenge_invalid");
+    }
+
+    #[test]
+    fn unknown_request_fields_are_echoed_and_digested_over_both_transports() {
+        let extended = |reference: &str| {
+            let mut value = request();
+            value["unexpected"] = Value::Bool(true);
+            value["methodDetails"]["reference"] = Value::String(reference.to_owned());
+            value["methodDetails"]["issuedAt"] = Value::String("2023-11-14T22:13:20Z".to_owned());
+            value["methodDetails"]["version"] = serde_json::json!(1);
+            value
+        };
+        let http: fn(Value) -> ChallengeInput = http_input;
+        let mcp: fn(Value) -> ChallengeInput =
+            |request| mcp_input(vec![mcp_challenge(request)], None);
+        for input in [http, mcp] {
+            let select = |reference: &str| {
+                select_and_validate(&input(extended(reference)), 1_700_000_000)
+                    .expect("unknown fields are ignored")
+            };
+            let selected = select("order-1");
+            assert_eq!(selected.request().amount(), 10_000_000);
+            let xdr = STANDARD.encode([0_u8; 32]);
+            let output = build_credential(&selected, ACCOUNT, &xdr).expect("valid credential");
+            let (echoed, expected) = match (input(extended("order-1")), output) {
+                (
+                    ChallengeInput::Http {
+                        www_authenticate, ..
+                    },
+                    CredentialOutput::Http { authorization },
+                ) => {
+                    let token = www_authenticate[0]
+                        .split_once("request=")
+                        .and_then(|(_, rest)| rest.split_once(','))
+                        .expect("request parameter")
+                        .0;
+                    (
+                        decode_authorization(&authorization)["challenge"].take(),
+                        serde_json::json!({
+                            "id": "challenge-1",
+                            "realm": "api.example.com",
+                            "method": "stellar",
+                            "intent": "charge",
+                            "request": token,
+                            "expires": EXPIRES
+                        }),
+                    )
+                }
+                (ChallengeInput::Mcp { .. }, CredentialOutput::Mcp { mut credential }) => (
+                    credential["challenge"].take(),
+                    mcp_challenge(extended("order-1")),
+                ),
+                _ => unreachable!("the credential follows the transport"),
+            };
+            assert_eq!(echoed, expected);
+            assert_ne!(
+                selected.challenge_digest(),
+                select("order-2").challenge_digest()
+            );
+        }
+    }
+
+    #[test]
+    fn the_challenge_digest_follows_the_echo() {
+        let digest_of = |challenge: Value| {
+            *select_and_validate(&mcp_input(vec![challenge], None), 1_700_000_000)
+                .expect("valid challenge")
+                .challenge_digest()
+        };
+        let parsed = |text: String| serde_json::from_str::<Value>(&text).expect("challenge JSON");
+        let sha256 = |bytes: Vec<u8>| <[u8; 32]>::from(Sha256::digest(bytes));
+
+        let mut in_request = mcp_challenge(request());
+        in_request["request"]["extension"] = serde_json::json!(["NUMBER"]);
+        let mut outer = mcp_challenge(request());
+        outer["extension"] = Value::String("NUMBER".to_owned());
+        for template in [in_request, outer] {
+            let text = template.to_string();
+            let with = |number: &str| digest_of(parsed(text.replace("\"NUMBER\"", number)));
+            for (left, right) in [("9007199254740992", "9007199254740993"), ("1", "1.0")] {
+                assert_ne!(with(left), with(right), "{left} and {right} in {text}");
+            }
+        }
+
+        let challenge = mcp_challenge(request());
+        let reversed: Vec<String> = challenge
+            .as_object()
+            .expect("object")
+            .iter()
+            .rev()
+            .map(|(key, value)| format!("\"{key}\":{value}"))
+            .collect();
+        let reversed = parsed(format!("{{{}}}", reversed.join(",")));
+        assert_eq!(digest_of(reversed), digest_of(challenge.clone()));
+        // Older versions stored the digest of the canonical form.
+        assert_eq!(
+            digest_of(challenge.clone()),
+            sha256(canonical_json(&challenge).expect("canonical challenge"))
+        );
+
+        let mut fraction = challenge;
+        fraction["extension"] = serde_json::json!(1.0);
+        assert_eq!(
+            digest_of(fraction.clone()),
+            sha256(serde_json::to_vec(&fraction).expect("challenge bytes"))
+        );
     }
 
     #[test]
@@ -1052,7 +1204,8 @@ mod tests {
 
     #[test]
     fn enforces_digest_binding_for_http_and_mcp() {
-        let digest = "sha-256=YWJj";
+        let digest_of = |body: &[u8]| format!("sha-256={}", STANDARD.encode(Sha256::digest(body)));
+        let digest = &digest_of(b"body");
         let context = HttpRequestContext::new(
             "https://api.example.com",
             "POST",
@@ -1071,7 +1224,7 @@ mod tests {
         };
         assert!(select_and_validate(&http(digest), 1_700_000_000).is_ok());
         assert_eq!(
-            select_and_validate(&http("sha-256=eHl6"), 1_700_000_000)
+            select_and_validate(&http(&digest_of(b"another body")), 1_700_000_000)
                 .expect_err("mismatched digest")
                 .code(),
             "mpp.challenge_mismatch"
@@ -1183,6 +1336,16 @@ mod tests {
             select_and_validate(&mcp_input(vec![mcp_challenge(request())], None), i64::MAX)
                 .is_err()
         );
+        let before_epoch = Value::String("1960-01-01T00:00:00Z".to_owned());
+        assert_eq!(
+            select_and_validate(
+                &challenge_with_expiry(before_epoch),
+                i64::MAX - MAX_CHALLENGE_LIFETIME_SECS
+            )
+            .expect_err("the remaining time is out of range")
+            .code(),
+            "mpp.state_unavailable"
+        );
     }
 
     #[test]
@@ -1248,16 +1411,8 @@ mod tests {
         ] {
             assert!(parse_payment_header(header).is_err(), "accepted {header:?}");
         }
-        // A quoted value beyond the header ceiling fails structurally; an
-        // over-long but header-fitting `id` parses and is then rejected by the
-        // semantic short-field bound during selection.
-        assert!(
-            parse_payment_header(&format!(
-                "Payment id=\"{}\"",
-                "x".repeat(MAX_HEADER_BYTES + 1)
-            ))
-            .is_err()
-        );
+        // An over-long but header-fitting `id` parses and is then rejected by
+        // the semantic short-field bound during selection.
         let long_id = format!(
             "Payment id=\"{}\", realm=server, method=stellar, intent=charge, request=e30",
             "x".repeat(MAX_LONG_FIELD_BYTES + 1)
@@ -1280,15 +1435,20 @@ mod tests {
             "mpp.challenge_invalid"
         );
 
-        let mut input = http_input();
+        let mut input = http_input(request());
         let ChallengeInput::Http {
             www_authenticate, ..
         } = &mut input
         else {
             unreachable!()
         };
-        *www_authenticate = vec!["x".repeat(MAX_HEADER_BYTES + 1)];
-        assert!(select_and_validate(&input, 1_700_000_000).is_err());
+        www_authenticate[0].push_str(&" ".repeat(MAX_HEADER_BYTES));
+        assert_eq!(
+            select_and_validate(&input, 1_700_000_000)
+                .expect_err("HTTP header bound")
+                .code(),
+            "mpp.input_too_large"
+        );
     }
 
     #[test]
@@ -1304,6 +1464,17 @@ mod tests {
         assert!(select_and_validate(&input_for("!!!!".to_owned()), 1_700_000_000).is_err());
         let noncanonical = URL_SAFE_NO_PAD.encode(br#"{ "amount": 1 }"#);
         assert!(select_and_validate(&input_for(noncanonical), 1_700_000_000).is_err());
+        let mut versioned = request();
+        versioned["methodDetails"]["version"] = serde_json::json!(1);
+        let fraction = String::from_utf8(canonical_json(&versioned).expect("canonical request"))
+            .expect("UTF-8 request")
+            .replace("\"version\":1", "\"version\":1.0");
+        assert_eq!(
+            select_and_validate(&input_for(URL_SAFE_NO_PAD.encode(fraction)), 1_700_000_000)
+                .expect_err("noncanonical version")
+                .code(),
+            "mpp.challenge_invalid"
+        );
         let oversized = URL_SAFE_NO_PAD.encode(vec![b'x'; MAX_REQUEST_BYTES + 1]);
         assert_eq!(
             select_and_validate(&input_for(oversized), 1_700_000_000)
@@ -1342,8 +1513,8 @@ mod tests {
 
     #[test]
     fn http_request_param_carries_a_long_description_within_named_limits() {
-        // A validator-legal request (2 KiB description) encodes far beyond the
-        // former 512-byte token cap; it must parse and validate over HTTP.
+        // A request with the longest description encodes far beyond
+        // `MAX_FIELD_BYTES`, which does not apply to it over HTTP.
         let mut long_request = request();
         long_request["description"] = Value::String("d".repeat(MAX_LONG_FIELD_BYTES));
         let encoded =
@@ -1366,8 +1537,7 @@ mod tests {
     #[test]
     fn mcp_request_bound_bites_at_exactly_max_request_bytes() {
         // Build a request whose canonical form is exactly MAX_REQUEST_BYTES,
-        // using an unknown member so the size gate and the wire decode yield
-        // distinguishable codes.
+        // using an unknown member as filler.
         let request_of = |filler: usize| {
             let mut value = request();
             value["zzfiller"] = Value::String("x".repeat(filler));
@@ -1381,17 +1551,11 @@ mod tests {
             canonical_json(&at_limit).expect("canonical at-limit").len(),
             MAX_REQUEST_BYTES
         );
-        // At the bound: the size gate passes; the unknown member then fails
-        // wire decoding with the ordinary invalid code.
-        assert_eq!(
-            select_and_validate(
-                &mcp_input(vec![mcp_challenge(at_limit)], None),
-                1_700_000_000
-            )
-            .expect_err("unknown member")
-            .code(),
-            "mpp.challenge_invalid"
-        );
+        select_and_validate(
+            &mcp_input(vec![mcp_challenge(at_limit)], None),
+            1_700_000_000,
+        )
+        .expect("request at the bound");
         // One byte above: the size gate fires first.
         let over_limit = request_of(MAX_REQUEST_BYTES - base + 1);
         assert_eq!(

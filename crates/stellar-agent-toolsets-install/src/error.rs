@@ -1,437 +1,311 @@
-//! Closed-set typed error surface for toolset install and uninstall operations.
+//! Refusals of install, uninstall, record reading and locking.
 //!
-//! [`ToolsetInstallError`] is the single error type returned by all public
-//! functions in this crate.  Every variant carries enough context to act on
-//! the error, with all attacker-influenced strings (paths, I/O details)
-//! length-capped and sanitised at render time to prevent terminal-spoof and
-//! log-injection.
-//!
-//! ## Redaction discipline
-//!
-//! - Publisher public keys (G-strkeys) are redacted to first-5-last-5 in
-//!   `Display` output via [`stellar_agent_core::observability::redact::redact_strkey_first5_last5`].
-//! - Auditor public keys are redacted to first-5-last-5 (same rule).
-//! - I/O error details and paths run through
-//!   [`stellar_agent_toolsets::sanitise_display`] (length-cap 256 + control/ANSI
-//!   strip) before inclusion in `Display` output.
-//! - Attestation signature bytes NEVER appear in any error `Display` or `Debug`
-//!   output.
-//!
-//! ## Closed-set parity test
-//!
-//! `tests/error_parity.rs` locks the variant count so that an accidental
-//! deletion or addition is caught at CI time.
+//! No variant carries a key or a signature. Untrusted text is sanitized before
+//! it enters a variant, except in [`ToolsetInstallError::ToolsetFormat`], whose
+//! `Display` sanitizes it.
 
 use stellar_agent_toolsets::ToolsetFormatError;
 
-/// Typed closed-set error for toolset install and uninstall operations.
-///
-/// ## Variant overview
-///
-/// | Variant | Trigger |
-/// |---------|---------|
-/// | `Io` | OS-level I/O failure (file open, read, write, rename, remove). |
-/// | `PackageTooLarge` | Package bytes exceed [`crate::MAX_PACKAGE_BYTES`]. |
-/// | `HashMismatch` | SHA-256 of package bytes ≠ signed `shasum`. |
-/// | `SignatureInvalid` | ed25519 publisher signature fails `verify_strict`. |
-/// | `UntrustedPublisher` | Signer public key not in the publisher trust set. |
-/// | `TrustSetEmpty` | Trust-set file is absent or contains no entries (publisher or auditor). |
-/// | `TrustSetMalformed` | Trust-set file contains a malformed or duplicate entry. |
-/// | `InvalidVersion` | Version string fails SemVer parse or length cap. |
-/// | `InvalidShasum` | `signed_shasum` argument is not exactly 64 lowercase hex chars. |
-/// | `InvalidPackageName` | Package name fails the `[a-z0-9-]` validation rule. |
-/// | `ArchivePathTraversal` | Archive entry path escapes the package root. |
-/// | `ArchiveEntryNameInvalid` | Archive entry name contains NUL, control bytes, non-UTF-8, or non-ASCII. |
-/// | `ArchiveDisallowedEntryType` | Archive entry is a symlink, hardlink, device, FIFO, or other disallowed type. |
-/// | `ArchiveDuplicateEntry` | Two archive entries normalise to the same ASCII-lowercase key. |
-/// | `ArchiveTooManyEntries` | Archive entry count exceeds the cap. |
-/// | `ArchiveEntryTooLarge` | A single entry's decompressed size exceeds the per-entry cap. |
-/// | `ArchiveTooLarge` | Total decompressed output exceeds the cap. |
-/// | `ArchiveTrailingData` | Gzip stream contains trailing data after the first member (multi-member or garbage rejected). |
-/// | `ArchiveBadTopLevel` | Archive does not contain exactly one top-level directory named after the package. |
-/// | `ToolsetFormat` | `TOOLSET.md` parse/validation failed (wraps [`ToolsetFormatError`]). |
-/// | `IdentityMismatch` | Extracted `TOOLSET.md` `name` ≠ signed package `name`. Version is bound by signature. |
-/// | `AlreadyInstalled` | Toolset is already installed and `--force` was not supplied. |
-/// | `VersionDowngrade` | `--force` reinstall would downgrade the version; requires `--allow-downgrade`. |
-/// | `NotInstalled` | Uninstall requested for a toolset that is not installed. |
-/// | `PinRecordMalformed` | Stored pin record does not parse, names another package, or carries a malformed digest; or the uninstall path escapes the root or is a symlink. |
-/// | `PinRecordUnverifiable` | Stored pin record carries no valid tag under the installation's pin key. |
-/// | `PinKeyBusy` | Another install holds the installation pin-key lock. |
-/// | `Busy` | Another process holds the toolsets directory lock. |
-/// | `ToolsetsRootInvalid` | The toolsets root directory itself is a symlink leaf (install-time check). |
-/// | `AttestationRequired` | Toolset declares a key-touching capability but no attestation was supplied and `override_attestation` is `false`. |
-/// | `AttestationInvalid` | Attestation signature fails `verify_strict`, or `auditor_pubkey` is not a valid ed25519 point. |
-/// | `AuditorUntrusted` | Auditor public key is not in the auditor trust set. |
-/// | `AttestationFieldMismatch` | An attestation field (`package`/`version`/`shasum`/`capabilities`) does not match the verified install values. |
+use crate::AUDITOR_TRUST_SET_FILE_NAME;
+
+/// Maximum number of characters kept of an I/O error text.
+const MAX_IO_DETAIL_CHARS: usize = 256;
+
+/// The operator's way out of a pin record that cannot be trusted.
+pub const PIN_RECORD_REMEDY: &str = "uninstall the toolset and install it again, or \
+     install it with --force --allow-downgrade";
+
+/// A reason this crate refuses an operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ToolsetInstallError {
-    /// OS-level I/O error.
+    /// A file operation failed.
     ///
-    /// The `detail` string is sanitised (length-capped at 256 chars,
-    /// control/ANSI stripped) to prevent log-injection.
+    /// After a failed replacement, the text can be the only place that names where
+    /// the installed version is kept. Show it whole.
     #[error("i/o error: {detail}")]
     Io {
-        /// Sanitised I/O error detail (std::io::Error Display, capped + stripped).
+        /// What failed, sanitized.
         detail: String,
     },
 
-    /// Package bytes exceed the maximum allowed size.
-    ///
-    /// The size limit prevents OOM on untrusted sources; reading is aborted as
-    /// soon as the limit is reached.
+    /// The publisher must supply a real folder containing only `TOOLSET.md`.
+    #[error("invalid toolset source: {detail}")]
+    InvalidSource {
+        /// The problem with the folder, with any entry name sanitized.
+        detail: String,
+    },
+
+    /// The package exceeds the size limit.
     #[error("package too large: exceeds {cap} bytes")]
     PackageTooLarge {
-        /// Configured cap in bytes.
+        /// The limit in bytes.
         cap: usize,
     },
 
-    /// SHA-256 of the package bytes does not match the signed `shasum`.
-    ///
-    /// This indicates either data corruption or a tampered package.
+    /// The package bytes do not have the signed SHA-256.
     #[error("hash mismatch: package bytes do not match the signed shasum")]
     HashMismatch,
 
-    /// ed25519 signature failed `verify_strict`.
-    ///
-    /// The signature was well-formed but cryptographically invalid for the
-    /// signed payload and claimed publisher key.
+    /// The publisher key is not a valid ed25519 key, or the signature does not
+    /// verify under it.
     #[error("signature invalid: ed25519 verify_strict failed")]
     SignatureInvalid,
 
-    /// The signer public key is not present in the trust set.
-    ///
-    /// The refused key stays out of the error.
+    /// The publisher key is not in the publisher trust set.
     #[error(
         "untrusted publisher: the --publisher key must be in the trust set; add its G-strkey to \
          the trust set"
     )]
     UntrustedPublisher,
 
-    /// Trust-set file is absent or contains no entries.
-    ///
-    /// An empty trust set means no toolset can be installed (fail-closed).
+    /// The publisher or auditor trust-set file is absent or lists no key.
     #[error(
-        "trust set empty: no publisher keys configured; add at least one G-strkey to the trust set"
+        "trust set empty: no {role} keys configured; add at least one G-strkey to the {role} \
+         trust set ({file} unless another file is given)"
     )]
-    TrustSetEmpty,
+    TrustSetEmpty {
+        /// Whose keys the file holds: `"publisher"` or `"auditor"`.
+        role: &'static str,
+        /// The file's default name in the toolsets directory.
+        file: &'static str,
+    },
 
-    /// Trust-set file contains a malformed or duplicate entry.
-    ///
-    /// The entire file is rejected on any single bad entry (ALL-OR-NOTHING
-    /// parse contract).
+    /// The publisher or auditor trust-set file is too large, is not UTF-8, lists
+    /// too many keys, or has a malformed or repeated entry.
     #[error("trust set malformed: {detail}")]
     TrustSetMalformed {
-        /// The file kind, line number, and refusal, with no line content.
+        /// The problem and, for a bad entry, its line number.
         detail: String,
     },
 
-    /// Version string fails SemVer parse or exceeds the length cap.
-    ///
-    /// For package-name failures see [`ToolsetInstallError::InvalidPackageName`].
-    /// For shasum format failures see [`ToolsetInstallError::InvalidShasum`].
+    /// The version is not SemVer or is too long.
     #[error("invalid version: {detail}")]
     InvalidVersion {
-        /// Sanitised description of the parse failure.
+        /// The rule that the version breaks.
         detail: String,
     },
 
-    /// Shasum argument fails format validation.
-    ///
-    /// The `signed_shasum` argument must be exactly 64 lowercase hexadecimal
-    /// characters (`[0-9a-f]`).  Uppercase hex digits, wrong length, or
-    /// non-hex characters all trigger this variant before any hash comparison
-    /// or signature verification.
+    /// The given shasum is not 64 lowercase hex characters.
     #[error("invalid shasum: {detail}")]
     InvalidShasum {
-        /// Sanitised description of the format failure.
+        /// The rule that the shasum breaks.
         detail: String,
     },
 
-    /// Package name fails the `[a-z0-9-]` validation rule.
-    ///
-    /// A package name must be non-empty, ≤ 64 characters, contain only
-    /// lowercase ASCII letters, digits, and hyphens, and must not start,
-    /// end, or contain consecutive hyphens.
+    /// The name fails [`crate::validate_package_name`].
     #[error("invalid package name: {detail}")]
     InvalidPackageName {
-        /// Sanitised description of the validation failure.
+        /// The rule that the name breaks.
         detail: String,
     },
 
-    /// Archive entry path escapes the package root.
-    ///
-    /// Triggered by `..` components, absolute paths, drive prefixes, or
-    /// root-only paths.
+    /// An archive entry has an absolute path or a `..` component.
     #[error("archive path traversal: every entry must stay within the package root")]
     ArchivePathTraversal,
 
-    /// Archive entry name contains NUL, control bytes, or non-UTF-8 bytes.
-    ///
-    /// Entry names are validated before any path comparison.
+    /// An archive entry name is empty, too long or too deep, or has a control
+    /// character or a character outside ASCII.
     #[error("archive entry name invalid: {detail}")]
     ArchiveEntryNameInvalid {
-        /// Sanitised description of the invalid name.
+        /// The rule that the name breaks.
         detail: String,
     },
 
-    /// Archive entry is a disallowed type (symlink, hardlink, device, FIFO, etc.).
-    ///
-    /// Type check is performed FIRST, before any path or body read.
+    /// An archive entry is neither a regular file nor a directory.
     #[error("archive disallowed entry type: entry type is not Regular or Directory")]
     ArchiveDisallowedEntryType,
 
-    /// Two archive entries normalise to the same ASCII-lowercase key.
-    ///
-    /// Rejected to prevent APFS/HFS+ case-folding attacks.  ASCII-lowercase
-    /// collision detection is used; full Unicode NFC+case-fold is not yet
-    /// implemented.
+    /// Two archive entries have the same name when case is ignored.
     #[error("archive duplicate entry: entry names must be unique under ASCII-lowercase comparison")]
     ArchiveDuplicateEntry,
 
-    /// Archive entry count exceeds the configured cap.
+    /// The archive has too many entries.
     #[error("archive too many entries: exceeds the {cap}-entry cap")]
     ArchiveTooManyEntries {
-        /// Configured entry count cap.
+        /// The limit.
         cap: usize,
     },
 
-    /// A single entry's decompressed size exceeds the per-entry cap.
+    /// One archive entry is too large.
     #[error("archive entry too large: a single entry exceeds {cap} bytes decompressed")]
     ArchiveEntryTooLarge {
-        /// Per-entry decompressed byte cap.
+        /// The limit in decompressed bytes.
         cap: usize,
     },
 
-    /// Total decompressed output exceeds the cap.
+    /// The archive is too large when decompressed, with its headers and padding.
     #[error("archive too large: total decompressed output exceeds {cap} bytes")]
     ArchiveTooLarge {
-        /// Total decompressed byte cap.
+        /// The limit in decompressed bytes.
         cap: usize,
     },
 
-    /// Gzip stream contains trailing data after the first member.
-    ///
-    /// Any non-zero byte after the first gzip footer is rejected — whether
-    /// it forms a second gzip member (multi-member concatenation) or is
-    /// arbitrary garbage.  Only tar end-of-archive zero padding is tolerated.
+    /// Data other than zero padding follows the first gzip member.
     #[error("archive trailing data: gzip stream contains trailing bytes after the first member")]
     ArchiveTrailingData,
 
-    /// Archive top-level shape is invalid.
-    ///
-    /// A valid package must contain exactly one top-level directory whose name
-    /// equals the package name.
+    /// The archive does not consist of one directory named after the package.
     #[error("archive bad top-level: {detail}")]
     ArchiveBadTopLevel {
-        /// Fixed description of the shape the archive must have.
+        /// The shape that the archive must have.
         detail: String,
     },
 
-    /// `TOOLSET.md` parse or validation failed.
-    ///
-    /// Wraps [`ToolsetFormatError`]; the staging directory is rolled back on
-    /// this error.
+    /// The package's `TOOLSET.md` is missing or was refused by the parser.
     #[error("toolset format error: {0}")]
     ToolsetFormat(#[from] ToolsetFormatError),
 
-    /// Extracted `TOOLSET.md` `name` does not match the signed package `name`.
+    /// The `name` in `TOOLSET.md` is not the signed package name.
     ///
-    /// Version identity is established by the SIGNATURE BINDING — the signed
-    /// tuple includes the version string, so a package cannot be relabeled to
-    /// a different version without invalidating the signature.  Only the `name`
-    /// field is content-cross-checked here because `TOOLSET.md` carries a name
-    /// but no version field.
-    ///
-    /// The `field` is always `"name"` in current code; `"version"` is reserved
-    /// for a future format revision that adds a version field to `TOOLSET.md`.
+    /// `TOOLSET.md` carries no version, so only the signature binds the version.
     #[error("identity mismatch: TOOLSET.md {field} '{extracted}' != signed '{expected}'")]
     IdentityMismatch {
-        /// Which field mismatched (`"name"`; `"version"` reserved for future use).
+        /// The field that differs; it is `"name"`.
         field: &'static str,
-        /// The value found in the extracted TOOLSET.md (sanitised).
+        /// The value in `TOOLSET.md`, sanitized.
         extracted: String,
-        /// The value from the signed package identity tuple (sanitised).
+        /// The signed value.
         expected: String,
     },
 
-    /// Toolset is already installed and `--force` was not supplied.
+    /// The toolset is installed and `force` is not set.
     #[error(
         "already installed: '{package}' {installed_version} is already installed; use --force to reinstall"
     )]
     AlreadyInstalled {
-        /// Package name (validated `[a-z0-9-]`).
+        /// The package name.
         package: String,
-        /// Currently installed version string.
+        /// The installed version, or a placeholder when the record is not trusted.
         installed_version: String,
     },
 
-    /// `--force` reinstall would downgrade the installed version.
+    /// The path of the toolset holds a directory without a pin record, a file or a
+    /// link.
     ///
-    /// Downgrade (installing an older version over a newer one) is refused by
-    /// default; pass `--allow-downgrade` to override.
+    /// The wallet may not have created it, so its files are not deleted silently.
+    /// With `force` a directory is replaced. A file or a link is never replaced.
+    #[error(
+        "toolset path occupied: '{path}' is not an installed toolset; --force replaces a \
+         directory, but a file or a link must be moved away first"
+    )]
+    ToolsetPathOccupied {
+        /// The path, sanitized.
+        path: String,
+    },
+
+    /// The installed version is newer, or does not parse, and `allow_downgrade`
+    /// is not set.
     #[error(
         "version downgrade refused: new {new_version} < installed {installed_version}; use --allow-downgrade to override"
     )]
     VersionDowngrade {
-        /// New version being installed.
+        /// The version to install.
         new_version: String,
-        /// Currently installed version.
+        /// The installed version.
         installed_version: String,
     },
 
-    /// Uninstall was requested for a toolset that is not installed.
+    /// The toolset to uninstall is not installed.
     #[error("not installed: the requested package must be installed before it can be uninstalled")]
     NotInstalled,
 
-    /// The stored pin record is invalid.
+    /// The pin file is not a regular file, is too large or is not a pin record, or
+    /// a verified record is not usable.
     ///
-    /// Triggered when the pin file is not a pin record (not JSON, or a field
-    /// this build does not know), when a verified record names a package other
-    /// than the one it is stored under, or when its `TOOLSET.md` digest is not
-    /// 64 lowercase hex characters; and during uninstall when the toolset
-    /// directory path escapes the toolsets root or is a symlink.  NOT used for
-    /// install-time toolsets-root checks; see
-    /// [`ToolsetInstallError::ToolsetsRootInvalid`] for those.
+    /// A verified record is refused when it names another package or has a
+    /// malformed digest or install identity. An uninstall also returns this error
+    /// when the toolset directory is a symlink.
     #[error("pin record malformed: {detail}")]
     PinRecordMalformed {
-        /// Sanitised description of the malformed field.
+        /// The problem, sanitized.
         detail: String,
     },
 
-    /// The stored pin record does not verify under the installation's pin key.
+    /// The pin record does not verify under the installation's pin key.
     ///
-    /// The record has no tag, is of another format version, lacks its
-    /// `TOOLSET.md` digest, was written under another key, was edited after
-    /// the install, or no pin key is available.  Its contents are not
-    /// trusted, so the toolset is refused until it is uninstalled and
-    /// installed again.
+    /// The record was edited, has no tag or another format version, or belongs to
+    /// another key, or no pin key is available. Its content is not trusted.
     #[error(
         "pin record unverifiable: the install record of '{package}' does not verify; \
-         uninstall the toolset and install it again"
+         {PIN_RECORD_REMEDY}"
     )]
     PinRecordUnverifiable {
-        /// Package name (validated `[a-z0-9-]`).
+        /// The package name.
         package: String,
     },
 
-    /// Another process holds the toolsets directory lock.
+    /// Another handle holds the lock of the toolsets directory.
     ///
-    /// Install and uninstall take the lock for their whole run; the lock
-    /// stayed held through every retry.
+    /// For an exclusive lock the holder can also be a reader.
     #[error(
-        "toolsets directory busy: another install or uninstall holds its lock; retry when it finishes"
+        "toolsets directory busy: an install, an uninstall or a toolset invocation holds its \
+         lock; retry when it finishes"
     )]
     Busy,
 
-    /// Another install holds the installation pin-key lock through every retry.
+    /// Another install holds the lock of the pin key.
     #[error("another toolset install holds the installation pin-key lock")]
     PinKeyBusy,
 
-    /// The toolsets root directory is invalid at install time.
-    ///
-    /// Triggered when the toolsets root directory leaf is a symlink
-    /// (no-follow discipline).  Distinct from
-    /// [`ToolsetInstallError::PinRecordMalformed`] which covers uninstall
-    /// pin-record issues.
+    /// The toolsets directory is a symlink, or the lock belongs to another
+    /// directory.
     #[error("toolsets root invalid: {detail}")]
     ToolsetsRootInvalid {
-        /// Sanitised description of the invalid root.
+        /// The problem.
         detail: String,
     },
 
-    /// Toolset declares a key-touching capability but no attestation was supplied
-    /// and `override_attestation` is `false`.
-    ///
-    /// A key-touching toolset (e.g. `sign-payment`) MUST be accompanied by a
-    /// valid auditor attestation when `override_attestation` is `false`.
-    /// Absent attestation → install is refused before any artefact is written.
+    /// The toolset declares a key-touching capability and no attestation was
+    /// supplied.
     #[error(
         "attestation required: '{package}' declares a key-touching capability \
          but no attestation was supplied; provide an attestation or use --override-attestation"
     )]
     AttestationRequired {
-        /// Package name (validated `[a-z0-9-]`).
+        /// The package name.
         package: String,
     },
 
-    /// Attestation signature is cryptographically invalid.
-    ///
-    /// Covers both cases opaquely:
-    /// - `auditor_pubkey` is not a valid compressed ed25519 point.
-    /// - ed25519 `verify_strict` fails for the attestation signature over the
-    ///   canonical preimage.
-    ///
-    /// The error is intentionally opaque — no key bytes, no signature bytes,
-    /// no oracle for an attacker to distinguish the two cases.
+    /// The auditor key is not a valid ed25519 key, or the attestation signature
+    /// does not verify under it.
     #[error("attestation invalid: {detail}")]
     AttestationInvalid {
-        /// Opaque, non-attacker-influenced description (`&'static str`).
-        ///
-        /// Uses `&'static str` so no heap allocation occurs and the set of
-        /// possible messages is closed at compile time.
+        /// Which of the two checks failed, as fixed text.
         detail: &'static str,
     },
 
-    /// Auditor public key is not in the auditor trust set.
+    /// The auditor key is not in the auditor trust set.
     ///
-    /// The auditor key carried in the attestation is not present in
-    /// `<toolsets_dir>/auditor-trust.txt`.  Note that the auditor trust set is
-    /// DISTINCT from the publisher trust set (`trust.txt`) — placing a key in
-    /// `trust.txt` does NOT implicitly grant auditor status.
-    ///
-    /// The refused key stays out of the error.
+    /// A key in the publisher trust set does not count as an auditor.
     #[error(
-        "auditor untrusted: the attestation auditor key must be in auditor-trust.txt; add the \
-         key to trust it"
+        "auditor untrusted: the attestation auditor key must be in {AUDITOR_TRUST_SET_FILE_NAME}; \
+         add the key to trust it"
     )]
     AuditorUntrusted,
 
-    /// An attestation field does not match the verified install values.
-    ///
-    /// One of `package`, `version`, `shasum`, or `capabilities` in the
-    /// `ToolsetAttestation` struct does not equal the value from the verified
-    /// install context.  This prevents cross-package / version / capability
-    /// replay attacks.
-    ///
-    /// The `field` is a closed set of `&'static str` values —
-    /// `"package"` / `"version"` / `"shasum"` / `"capabilities"` — so no
-    /// attacker-controlled string reaches the error.
+    /// The attestation covers another package, version, shasum or capability set.
     #[error(
         "attestation field mismatch: attestation {field} does not match the verified install values"
     )]
     AttestationFieldMismatch {
-        /// Which field mismatched: `"package"` / `"version"` / `"shasum"` / `"capabilities"`.
-        ///
-        /// Closed set of `&'static str` — no attacker-influenced string.
+        /// The field that differs.
         field: &'static str,
     },
 }
 
+pub(crate) fn io_error_text(error: &std::io::Error) -> String {
+    stellar_agent_toolsets::sanitise_display(&error.to_string(), MAX_IO_DETAIL_CHARS)
+}
+
 impl ToolsetInstallError {
-    /// Constructs an [`ToolsetInstallError::Io`] from a [`std::io::Error`].
-    ///
-    /// The error's `Display` string is sanitised (length-capped at 256 chars,
-    /// control/ANSI stripped) to prevent log-injection.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_toolsets_install::error::ToolsetInstallError;
-    ///
-    /// let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-    /// let err = ToolsetInstallError::from_io(io_err);
-    /// assert!(matches!(err, ToolsetInstallError::Io { .. }));
-    /// ```
+    /// Wraps an I/O error and sanitizes its text.
     #[must_use]
-    // `err` is taken by value because this function is used as a `map_err`
-    // callback (`map_err(ToolsetInstallError::from_io)`) which requires an
-    // owned argument.  The value is not further moved after `to_string()`,
-    // but changing to a reference would break the callback use site.
+    // By value, so that it fits `map_err`.
     #[allow(clippy::needless_pass_by_value)]
     pub fn from_io(err: std::io::Error) -> Self {
         Self::Io {
-            detail: stellar_agent_toolsets::sanitise_display(&err.to_string(), 256),
+            detail: io_error_text(&err),
         }
     }
 }

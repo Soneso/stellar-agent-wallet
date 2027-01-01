@@ -1,14 +1,17 @@
-//! The owner ceremony for an enrolled signer of a protected profile. The agent seed is never read.
+//! `profile bind-signer`: the owner signs the identity record of the agent's
+//! signer on a protected profile.
+//!
+//! The record then proves which key the owner accepted for this profile and
+//! chain. The agent's secret key is never read.
 
 #[cfg(test)]
 use super::owner_seed::with_owner_seed;
-use super::{
-    audit_emit::emit_signer_identity_enrolled,
-    owner_seed::{OwnerSeedError, with_owner_seed_text},
-};
+use super::{audit_emit::emit_signer_identity_enrolled, owner_seed::OwnerSeedError};
+use crate::common::help;
+use crate::common::seed::with_seed_text;
 use crate::common::{
     profile_access::{injected_profile_load, profile_access_envelope, reconcile_loaded_profile},
-    render, resolve_profile_name,
+    render,
 };
 use clap::Args;
 use ed25519_dalek::SigningKey;
@@ -22,7 +25,7 @@ use stellar_agent_core::{
         state_lock::WindowStoreLock,
     },
     profile::{
-        loader,
+        ResolvedProfileName, loader,
         owner_key::decode_owner_public_key,
         schema::{
             KeyringEntryRef, Profile, default_policy_window_state_path_for,
@@ -36,19 +39,15 @@ use stellar_agent_network::keyring::{
 };
 use zeroize::Zeroizing;
 
-/// Arguments for the owner-signed signer binding ceremony.
 #[derive(Debug, Args)]
 pub(crate) struct BindSignerArgs {
-    /// The protected profile whose signer serves this owner.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
-    /// Environment variable containing the owner's S-strkey.
-    #[arg(long, value_name = "VAR")]
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     owner_secret_env: String,
 }
 
-/// Why the ceremony refused: a refusal of the verb itself, or a classified
-/// wallet error such as a keyring failure, which keeps its own code.
+/// Why the command refused. A wallet error keeps its own code.
 #[derive(Debug)]
 enum Failure {
     Refused(&'static str, String),
@@ -57,13 +56,14 @@ enum Failure {
 impl From<OwnerSeedError> for Failure {
     fn from(error: OwnerSeedError) -> Self {
         let detail = match error {
-            // The flag value names no set variable, so the text names the flag.
+            // The value of the flag is not repeated. An operator can put the
+            // secret key there by mistake.
             OwnerSeedError::NotSet => {
                 "--owner-secret-env names an environment variable that is not set".to_owned()
             }
             OwnerSeedError::Invalid => {
                 "--owner-secret-env names an environment variable that does not hold a valid \
-                 S-strkey"
+                 secret key (S...)"
                     .to_owned()
             }
             OwnerSeedError::Unlock(detail) => detail,
@@ -82,12 +82,13 @@ fn conflict() -> Failure {
         "the identity record does not name this profile, chain and pinned agent key".into(),
     )
 }
-/// A lock, pin or owner-entry content failure.
+/// Builds the refusal for a lock, a pin or an owner entry that cannot be used.
 fn storage(error: impl std::fmt::Display) -> Failure {
     Failure::Refused("profile.bind_signer_storage", error.to_string())
 }
 
-/// Clears enrolled owner entry bytes, including spare capacity, before release.
+/// The text of the owner entry, which can be a seed from an older version.
+/// Clearing covers the spare capacity of the string as well.
 struct OwnerEntryText(String);
 
 impl OwnerEntryText {
@@ -113,8 +114,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Pure validated inputs required before any backend, environment, lock, or
-/// filesystem effect during signer binding.
+/// The checked input of a binding. The checks read nothing but the profile, so
+/// a refusal comes before the keyring opens and the owner's secret key is read.
 struct ValidatedBindInput<'a> {
     name: &'a str,
     profile: &'a Profile,
@@ -126,7 +127,7 @@ impl<'a> ValidatedBindInput<'a> {
     fn validate(name: &'a str, profile: &'a Profile) -> Result<Self, Failure> {
         if !profile.protection_requirements().is_protected() {
             return Err(Failure::Refused(
-                "profile.bind_signer_mainnet_required",
+                "profile.bind_signer_protected_required",
                 "binding requires a profile with mainnet protections".into(),
             ));
         }
@@ -150,10 +151,6 @@ impl<'a> ValidatedBindInput<'a> {
     }
 }
 
-/// The owner public key enrolled at `coordinate`.
-///
-/// Wraps the returned entry text in `Zeroizing<OwnerEntryText>` immediately so
-/// a legacy owner entry holding secret material is zeroized before release.
 fn enrolled_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], Failure> {
     let raw = read_keyring_string(coordinate)?
         .map(OwnerEntryText)
@@ -211,7 +208,7 @@ where
     ReadIdentity: Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
     WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 {
-    let resolved = resolve_profile_name(Some(&args.profile));
+    let resolved = ResolvedProfileName::from_flag(&args.profile);
     let profile = match reconcile_loaded_profile(load_profile(&resolved.name), &resolved) {
         Ok(profile) => profile,
         Err(error) => {
@@ -225,7 +222,7 @@ where
             .map(Zeroizing::new)
             .map_err(|_| Failure::from(OwnerSeedError::NotSet))?;
         let window = window_path(&resolved.name);
-        with_owner_seed_text(
+        with_seed_text(
             seed,
             "profile-bind-signer",
             profile.wallet.mlock_required,
@@ -235,6 +232,7 @@ where
             },
         )
         .await
+        .map_err(OwnerSeedError::from)?
     }
     .await;
     match result {
@@ -250,6 +248,12 @@ where
     }
 }
 
+/// Reads the identity record of the signer and requires it to name the agent
+/// key of the profile.
+///
+/// A record that is bound to another profile or chain is a conflict. The
+/// command never overwrites it, because that would move a signer that the owner
+/// accepted elsewhere.
 fn read_matching_identity(
     input: &ValidatedBindInput<'_>,
     read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
@@ -266,6 +270,12 @@ fn read_matching_identity(
     Ok(record)
 }
 
+/// Binds the identity record to the owner `key`. Returns `false` when it
+/// already carries a valid signature of this owner.
+///
+/// The pinned owner decides who may bind. The enrolled owner counts only while
+/// no pin exists. A key that is both owner and signer is refused, because an
+/// agent could then approve itself.
 fn bind_validated_with_key(
     input: &ValidatedBindInput<'_>,
     window: &Path,
@@ -273,15 +283,16 @@ fn bind_validated_with_key(
     read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
     write_identity: &impl Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 ) -> Result<bool, Failure> {
-    // Early conflict refusal before creating the window directory or acquiring the lock.
+    // A conflict refuses before the directory and the lock file are created.
     let _ = read_matching_identity(input, read_identity)?;
     if let Some(parent) = window.parent() {
         std::fs::create_dir_all(parent).map_err(storage)?;
     }
-    let lock = WindowStoreLock::acquire_for(window, &input.profile.policy_window_state_key_id)
-        .map_err(storage)?;
-    // Reread under the window lock so idempotency and replacement observe the
-    // serialized state rather than the pre-lock snapshot.
+    let lock =
+        WindowStoreLock::acquire_for_with_retry(window, &input.profile.policy_window_state_key_id)
+            .map_err(storage)?;
+    // Read again under the lock, because another process may have changed the
+    // record.
     let record = read_matching_identity(input, read_identity)?;
     let pin = pin::read(&lock, &PinScope::for_profile(window, input.profile)).map_err(storage)?;
     let expected_owner = match pin {
@@ -292,7 +303,7 @@ fn bind_validated_with_key(
     if owner != expected_owner {
         return Err(Failure::Refused(
             "profile.bind_signer_owner_mismatch",
-            "the supplied owner seed does not match the established owner".into(),
+            "the supplied owner key does not match the established owner".into(),
         ));
     }
     if owner == input.agent {
@@ -322,6 +333,9 @@ fn bind_validated_with_key(
             })
         })?;
     write_identity(&input.identity, &rendered)?;
+    // Released before the audit row, so that a payment that waits for this lock
+    // does not wait for the audit writer too.
+    drop(lock);
     emit_signer_identity_enrolled(
         input.profile,
         input.name,
@@ -330,7 +344,6 @@ fn bind_validated_with_key(
         RedactedStrkey::from_full(&record.public_key_strkey()),
         &uuid::Uuid::new_v4().to_string(),
     );
-    drop(lock);
     Ok(true)
 }
 
@@ -359,6 +372,7 @@ mod tests {
         clippy::panic,
         reason = "test fixtures fail loudly"
     )]
+    use super::super::sign_policy::tests::enroll_owner_pubkey;
     use super::*;
     use serial_test::serial;
     use std::sync::{
@@ -421,11 +435,7 @@ mod tests {
             )])
             .unwrap();
             let owner = SigningKey::from_bytes(&[11; 32]);
-            write_keyring_string(
-                &KeyringEntryRef::default_owner_key("v"),
-                &stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string(),
-            )
-            .unwrap();
+            enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
             let fixture = Self {
                 dir: tempfile::tempdir().unwrap(),
                 profile,
@@ -542,7 +552,7 @@ mod tests {
         assert_eq!(code, "profile.bind_signer_owner_seed");
         assert_eq!(
             detail,
-            "--owner-secret-env names an environment variable that does not hold a valid S-strkey"
+            "--owner-secret-env names an environment variable that does not hold a valid secret key (S...)"
         );
         assert_no_marker_in_text(&detail, CREDENTIAL_MARKER);
         let error = with_owner_seed(
@@ -609,6 +619,77 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "{log}");
         assert_eq!(rows[0]["tool"], "profile_bind_signer", "{log}");
+    }
+
+    /// The row is written without the window lock: the first thing its writer
+    /// reads is the audit key, and a payment can take the lock by then.
+    #[test]
+    #[serial]
+    fn the_audit_row_is_written_without_the_window_lock() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut f = Fixture::new();
+        f.profile.audit_log_path = f.dir.path().join("audit.jsonl");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("v");
+        let audit_key = &f.profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &audit_key.service,
+            &audit_key.account,
+        )
+        .unwrap();
+        let free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&free);
+        let (window, window_key) = (f.window(), f.profile.policy_window_state_key_id.clone());
+        let _hooked = keyring_mock::hook_reads(vec![keyring_mock::ReadHook::new(
+            &audit_key.service,
+            &audit_key.account,
+            Arc::new(move || {
+                let lock = WindowStoreLock::acquire_for(&window, &window_key);
+                seen.lock().unwrap().push(lock.is_ok());
+            }),
+        )])
+        .unwrap();
+        assert!(f.bind(&f.owner).unwrap());
+        let free = free.lock().unwrap();
+        assert!(!free.is_empty(), "the row reads the audit key");
+        assert!(free.iter().all(|free| *free), "{free:?}");
+    }
+
+    /// A window lock another command holds for a moment delays the binding
+    /// and does not refuse it.
+    #[test]
+    #[serial]
+    fn a_briefly_held_window_lock_delays_the_binding() {
+        use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let f = Fixture::new();
+        let input = ValidatedBindInput::validate("v", &f.profile).unwrap();
+        let window_key = &f.profile.policy_window_state_key_id;
+        let lock_file = window_lock_path(&f.window(), window_key);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = std::cell::RefCell::new(None);
+        let read = |entry: &KeyringEntryRef| {
+            observed.borrow_mut().get_or_insert_with(|| {
+                let lock = WindowStoreLock::acquire_for(&f.window(), window_key).unwrap();
+                let held = std::sync::Mutex::new(Some(lock));
+                let (lock_file, requests) = (lock_file.clone(), Arc::clone(&requests));
+                // A second request means that the first one was refused.
+                lock_requests::observe(move |path| {
+                    if path == lock_file && requests.fetch_add(1, Ordering::SeqCst) == 1 {
+                        held.lock().unwrap().take();
+                    }
+                })
+            });
+            read_keyring_string(entry)
+        };
+        let bound =
+            bind_validated_with_key(&input, &f.window(), &f.owner, &read, &write_keyring_string);
+        drop(observed);
+        assert!(bound.unwrap());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -933,7 +1014,7 @@ mod tests {
         let json = render::single_json_document(&output);
         assert_eq!(
             json["error"]["code"],
-            "profile.bind_signer_mainnet_required"
+            "profile.bind_signer_protected_required"
         );
         assert_eq!(
             json["error"]["message"],
@@ -1053,7 +1134,7 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use ed25519_dalek::{Signature, VerifyingKey};
         use stellar_agent_core::policy::state_lock::StateLockError;
-        use stellar_agent_core::profile::{caip2::Caip2, protections};
+        use stellar_agent_core::profile::caip2::Caip2;
 
         let agent_key = SigningKey::from_bytes(&[21; 32]);
         let agent = agent_key.verifying_key().to_bytes();
@@ -1116,7 +1197,7 @@ mod tests {
                     &profile.audit_log_hash_chain_key_id.account,
                 )
                 .unwrap();
-                write_keyring_string(&owner_ref, &owner_g).unwrap();
+                enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
 
                 let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
                 let window = home.path().join("window-sub").join("state.window");
@@ -1218,7 +1299,10 @@ mod tests {
 
                     // Legacy S-strkey stored in owner entry refuses and zeroizes its bytes on drop.
                     let legacy_secret = secret_strkey(&owner);
-                    write_keyring_string(&owner_ref, &legacy_secret).unwrap();
+                    keyring_core::Entry::new(&owner_ref.service, &owner_ref.account)
+                        .unwrap()
+                        .set_password(&legacy_secret)
+                        .unwrap();
                     OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
                     let mut out = Vec::new();
                     let status = run_with_dependencies(
@@ -1247,7 +1331,7 @@ mod tests {
                 // 3. Valid enrolled owner (pin absent) binds v1 and owner-free v2 records while
                 // holding WindowStoreLock, zeroizes the owner entry buffer on drop, emits 1 audit
                 // row, and passes independent v2 digest and enrolled-signer verification.
-                write_keyring_string(&owner_ref, &owner_g).unwrap();
+                enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
                 OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
                 let lock_observed_held = std::cell::Cell::new(false);
                 let mut out = Vec::new();
@@ -1355,8 +1439,7 @@ mod tests {
                     assert!(vk.verify_strict(&wrong_digest, &signature).is_err());
                 }
 
-                // The enrolled-signer verifier accepts the bound record in both feature states,
-                // while the runtime write latch remains intact for protected testnet.
+                // The enrolled-signer verifier accepts the bound record in both feature states.
                 let enrolled = stellar_agent_network::keyring::enrolled_signer(
                     "v",
                     &home.path().join("profiles"),
@@ -1367,14 +1450,6 @@ mod tests {
                 )
                 .expect("enrolled-signer verifier must accept freshly bound record");
                 assert_eq!(enrolled.public_key(), agent);
-                if protected_testnet {
-                    let latch =
-                        protections::runtime_write_latch("v", profile.protection_requirements())
-                            .expect_err(
-                                "binding must not remove the protected-testnet runtime latch",
-                            );
-                    assert_eq!(latch.code(), "profile.protected_writes_unavailable");
-                }
 
                 // 4. Idempotent repeat returns bound=false, unchanged bytes, no write, no new audit row.
                 let writes = std::cell::Cell::new(0usize);
@@ -1599,8 +1674,6 @@ mod tests {
         let agent = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
         let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
         let owner = SigningKey::from_bytes(&[11; 32]);
-        let owner_g =
-            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
 
         for protected_testnet in [true, false] {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1615,7 +1688,7 @@ mod tests {
                 &profile.audit_log_hash_chain_key_id.account,
             )
             .unwrap();
-            write_keyring_string(&KeyringEntryRef::default_owner_key("v"), &owner_g).unwrap();
+            enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
 
             let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
             let unbound = SignerIdentityRecord::agent(agent, "v", profile.chain_id)

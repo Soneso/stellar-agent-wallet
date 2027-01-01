@@ -3,10 +3,7 @@
 //!
 //! These tests exercise the handlers directly via `WalletServer`, bypassing the
 //! stdio transport.  A wiremock server provides deterministic `getLedgerEntries`
-//! responses without a live Stellar network connection.  The claim simulate step
-//! resolves its fee from the profile default (`ClassicFeeChoice::ProfileDefault`),
-//! so no `getFeeStats` RPC is issued — the mock only serves `getLedgerEntries`
-//! for the claimable-balance entry and the source account.
+//! responses without a live Stellar network connection. Fixed bids need no fee statistics.
 //!
 //! # Test coverage
 //!
@@ -27,10 +24,8 @@
 //!
 //! ## Commit step (`stellar_claim_commit`)
 //!
-//! 6. Nonce replay — a genuine simulate-minted nonce is committed twice; the
-//!    first commit records the nonce in the replay window (then fails at keyring
-//!    signing because no signer key is provisioned for the source), the second
-//!    returns `nonce.replayed`.
+//! 6. A missing signer preserves the nonce. After successful submission,
+//!    another use returns `nonce.replayed`.
 //! 7. Envelope divergence — a commit whose re-fetched account has a different
 //!    sequence number than the presented envelope encodes rebuilds a
 //!    non-matching envelope → `simulation.divergence`.
@@ -223,6 +218,7 @@ fn call_result_json(result: &rmcp::model::CallToolResult) -> serde_json::Value {
 
 fn simulate_args() -> StellarClaimArgs {
     StellarClaimArgs {
+        classic_base: None,
         chain_id: "stellar:testnet".to_owned(),
         balance_id: "ab".repeat(32),
         source_account: Some(SOURCE_G.to_owned()),
@@ -388,6 +384,19 @@ async fn simulate_happy_path_returns_envelope_nonce_and_preview() {
 
     let server =
         WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+    let mut args = simulate_args();
+    args.classic_base = Some("137".into());
+    let explicit = server.call_stellar_claim(args.clone()).await.unwrap();
+    let explicit = call_result_json(&explicit);
+    let xdr = explicit["data"]["envelope_xdr"].as_str().unwrap();
+    assert_eq!(
+        stellar_agent_network::operation_entry::envelope_facts(xdr, None)
+            .unwrap()
+            .fee_per_op_stroops,
+        137
+    );
+    args.classic_base = Some("invalid".into());
+    assert!(server.call_stellar_claim(args).await.is_err());
     let result = server
         .call_stellar_claim(simulate_args())
         .await
@@ -500,8 +509,9 @@ async fn simulate_not_claimant() {
         .mount(&mock_server)
         .await;
 
-    let server =
-        WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+    let mut profile = testnet_profile_with_rpc(&mock_server.uri());
+    profile.classic_max_fee_per_op_stroops = Some(99);
+    let server = WalletServer::new(profile).unwrap();
     let result = server
         .call_stellar_claim(simulate_args())
         .await
@@ -668,98 +678,58 @@ fn commit_args(
 ) -> StellarClaimCommitArgs {
     StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(SOURCE_G.to_owned()),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
 
-/// Scenario 6: a genuine simulate-minted nonce committed twice.  The first
-/// commit passes the audit pre-flight (`testnet_profile_with_rpc` seeds the
-/// audit chain-root key) and records the nonce in the replay window before
-/// failing at keyring signing (no signer key is provisioned for the source);
-/// the second commit returns `nonce.replayed`.
+/// A missing signer leaves the proof available for a successful retry.
 #[tokio::test]
 #[serial]
 async fn commit_replayed_nonce_returns_replayed() {
     let _data_root = crate::common::isolated_data_root();
-    keyring_mock::install().expect("mock keyring store init");
+    keyring_mock::install().unwrap();
     install_test_nonce_key();
-
-    let id = test_balance_id();
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ClaimRpcResponder {
-            cb_key_xdr: claim_key_xdr(&id),
-            entry_xdr: Some(claim_entry_xdr(
-                &id,
-                SOURCE_G,
-                stellar_xdr::ClaimPredicate::Unconditional,
-                CLAIM_AMOUNT_STROOPS,
-            )),
-            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
-            account_xdr: account_entry_xdr_with_seq(
-                SOURCE_G,
-                SOURCE_BALANCE_STROOPS,
-                0,
-                SOURCE_SEQ,
-            ),
+    let seed = [0x42; 32];
+    let (rpc, source) = claim_endpoint(seed, SOURCE_BALANCE_STROOPS).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+    let prepared = server
+        .call_stellar_claim(StellarClaimArgs {
+            source_account: Some(source),
+            ..simulate_args()
         })
-        .mount(&mock_server)
-        .await;
-
-    let profile = testnet_profile_with_rpc(&mock_server.uri());
-    let server = WalletServer::new(profile).expect("WalletServer::new");
-
-    let simulate = server
-        .call_stellar_claim(simulate_args())
         .await
-        .expect("simulate should succeed");
-    let (nonce, expires, envelope) = extract_commit_triple(&simulate);
-
-    // First commit: passes the audit pre-flight, divergence, and nonce HMAC
-    // (recording the nonce in the replay window), then fails at keyring
-    // signing because no signer key is provisioned for the source.  The
-    // recorded nonce is what makes the second call observable as a replay.
-    let first = server
-        .call_stellar_claim_commit(commit_args(nonce.clone(), expires, envelope.clone()))
-        .await;
-    match first {
-        Ok(tool_result) => {
-            assert_eq!(
-                tool_result.is_error,
-                Some(true),
-                "first commit is expected to fail at keyring signing (is_error=true)"
-            );
-            assert!(
-                !call_result_text(&tool_result).contains("nonce.replayed"),
-                "first commit must not itself be a replay"
-            );
-        }
-        Err(err) => {
-            // A signing/submit failure surfaced as Err is also acceptable, so long
-            // as it is not already a replay.
-            assert!(
-                !err.to_string().contains("nonce.replayed"),
-                "first commit must not itself be a replay, got: {err}"
-            );
-        }
-    }
-
-    // Second commit with the SAME nonce: the replay window already contains it.
-    let second = server
-        .call_stellar_claim_commit(commit_args(nonce, expires, envelope))
+        .unwrap();
+    let (nonce, expires, envelope) = extract_commit_triple(&prepared);
+    let mut args = commit_args(nonce, expires, envelope);
+    args.source_account = None;
+    let signer = keyring_core::Entry::new("svc", "acct").unwrap();
+    signer.delete_credential().unwrap();
+    let refused = server
+        .call_stellar_claim_commit(args.clone())
         .await
-        .expect("replayed nonce must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&second);
+        .unwrap();
     assert_eq!(
-        code, "nonce.replayed",
-        "second commit must return nonce.replayed, got: {code}"
+        crate::common::assert_business_envelope(&refused).0,
+        "auth.keyring_not_found"
+    );
+    signer.set_password(&sstrkey_for_seed(seed)).unwrap();
+    let retry = server
+        .call_stellar_claim_commit(args.clone())
+        .await
+        .unwrap();
+    assert_ne!(retry.is_error, Some(true), "{}", call_result_text(&retry));
+    let replay = server.call_stellar_claim_commit(args).await.unwrap();
+    let (code, message, _) = crate::common::assert_business_envelope(&replay);
+    assert_eq!(code, "nonce.replayed");
+    assert_eq!(
+        message,
+        "this nonce was already used. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Prepare again only when nothing was sent"
     );
 }
 
@@ -779,17 +749,7 @@ async fn commit_envelope_divergence_on_account_sequence_mismatch() {
     let id = test_balance_id();
 
     // Build the presented envelope locally, pinned to SOURCE_SEQ.
-    let profile = testnet_profile_with_rpc("http://127.0.0.1:1");
-    let mut builder = ClassicOpBuilder::new(
-        SOURCE_G,
-        SOURCE_SEQ,
-        &profile.network_passphrase,
-        DEFAULT_CLASSIC_FEE_STROOPS,
-    );
-    builder
-        .claim_claimable_balance(&id.to_hex64())
-        .expect("claim op build");
-    let presented_envelope = builder.build().expect("envelope build");
+    let presented_envelope = presented_claim_envelope(&id);
 
     // The commit re-fetch returns an account with a DIFFERENT sequence number,
     // forcing the rebuilt envelope to diverge from the presented one.
@@ -892,6 +852,141 @@ async fn commit_entry_gone_returns_balance_not_found() {
         "commit re-fetch of a vanished entry must return claim.balance_not_found, got: {}",
         call_result_text(&result)
     );
+}
+
+/// A claim envelope of `SOURCE_G` at `SOURCE_SEQ` for `id`.
+fn presented_claim_envelope(id: &BalanceId) -> String {
+    let profile = testnet_profile_with_rpc("http://127.0.0.1:1");
+    let mut builder = ClassicOpBuilder::new(
+        SOURCE_G,
+        SOURCE_SEQ,
+        &profile.network_passphrase,
+        DEFAULT_CLASSIC_FEE_STROOPS,
+    );
+    builder
+        .claim_claimable_balance(&id.to_hex64())
+        .expect("claim op build");
+    builder.build().expect("envelope build")
+}
+
+/// The commit re-checks the predicate of the re-fetched entry: an entry
+/// whose predicate no longer holds refuses with
+/// `claim.predicate_not_satisfied` before the rebuild and the nonce check.
+#[tokio::test]
+#[serial]
+async fn commit_refuses_an_entry_whose_predicate_no_longer_holds() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key();
+
+    let id = test_balance_id();
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ClaimRpcResponder {
+            cb_key_xdr: claim_key_xdr(&id),
+            entry_xdr: Some(claim_entry_xdr(
+                &id,
+                SOURCE_G,
+                stellar_xdr::ClaimPredicate::BeforeAbsoluteTime(500),
+                CLAIM_AMOUNT_STROOPS,
+            )),
+            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
+            account_xdr: account_entry_xdr_with_seq(
+                SOURCE_G,
+                SOURCE_BALANCE_STROOPS,
+                0,
+                SOURCE_SEQ,
+            ),
+        })
+        .mount(&mock_server)
+        .await;
+    let server =
+        WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+
+    use base64::Engine as _;
+    let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
+    let result = server
+        .call_stellar_claim_commit(commit_args(
+            zero_nonce,
+            3_000_000_000_000,
+            presented_claim_envelope(&id),
+        ))
+        .await
+        .expect("a refused guard is a tool-level error");
+    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "claim.predicate_not_satisfied");
+}
+
+/// The simulate step refuses a malformed `source_account` with the
+/// `invalid_params` protocol error, before any RPC call.
+#[tokio::test]
+#[serial]
+async fn simulate_rejects_invalid_source_strkey() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+
+    let server = WalletServer::new(testnet_profile_with_rpc("http://198.51.100.1:1"))
+        .expect("WalletServer::new");
+    let mut args = simulate_args();
+    args.source_account = Some("not-a-valid-g-strkey".to_owned());
+    let err = server
+        .call_stellar_claim(args)
+        .await
+        .expect_err("a malformed source is a protocol error");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message
+            .starts_with("invalid source (expected G-strkey):"),
+        "{err:?}"
+    );
+}
+
+/// A source account the endpoint does not hold refuses the simulate step and
+/// the commit with `network.account_not_found`, whose message redacts the
+/// account.
+#[tokio::test]
+#[serial]
+async fn absent_source_account_refuses_simulate_and_commit_redacted() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key();
+
+    let id = test_balance_id();
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ClaimRpcResponder {
+            cb_key_xdr: claim_key_xdr(&id),
+            entry_xdr: Some(claim_entry_xdr(
+                &id,
+                SOURCE_G,
+                stellar_xdr::ClaimPredicate::Unconditional,
+                CLAIM_AMOUNT_STROOPS,
+            )),
+            // The endpoint holds another account, not the source.
+            account_key_xdr: account_ledger_key_xdr(OTHER_G),
+            account_xdr: account_entry_xdr_with_seq(OTHER_G, SOURCE_BALANCE_STROOPS, 0, SOURCE_SEQ),
+        })
+        .mount(&mock_server)
+        .await;
+    let server =
+        WalletServer::new(testnet_profile_with_rpc(&mock_server.uri())).expect("WalletServer::new");
+
+    use base64::Engine as _;
+    let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
+    let simulated = server.call_stellar_claim(simulate_args()).await;
+    let committed = server
+        .call_stellar_claim_commit(commit_args(
+            zero_nonce,
+            3_000_000_000_000,
+            presented_claim_envelope(&id),
+        ))
+        .await;
+    for (step, result) in [("simulate", simulated), ("commit", committed)] {
+        let result = result.expect("an absent source is a tool-level error");
+        let (code, message, _text) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, "network.account_not_found", "{step}");
+        assert!(!message.contains(SOURCE_G), "{step}: {message}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1028,6 +1123,7 @@ async fn claim_commit_full_round_trip_succeeds_with_string_encoded_amount() {
 
     // ── Simulate ───────────────────────────────────────────────────────────
     let simulate_args = StellarClaimArgs {
+        classic_base: None,
         chain_id: "stellar:testnet".to_owned(),
         balance_id: "ab".repeat(32),
         source_account: Some(claimant_g.clone()),
@@ -1052,14 +1148,36 @@ async fn claim_commit_full_round_trip_succeeds_with_string_encoded_amount() {
     // ── Commit ─────────────────────────────────────────────────────────────
     let commit_args = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(claimant_g),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
+    };
+    for field in ["balance_id", "source_account"] {
+        let mut changed = commit_args.clone();
+        if field == "balance_id" {
+            changed.balance_id = Some("cd".repeat(32));
+        } else {
+            changed.source_account = Some(SOURCE_G.to_owned());
+        }
+        let refusal = server.call_stellar_claim_commit(changed).await.unwrap();
+        assert_eq!(
+            call_result_json(&refusal)["error"]["code"],
+            "simulation.divergence",
+            "{field}"
+        );
+    }
+    assert_eq!(
+        crate::common::received_methods(&mock_server).await,
+        simulate_methods
+    );
+    let commit_args = StellarClaimCommitArgs {
+        balance_id: None,
+        source_account: None,
+        ..commit_args
     };
     let (commit_result, commit_clients) =
         crate::common::clients_built_by(server.call_stellar_claim_commit(commit_args)).await;
@@ -1092,6 +1210,23 @@ async fn claim_commit_full_round_trip_succeeds_with_string_encoded_amount() {
     // first read, on the one client each builds; the submit layer checks the
     // commit's client again. The `Noop` engine builds no reconcile client.
     let all_methods = crate::common::received_methods(&mock_server).await;
+    let keys: Vec<_> = mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| {
+            r.body_json::<serde_json::Value>().unwrap()["params"]["keys"][0]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    let balance = claim_key_xdr(&id);
+    let account = account_ledger_key_xdr(&gstrkey_for_seed(seed));
+    assert_eq!(
+        &keys[..4],
+        &[balance.clone(), account.clone(), balance, account]
+    );
     let commit_methods = &all_methods[simulate_methods.len()..];
     let network_checks = |methods: &[String]| {
         methods
@@ -1180,6 +1315,7 @@ async fn claim_two_phase_round_trip_succeeds_under_satisfied_minimum_reserve_rul
 
     // ── Simulate ───────────────────────────────────────────────────────────
     let simulate_args = StellarClaimArgs {
+        classic_base: None,
         chain_id: "stellar:testnet".to_owned(),
         balance_id: "ab".repeat(32),
         source_account: Some(claimant_g.clone()),
@@ -1201,13 +1337,12 @@ async fn claim_two_phase_round_trip_succeeds_under_satisfied_minimum_reserve_rul
     // ── Commit ─────────────────────────────────────────────────────────────
     let commit_args = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(claimant_g),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1293,13 +1428,12 @@ async fn claim_commit_denies_under_unsatisfied_minimum_reserve_rule() {
 
     let commit_args = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(SOURCE_G.to_owned()),
         nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1435,6 +1569,7 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
     // ── Simulate: mints a real nonce over a real envelope ──────────────────
     let sim_result = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(claimant_g.clone()),
@@ -1447,13 +1582,12 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
 
     let commit_args = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(claimant_g),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -1515,7 +1649,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
     crate::common::store_signer_identity("svc", "acct", seed);
     let id = test_balance_id();
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(ClaimSubmitSuccessRpcResponder {
             cb_key_xdr: claim_key_xdr(&id),
@@ -1541,6 +1675,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
     let server = WalletServer::new(profile).expect("WalletServer::new");
 
     let simulate_args = StellarClaimArgs {
+        classic_base: None,
         chain_id: "stellar:testnet".to_owned(),
         balance_id: "ab".repeat(32),
         source_account: Some(claimant_g.clone()),
@@ -1559,13 +1694,12 @@ async fn prepare_and_commit_send_the_primary_credential() {
     let (nonce, expires_at_unix_ms, envelope_xdr) = extract_commit_triple(&sim_result);
     let commit_args = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
+        balance_id: Some("ab".repeat(32)),
         source_account: Some(claimant_g),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -1593,8 +1727,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
 
 /// A simulate whose endpoint serves another network is refused before the
 /// claim-entry read and every later read, as an `is_error` envelope rather
-/// than a protocol error. The claim simulate takes its fee from the profile,
-/// so it has no automatic-fee branch.
+/// than a protocol error.
 #[tokio::test]
 #[serial]
 async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() {
@@ -1629,6 +1762,7 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
 
     let (result, built) =
         crate::common::clients_built_by(server.call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(claimant_g),
@@ -1647,7 +1781,7 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
 }
 
 /// Mounts the round-trip responder for a claim by the signer of `seed`.
-async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
+async fn claim_endpoint(seed: [u8; 32], balance: i64) -> (MockServer, String) {
     let claimant_g = gstrkey_for_seed(seed);
     keyring_core::Entry::new("svc", "acct")
         .expect("Entry::new")
@@ -1666,12 +1800,7 @@ async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
                 CLAIM_AMOUNT_STROOPS,
             ),
             account_key_xdr: account_ledger_key_xdr(&claimant_g),
-            account_xdr: account_entry_xdr_with_seq(
-                &claimant_g,
-                SOURCE_BALANCE_STROOPS,
-                0,
-                SOURCE_SEQ,
-            ),
+            account_xdr: account_entry_xdr_with_seq(&claimant_g, balance, 0, SOURCE_SEQ),
             network: crate::common::EndpointNetwork::testnet(),
         })
         .mount(&server)
@@ -1679,37 +1808,66 @@ async fn claim_endpoint(seed: [u8; 32]) -> (MockServer, String) {
     (server, claimant_g)
 }
 
-/// The claim prepare always uses the profile fee; above the cap it refuses
-/// with the profile-fee text.
+/// Claim preparation names the default source at the cap and returns
+/// typed balance refusals for an unreadable balance or an unaffordable fee.
 #[tokio::test]
 #[serial]
 async fn claim_prepare_fee_above_cap_refuses() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     install_test_nonce_key();
-    let (rpc, claimant_g) = claim_endpoint([0x48; 32]).await;
-    let mut profile = testnet_profile_with_rpc(&rpc.uri());
-    profile.classic_fee_per_op_stroops = Some(500);
-    profile.classic_max_fee_per_op_stroops = Some(400);
-    let server = WalletServer::new(profile).expect("WalletServer::new");
+    for (balance, fee, cap, expected_code, expected) in [
+        (
+            -1,
+            None,
+            None,
+            "validation.amount_out_of_range",
+            "negative amount",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            Some(500),
+            Some(400),
+            "fees.percentile_exceeds_cap",
+            "classic_fee_per_op_stroops must not exceed classic_max_fee_per_op_stroops; lower \
+             classic_fee_per_op_stroops or raise classic_max_fee_per_op_stroops.",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            None,
+            Some(99),
+            "fees.percentile_exceeds_cap",
+            "the default per-operation fee 100 stroops exceeds",
+        ),
+        (
+            SOURCE_BALANCE_STROOPS,
+            Some(u32::MAX),
+            None,
+            "ledger.insufficient_balance",
+            "insufficient balance of XLM: have 99, need 429.4967295",
+        ),
+    ] {
+        let (rpc, claimant_g) = claim_endpoint([0x48; 32], balance).await;
+        let mut profile = testnet_profile_with_rpc(&rpc.uri());
+        profile.classic_fee_per_op_stroops = fee;
+        profile.classic_max_fee_per_op_stroops = cap;
+        let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    let result = server
-        .call_stellar_claim(StellarClaimArgs {
-            chain_id: "stellar:testnet".to_owned(),
-            balance_id: "ab".repeat(32),
-            source_account: Some(claimant_g),
-            business_id: None,
-        })
-        .await
-        .unwrap();
+        let result = server
+            .call_stellar_claim(StellarClaimArgs {
+                classic_base: None,
+                chain_id: "stellar:testnet".to_owned(),
+                balance_id: "ab".repeat(32),
+                source_account: Some(claimant_g),
+                business_id: None,
+            })
+            .await
+            .unwrap();
 
-    let (code, message, _) = crate::common::assert_business_envelope(&result);
-    assert_eq!(code, "fees.percentile_exceeds_cap");
-    assert_eq!(
-        message,
-        "classic_fee_per_op_stroops must not exceed classic_max_fee_per_op_stroops; lower \
-         classic_fee_per_op_stroops or raise classic_max_fee_per_op_stroops."
-    );
+        let (code, message, _) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, expected_code);
+        assert!(message.contains(expected), "{message}");
+    }
 }
 
 /// The commit refuses an envelope whose fee exceeds the cap, before it signs
@@ -1733,11 +1891,12 @@ async fn claim_commit_fee_above_cap_refuses() {
     )])
     .expect("mock keyring store init");
     install_test_nonce_key();
-    let (rpc, claimant_g) = claim_endpoint([0x49; 32]).await;
+    let (rpc, claimant_g) = claim_endpoint([0x49; 32], SOURCE_BALANCE_STROOPS).await;
     let profile = testnet_profile_with_rpc(&rpc.uri());
     let server = WalletServer::new(profile.clone()).expect("WalletServer::new");
     let simulated = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(claimant_g.clone()),
@@ -1760,13 +1919,12 @@ async fn claim_commit_fee_above_cap_refuses() {
     let result = capped_server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: "ab".repeat(32),
+            balance_id: Some("ab".repeat(32)),
             source_account: Some(claimant_g),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1820,6 +1978,8 @@ enum ClaimCase {
     FullTrustline,
     ValidTrustline,
     DivergingTrustline,
+    /// The source issues the balance's asset, so it holds no trustline.
+    Issuer,
     WrongIdPrepare,
     WrongIdCommit,
 }
@@ -1862,6 +2022,13 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         .set_password(&sstrkey_for_seed([0x74; 32]))
         .unwrap();
     crate::common::store_signer_identity("svc", &account, [0x74; 32]);
+    let issuer = if case == ClaimCase::Issuer {
+        source.as_str()
+    } else {
+        OTHER_G
+    };
+    let line_key =
+        stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(&source, "USD", issuer);
     let id = test_balance_id();
     let mut entries = vec![
         (
@@ -1885,15 +2052,14 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
             | ClaimCase::FullTrustline
             | ClaimCase::ValidTrustline
             | ClaimCase::DivergingTrustline
+            | ClaimCase::Issuer
     ) {
-        use stellar_agent_test_support::xdr_fixtures::{
-            trustline_entry_xdr, trustline_ledger_key_xdr,
-        };
+        use stellar_agent_test_support::xdr_fixtures::trustline_entry_xdr;
         use stellar_xdr::{
             Asset, LedgerEntryData, Limits, ReadXdr as _, TrustLineAsset, WriteXdr as _,
         };
         let mut line = LedgerEntryData::from_xdr_base64(
-            trustline_entry_xdr(&source, "USD", OTHER_G, 0),
+            trustline_entry_xdr(&source, "USD", issuer, 0),
             Limits::none(),
         )
         .unwrap();
@@ -1910,10 +2076,12 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         };
         entry.asset = Asset::CreditAlphanum4(asset.clone());
         entries[1].1 = balance.to_xdr_base64(Limits::none()).unwrap();
-        entries.push((
-            trustline_ledger_key_xdr(&source, "USD", OTHER_G),
-            line.to_xdr_base64(Limits::none()).unwrap(),
-        ));
+        if case != ClaimCase::Issuer {
+            entries.push((
+                line_key.clone(),
+                line.to_xdr_base64(Limits::none()).unwrap(),
+            ));
+        }
     }
     let primary = MockServer::start().await;
     Mock::given(method("POST"))
@@ -1972,6 +2140,7 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     let server = WalletServer::new(profile.clone()).unwrap();
     let prepared = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(source.clone()),
@@ -1983,6 +2152,12 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         assert_eq!(
             call_result_json(&prepared)["error"]["code"],
             "protocol.xdr_codec_failed"
+        );
+        assert!(
+            call_result_json(&prepared)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("claim.wallet_error: ")
         );
         assert!(call_result_json(&prepared)["data"]["approval"].is_null());
         assert!(received_methods(&oracle).await.is_empty());
@@ -2031,7 +2206,11 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         };
         match case {
             ClaimCase::FrozenTrustline => trustline.flags = 0,
-            ClaimCase::FullTrustline => trustline.balance = trustline.limit,
+            ClaimCase::FullTrustline => {
+                trustline.balance = trustline.limit - CLAIM_AMOUNT_STROOPS;
+                trustline.ext =
+                    stellar_agent_test_support::xdr_fixtures::trustline_liabilities(1, 0);
+            }
             ClaimCase::DivergingTrustline => trustline.balance = 1,
             _ => {}
         }
@@ -2074,13 +2253,12 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     };
     let commit = StellarClaimCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        balance_id: "ab".repeat(32),
-        source_account: Some(source),
+        balance_id: Some("ab".repeat(32)),
+        source_account: Some(source.clone()),
         nonce: Some(nonce),
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let server = if case == ClaimCase::Cap {
@@ -2099,7 +2277,10 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     if expected.contains('.') {
         let (code, text, _) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, expected, "{body}");
-        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            usize::from(case == ClaimCase::Expiring)
+        );
         assert_eq!(
             stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
             signs
@@ -2111,6 +2292,9 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
                 .any(|m| m == "sendTransaction")
         );
         assert!(!text.contains("synthetic-wrong-network"));
+        if case == ClaimCase::WrongIdCommit {
+            assert!(text.starts_with("claim.wallet_error: "), "{text}");
+        }
         if case == ClaimCase::Cap {
             assert!(received_methods(&oracle).await.is_empty());
         }
@@ -2165,7 +2349,11 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
             let replay = server.call_stellar_claim_commit(commit).await.unwrap();
             let (code, _, _) = crate::common::assert_business_envelope(&replay);
             assert_eq!(code, "nonce.replayed");
-            assert_eq!(reads.load(Ordering::SeqCst), 2, "a replay loads no signer");
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                3,
+                "a replay loads the signer once and never signs"
+            );
         }
         return;
     }
@@ -2177,6 +2365,15 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     assert_eq!(pending.len(), 1);
     assert!(submitted.is_empty());
     if expected == "passed" {
+        for endpoint in [&primary, &oracle] {
+            let asked = endpoint
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| String::from_utf8_lossy(&request.body).contains(&line_key));
+            assert_eq!(asked, case == ClaimCase::ValidTrustline, "{case:?}");
+        }
         assert_eq!(pending[0]["witness"]["provider"], oracle.uri());
         assert_eq!(pending[0]["witness"]["ledger"], 1001);
         assert_eq!(
@@ -2253,6 +2450,14 @@ async fn legacy_claim_commit_rechecks_trustline_before_signing() {
     witness_claim_case(ClaimCase::FullTrustline, "claim.trustline_limit").await;
     witness_claim_case(ClaimCase::ValidTrustline, "passed").await;
     witness_claim_case(ClaimCase::Pass, "passed").await;
+}
+
+/// The network needs no trustline for an issuer that receives its own asset,
+/// so neither endpoint is asked for one.
+#[tokio::test]
+#[serial]
+async fn an_issuer_claims_its_own_asset_without_a_trustline() {
+    witness_claim_case(ClaimCase::Issuer, "passed").await;
 }
 
 #[tokio::test]

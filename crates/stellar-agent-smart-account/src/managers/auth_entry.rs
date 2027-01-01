@@ -7,22 +7,24 @@
 
 use crate::submit::CheckedSigningRules;
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::smart_account::auth_digest::compute_auth_digest;
 use stellar_agent_core::smart_account::rule_id::{ContextRuleId, encode_context_rule_ids};
 use stellar_agent_network::signing::{Signer, SmartAccountAuthDigest, SorobanAuthPayload};
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, SimulatedResources, check_simulated_resources,
+};
 use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_soroban_auth::{AuthCredentialsVersion, auth_signature_payload};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, BytesM, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
-    InvokeContractArgs, InvokeHostFunctionOp, Limits, Operation, OperationBody, PublicKey,
-    ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAddressCredentials,
-    SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-    SorobanCredentials, Uint256, VecM, WriteXdr,
+    AccountId, BytesM, HashIdPreimage, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
+    Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal,
+    ScVec, SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
 };
 
 use crate::SaError;
@@ -31,7 +33,7 @@ use crate::signing::divergence::{
     EnvelopeContext, SimulationContext, detect_simulation_divergence,
 };
 use crate::signing::gate::{SignerMatch, SigningGate, SigningRequest};
-use stellar_agent_network::{AuthSubject, SignerDescriptor, SigningPayload};
+use stellar_agent_network::{AuthSubject, IntentSubject, SignerDescriptor, SigningPayload};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Classic (Ed25519) source-account auth signature ScVal
@@ -52,19 +54,19 @@ impl std::fmt::Display for ClassicSigScValStep {
 /// ScVal: `ScVal::Vec([ScVal::Map([{public_key: Bytes<32>, signature: Bytes<64>}])])`.
 ///
 /// Cross-reference: js-stellar-base auth.js:171-184 (canonical encoding for
-/// `SorobanCredentials::Address` whose address is a Stellar account).
+/// address credentials whose address is a Stellar account).
 ///
 /// Shared by [`build_and_sign_delegated_g_key_entry`] and
-/// `timelock_submit`'s per-signer re-signing loop — both attach a classic
-/// G-key signature to a `SorobanCredentials::Address` entry.
+/// `timelock_submit`'s per-signer re-signing loop; both attach a classic
+/// G-key signature to a `SorobanCredentials::AddressV2` entry.
 ///
 /// # Errors
 ///
-/// Every step's `TryFrom` conversion is unreachable in practice — `pubkey`
+/// Every step's `TryFrom` conversion is unreachable in practice: `pubkey`
 /// and `signature_bytes` are always fixed-size (32 and 64 bytes) and the
 /// symbol literals are short ASCII, none of which can exceed their target
-/// XDR types' length limits — but the typed [`ClassicSigScValStep`] error
-/// keeps each call site's existing error text exact.
+/// XDR types' length limits. The typed [`ClassicSigScValStep`] error names
+/// the failed step, and each call site prepends its own prefix.
 pub(crate) fn build_classic_signature_scval(
     pubkey: &[u8; 32],
     signature_bytes: &[u8],
@@ -130,9 +132,9 @@ pub struct AuthorizationSimulation {
 ///
 /// The fields are public, so the digests are only as trustworthy as the
 /// facts they were computed from: [`Self::validate`] recomputes both from
-/// `network_id`, `nonce`, `signature_expiration_ledger`, `root_invocation`
-/// and `context_rule_ids`, and every function in this crate that signs a
-/// partial calls it before any signer key access.
+/// `smart_account`, `network_id`, `nonce`, `signature_expiration_ledger`,
+/// `root_invocation` and `context_rule_ids`, and every function in this crate
+/// that signs a partial calls it before any signer key access.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartialSorobanAuthorizationEntry {
@@ -146,7 +148,7 @@ pub struct PartialSorobanAuthorizationEntry {
     pub signature_expiration_ledger: u32,
     /// Root invocation that the auth entry authorises.
     pub root_invocation: SorobanAuthorizedInvocation,
-    /// SHA-256 of `HashIdPreimage::SorobanAuthorization` XDR.
+    /// SHA-256 of `HashIdPreimage::SorobanAuthorizationWithAddress` XDR.
     pub signature_payload: [u8; 32],
     /// SHA-256 of `signature_payload || encode_context_rule_ids(rule_ids)`.
     pub auth_digest: [u8; 32],
@@ -159,11 +161,11 @@ impl PartialSorobanAuthorizationEntry {
     /// its `signature_payload` and `auth_digest` are the values its own facts
     /// produce.
     ///
-    /// Recomputes `signature_payload` from `network_id`, `nonce`,
-    /// `signature_expiration_ledger` and `root_invocation`, and `auth_digest`
-    /// from that payload and `context_rule_ids`, so `network_id` cannot
-    /// misstate the network the signature commits to. `smart_account` is
-    /// part of neither digest and is not checked.
+    /// Recomputes `signature_payload` from `smart_account`, `network_id`,
+    /// `nonce`, `signature_expiration_ledger` and `root_invocation`, and
+    /// `auth_digest` from that payload and `context_rule_ids`, so neither
+    /// `smart_account` nor `network_id` can misstate what the signature
+    /// commits to.
     ///
     /// # Errors
     ///
@@ -180,6 +182,7 @@ impl PartialSorobanAuthorizationEntry {
             return Err(SaError::MainnetWriteForbidden);
         }
         let (signature_payload, auth_digest) = derive_digests(
+            &self.smart_account,
             self.network_id,
             self.nonce,
             self.signature_expiration_ledger,
@@ -201,9 +204,10 @@ impl PartialSorobanAuthorizationEntry {
 
     /// Validates the entry with [`Self::validate`] and returns the digest a
     /// signer signs for it, built through
-    /// [`SmartAccountAuthDigest::new`] from the entry's own facts: the type 9
-    /// preimage of `network_id`, `nonce`, `signature_expiration_ledger` and
-    /// `root_invocation`, bound to `context_rule_ids`. Its bytes equal
+    /// [`SmartAccountAuthDigest::new`] from the entry's own facts: the type 10
+    /// preimage of `smart_account`, `network_id`, `nonce`,
+    /// `signature_expiration_ledger` and `root_invocation`, bound to
+    /// `context_rule_ids`. Its bytes equal
     /// `auth_digest`, which validation has just recomputed.
     ///
     /// # Errors
@@ -211,9 +215,10 @@ impl PartialSorobanAuthorizationEntry {
     /// The errors of [`Self::validate`], and
     /// [`SaError::AuthEntryConstructionFailed`] at stage `"context_rule_ids"`
     /// or `"signature_payload"` when the typed digest cannot be built.
-    pub(crate) fn signing_digest(&self) -> Result<SmartAccountAuthDigest, SaError> {
+    pub(super) fn signing_digest(&self) -> Result<SmartAccountAuthDigest, SaError> {
         self.validate()?;
         let preimage = soroban_authorization_preimage(
+            &self.smart_account,
             self.network_id,
             self.nonce,
             self.signature_expiration_ledger,
@@ -225,14 +230,11 @@ impl PartialSorobanAuthorizationEntry {
                 redacted_reason: format!("context_rule_ids XDR encode failed before signing: {e}"),
             }
         })?;
-        SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).map_err(|e| match e {
-            WalletError::Network(NetworkError::MainnetWriteForbidden) => {
-                SaError::MainnetWriteForbidden
-            }
-            other => SaError::AuthEntryConstructionFailed {
+        SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).map_err(|e| {
+            SaError::AuthEntryConstructionFailed {
                 stage: "signature_payload",
-                redacted_reason: format!("auth digest construction failed before signing: {other}"),
-            },
+                redacted_reason: format!("auth digest construction failed before signing: {e}"),
+            }
         })
     }
 }
@@ -269,6 +271,11 @@ fn check_partial_against_passphrase(
 
 /// Builds pre-signature state for a smart-account-targeted invocation.
 ///
+/// `target_contract` is the smart account itself: the invoked contract and
+/// the address the auth digest binds. A caller whose smart account
+/// authorizes a call of another contract uses
+/// [`build_authorization_entry_with_sub_invocations`].
+///
 /// This is the call-site-of-record that prepares the auth digest later signed
 /// by `Signer::sign_auth_digest`. Returns [`PartialSorobanAuthorizationEntry`]
 /// rather than a complete `SorobanAuthorizationEntry` because the signer
@@ -301,12 +308,12 @@ fn check_partial_against_passphrase(
 ///
 /// # Errors
 ///
-/// - [`SaError::RuleIdMismatch`] — index-alignment failures between `rule_ids`
+/// - [`SaError::RuleIdMismatch`]: index-alignment failures between `rule_ids`
 ///   and the simulation auth-context list.
 /// - [`SaError::SimulationDivergence`]: the simulation context differs from
 ///   the envelope context: rule IDs, the per-node auth-context fingerprints
 ///   of the simulated and the signed tree, network, sequence or fee envelope.
-/// - [`SaError::AuthEntryConstructionFailed`] — wallet-internal XDR encoding
+/// - [`SaError::AuthEntryConstructionFailed`]: wallet-internal XDR encoding
 ///   or container-conversion failure during auth-entry assembly. Stage values:
 ///   `"context_rule_ids"` (rule-IDs encode), `"auth_contexts_args"` (args
 ///   `VecM` overflow), `"signature_payload"` (preimage XDR encode).
@@ -319,6 +326,7 @@ pub async fn build_authorization_entry(
     envelope: &EnvelopeContext,
 ) -> Result<PartialSorobanAuthorizationEntry, SaError> {
     build_authorization_entry_with_sub_invocations(
+        target_contract.clone(),
         target_contract,
         function_name,
         args,
@@ -333,7 +341,9 @@ pub async fn build_authorization_entry(
 /// Builds pre-signature state with an explicit `sub_invocations` tree.
 ///
 /// Identical to [`build_authorization_entry`] but allows the caller to inject
-/// a pre-constructed `sub_invocations` tree into the root invocation.
+/// a pre-constructed `sub_invocations` tree into the root invocation, and to
+/// name a `target_contract` other than the authorizing `smart_account`. The
+/// auth digest binds `smart_account`.
 ///
 /// Used by [`crate::submit::submit_signed_invoke`], which passes the
 /// simulated sub-invocations only after they matched the caller's
@@ -349,7 +359,12 @@ pub async fn build_authorization_entry(
 /// `SaError` variants from the underlying `build_authorization_entry` logic
 /// (nonce construction, XDR encoding, signer errors).
 ///
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the smart account and the called contract are separate facts of the entry"
+)]
 pub async fn build_authorization_entry_with_sub_invocations(
+    smart_account: ScAddress,
     target_contract: ScAddress,
     function_name: ScSymbol,
     args: Vec<ScVal>,
@@ -382,13 +397,10 @@ pub async fn build_authorization_entry_with_sub_invocations(
 
     detect_simulation_divergence(&simulation.context, envelope)?;
 
-    let root_invocation = root_contract_invocation(
-        target_contract.clone(),
-        function_name,
-        args,
-        sub_invocations,
-    )?;
+    let root_invocation =
+        root_contract_invocation(target_contract, function_name, args, sub_invocations)?;
     let (signature_payload, auth_digest) = derive_digests(
+        &smart_account,
         simulation.network_id,
         simulation.nonce,
         simulation.signature_expiration_ledger,
@@ -397,7 +409,7 @@ pub async fn build_authorization_entry_with_sub_invocations(
     )?;
 
     Ok(PartialSorobanAuthorizationEntry {
-        smart_account: target_contract,
+        smart_account,
         network_id: simulation.network_id,
         nonce: simulation.nonce,
         signature_expiration_ledger: simulation.signature_expiration_ledger,
@@ -415,6 +427,7 @@ pub async fn build_authorization_entry_with_sub_invocations(
 /// [`PartialSorobanAuthorizationEntry::validate`], so a partial validates
 /// exactly when its digests are the ones the builder would produce.
 fn derive_digests(
+    smart_account: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
@@ -422,6 +435,7 @@ fn derive_digests(
     rule_ids: &[ContextRuleId],
 ) -> Result<([u8; 32], [u8; 32]), SaError> {
     let signature_payload = compute_signature_payload(
+        smart_account,
         network_id,
         nonce,
         signature_expiration_ledger,
@@ -444,8 +458,7 @@ fn root_contract_invocation(
 ) -> Result<SorobanAuthorizedInvocation, SaError> {
     // Manual InvokeContractArgs construction. The OZ `stellar-accounts` v0.7.2
     // surface exposes context-rule operations through contract trait/client
-    // methods, not as standalone argument helper types — re-using a generated
-    // helper would tie us to a particular client harness. Constructing the
+    // methods, not as standalone argument helper types. Constructing the
     // ScVal vector here keeps the builder host-agnostic.
     let args: VecM<ScVal> = args
         .try_into()
@@ -465,42 +478,46 @@ fn root_contract_invocation(
     })
 }
 
-/// The envelope type 9 preimage a smart-account auth entry is signed over:
-/// `network_id`, the entry's `nonce` and `signature_expiration_ledger`, and
-/// its root `invocation`.
+/// The envelope type 10 preimage an auth entry of this crate is signed over:
+/// the credential's `address`, `network_id`, the entry's `nonce` and
+/// `signature_expiration_ledger`, and its root `invocation`.
 pub(crate) fn soroban_authorization_preimage(
+    address: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
     invocation: SorobanAuthorizedInvocation,
 ) -> HashIdPreimage {
-    HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id),
+    stellar_agent_soroban_auth::build_auth_preimage(
+        AuthCredentialsVersion::V2,
+        network_id,
         nonce,
         signature_expiration_ledger,
+        address,
         invocation,
-    })
+    )
 }
 
 fn compute_signature_payload(
+    address: &ScAddress,
     network_id: [u8; 32],
     nonce: i64,
     signature_expiration_ledger: u32,
     invocation: SorobanAuthorizedInvocation,
 ) -> Result<[u8; 32], SaError> {
-    let preimage =
-        soroban_authorization_preimage(network_id, nonce, signature_expiration_ledger, invocation);
-    let preimage_xdr =
-        preimage
-            .to_xdr(Limits::none())
-            .map_err(|e| SaError::AuthEntryConstructionFailed {
-                stage: "signature_payload",
-                redacted_reason: format!(
-                    "soroban authorization preimage XDR encode failed before signing: {e:?}"
-                ),
-            })?;
-    let digest: [u8; 32] = Sha256::digest(preimage_xdr).into();
-    Ok(digest)
+    let preimage = soroban_authorization_preimage(
+        address,
+        network_id,
+        nonce,
+        signature_expiration_ledger,
+        invocation,
+    );
+    auth_signature_payload(&preimage).map_err(|e| SaError::AuthEntryConstructionFailed {
+        stage: "signature_payload",
+        redacted_reason: format!(
+            "soroban authorization preimage XDR encode failed before signing: {e}"
+        ),
+    })
 }
 
 /// Completes a [`PartialSorobanAuthorizationEntry`] by attaching the signer's
@@ -519,19 +536,19 @@ fn compute_signature_payload(
 /// [`Signer::public_key`] once to derive the user's Stellar address, then
 /// [`Signer::sign_auth_digest`] once to produce the 64-byte ed25519
 /// signature, then assembles the on-chain canonical `AuthPayload` ScVal and
-/// wraps it in [`SorobanCredentials::Address`].
+/// wraps it in [`SorobanCredentials::AddressV2`].
 ///
 /// # Call sites
 ///
-/// One of the three call sites of [`Signer::sign_auth_digest`] in the
-/// workspace, beside [`complete_authorization_entry_multi_signer`] and the
-/// crate-internal mixed-signer collector; each validates its partial before
-/// any signer key access. Smart-account code paths must not invoke the
-/// `sign_tx_payload` primitive.
+/// Signs through the path of [`complete_authorization_entry_multi_signer`]
+/// with one signer. That path and the crate-internal external-Ed25519 collector
+/// are the two call sites of [`Signer::sign_auth_digest`] in the workspace;
+/// each validates its partial before any signer key access. Smart-account
+/// code paths must not invoke the `sign_tx_payload` primitive.
 ///
 /// # AuthPayload shape (OZ canonical)
 ///
-/// The signature ScVal stored in `SorobanCredentials::Address::signature`
+/// The signature ScVal stored in `SorobanCredentials::AddressV2::signature`
 /// follows the v0.7.0 OZ smart-account contract format:
 ///
 /// ```text
@@ -555,14 +572,11 @@ fn compute_signature_payload(
 ///   [`SaError::AuthEntryBindingMismatch`]: `partial` fails
 ///   [`PartialSorobanAuthorizationEntry::validate`]; no signer method was
 ///   called.
-/// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"` —
-///   signer `public_key()` fetch or `sign_auth_digest()` failure, or any of
-///   the bounded ScVal/ScMap/VecM/BytesM conversions used to build the
-///   AuthPayload shape. The conversions are infallible by construction for
-///   bounded inputs (1 signer, ≤ 15 rule_ids per OZ caps, fixed
-///   pubkey/signature byte widths) but the result type is preserved for
-///   trait uniformity and for the future hardware-signer paths where the
-///   upstream `WalletError` propagation is the substantive failure case.
+/// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"`:
+///   the signer's `public_key()` or `sign_auth_digest()` call fails, or a
+///   ScVal/ScMap/VecM/BytesM conversion that builds the AuthPayload fails.
+///   The conversions do not fail for one signer, at most 15 rule IDs (the OZ
+///   cap) and the fixed key and signature widths.
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
@@ -593,51 +607,15 @@ pub(crate) async fn complete_authorization_entry_within_budget(
     signer: &(dyn Signer + Send + Sync),
     budget: Option<PreSubmitBudget>,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
-    checked_rules.check_binding(
-        &partial.smart_account,
-        partial.network_id,
-        &partial.context_rule_ids,
-    )?;
-    let digest = partial.signing_digest()?;
-
-    let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, signer.public_key())
-        .await?
-        .map_err(|e| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: format!("signer public_key fetch failed before signing: {e}"),
-        })?;
-
-    gate.authorize(SigningRequest {
-        subject: AuthSubject::smart_account(&partial.smart_account)
-            .map_err(|field| SaError::IntentBindingMismatch { field })?,
-        signer: SignerMatch::Exact(SignerDescriptor::Delegated { account: pubkey.0 }),
-        payload: SigningPayload::AuthDigest(*digest.as_bytes()),
-    })?;
-    let signature_bytes = sign_within_budget(
+    complete_authorization_entry_multi_signer_within_budget(
+        gate,
+        checked_rules,
+        partial,
+        &[signer],
         budget,
-        SIGN_AUTH_DIGEST_STAGE,
-        signer.sign_auth_digest(&digest),
+        "signer public_key fetch failed before signing",
     )
-    .await?
-    .map_err(|e| SaError::AuthEntryConstructionFailed {
-        stage: "auth_payload",
-        redacted_reason: format!("auth-digest signing failed: {e}"),
-    })?;
-
-    let auth_payload =
-        build_auth_payload_scval(pubkey.0, &signature_bytes, &partial.context_rule_ids)?;
-
-    let credentials = SorobanCredentials::Address(SorobanAddressCredentials {
-        address: partial.smart_account,
-        nonce: partial.nonce,
-        signature_expiration_ledger: partial.signature_expiration_ledger,
-        signature: auth_payload,
-    });
-
-    Ok(SorobanAuthorizationEntry {
-        credentials,
-        root_invocation: partial.root_invocation,
-    })
+    .await
 }
 
 /// One signer's contribution to the `AuthPayload` `signers` map.
@@ -650,12 +628,12 @@ pub(crate) async fn complete_authorization_entry_within_budget(
 /// Byte-layout source: OZ `packages/accounts/src/smart_account/storage.rs:96-102`
 /// (SHA `a9c4216`), `pub enum Signer { Delegated(Address), External(Address, Bytes) }`.
 #[derive(Clone, Debug)]
-pub(crate) enum AuthPayloadSigner {
+enum AuthPayloadSigner {
     /// OZ `Signer::Delegated(Address)`. Map key
     /// `Vec([Symbol("Delegated"), Address(g_key)])`; the signature is the raw
     /// ed25519 signature over `auth_digest`, stored for audit-trail
     /// completeness (the on-chain `authenticate(Delegated)` branch does NOT
-    /// verify this value — it calls `addr.require_auth_for_args((auth_digest,))`
+    /// verify this value; it calls `addr.require_auth_for_args((auth_digest,))`
     /// instead, satisfied by a separate G-key sub-entry;
     /// `storage.rs:352-354`, SHA `a9c4216`).
     Delegated {
@@ -667,7 +645,7 @@ pub(crate) enum AuthPayloadSigner {
     /// OZ `Signer::External(Address, Bytes)` verified by an Ed25519 verifier
     /// contract. Map key `Vec([Symbol("External"), Address(verifier),
     /// Bytes(pubkey32)])`; the signature is the raw 64-byte ed25519 signature
-    /// over the 32-byte `auth_digest` and is **load-bearing** — on-chain
+    /// over the 32-byte `auth_digest` and is **load-bearing**: on-chain
     /// `authenticate(External)` passes `sig_payload = auth_digest.to_bytes()`,
     /// `key_data`, and this value to `VerifierClient::verify`
     /// (`storage.rs:341-350`, SHA `a9c4216`), which for the Ed25519 verifier is
@@ -725,24 +703,6 @@ impl AuthPayloadSigner {
     }
 }
 
-/// Constructs the on-chain canonical `AuthPayload` ScVal for a single
-/// Delegated ed25519 signer.
-///
-/// See [`complete_authorization_entry`] for the encoding contract.
-fn build_auth_payload_scval(
-    pubkey_bytes: [u8; 32],
-    signature_bytes: &[u8; 64],
-    context_rule_ids: &[ContextRuleId],
-) -> Result<ScVal, SaError> {
-    build_multi_signer_auth_payload_scval(
-        &[AuthPayloadSigner::Delegated {
-            pubkey: pubkey_bytes,
-            signature: *signature_bytes,
-        }],
-        context_rule_ids,
-    )
-}
-
 /// Constructs the on-chain canonical `AuthPayload` ScVal for a heterogeneous
 /// set of Delegated and/or External-Ed25519 signers.
 ///
@@ -763,8 +723,7 @@ fn build_auth_payload_scval(
 /// entries; within a kind the order reduces to the differing suffix (pubkey /
 /// verifier). For an all-Delegated set this is byte-identical to sorting by
 /// pubkey bytes (the keys share the `"Delegated"` tag and differ only in the
-/// Account address suffix), so there is no regression for the existing
-/// quorum/multi-signer paths.
+/// Account address suffix).
 ///
 /// The on-chain canonical shape is
 /// `AuthPayload { signers: Map<Signer, Bytes>, context_rule_ids: Vec<u32> }`
@@ -775,7 +734,7 @@ fn build_auth_payload_scval(
 /// # Errors
 ///
 /// Returns [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"` on
-/// any XDR encoding failure or `signers` empty.
+/// any XDR encoding failure.
 fn build_multi_signer_auth_payload_scval(
     signers: &[AuthPayloadSigner],
     context_rule_ids: &[ContextRuleId],
@@ -784,12 +743,6 @@ fn build_multi_signer_auth_payload_scval(
         stage: "auth_payload",
         redacted_reason: reason,
     };
-
-    if signers.is_empty() {
-        return Err(auth_payload_err(
-            "build_multi_signer_auth_payload_scval: signers must not be empty".to_owned(),
-        ));
-    }
 
     // Build (key, value) pairs, then sort by the key ScVal's canonical Ord.
     let mut keyed: Vec<(ScVal, ScVal)> = Vec::with_capacity(signers.len());
@@ -860,9 +813,8 @@ fn build_multi_signer_auth_payload_scval(
 /// collected into a single `AuthPayload` with N entries in the `signers` map,
 /// producing ONE `SorobanAuthorizationEntry` for the smart account contract.
 ///
-/// This is the multi-signer counterpart to [`complete_authorization_entry`]:
-/// single-signer callers use the existing function; the quorum path uses this
-/// one.
+/// This is the multi-signer counterpart to [`complete_authorization_entry`],
+/// the single-signer function; the quorum path uses this one.
 ///
 /// # On-chain authentication
 ///
@@ -875,17 +827,15 @@ fn build_multi_signer_auth_payload_scval(
 /// # Signers-map value choice
 ///
 /// The OpenZeppelin `authenticate(Delegated(addr))` path only calls
-/// `addr.require_auth_for_args((auth_digest,))` — it does NOT verify the Map value's
-/// `sig_data` parameter for the `Delegated` variant, so an empty-bytes placeholder
-/// would also pass. The real signature lives in the
+/// `addr.require_auth_for_args((auth_digest,))`; it does NOT verify the Map value's
+/// `sig_data` parameter for the `Delegated` variant. The real signature lives in the
 /// separate per-signer delegated G-key sub-auth-entry which the wallet emits at
 /// `authorization.rs::collect_group_entries`.
 ///
-/// The wallet stores the actual 64-byte Ed25519 signature here (not empty bytes) for
-/// audit-trail completeness — every byte sent on the wire is grep-able to the producing
-/// signer. Functionally both shapes pass `__check_auth`; storing the signature adds ~64 bytes
-/// per signer to the wire payload + chain XDR. This choice is intentional
-/// (audit-trail completeness over minimal wire size).
+/// The wallet stores the actual 64-byte Ed25519 signature here for
+/// audit-trail completeness: every byte sent on the wire is grep-able to the producing
+/// signer. Storing the signature adds ~64 bytes
+/// per signer to the wire payload + chain XDR.
 ///
 /// Consumes the manager's checked rule set. The account, network and rule IDs
 /// must match the entry, or `AuthEntryBindingMismatch` refuses before key access.
@@ -918,14 +868,19 @@ pub async fn complete_authorization_entry_multi_signer(
         partial,
         signers,
         None,
+        MULTI_SIGNER_KEY_READ_FAILED,
     )
     .await
 }
 
+/// The reason prefix of a failed `public_key()` call on the multi-signer path.
+pub(super) const MULTI_SIGNER_KEY_READ_FAILED: &str = "signer public_key fetch failed";
+
 /// [`complete_authorization_entry_multi_signer`] with each signer call
 /// bounded by `budget` when there is one, at [`SIGN_AUTH_DIGEST_STAGE`] (see
 /// [`sign_within_budget`]): a signature cut at the deadline is followed by no
-/// other signer's.
+/// other signer's. `public_key_failure` opens the reason of a failed
+/// `public_key()` call.
 ///
 /// # Errors
 ///
@@ -934,12 +889,13 @@ pub async fn complete_authorization_entry_multi_signer(
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
+pub(super) async fn complete_authorization_entry_multi_signer_within_budget(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
     signers: &[&(dyn Signer + Send + Sync)],
     budget: Option<PreSubmitBudget>,
+    public_key_failure: &str,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
     checked_rules.check_binding(
         &partial.smart_account,
@@ -959,14 +915,14 @@ pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
     // Collect Delegated AuthPayload descriptors for all qualifying signers.
     // This is the homogeneous Delegated quorum path; the External-Ed25519 arm
     // is driven through `sign_with_ed25519_rule` /
-    // `complete_authorization_entry_mixed`.
+    // `collect_external_ed25519_entries_within_budget`.
     let mut descriptors: Vec<AuthPayloadSigner> = Vec::with_capacity(signers.len());
     for signer in signers {
         let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, signer.public_key())
             .await?
             .map_err(|e| SaError::AuthEntryConstructionFailed {
                 stage: "auth_payload",
-                redacted_reason: format!("signer public_key fetch failed: {e}"),
+                redacted_reason: format!("{public_key_failure}: {e}"),
             })?;
 
         gate.authorize(SigningRequest {
@@ -995,7 +951,7 @@ pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
     let auth_payload =
         build_multi_signer_auth_payload_scval(&descriptors, &partial.context_rule_ids)?;
 
-    let credentials = SorobanCredentials::Address(SorobanAddressCredentials {
+    let credentials = SorobanCredentials::AddressV2(SorobanAddressCredentials {
         address: partial.smart_account,
         nonce: partial.nonce,
         signature_expiration_ledger: partial.signature_expiration_ledger,
@@ -1009,85 +965,47 @@ pub(crate) async fn complete_authorization_entry_multi_signer_within_budget(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Heterogeneous (Delegated + External-Ed25519) signing
+// External-Ed25519 signing
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// How one signer authenticates against the smart-account rule.
+/// A signer authenticated as OZ `Signer::External(Address, Bytes)` by an
+/// Ed25519 verifier contract.
 ///
 /// Byte-layout source: OZ `packages/accounts/src/smart_account/storage.rs:96-102`
 /// (SHA `a9c4216`), `pub enum Signer { Delegated(Address), External(Address, Bytes) }`.
-#[derive(Clone, Debug)]
-pub(crate) enum MixedSignerKind {
-    /// OZ `Signer::Delegated(Address)`: authenticated via a nested host-level
-    /// `require_auth_for_args((auth_digest,))`, which requires a **separate**
-    /// G-key `SorobanAuthorizationEntry` (`storage.rs:352-354`, SHA `a9c4216`).
-    ///
-    /// Part of the heterogeneous-signer contract [`collect_mixed_signer_entries`]
-    /// implements (a caller may mix Delegated and External signers); the
-    /// production caller that supplies a Delegated kind through the mixed
-    /// collector is the CLI submit path, wired alongside the delegation
-    /// acceptance. Exercised by the mixed-set unit tests in the meantime.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "spec-mandated heterogeneous-signer variant; production mixed-collector \
-                      caller lands with the CLI submit wiring; unit-tested now"
-        )
-    )]
-    Delegated,
-    /// OZ `Signer::External(Address, Bytes)` verified by an Ed25519 verifier
-    /// contract at `verifier`: authenticated entirely inside the WASM-to-WASM
-    /// `VerifierClient::verify` call (`storage.rs:341-350`, SHA `a9c4216`).
-    /// There is NO nested host-level auth call, so an External signer needs NO
-    /// secondary G-key sub-entry.
-    ExternalEd25519 {
-        /// The Ed25519 verifier contract address named by the External signer.
-        verifier: ScAddress,
-    },
-}
-
-/// A signer paired with the way it authenticates against the rule.
+/// The signer is authenticated entirely inside the WASM-to-WASM
+/// `VerifierClient::verify` call (`storage.rs:341-350`, SHA `a9c4216`).
+/// There is NO nested host-level auth call, so an External signer needs NO
+/// secondary G-key sub-entry.
 ///
-/// Used by [`collect_mixed_signer_entries`] to build a heterogeneous signer set
-/// (any mix of Delegated and External-Ed25519 signers) that all sign the same
-/// `auth_digest`.
-pub(crate) struct MixedSigner<'a> {
+/// Used by [`collect_external_ed25519_entries`] to build a signer set that all
+/// sign the same `auth_digest`.
+pub(crate) struct ExternalEd25519Signer<'a> {
     /// The signing capability (raw ed25519 key held by software or keyring).
-    pub signer: &'a (dyn Signer + Send + Sync),
-    /// How this signer authenticates (drives both the AuthPayload key shape and
-    /// whether a G-key sub-entry is emitted).
-    pub kind: MixedSignerKind,
+    pub(crate) signer: &'a (dyn Signer + Send + Sync),
+    /// The Ed25519 verifier contract address named by the External signer.
+    pub(crate) verifier: ScAddress,
 }
 
-/// Completes a [`PartialSorobanAuthorizationEntry`] for a heterogeneous set of
-/// Delegated and/or External-Ed25519 signers, returning the smart-account auth
-/// entry **plus** exactly one Delegated G-key sub-entry per Delegated signer.
+/// Completes a [`PartialSorobanAuthorizationEntry`] for a set of
+/// External-Ed25519 signers, returning the smart-account auth entry alone.
 ///
-/// This is the External-Ed25519-capable counterpart to
-/// [`complete_authorization_entry_multi_signer`] +
-/// [`crate::managers::authorization`]'s G-key loop. Every signer signs the same
-/// `partial.auth_digest` via [`Signer::sign_auth_digest`], which for both kinds
-/// produces the raw 64-byte ed25519 signature over the 32-byte digest.
+/// This is the External-Ed25519 counterpart to
+/// [`complete_authorization_entry_multi_signer`]. Every signer signs the same
+/// `partial.auth_digest` via [`Signer::sign_auth_digest`], which produces the
+/// raw 64-byte ed25519 signature over the 32-byte digest.
 ///
-/// # Delegated vs External routing
+/// # External routing
 ///
-/// - **Delegated** signers are keyed as
-///   `Vec([Symbol("Delegated"), Address(g_key)])` in the AuthPayload `signers`
-///   map, and each one gets a secondary G-key `SorobanAuthorizationEntry` (the
-///   OZ `authenticate(Delegated)` branch calls
-///   `addr.require_auth_for_args((auth_digest,))`, which the host requires an
-///   explicit entry for — `storage.rs:352-354`, SHA `a9c4216`).
-/// - **External-Ed25519** signers are keyed as
-///   `Vec([Symbol("External"), Address(verifier), Bytes(pubkey32)])`, and the
-///   signature value is **load-bearing**: the OZ `authenticate(External)` branch
-///   verifies it inside `VerifierClient::verify` (`storage.rs:341-350`,
-///   SHA `a9c4216`). An External signer therefore gets **no** G-key sub-entry —
-///   building one would target a non-existent G-key address and is unnecessary
-///   because possession is already proven by the verifier-contract call.
+/// External-Ed25519 signers are keyed as
+/// `Vec([Symbol("External"), Address(verifier), Bytes(pubkey32)])` in the
+/// AuthPayload `signers` map, and the signature value is **load-bearing**: the
+/// OZ `authenticate(External)` branch verifies it inside
+/// `VerifierClient::verify` (`storage.rs:341-350`, SHA `a9c4216`). An External
+/// signer therefore gets **no** G-key sub-entry: the verifier-contract call
+/// proves possession.
 ///
-/// The returned vector is `[smart_account_entry, delegated_g_key_entry*]`; its
-/// length is `1 + (number of Delegated signers)`.
+/// The returned vector holds exactly the smart-account entry.
 ///
 /// # Mainnet and network binding
 ///
@@ -1096,8 +1014,7 @@ pub(crate) struct MixedSigner<'a> {
 /// access it refuses a mainnet `network_passphrase`, validates `partial`
 /// with [`PartialSorobanAuthorizationEntry::validate`], and refuses a
 /// `network_passphrase` whose network ID differs from `partial.network_id`,
-/// so the smart-account entry and the delegated G-key entries are signed for
-/// one network.
+/// so the smart-account entry is signed for one network.
 ///
 /// # Errors
 ///
@@ -1108,50 +1025,46 @@ pub(crate) struct MixedSigner<'a> {
 ///   `network_passphrase` names another network than `partial.network_id`
 ///   (`field` `"network_id"`).
 /// - [`SaError::AuthEntryConstructionFailed`] with `stage = "auth_payload"`
-///   when `signers` is empty, when any signer's `public_key()` /
-///   `sign_auth_digest()` fails, or on any XDR encoding failure.
+///   when any signer's `public_key()` / `sign_auth_digest()` fails, or on
+///   any XDR encoding failure.
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn collect_mixed_signer_entries(
+pub(crate) async fn collect_external_ed25519_entries(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
-    signers: &[MixedSigner<'_>],
-    signature_expiration_ledger: u32,
+    signers: &[ExternalEd25519Signer<'_>],
     network_passphrase: &str,
 ) -> Result<Vec<SorobanAuthorizationEntry>, SaError> {
-    collect_mixed_signer_entries_within_budget(
+    collect_external_ed25519_entries_within_budget(
         gate,
         checked_rules,
         partial,
         signers,
-        signature_expiration_ledger,
         network_passphrase,
         None,
     )
     .await
 }
 
-/// [`collect_mixed_signer_entries`] with each signer call bounded by `budget`
+/// [`collect_external_ed25519_entries`] with each signer call bounded by `budget`
 /// when there is one (see [`sign_within_budget`]): the auth-digest
-/// signatures at [`SIGN_AUTH_DIGEST_STAGE`], the delegated G-key entries at
-/// [`SIGN_DELEGATED_ENTRY_STAGE`]. A signature cut at the deadline is
-/// followed by no other.
+/// signatures at [`SIGN_AUTH_DIGEST_STAGE`]. A signature cut at the deadline
+/// is followed by no other.
 ///
 /// # Errors
 ///
-/// The errors of [`collect_mixed_signer_entries`], and the deadline refusal
+/// The errors of [`collect_external_ed25519_entries`], and the deadline refusal
 /// of [`sign_within_budget`].
 ///
 /// The gate checks the credential, signer and payload before each signature.
 /// Authorization consumes the cancellation proof, so later failures retain the charge.
-pub(crate) async fn collect_mixed_signer_entries_within_budget(
+pub(crate) async fn collect_external_ed25519_entries_within_budget(
     gate: &SigningGate,
     checked_rules: CheckedSigningRules,
     partial: PartialSorobanAuthorizationEntry,
-    signers: &[MixedSigner<'_>],
-    signature_expiration_ledger: u32,
+    signers: &[ExternalEd25519Signer<'_>],
     network_passphrase: &str,
     budget: Option<PreSubmitBudget>,
 ) -> Result<Vec<SorobanAuthorizationEntry>, SaError> {
@@ -1162,18 +1075,8 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
     )?;
     let digest = check_partial_against_passphrase(&partial, network_passphrase)?;
 
-    if signers.is_empty() {
-        return Err(SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: "collect_mixed_signer_entries: signers must not be empty".to_owned(),
-        });
-    }
-
-    let auth_digest: [u8; 32] = *digest.as_bytes();
-    let smart_account = partial.smart_account.clone();
-
     // Build the AuthPayload descriptors: sign the shared auth_digest with each
-    // signer's raw ed25519 key and route by kind.
+    // signer's raw ed25519 key.
     let mut descriptors: Vec<AuthPayloadSigner> = Vec::with_capacity(signers.len());
     for entry in signers {
         let pubkey = sign_within_budget(budget, SIGN_AUTH_DIGEST_STAGE, entry.signer.public_key())
@@ -1182,16 +1085,12 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
                 stage: "auth_payload",
                 redacted_reason: format!("signer public_key fetch failed: {e}"),
             })?;
-        let descriptor = match &entry.kind {
-            MixedSignerKind::Delegated => SignerDescriptor::Delegated { account: pubkey.0 },
-            MixedSignerKind::ExternalEd25519 { verifier } => SignerDescriptor::External {
-                verifier: stellar_agent_core::sc_address::scaddress_to_strkey(verifier).map_err(
-                    |_| SaError::IntentBindingMismatch {
-                        field: "auth_subjects",
-                    },
-                )?,
-                key_data_sha256: Sha256::digest(pubkey.0).into(),
-            },
+        let descriptor = SignerDescriptor::External {
+            verifier: stellar_agent_core::sc_address::scaddress_to_strkey(&entry.verifier)
+                .map_err(|_| SaError::IntentBindingMismatch {
+                    field: "auth_subjects",
+                })?,
+            key_data_sha256: Sha256::digest(pubkey.0).into(),
         };
         gate.authorize(SigningRequest {
             subject: AuthSubject::smart_account(&partial.smart_account)
@@ -1210,25 +1109,18 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
             redacted_reason: format!("auth-digest signing failed: {e}"),
         })?;
 
-        let descriptor = match &entry.kind {
-            MixedSignerKind::Delegated => AuthPayloadSigner::Delegated {
-                pubkey: pubkey.0,
-                signature: signature_bytes,
-            },
-            MixedSignerKind::ExternalEd25519 { verifier } => AuthPayloadSigner::ExternalEd25519 {
-                verifier: verifier.clone(),
-                pubkey: pubkey.0,
-                signature: signature_bytes,
-            },
-        };
-        descriptors.push(descriptor);
+        descriptors.push(AuthPayloadSigner::ExternalEd25519 {
+            verifier: entry.verifier.clone(),
+            pubkey: pubkey.0,
+            signature: signature_bytes,
+        });
     }
 
     let auth_payload =
         build_multi_signer_auth_payload_scval(&descriptors, &partial.context_rule_ids)?;
 
     let smart_account_entry = SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
             address: partial.smart_account,
             nonce: partial.nonce,
             signature_expiration_ledger: partial.signature_expiration_ledger,
@@ -1237,45 +1129,9 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
         root_invocation: partial.root_invocation,
     };
 
-    let mut entries: Vec<SorobanAuthorizationEntry> = Vec::with_capacity(1 + signers.len());
-    entries.push(smart_account_entry);
-
-    // Emit a G-key sub-entry ONLY for Delegated signers; External-Ed25519
-    // signers are proven by the verifier-contract call and require none.
-    for entry in signers {
-        if !matches!(entry.kind, MixedSignerKind::Delegated) {
-            continue;
-        }
-        let public_key = sign_within_budget(
-            budget,
-            SIGN_DELEGATED_ENTRY_STAGE,
-            entry.signer.public_key(),
-        )
-        .await?
-        .map_err(|error| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: format!("delegated entry: signer public_key fetch failed: {error}"),
-        })?;
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key.0,
-        ))));
-        let invocation = delegated_g_key_invocation(&smart_account, &auth_digest)?;
-        let nonce = gate.delegated_nonce(&address, &invocation)?;
-        let delegated = build_and_sign_delegated_g_key_entry(
-            gate,
-            nonce,
-            &smart_account,
-            &auth_digest,
-            signature_expiration_ledger,
-            entry.signer,
-            network_passphrase,
-            budget,
-        )
-        .await?;
-        entries.push(delegated);
-    }
-
-    Ok(entries)
+    // External-Ed25519 signers are proven by the verifier-contract call and
+    // require no G-key sub-entry.
+    Ok(vec![smart_account_entry])
 }
 
 /// Produces the signed `SorobanAuthorizationEntry` set for an invocation
@@ -1286,22 +1142,22 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 /// signer holds a raw ed25519 key, so it signs the auth digest directly with no
 /// UI ceremony, no bridge address, and no polling.
 ///
-/// It builds the pre-signature state via [`build_authorization_entry`] — which
+/// It builds the pre-signature state via [`build_authorization_entry`] (which
 /// runs the rule-ID / simulation-divergence checks that defend every signing
-/// path in this crate — then signs the `auth_digest` with the supplied ed25519
+/// path in this crate), then signs the `auth_digest` with the supplied ed25519
 /// capability and assembles the AuthPayload with the OZ `External` signers-map
-/// entry via the crate-internal mixed-signer collector. Because the signer is
+/// entry via the crate-internal external-Ed25519 collector. Because the signer is
 /// External, the returned set contains exactly the smart-account entry and NO
 /// G-key sub-entry (`storage.rs:341-350`, SHA `a9c4216`).
 ///
 /// The `signature_payload` fed to the OZ verifier is the raw 32-byte
 /// `auth_digest` (`storage.rs:346`, SHA `a9c4216`), so [`Signer::sign_auth_digest`]
-/// — which produces a raw ed25519 signature over exactly those 32 bytes — is the
+/// (which produces a raw ed25519 signature over exactly those 32 bytes) is the
 /// correct primitive.
 ///
 /// # Mainnet
 ///
-/// The mixed-signer collector is this function's mainnet and network-binding
+/// The external-Ed25519 collector is this function's mainnet and network-binding
 /// boundary: it refuses a mainnet passphrase, a mainnet
 /// `simulation.network_id` and a passphrase naming another network than the
 /// simulation before any signer key access. Building the partial touches no
@@ -1316,11 +1172,11 @@ pub(crate) async fn collect_mixed_signer_entries_within_budget(
 ///   `simulation.network_id` names mainnet.
 /// - [`SaError::AuthEntryBindingMismatch`]: `network_passphrase` names
 ///   another network than `simulation.network_id`.
-/// - [`SaError::RuleIdMismatch`] — `rule_ids` empty or misaligned with the
+/// - [`SaError::RuleIdMismatch`]: `rule_ids` empty or misaligned with the
 ///   simulation auth-context list.
-/// - [`SaError::SimulationDivergence`] — the simulation context diverges from
+/// - [`SaError::SimulationDivergence`]: the simulation context diverges from
 ///   the to-be-submitted envelope.
-/// - [`SaError::AuthEntryConstructionFailed`] — signing or XDR-encoding failure.
+/// - [`SaError::AuthEntryConstructionFailed`]: signing or XDR-encoding failure.
 #[allow(
     clippy::too_many_arguments,
     reason = "irreducible invocation (contract/fn/args/rule_ids) + simulation + envelope + \
@@ -1354,21 +1210,10 @@ pub async fn sign_with_ed25519_rule(
     )
     .await?;
 
-    let expiry = partial.signature_expiration_ledger;
-    let signers = [MixedSigner {
-        signer,
-        kind: MixedSignerKind::ExternalEd25519 { verifier },
-    }];
+    let signers = [ExternalEd25519Signer { signer, verifier }];
 
-    collect_mixed_signer_entries(
-        gate,
-        checked_rules,
-        partial,
-        &signers,
-        expiry,
-        network_passphrase,
-    )
-    .await
+    collect_external_ed25519_entries(gate, checked_rules, partial, &signers, network_passphrase)
+        .await
 }
 
 /// Builds the invocation shared by planning and delegated signing.
@@ -1406,6 +1251,24 @@ pub(crate) fn delegated_g_key_invocation(
     })
 }
 
+/// Draws a fresh nonce for the delegated account-key entry of `key` and
+/// returns it with the intent subject that binds the entry to `invocation`.
+///
+/// # Errors
+/// Returns the field that [`IntentSubject::account_key`] refuses.
+pub(crate) fn plan_delegated_g_key_subject(
+    key: &[u8; 32],
+    invocation: &SorobanAuthorizedInvocation,
+    signature_expiration_ledger: u32,
+) -> Result<(i64, IntentSubject), &'static str> {
+    use rand_core::RngCore as _;
+    let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
+    let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(*key))));
+    let subject =
+        IntentSubject::account_key(&address, nonce, signature_expiration_ledger, invocation)?;
+    Ok((nonce, subject))
+}
+
 /// Signs the admitted account-key entry for the smart account's delegated signer.
 ///
 /// The entry authorizes `__check_auth(auth_digest)` with the plan's frozen nonce.
@@ -1428,11 +1291,6 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
     network_passphrase: &str,
     budget: Option<PreSubmitBudget>,
 ) -> Result<SorobanAuthorizationEntry, SaError> {
-    use stellar_xdr::{
-        AccountId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, PublicKey,
-        SorobanAddressCredentials, SorobanCredentials, Uint256,
-    };
-
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(SaError::MainnetWriteForbidden);
     }
@@ -1460,12 +1318,13 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
 
     // Compute the Soroban auth-entry signature_payload.
     let network_id = network_id_of(network_passphrase);
-    let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(network_id),
+    let preimage = soroban_authorization_preimage(
+        &g_key_address,
+        network_id,
         nonce,
         signature_expiration_ledger,
-        invocation: invocation.clone(),
-    });
+        invocation.clone(),
+    );
     let signature_payload = SorobanAuthPayload::from_preimage(&preimage)
         .map_err(|e| auth_payload_err(format!("delegated entry: signature_payload: {e}")))?;
 
@@ -1490,12 +1349,12 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
     // Stellar source-account auth signature shape:
     // ScVal::Vec([ScVal::Map([{public_key: BytesN<32>, signature: BytesN<64>}])])
     // Cross-reference: js-stellar-base auth.js:171-184 (canonical encoding
-    // for SorobanCredentials::Address whose address is a Stellar account).
+    // for address credentials whose address is a Stellar account).
     let signature_scval = build_classic_signature_scval(&pubkey.0, &signature_bytes)
         .map_err(|e| auth_payload_err(format!("delegated entry: {e}")))?;
 
     Ok(SorobanAuthorizationEntry {
-        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
             address: g_key_address,
             nonce,
             signature_expiration_ledger,
@@ -1515,14 +1374,33 @@ pub(crate) async fn build_and_sign_delegated_g_key_entry(
 /// pre-submit call sites, [`resimulate_with_signed_auth`] and the rule-lock
 /// acquisition included, as one argument.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PreSubmitBudget {
-    /// Absolute instant past which a pre-submit stage is refused.
-    pub deadline: tokio::time::Instant,
-    /// The `args.timeout` value `deadline` was derived from.
-    pub total: std::time::Duration,
+pub(crate) struct PreSubmitBudget(stellar_agent_core::rpc_budget::SequentialRpcBudget);
+
+impl std::ops::Deref for PreSubmitBudget {
+    type Target = stellar_agent_core::rpc_budget::SequentialRpcBudget;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl PreSubmitBudget {
+    /// Computes a pre-submit budget of `total` starting now.
+    pub(crate) fn new(total: std::time::Duration) -> Self {
+        Self(stellar_agent_core::rpc_budget::SequentialRpcBudget::new(
+            total,
+        ))
+    }
+
+    /// Constructs a pre-submit budget with an explicit deadline and total duration.
+    #[cfg(test)]
+    pub(crate) fn from_deadline(
+        deadline: tokio::time::Instant,
+        total: std::time::Duration,
+    ) -> Self {
+        Self(stellar_agent_core::rpc_budget::SequentialRpcBudget { deadline, total })
+    }
+
     /// Refuses once the deadline has passed, with the elapse identity of
     /// [`bound_pre_submit_stage`] for `stage`.
     ///
@@ -1553,7 +1431,7 @@ impl PreSubmitBudget {
         stage: &'static str,
         elapse_stage: &'static str,
     ) -> Result<(), SaError> {
-        if tokio::time::Instant::now() >= self.deadline {
+        if tokio::time::Instant::now() >= self.0.deadline {
             return Err(self.elapsed(stage, elapse_stage));
         }
         Ok(())
@@ -1573,7 +1451,7 @@ impl PreSubmitBudget {
             stage: elapse_stage,
             redacted_reason: format!(
                 "{stage} exceeded collective pre-submit budget of {}s",
-                self.total.as_secs()
+                self.0.total.as_secs()
             ),
         }
     }
@@ -1602,32 +1480,38 @@ impl PreSubmitBudget {
 /// surface through the identical error. The signer-set stages pass their own
 /// stage (`"baseline_read"`, `"signer_set_compare"`), so their elapses are
 /// distinguishable.
-pub(crate) async fn bound_pre_submit_stage<T>(
+pub(crate) fn bound_pre_submit_stage<T>(
     budget: PreSubmitBudget,
     stage: &'static str,
     elapse_stage: &'static str,
     fut: impl std::future::Future<Output = T>,
-) -> Result<T, SaError> {
-    let started = std::time::Instant::now();
-    let outcome = tokio::time::timeout_at(budget.deadline, fut)
-        .await
-        .map_err(|_elapsed| budget.elapsed(stage, elapse_stage));
-    tracing::debug!(
-        target: "sa_submit_timing",
-        stage,
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "sa_submit_timing: pre-submit stage elapsed"
-    );
-    outcome
+) -> impl std::future::Future<Output = Result<T, SaError>> {
+    // Box the inner future before entering the async state machine so
+    // `bound_pre_submit_stage` and `rpc_budget::bound_stage` do not stack
+    // duplicate copies of large pre-submit futures on the 2 MiB worker stack.
+    let fut = Box::pin(fut);
+    async move {
+        let started = std::time::Instant::now();
+        let outcome = stellar_agent_core::rpc_budget::bound_stage(budget.0, stage, fut)
+            .await
+            .map_err(|_elapsed| budget.elapsed(stage, elapse_stage));
+        tracing::debug!(
+            target: "sa_submit_timing",
+            stage,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "sa_submit_timing: pre-submit stage elapsed"
+        );
+        outcome
+    }
 }
 
 /// The stage of an authorization signature over a smart account's auth
 /// digest, and of the key read that precedes it.
-pub(crate) const SIGN_AUTH_DIGEST_STAGE: &str = "sign_auth_digest";
+pub(super) const SIGN_AUTH_DIGEST_STAGE: &str = "sign_auth_digest";
 
 /// The stage of a delegated G-key entry's signature, and of the key read
 /// that precedes it.
-pub(crate) const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
+const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
 
 /// Runs one signer call under `budget` when there is one, as pre-submit
 /// stage `stage` reported at `"auth_payload"`; `None` runs it unbounded.
@@ -1643,7 +1527,7 @@ pub(crate) const SIGN_DELEGATED_ENTRY_STAGE: &str = "sign_delegated_entry";
 /// [`SaError::AuthEntryConstructionFailed`] with stage `"auth_payload"` and
 /// `stage` named in the reason when the deadline has passed before the call
 /// returns.
-pub(crate) async fn sign_within_budget<T>(
+pub(super) async fn sign_within_budget<T>(
     budget: Option<PreSubmitBudget>,
     stage: &'static str,
     call: impl std::future::Future<Output = T>,
@@ -1658,11 +1542,12 @@ pub(crate) async fn sign_within_budget<T>(
 }
 
 /// Re-simulates the InvokeHostFunction op with the signed smart-account
-/// auth entry attached, returning the new simulation response. The new
-/// response's `transaction_data` carries the proper footprint (including
-/// `ContextRuleData(rule_id)` and `SignerData(signer_id)` keys read by
-/// the on-chain `__check_auth`); the new `min_resource_fee` reflects the
-/// real cost of running `__check_auth` on top of the entrypoint body.
+/// auth entry attached, returning the checked fees and transaction data of
+/// the new simulation response. Its `transaction_data` carries the proper
+/// footprint (including `ContextRuleData(rule_id)` and
+/// `SignerData(signer_id)` keys read by the on-chain `__check_auth`), and its
+/// `resource_fee` reflects the real cost of running `__check_auth` on top of
+/// the entrypoint body.
 ///
 /// Without this re-simulation step the first simulate's footprint would
 /// be used, which omits `__check_auth`'s storage reads (because the
@@ -1673,9 +1558,11 @@ pub(crate) async fn sign_within_budget<T>(
 /// the footprint".
 ///
 /// `budget` carries the collective pre-submit deadline `submit_signed_invoke`
-/// computes once at function entry (see [`PreSubmitBudget`]) — the re-fetch
-/// and re-simulate below are bounded against that same deadline, not a fresh
-/// per-call timeout.
+/// computes once at function entry (see [`PreSubmitBudget`]); the re-fetch
+/// and re-simulate below are bounded against that same deadline.
+///
+/// `base_fee` is the fee of the simulated transaction and the base part of the
+/// returned total fee.
 #[allow(
     clippy::too_many_arguments,
     reason = "irreducible RPC + smart-account + auth-entry-list + source-account + \
@@ -1690,10 +1577,12 @@ pub(crate) async fn resimulate_with_signed_auth(
     function_name: ScSymbol,
     args: VecM<ScVal>,
     signed_auth_entries: Vec<SorobanAuthorizationEntry>,
+    sent: &mut bool,
     source_account_strkey: &str,
     network_passphrase: &str,
+    base_fee: u32,
     budget: PreSubmitBudget,
-) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+) -> Result<SimulatedResources, SaError> {
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
@@ -1736,30 +1625,22 @@ pub(crate) async fn resimulate_with_signed_auth(
     .map_err(|e| auth_payload_err(format!("re-simulate: BaselibAccount::new failed: {e:?}")))?;
 
     let mut tx_builder = TransactionBuilder::new(&mut source_account, network_passphrase, None);
-    tx_builder.fee(crate::managers::rules::BASE_FEE_STROOPS);
+    tx_builder.fee(base_fee);
     tx_builder.add_operation(op);
     let resim_tx = tx_builder.build_for_simulation();
 
     let resim_envelope = resim_tx
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("re-simulate: to_envelope failed: {e:?}")))?;
-    let resim_response = bound_pre_submit_stage(
+    let resim_response = crate::submit::simulate_within_budget(
+        server,
+        &resim_envelope,
         budget,
         "simulate_resimulate",
-        "auth_payload",
-        stellar_agent_network::retry::retry_preflight_busy(Some(budget.deadline), || {
-            server.simulate_transaction_envelope(&resim_envelope, None)
-        }),
+        Some(sent),
+        "re-simulate: simulate_transaction_envelope failed",
     )
-    .await?
-    .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => auth_payload_err(format!(
-            "re-simulate: simulate_transaction_envelope failed: {e}"
-        )),
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            budget.elapsed("simulate_resimulate", "auth_payload")
-        }
-    })?;
+    .await?;
 
     if let Some(sim_error) = &resim_response.error {
         return Err(SaError::DeploymentFailed {
@@ -1774,29 +1655,25 @@ pub(crate) async fn resimulate_with_signed_auth(
             ),
         });
     }
-    if resim_response.min_resource_fee == 0 || resim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "re-simulate returned no min_resource_fee / \
-                              transaction_data"
-                .to_owned(),
-        });
-    }
-
-    Ok(resim_response)
+    check_simulated_resources(&resim_response, base_fee, FeeCeiling::Call).map_err(|error| {
+        crate::managers::rules::simulated_resources_refusal(
+            &error,
+            "re-simulate",
+            "re-simulate returned no min_resource_fee / transaction_data".to_owned(),
+        )
+    })
 }
 
 /// Test-only construction helpers for [`AuthorizationSimulation`] and
 /// [`crate::signing::divergence::EnvelopeContext`].
 ///
 /// These helpers exist because [`AuthorizationSimulation`] and the divergence
-/// context types are `#[non_exhaustive]` — adversarial fixture tests in
+/// context types are `#[non_exhaustive]`: adversarial fixture tests in
 /// `tests/` crates (separate compilation units) cannot construct them via
-/// struct literal.  Using these builders isolates the tests from future field
-/// additions.
+/// struct literal.
 ///
-/// Gated under `#[cfg(any(test, feature = "test-helpers", feature = "testnet-integration"))]` per
-/// Test-only public helpers must be feature-gated.
+/// The module compiles only in test builds and with the `test-helpers` or
+/// `testnet-integration` feature, so release builds do not carry the fixtures.
 #[cfg(any(test, feature = "test-helpers", feature = "testnet-integration"))]
 pub mod test_helpers {
     use sha2::{Digest as _, Sha256};
@@ -1814,6 +1691,41 @@ pub mod test_helpers {
         SequenceContext, SimulationContext,
     };
 
+    /// The digest that `smart_account` binds for the nonce, expiration, root
+    /// invocation and rule IDs of `partial` on testnet, computed from the
+    /// fields of CAP-0071-02 and not from the stored digests.
+    #[cfg(test)]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "a test fixture holds fewer rule IDs than the vector bound"
+    )]
+    pub(crate) fn cap_digest(
+        smart_account: &ScAddress,
+        partial: &PartialSorobanAuthorizationEntry,
+    ) -> [u8; 32] {
+        use stellar_agent_test_support::signed_auth::{address_v2_payload, rule_bound_digest};
+        use stellar_xdr::{ScVal, ScVec, SorobanAddressCredentials};
+
+        let rule_ids: Vec<ScVal> = partial
+            .context_rule_ids
+            .iter()
+            .map(|id| ScVal::U32(id.as_u32()))
+            .collect();
+        rule_bound_digest(
+            address_v2_payload(
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                &SorobanAddressCredentials {
+                    address: smart_account.clone(),
+                    nonce: partial.nonce,
+                    signature_expiration_ledger: partial.signature_expiration_ledger,
+                    signature: ScVal::Void,
+                },
+                &partial.root_invocation,
+            ),
+            &ScVal::Vec(Some(ScVec(rule_ids.try_into().unwrap()))),
+        )
+    }
+
     /// Returns a baseline `AuthorizationSimulation` suitable for offline
     /// adversarial fixture tests.
     ///
@@ -1824,10 +1736,10 @@ pub mod test_helpers {
     ///
     /// # Arguments
     ///
-    /// * `passphrase` — Stellar network passphrase (e.g.
+    /// * `passphrase`: Stellar network passphrase (e.g.
     ///   `"Test SDF Network ; September 2015"`).
-    /// * `chain_id` — CAIP-2 chain ID (e.g. `"stellar:testnet"`).
-    /// * `rule_ids` — context-rule IDs for the simulated context.
+    /// * `chain_id`: CAIP-2 chain ID (e.g. `"stellar:testnet"`).
+    /// * `rule_ids`: context-rule IDs for the simulated context.
     #[must_use]
     pub fn baseline_authorization_simulation(
         passphrase: &str,
@@ -1922,6 +1834,7 @@ pub mod test_helpers {
         let nonce = 42;
         let signature_expiration_ledger = 9999;
         let (signature_payload, auth_digest) = derive_digests(
+            &smart_account,
             network_id,
             nonce,
             signature_expiration_ledger,
@@ -1939,6 +1852,22 @@ pub mod test_helpers {
             context_rule_ids: rule_ids,
         })
     }
+
+    /// Recomputes both digests of `partial` from its changed facts, so it
+    /// passes [`PartialSorobanAuthorizationEntry::validate`] for them.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "bounded fixture inputs always encode")]
+    pub(crate) fn recompute_digests(partial: &mut PartialSorobanAuthorizationEntry) {
+        (partial.signature_payload, partial.auth_digest) = derive_digests(
+            &partial.smart_account,
+            partial.network_id,
+            partial.nonce,
+            partial.signature_expiration_ledger,
+            &partial.root_invocation,
+            &partial.context_rule_ids,
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1955,12 +1884,11 @@ mod tests {
         AuthContextFingerprint, FeeEnvelopeContext, NetworkContext, SequenceContext,
     };
     use crate::signing::intent_test_helpers as admission_fixture;
-    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_core::profile::caip2::{FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
     use stellar_agent_network::SignerDescriptor;
     use stellar_agent_network::signing::test_doubles::CountingSigner;
-
-    /// A non-mainnet network other than testnet.
-    const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+    use stellar_agent_test_support::signed_auth::verified_address_v2;
+    use stellar_xdr::Hash;
 
     fn contract_address(byte: u8) -> ScAddress {
         ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
@@ -2143,36 +2071,6 @@ mod tests {
 
     // ── build_multi_signer_auth_payload_scval ────────────────────────────────
 
-    /// `build_multi_signer_auth_payload_scval` (called via `complete_authorization_entry_multi_signer`)
-    /// returns `AuthEntryConstructionFailed` when the signers slice is empty.
-    #[test]
-    fn multi_signer_auth_payload_empty_signers_returns_error() {
-        let rule_ids = vec![ContextRuleId::new(7)];
-        let empty: &[AuthPayloadSigner] = &[];
-        let err = build_multi_signer_auth_payload_scval(empty, &rule_ids).unwrap_err();
-
-        assert!(
-            matches!(
-                err,
-                SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    ..
-                }
-            ),
-            "expected AuthEntryConstructionFailed(auth_payload), got: {err:?}"
-        );
-        let SaError::AuthEntryConstructionFailed {
-            redacted_reason, ..
-        } = &err
-        else {
-            unreachable!()
-        };
-        assert!(
-            redacted_reason.contains("signers must not be empty"),
-            "reason must mention signers-empty, got: {redacted_reason}"
-        );
-    }
-
     /// `build_multi_signer_auth_payload_scval` with a single signer produces the
     /// canonical two-entry outer Map shape with `context_rule_ids` and `signers`
     /// keys in alphabetical order and the signer bytes of the correct length.
@@ -2252,7 +2150,7 @@ mod tests {
         let sig_hi = [0x02u8; 64];
         let rule_ids = vec![ContextRuleId::new(3)];
 
-        // Supply in reversed order — hi before lo.
+        // Supply in reversed order: hi before lo.
         let scval = build_multi_signer_auth_payload_scval(
             &[
                 AuthPayloadSigner::Delegated {
@@ -2414,8 +2312,8 @@ mod tests {
         .unwrap();
 
         // Credentials shape.
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         assert_eq!(addr_creds.address, smart_account);
         assert_eq!(addr_creds.nonce, nonce);
@@ -2498,8 +2396,8 @@ mod tests {
     /// whose credentials are the signer's G-key (not the smart account), whose
     /// root invocation targets `__check_auth` on the smart-account contract with
     /// the auth_digest as argument, and whose signature cryptographically verifies
-    /// against the signer's public key applied to the Soroban preimage of the
-    /// entry's own nonce / expiration.
+    /// against the signer's public key applied to the type 10 preimage of the
+    /// entry's own nonce, expiration and G-key.
     #[tokio::test]
     #[serial_test::serial]
     async fn delegated_g_key_entry_shape_and_signature_verify() {
@@ -2507,15 +2405,12 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-        use sha2::{Digest as _, Sha256};
         use stellar_agent_network::SoftwareSigningKey;
-        use stellar_xdr::{HashIdPreimage, HashIdPreimageSorobanAuthorization};
 
         let smart_account = contract_address(0x5A);
         let auth_digest = [0x42u8; 32];
         let expiry = 8888u32;
-        let network_passphrase = "Test SDF Network ; September 2015";
+        let network_passphrase = TESTNET_PASSPHRASE;
 
         let signer = SoftwareSigningKey::new_from_bytes([0x03u8; 32]);
         let pk = signer.public_key().await.unwrap().0;
@@ -2533,9 +2428,13 @@ mod tests {
         .await
         .unwrap();
 
+        // The signature covers the type 10 payload of the entry's own nonce,
+        // expiration, G-key and `__check_auth` invocation.
+        verified_address_v2(&entry, network_passphrase, &[pk]);
+
         // The credentials address must be the signer's G-key, NOT the smart account.
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(cred_pk)))) =
             addr_creds.address
@@ -2626,31 +2525,6 @@ mod tests {
         };
         let sig_vec: Vec<u8> = sig_bytesm.clone().into();
         assert_eq!(sig_vec.len(), 64, "signature must be 64 bytes");
-
-        // Cryptographic closure: re-derive the signature_payload from the XDR
-        // preimage using the nonce extracted from the credentials, then verify the
-        // signature against the signer's pubkey.
-        //
-        // OZ canonical: the G-key entry is a standard SorobanCredentials::Address
-        // whose signature covers sha256(HashIdPreimage::SorobanAuthorization) where
-        // the invocation is the __check_auth call on the smart-account contract.
-        // Cross-reference: js-stellar-base auth.js:171-184.
-        let nonce_from_entry = addr_creds.nonce;
-        let network_id: [u8; 32] = Sha256::digest(network_passphrase.as_bytes()).into();
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: stellar_xdr::Hash(network_id),
-            nonce: nonce_from_entry,
-            signature_expiration_ledger: expiry,
-            invocation: entry.root_invocation,
-        });
-        let preimage_xdr = preimage.to_xdr(Limits::none()).unwrap();
-        let expected_payload: [u8; 32] = Sha256::digest(preimage_xdr).into();
-
-        let sig_arr: [u8; 64] = sig_vec.try_into().unwrap();
-        let sig = Signature::from_bytes(&sig_arr);
-        let vk = VerifyingKey::from_bytes(&pk).unwrap();
-        vk.verify(&expected_payload, &sig)
-            .expect("delegated G-key entry signature must verify against its own preimage payload");
     }
 
     // ── test_helpers module ──────────────────────────────────────────────────
@@ -2663,7 +2537,7 @@ mod tests {
     fn test_helpers_baseline_authorization_simulation_fields() {
         use sha2::{Digest as _, Sha256};
 
-        let passphrase = "Test SDF Network ; September 2015";
+        let passphrase = TESTNET_PASSPHRASE;
         let chain_id = "stellar:testnet";
         let rule_ids = vec![ContextRuleId::new(1), ContextRuleId::new(2)];
 
@@ -2723,7 +2597,7 @@ mod tests {
     fn test_helpers_matching_envelope_context_no_divergence() {
         use crate::signing::divergence::detect_simulation_divergence;
 
-        let passphrase = "Test SDF Network ; September 2015";
+        let passphrase = TESTNET_PASSPHRASE;
         let chain_id = "stellar:testnet";
         let rule_ids = vec![ContextRuleId::new(10)];
 
@@ -2786,8 +2660,8 @@ mod tests {
 
         assert_eq!(entry.root_invocation.sub_invocations.len(), 0);
 
-        let SorobanCredentials::Address(addr_creds) = entry.credentials else {
-            panic!("expected SorobanCredentials::Address");
+        let SorobanCredentials::AddressV2(addr_creds) = entry.credentials else {
+            panic!("expected SorobanCredentials::AddressV2");
         };
         assert_eq!(addr_creds.address, saved_smart_account);
         assert_eq!(addr_creds.nonce, saved_nonce);
@@ -2925,7 +2799,7 @@ mod tests {
             "key_data must be the raw pubkey"
         );
 
-        // Value: Bytes(64) — the raw ed25519 signature over auth_digest.
+        // Value: Bytes(64), the raw ed25519 signature over auth_digest.
         let ScVal::Bytes(ScBytes(sig_bytesm)) = &signers_map[0].val else {
             panic!("signer val must be Bytes")
         };
@@ -2950,7 +2824,7 @@ mod tests {
         let verifier = contract_address(0xAB);
         let (ext_pk, ext_sig) = ed25519_signature_over([0x06u8; 32], &auth_digest);
         // Delegated pubkey chosen high (0xff..) to prove ordering is by tag,
-        // not by pubkey bytes — a pubkey-only sort could otherwise misorder.
+        // not by pubkey bytes.
         let del_pk = [0xffu8; 32];
         let del_sig = [0x01u8; 64];
         let rule_ids = vec![ContextRuleId::new(9)];
@@ -3011,13 +2885,12 @@ mod tests {
         );
     }
 
-    /// `collect_mixed_signer_entries` emits a Delegated G-key sub-entry ONLY for
-    /// Delegated signers: an External-only set yields exactly one entry (the
-    /// smart-account entry, no G-key), and a mixed set yields one smart-account
-    /// entry plus exactly one G-key entry per Delegated signer.
+    /// `collect_external_ed25519_entries` emits no G-key sub-entry for External
+    /// signers: an External set yields exactly one entry (the smart-account
+    /// entry).
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_gkey_only_for_delegated() {
+    async fn collect_external_ed25519_entries_returns_only_the_smart_account_entry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3026,7 +2899,7 @@ mod tests {
 
         let (simulation, envelope) = contexts();
         let rule_ids = vec![ContextRuleId::new(42)];
-        let network_passphrase = "Test SDF Network ; September 2015";
+        let network_passphrase = TESTNET_PASSPHRASE;
         let verifier = contract_address(0xC1);
 
         let make_partial = || {
@@ -3040,25 +2913,21 @@ mod tests {
             )
         };
 
-        let del_a = SoftwareSigningKey::new_from_bytes([0x11u8; 32]);
-        let del_b = SoftwareSigningKey::new_from_bytes([0x12u8; 32]);
         let ext = SoftwareSigningKey::new_from_bytes([0x13u8; 32]);
 
         // External-only qualifying set → one entry, no G-key sub-entry.
         {
             let partial = make_partial().await.unwrap();
-            let signers = [MixedSigner {
+            let auth_digest = partial.auth_digest;
+            let signers = [ExternalEd25519Signer {
                 signer: &ext,
-                kind: MixedSignerKind::ExternalEd25519 {
-                    verifier: verifier.clone(),
-                },
+                verifier: verifier.clone(),
             }];
-            let entries = collect_mixed_signer_entries(
-                &admission_fixture::mixed_gate(&partial, &signers).await,
+            let entries = collect_external_ed25519_entries(
+                &admission_fixture::external_gate(&partial, &signers).await,
                 crate::submit::checked_rules_for_test(&partial),
                 partial,
                 &signers,
-                simulation.signature_expiration_ledger,
                 network_passphrase,
             )
             .await
@@ -3068,62 +2937,36 @@ mod tests {
                 1,
                 "External-only set must produce zero G-key sub-entries"
             );
-        }
-
-        // Mixed set (2 Delegated + 1 External) → 1 + 2 = 3 entries.
-        {
-            let partial = make_partial().await.unwrap();
-            let signers = [
-                MixedSigner {
-                    signer: &del_a,
-                    kind: MixedSignerKind::Delegated,
-                },
-                MixedSigner {
-                    signer: &ext,
-                    kind: MixedSignerKind::ExternalEd25519 {
-                        verifier: verifier.clone(),
-                    },
-                },
-                MixedSigner {
-                    signer: &del_b,
-                    kind: MixedSignerKind::Delegated,
-                },
-            ];
-            let entries = collect_mixed_signer_entries(
-                &admission_fixture::mixed_gate(&partial, &signers).await,
-                crate::submit::checked_rules_for_test(&partial),
-                partial,
-                &signers,
-                simulation.signature_expiration_ledger,
-                network_passphrase,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                entries.len(),
-                3,
-                "mixed set must produce exactly one G-key sub-entry per Delegated signer"
-            );
-
-            // The first entry is the smart-account entry (its credentials
-            // address is the smart-account contract, not a G-key).
-            let SorobanCredentials::Address(sa) = &entries[0].credentials else {
-                panic!("first entry must be Address credentials")
+            // The AuthPayload keys the signer as `External` at its verifier.
+            let public_key = ext.public_key().await.unwrap().0;
+            let credentials = verified_address_v2(&entries[0], network_passphrase, &[public_key]);
+            let ScVal::Map(Some(ScMap(payload))) = &credentials.signature else {
+                panic!("AuthPayload must be Map")
             };
-            assert!(
-                matches!(sa.address, ScAddress::Contract(_)),
-                "first entry must be the smart-account contract entry"
-            );
-            // The two sub-entries must be G-key (Account) credentials.
-            for e in &entries[1..] {
-                let SorobanCredentials::Address(c) = &e.credentials else {
-                    panic!("sub-entry must be Address credentials")
-                };
-                assert!(
-                    matches!(c.address, ScAddress::Account(_)),
-                    "sub-entries must be Delegated G-key (Account) entries"
-                );
-            }
+            let ScVal::Map(Some(ScMap(signers_map))) = &payload[1].val else {
+                panic!("signers val must be Map")
+            };
+            let ScVal::Vec(Some(ScVec(key))) = &signers_map[0].key else {
+                panic!("signer key must be Vec")
+            };
+            assert_eq!(key[0], ScVal::Symbol(symbol("External")));
+            assert_eq!(key[1], ScVal::Address(verifier));
+            // The key carries the signer's public key, and the value its
+            // 64-byte signature over the partial's auth digest.
+            let ScVal::Bytes(ScBytes(key_data)) = &key[2] else {
+                panic!("key data must be Bytes")
+            };
+            assert_eq!(key_data.as_slice(), public_key.as_slice());
+            let ScVal::Bytes(ScBytes(signature)) = &signers_map[0].val else {
+                panic!("signer val must be Bytes")
+            };
+            let signature: [u8; 64] = signature.as_slice().try_into().unwrap();
+            ed25519_dalek::Verifier::verify(
+                &ed25519_dalek::VerifyingKey::from_bytes(&public_key).unwrap(),
+                &auth_digest,
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .expect("the signature verifies over the auth digest");
         }
     }
 
@@ -3149,10 +2992,10 @@ mod tests {
     /// refused: its signature is not used.
     #[tokio::test]
     async fn a_signer_call_completing_past_the_deadline_is_refused() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(100),
-            total: std::time::Duration::from_secs(1),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(1),
+        );
 
         let outcome = sign_within_budget(Some(budget), SIGN_AUTH_DIGEST_STAGE, async {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -3166,10 +3009,10 @@ mod tests {
     /// A deadline already passed refuses before the signer call runs.
     #[tokio::test]
     async fn a_passed_deadline_refuses_before_the_signer_call_runs() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(1),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(1),
+        );
         let calls = std::sync::atomic::AtomicUsize::new(0);
 
         let outcome = sign_within_budget(Some(budget), SIGN_DELEGATED_ENTRY_STAGE, async {
@@ -3192,10 +3035,7 @@ mod tests {
     /// through unchanged.
     #[tokio::test]
     async fn bound_pre_submit_stage_passes_through_ok_before_deadline() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let outcome: Result<Result<u32, &str>, SaError> =
             bound_pre_submit_stage(budget, "unit_test_stage", "auth_payload", async {
                 Ok::<u32, &str>(7)
@@ -3211,10 +3051,7 @@ mod tests {
     /// `Result`).
     #[tokio::test]
     async fn bound_pre_submit_stage_passes_through_inner_err_before_deadline() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let outcome = bound_pre_submit_stage(budget, "unit_test_stage", "auth_payload", async {
             Err::<u32, &str>("inner transport failure")
         })
@@ -3226,17 +3063,17 @@ mod tests {
 
     /// A deadline that has already elapsed before the future is polled
     /// surfaces `SaError::AuthEntryConstructionFailed { stage: "auth_payload" }`
-    /// with the stage description and configured budget in the message —
+    /// with the stage description and configured budget in the message,
     /// never the inner future's own `Ok`/`Err` outcome.
     #[tokio::test]
     async fn bound_pre_submit_stage_times_out_when_deadline_already_elapsed() {
         // A deadline in the past: `Instant::now() - a small duration`.
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now()
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .expect("test host clock must be well past 1 second of monotonic time"),
-            total: std::time::Duration::from_secs(45),
-        };
+            std::time::Duration::from_secs(45),
+        );
         // The inner future sleeps past any reasonable poll granularity so a
         // same-poll fast-path resolution cannot mask the timeout.
         let result: Result<Result<u32, &str>, SaError> =
@@ -3267,12 +3104,12 @@ mod tests {
     /// stage in the reason.
     #[tokio::test]
     async fn bound_pre_submit_stage_reports_the_elapse_stage_it_is_given() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now()
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .expect("test host clock must be well past 1 second of monotonic time"),
-            total: std::time::Duration::from_secs(9),
-        };
+            std::time::Duration::from_secs(9),
+        );
         let err =
             bound_pre_submit_stage(budget, "signer_set_compare", "signer_set_compare", async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3297,17 +3134,14 @@ mod tests {
     /// with the checked stage as both the stage and the reason's subject.
     #[test]
     fn pre_submit_budget_check_refuses_once_the_deadline_has_passed() {
-        let open = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let open = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         open.check("baseline_read")
             .expect("the deadline has not passed");
 
-        let passed = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(5),
-        };
+        let passed = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(5),
+        );
         let err = passed
             .check("baseline_read")
             .expect_err("the deadline has been reached");
@@ -3329,17 +3163,14 @@ mod tests {
     /// at the elapse stage with the checked stage named in the reason.
     #[test]
     fn pre_submit_budget_check_at_reports_the_elapse_stage() {
-        let open = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let open = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         open.check_at("pin_plan", "auth_payload")
             .expect("the deadline has not passed");
 
-        let passed = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(4),
-        };
+        let passed = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(4),
+        );
         let err = passed
             .check_at("pin_plan", "auth_payload")
             .expect_err("the deadline has been reached");
@@ -3377,12 +3208,10 @@ mod tests {
         partial
     }
 
-    fn external_signer(signer: &CountingSigner) -> [MixedSigner<'_>; 1] {
-        [MixedSigner {
+    fn external_signer(signer: &CountingSigner) -> [ExternalEd25519Signer<'_>; 1] {
+        [ExternalEd25519Signer {
             signer,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: contract_address(0xC1),
-            },
+            verifier: contract_address(0xC1),
         }]
     }
 
@@ -3392,24 +3221,15 @@ mod tests {
     }
 
     /// The typed digest a signer receives for a validated partial equals the
-    /// partial's `auth_digest`, and equals `SmartAccountAuthDigest::new` over
-    /// the partial's own preimage and rule ids.
+    /// partial's `auth_digest` and the digest computed from the CAP's fields.
     #[test]
     fn signing_digest_equals_the_validated_auth_digest() {
         let partial = partial_on(TESTNET_PASSPHRASE);
         let digest = partial.signing_digest().unwrap();
         assert_eq!(*digest.as_bytes(), partial.auth_digest);
-
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: Hash(partial.network_id),
-            nonce: partial.nonce,
-            signature_expiration_ledger: partial.signature_expiration_ledger,
-            invocation: partial.root_invocation.clone(),
-        });
-        let rule_ids_xdr = encode_context_rule_ids(&partial.context_rule_ids).unwrap();
         assert_eq!(
-            SmartAccountAuthDigest::new(&preimage, &rule_ids_xdr).unwrap(),
-            digest
+            *digest.as_bytes(),
+            test_helpers::cap_digest(&contract_address(7), &partial)
         );
     }
 
@@ -3489,6 +3309,61 @@ mod tests {
                 field: "auth_digest"
             })
         ));
+    }
+
+    /// Two accounts with the same signer key and rule ID authorize a call that
+    /// names neither: the signature for one verifies over the digest of that
+    /// account and not over the digest of the other.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_signature_for_one_account_does_not_verify_for_another_with_the_same_key() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let (simulation, envelope) = contexts();
+        let partial = build_authorization_entry_with_sub_invocations(
+            contract_address(7),
+            contract_address(0x30),
+            symbol("ping"),
+            vec![],
+            vec![ContextRuleId::new(42)],
+            &simulation,
+            &envelope,
+            VecM::default(),
+        )
+        .await
+        .unwrap();
+        let [own_digest, other_digest] =
+            [7, 8].map(|account| test_helpers::cap_digest(&contract_address(account), &partial));
+
+        let signer = CountingSigner::new([0x46; 32]);
+        let signers = external_signer(&signer);
+        let entries = collect_external_ed25519_entries(
+            &admission_fixture::external_gate(&partial, &signers).await,
+            crate::submit::checked_rules_for_test(&partial),
+            partial,
+            &signers,
+            TESTNET_PASSPHRASE,
+        )
+        .await
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x46; 32]).verifying_key();
+        let credentials = verified_address_v2(&entries[0], TESTNET_PASSPHRASE, &[key.to_bytes()]);
+        let ScVal::Map(Some(payload)) = &credentials.signature else {
+            panic!("AuthPayload must be Map")
+        };
+        let ScVal::Map(Some(signers_map)) = &payload[1].val else {
+            panic!("signers val must be Map")
+        };
+        let ScVal::Bytes(signature) = &signers_map[0].val else {
+            panic!("signer val must be Bytes")
+        };
+        let signature = ed25519_dalek::Signature::from_slice(signature.as_slice()).unwrap();
+        key.verify_strict(&own_digest, &signature)
+            .expect("the signature covers the digest of its account");
+        key.verify_strict(&other_digest, &signature)
+            .expect_err("the digest of the other account differs");
     }
 
     #[tokio::test]
@@ -3775,14 +3650,15 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_signs_a_testnet_partial_with_the_testnet_passphrase() {
+    async fn collect_external_ed25519_entries_signs_a_testnet_partial_with_the_testnet_passphrase()
+    {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let entries = collect_mixed_signer_entries(
+        let entries = collect_external_ed25519_entries(
             &admission_fixture::partial_gate(
                 &partial_on(TESTNET_PASSPHRASE),
                 vec![admission_fixture::external(
@@ -3796,7 +3672,6 @@ mod tests {
             crate::submit::checked_rules_for_test(&partial_on(TESTNET_PASSPHRASE)),
             partial_on(TESTNET_PASSPHRASE),
             &external_signer(&signer),
-            9999,
             TESTNET_PASSPHRASE,
         )
         .await
@@ -3808,19 +3683,19 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_the_mainnet_passphrase_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_the_mainnet_passphrase_before_any_key_access()
+    {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(TESTNET_PASSPHRASE)),
             partial_on(TESTNET_PASSPHRASE),
             &external_signer(&signer),
-            9999,
             MAINNET_PASSPHRASE,
         )
         .await
@@ -3832,19 +3707,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_mainnet_partial_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_a_mainnet_partial_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(MAINNET_PASSPHRASE)),
             partial_on(MAINNET_PASSPHRASE),
             &external_signer(&signer),
-            9999,
             TESTNET_PASSPHRASE,
         )
         .await
@@ -3856,19 +3730,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_tampered_digest_before_any_key_access() {
+    async fn collect_external_ed25519_entries_refuses_a_tampered_digest_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&tampered_testnet_partial()),
             tampered_testnet_partial(),
             &external_signer(&signer),
-            9999,
             TESTNET_PASSPHRASE,
         )
         .await
@@ -3888,7 +3761,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn collect_mixed_signer_entries_refuses_a_passphrase_of_another_network_before_any_key_access()
+    async fn collect_external_ed25519_entries_refuses_a_passphrase_of_another_network_before_any_key_access()
      {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -3896,12 +3769,11 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let signer = CountingSigner::new([0x44; 32]);
 
-        let err = collect_mixed_signer_entries(
+        let err = collect_external_ed25519_entries(
             &admission_fixture::gate(vec![]),
             crate::submit::checked_rules_for_test(&partial_on(TESTNET_PASSPHRASE)),
             partial_on(TESTNET_PASSPHRASE),
             &external_signer(&signer),
-            9999,
             FUTURENET_PASSPHRASE,
         )
         .await
@@ -4032,17 +3904,19 @@ mod tests {
             .to_bytes();
         let mut other = partial.clone();
         other.smart_account = contract_address(8);
-        assert_eq!(partial.auth_digest, other.auth_digest);
+        assert!(matches!(
+            other.validate(),
+            Err(SaError::AuthEntryBindingMismatch {
+                field: "signature_payload"
+            })
+        ));
+        // The invocation is unchanged: with digests recomputed for the other
+        // account the partial is consistent, and the gate alone refuses it.
+        test_helpers::recompute_digests(&mut other);
+        other.validate().unwrap();
         let mut other_nonce = partial.clone();
         other_nonce.nonce += 1;
-        (other_nonce.signature_payload, other_nonce.auth_digest) = derive_digests(
-            other_nonce.network_id,
-            other_nonce.nonce,
-            other_nonce.signature_expiration_ledger,
-            &other_nonce.root_invocation,
-            &other_nonce.context_rule_ids,
-        )
-        .unwrap();
+        test_helpers::recompute_digests(&mut other_nonce);
         for changed in [
             other_nonce.clone(),
             other,
@@ -4080,12 +3954,11 @@ mod tests {
                 vec![admission_fixture::external(&contract_address(0xc1), key)],
                 false,
             );
-            let error = collect_mixed_signer_entries(
+            let error = collect_external_ed25519_entries(
                 &gate,
                 crate::submit::checked_rules_for_test(&changed),
                 changed.clone(),
                 &external_signer(&signer),
-                changed.signature_expiration_ledger,
                 TESTNET_PASSPHRASE,
             )
             .await
@@ -4105,12 +3978,11 @@ mod tests {
             vec![admission_fixture::external(&contract_address(0xc2), key)],
             false,
         );
-        let result = collect_mixed_signer_entries(
+        let result = collect_external_ed25519_entries(
             &gate,
             crate::submit::checked_rules_for_test(&partial),
             partial.clone(),
             &external_signer(&signer),
-            partial.signature_expiration_ledger,
             TESTNET_PASSPHRASE,
         )
         .await;
@@ -4121,6 +3993,34 @@ mod tests {
                 field: "signing_request"
             })
         ));
+        assert!(gate.take_unexposed().is_some());
+        // A verifier that is not a principal has no strkey, so the collector
+        // refuses it before the gate sees a request.
+        let signer = CountingSigner::new(seed);
+        let gate = admission_fixture::partial_gate(
+            &partial,
+            vec![admission_fixture::external(&contract_address(0xc1), key)],
+            false,
+        );
+        let pool_verifier = [ExternalEd25519Signer {
+            signer: &signer,
+            verifier: ScAddress::LiquidityPool(stellar_xdr::PoolId(Hash([0x5a; 32]))),
+        }];
+        let result = collect_external_ed25519_entries(
+            &gate,
+            crate::submit::checked_rules_for_test(&partial),
+            partial.clone(),
+            &pool_verifier,
+            TESTNET_PASSPHRASE,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SaError::IntentBindingMismatch {
+                field: "auth_subjects"
+            })
+        ));
+        assert_eq!(signer.sign_calls(), 0);
         assert!(gate.take_unexposed().is_some());
         let signer = CountingSigner::new(seed);
         let gate = admission_fixture::partial_gate(
@@ -4179,6 +4079,7 @@ mod tests {
             RPC30_ERROR, SAC, SMART_ACCOUNT, address, address_entry, read_only_server,
             refusal_result, rpc30_events,
         };
+        use stellar_xdr::{Limits, ReadXdr as _};
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
         let rpc = Client::new(&server.uri()).unwrap();
@@ -4190,12 +4091,11 @@ mod tests {
             ScSymbol::try_from("transfer").unwrap(),
             VecM::default(),
             vec![address_entry(address(SMART_ACCOUNT), &address(SAC), vec![])],
+            &mut false,
             &source,
             TESTNET_PASSPHRASE,
-            PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                total: std::time::Duration::from_secs(30),
-            },
+            250,
+            PreSubmitBudget::new(std::time::Duration::from_secs(30)),
         )
         .await
         .unwrap_err();
@@ -4210,12 +4110,27 @@ mod tests {
             ),
             other => panic!("expected the simulate refusal, got {other:?}"),
         }
+        let simulated = stellar_agent_test_support::echo_id_responder::rpc_requests(&server)
+            .await
+            .into_iter()
+            .find(|body| body["method"] == "simulateTransaction")
+            .unwrap();
+        let stellar_xdr::TransactionEnvelope::Tx(simulated) =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(
+                simulated["params"]["transaction"].as_str().unwrap(),
+                Limits::none(),
+            )
+            .unwrap()
+        else {
+            panic!("v1 envelope")
+        };
+        assert_eq!(simulated.tx.fee, 250, "the base fee reaches the simulation");
     }
 
     async fn busy_resimulation(
         server: &wiremock::MockServer,
         budget: PreSubmitBudget,
-    ) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+    ) -> Result<SimulatedResources, SaError> {
         use crate::managers::rules::event_reason_tests::{
             SAC, SMART_ACCOUNT, address, address_entry,
         };
@@ -4227,8 +4142,10 @@ mod tests {
             ScSymbol::try_from("transfer").unwrap(),
             VecM::default(),
             vec![address_entry(address(SMART_ACCOUNT), &address(SAC), vec![])],
+            &mut false,
             &source,
             TESTNET_PASSPHRASE,
+            100,
             budget,
         )
         .await
@@ -4237,17 +4154,16 @@ mod tests {
     #[tokio::test]
     async fn busy_resimulation_fails_as_transport() {
         use crate::managers::rules::event_reason_tests::{
-            RPC30_ERROR, busy_replies, read_only_server, refusal_result, rpc30_events,
+            RPC30_ERROR, busy_replies, quoted_long_error, read_only_server, refusal_result,
+            rpc30_events,
         };
+        use stellar_agent_network::retry::SIMULATE_BUSY_ATTEMPTS;
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
-        for busy in [1, 4] {
+        for busy in [1, u64::from(SIMULATE_BUSY_ATTEMPTS)] {
             let server =
                 read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
             busy_replies(&server, busy).await;
-            let budget = PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                total: std::time::Duration::from_secs(30),
-            };
+            let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
             let error = crate::managers::rules::event_reason_tests::drive_busy_paused(
                 busy_resimulation(&server, budget),
             )
@@ -4264,8 +4180,11 @@ mod tests {
                         error,
                         SaError::AuthEntryConstructionFailed {
                             stage: "auth_payload",
-                            ..
-                        }
+                            ref redacted_reason,
+                        } if *redacted_reason == format!(
+                            "re-simulate: simulate_transaction_envelope failed: {}",
+                            quoted_long_error(-32004)
+                        )
                     ),
                     "{error:?}"
                 );
@@ -4273,7 +4192,99 @@ mod tests {
             }
             assert_eq!(
                 stellar_agent_test_support::rpc_request_count(&server, "simulateTransaction").await,
-                if busy == 1 { 2 } else { 4 }
+                if busy == 1 {
+                    2
+                } else {
+                    SIMULATE_BUSY_ATTEMPTS as usize
+                }
+            );
+        }
+    }
+
+    /// A signer whose key cannot be read; every other call is unreachable.
+    struct KeylessSigner;
+
+    #[async_trait::async_trait]
+    impl Signer for KeylessSigner {
+        async fn sign_tx_payload(
+            &self,
+            _: &stellar_agent_network::signing::TxSigningPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_auth_digest(
+            &self,
+            _: &SmartAccountAuthDigest,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_soroban_address_auth_payload(
+            &self,
+            _: &SorobanAuthPayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_message(
+            &self,
+            _: &stellar_agent_network::signing::MessagePayload,
+        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
+            unreachable!("the key read fails first")
+        }
+        async fn sign_webauthn_assertion(
+            &self,
+            _: &SmartAccountAuthDigest,
+            _: &[u8],
+        ) -> Result<stellar_agent_network::WebAuthnAssertion, stellar_agent_core::error::WalletError>
+        {
+            unreachable!("the key read fails first")
+        }
+        async fn public_key(
+            &self,
+        ) -> Result<stellar_strkey::ed25519::PublicKey, stellar_agent_core::error::WalletError>
+        {
+            Err(stellar_agent_core::error::WalletError::Auth(
+                stellar_agent_core::error::AuthError::SignerKindMismatch {
+                    signer_kind: "keyless",
+                    requested_primitive: "public_key",
+                },
+            ))
+        }
+    }
+
+    /// A failed key read refuses at stage `auth_payload`; the single-signer
+    /// path names it as failing before signing, the multi-signer path not.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_key_read_names_its_signing_path() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let partial = partial_on(TESTNET_PASSPHRASE);
+        let keyless: &(dyn Signer + Send + Sync) = &KeylessSigner;
+        let single = complete_authorization_entry(
+            &admission_fixture::gate(vec![]),
+            crate::submit::checked_rules_for_test(&partial),
+            partial.clone(),
+            keyless,
+        )
+        .await
+        .unwrap_err();
+        let multi = complete_authorization_entry_multi_signer(
+            &admission_fixture::gate(vec![]),
+            crate::submit::checked_rules_for_test(&partial),
+            partial,
+            &[keyless],
+        )
+        .await
+        .unwrap_err();
+        for (error, reason) in [
+            (single, "signer public_key fetch failed before signing: "),
+            (multi, "signer public_key fetch failed: "),
+        ] {
+            assert!(
+                matches!(&error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", redacted_reason } if redacted_reason.starts_with(reason)),
+                "{error:?}"
             );
         }
     }
@@ -4301,10 +4312,10 @@ mod tests {
         .await;
         busy_replies(&server, 1).await;
         let start = tokio::time::Instant::now();
-        let budget = PreSubmitBudget {
-            deadline: start + std::time::Duration::from_secs(2),
-            total: std::time::Duration::from_secs(2),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            start + std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
         let error = busy_resimulation(&server, budget).await.unwrap_err();
         assert_eq!(
             serde_json::to_value(&error).unwrap(),
@@ -4321,10 +4332,7 @@ mod tests {
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, refusal_result(RPC30_ERROR, &rpc30_events())).await;
         busy_replies(&server, 2).await;
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            total: std::time::Duration::from_secs(30),
-        };
+        let budget = PreSubmitBudget::new(std::time::Duration::from_secs(30));
         let error = busy_resimulation(&server, budget).await.unwrap_err();
         assert!(matches!(
             error,

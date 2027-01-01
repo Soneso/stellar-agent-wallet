@@ -1,37 +1,119 @@
-//! One authenticated image for approval status and its read-policy evaluation.
+//! The status view of one approval and the policy hydration that belongs to it.
 
+use std::cell::OnceCell;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use stellar_agent_core::approval::{
-    ApprovalKind, AttestationBinding, PendingApproval,
-    inspection::{InspectionEntry, inspect_stored_approval, read_pending_approval},
+    ApprovalKind, AttestationBinding, ClassicIntent, ConsumedOutcome, PendingApproval,
+    inspection::{
+        Inspection, InspectionEntry, InspectionReason, inspect_stored_approval,
+        inspect_stored_approval_with_profile, load_policy, read_live_rejection,
+        read_pending_approval,
+    },
     presence::approval_view_subject,
     subject::SubjectKind,
 };
-use stellar_agent_core::error::{ApprovalFailure, SubmissionError, WalletError};
+use stellar_agent_core::error::{ApprovalFailure, AuthError, SubmissionError, WalletError};
 use stellar_agent_core::policy::{pin::PinState, v1::PolicyStateStore};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 
-use super::{ApprovalState, ApprovalStatus, Approvals, records};
+use super::{ApprovalState, ApprovalStatus, Approvals, WireApproval, records};
 use crate::policy_state::operations::WindowSection;
 use crate::policy_state::{PersistedWindowStore, WindowStoreError, operations, store};
 
-/// A verified window image shared by status projection and policy hydration.
-/// Reads never collect records or persist expiry. The public ID is the inbox nonce.
-pub struct ApprovalStatusSnapshot<'a> {
-    wire: Option<store::WireFile>,
-    store: &'a PersistedWindowStore,
+fn intent_reason(
+    intent: &ClassicIntent,
+    name: &str,
+    profile: &Profile,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<Option<InspectionReason>, AuthError> {
+    if policy.is_some_and(|policy| intent.base().policy_digest() != &policy.digest()) {
+        return Ok(Some(InspectionReason::PolicyResigned));
+    }
+    match stellar_agent_core::profile::check_enrolled_signer(name, profile, intent.base().source())
+    {
+        Ok(()) => Ok(None),
+        Err(AuthError::EnrolledSignerMismatch { .. }) => {
+            Ok(Some(InspectionReason::EnrolledSignerMismatch))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One answer shares even failed reads. A changed account in the profile alone
+/// cannot move an entry out of the inbox.
+pub(in crate::policy_state) struct InvalidationCheck<'a> {
     profile: &'a Profile,
-    name: &'a str,
-    now_ms: u64,
+    name: String,
+    current: OnceCell<Option<(VerifiedPolicy, Profile)>>,
+    signer_verified: OnceCell<bool>,
+}
+
+impl<'a> InvalidationCheck<'a> {
+    pub(in crate::policy_state) fn new(profile: &'a Profile) -> Self {
+        Self {
+            profile,
+            name: super::profile_name_for_approval(profile),
+            current: OnceCell::new(),
+            signer_verified: OnceCell::new(),
+        }
+    }
+
+    pub(in crate::policy_state) fn reason(
+        &self,
+        record: &WireApproval,
+        operation: &operations::WireOperation,
+        now: u64,
+    ) -> Option<InspectionReason> {
+        if !self.profile.protection_requirements().is_protected()
+            || record.state != ApprovalState::Pending
+            || now >= record.expiry()
+            || record.subject_kind != SubjectKind::IntentDigest
+            || operation.state != operations::OperationState::AwaitingApproval
+            || operation.current_attempt().is_some()
+        {
+            return None;
+        }
+        let intent = crate::operation_entry::stored_classic_intent(&operation.intent).ok()?;
+        let (policy, profile) = self
+            .current
+            .get_or_init(|| load_policy(&self.name, self.profile))
+            .as_ref()?;
+        let reason = intent_reason(&intent, &self.name, profile, Some(policy)).ok()??;
+        if reason == InspectionReason::EnrolledSignerMismatch
+            && !self.signer_verified.get_or_init(|| {
+                crate::keyring::read_and_check_signer_binding(
+                    &self.name,
+                    profile,
+                    Some(&policy.owner()),
+                )
+                .is_ok()
+            })
+        {
+            return None;
+        }
+        Some(reason)
+    }
+}
+
+/// One verified window image, so the policy that admits a status read and the status
+/// itself come from the same state. It writes nothing.
+pub struct ApprovalStatusSnapshot<'a> {
+    pub(in crate::policy_state) wire: Option<store::WireFile>,
+    pub(in crate::policy_state) store: &'a PersistedWindowStore,
+    pub(in crate::policy_state) profile: &'a Profile,
+    pub(in crate::policy_state) name: &'a str,
+    pub(in crate::policy_state) now_ms: u64,
 }
 
 impl<'a> ApprovalStatusSnapshot<'a> {
-    /// Reads one authenticated generation without opening the inbox.
+    /// Reads one verified image, without opening the inbox.
     ///
     /// # Errors
-    /// Preserves strict decoding, integrity, generation and keyring refusals.
+    ///
+    /// Returns the integrity, generation and keyring refusals of the window.
     pub fn read(
         store: &'a PersistedWindowStore,
         profile: &'a Profile,
@@ -47,11 +129,13 @@ impl<'a> ApprovalStatusSnapshot<'a> {
         })
     }
 
-    /// Populates a cleared policy store from this image, with no second read.
-    /// Earlier history uses the existing retirement rules on an in-memory copy.
+    /// Fills the empty `dest` from this image, without a second read. A window of an
+    /// earlier build is retired on a copy, as an ordinary load would retire it.
     ///
     /// # Errors
-    /// Returns the hydration and legacy policy-pin failures of the window store.
+    ///
+    /// Returns the hydration failures, and `TotalEpochUnavailable` when an earlier
+    /// build's window needs a policy pin that cannot be read.
     pub fn hydrate_into(&self, dest: &PolicyStateStore) -> Result<(), WindowStoreError> {
         let Some(wire) = &self.wire else {
             return Ok(());
@@ -72,25 +156,49 @@ impl<'a> ApprovalStatusSnapshot<'a> {
             store::retire_earlier_build(&mut copy, pinned)?;
             return PersistedWindowStore::hydrate_inspected(&copy, self.name, dest, self.now_ms);
         }
-        PersistedWindowStore::hydrate_inspected(wire, self.name, dest, self.now_ms)
+        self.hydrate_counters(dest)
     }
 
-    /// Projects the retained durable record, falling back to a strictly loaded
-    /// inbox only when no durable record remains. Proof material stays private.
+    /// Hydrates the gate before the usage read checks the pin. Retirement
+    /// marks an epoch for durable admission and leaves these counters intact.
     ///
     /// # Errors
-    /// Returns `approval.unknown` for absent nonces and `approval.store_open_failed`
-    /// for every inbox opening failure. Verification failures remain view fields.
+    /// Returns the hydration failures of [`Self::hydrate_into`].
+    pub fn hydrate_counters(&self, dest: &PolicyStateStore) -> Result<(), WindowStoreError> {
+        if let Some(wire) = &self.wire {
+            PersistedWindowStore::hydrate_inspected(wire, self.name, dest, self.now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// The status of the approval `nonce`: from its durable record, or from the inbox
+    /// when no record remains. It contains no attestation or receipt.
+    ///
+    /// A durable record knows no rejection, so a live one is read from the inbox
+    /// for a record that still waits for consent. It only informs: a commit
+    /// decides by its own checks.
+    ///
+    /// # Errors
+    ///
+    /// Without a durable record of `nonce`, returns `approval.unknown` for an absent
+    /// inbox entry and `approval.store_open_failed` for an inbox that does not open.
+    /// A failed verification is a field of the view.
     pub fn inspect(mut self, nonce: &str, inbox: &Path) -> Result<Value, WalletError> {
         if let Some(wire) = &mut self.wire {
             Approvals::prune(wire, self.now_ms);
             if let Some(record) = records(wire).iter().find(|record| record.nonce == nonce) {
                 let expiry = record.expiry();
+                let live = record.state == ApprovalState::Pending && self.now_ms < expiry;
+                let waiting = live && record.consent.is_none();
+                let rejection = waiting
+                    .then(|| read_live_rejection(inbox, nonce, self.now_ms))
+                    .flatten();
                 let state = match record.state {
                     ApprovalState::Consumed => "consumed",
                     ApprovalState::Revoked => "revoked",
                     ApprovalState::Pending if self.now_ms >= expiry => "expired",
                     ApprovalState::Pending if record.consent.is_some() => "attested",
+                    ApprovalState::Pending if rejection.is_some() => "rejected",
                     ApprovalState::Pending => "pending",
                 };
                 let mut view = json!({
@@ -100,7 +208,9 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     "binding": binding(record.subject_kind),
                     "reusable": false, "reuse_kind": "none",
                 });
-                if record.state == ApprovalState::Pending {
+                if let Some(rejection) = &rejection {
+                    view["rejected_at_ms"] = rejection.created_at_unix_ms.into();
+                } else if record.state == ApprovalState::Pending {
                     view["subject_digest"] =
                         stellar_agent_core::hex::encode(&record.subject).into();
                 }
@@ -108,6 +218,16 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     view["attested_at_ms"] = consent.consent_at_ms.into();
                     view["execution_expires_at_ms"] = consent.execution_expires_at_ms.into();
                 }
+                let facts = ApprovalStatus::facts(record.clone(), self.profile);
+                let (mut inspection, receipt_profile) = inspect_stored_approval_with_profile(
+                    rejection
+                        .as_ref()
+                        .map_or(InspectionEntry::Durable(&facts), InspectionEntry::Pending),
+                    self.now_ms,
+                    self.name,
+                    self.profile,
+                    None,
+                );
                 if let Some(operation) = operations::records(wire)
                     .iter()
                     .find(|operation| operation.id == record.operation_id)
@@ -117,26 +237,40 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         .as_ref()
                         .map(operations::BusinessId::as_str)
                         .into();
-                    if matches!(
-                        operation.state,
-                        operations::OperationState::Sending
-                            | operations::OperationState::SentOutcomeUnknown
-                    ) && let Some(attempt) = operation.attempts.last()
+                    if live
+                        && rejection.is_none()
+                        && record.subject_kind == SubjectKind::IntentDigest
+                        && let Ok(intent) =
+                            crate::operation_entry::stored_classic_intent(&operation.intent)
                     {
-                        view["open_attempt"] = attempt.index.into();
-                    }
-                    if record.state == ApprovalState::Consumed {
-                        if let Some(operations::ExposureIdentity::Classic { tx_hash, .. }) =
-                            operation
-                                .attempts
-                                .last()
-                                .and_then(|attempt| attempt.exposure.as_ref())
-                                .map(|exposure| &exposure.identity)
-                        {
-                            view["tx_hash"] = stellar_agent_core::hex::encode(tx_hash).into();
-                            view["outcome"] = "unknown".into();
+                        // An attested record gets its policy verdict from the receipt.
+                        let current = waiting
+                            .then(|| load_policy(self.name, self.profile))
+                            .flatten();
+                        let (policy, profile) = current.as_ref().map_or(
+                            (None, receipt_profile.as_ref().unwrap_or(self.profile)),
+                            |(policy, profile)| (Some(policy), profile),
+                        );
+                        let reason = intent_reason(&intent, self.name, profile, policy)
+                            .unwrap_or(Some(InspectionReason::VerificationUnavailable));
+                        if let Some(reason) = reason {
+                            inspection = Some(Inspection {
+                                valid: false,
+                                reason,
+                            });
                         }
-                        result_fields(&mut view, operation.state, operation.result.as_ref());
+                    }
+                    if let Some(attempt) = operation.current_attempt() {
+                        if operation.state.has_open_attempt() {
+                            view["open_attempt"] = attempt.index.into();
+                        }
+                        // Older writers kept the previous attempt's result. A new
+                        // attempt has no result until a transition records one.
+                        if let Some(exposure) = &attempt.exposure {
+                            let mut result = operations::OperationResult::default();
+                            result.record_exposure(&exposure.identity);
+                            result_fields(&mut view, operation.state, &result);
+                        }
                     }
                 } else if let Some(operation) = wire.operations.as_ref().and_then(|section| {
                     section
@@ -149,18 +283,14 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         .as_ref()
                         .map(operations::BusinessId::as_str)
                         .into();
-                    if record.state == ApprovalState::Consumed {
-                        result_fields(&mut view, operation.state, operation.result.as_ref());
+                    // Older NotSent tombstones can retain the previous attempt's hash.
+                    if operation.state != operations::OperationState::NotSent
+                        && let Some(result) = &operation.result
+                    {
+                        result_fields(&mut view, operation.state, result);
                     }
                 }
-                let facts = ApprovalStatus::facts(record.clone(), self.profile);
-                verification(
-                    &mut view,
-                    InspectionEntry::Durable(&facts),
-                    self.now_ms,
-                    self.name,
-                    self.profile,
-                );
+                verification(&mut view, inspection);
                 return Ok(view);
             }
         }
@@ -172,23 +302,22 @@ impl<'a> ApprovalStatusSnapshot<'a> {
 fn result_fields(
     view: &mut Value,
     state: operations::OperationState,
-    result: Option<&operations::OperationResult>,
+    result: &operations::OperationResult,
 ) {
-    if let Some(hash) = result.and_then(|result| result.tx_hash) {
+    use operations::OperationState;
+    if let Some(hash) = result.tx_hash {
         view["tx_hash"] = stellar_agent_core::hex::encode(&hash).into();
-        view["outcome"] = if matches!(
-            state,
-            operations::OperationState::Succeeded | operations::OperationState::Failed
-        ) {
-            "confirmed"
-        } else {
-            "unknown"
-        }
-        .into();
+    } else if !result.payload_released {
+        return;
     }
+    let outcome = match state {
+        OperationState::Succeeded | OperationState::Failed => ConsumedOutcome::Confirmed,
+        _ => ConsumedOutcome::Unknown,
+    };
+    view["outcome"] = outcome.label().into();
 }
 
-/// Maps a failed authenticated read without exposing stored content.
+/// Maps a failed window read to a refusal that shows no stored content.
 #[must_use]
 pub fn status_read_error(error: &WindowStoreError) -> WalletError {
     error
@@ -272,22 +401,13 @@ fn pending_view(entry: &PendingApproval, now: u64, name: &str, profile: &Profile
     }
     verification(
         &mut view,
-        InspectionEntry::Pending(entry),
-        now,
-        name,
-        profile,
+        inspect_stored_approval(InspectionEntry::Pending(entry), now, name, profile, None),
     );
     view
 }
 
-fn verification(
-    view: &mut Value,
-    entry: InspectionEntry<'_>,
-    now: u64,
-    name: &str,
-    profile: &Profile,
-) {
-    view["verification"] = match inspect_stored_approval(entry, now, name, profile, None) {
+fn verification(view: &mut Value, inspection: Option<Inspection>) {
+    view["verification"] = match inspection {
         Some(inspection) => {
             json!({"supported": true, "valid": inspection.valid, "reason": inspection.reason})
         }

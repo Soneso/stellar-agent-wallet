@@ -109,34 +109,19 @@ async fn fixture() -> (Run, Value) {
     (run, args)
 }
 
-/// The wall, network and policy clock overrides of one fixture's processes.
-struct FrozenInstant {
-    _wall: super::super::common::tests::mainnet::WallClockGuard,
-    _network: stellar_agent_network::clock::TestClockGuard,
-    _policy: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
-}
-
 /// Every process of one fixture reads the same wall, network and policy
 /// instant: the `now_ms` the fixture wrote into `process.json` under `root`.
 ///
 /// The parent and each child hold the guards, so a consent taken in one
 /// process and a send made in another are measured at the same instant, and
 /// the consent's execution window and the send margin never depend on the
-/// real time spent between processes. The wall clock also drives the RPC
-/// doubles the calling thread mounted.
+/// real time spent between processes.
 fn frozen_instant(root: &Path) -> FrozenInstant {
-    let now = read_json(&root.join("process.json"))["now_ms"]
-        .as_u64()
-        .unwrap();
-    FrozenInstant {
-        _wall: install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-            move || Ok(now),
-        ))),
-        _network: stellar_agent_network::clock::set_now_ms_for_test(now),
-        _policy: stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
-            now,
-        ),
-    }
+    FrozenInstant::at(
+        read_json(&root.join("process.json"))["now_ms"]
+            .as_u64()
+            .unwrap(),
+    )
 }
 
 async fn run_child(
@@ -167,7 +152,7 @@ fn successful(output: &std::process::Output) {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_PROCESS_ROOT") {
@@ -276,13 +261,9 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
                 store.get(nonce).unwrap().clone()
             };
             args["approval_nonce"] = nonce.into();
-            args["approval_attestation"] = entry
-                .attestation_blob_b64
-                .clone()
-                .unwrap_or_else(|| {
-                    Fixture::attest_server(&server, &entry, "operator", "stellar:mainnet")
-                })
-                .into();
+            if entry.attestation_blob_b64.is_none() {
+                Fixture::attest_server(&server, &entry, "stellar:mainnet");
+            }
             call(&server, "stellar_pay_commit", args, route).await
         } else {
             prepared
@@ -505,7 +486,7 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
     use std::io::{BufRead, Write};
@@ -539,8 +520,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
             store.get(nonce).unwrap().clone()
         };
         args["approval_nonce"] = nonce.into();
-        args["approval_attestation"] =
-            Fixture::attest_server(&server, &entry, "operator", "stellar:mainnet").into();
+        Fixture::attest_server(&server, &entry, "stellar:mainnet");
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         server.payment_proof_barrier = Some((barrier.clone(), arrivals.clone()));
@@ -643,7 +623,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
         let first_entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(first_args, &prepared);
         commit["approval_nonce"] = first_entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&first_entry).into();
+        run.f.attest(&first_entry);
         let mut rival = Tool::Pay.prepare_args(&run.f);
         rival["amount_in_stroops"] = "50".into();
         rival["memo_id"] = 2.into();
@@ -720,7 +700,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
             .unwrap();
         let mut commit = run.commit_args(independent, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let result = run.invoke("stellar_pay_commit", commit).await;
         assert_eq!(
             result["ok"], true,
@@ -734,7 +714,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_noninclusion_after_restart_releases_only_the_original_payment() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_ABSENT_ROOT") {
@@ -957,7 +937,7 @@ async fn prove_absence(run: &Run) {
 /// operation resumes, here after proved non-inclusion.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_consumed_preparation_refuses_before_queueing() {
     let now = now_unix_ms().unwrap() / 1000 * 1000 + 500;
@@ -966,7 +946,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     let _wall = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
         move || Ok(wall.load(Ordering::SeqCst)),
     )));
-    let network = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let network = stellar_agent_network::clock::set_now_ms_for_test(now);
     let policy =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
     let run = Run::with_recording("require_approval", "allow", &["propose-transaction", "sign-payment"],
@@ -991,7 +971,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     network.set(now + 2_000);
     policy.set(now + 2_000);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.invoke("stellar_pay_commit", commit).await;
     assert_eq!(sent["error"]["code"], "submission.tx_timeout", "{sent}");
     assert_eq!(run.control.sent().len(), 1);
@@ -1034,10 +1014,10 @@ async fn public_consumed_preparation_refuses_before_queueing() {
 
 /// A preparation's operation facts live in the preparing process. A
 /// proofless toolset commit in a fresh process therefore refuses
-/// `nonce.expired` before any queue write, and the agent prepares again.
+/// `nonce.expired` before any queue write.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_proofless_commit_in_a_fresh_process_refuses_before_queueing() {
     if let Ok(root) = std::env::var("TOOLSET_PAYMENT_RESTART_ROOT") {
@@ -1116,7 +1096,7 @@ async fn public_proofless_commit_in_a_fresh_process_refuses_before_queueing() {
         refused,
         Ok(serde_json::json!({
             "code": "nonce.expired",
-            "message": "nonce expired or invalid; re-simulate to obtain a fresh nonce",
+            "message": crate::tools::common::tests::EXPIRED_NONCE_MESSAGE,
         })),
         "a preparation of an earlier process refuses before queueing"
     );

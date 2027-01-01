@@ -25,6 +25,8 @@ use serde_json::Value;
 use stellar_agent_core::audit_log::outbox::OUTBOX_LOCK_WAIT_ENV;
 use stellar_agent_core::profile::loader::ProfileLoadError;
 
+use crate::source_scan::collect_rs_files;
+
 /// One CLI row of the proof matrix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CliProofRow {
@@ -278,48 +280,51 @@ const MPP_SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("state prune", &["--reason-stdin"]),
 ];
 
-/// The subcommands the help of `words` lists, without `help`.
-fn listed_subcommands(home: &Path, words: &[String]) -> Vec<String> {
+/// Include commands that can run with or without a subcommand, such as `approve`.
+pub(super) fn runnable_commands(
+    home: &Path,
+    words: &[String],
+) -> std::collections::BTreeSet<String> {
     let mut args = words.to_vec();
     args.push("--help".to_owned());
     let run = run_in(home, &args);
     assert_eq!(run.code, 0, "{words:?} --help: {}", run.describe());
-    run.stdout
+    let mut paths = std::collections::BTreeSet::new();
+    let children = run
+        .stdout
         .lines()
         .skip_while(|line| line.trim_end() != "Commands:")
         .skip(1)
         .take_while(|line| !line.trim().is_empty())
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
         .filter_map(|line| line.split_whitespace().next())
         .filter(|name| *name != "help")
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The leaf subcommands under `words`, each as its words joined by spaces.
-fn leaf_subcommands(home: &Path, words: &[String]) -> std::collections::BTreeSet<String> {
-    let children = listed_subcommands(home, words);
-    if children.is_empty() {
-        return std::iter::once(words.join(" ")).collect();
+        .map(str::to_owned);
+    for child in children {
+        let mut path = words.to_vec();
+        path.push(child);
+        paths.extend(runnable_commands(home, &path));
     }
-    children
-        .into_iter()
-        .flat_map(|child| {
-            let mut path = words.to_vec();
-            path.push(child);
-            leaf_subcommands(home, &path)
-        })
-        .collect()
+    if paths.is_empty()
+        || run
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("Usage:") && line.contains("[COMMAND]"))
+    {
+        paths.insert(words.join(" "));
+    }
+    paths
 }
 
-/// Every `mpp` subcommand the CLI exposes refuses a mainnet profile with
-/// `mpp.network_forbidden` before it contacts the profile's endpoint.
+/// Every `mpp` subcommand the CLI exposes refuses a mainnet profile
+/// before it contacts the profile's endpoint.
 #[test]
 fn every_mpp_subcommand_refuses_a_mainnet_profile_before_any_connection() {
     use stellar_agent_core::profile::loader::save_new_to_dir;
     use stellar_agent_core::profile::schema::Profile;
 
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let exposed = leaf_subcommands(home.path(), &["mpp".to_owned()]);
+    let exposed = runnable_commands(home.path(), &["mpp".to_owned()]);
     let listed: std::collections::BTreeSet<String> = MPP_SUBCOMMANDS
         .iter()
         .map(|(words, _)| format!("mpp {words}"))
@@ -336,9 +341,13 @@ fn every_mpp_subcommand_refuses_a_mainnet_profile_before_any_connection() {
         .build();
     save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
 
-    let forbidden = stellar_agent_mpp::MppErrorCode::NetworkForbidden.as_str();
     let mut failures = Vec::new();
     for (words, extra) in MPP_SUBCOMMANDS {
+        let forbidden = if *words == "charge authorize" {
+            "network.mainnet_write_forbidden"
+        } else {
+            stellar_agent_mpp::MppErrorCode::NetworkForbidden.as_str()
+        };
         let args: Vec<String> = std::iter::once("mpp")
             .chain(words.split(' '))
             .chain(["--profile", PROFILE])
@@ -364,17 +373,6 @@ const MATRIX: &str = include_str!("../../../../.github/scripts/proof-matrix.toml
 /// The CLI crate's path from the repository root.
 const CLI_CRATE: &str = "crates/stellar-agent-cli";
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("source directory reads") {
-        let path = entry.expect("directory entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-}
-
 /// The production lines of a source file: up to the first top-level
 /// `#[cfg(test)]` line that gates a `mod`, without `//` comment lines.
 fn production_lines(source: &str) -> Vec<&str> {
@@ -392,7 +390,7 @@ fn production_lines(source: &str) -> Vec<&str> {
 
 /// The repository paths of the CLI source files whose production code calls
 /// the mainnet write pipeline; the file that defines it is no caller.
-fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
+fn protected_write_callers() -> std::collections::BTreeSet<String> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     collect_rs_files(&manifest.join("src"), &mut files);
@@ -401,7 +399,8 @@ fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
         .filter(|path| {
             let source = std::fs::read_to_string(path).expect("source file reads");
             production_lines(&source).iter().any(|line| {
-                line.contains("authorize_and_submit(") && !line.contains("fn authorize_and_submit(")
+                (line.contains("authorize_and_submit(") || line.contains("run_payment("))
+                    && !line.contains("fn ")
             })
         })
         .map(|path| {
@@ -418,7 +417,7 @@ fn mainnet_write_callers() -> std::collections::BTreeSet<String> {
 /// [`CLI_PROOF_ROWS`] equals the CLI rows of the matrix, and their sources are
 /// the production files that call the mainnet write pipeline.
 #[test]
-fn cli_proof_rows_match_the_mainnet_write_callers() {
+fn cli_proof_rows_match_the_protected_write_callers() {
     use std::collections::BTreeSet;
 
     let matrix: toml::Table = toml::from_str(MATRIX).expect("the matrix parses");
@@ -461,7 +460,7 @@ fn cli_proof_rows_match_the_mainnet_write_callers() {
         .iter()
         .map(|row| row.source.to_owned())
         .collect();
-    let callers = mainnet_write_callers();
+    let callers = protected_write_callers();
     let without_row: Vec<&String> = callers.difference(&sources).collect();
     let without_caller: Vec<&String> = sources.difference(&callers).collect();
     assert!(
@@ -541,10 +540,7 @@ async fn approval_home(
     let home = IsolatedHome::new();
     let owner = Keypair::from_seed(OWNER_SEED);
     home.init_profile(PROFILE, &["--rpc-url", &rpc.uri()]);
-    home.rotate_audit_key(PROFILE);
-    home.rotate_nonce_key(PROFILE);
     home.enroll_owner_key(PROFILE, &owner);
-    home.rotate_attestation_key(PROFILE);
     let fields = if decision == "require_approval" {
         "ttl_secs = 600\nreason = \"operator review\"\n"
     } else {

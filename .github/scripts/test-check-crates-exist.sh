@@ -2,16 +2,9 @@
 # Offline regression checks for check-crates-exist.sh.
 #
 # Stubs for cargo, curl, and sleep come first on PATH and drive the real
-# script. The stub cargo accepts only the call
-# "metadata --format-version 1 --no-deps --offline --frozen" and prints the
-# metadata document of the case, or fails when the case has none. The stub
-# curl answers HTTP 403 to a request without the expected User-Agent, which
-# names only this repository and its URL. Otherwise it answers per crate name
-# from the answers file of the case: an HTTP status, or exit:<n>[:<status>]
-# for a curl failure with exit code n that prints <status>, 000 when absent.
-# It logs each requested URL. The stub sleep only records its argument. The
-# cases cover named crates and the workspace list, the default mode and the
-# --warn mode, and the usage and metadata errors.
+# script. The stub curl answers per crate name from the answers file of the
+# case: an HTTP status, or exit:<n>[:<status>] for a curl failure with exit
+# code n that prints <status>, 000 when absent.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -198,7 +191,7 @@ expect_usage_error() {
   expect_file "$1" curl.log ""
 }
 
-MISSING_HINT='the publish run halts at this crate until a maintainer uploads it once by hand, see docs/maintainers/releasing.md, section "Publish a new crate for the first time"'
+MISSING_HINT='the publish run halts at this crate until a maintainer uploads it once by hand, see .agents/skills/maintaining/references/release.md, section "A new crate"'
 
 label="every crate exists"
 before=$failures

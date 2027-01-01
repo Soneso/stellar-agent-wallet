@@ -4,11 +4,8 @@
 Usage: test-welcome-workflow.py [ROOT] [--mutations | --case NAME ...]
 
 The structure case pins the workflow header, ignoring comments and blank lines.
-The ci case reads .github/workflows/ci.yml. In job workflow-selftests, the step
-"Self-test the workflow structure and the label sync" holds a line that is exactly
-"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-welcome-workflow.py,
-and the next line is the same command with --mutations.
-This uses the Python standard library; actionlint checks the YAML syntax.
+The ci case requires that the CI job workflow-selftests runs this test and then
+its --mutations mode.
 Each behavior case runs the run block under bash with step variables and a
 stub gh on PATH. Cases assert exact calls, comment bodies, exit codes, and
 single-line output. Needs Python 3.11+, bash, and jq.
@@ -46,7 +43,7 @@ Three things that save a review round:
 - Keep one pull request per issue.
 - Keep editor and tool directories out of the branch.
 
-The checks CI runs are listed in CONTRIBUTING.md under "Gate suite". Nothing else is needed from you until the review."""
+The checks to run are in AGENTS.md under "Verify". Nothing else is needed from you until the review."""
 ISSUE_BODY = "Thanks for the report, @<login>, and welcome. A maintainer replies within one working day. A security vulnerability goes through SECURITY.md, never a public issue."
 
 # Exact blocks pin the job, step, environment, and permission boundaries.
@@ -83,7 +80,7 @@ with open(state_path, encoding="utf-8") as handle:
 
 
 def save():
-    with open(state_path, "w", encoding="utf-8") as handle:
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(state, handle)
 
 
@@ -333,7 +330,7 @@ def run_case(case, script, bindir):
         state_path = tmp / "state.json"
         state_path.write_text(json.dumps({"response": case.response, "fail": case.fail,
                                           "lookup_response": case.lookup_response,
-                                          "calls": [], "comments": case.comments}), encoding="utf-8")
+                                          "calls": [], "comments": case.comments}), encoding="utf-8", newline="\n")
         env = {
             "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
             "WELCOME_STATE": str(state_path), "GH_TOKEN": "test-token", "GH_REPO": REPO,
@@ -348,7 +345,7 @@ def run_case(case, script, bindir):
         problems = []
         for attempt, expected in enumerate(runs, 1):
             result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                    text=True, stdin=subprocess.DEVNULL, timeout=30)
+                                    text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
             final = json.loads(state_path.read_text(encoding="utf-8"))
             for name, got, want in (
                 ("exit", result.returncode, expected.want_rc),
@@ -391,7 +388,7 @@ def run_suite(root, selected=None):
             raise AssertionError("selection names an unknown case")
     with tempfile.TemporaryDirectory() as bindir:
         stub = pathlib.Path(bindir) / "gh"
-        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8")
+        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         for case in cases:
             problems = run_case(case, script, bindir)
@@ -487,11 +484,12 @@ def mutation_controls(root):
             for copy, text in sources.items():
                 target = scratch / copy
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text.replace(old, new, 1) if copy == path else text, encoding="utf-8")
+                target.write_text(text.replace(old, new, 1) if copy == path else text, encoding="utf-8", newline="\n")
             command = [sys.executable, str(pathlib.Path(__file__).resolve()), str(scratch)]
             for case in cases:
                 command += ["--case", case]
-            result = subprocess.run(command, capture_output=True, text=True,
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                                     stdin=subprocess.DEVNULL, timeout=60)
             detected = result.returncode == 1 and all(f"FAIL  {case}\n" in result.stdout
                         or f"FAIL  {case}:" in result.stdout for case in cases)

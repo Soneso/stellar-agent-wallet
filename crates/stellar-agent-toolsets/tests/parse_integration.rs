@@ -10,6 +10,7 @@
 
 use std::path::Path;
 
+use stellar_agent_toolsets::parse::parse_toolset_md;
 use stellar_agent_toolsets::{Capability, ToolsetFormatError, parse_toolset};
 
 fn fixture(rel: &str) -> std::path::PathBuf {
@@ -43,7 +44,7 @@ fn ac1_valid_full_toolset_parses() {
     assert_eq!(toolset.license.as_deref(), Some("Apache-2.0"));
     assert!(toolset.compatibility.is_some());
     assert!(!toolset.metadata.is_empty());
-    assert!(!toolset.allowed_tools.is_empty());
+    assert_eq!(toolset.allowed_tools, ["Bash(git:*)", "Read"]);
     // Capability manifest: read-balance + observe-event
     assert!(toolset.capabilities.contains(Capability::ReadBalance));
     assert!(toolset.capabilities.contains(Capability::ObserveEvent));
@@ -355,10 +356,31 @@ fn ac8_file_too_large_refused() {
     let big_content = vec![b'x'; 256 * 1024 + 1];
     f.write_all(&big_content).unwrap();
 
-    let err = parse_toolset(&toolset_dir).unwrap_err();
+    for (source, result) in [
+        ("directory", parse_toolset(&toolset_dir)),
+        ("bytes", parse_toolset_md(&big_content, "big-toolset")),
+    ] {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, ToolsetFormatError::ToolsetFileTooLarge { .. }),
+            "{source}: expected ToolsetFileTooLarge, got {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_as_toolset_md_is_refused_without_waiting() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let path = dir.join("TOOLSET.md");
+    let err =
+        stellar_agent_test_support::fifo::read_planted_fifo(&path, move || parse_toolset(&dir))
+            .unwrap_err();
     assert!(
-        matches!(err, ToolsetFormatError::ToolsetFileTooLarge { .. }),
-        "expected ToolsetFileTooLarge, got {err:?}"
+        matches!(&err, ToolsetFormatError::Io { detail }
+            if detail == "the path must name a regular file"),
+        "{err:?}"
     );
 }
 
@@ -550,12 +572,75 @@ fn toolset_with(dir: &str, frontmatter: &str) -> (tempfile::TempDir, std::path::
     (tmp, toolset_dir)
 }
 
+const HEAD: &str = "name: test-toolset\ndescription: test\n";
+
+#[test]
+fn text_fields_refuse_lists_and_mappings() {
+    for (key, prefix) in [
+        ("name", "description: test\n"),
+        ("description", "name: test-toolset\n"),
+        ("license", HEAD),
+        ("compatibility", HEAD),
+        ("allowed-tools", HEAD),
+    ] {
+        for value in ["[tool]", "{tool: true}"] {
+            let (_tmp, dir) = toolset_with("test-toolset", &format!("{prefix}{key}: {value}\n"));
+            let result = parse_toolset(&dir);
+            assert!(
+                matches!(result, Err(ToolsetFormatError::FieldMustBeText { key: field }) if field == key),
+                "{key}: {value} returned {result:?}"
+            );
+        }
+    }
+}
+
+/// A `metadata` value of another kind would lose the capabilities it declares.
+#[test]
+fn metadata_that_is_no_mapping_is_refused() {
+    for value in [
+        "read-balance",
+        "\"\"",
+        "''",
+        "!!str",
+        "[read-balance]",
+        "\n  - read-balance",
+        "|\n  stellar-agent-capabilities: read-balance",
+    ] {
+        let (_tmp, dir) = toolset_with("test-toolset", &format!("{HEAD}metadata: {value}\n"));
+        let result = parse_toolset(&dir);
+        assert!(
+            matches!(
+                &result,
+                Err(ToolsetFormatError::MalformedFrontmatter { detail })
+                    if detail == "metadata must be a mapping"
+            ),
+            "metadata: {value} returned {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_null_metadata_value_counts_as_absent() {
+    for value in ["", " ~", " null"] {
+        let (_tmp, dir) = toolset_with(
+            "test-toolset",
+            &format!("{HEAD}metadata:{value}\nlicense: MIT\n"),
+        );
+        let toolset = parse_toolset(&dir).unwrap();
+        assert!(toolset.metadata.is_empty(), "{value:?}");
+        assert_eq!(toolset.license.as_deref(), Some("MIT"), "{value:?}");
+    }
+}
+
 /// Each refusal of frontmatter content states the rule, with no form of the
 /// refused key, name or token.
 #[test]
 fn refused_frontmatter_values_stay_out_of_the_error() {
-    const HEAD: &str = "name: test-toolset\ndescription: test\n";
     let cases = [
+        (
+            format!("{HEAD}allowed-tools: [credmarker7]\n"),
+            "TOOLSET.md 'allowed-tools' must be text, not a list or a mapping",
+        ),
         (
             format!("{HEAD}metadata:\n  credmarker7:\n    inner: value\n"),
             "TOOLSET.md frontmatter is malformed YAML: a metadata value must be a string, not a \
@@ -765,23 +850,25 @@ fn unknown_sequence_top_level_no_spurious_error() {
 /// Malformed YAML must produce `MalformedFrontmatter`.
 #[test]
 fn ac5_malformed_yaml_produces_malformed_frontmatter() {
-    use std::io::Write;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let toolset_dir = tmp.path().join("test-toolset");
-    std::fs::create_dir_all(&toolset_dir).unwrap();
-    let mut f = std::fs::File::create(toolset_dir.join("TOOLSET.md")).unwrap();
-    // Deliberately invalid YAML: unmatched quote, tab in indentation.
-    write!(
-        f,
-        "---\nname: test-toolset\ndescription: \"unterminated\nfoo: bar\n---\n"
-    )
-    .unwrap();
-
-    let err = parse_toolset(&toolset_dir).unwrap_err();
-    assert!(
-        matches!(err, ToolsetFormatError::MalformedFrontmatter { .. }),
-        "expected MalformedFrontmatter for invalid YAML, got {err:?}"
-    );
+    for yaml in [
+        "foo: \"unterminated",
+        "? [key]\n: value",
+        "? {key: true}\n: value",
+        "--- # second document",
+        "...",
+    ] {
+        let (_tmp, dir) = toolset_with(
+            "test-toolset",
+            &format!("{HEAD}{yaml}\nallowed-tools: stellar_balances\n"),
+        );
+        assert!(
+            matches!(
+                parse_toolset(&dir),
+                Err(ToolsetFormatError::MalformedFrontmatter { .. })
+            ),
+            "{yaml}"
+        );
+    }
 }
 
 /// Non-UTF-8 bytes must produce `NotUtf8`.

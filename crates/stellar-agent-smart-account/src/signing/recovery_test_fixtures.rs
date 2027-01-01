@@ -1,4 +1,5 @@
-//! Distinct simulation responses for unsigned recovery tests.
+//! Distinct simulation responses for unsigned recovery tests, and transaction
+//! data that names its simulation.
 
 #![allow(clippy::unwrap_used, reason = "test-only")]
 
@@ -13,10 +14,29 @@ const AHEAD_LEDGER: u32 = 1003;
 // This byte identifies a foreign contract in the replacement credential.
 const FOREIGN_CONTRACT_BYTE: u8 = 0x99;
 
+/// Transaction data of simulation number `simulation`, counted from 1.
+///
+/// The number is the instruction count, which the wallet copies unchanged into
+/// the envelope. The count therefore tells which answer an envelope carries,
+/// while the wallet overwrites the embedded `resource_fee`.
+pub(crate) fn numbered_transaction_data(
+    simulation: usize,
+    resource_fee: i64,
+) -> stellar_xdr::SorobanTransactionData {
+    let mut data = stellar_xdr::SorobanTransactionData {
+        resource_fee,
+        ..Default::default()
+    };
+    data.resources.instructions = simulation.try_into().unwrap();
+    data
+}
+
 /// Response variations that exercise recovery and replacement validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryCase {
     Valid,
+    /// A valid replacement after an answer whose data does not decode.
+    Undecodable,
     Behind,
     ReplacementAhead,
     Ahead,
@@ -118,6 +138,9 @@ pub(crate) fn recovery_response(
             .to_xdr_base64(Limits::none())
             .unwrap()
         );
+    }
+    if case == RecoveryCase::Undecodable && number == 1 {
+        response["transactionData"] = json!("AAAA");
     }
     if case == RecoveryCase::Valid || (case == RecoveryCase::Cross && number == 2) {
         response["minResourceFee"] = json!(if number == 1 { "0" } else { "2222" });

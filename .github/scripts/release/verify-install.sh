@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Installs stellar-agent-cli of a published tag from crates.io, copies its
 # stellar-agent executable to stellar-agent-mcp with copy_alias of
-# copy-alias.sh, requires equal bytes, and checks the name, version, and mainnet-write marker
-# under both names. The install log is a new mktemp file in a new mode-700
-# mktemp directory under RUNNER_TEMP, so no existing path or link is written. The index can lag a
-# completed publish, so an install that cargo reports as missing from the
-# registry is retried, up to five attempts 30 seconds apart. Any other
-# install failure stops the run.
+# copy-alias.sh, requires equal bytes, and checks the name, version, and
+# mainnet-write marker under both names. The install log is a new mktemp file
+# in a new mode-700 mktemp directory under RUNNER_TEMP, so no existing path or
+# link is written. The index can lag a completed publish, so an install that
+# cargo reports as missing from the registry is retried, up to five attempts
+# 30 seconds apart. Any other install failure stops the run.
 #
 # Usage: verify-install.sh <tag> <on|off>
 set -euo pipefail
@@ -44,6 +44,7 @@ done
 [ "$installed" -eq 1 ] || exit 1
 bin="$RUNNER_TEMP/verify-install/bin"
 # shellcheck source=SCRIPTDIR/copy-alias.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "$script_dir/release/copy-alias.sh"
 copy_alias "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 cmp "$bin/stellar-agent" "$bin/stellar-agent-mcp"

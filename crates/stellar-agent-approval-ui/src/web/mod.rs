@@ -1,52 +1,29 @@
-//! Static web assets baked into the binary.
-//!
-//! Two wallet-authored, same-origin scripts, loaded in order by every page:
-//! [`APP_SHARED_JS`] at `GET /static/app-shared.js`, then [`APP_JS`] at
-//! `GET /static/app.js`. Vanilla JS, no build step, no external dependency.
-//! A third, [`SESSION_BOOTSTRAP_JS`], runs only on the page the bootstrap
-//! exchange returns, on this server and on the operator-enrollment server.
-//!
-//! The split is a single-source-of-truth boundary, not a size optimisation.
-//! [`APP_SHARED_JS`] renders an approval — the row markup, the kind labels, the
-//! amount and timestamp formatting, the decision-result panel — and
-//! `stellar-agent-approval-remote` serves THESE bytes for its own
-//! `/static/app-shared.js`, so the two approval surfaces cannot show the same
-//! entry differently. [`APP_JS`] holds only what is specific to this loopback
-//! server: its poll query, its CSRF header, its decision endpoints.
+//! Browser scripts and the stylesheet that this crate serves itself, so no page
+//! loads a file from another origin.
 
-/// Approval rendering shared by this crate and
-/// `stellar-agent-approval-remote`, served at `GET /static/app-shared.js`.
+/// The half of the page script that renders an approval and runs the inbox
+/// page.
 ///
-/// Public because the remote approval server serves these exact bytes for its
-/// own `/static/app-shared.js` route; a test there pins the equality. Loaded
-/// before each server's own `app.js` on every page, and publishes the single
-/// global `stellarAgentApproval` that the page half reads.
-///
-/// Source-of-truth: `src/web/app_shared.js`.
+/// `stellar-agent-approval-remote` serves the same bytes at its own
+/// `/static/app-shared.js`, so rows and decision results look the same on both
+/// approval surfaces. A page loads it before its own script, which reads the
+/// global `stellarAgentApproval` that it defines.
 pub const APP_SHARED_JS: &[u8] = include_bytes!("app_shared.js");
 
-/// The authenticated revocation action on eligible inbox pages.
+/// The script of the revoke button.
 pub(crate) const REVOKE_JS: &[u8] = include_bytes!("revoke.js");
 
-/// The revocation control's stylesheet.
 pub(crate) const REVOKE_CSS: &[u8] = include_bytes!("revoke.css");
 
-/// Wallet-authored approval-inbox browser glue served at `GET /static/app.js`.
-///
-/// Loaded after [`APP_SHARED_JS`], whose `stellarAgentApproval` namespace it
-/// consumes.
-///
-/// Source-of-truth: `src/web/app.js`.
+/// The half of the page script that belongs to this server: its poll query, CSRF
+/// header and decision endpoints.
 pub(crate) const APP_JS: &[u8] = include_bytes!("app.js");
 
-/// Session bootstrap glue served at `GET /static/session-bootstrap.js` by
-/// both loopback servers.
+/// Stores the session proof from the bootstrap page in `sessionStorage` and opens
+/// the landing page.
 ///
-/// Stores the session proof from the bootstrap page's data island in
-/// `sessionStorage` and replaces the location with the fixed landing page.
-/// Carries no secret itself, so both servers serve it without a session.
-///
-/// Source-of-truth: `src/web/session_bootstrap.js`.
+/// It carries no secret, so every server that uses it serves it without a
+/// session.
 pub(crate) const SESSION_BOOTSTRAP_JS: &[u8] = include_bytes!("session_bootstrap.js");
 
 #[cfg(test)]

@@ -1,13 +1,19 @@
-//! Contiguous paired ledger evidence, bounded by the committed release.
+//! The ledger scan that supports a complete-history non-inclusion.
+//!
+//! Both endpoints must report the same close time for each ledger from the
+//! attempt's pre-exposure ledger on, without a gap, until one closes strictly
+//! after the transaction's `max_time`. The scan is stored between runs, so a later
+//! run resumes at the next unread ledger.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_rpc_client::GetLedgersResponse;
 
-use super::SHA256_HEX_LEN;
-use super::operations::is_lower_hex;
 use super::recovery_run::RecoveryStopReason as Reason;
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 
+/// The stored progress of one scan. `digest` chains each accepted ledger and close
+/// time to the exposure and the start, and `end` is the ledger that ended it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryScan {
@@ -33,6 +39,12 @@ impl RecoveryScan {
         }
     }
 
+    /// Whether the stored scan is consistent with its attempt: it starts at the
+    /// attempt's pre-exposure ledger, stays within the committed sequence release, and
+    /// a stored end closed past `max_time`.
+    ///
+    /// An unfinished scan passes too. That a stored end is the first ledger past
+    /// `max_time` rests on [`Self::accept`], which adds one ledger at a time.
     pub(super) fn valid(&self, start: Option<u32>, release: Option<u32>, max_time: u64) -> bool {
         let (Some(start), Some(release)) = (start, release) else {
             return false;
@@ -59,6 +71,8 @@ impl RecoveryScan {
             }
     }
 
+    /// Adds the next ledger from both endpoints' close times. Differing, missing or
+    /// decreasing times refuse and leave the scan unchanged.
     pub(super) fn accept(&mut self, closes: [u64; 2], max_time: u64) -> Result<(), Reason> {
         if closes[0] != closes[1] {
             return Err(Reason::Disagreement);
@@ -89,6 +103,9 @@ impl RecoveryScan {
     }
 }
 
+/// The close time of ledger `next` from one endpoint's page. It refuses when the
+/// endpoint no longer retains `next`, lies behind `tip` or answers with another
+/// ledger.
 pub(super) fn ledger(page: &GetLedgersResponse, next: u32, tip: u32) -> Result<u64, Reason> {
     if page.oldest_ledger > next {
         return Err(Reason::HistoryLost);

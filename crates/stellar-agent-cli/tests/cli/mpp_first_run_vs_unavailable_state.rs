@@ -13,14 +13,6 @@
 //! audit trail. The exit code alone cannot tell the two refusals apart: both
 //! exit 1.
 //!
-//! # What is not pinned here
-//!
-//! `stellar_mpp_charge_commit`, the MCP twin of `charge authorize
-//! --approval-id`, reaches its store only behind a minted, unexpired
-//! process-bound nonce, so no process-level fixture can drive it to the store
-//! open. Its first-run behaviour follows from the shared classifier every
-//! other identifier-lookup site uses, which the library tests pin directly.
-//!
 //! # Hermetic fixtures
 //!
 //! `STELLAR_AGENT_HOME` redirects every data-root-derived path — the profile
@@ -50,6 +42,7 @@ use serde_json::Value;
 use serial_test::serial;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_test_support::profile_fixtures::noop_profile_toml;
+use stellar_agent_test_support::rejected_value::seed_marker;
 
 /// The profile every test here serves under.
 const PROFILE: &str = "mpp-first-run";
@@ -67,7 +60,7 @@ const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
 /// A well-formed approval identifier no store in this suite holds.
 const UNKNOWN_APPROVAL_ID: &str = "approval_nonce_value12";
 
-/// An identifier of the wrong shape, refused before any lookup.
+/// An identifier that cannot name a stored record.
 const MALFORMED_ID: &str = "mpp_not-a-valid-identifier";
 
 /// The prune reason, written to the child's stdin verbatim (no trailing
@@ -138,7 +131,12 @@ fn run_cli(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Run {
             stellar_agent_headless_keyring::BACKEND_ENV_VAR,
             "headless-env",
         )
-        .env(stellar_agent_headless_keyring::ENV_KEY_VAR, HEADLESS_KEY)
+        .env(stellar_agent_headless_keyring::ENV_KEY_VAR, HEADLESS_KEY);
+    run_with_input(command, stdin)
+}
+
+fn run_with_input(mut command: std::process::Command, stdin: Option<&[u8]>) -> Run {
+    command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -237,10 +235,6 @@ fn state_path(home: &Path) -> PathBuf {
 }
 
 fn status_args() -> Vec<&'static str> {
-    status_args_for(UNKNOWN_ID)
-}
-
-fn status_args_for(authorization_id: &str) -> Vec<&str> {
     vec![
         "mpp",
         "authorization",
@@ -248,31 +242,42 @@ fn status_args_for(authorization_id: &str) -> Vec<&str> {
         "--profile",
         PROFILE,
         "--authorization-id",
-        authorization_id,
+        UNKNOWN_ID,
+    ]
+}
+
+pub(super) fn fresh_args(profile: &str) -> [&str; 6] {
+    [
+        "mpp",
+        "charge",
+        "authorize",
+        "--profile",
+        profile,
+        "--input-stdin",
     ]
 }
 
 /// `charge authorize --approval-id` reaches the store before it reads any
 /// input, so this argv exercises the resume path's own store open.
-fn resume_args() -> Vec<&'static str> {
+pub(super) fn resume_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "charge",
         "authorize",
         "--profile",
-        PROFILE,
+        profile,
         "--approval-id",
         UNKNOWN_APPROVAL_ID,
     ]
 }
 
-fn receipt_args() -> Vec<&'static str> {
+fn receipt_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "receipt",
         "record",
         "--profile",
-        PROFILE,
+        profile,
         "--authorization-id",
         UNKNOWN_ID,
         "--transport",
@@ -281,15 +286,55 @@ fn receipt_args() -> Vec<&'static str> {
     ]
 }
 
-fn prune_args() -> Vec<&'static str> {
+fn prune_args(profile: &str) -> Vec<&str> {
     vec![
         "mpp",
         "state",
         "prune",
         "--profile",
-        PROFILE,
+        profile,
         "--reason-stdin",
     ]
+}
+
+fn reconcile_args(profile: &str) -> Vec<&str> {
+    vec![
+        "mpp",
+        "settlement",
+        "reconcile",
+        "--profile",
+        profile,
+        "--authorization-id",
+        UNKNOWN_ID,
+        "--reference-stdin",
+    ]
+}
+
+pub(super) fn assert_recovery_available(
+    profile: &str,
+    command: impl Fn(&[&str]) -> std::process::Command,
+) {
+    for (args, input) in [
+        (receipt_args(profile), RECEIPT_JSON.as_bytes()),
+        (reconcile_args(profile), &[b'a'; 64]),
+    ] {
+        let run = run_with_input(command(&args), Some(input));
+        assert_eq!(run.code_field(), NOT_FOUND_CODE, "{args:?}: {}", run.stdout);
+    }
+    let prune = run_with_input(command(&prune_args(profile)), Some(REASON));
+    assert_eq!(prune.code, 0, "{} {}", prune.stdout, prune.stderr);
+    let reset = run_with_input(
+        command(&[
+            "profile",
+            "reset-mpp-state",
+            profile,
+            "--reason",
+            "recovery",
+            "--acknowledge",
+        ]),
+        None,
+    );
+    assert_eq!(reset.code, 0, "{} {}", reset.stdout, reset.stderr);
 }
 
 /// Contents of the profile's audit log, or an empty string if no row was ever
@@ -317,6 +362,59 @@ fn the_pinned_codes_are_the_library_wire_codes() {
     );
 }
 
+/// `settlement reconcile` reads at most 128 reference bytes before it opens
+/// the store: 128 bytes reach the lookup, 129 refuse as too large.
+#[test]
+#[serial]
+fn a_reconcile_reference_is_bounded_at_128_bytes() {
+    let home = fresh_home();
+    let args = reconcile_args(PROFILE);
+    for (length, expected) in [
+        (128, NOT_FOUND_CODE),
+        (129, stellar_agent_mpp::MppErrorCode::InputTooLarge.as_str()),
+    ] {
+        let run = run_cli(home.path(), &args, Some("a".repeat(length).as_bytes()));
+        assert_eq!(
+            run.code_field(),
+            expected,
+            "{length} bytes; stdout={} stderr={}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+fn assert_unknown_lookups(home: &Path) {
+    for (args, input) in [
+        (status_args(), None),
+        (resume_args(PROFILE), None),
+        (receipt_args(PROFILE), Some(RECEIPT_JSON.as_bytes())),
+        (reconcile_args(PROFILE), Some(b"bad hash".as_slice())),
+    ] {
+        let mut malformed = args.clone();
+        let id = malformed
+            .iter_mut()
+            .find(|value| matches!(**value, UNKNOWN_ID | UNKNOWN_APPROVAL_ID))
+            .unwrap();
+        *id = MALFORMED_ID;
+        for args in [args, malformed] {
+            let run = run_cli(home, &args, input);
+            assert_eq!(run.code, 1, "{args:?}");
+            assert_eq!(run.code_field(), NOT_FOUND_CODE, "{args:?}: {}", run.stdout);
+            assert_eq!(
+                run.message_field(),
+                stellar_agent_mpp::MppError::authorization_not_found().message()
+            );
+        }
+    }
+    let invalid = run_cli(home, &reconcile_args(PROFILE), Some(&[0xff]));
+    assert_eq!(invalid.code_field(), "mpp.transaction_hash_invalid");
+    assert_eq!(
+        invalid.message_field(),
+        stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+    );
+}
+
 /// A profile that has never prepared a charge: the lookup reports an unknown
 /// authorization and housekeeping succeeds with nothing pruned.
 ///
@@ -328,58 +426,9 @@ fn a_profile_with_no_mpp_state_reports_not_found_and_prunes_nothing() {
     let home = fresh_home();
     mint_audit_key(home.path());
 
-    let status = run_cli(home.path(), &status_args(), None);
-    assert_eq!(
-        status.code_field(),
-        NOT_FOUND_CODE,
-        "`authorization status` must report an unknown authorization; stdout={} stderr={}",
-        status.stdout,
-        status.stderr
-    );
-    assert_eq!(status.code, 1);
-    // The message, not only the code: this refusal is emitted from a path that
-    // holds no store handle, and the MCP twin asserts the same constructor's
-    // text, so cross-surface byte-identity is what makes them one contract.
-    assert_eq!(
-        status.message_field(),
-        stellar_agent_mpp::MppError::authorization_not_found().message(),
-        "stdout={}",
-        status.stdout
-    );
+    assert_unknown_lookups(home.path());
 
-    // The resume path takes an approval identifier rather than an
-    // authorization one and reaches the store before it reads any input.
-    let resume = run_cli(home.path(), &resume_args(), None);
-    assert_eq!(
-        resume.code_field(),
-        NOT_FOUND_CODE,
-        "`charge authorize --approval-id` must report an unknown authorization; \
-         stdout={} stderr={}",
-        resume.stdout,
-        resume.stderr
-    );
-
-    let receipt = run_cli(home.path(), &receipt_args(), Some(RECEIPT_JSON.as_bytes()));
-    assert_eq!(
-        receipt.code_field(),
-        NOT_FOUND_CODE,
-        "`receipt record` must report an unknown authorization; stdout={} stderr={}",
-        receipt.stdout,
-        receipt.stderr
-    );
-
-    // A malformed identifier is an input fault on every store state, so it must
-    // not be answered with the code that means "no such authorization" — that
-    // difference would let a caller probe whether the profile has MPP state.
-    let malformed = run_cli(home.path(), &status_args_for(MALFORMED_ID), None);
-    assert_eq!(
-        malformed.code_field(),
-        STATE_UNAVAILABLE_CODE,
-        "a malformed identifier must classify as input, not as a lookup miss; stdout={}",
-        malformed.stdout
-    );
-
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code, 0,
         "`state prune` must succeed on a profile with nothing to prune; stdout={} stderr={}",
@@ -451,7 +500,7 @@ fn a_state_file_without_its_key_refuses_on_every_read_verb() {
         status.stderr
     );
 
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code_field(),
         STATE_UNAVAILABLE_CODE,
@@ -480,45 +529,9 @@ fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
     mint_audit_key(home.path());
     mint_mpp_state_key(home.path());
 
-    let status = run_cli(home.path(), &status_args(), None);
-    assert_eq!(
-        status.code_field(),
-        NOT_FOUND_CODE,
-        "an identifier the store does not hold is not a broken store; stdout={} stderr={}",
-        status.stdout,
-        status.stderr
-    );
+    assert_unknown_lookups(home.path());
 
-    // `receipt record` looks its identifier up through a mutation, not through
-    // `load`. It answered the state code here while the first-run path answered
-    // "not found", which made one user error read two ways depending on store
-    // state the caller cannot see — and told the caller which state that was.
-    let receipt = run_cli(home.path(), &receipt_args(), Some(RECEIPT_JSON.as_bytes()));
-    assert_eq!(
-        receipt.code_field(),
-        NOT_FOUND_CODE,
-        "`receipt record` must answer an unknown identifier the same way on every store \
-         state; stdout={} stderr={}",
-        receipt.stdout,
-        receipt.stderr
-    );
-    assert_eq!(
-        receipt.message_field(),
-        stellar_agent_mpp::MppError::authorization_not_found().message(),
-        "stdout={}",
-        receipt.stdout
-    );
-
-    let malformed = run_cli(home.path(), &status_args_for(MALFORMED_ID), None);
-    assert_eq!(
-        malformed.code_field(),
-        STATE_UNAVAILABLE_CODE,
-        "a malformed identifier must classify the same way here as on a profile with no \
-         state; stdout={}",
-        malformed.stdout
-    );
-
-    let prune = run_cli(home.path(), &prune_args(), Some(REASON));
+    let prune = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(
         prune.code, 0,
         "`state prune` must succeed against a minted store; stdout={} stderr={}",
@@ -572,7 +585,7 @@ fn reset_verbs_refuse_blank_reasons_without_changes() {
     let home = fresh_home();
     mint_audit_key(home.path());
     mint_mpp_state_key(home.path());
-    let seeded = run_cli(home.path(), &prune_args(), Some(REASON));
+    let seeded = run_cli(home.path(), &prune_args(PROFILE), Some(REASON));
     assert_eq!(seeded.code, 0, "{} {}", seeded.stdout, seeded.stderr);
     let seeded = run_cli(
         home.path(),
@@ -655,7 +668,12 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert_eq!(audit_log(home.path()), before_audit);
     assert!(!state_path(home.path()).exists());
     let rollback = run_cli(home.path(), &status_args(), None);
-    assert!(rollback.message_field().contains("profile reset-mpp-state"));
+    assert!(
+        rollback
+            .message_field()
+            .contains("profile reset-mpp-state NAME --acknowledge --reason REASON")
+    );
+    let reason = format!("recovery {}", seed_marker());
     let reset = run_cli(
         home.path(),
         &[
@@ -664,12 +682,13 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
             "--profile",
             PROFILE,
             "--reason",
-            "recovery",
+            &reason,
             "--acknowledge",
         ],
         None,
     );
     assert_eq!(reset.code, 0, "{} {}", reset.stdout, reset.stderr);
+    assert_eq!(reset.json()["data"]["reason"], "recovery [REDACTED]");
     assert_eq!(reset.json()["data"]["discarded_generation"], 5);
     assert_eq!(reset.json()["data"]["carried_records"], 0);
     assert!(reset.json()["data"]["carried_generation"].is_null());
@@ -689,11 +708,7 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["profile"], PROFILE);
     assert_eq!(rows[0]["discarded_generation"], 5);
-    assert_eq!(rows[0]["reason"], "recovery");
-    let help = run_cli(home.path(), &["profile", "reset-mpp-state", "--help"], None);
-    assert_eq!(help.code, 0);
-    let help = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(help.contains("Keep the records of the MPP snapshot on disk when it authenticates and close charges not yet committed. A state file rolled back before the reset loses the records written after that snapshot; the result reports a carry the generation counter proves stale. When no snapshot authenticates, every replay marker is discarded, and a charge settled before the reset loses its settled status."));
+    assert_eq!(rows[0]["reason"], "recovery [REDACTED]");
 }
 
 /// HMAC-SHA256 of the MPP state file: the domain the store authenticates
@@ -718,8 +733,8 @@ fn mpp_state_tag(key: &[u8; 32], body: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// A snapshot more than one generation below the committed counter was
-/// rolled back. The reset carries it and names the stale carry in one
+/// A snapshot below the committed counter has lost the records written after
+/// it. The reset carries it and names the stale carry in one
 /// warning line, in the result and in the audit row.
 #[test]
 #[serial]

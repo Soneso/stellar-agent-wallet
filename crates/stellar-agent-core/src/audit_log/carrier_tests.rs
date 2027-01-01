@@ -10,45 +10,23 @@ use crate::audit_log::{
 #[cfg(unix)]
 use crate::audit_log::{lock::Carrier, outbox::OutboxBatch};
 
-#[test]
-#[serial_test::serial]
-fn concurrent_admission_has_one_winner() {
-    use crate::audit_log::consent_evidence::{RecordState, tests::delivered};
+fn run_concurrent_reservations(
+    path: &Path,
+    store: &Arc<InMemoryTipAnchorStore>,
+) -> [Result<crate::audit_log::consent_evidence::EvidenceReservation, crate::error::WalletError>; 2]
+{
     use std::sync::mpsc;
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let (_dir, path, store) = fixture();
-    let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
-    writer.initialize_consent_evidence().unwrap();
-    drop(writer);
-    let batch = crate::audit_log::outbox::OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
-    batch
-        .commit_evidence_change(&path, store.as_ref(), &[0x42; 32], false, |image, _| {
-            image.records = (0..4095)
-                .map(|n| {
-                    let mut record = delivered(n);
-                    record.state = RecordState::Reserved;
-                    record.digest = [0; 32];
-                    record.generation = 0;
-                    record.sequence = 0;
-                    record
-                })
-                .collect();
-            Ok(())
-        })
-        .unwrap();
-    drop(batch);
+
     let before = store.outbox_item_writes().len();
     let (loaded_tx, loaded_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    test_seam::on_evidence_loaded(&path, move || {
+    test_seam::on_evidence_loaded(path, move || {
         loaded_tx.send(()).unwrap();
         release_rx.recv().unwrap();
     });
     let worker = |identity, done: mpsc::Sender<()>| {
-        let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
+        let outbox = AuditOutbox::for_log_keyed(path, store.clone(), Zeroizing::new([0x42; 32]));
         std::thread::spawn(move || {
             let result = outbox.reserve_evidence(identity, 9_000, 0);
             let _ = done.send(());
@@ -58,18 +36,40 @@ fn concurrent_admission_has_one_winner() {
     let a = worker([254; 32], done_tx.clone());
     loaded_rx.recv().unwrap();
     let contended = release_tx.clone();
-    test_seam::on_contended(&outbox_lock_path(&path), move || {
+    test_seam::on_contended(&outbox_lock_path(path), move || {
         let _ = contended.send(());
     });
     let watched = store.clone();
-    test_seam::on_evidence_loaded(&path, move || {
+    test_seam::on_evidence_loaded(path, move || {
         if watched.outbox_item_writes().len() == before {
             let _ = release_tx.send(());
             done_rx.recv().unwrap();
         }
     });
     let b = worker([255; 32], done_tx);
-    let results = [a.join().unwrap(), b.join().unwrap()];
+    [a.join().unwrap(), b.join().unwrap()]
+}
+
+#[test]
+#[serial_test::serial]
+fn concurrent_admission_has_one_winner() {
+    use crate::audit_log::consent_evidence::{MAX_EVIDENCE_ENTRIES, tests::delivered};
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let (_dir, path, store) = evidence_fixture();
+    let seeded: Vec<[u8; 32]> = (0..MAX_EVIDENCE_ENTRIES - 1)
+        .map(|n| delivered(n as u32).identity)
+        .collect();
+    crate::audit_log::test_helpers::seed_reserved_evidence(
+        &path,
+        store.as_ref(),
+        &[0x42; 32],
+        &seeded,
+        9_000,
+    )
+    .unwrap();
+    let results = run_concurrent_reservations(&path, &store);
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         1,
@@ -85,8 +85,8 @@ fn concurrent_admission_has_one_winner() {
     );
     let writer = AuditWriter::open(path, Some(access(&store))).unwrap();
     let evidence = writer.outbox_evidence().unwrap().unwrap();
-    assert_eq!(evidence.records().len(), 4096);
-    for n in 0..4095 {
+    assert_eq!(evidence.records().len(), MAX_EVIDENCE_ENTRIES);
+    for n in 0..MAX_EVIDENCE_ENTRIES - 1 {
         assert_eq!(evidence.records()[n].identity, delivered(n as u32).identity);
     }
 }
@@ -94,59 +94,21 @@ fn concurrent_admission_has_one_winner() {
 #[test]
 #[serial_test::serial]
 fn concurrent_admission_retains_both_identities() {
-    use crate::audit_log::consent_evidence::{RecordState, tests::delivered};
-    use std::sync::mpsc;
+    use crate::audit_log::consent_evidence::tests::delivered;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let (_dir, path, store) = evidence_fixture();
-    let batch = crate::audit_log::outbox::OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
-    batch
-        .commit_evidence_change(&path, store.as_ref(), &[0x42; 32], false, |image, _| {
-            image.records = (0..10)
-                .map(|n| crate::audit_log::consent_evidence::EvidenceRecord {
-                    digest: [0; 32],
-                    generation: 0,
-                    sequence: 0,
-                    state: RecordState::Reserved,
-                    ..delivered(n)
-                })
-                .collect();
-            Ok(())
-        })
-        .unwrap();
-    drop(batch);
-    let before = store.outbox_item_writes().len();
-    let (loaded_tx, loaded_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    test_seam::on_evidence_loaded(&path, move || {
-        loaded_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-    });
-    let worker = |identity, done: mpsc::Sender<()>| {
-        let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
-        std::thread::spawn(move || {
-            let result = outbox.reserve_evidence(identity, 9_000, 0);
-            let _ = done.send(());
-            result
-        })
-    };
-    let a = worker([254; 32], done_tx.clone());
-    loaded_rx.recv().unwrap();
-    let contended = release_tx.clone();
-    test_seam::on_contended(&outbox_lock_path(&path), move || {
-        let _ = contended.send(());
-    });
-    let watched = store.clone();
-    test_seam::on_evidence_loaded(&path, move || {
-        if watched.outbox_item_writes().len() == before {
-            let _ = release_tx.send(());
-            done_rx.recv().unwrap();
-        }
-    });
-    let b = worker([255; 32], done_tx);
-    let results = [a.join().unwrap(), b.join().unwrap()];
+    let seeded: Vec<[u8; 32]> = (0..10).map(|n| delivered(n).identity).collect();
+    crate::audit_log::test_helpers::seed_reserved_evidence(
+        &path,
+        store.as_ref(),
+        &[0x42; 32],
+        &seeded,
+        9_000,
+    )
+    .unwrap();
+    let results = run_concurrent_reservations(&path, &store);
     assert!(
         results.iter().all(Result::is_ok),
         "both admissions below capacity succeed: {results:?}"
@@ -861,6 +823,15 @@ fn owner_stage_refreshes_a_changed_successor_item() {
     replace(&outbox_lock_path(&path));
     let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
     assert!(binding.bind_carriers_with_fault(4).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(carriers::generation_path(&path, 2))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(matches!(
         binding.deliver_owner_plan(batch, plan, store.as_ref(), false),
@@ -875,7 +846,7 @@ fn owner_stage_refreshes_a_changed_successor_item() {
     drop(binding);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retired holder", Default::default())
+        .acknowledge_outbox_loss("retired holder", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     drop(writer);
@@ -930,7 +901,7 @@ fn legacy_stage_refreshes_a_changed_successor_commitment() {
     );
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retained holder delivery", Default::default())
+        .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (loss.expected_rows, loss.found_rows, loss.drained),
@@ -970,7 +941,13 @@ fn owner_binding_recovers_every_stage_boundary() {
             .unwrap();
         }
         if boundary == 6 {
-            fs::write(outbox_path(&path), b"foreign current queue\n").unwrap();
+            // A queue beside the retired file refuses the rerun, which would
+            // replace it. Without that queue the rerun continues.
+            let foreign = b"foreign current queue\n";
+            fs::write(outbox_path(&path), foreign).unwrap();
+            assert_stage_beside_queue_refuses(&path, &store);
+            assert_eq!(fs::read(outbox_path(&path)).unwrap(), foreign);
+            fs::remove_file(outbox_path(&path)).unwrap();
         }
         if boundary != 5 {
             let mut binding =
@@ -1009,13 +986,7 @@ fn owner_loss_validates_before_revocation() {
                 "queue generation overflows"
             }
             _ => {
-                let entry = AuditEntry::new_approval_revoked(
-                    "PaymentSimulated",
-                    "secret",
-                    crate::approval::Surface::Cli,
-                    None,
-                    "forbidden",
-                );
+                let entry = super::tests::make_entry();
                 let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
                 bytes.extend_from_slice(
                     &test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap(),
@@ -1067,6 +1038,7 @@ fn owner_loss_validates_before_revocation() {
 fn owner_acknowledgement_open_refuses_without_a_loss_before_any_write() {
     let (_dir, path, store) = owned_fixture(false);
     queue_owned(&path, &store, "clean", 0);
+    previous_boot(&store);
     let before = (
         fs::read(&path).unwrap(),
         fs::read(outbox_path(&path)).unwrap(),
@@ -1107,7 +1079,7 @@ fn owner_loss_keeps_only_its_authenticated_prefix() {
             "header excluded and closed prefix counted"
         );
         let report = writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (report.drained, report.discarded),
@@ -1150,7 +1122,7 @@ fn owner_loss_without_selected_rows_requires_the_anchor() {
     let mut writer = acknowledge_open(&path, &store).unwrap();
     test_seam::arm_stop(&outbox_path(&path), Stop::AnchorChecked);
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::Io(_))
     ));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1175,7 +1147,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1194,7 +1166,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 3));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1227,7 +1199,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
         test_seam::arm_stop(&outbox_path(&path), stop);
         assert!(
             matches!(
-                writer.acknowledge_outbox_loss("inspection", Default::default()),
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
                 Err(WriterError::Io(_))
             ),
             "{stop:?}"
@@ -1268,7 +1240,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
             assert!(AuditWriter::open(path.clone(), Some(access(&store))).is_err());
             let mut writer = acknowledge_open(&path, &store).unwrap();
             let report = writer
-                .acknowledge_outbox_loss("inspection", Default::default())
+                .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
                 .unwrap();
             assert_eq!(report.drained, usize::from(!stored), "{stop:?}");
         }
@@ -1299,7 +1271,7 @@ fn owner_loss_of_a_rewrite_only_finds_none_after_the_reset() {
     test_seam::arm_stop(&outbox_path(&path), Stop::LegacyZeroed);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(owner_value(&store, 1), owner);
@@ -1325,7 +1297,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     let owner = owner_value(&store, 1);
@@ -1340,7 +1312,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 2));
     assert_eq!(
@@ -1367,7 +1339,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1379,7 +1351,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1426,7 +1398,8 @@ fn owner_loss_of_a_missing_or_foreign_header_advances_the_generation() {
             if interrupted {
                 test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
             }
-            let result = writer.acknowledge_outbox_loss("inspection", Default::default());
+            let result =
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(()));
             if interrupted {
                 assert!(matches!(result, Err(WriterError::Io(_))));
                 assert_eq!(fs::read(outbox_path(&path)).unwrap(), bytes);
@@ -1470,7 +1443,7 @@ fn owner_loss_never_records_discarded_digests() {
     fs::write(outbox_path(&path), forged).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     let value = owner_json(&store, 1);
     let recent = value["recent"].as_array().unwrap();
@@ -1503,7 +1476,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     test_seam::arm_stop(&outbox_path(&path), Stop::ReplacementSynced);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1514,7 +1487,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 1));
     let mut expected = before;
@@ -1527,7 +1500,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     let state = store.load_outbox_state(2).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("watch only", Default::default())
+        .acknowledge_outbox_loss("watch only", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1557,7 +1530,7 @@ fn recovery_publication_refuses_a_changed_carrier_generation() {
         changed.store_carrier_record(&record).unwrap();
     });
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::CarrierGenerationChanged {
             held: 1,
             current: 2
@@ -1711,10 +1684,15 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
     cases.push((typed, "audit.tip_anchor_unavailable: audit log tip anchor unavailable: audit tip anchor store: audit key reload failed".to_owned()));
     let (_dir, path, store) = owned_fixture(false);
     let mut record = store.load_carrier_record().unwrap().unwrap();
-    for watch in ["owner:sha256:invalid:01", "private-marker"] {
+    for watch in [
+        "owner:sha256:invalid:01".to_owned(),
+        "private-marker".to_owned(),
+        format!("owner:sha256:{}:0", "AA".repeat(32)),
+        format!("owner:sha256:{}:01", "aa".repeat(32)),
+    ] {
         record.retired = Some(RetiredOutbox {
             generation: 0,
-            state: watch.to_owned(),
+            state: watch,
             file: None,
         });
         store.store_carrier_record(&record).unwrap();
@@ -1730,7 +1708,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
     });
     cases.push((
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap_err(),
         WriterError::CarrierGenerationChanged {
             held: 1,
@@ -1784,13 +1762,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
         ));
     }
     let (_dir, path, store) = owned_fixture(false);
-    let entry = AuditEntry::new_approval_revoked(
-        "PaymentSimulated",
-        "secret",
-        crate::approval::Surface::Cli,
-        None,
-        "forbidden",
-    );
+    let entry = super::tests::make_entry();
     let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
     bytes.extend_from_slice(&test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap());
     bytes.push(b'\n');
@@ -1928,13 +1900,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
     bytes.push(b'\n');
     fs::write(outbox.path(), &bytes).unwrap();
     let before = fs::read(&path).unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let mut corrupt = prefix.clone();
     let tag_byte = corrupt.len() - 4;
     corrupt[tag_byte] = if corrupt[tag_byte] == b'0' {
@@ -1959,7 +1925,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
         "prefix validation refuses before revocation"
     );
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::OutboxUnusable {
             line: 1,
             column: 1,
@@ -1973,7 +1939,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 2));
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(request_ids(&path).last().unwrap(), "prefix");
@@ -1982,11 +1948,11 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
 }
 
 #[cfg(unix)]
-fn replace(path: &Path) {
-    let mut retired = path.as_os_str().to_os_string();
-    retired.push(".moved");
-    fs::rename(path, PathBuf::from(retired)).unwrap();
+fn replace(path: &Path) -> PathBuf {
+    let retired = sidecar_path(path, ".moved");
+    fs::rename(path, &retired).unwrap();
     fs::write(path, []).unwrap();
+    retired
 }
 
 #[test]
@@ -1994,6 +1960,7 @@ fn a_fresh_log_records_generation_one() {
     let (_dir, path, store) = fixture();
     let record = store.load_carrier_record().unwrap().unwrap();
     assert_eq!(record.generation, 1);
+    assert_eq!(record.boot, running_boot());
     assert_eq!(record.retired, None);
     assert_eq!(record.writer, identity_at(&lock_sidecar_path(&path)));
     assert_eq!(record.drain, identity_at(&drain_lock_path(&path)));
@@ -2066,6 +2033,7 @@ fn an_existing_log_without_a_record_refuses() {
         "anchor",
         "tagged active",
         "commitment",
+        "owner item",
         "outbox file",
         "rotated history",
         "retained archive",
@@ -2091,6 +2059,12 @@ fn an_existing_log_without_a_record_refuses() {
             "commitment" => store
                 .store_outbox_state(0, &OutboxState::default())
                 .unwrap(),
+            "owner item" => store
+                .store_outbox_owner_state(
+                    0,
+                    &crate::audit_log::outbox::test_seam::owner_value(1, None),
+                )
+                .unwrap(),
             "outbox file" => fs::write(outbox_path(&path), []).unwrap(),
             "rotated history" => keep_an_intact_rotated_history(&path),
             "retained archive" => retain_only_a_tagged_archive(&path),
@@ -2098,12 +2072,15 @@ fn an_existing_log_without_a_record_refuses() {
         }
         assert!(
             matches!(
-                AuditWriter::open(path, Some(access(&store))),
+                AuditWriter::open(path.clone(), Some(access(&store))),
                 Err(WriterError::CarriersUnbound)
             ),
             "{history}"
         );
         assert_eq!(store.load_carrier_record().unwrap(), None, "{history}");
+        if history == "owner item" {
+            assert!(!outbox_path(&path).exists(), "{history}");
+        }
     }
 }
 
@@ -2193,6 +2170,226 @@ fn names_beside_the_outbox_that_are_not_stages_are_kept() {
     assert_eq!(fs::read(&saved).unwrap(), b"saved");
 }
 
+fn previous_boot(store: &InMemoryTipAnchorStore) -> CarrierRecord {
+    let mut record = store.load_carrier_record().unwrap().unwrap();
+    record.boot = running_boot().map(|_| uuid::Uuid::nil());
+    store.store_carrier_record(&record).unwrap();
+    record
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod restart {
+    use super::*;
+    use crate::file_lock::FileIdentity;
+
+    fn change_device(identity: &mut FileIdentity) {
+        let FileIdentity::Unix { dev, .. } = identity else {
+            unreachable!("the fixture records Unix files");
+        };
+        *dev ^= 1;
+    }
+
+    fn change_devices(record: &mut CarrierRecord) {
+        change_device(&mut record.writer);
+        change_device(&mut record.drain);
+        change_device(&mut record.outbox_lock);
+    }
+
+    #[test]
+    fn a_device_change_preserves_the_queue_and_still_refuses_replaced_locks() {
+        let boot = running_boot().expect("the system supplies a boot UUID");
+        let earlier = Some(uuid::Uuid::nil());
+        for (stored_boot, changed) in [(earlier, true), (earlier, false), (None, true)] {
+            let (_dir, path, store) = fixture();
+            let mut expected = request_ids(&path);
+            expected.extend(["A", "B", "C"].map(String::from));
+            let outbox = AuditOutbox::for_log_keyed(&path, store.clone(), key().unwrap());
+            outbox.append(&row("A")).unwrap();
+
+            let enrolled = store.load_carrier_record().unwrap().unwrap();
+            let mut record = enrolled.clone();
+            record.boot = stored_boot;
+            if changed {
+                change_devices(&mut record);
+            }
+            store.store_carrier_record(&record).unwrap();
+            let writes = store.carrier_record_writes();
+            outbox.append(&row("B")).unwrap();
+            assert!(!crate::audit_log::drain_lock_is_held(&path, store.as_ref()).unwrap());
+            assert_eq!(store.carrier_record_writes(), writes);
+
+            let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+            let renewed = store.load_carrier_record().unwrap().unwrap();
+            assert_eq!(
+                renewed.boot,
+                Some(boot),
+                "old boot {stored_boot:?}, changed {changed}"
+            );
+            assert_eq!(renewed, enrolled);
+            outbox.append(&row("C")).unwrap();
+            assert_eq!(writer.drain_outbox().unwrap(), 1);
+            drop(writer);
+            let writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+            assert_eq!(request_ids(&path), expected);
+            assert_eq!(store.carrier_record_writes(), writes + 1);
+            drop(writer);
+
+            let mut foreign = renewed;
+            change_devices(&mut foreign);
+            store.store_carrier_record(&foreign).unwrap();
+            for (carrier, lock_path) in [
+                (Carrier::Writer, lock_sidecar_path(&path)),
+                (Carrier::Drain, drain_lock_path(&path)),
+                (Carrier::Outbox, outbox_lock_path(&path)),
+            ] {
+                assert!(matches!(
+                    AuditWriterLock::acquire_bound(&lock_path, carrier, store.as_ref()),
+                    Err(WriterError::CarrierReplaced { carrier: refused }) if refused == carrier
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_boot_requires_the_device_and_a_restart_still_requires_the_inode() {
+        let (_dir, path, store) = fixture();
+        let mut record = previous_boot(&store);
+        change_device(&mut record.writer);
+        store.store_carrier_record(&record).unwrap();
+        let sidecar = lock_sidecar_path(&path);
+        let lock = AuditWriterLock::acquire(&sidecar).unwrap();
+        assert!(matches!(
+            lock.check_identity(Carrier::Writer, &record, None),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Writer
+            })
+        ));
+        drop(lock);
+        replace(&sidecar);
+        assert!(matches!(
+            AuditWriter::open(path, Some(access(&store))),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Writer
+            })
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(record));
+    }
+
+    #[test]
+    fn a_recovery_open_holding_replaced_locks_excludes_another_device() {
+        for mode in [
+            TipAnchorOpenMode::BindCarriers,
+            TipAnchorOpenMode::Repair,
+            TipAnchorOpenMode::Acknowledge,
+        ] {
+            let (_dir, path, store) = fixture();
+            let mut record = previous_boot(&store);
+            // Model B on a different device with the recorded inodes. Only
+            // the files at the paths change once the recovery holds A.
+            change_devices(&mut record);
+            store.store_carrier_record(&record).unwrap();
+            let locks = [
+                lock_sidecar_path(&path),
+                drain_lock_path(&path),
+                outbox_lock_path(&path),
+            ];
+            let saved = locks.each_ref().map(|lock| replace(lock));
+            let holder = AuditWriter::open_inner(
+                path.clone(),
+                key(),
+                Some(store.clone()),
+                BindingHistory::NotRecorded,
+                mode,
+            )
+            .unwrap();
+            for (file, lock) in saved.into_iter().zip(locks) {
+                fs::rename(file, lock).unwrap();
+            }
+            assert!(
+                matches!(
+                    AuditWriter::open(path, Some(access(&store))),
+                    Err(WriterError::CarrierReplaced {
+                        carrier: Carrier::Writer
+                    })
+                ),
+                "{mode:?}"
+            );
+            record.boot = running_boot();
+            assert_eq!(store.load_carrier_record().unwrap(), Some(record));
+            drop(holder);
+        }
+    }
+
+    #[test]
+    fn rotation_and_recovery_renew_the_record_under_their_own_locks() {
+        let (_dir, path, store) = fixture();
+        let enrolled = store.load_carrier_record().unwrap();
+        let mut old = previous_boot(&store);
+        change_devices(&mut old);
+        store.store_carrier_record(&old).unwrap();
+        let mut binding =
+            AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+        assert_eq!(store.load_carrier_record().unwrap(), enrolled);
+        binding.bind_carriers().unwrap();
+        drop(binding);
+        let bound = store.load_carrier_record().unwrap();
+        previous_boot(&store);
+        drop(
+            AuditWriter::open_for_key_rotation(
+                path.clone(),
+                key(),
+                store.clone(),
+                BindingHistory::NotRecorded,
+            )
+            .unwrap(),
+        );
+        assert_eq!(store.load_carrier_record().unwrap(), bound);
+        previous_boot(&store);
+        drop(AuditWriter::open_for_reanchor(path, key(), store.clone()).unwrap());
+        assert_eq!(store.load_carrier_record().unwrap(), bound);
+    }
+
+    #[test]
+    fn renewal_refuses_a_competing_device_recorded_during_the_queue_wait() {
+        let (_dir, path, store) = fixture();
+        let mut other = store.load_carrier_record().unwrap().unwrap();
+        previous_boot(&store);
+        let queue = outbox_lock_path(&path);
+        let held = AuditWriterLock::acquire(&queue).unwrap();
+        let competing = store.clone();
+        change_device(&mut other.drain);
+        let winner = other.clone();
+        test_seam::on_contended(&queue, move || {
+            competing.store_carrier_record(&other).unwrap();
+            drop(held);
+        });
+        assert!(matches!(
+            AuditWriter::open(path, Some(access(&store))),
+            Err(WriterError::CarrierReplaced {
+                carrier: Carrier::Drain
+            })
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(winner));
+    }
+
+    #[test]
+    fn a_failed_renewal_refuses_the_open_before_delivery() {
+        let (_dir, path, store) = fixture();
+        AuditOutbox::for_log(&path, store.clone())
+            .append(&row("queued"))
+            .unwrap();
+        let old = previous_boot(&store);
+        let before = files_beside(&path);
+        store.set_failing(true);
+        assert!(matches!(
+            AuditWriter::open(path.clone(), Some(access(&store))),
+            Err(WriterError::TipAnchorStore(error)) if error.detail == "in-memory carrier write failure"
+        ));
+        assert_eq!(store.load_carrier_record().unwrap(), Some(old));
+        assert_eq!(files_beside(&path), before);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_replaced_writer_lock_refuses_a_second_writer() {
@@ -2258,13 +2455,9 @@ fn a_stale_drain_loses_no_committed_row() {
         attempted.lock().unwrap().take().unwrap(),
         Err(WriterError::CarrierReplaced { .. })
     ));
-    let rows: Vec<AuditEntry> = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    assert!(rows.iter().any(|r| r.request_id == "R"));
-    assert!(!rows.iter().any(|r| r.request_id == "B"));
+    let ids = request_ids(&path);
+    assert!(ids.iter().any(|id| id == "R"));
+    assert!(!ids.iter().any(|id| id == "B"));
 }
 
 #[cfg(unix)]
@@ -2368,33 +2561,19 @@ fn a_stale_appender_after_rebinding_refuses() {
     assert!(!ids.iter().any(|id| id == "stale"));
 }
 
-/// Owner state of generation 0 is keyed evidence: enrollment refuses.
-#[test]
-fn an_owner_item_counts_as_enrollment_evidence() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("audit.jsonl");
-    let store = Arc::new(InMemoryTipAnchorStore::new());
-    store
-        .store_outbox_owner_state(
-            0,
-            &crate::audit_log::outbox::test_seam::owner_value(1, None),
-        )
-        .unwrap();
-    assert!(matches!(
-        AuditWriter::open(path.clone(), Some(access(&store))),
-        Err(WriterError::CarriersUnbound)
-    ));
-    assert_eq!(store.load_carrier_record().unwrap(), None);
-    assert!(!outbox_path(&path).exists());
-}
-
 #[test]
 fn the_carrier_record_round_trips_and_refuses_unknown_fields() {
     let (_dir, _path, store) = fixture();
-    let record = store.load_carrier_record().unwrap().unwrap();
+    let mut record = store.load_carrier_record().unwrap().unwrap();
+    record.boot = Some(uuid::Uuid::new_v4());
     let wire = record.to_keyring_value().unwrap();
     assert_eq!(CarrierRecord::parse(&wire).unwrap(), record);
     let mut value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    for invalid in [serde_json::Value::Null, "invalid".into()] {
+        let mut malformed = value.clone();
+        malformed["boot"] = invalid;
+        assert!(CarrierRecord::parse(&malformed.to_string()).is_err());
+    }
     value["unknown"] = true.into();
     assert!(CarrierRecord::parse(&value.to_string()).is_err());
     let mut plain = serde_json::to_value(&record).unwrap();
@@ -2413,13 +2592,9 @@ fn a_reanchor_with_replaced_carriers_warns_without_draining_or_rebinding() {
     outbox.append(&row("R")).unwrap();
     let before = fs::read(outbox.path()).unwrap();
     let record = store.load_carrier_record().unwrap();
+    previous_boot(&store);
     replace(&outbox_lock_path(&path));
-    let mut writer = AuditWriter::open_for_reanchor(
-        path.clone(),
-        Some(Zeroizing::new([0x42; 32])),
-        store.clone(),
-    )
-    .unwrap();
+    let mut writer = AuditWriter::open_for_reanchor(path.clone(), key(), store.clone()).unwrap();
     let report = writer.reanchor().unwrap();
     assert!(
         report
@@ -2447,15 +2622,9 @@ fn acknowledging_a_retired_write_preserves_carrier_identities() {
         .unwrap();
     batch.clear().unwrap();
     let before = store.load_carrier_record().unwrap().unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        Some(Zeroizing::new([0x42; 32])),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.expected_rows, report.found_rows), (1, 0));
     drop(writer);
@@ -2496,17 +2665,11 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
     batch.clear().unwrap();
     let queued = fs::read(outbox_path(&path)).unwrap();
     let state = store.load_outbox_state(2).unwrap();
-    let mut writer = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -2526,9 +2689,8 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
         OutboxState::default().to_keyring_value()
     );
     drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
-    let ids = request_ids(&path);
-    assert_eq!(ids.iter().filter(|id| *id == "queued").count(), 1);
-    assert_eq!(ids.iter().filter(|id| *id == "delivered").count(), 1);
+    assert_eq!(count_id(&path, "queued"), 1);
+    assert_eq!(count_id(&path, "delivered"), 1);
 }
 
 #[cfg(unix)]
@@ -2557,6 +2719,168 @@ fn an_appender_paused_before_opening_the_file_refuses_a_new_generation() {
     assert_eq!(store.load_outbox_state(2).unwrap(), state);
 }
 
+/// The bytes of every file in the directory of the log, with empty bytes for
+/// each `.lock` file because Windows refuses to read a lock file that is held.
+fn files_beside(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| {
+            let file = entry.unwrap().path();
+            let bytes = if file.extension().is_some_and(|ext| ext == "lock") {
+                Vec::new()
+            } else {
+                fs::read(&file).unwrap()
+            };
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// Opening for the binding refuses, names the stage of generation 2, and
+/// changes no file, no record and no queue state.
+fn assert_stage_beside_queue_refuses(path: &Path, store: &Arc<InMemoryTipAnchorStore>) {
+    let durable = || {
+        (
+            files_beside(path),
+            store.load_carrier_record().unwrap(),
+            store.outbox_item_writes(),
+        )
+    };
+    let before = durable();
+    let refused = AuditWriter::open_for_carrier_binding(path.to_path_buf(), access(store))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "audit log I/O error: a queue is already installed beside the staged file \
+         audit.jsonl.outbox.g2; move the staged file aside and rerun"
+    );
+    assert_eq!(durable(), before);
+}
+
+/// While a binding that stored its record has not installed its stage, each
+/// kind of append refuses and leaves every file as it is. After the rerun a new
+/// append is delivered.
+#[test]
+fn an_append_refuses_beside_an_unfinished_binding() {
+    for retired in [false, true] {
+        let (_dir, path, store) = fixture();
+        let unkeyed = AuditOutbox::for_log(&path, store.clone());
+        let keyed = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
+        unkeyed.append(&row("R")).unwrap();
+        let mut binding =
+            AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+        binding.binding_fail_after_retire = retired;
+        let stopped = if retired {
+            binding.bind_carriers()
+        } else {
+            binding.bind_carriers_with_fault(4)
+        };
+        assert!(stopped.is_err());
+        drop(binding);
+        assert_eq!(outbox_path(&path).exists(), !retired);
+        let before = files_beside(&path);
+        for outbox in [&unkeyed, &keyed] {
+            let refused = outbox.append(&row("lost"));
+            assert!(
+                matches!(refused, Err(WriterError::CarrierBindingIncomplete)),
+                "retired {retired}: {refused:?}"
+            );
+            assert_eq!(files_beside(&path), before, "retired {retired}");
+        }
+        AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+            .unwrap()
+            .bind_carriers()
+            .unwrap();
+        unkeyed.append(&row("unkeyed")).unwrap();
+        keyed.append(&row("keyed")).unwrap();
+        drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+        for id in ["R", "unkeyed", "keyed"] {
+            assert_eq!(count_id(&path, id), 1, "retired {retired}: {id}");
+        }
+    }
+}
+
+/// A stage put back beside a finished binding refuses the rerun, before the
+/// open and after it, and changes no file. With the stage moved aside, the
+/// binding carries the row queued since, and it drains. The same holds when the
+/// log had no queue to retire.
+#[test]
+fn a_restored_stage_never_replaces_an_installed_queue() {
+    for queued in [&["R"][..], &[]] {
+        assert_restored_stage_refuses(queued);
+    }
+}
+
+fn assert_restored_stage_refuses(queued: &[&str]) {
+    let (_dir, path, store) = fixture();
+    let outbox = AuditOutbox::for_log(&path, store.clone());
+    for id in queued {
+        outbox.append(&row(id)).unwrap();
+    }
+    let bound = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(bound.retired_file.is_none(), queued.is_empty());
+    let stage = carriers::generation_path(&path, 2);
+    let staged = fs::read(outbox_path(&path)).unwrap();
+    queue_owned(&path, &store, "later", 0);
+
+    let mut open = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    fs::write(&stage, &staged).unwrap();
+    let before = files_beside(&path);
+    let refused = open.bind_carriers();
+    assert!(
+        matches!(&refused, Err(WriterError::Io(error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists),
+        "{refused:?}"
+    );
+    assert_eq!(files_beside(&path), before);
+    drop(open);
+    let old = previous_boot(&store);
+    assert!(matches!(
+        AuditWriter::open(path.clone(), Some(access(&store))),
+        Err(WriterError::CarrierBindingIncomplete)
+    ));
+    assert_eq!(store.load_carrier_record().unwrap(), Some(old));
+    assert_stage_beside_queue_refuses(&path, &store);
+    assert!(matches!(
+        outbox.append(&row("refused")),
+        Err(WriterError::CarrierBindingIncomplete)
+    ));
+    assert_eq!(files_beside(&path), before);
+
+    fs::rename(&stage, sidecar_path(&stage, ".saved")).unwrap();
+    let report = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.carried_rows, queued.len() as u64 + 1);
+    drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+    for id in queued.iter().chain(&["later"]) {
+        assert_eq!(count_id(&path, id), 1, "{id}");
+    }
+}
+
+/// The binding syncs the lock files and their directory first: a failed
+/// directory sync leaves an old stage in place and stores no record.
+#[test]
+fn a_binding_syncs_its_carriers_before_it_changes_anything() {
+    let (_dir, path, store) = fixture();
+    let old_stage = carriers::generation_path(&path, 9);
+    fs::write(&old_stage, b"old").unwrap();
+    let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    let record = store.load_carrier_record().unwrap();
+    test_seam::arm_sync_failure(&path, test_seam::SyncStep::Directory);
+    assert!(matches!(binding.bind_carriers(), Err(WriterError::Io(_))));
+    assert_eq!(fs::read(&old_stage).unwrap(), b"old");
+    assert_eq!(store.load_carrier_record().unwrap(), record);
+    binding.bind_carriers().unwrap();
+    assert!(!old_stage.exists());
+}
+
 /// Another process takes the chosen retired name after the binding records
 /// it. The binding records the next free name before it moves the outbox
 /// there, and then fails. The rerun finds the outbox under the recorded name
@@ -2570,9 +2894,17 @@ fn a_taken_retired_name_is_recorded_before_the_move_and_a_rerun_converges() {
     let queued = fs::read(outbox.path()).unwrap();
     let foreign = path.with_file_name("audit.jsonl.outbox.retired-g1");
     let taken = foreign.clone();
+    let enrolled = store.load_carrier_record().unwrap();
+    previous_boot(&store);
+    let first_store = Arc::clone(&store);
 
     let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    assert_eq!(store.load_carrier_record().unwrap(), enrolled);
     binding.binding_before_retire = Some(Box::new(move || {
+        assert_eq!(
+            first_store.load_carrier_record().unwrap().unwrap().boot,
+            running_boot()
+        );
         fs::write(&taken, b"another process\n").unwrap();
     }));
     binding.binding_fail_after_retire = true;
@@ -2581,6 +2913,7 @@ fn a_taken_retired_name_is_recorded_before_the_move_and_a_rerun_converges() {
 
     let record = store.load_carrier_record().unwrap().unwrap();
     assert_eq!(record.generation, 2);
+    assert_eq!(record.boot, running_boot());
     let recorded = record.retired.unwrap().file.unwrap();
     assert_eq!(recorded, "audit.jsonl.outbox.retired-g1.1");
     assert_eq!(fs::read(path.with_file_name(&recorded)).unwrap(), queued);
@@ -2700,32 +3033,16 @@ fn an_interrupted_binding_preserves_a_holder_delivery_source_on_orphan_evidence(
 #[cfg(unix)]
 #[test]
 fn an_interrupted_binding_recognizes_a_holder_delivery_before_its_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R"], true, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_replays_a_holder_delivery_before_its_reset() {
-    assert_interrupted_legacy_holder_delivery(&["R"], false, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_recognizes_a_holder_delivery_after_its_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R"], true, true, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_recognizes_two_holder_rows_before_their_clear() {
-    assert_interrupted_legacy_holder_delivery(&["R", "S"], true, false, None);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_keeps_holder_delivery_recognized_across_restage_stops() {
-    for step in 2..=4 {
-        assert_interrupted_legacy_holder_delivery(&["R"], true, false, Some(step));
+    for (ids, reset, clear, restage_stop) in [
+        (&["R"][..], true, false, None),
+        (&["R"][..], false, false, None),
+        (&["R"][..], true, true, None),
+        (&["R", "S"][..], true, false, None),
+        (&["R"][..], true, false, Some(2)),
+        (&["R"][..], true, false, Some(3)),
+        (&["R"][..], true, false, Some(4)),
+    ] {
+        assert_interrupted_legacy_holder_delivery(ids, reset, clear, restage_stop);
     }
 }
 
@@ -2795,7 +3112,7 @@ fn assert_interrupted_legacy_holder_delivery(
             (ids.len() as u64, 0)
         );
         let loss = writer
-            .acknowledge_outbox_loss("retained holder delivery", Default::default())
+            .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (loss.expected_rows, loss.found_rows, loss.drained),
@@ -2816,13 +3133,9 @@ fn assert_interrupted_legacy_holder_delivery(
 #[cfg(unix)]
 #[test]
 fn an_interrupted_binding_refuses_a_source_with_only_its_prefix_delivered() {
-    assert_interrupted_legacy_partial_delivery(0);
-}
-
-#[cfg(unix)]
-#[test]
-fn an_interrupted_binding_refuses_a_source_with_only_its_suffix_delivered() {
-    assert_interrupted_legacy_partial_delivery(1);
+    for delivered in [0, 1] {
+        assert_interrupted_legacy_partial_delivery(delivered);
+    }
 }
 
 #[cfg(unix)]
@@ -2909,27 +3222,15 @@ fn a_retained_batch_clearing_during_an_interrupted_binding_is_reported_as_a_loss
             .starts_with("audit.outbox_rows_missing")
     );
 
-    let mut acknowledgement = AuditWriter::open_for_outbox_acknowledgement(
-        path.clone(),
-        key(),
-        store.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
+    let mut acknowledgement = acknowledge_open(&path, &store).unwrap();
     let loss = acknowledgement
-        .acknowledge_outbox_loss("retired holder", RevokedCounts::default())
+        .acknowledge_outbox_loss("retired holder", RevokedCounts::default(), || Ok(()))
         .unwrap();
     drop(acknowledgement);
     let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
     assert_eq!(writer.drain_outbox().unwrap(), 0);
     drop(writer);
-    assert_eq!(
-        request_ids(&path)
-            .iter()
-            .filter(|id| id.as_str() == "R")
-            .count(),
-        1
-    );
+    assert_eq!(count_id(&path, "R"), 1);
     assert_eq!((report.generation, report.carried_rows), (2, 0));
     assert_eq!(
         (loss.expected_rows, loss.found_rows, loss.drained),
@@ -2951,9 +3252,7 @@ fn a_reanchor_reports_a_changed_retired_commitment_without_draining() {
     store
         .store_outbox_state(1, &OutboxState::default())
         .unwrap();
-    let mut writer =
-        AuditWriter::open_for_reanchor(path, Some(Zeroizing::new([0x42; 32])), store.clone())
-            .unwrap();
+    let mut writer = AuditWriter::open_for_reanchor(path, key(), store.clone()).unwrap();
     let report = writer.reanchor().unwrap();
     assert!(
         report
@@ -2992,7 +3291,7 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     corrupt_middle(&path, 2);
     let mut acknowledging = acknowledge_open(&path, &store).unwrap();
     let report = acknowledging
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(owner_json(&store, 1)["e"], root);
@@ -3012,4 +3311,159 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     assert_eq!(slots(), images);
     let writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
     assert_eq!(writer.outbox_evidence().unwrap().unwrap(), evidence);
+}
+
+fn run_bare_filename_worker(worker: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!("audit_log::writer::carrier_tests::{worker}"))
+        .env("BARE_FILENAME_TEST", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn bare_filename_lifecycle_and_neighbors() {
+    run_bare_filename_worker("bare_filename_lifecycle_worker");
+}
+
+#[test]
+fn bare_filename_lifecycle_worker() {
+    use crate::audit_log::{
+        reader::collect_files_newest_first,
+        verify::{PartialRotationState, VerifyError, verify_log},
+    };
+
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
+        return;
+    }
+    let path = PathBuf::from("lifecycle.jsonl");
+    let store = Arc::new(InMemoryTipAnchorStore::new());
+    let key = Some(&[0x42; 32]);
+    for id in ["one", "two"] {
+        let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
+        writer.write_entry(row(id)).unwrap();
+    }
+    assert!(hmac_sidecar_path(&path).is_file());
+    assert!(lock_sidecar_path(&path).is_file());
+    assert!(verify_log(&path, key).unwrap().hmac_verified);
+
+    let log = Path::new("default.jsonl");
+    let archives = rotate_a_tagged_log_twice(log);
+    assert!(archives[0] > archives[1]);
+    fs::write("unrelated.jsonl", []).unwrap();
+    assert!(lock_sidecar_path(log).is_file());
+    let counts = [log, Path::new("./default.jsonl")].map(|path| {
+        let report = verify_log(path, key).unwrap();
+        let files = collect_files_newest_first(path).unwrap();
+        let mut expected = vec![path.to_path_buf()];
+        expected.extend(
+            archives
+                .iter()
+                .map(|archive| path.with_file_name(archive.file_name().unwrap())),
+        );
+        assert_eq!(files, expected);
+        assert!(
+            report
+                .per_file
+                .iter()
+                .rev()
+                .map(|file| &file.path)
+                .eq(&expected)
+        );
+        (report.entries_verified, report.files_walked)
+    });
+    assert_eq!(counts[0], counts[1]);
+    assert!(counts[0].0 > 0);
+    assert_eq!(counts[0].1, 3);
+
+    let staged = Path::new("staged.jsonl");
+    fs::write(carriers::generation_path(staged, 2), b"stage").unwrap();
+    let orphan = Path::new("orphan.jsonl");
+    let archive = sidecar_path(orphan, ".20260101T000000000");
+    let sidecar = hmac_sidecar_path(&archive);
+    fs::write(&sidecar, b"hmac-tag\n").unwrap();
+    for dir in [Path::new(""), Path::new(".")] {
+        assert!(matches!(
+            AuditWriter::open(dir.join(staged), None),
+            Err(WriterError::CarrierBindingIncomplete)
+        ));
+        assert!(matches!(
+            AuditWriter::open(dir.join(orphan), None),
+            Err(WriterError::IntegrityViolation(
+                VerifyError::PartialRotation {
+                    state: PartialRotationState::OrphanSidecar { sidecar_path, expected_log_path },
+                    ..
+                }
+            )) if sidecar_path == dir.join(&sidecar) && expected_log_path == dir.join(&archive)
+        ));
+    }
+
+    let entries = || {
+        fs::read_dir(".")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let no_parent = "audit log path must not be a root or empty path";
+    let no_name = "audit log path has no UTF-8 file name";
+    for (invalid, expected) in [
+        ("", no_parent),
+        ("/", no_parent),
+        (".", no_name),
+        ("..", no_name),
+    ] {
+        assert!(
+            matches!(
+                AuditWriter::open(invalid.into(), None),
+                Err(WriterError::PathContract { detail }) if detail == expected
+            ),
+            "{invalid:?}"
+        );
+        assert_eq!(entries(), before);
+    }
+}
+
+#[test]
+fn bare_filename_stage_keeps_requested_generation() {
+    run_bare_filename_worker("bare_filename_stage_worker");
+}
+
+#[test]
+fn bare_filename_stage_worker() {
+    if std::env::var_os("BARE_FILENAME_TEST").is_none() {
+        return;
+    }
+    let path = PathBuf::from("default.jsonl");
+    let first = carriers::generation_path(&path, 1);
+    let second = carriers::generation_path(&path, 2);
+    let archive = sidecar_path(&path, ".outbox.gz");
+    let saved = sidecar_path(&first, ".saved");
+    fs::write(&first, b"old").unwrap();
+    fs::write(&archive, b"archive").unwrap();
+    fs::write(&saved, b"saved").unwrap();
+    test_seam::record_syncs(&path);
+    carriers::write_stage(&path, 2, b"initial").unwrap();
+    carriers::write_stage(&path, 2, b"new").unwrap();
+    assert_eq!(
+        carriers::staged_files(&path).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(fs::read(second).unwrap(), b"new");
+    assert!(!first.exists());
+    assert_eq!(fs::read(archive).unwrap(), b"archive");
+    assert_eq!(fs::read(saved).unwrap(), b"saved");
+    #[cfg(unix)]
+    assert_eq!(
+        test_seam::take_syncs(&path),
+        [test_seam::SyncStep::Directory; 2]
+    );
 }

@@ -33,7 +33,7 @@ def build():
     result = subprocess.run(
         ["cargo", "build", "--locked", "--no-default-features", "--lib",
          "-p", "stellar-agent-core", "-p", "stellar-agent-smart-account", "--message-format=json"],
-        cwd=ROOT, capture_output=True, text=True,
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
         env={**os.environ, "CARGO_PROFILE_DEV_DEBUG": "0"},
     )
     if result.returncode:
@@ -87,7 +87,7 @@ def compile_consumer(source, crate, libraries, dependencies, library=False):
         command.append("--crate-type=lib")
     for directory in dependencies:
         command.extend(["-L", f"dependency={directory}"])
-    return subprocess.run([*command, str(source)], cwd=ROOT, capture_output=True, text=True)
+    return subprocess.run([*command, str(source)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
 
 
 def check():
@@ -97,12 +97,12 @@ def check():
     with tempfile.TemporaryDirectory(dir=parent) as temporary:
         scratch = Path(temporary)
         verifier = scratch / "verifier.rs"
-        verifier.write_text(VERIFIER)
+        verifier.write_text(VERIFIER, encoding="utf-8", newline="\n")
         result = compile_consumer(verifier, "stellar_agent_smart_account", libraries, dependencies, True)
         if result.returncode:
             raise ValueError(f"verifier consumer failed ({result.returncode}): {result.stderr}")
         writer = scratch / "writer.rs"
-        writer.write_text(WRITER)
+        writer.write_text(WRITER, encoding="utf-8", newline="\n")
         result = compile_consumer(writer, "stellar_agent_core", libraries, dependencies)
         if result.returncode == 0:
             raise ValueError("writer import compiled: production exposes write_for_test")

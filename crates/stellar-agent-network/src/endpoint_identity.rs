@@ -1,12 +1,9 @@
 //! What an RPC endpoint reports about itself, and the protocol rule the wallet
 //! applies to that report.
 //!
-//! Client probes ask the endpoint `getNetwork` and return an [`EndpointIdentity`]
-//! after shared passphrase and protocol validation. The requirements-aware
-//! [`StellarRpcClient::probe_endpoint`](crate::StellarRpcClient::probe_endpoint)
-//! enforces the supported range on protected testnet and mainnet.
-//! The legacy passphrase probe warns outside the range on matching non-mainnet networks.
-//! Holding a value means its probe's checks passed through the client it names.
+//! The network an endpoint serves is a fact of the endpoint, not of the caller's
+//! configuration. An [`EndpointIdentity`] is evidence of it: outside tests, one
+//! exists only after its checks passed through the client it names.
 
 use std::ops::RangeInclusive;
 
@@ -65,7 +62,7 @@ pub struct MuxedContractAdmission {
 /// fn inspect(p: &EndpointIdentity) { let _ = &p.client_id; }
 /// ```
 ///
-/// No test constructor exists:
+/// No public test constructor exists:
 ///
 /// ```compile_fail,E0599
 /// use stellar_agent_network::EndpointIdentity;
@@ -137,12 +134,12 @@ impl EndpointIdentity {
 
     /// The fact digest under `stellar-agent-authz-fact:endpoint:v1`.
     ///
-    /// Fields, in order: the optional chain as its CAIP-2 text
-    /// (`lp(chain)`), `u32be(protocol_version)`, `lp(authority)`, and
+    /// Fields, in order: one presence byte for the chain, its CAIP-2 text when
+    /// present (`lp(chain)`), `u32be(protocol_version)`, `lp(authority)`, and
     /// `u64be(client_id)`.
     #[must_use]
     pub fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_ENDPOINT);
         digest.present(self.chain_id.is_some());
         if let Some(chain) = self.chain_id {
@@ -181,8 +178,8 @@ impl EndpointIdentity {
             .then_some(MuxedContractAdmission { _private: () })
     }
 
-    /// The endpoint's scheme, host, and port, the form every RPC error
-    /// carries. It never holds userinfo, a path, or a query.
+    /// The endpoint's scheme, host, and port. It never holds userinfo, a path, or
+    /// a query.
     #[must_use]
     pub fn authority(&self) -> &str {
         &self.authority
@@ -193,15 +190,9 @@ impl EndpointIdentity {
 /// identity the observation carries.
 ///
 /// [`PreparedSigningLedgerRead::read`](crate::PreparedSigningLedgerRead::read)
-/// is the only constructor outside this crate's tests.
-/// [`StellarRpcClient::prepare_signing_ledger_observation`](crate::StellarRpcClient::prepare_signing_ledger_observation)
-/// runs
-/// [`StellarRpcClient::endpoint_identity`](crate::StellarRpcClient::endpoint_identity)
-/// once, and each read asks `getLatestLedger` through the same client under
-/// the same deadline. Holding a value means the height came from an endpoint
-/// that passed the identity checks. The height itself is the endpoint's
-/// claim; a signing path compares it with another endpoint's observation
-/// before it relies on it.
+/// is the only constructor outside this crate's tests. The height itself is the
+/// endpoint's claim: a signing path compares it with another endpoint's
+/// observation before it relies on it.
 ///
 /// ```compile_fail,E0639
 /// use stellar_agent_network::SigningLedgerObservation;
@@ -235,8 +226,6 @@ pub struct SigningLedgerObservation {
 }
 
 impl SigningLedgerObservation {
-    /// Builds the observation of a height read through the client `identity`
-    /// names, at `observed_at`.
     pub(crate) fn checked(
         identity: EndpointIdentity,
         ledger: u32,
@@ -287,13 +276,12 @@ pub(crate) const MAINNET_REQUIREMENTS: stellar_agent_core::profile::ProtectionRe
 /// requirements it was checked under and passed their protocol rule.
 ///
 /// It is a read view: it grants no write, signing or submission authority.
-/// [`ReadOracle::verify`] is the only public constructor, and the crate's
-/// single-request form of it is the only other one. Both ask the endpoint
-/// `getNetwork` through the client. Mainnet requires the mainnet passphrase
-/// and a supported protocol in both builds. Testnet refuses an endpoint that
-/// reports mainnet or another passphrase; a protected testnet requirement
-/// also refuses an unsupported protocol. The view proves the endpoint's chain
-/// only, not a signed oracle host or an independent provider.
+/// [`ReadOracle::verify`] is its only public constructor. Mainnet requires the
+/// mainnet passphrase and a supported protocol, also in a build without
+/// `mainnet-write`. Testnet refuses an endpoint that reports mainnet or another
+/// passphrase; a protected testnet requirement also refuses an unsupported
+/// protocol. The view proves the endpoint's chain only, not a signed oracle
+/// host or an independent provider.
 ///
 /// ```compile_fail,E0451
 /// use stellar_agent_core::profile::ProtectionRequirements;
@@ -340,14 +328,15 @@ impl<'a> ReadOracle<'a> {
         })
     }
 
-    /// [`Self::verify`] with exactly one `getNetwork` request and no retry,
-    /// for a caller that charges every request it sends against an
-    /// allowance.
+    /// [`Self::verify`] with at most one `getNetwork` request and no retry, for a
+    /// caller that charges every request it sends against an allowance.
     ///
     /// # Errors
     ///
-    /// As [`Self::verify`].
-    async fn verify_once(
+    /// A failed request, a timeout and an HTTP 401 or 403 included, keeps its raw
+    /// error in [`RecoveryReadError::Rpc`](crate::client::RecoveryReadError::Rpc).
+    /// A refused identity is mapped as [`Self::verify`] maps it.
+    pub(crate) async fn verify_once(
         client: &'a crate::StellarRpcClient,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
         deadline: tokio::time::Instant,
@@ -400,60 +389,15 @@ impl std::fmt::Debug for ReadOracle<'_> {
     }
 }
 
-/// An oracle client whose endpoint reported the mainnet passphrase and a
-/// protocol version the protocol rule accepts for mainnet: the
-/// [`ReadOracle`] of mainnet requirements.
-///
-/// [`MainnetOracle::verify_once`] runs the single-request [`ReadOracle`] check
-/// under mainnet requirements, in both builds.
-/// Outcome recovery verifies both endpoint identities before collecting evidence for a committed recovery decision.
-/// The type proves the endpoint's chain only, not a signed oracle host or an
-/// independent provider. Authorized submission confirms a negative answer
-/// through a separate crate-private verifier bound to the authorization's
-/// signed oracle host, on Mainnet and protected Testnet.
-#[derive(Clone, Copy)]
-pub(crate) struct MainnetOracle<'a> {
-    client: &'a crate::StellarRpcClient,
-}
-
-impl<'a> MainnetOracle<'a> {
-    /// Checks that `client`'s endpoint serves mainnet with exactly one
-    /// `getNetwork` request and no retry, for a caller that charges every
-    /// request it sends against an allowance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::client::RecoveryReadError::Validation`] wrapping
-    /// `network.witness_unavailable` when the endpoint reports another network
-    /// or an unsupported protocol version; returns
-    /// [`crate::client::RecoveryReadError::Rpc`] on any transport or JSON-RPC
-    /// failure, HTTP 401 and 403 included, and when `deadline` elapses.
-    pub(crate) async fn verify_once(
-        client: &'a crate::StellarRpcClient,
-        deadline: tokio::time::Instant,
-    ) -> Result<Self, crate::client::RecoveryReadError> {
-        ReadOracle::verify_once(client, MAINNET_REQUIREMENTS, deadline).await?;
-        Ok(Self { client })
-    }
-}
-
-impl std::fmt::Debug for MainnetOracle<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MainnetOracle")
-            .field("authority", &self.client.url.authority())
-            .finish()
-    }
-}
-
 /// The oracle client an authorized submission consults about a primary
 /// `FAILED` answer, admitted against the authorization's
-/// [`OracleScope`](crate::mainnet::authorization::OracleScope).
+/// [`OracleScope`](crate::checked::authorization::OracleScope).
 ///
 /// [`Self::bind`] is the only constructor. It checks only local facts, so
 /// it sends no request and never refuses the submission: an oracle outside
 /// the scope leaves every negative answer unconfirmed. [`Self::transaction`]
 /// then reads through the same client, under the submission's remaining send
-/// deadline. The write-evidence probe applies here only; [`MainnetOracle`]
+/// deadline. The write-evidence probe applies here only; [`ReadOracle`]
 /// keeps its read semantics.
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitOracle<'a> {
@@ -485,12 +429,12 @@ impl<'a> SubmitOracle<'a> {
     /// Why no answer of the oracle can count, as fixed text.
     pub(crate) fn bind(
         oracle: Option<&'a crate::StellarRpcClient>,
-        scope: Option<&crate::mainnet::authorization::OracleScope>,
+        scope: Option<&crate::checked::authorization::OracleScope>,
         profile: &stellar_agent_core::profile::schema::Profile,
     ) -> Result<Self, &'static str> {
         let client = oracle.ok_or("the profile names no oracle")?;
         let scope = scope.ok_or("the authorization binds no signed oracle host")?;
-        if !stellar_agent_core::mainnet::enablement::normalize_endpoint_host(client.url())
+        if !stellar_agent_core::protected::enablement::normalize_endpoint_host(client.url())
             .is_ok_and(|host| host == scope.host())
         {
             return Err("the oracle is not at the authorization's signed oracle host");
@@ -593,7 +537,8 @@ impl<'a> SubmitOracle<'a> {
     }
 }
 
-/// Applies the protocol verdict to actual-chain evidence and profile protection.
+/// Refuses an unsupported protocol version under protection, and logs a warning
+/// otherwise.
 pub(crate) fn check_protocol_version_for_protection(
     chain: Option<Caip2>,
     version: u32,
@@ -635,7 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn oracle_verify_once_issues_one_identity_request() {
-        use super::MainnetOracle;
+        use super::{MAINNET_REQUIREMENTS, ReadOracle};
         for status in [200, 500] {
             let rpc = wiremock::MockServer::start().await;
             let mock = wiremock::Mock::given(wiremock::matchers::method("POST"));
@@ -647,8 +592,9 @@ mod tests {
                     .await;
             }
             let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
-            let result = MainnetOracle::verify_once(
+            let result = ReadOracle::verify_once(
                 &client,
+                MAINNET_REQUIREMENTS,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
             )
             .await;
@@ -688,7 +634,7 @@ mod tests {
     /// another chain and an unsupported protocol, standard testnet refuses
     /// another chain and only warns on the protocol. The one-request form
     /// sends exactly one `getNetwork` and agrees with the retrying form.
-    /// `MainnetOracle` keeps its mainnet-only answer in both builds.
+    /// Both forms apply the same requirements in both builds.
     #[tokio::test]
     async fn read_oracle_binds_requested_chain() {
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
@@ -755,27 +701,6 @@ mod tests {
                 rpc.received_requests().await.unwrap().len(),
                 retried + 1,
                 "{label}: the one-request form sends one getNetwork"
-            );
-        }
-
-        // The mainnet wrapper keeps its single-request answer in both builds,
-        // whatever the build's write capability.
-        for (passphrase, accepted) in [(MAINNET_PASSPHRASE, true), (TESTNET_PASSPHRASE, false)] {
-            let rpc = identity_endpoint(passphrase, supported).await;
-            let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
-            let once = MainnetOracle::verify_once(&client, deadline()).await;
-            assert_eq!(once.is_ok(), accepted, "{passphrase}");
-            match (accepted, &once) {
-                (true, Ok(_)) => {}
-                (false, Err(crate::client::RecoveryReadError::Validation(error))) => {
-                    assert_eq!(identity_reason(error), "network", "{error}");
-                }
-                _ => panic!("{passphrase}: {once:?}"),
-            }
-            assert_eq!(
-                rpc.received_requests().await.unwrap().len(),
-                1,
-                "{passphrase}"
             );
         }
     }

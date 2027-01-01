@@ -1,97 +1,39 @@
-//! Nonce-key rotation — generates a fresh 32-byte HMAC key and stores it in
-//! the platform keyring entry identified by the profile's
-//! `mcp_nonce_key_alias`.
-//!
-//! # When to rotate
-//!
-//! - At first wallet deployment (no key entry exists yet).
-//! - Periodically at audit-log key-rotation events.
-//! - On operator demand (e.g. after a suspected credential disclosure).
-//!
-//! # Impact on outstanding nonces
-//!
-//! Rotation changes the HMAC key.  Any nonce minted with the old key fails
-//! HMAC verification immediately after rotation — the in-memory
-//! [`crate::ReplayWindow`] does not need explicit invalidation.  Outstanding
-//! agent simulations must be re-simulated after a rotation.
-//!
-//! # Key encoding
-//!
-//! Keys are stored as URL-safe base64 (no padding) — the same encoding used
-//! by [`crate::NonceMint`]'s `load_key` method.  See the crate `//!` header
-//! for the encoding rationale.
-//!
-//! # Self-custodial key residency
-//!
-//! Key generation and keyring storage are delegated to
-//! [`stellar_agent_network::keyring::rotate_keyring_secret_32`], which keeps
-//! the raw bytes and encoded string local to that helper and zeroizes them on
-//! drop.  Neither the raw bytes nor the encoded string is returned, logged, or
-//! stored outside the keyring.
+//! Rotation of a profile's nonce key.
 
 use stellar_agent_core::{error::WalletError, profile::schema::Profile};
 use stellar_agent_network::keyring::rotate_keyring_secret_32;
 
-/// Generates a fresh 32-byte HMAC nonce key and atomically replaces the
-/// keyring entry for `profile.mcp_nonce_key_alias`.
+/// Writes a fresh random nonce key to the profile's `mcp_nonce_key_alias`
+/// keyring entry, creating the entry when it is absent.
 ///
-/// The new key is generated via `OsRng::fill_bytes` (CSPRNG) and encoded as
-/// URL-safe base64 (no padding) before storage.  The function is idempotent:
-/// calling it when no entry exists (first-run case) succeeds by creating the
-/// entry.  Calling it when an entry exists replaces the value atomically via
-/// `set_password` (the keyring backend handles atomicity; on macOS Keychain a
-/// `set_password` on an existing entry is an atomic update).
+/// A nonce of the previous key fails each verification that loads the new key, in
+/// a running server too. The replay window needs no clearing. A protected payment
+/// can still commit by business ID. A nonce already verified can still be recorded.
 ///
-/// After rotation, the caller SHOULD log a tracing event at `info!` level
-/// naming the profile and the rotation outcome so the operator knows
-/// when rotation occurred.
+/// The key is neither returned nor logged, and the buffers that held it are wiped.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Auth`] with the keyring failure classified by
-///   [`stellar_agent_network::keyring::map_keyring_operation_error`]:
-///   `KeyringInteractiveSessionRequired` when the Windows Credential Manager
-///   is unreachable from a non-interactive session, and
-///   `KeyringPlatformError { detail }` for construction or write failures.
-///   The detail names the operation, store, and safe cause.
+/// The errors of [`rotate_keyring_secret_32`]: a refused coordinate of a policy
+/// pin, an owner key or the installation's key, or a classified keyring failure.
 ///
 /// # Panics
 ///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_core::profile::schema::Profile;
-/// use stellar_agent_nonce::rotate_nonce_key;
-/// use stellar_agent_test_support::keyring_mock;
-///
-/// # fn make_profile() -> Profile {
-/// #     Profile::builder_testnet("s", "a", "n", "b").build()
-/// # }
-/// keyring_mock::install().expect("mock store");
-/// let profile = make_profile();
-/// rotate_nonce_key(&profile).expect("rotation ok");
-/// ```
+/// Panics when the operating system's random source fails.
 pub fn rotate_nonce_key(profile: &Profile) -> Result<(), WalletError> {
     let entry_ref = &profile.mcp_nonce_key_alias;
-    // The shared helper classifies keyring failures (interactive-session,
-    // platform, not-found) — surface its error unchanged so environmental
-    // causes keep their typed code instead of collapsing into "not found".
+    // Returned unchanged: the error is already classified, and a caller tells a
+    // missing interactive session from a missing entry by its code.
     rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).inspect_err(|e| {
         tracing::debug!(error = %e, "rotate_nonce_key: shared rotation failed");
     })?;
     tracing::info!(
         profile.nonce_service = entry_ref.service,
-        "nonce key rotated; outstanding nonces invalidated"
+        "nonce key rotated"
     );
 
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -128,7 +70,13 @@ mod tests {
         keyring_mock::install().expect("mock store");
         let profile = test_profile("rotate-creates");
 
-        rotate_nonce_key(&profile).expect("rotation ok");
+        let log = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            rotate_nonce_key(&profile).expect("rotation ok");
+        });
+        assert!(
+            log.contains("nonce key rotated") && !log.contains("invalidated"),
+            "{log}"
+        );
 
         // Verify the key was stored and is valid base64 decoding to ≥ 32 bytes.
         let entry_ref = &profile.mcp_nonce_key_alias;

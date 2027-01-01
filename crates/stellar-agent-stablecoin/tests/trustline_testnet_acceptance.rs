@@ -19,7 +19,7 @@
 //!   run the gate (no opt-in → `RefuseWithWarning`), record + HMAC-attest the
 //!   opt-in via `new_trustline_clawback_opt_in_pending` + `compute_attestation_v4`
 //!   + `record_trustline_clawback_opt_in_attestation`, verify with
-//!     `verify_attested_trustline_clawback_opt_in` (HMAC key required; presence-
+//!     `verified_trustline_clawback_opt_in` (HMAC key required; presence-
 //!     only `has_attested_trustline_clawback_opt_in` is insufficient), submit
 //!     `ChangeTrust`, assert balance line on holder account.
 //!
@@ -58,6 +58,7 @@ use stellar_agent_core::approval::{
     DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, compute_attestation_v4,
     compute_trustline_clawback_opt_in_digest, process_uid_for_attestation,
 };
+use stellar_agent_core::profile::{ProtectionRequirements, caip2::Caip2};
 use stellar_agent_network::{
     Asset, ClassicOpBuilder, SoftwareSigningKey, StellarRpcClient, SubmissionSignerKind,
     account::AccountFlagsView,
@@ -66,10 +67,16 @@ use stellar_agent_network::{
     submit::{SubmissionResult, submit_transaction_and_wait},
 };
 use stellar_agent_stablecoin::{
+    change::TrustlineChange,
     flags::{GateDecision, clawback_gate},
     resolve::{DenominationInput, ResolveError, resolve_denomination},
 };
 use zeroize::Zeroizing;
+
+/// The change that opens a line without a limit.
+fn unlimited() -> TrustlineChange {
+    TrustlineChange::from_limit(None).expect("no limit is valid")
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -175,6 +182,7 @@ async fn happy_path_usdc_trustline() {
     // ── Step 1: Resolve USDC via bare-code pin table ──────────────────────────
     let resolved = resolve_denomination(
         DenominationInput::BareCode("USDC".to_owned()),
+        unlimited(),
         TESTNET_PASSPHRASE,
     )
     .expect("USDC bare code must resolve via testnet pin table");
@@ -235,7 +243,7 @@ async fn happy_path_usdc_trustline() {
     );
 
     // ── Step 5: Clawback gate must Proceed ────────────────────────────────────
-    let gate = clawback_gate(Some(flags), false);
+    let gate = clawback_gate(unlimited(), Some(flags), false);
     assert_eq!(
         gate,
         GateDecision::Proceed,
@@ -325,7 +333,7 @@ async fn happy_path_usdc_trustline() {
 ///    assert `auth_clawback_enabled = true, auth_revocable = true`.
 /// 4. Drive the live gate path for `TEST:<issuer G-address>` with the holder:
 ///    resolve via `CodeAndIssuer` → allowed, live flag fetch (clawback=true),
-///    `clawback_gate` with `verify_attested_trustline_clawback_opt_in` against
+///    `clawback_gate` with `verified_trustline_clawback_opt_in` against
 ///    a real `PendingApprovalStore` in a temp-dir → assert `RefuseWithWarning`.
 ///    Network key: `"stellar:testnet"` (CAIP-2 canonical form) used
 ///    at mint, digest, record, and lookup so all four sites agree.
@@ -333,7 +341,7 @@ async fn happy_path_usdc_trustline() {
 ///    `new_trustline_clawback_opt_in_pending` (network=`"stellar:testnet"`)
 ///    → `store.insert` → `compute_trustline_clawback_opt_in_digest` +
 ///    `compute_attestation_v4` → `record_trustline_clawback_opt_in_attestation`.
-/// 6. Re-run the gate with `store.verify_attested_trustline_clawback_opt_in`
+/// 6. Re-run the gate with `store.verified_trustline_clawback_opt_in`
 ///    (HMAC key required — the test key is `[0x42; 32]`, the same key used to
 ///    compute the blob in step 5; a wrong key would return false) → assert
 ///    `Proceed` → build + sign + submit `ChangeTrust TEST:<issuer>` on-chain →
@@ -353,7 +361,7 @@ async fn clawback_gate_opt_in_round_trip() {
     let flags_with_clawback = AccountFlagsView::from_raw(0x0A); // revocable | clawback
 
     // clawback enabled, no opt-in → RefuseWithWarning.
-    let decision_no_opt_in = clawback_gate(Some(&flags_with_clawback), false);
+    let decision_no_opt_in = clawback_gate(unlimited(), Some(&flags_with_clawback), false);
     assert!(
         matches!(decision_no_opt_in, GateDecision::RefuseWithWarning { .. }),
         "clawback + no opt-in must produce RefuseWithWarning; \
@@ -367,18 +375,24 @@ async fn clawback_gate_opt_in_round_trip() {
     }
     // clawback enabled, opt-in present → Proceed.
     assert_eq!(
-        clawback_gate(Some(&flags_with_clawback), true),
+        clawback_gate(unlimited(), Some(&flags_with_clawback), true),
         GateDecision::Proceed,
         "clawback + opt-in must Proceed"
     );
     // flags = None (fetch failed), no opt-in → fail-closed Refuse.
     assert!(
-        matches!(clawback_gate(None, false), GateDecision::Refuse { .. }),
+        matches!(
+            clawback_gate(unlimited(), None, false),
+            GateDecision::Refuse { .. }
+        ),
         "fetch failure must Refuse (fail-closed)"
     );
     // flags = None, opt-in present → Refuse (opt-in cannot override fail-closed gate).
     assert!(
-        matches!(clawback_gate(None, true), GateDecision::Refuse { .. }),
+        matches!(
+            clawback_gate(unlimited(), None, true),
+            GateDecision::Refuse { .. }
+        ),
         "fetch failure + opt-in must still Refuse"
     );
     eprintln!("gate truth-table prelude: 4 cases OK");
@@ -490,6 +504,7 @@ async fn clawback_gate_opt_in_round_trip() {
             code: "TEST".to_owned(),
             issuer: issuer_g.clone(),
         },
+        unlimited(),
         TESTNET_PASSPHRASE,
     )
     .expect("CodeAndIssuer TEST:<issuer> must resolve (not in denylist)");
@@ -514,7 +529,7 @@ async fn clawback_gate_opt_in_round_trip() {
 
     // Gate check: no opt-in → RefuseWithWarning.
     // Pass the AccountFlagsView read from the re-fetched issuer account directly.
-    let gate_no_opt_in = clawback_gate(Some(issuer_flags), opt_in_absent);
+    let gate_no_opt_in = clawback_gate(unlimited(), Some(issuer_flags), opt_in_absent);
     assert!(
         matches!(gate_no_opt_in, GateDecision::RefuseWithWarning { .. }),
         "clawback gate with live flags + no opt-in must produce \
@@ -561,7 +576,7 @@ async fn clawback_gate_opt_in_round_trip() {
     // Test-only key: 32 bytes of 0x42.  The digest input uses the caip2_str
     // canonical network key ("stellar:testnet"), not the passphrase, matching
     // how the live `approve --id <nonce> --profile <name>` flow computes it.  The blob is later verified
-    // via verify_attested_trustline_clawback_opt_in using the same key.
+    // via verified_trustline_clawback_opt_in using the same key.
     let test_hmac_key = Zeroizing::new([0x42u8; 32]);
     let digest = compute_trustline_clawback_opt_in_digest(
         "stellar:testnet",
@@ -587,26 +602,28 @@ async fn clawback_gate_opt_in_round_trip() {
         .expect("record_trustline_clawback_opt_in_attestation must succeed");
 
     // Now the HMAC-verified lookup must return true.  This is the production-
-    // grade check: verify_attested_trustline_clawback_opt_in recomputes the
+    // grade check: verified_trustline_clawback_opt_in recomputes the
     // HMAC-SHA256 blob and constant-time-compares it against the stored value.
     // A forged or absent blob returns false (fail-closed).
-    let opt_in_present = store.verify_attested_trustline_clawback_opt_in(
+    let opt_in_present = store.verified_trustline_clawback_opt_in(
         &test_hmac_key,
         &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-        "stellar:testnet",
+        ProtectionRequirements::derive(Caip2::Testnet, None)
+            .expect("testnet without a protections setting must derive"),
+        None,
         &resolved.code,
         &resolved.issuer,
         0,
     );
     assert!(
         opt_in_present,
-        "after attestation, verify_attested_trustline_clawback_opt_in \
+        "after attestation, verified_trustline_clawback_opt_in \
          must return true with correct key; got false"
     );
     eprintln!("gate step 4: opt-in attested; store lookup returns true");
 
     // ── Step 5: Re-run gate → Proceed → build + submit ChangeTrust ───────────
-    let gate_with_opt_in = clawback_gate(Some(issuer_flags), opt_in_present);
+    let gate_with_opt_in = clawback_gate(unlimited(), Some(issuer_flags), opt_in_present);
     assert_eq!(
         gate_with_opt_in,
         GateDecision::Proceed,
@@ -706,7 +723,7 @@ async fn clawback_gate_opt_in_round_trip() {
 // USDT refusal (offline, no RPC)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// USDT (any case) is refused unconditionally before any RPC call.
+/// Opening a USDT line (any case) is refused before any RPC call.
 ///
 /// Acceptance criteria:
 /// 1. `resolve_denomination("USDT", testnet)` → `UsdtRefused`.
@@ -719,16 +736,24 @@ fn usdt_refusal() {
     let unpinned_issuer = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 
     // case 1: bare code USDT.
-    let err = resolve_denomination(DenominationInput::BareCode("USDT".to_owned()), passphrase)
-        .expect_err("USDT bare code must be refused");
+    let err = resolve_denomination(
+        DenominationInput::BareCode("USDT".to_owned()),
+        unlimited(),
+        passphrase,
+    )
+    .expect_err("USDT bare code must be refused");
     assert!(
         matches!(&err, ResolveError::UsdtRefused),
         "expected UsdtRefused for USDT, got: {err:?}"
     );
 
     // case 2: lowercase usdt.
-    let err = resolve_denomination(DenominationInput::BareCode("usdt".to_owned()), passphrase)
-        .expect_err("USDT (lowercase) must be refused");
+    let err = resolve_denomination(
+        DenominationInput::BareCode("usdt".to_owned()),
+        unlimited(),
+        passphrase,
+    )
+    .expect_err("USDT (lowercase) must be refused");
     assert!(
         matches!(err, ResolveError::UsdtRefused),
         "expected UsdtRefused for usdt, got: {err:?}"
@@ -740,6 +765,7 @@ fn usdt_refusal() {
             code: "USDT".to_owned(),
             issuer: unpinned_issuer.to_owned(),
         },
+        unlimited(),
         passphrase,
     )
     .expect_err("USDT with explicit issuer must be refused");
@@ -767,16 +793,24 @@ fn bare_unknown_code_refusal() {
     let passphrase = TESTNET_PASSPHRASE;
 
     // case 1: completely unknown bare code FOO.
-    let err = resolve_denomination(DenominationInput::BareCode("FOO".to_owned()), passphrase)
-        .expect_err("bare unknown code FOO must be refused");
+    let err = resolve_denomination(
+        DenominationInput::BareCode("FOO".to_owned()),
+        unlimited(),
+        passphrase,
+    )
+    .expect_err("bare unknown code FOO must be refused");
     assert!(
         matches!(err, ResolveError::UnpinnedBareCode { .. }),
         "expected UnpinnedBareCode for FOO, got: {err:?}"
     );
 
     // EURAU bare code: not pinnable (its live on-chain assets are lookalikes); refused as UnpinnedBareCode.
-    let err = resolve_denomination(DenominationInput::BareCode("EURAU".to_owned()), passphrase)
-        .expect_err("bare EURAU (no pin row) must be refused");
+    let err = resolve_denomination(
+        DenominationInput::BareCode("EURAU".to_owned()),
+        unlimited(),
+        passphrase,
+    )
+    .expect_err("bare EURAU (no pin row) must be refused");
     assert!(
         matches!(err, ResolveError::UnpinnedBareCode { .. }),
         "expected UnpinnedBareCode for EURAU, got: {err:?}"

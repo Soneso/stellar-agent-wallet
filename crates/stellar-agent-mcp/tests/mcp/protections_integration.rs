@@ -1,6 +1,4 @@
-//! A protected testnet profile refuses every MCP tool that is not read-only
-//! with `profile.protected_writes_unavailable`, before any signer read or RPC
-//! request, while keeping read-only tools and resources usable.
+//! Protected testnet reads, unsupported writes and halt precedence.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rmcp::ServiceExt as _;
 use serde_json::{Value, json};
 use serial_test::serial;
-use stellar_agent_core::policy::ToolValueKind;
 use stellar_agent_core::policy::v1::PolicyStateStore;
+use stellar_agent_core::policy::{NoopPolicyEngine, PolicyEngine};
 use stellar_agent_core::profile::halt::{self, HaltMarker};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::protections::{
@@ -168,9 +166,16 @@ async fn rule_read_router_source_cases(rpc: Option<&wiremock::MockServer>) {
     assert_eq!(control["result"]["isError"], false, "{control}");
     let gate_reads = hydration.load(Ordering::SeqCst);
     assert!(gate_reads > 0, "successful dispatch reads the window key");
+    let rule_args = |tool: &str| {
+        let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"});
+        if tool == "stellar_rules_get" {
+            args["rule_id"] = json!(0);
+        }
+        args
+    };
     for tool in ["stellar_rules_list", "stellar_rules_get"] {
         for source in [None, Some(json!("distinctive-invalid-source"))] {
-            let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+            let mut args = rule_args(tool);
             if let Some(source) = source {
                 args["source_account"] = source;
             }
@@ -206,7 +211,7 @@ async fn rule_read_router_source_cases(rpc: Option<&wiremock::MockServer>) {
                 Some(json!({})),
                 Some(json!("distinctive-invalid-source")),
             ] {
-                let mut args = json!({"chain_id": "stellar:testnet", "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", "rule_id": 0});
+                let mut args = rule_args(tool);
                 if let Some(source) = &source {
                     args["source_account"] = source.clone();
                 }
@@ -351,20 +356,6 @@ fn envelope_code(response: &Value) -> Option<String> {
     envelope["error"]["code"].as_str().map(str::to_owned)
 }
 
-fn tools_a_halt_refuses(server: &WalletServer) -> Vec<String> {
-    let mut tools: Vec<String> = WalletServer::router_tool_names()
-        .into_iter()
-        .filter(|name| {
-            let descriptor = server
-                .tool_registry_descriptor(name)
-                .unwrap_or_else(|| panic!("{name}: every routed tool has a descriptor"));
-            !(descriptor.read_only_hint && descriptor.value_kind == ToolValueKind::ReadOnly)
-        })
-        .collect();
-    tools.sort();
-    tools
-}
-
 struct Fixture {
     _home: StellarAgentHomeGuard,
     root: stellar_agent_test_support::sandbox::StateSandbox,
@@ -438,7 +429,7 @@ impl Fixture {
         self.server_with(MockPolicyEngine::deny_no_matching_rule())
     }
 
-    fn server_with(&self, engine: MockPolicyEngine) -> WalletServer {
+    fn server_with(&self, engine: impl PolicyEngine + 'static) -> WalletServer {
         let mut server = WalletServer::new(self.profile.clone()).unwrap();
         assert_eq!(server.profile_name_for_approval(), PROFILE);
         server.set_policy_engine_for_test(Arc::new(engine));
@@ -451,77 +442,6 @@ impl Fixture {
 
     async fn rpc_requests(&self) -> usize {
         self.rpc.received_requests().await.unwrap().len()
-    }
-}
-
-#[tokio::test]
-#[serial]
-async fn every_tool_that_is_not_read_only_refuses_on_a_protected_testnet_profile_without_signer_or_rpc()
- {
-    let fixture = Fixture::new(true).await;
-    let server = fixture.server();
-    let tools = tools_a_halt_refuses(&server);
-    let mut client = Client::connect(server).await;
-
-    for tool in &tools {
-        let response = client.call(tool, json!({})).await;
-        assert_eq!(
-            envelope_code(&response).as_deref(),
-            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-            "{tool}: {response}"
-        );
-    }
-
-    for action in [
-        "stellar_pay_commit",
-        "stellar_rule_create_commit",
-        "stellar_pay",
-    ] {
-        let response = client
-            .call(
-                "stellar_toolset_invoke",
-                json!({ "toolset": "any-toolset", "action": action, "args": {} }),
-            )
-            .await;
-        assert_eq!(
-            envelope_code(&response).as_deref(),
-            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-            "toolset action {action}: {response}"
-        );
-    }
-
-    assert_eq!(fixture.signer_reads(), 0, "a latched call reads no signer");
-    assert_eq!(
-        fixture.rpc_requests().await,
-        0,
-        "a latched call sends no request"
-    );
-}
-
-#[tokio::test]
-#[serial]
-async fn shared_submission_does_not_activate_protected_testnet_public_commits() {
-    for stored in [true, false] {
-        let fixture = Fixture::new(stored).await;
-        let mut client = Client::connect(fixture.server()).await;
-        for tool in [
-            "stellar_pay_commit",
-            "stellar_claim_commit",
-            "stellar_create_account_commit",
-            "stellar_trustline_commit",
-            "stellar_sep43_sign_and_submit_transaction",
-        ] {
-            let response = client
-                .call(tool, json!({"chain_id":"stellar:testnet"}))
-                .await;
-            assert_eq!(
-                envelope_code(&response).as_deref(),
-                Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-                "{tool}, stored={stored}: {response}"
-            );
-        }
-        assert_eq!(fixture.signer_reads(), 0);
-        assert_eq!(fixture.rpc_requests().await, 0);
     }
 }
 
@@ -552,7 +472,25 @@ async fn read_only_tools_answer_on_a_protected_testnet_profile() {
     assert_ne!(
         envelope_code(&response).as_deref(),
         Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-        "a read-only toolset action is not latched: {response}"
+        "a read-only toolset action reaches dispatch: {response}"
+    );
+
+    // The dispatcher is destructive, so the Noop engine refuses the same action.
+    let mut noop = Client::connect(fixture.server_with(NoopPolicyEngine)).await;
+    let response = noop
+        .call(
+            "stellar_toolset_invoke",
+            json!({ "toolset": "absent-toolset", "action": "stellar_balances", "args": {} }),
+        )
+        .await;
+    assert_eq!(
+        envelope_code(&response).as_deref(),
+        Some("policy.engine_required"),
+        "{response}"
+    );
+    assert!(
+        response.to_string().contains("on a protected profile"),
+        "{response}"
     );
 
     let response = client
@@ -574,7 +512,7 @@ async fn read_only_tools_answer_on_a_protected_testnet_profile() {
 
 #[tokio::test]
 #[serial]
-async fn the_loaded_profile_keeps_the_latch_when_no_file_is_stored() {
+async fn the_loaded_profile_refuses_message_signing_without_a_file() {
     let fixture = Fixture::new(false).await;
     assert!(
         !fixture

@@ -39,9 +39,10 @@ pub(crate) fn tx_payload(tag: u8) -> TxSigningPayload {
         .expect("a testnet V1 payload builds")
 }
 
-/// A testnet envelope type 9 authorization preimage under nonce `tag`.
+/// A testnet envelope type 10 authorization preimage under nonce `tag`.
 fn preimage(tag: u8) -> HashIdPreimage {
     soroban_authorization_preimage(
+        &ScAddress::Contract(ContractId(Hash([0xc4; 32]))),
         network_id_of(TESTNET_PASSPHRASE),
         i64::from(tag),
         1_000,

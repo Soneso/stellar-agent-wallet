@@ -6,16 +6,15 @@
 //!
 //! # Three failure modes
 //!
-//! a. **Absent attestation.** `stellar_pay_commit` is called with a
-//!    `Decision::RequireApproval` engine result, but `approval_nonce` and
-//!    `approval_attestation` are both `None`.
+//! a. **Absent nonce.** `stellar_pay_commit` is called with a
+//!    `Decision::RequireApproval` engine result, but `approval_nonce` is
+//!    `None`.
 //!
-//! b. **Forged attestation HMAC.** Same setup, but `approval_attestation`
-//!    is `Some("forged-bytes")` — non-empty, with a nonce id that is NOT in
-//!    the approval store (so the gate fails at "entry not found").
+//! b. **Unknown nonce.** Same setup, with a nonce that is not in the approval
+//!    store, so the gate fails at "entry not found".
 //!
-//! c. **Expired approval entry.** A real approval entry exists in the store
-//!    with `expires_at_unix_ms = 1` (epoch + 1ms, always in the past).
+//! c. **Expired approval entry.** The store holds the entry `stellar_pay`
+//!    stages for this payment, past its lifetime.
 //!
 //! # Byte-identity assertion
 //!
@@ -93,8 +92,8 @@ const POLICY_APPROVAL_REQUIRED_CODE: &str = "policy.approval_required";
 ///
 /// Using `assert_eq!` against this constant (rather than `assert!(contains(...))`)
 /// pins the exact wire body and catches any drift in the message text.
-const POLICY_APPROVAL_REQUIRED_MSG: &str = "approval attestation absent, invalid, or expired; \
-     run `stellar-agent approve --id <nonce> --profile acct` then re-submit with attestation";
+const POLICY_APPROVAL_REQUIRED_MSG: &str = "This action needs a recorded, valid and unexpired approval; \
+     the owner runs `stellar-agent approve --id <APPROVAL_ID> --profile acct`, then repeat the call with approval_nonce";
 
 fn capture_subscriber(writer: CaptureWriter) -> impl tracing::Subscriber + Send + Sync {
     tracing_subscriber::fmt()
@@ -329,6 +328,34 @@ async fn build_scaffold(
     (server, envelope_xdr, nonce_b64, expiry_ms)
 }
 
+/// Stages the approval of `envelope_xdr` in the store of profile "acct" under
+/// `approval_dir`, as `stellar_pay` does, created at `created_at_ms` with the
+/// default lifetime. The store lock is free again on return.
+fn stage_payment_approval(
+    approval_dir: &std::path::Path,
+    envelope_xdr: &str,
+    created_at_ms: u64,
+) -> PendingApproval {
+    let entry = PendingApproval::new_payment_pending_until(
+        envelope_xdr.to_owned(),
+        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid"),
+        created_at_ms,
+        created_at_ms + DEFAULT_TTL_MS,
+        created_at_ms,
+        None,
+    )
+    .expect("new_payment_pending_until");
+    let mut store = PendingApprovalStore::open(approval_dir.join("acct.toml")).expect("open store");
+    store
+        .insert(entry.clone(), created_at_ms)
+        .expect("insert entry");
+    entry
+}
+
+fn now_ms() -> u64 {
+    stellar_agent_core::timefmt::now_unix_ms().expect("now")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Property 4 — byte-identity assertion across all three failure modes
 // ─────────────────────────────────────────────────────────────────────────────
@@ -372,7 +399,7 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
         mock_server
     };
 
-    // ── Case a: absent attestation ───────────────────────────────────────────
+    // ── Case a: absent nonce ───────────────────────────────────────────
     let temp_a = TempDir::new().expect("TempDir::new for case a");
     let mock_a = fresh_rpc_mock().await;
     // Explicitly set Noop so WalletServer::new succeeds without a policy file
@@ -401,14 +428,13 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
             envelope_xdr: Some(envelope_a),
             // Both absent.
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
-        .expect("case a: absent attestation must return Ok(is_error) envelope");
+        .expect("case a: an absent nonce must return Ok(is_error) envelope");
     let (code_a, message_a, _text_a) = crate::common::assert_business_envelope(&result_a);
 
-    // ── Case b: forged attestation (nonce not in store) ──────────────────────
+    // ── Case b: a nonce that is not in the store ──────────────────────
     let temp_b = TempDir::new().expect("TempDir::new for case b");
     let mock_b = fresh_rpc_mock().await;
     // Explicitly set Noop so WalletServer::new succeeds without a policy file.
@@ -436,13 +462,10 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
             envelope_xdr: Some(envelope_b),
             // Present but not in the store → entry-not-found → approval_required.
             approval_nonce: Some("some-nonce-not-in-store-b4se6".to_owned()),
-            approval_attestation: Some(
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xFFu8; 32]),
-            ),
             business_id: None,
         })
         .await
-        .expect("case b: forged attestation must return Ok(is_error) envelope");
+        .expect("case b: an unknown nonce must return Ok(is_error) envelope");
     let (code_b, message_b, _text_b) = crate::common::assert_business_envelope(&result_b);
 
     // ── Case c: expired approval entry ───────────────────────────────────────
@@ -456,40 +479,9 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
     let (server_c, envelope_c, nonce_c, expiry_c) =
         build_scaffold(profile_c.clone(), temp_c.path().to_path_buf()).await;
 
-    // Insert an expired PendingApproval entry into the temp store.
-    // TTL = 0 → expires_at = created_at → immediately expired.
-    let approval_nonce_id: String;
-    {
-        // profile_name_for_approval() strips "stellar-agent-owner-" from the service.
-        // builder_testnet("svc","acct",...) → policy_owner_key_id = "stellar-agent-owner-acct"
-        // → profile_name = "acct"
-        let profile_name = "acct";
-        let store_path = temp_c.path().join(format!("{profile_name}.toml"));
-        let uid = stellar_agent_core::approval::user_id::process_uid_for_attestation()
-            .expect("process uid");
-        let entry = PendingApproval::new_payment_pending(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_c.as_bytes()),
-            envelope_c.as_bytes(),
-            DEST.to_owned(),
-            100_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            101,
-            uid,
-            0, // TTL = 0 ms → immediately expired
-        )
-        .expect("new_payment_pending");
-        approval_nonce_id = entry.approval_nonce.clone();
-
-        let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert expired entry");
-        // Store dropped here: file lock released so server can open the same file.
-    }
-
-    // Provide a plausible attestation blob (32 bytes); expiry fires before HMAC.
-    let fake_attestation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xABu8; 32]);
+    let approval_nonce_id =
+        stage_payment_approval(temp_c.path(), &envelope_c, now_ms() - DEFAULT_TTL_MS)
+            .approval_nonce;
 
     let result_c = server_c
         .call_stellar_pay_commit(StellarPayCommitArgs {
@@ -508,7 +500,6 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
             envelope_xdr: Some(envelope_c),
             // Reference the expired entry.
             approval_nonce: Some(approval_nonce_id),
-            approval_attestation: Some(fake_attestation),
             business_id: None,
         })
         .await
@@ -520,7 +511,7 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
     // ── Byte-identity assertion ───────────────────────────────────────────────
     for (label, code, message) in [
         ("a (absent)", &code_a, &message_a),
-        ("b (forged)", &code_b, &message_b),
+        ("b (unknown)", &code_b, &message_b),
         ("c (expired)", &code_c, &message_c),
     ] {
         assert_eq!(
@@ -561,7 +552,7 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
 
     assert_eq!(
         pair_a, pair_b,
-        "Property 4: case a (absent) and case b (forged) (code, message) pairs must be \
+        "Property 4: case a (absent) and case b (unknown) (code, message) pairs must be \
          byte-identical.\n  a: {pair_a:?}\n  b: {pair_b:?}"
     );
     assert_eq!(
@@ -571,12 +562,12 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
     );
 }
 
-/// **Property 4a** — Absent attestation → `policy.approval_required`.
+/// **Property 4a**: an absent nonce gives `policy.approval_required`.
 ///
 /// Verifies case a in isolation so failures are easy to diagnose.
 #[tokio::test]
 #[serial]
-async fn property4a_absent_attestation_returns_approval_required() {
+async fn property4a_absent_nonce_returns_approval_required() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -627,35 +618,34 @@ async fn property4a_absent_attestation_returns_approval_required() {
             expires_at_unix_ms: Some(expiry_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         }),
     )
     .await
-    .expect("absent attestation must return Ok(is_error) envelope");
+    .expect("an absent nonce must return Ok(is_error) envelope");
     let (code, message, _text) = crate::common::assert_business_envelope(&result);
 
     assert_eq!(
         code, POLICY_APPROVAL_REQUIRED_CODE,
-        "Property 4a: absent attestation must produce canonical wire code; got: {code}"
+        "Property 4a: an absent nonce must produce canonical wire code; got: {code}"
     );
     assert_eq!(
         message, POLICY_APPROVAL_REQUIRED_MSG,
-        "Property 4a: absent attestation must produce canonical wire message; got: {message}"
+        "Property 4a: an absent nonce must produce canonical wire message; got: {message}"
     );
     let captured = logs.captured_str();
     assert!(
-        captured.contains("approval_nonce or approval_attestation absent"),
-        "Property 4a: expected absent-attestation forensic log, got: {captured}"
+        captured.contains("approval_nonce absent"),
+        "Property 4a: expected absent-nonce forensic log, got: {captured}"
     );
 }
 
-/// **Property 4b** — Forged attestation (nonce not in store) → `policy.approval_required`.
+/// **Property 4b**: a nonce that is not in the store gives `policy.approval_required`.
 ///
 /// Verifies case b in isolation.
 #[tokio::test]
 #[serial]
-async fn property4b_forged_attestation_returns_approval_required() {
+async fn property4b_unknown_nonce_returns_approval_required() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -707,23 +697,20 @@ async fn property4b_forged_attestation_returns_approval_required() {
             envelope_xdr: Some(envelope_xdr),
             // Nonce ID not in store → entry-not-found → approval_required.
             approval_nonce: Some("some-nonce-not-in-store-b4se6".to_owned()),
-            approval_attestation: Some(
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xFFu8; 32]),
-            ),
             business_id: None,
         }),
     )
     .await
-    .expect("forged attestation must return Ok(is_error) envelope");
+    .expect("an unknown nonce must return Ok(is_error) envelope");
     let (code, message, _text) = crate::common::assert_business_envelope(&result);
 
     assert_eq!(
         code, POLICY_APPROVAL_REQUIRED_CODE,
-        "Property 4b: forged attestation must produce canonical wire code; got: {code}"
+        "Property 4b: an unknown nonce must produce canonical wire code; got: {code}"
     );
     assert_eq!(
         message, POLICY_APPROVAL_REQUIRED_MSG,
-        "Property 4b: forged attestation must produce canonical wire message; got: {message}"
+        "Property 4b: an unknown nonce must produce canonical wire message; got: {message}"
     );
     let captured = logs.captured_str();
     assert!(
@@ -732,7 +719,7 @@ async fn property4b_forged_attestation_returns_approval_required() {
     );
 }
 
-/// **Property 4c** — Expired approval entry → `policy.approval_required`.
+/// **Property 4c**: an expired approval entry gives `policy.approval_required`.
 ///
 /// Verifies case c in isolation.
 #[tokio::test]
@@ -769,34 +756,9 @@ async fn property4c_expired_approval_entry_returns_approval_required() {
     let (server, envelope_xdr, nonce_b64, expiry_ms) =
         build_scaffold(profile.clone(), temp.path().to_path_buf()).await;
 
-    // Insert an expired entry into the approval store (inside the temp dir).
-    let approval_nonce_id: String;
-    {
-        let profile_name = "acct"; // derived from builder_testnet("svc","acct",...)
-        let store_path = temp.path().join(format!("{profile_name}.toml"));
-        let uid = stellar_agent_core::approval::user_id::process_uid_for_attestation()
-            .expect("process uid");
-        let entry = PendingApproval::new_payment_pending(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-            envelope_xdr.as_bytes(),
-            DEST.to_owned(),
-            100_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            101,
-            uid,
-            0, // TTL = 0 → immediately expired
-        )
-        .expect("new_payment_pending");
-        approval_nonce_id = entry.approval_nonce.clone();
-        let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert expired entry");
-        // Lock released here on drop.
-    }
-
-    let fake_attestation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xABu8; 32]);
+    let approval_nonce_id =
+        stage_payment_approval(temp.path(), &envelope_xdr, now_ms() - DEFAULT_TTL_MS)
+            .approval_nonce;
 
     let logs = CaptureWriter::new();
     let subscriber = capture_subscriber(logs.clone());
@@ -817,7 +779,6 @@ async fn property4c_expired_approval_entry_returns_approval_required() {
             expires_at_unix_ms: Some(expiry_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce_id),
-            approval_attestation: Some(fake_attestation),
             business_id: None,
         }),
     )
@@ -845,7 +806,7 @@ async fn property4c_expired_approval_entry_returns_approval_required() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A valid attestation from `stellar-agent approve --id <nonce> --profile <name>`
-/// passes the gate when presented as `approval_attestation`.
+/// passes the gate for a call that sends its nonce.
 ///
 /// The three failure-mode tests above pin the rejection envelope; none exercises
 /// the gate's accept path. This seeds the attestation key, inserts a live
@@ -899,23 +860,7 @@ async fn valid_attestation_passes_gate() {
     let (server, envelope_xdr, nonce_b64, expiry_ms) =
         build_scaffold(profile, temp.path().to_path_buf()).await;
 
-    // Insert a live (non-expired) PaymentSimulated entry mirroring what the
-    // `stellar_pay` simulate step persists.
-    let uid =
-        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid");
-    let entry = PendingApproval::new_payment_pending(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-        envelope_xdr.as_bytes(),
-        DEST.to_owned(),
-        100_000_000,
-        "XLM".to_owned(),
-        None,
-        100,
-        101,
-        uid.clone(),
-        DEFAULT_TTL_MS,
-    )
-    .expect("new_payment_pending");
+    let entry = stage_payment_approval(temp.path(), &envelope_xdr, now_ms());
     let approval_nonce_id = entry.approval_nonce.clone();
 
     // Compute the VALID attestation blob exactly as `stellar-agent approve`
@@ -927,18 +872,15 @@ async fn valid_attestation_passes_gate() {
         &stellar_agent_core::approval::AttestationBinding::new("acct", "stellar:testnet"),
         &approval_nonce_id,
         &sha,
-        &uid,
+        &entry.process_uid,
         &entry.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
-    let blob_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
     {
         // `stellar-agent approve` records the blob with its approver; the
         // commit gate verifies against that record.
         let store_path = temp.path().join("acct.toml");
         let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert live entry");
         store
             .record_attestation(
                 &approval_nonce_id,
@@ -965,7 +907,6 @@ async fn valid_attestation_passes_gate() {
             expires_at_unix_ms: Some(expiry_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce_id),
-            approval_attestation: Some(blob_b64),
             business_id: None,
         })
         .await;
@@ -1032,28 +973,14 @@ async fn an_attestation_under_the_owner_public_key_returns_the_uniform_error() {
         .set_password(&older_form)
         .expect("set_password");
 
-    let uid =
-        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid");
-    let entry = PendingApproval::new_payment_pending(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-        envelope_xdr.as_bytes(),
-        DEST.to_owned(),
-        100_000_000,
-        "XLM".to_owned(),
-        None,
-        100,
-        101,
-        uid.clone(),
-        DEFAULT_TTL_MS,
-    )
-    .expect("new_payment_pending");
+    let entry = stage_payment_approval(temp.path(), &envelope_xdr, now_ms());
     let approval_nonce_id = entry.approval_nonce.clone();
     let blob = stellar_agent_core::approval::compute_attestation_v4(
         &owner_key,
         &stellar_agent_core::approval::AttestationBinding::new("acct", "stellar:testnet"),
         &approval_nonce_id,
         &stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes()),
-        &uid,
+        &entry.process_uid,
         &entry.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
@@ -1062,8 +989,6 @@ async fn an_attestation_under_the_owner_public_key_returns_the_uniform_error() {
         // writes, so the refusal comes from the key check alone.
         let mut store =
             PendingApprovalStore::open(temp.path().join("acct.toml")).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert live entry");
         store
             .record_attestation(
                 &approval_nonce_id,
@@ -1092,9 +1017,6 @@ async fn an_attestation_under_the_owner_public_key_returns_the_uniform_error() {
             expires_at_unix_ms: Some(expiry_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce_id),
-            approval_attestation: Some(
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob),
-            ),
             business_id: None,
         }),
     )

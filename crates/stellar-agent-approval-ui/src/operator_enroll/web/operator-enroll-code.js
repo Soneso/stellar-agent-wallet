@@ -1,18 +1,11 @@
-// Stellar Agent Wallet: enrollment code form at a signed approval origin.
+// The enrollment code form of a signed-origin ceremony, shown before a session
+// exists.
 //
-// Same-origin, no build step, no external dependency. Served without a
-// session by a signed-origin enrollment listener only, at
-// GET /static/operator-enroll-code.js, for the form GET /enroll renders
-// before a session exists.
-//
-// The operator types the eight-digit code the terminal shows. The script
-// posts {code} to POST /enroll/code with fetch, since the page CSP sets
-// form-action 'none'. A match answers with the session cookie and the proof
-// page of the session bootstrap. The script reads that page's JSON island as
-// text and never executes the fetched HTML. It admits only the mainnet
-// approval enrollment proof key and the /enroll landing. It stores the proof
-// in this tab's sessionStorage and navigates to /enroll, where the session
-// renders the registration page.
+// The script posts the code with fetch, because the CSP sets form-action
+// 'none'. A match answers with the session cookie and the session bootstrap
+// page. The script reads the JSON island of that page as text and never
+// executes its HTML. It accepts only the proof key and the landing path of this
+// ceremony.
 
 (function () {
   "use strict";

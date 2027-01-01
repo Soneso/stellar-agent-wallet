@@ -1,50 +1,30 @@
 //! Non-renewing total budget criterion.
 //!
-//! [`TotalBudgetCriterion`] bounds the debits of one asset over the whole life
-//! of a signed policy:
-//!
 //! ```toml
 //! { kind = "total_budget", asset = "native", max_stroops = "200000000" }
 //! ```
 //!
-//! The allocation never renews with time. Its epoch is the digest of the
-//! signed policy ([`EvalContext::policy_digest`]): entries count against the
-//! policy that sized them, regardless of their age, and a policy with a
-//! different signed digest starts another allocation at zero. Every spelling
-//! of one asset on the profile's network keys one allocation
-//! ([`total_budget_identity`]). The criterion is accepted in version 2
-//! documents and on `allow` rules only.
-//!
-//! An engine built outside the verified loader carries an all-zero digest.
-//! Every evaluation, sizing, and recording under a rule with this criterion
-//! then fails with [`PolicyError::CriterionEvaluationFailed`], so no
-//! allocation accrues under an unidentified epoch.
+//! The policy loader accepts this criterion in version 2 documents and on
+//! `allow` rules only.
 
 use crate::policy::v1::EvalContext;
-use crate::policy::v1::asset_equivalence::{assets_equivalent, total_budget_identity};
+use crate::policy::v1::asset_equivalence::total_budget_identity;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_tx_cap::{AssetDebitSum, checked_asset_debit_sum};
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
-use crate::policy::v1::value::{ValueClass, asset_normalise};
 use crate::policy::{DenyReason, PolicyError};
 
 /// The scope specificity of every total-budget bucket.
 pub const TOTAL_BUDGET_SCOPE_SPECIFICITY: u8 = 1;
 
-/// Refuses a call that would exceed the policy's total allocation of an asset.
+/// Refuses a call that would exceed the policy's total allocation of one asset.
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-/// use stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion;
-///
-/// let criterion = TotalBudgetCriterion::new("native".into(), 200_000_000);
-/// assert_eq!(criterion.kind(), "total_budget");
-/// assert_eq!(criterion.max_stroops(), 200_000_000);
-/// ```
+/// The allocation never renews with time. It belongs to one signed policy body,
+/// named by its digest ([`EvalContext::policy_digest`]). A re-signed policy
+/// with another body starts at zero, and a new sequence number alone is another
+/// body.
 #[derive(Debug, Clone)]
 pub struct TotalBudgetCriterion {
     asset: String,
@@ -70,9 +50,9 @@ impl TotalBudgetCriterion {
         self.max_stroops
     }
 
-    /// The bucket of this asset's allocation on the network of `ctx`. Every
-    /// spelling of one asset names the same bucket. Its window is zero: the
-    /// bucket never ages out.
+    /// The bucket of the asset's allocation on the network of `ctx`. Every
+    /// spelling of one asset names the same bucket. Its window is zero because
+    /// the bucket never ages out.
     fn state_key(&self, ctx: &EvalContext<'_>) -> StateKey {
         StateKey::new(
             ctx.profile_name,
@@ -93,7 +73,8 @@ impl TotalBudgetCriterion {
     }
 }
 
-/// Returns the policy digest of `ctx`, refusing an all-zero digest.
+/// An engine built outside the verified loader has an all-zero digest. It is
+/// refused, so no use accrues under an unidentified policy.
 fn epoch(ctx: &EvalContext<'_>) -> Result<[u8; 32], PolicyError> {
     if ctx.policy_digest == [0; 32] {
         return Err(PolicyError::CriterionEvaluationFailed {
@@ -113,6 +94,7 @@ impl Criterion for TotalBudgetCriterion {
             BucketKind::Total,
             &self.asset,
             self.max_stroops,
+            None,
             &StateKey::new(
                 "",
                 TOTAL_BUDGET_SCOPE_SPECIFICITY,
@@ -130,16 +112,17 @@ impl Criterion for TotalBudgetCriterion {
         true
     }
 
-    /// Refuses with [`DenyReason::TotalBudgetExhausted`] when the call's debit
-    /// in the configured asset, added to the allocation already used in this
-    /// policy's epoch and to the earlier inners of a bundle, exceeds
-    /// `max_stroops`. Equality passes.
+    /// Adds the debit in the asset to the use recorded for this policy and to
+    /// the earlier inners of a bundle. Equality with `max_stroops` passes; a
+    /// larger sum returns [`DenyReason::TotalBudgetExhausted`].
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] for an all-zero
-    /// policy digest, whatever the call, an unresolvable debit, a
-    /// state-store failure other than an overflowing amount sum.
+    /// policy digest, even when the call debits nothing. Also returns it for an
+    /// unresolvable debit and for a state-store failure other than an
+    /// overflowing amount. Returns [`PolicyError::AccountingInvalid`] for a
+    /// negative matching debit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let epoch = epoch(ctx)?;
         let exhausted = || DenyReason::TotalBudgetExhausted {
@@ -150,7 +133,7 @@ impl Criterion for TotalBudgetCriterion {
         let attempted = match checked_asset_debit_sum(ctx, &self.asset, self.kind(), &exhausted())?
         {
             AssetDebitSum::NotApplicable => return Ok(None),
-            // An overflowing attempt still reports the allocation left by existing use.
+            // An overflowing attempt still reports the allocation that is left.
             AssetDebitSum::Deny(DenyReason::TotalBudgetExhausted { .. }) => None,
             AssetDebitSum::Deny(reason) => return Ok(Some(reason)),
             AssetDebitSum::Amount(sum) => Some(sum),
@@ -186,34 +169,26 @@ impl Criterion for TotalBudgetCriterion {
         Ok(None)
     }
 
-    /// Accumulates an inner transfer in the configured asset into the bundle
-    /// overlay, under the key the evaluation reads.
+    /// Adds an inner transfer in the asset to the running total.
     fn accumulate_overlay(
         &self,
         ctx: &EvalContext<'_>,
         inner: &InnerOpDescriptor,
         overlay: &mut BundleStateOverlay,
     ) {
-        let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
-            return;
-        };
-        if !assets_equivalent(
-            &asset_normalise(asset),
-            &asset_normalise(&self.asset),
-            &ctx.profile.network_passphrase,
-        ) {
-            return;
+        if let Some(amount) = super::matching_inner_transfer_amount(ctx, inner, &self.asset) {
+            overlay.accumulate(self.state_key(ctx), amount);
         }
-        overlay.accumulate(self.state_key(ctx), *amount);
     }
 
-    /// Records the confirmed debit against this policy's epoch.
+    /// Records the debit against this policy's digest, dated at `ctx.now_ms`.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] under an all-zero
-    /// policy digest, whatever the call, or on a state-store failure. The
-    /// debit is dated at the evaluation instant `ctx.now_ms`.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] for an all-zero
+    /// policy digest, even when the call debits nothing, and when the state
+    /// store fails or the debits overflow. Returns
+    /// [`PolicyError::AccountingInvalid`] for a negative matching debit.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let epoch = epoch(ctx)?;
         let now_ms = ctx.now_ms;
@@ -228,45 +203,19 @@ impl Criterion for TotalBudgetCriterion {
         Ok(entry.into_iter().collect())
     }
 
-    /// Sizes the call's debit in the configured asset as an entry whose epoch
-    /// is the policy digest.
+    /// Sizes the debit in the asset as an entry that carries the policy digest.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] under an all-zero
-    /// policy digest, whatever the call, and when the matching legs overflow
-    /// their sum.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] for an all-zero
+    /// policy digest, even when the call debits nothing, and when the debits
+    /// overflow. Returns [`PolicyError::AccountingInvalid`] for a negative
+    /// matching debit.
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
         let epoch = epoch(ctx)?;
-        let ValueClass::Value(effects) = &ctx.value else {
+        let Some(sum) = super::size_matching_debit(ctx, &self.asset, self.kind())? else {
             return Ok(None);
         };
-        let criterion_asset = asset_normalise(&self.asset);
-        let mut matched = false;
-        let mut sum: i128 = 0;
-        for leg in effects.legs() {
-            if !leg.kind.carries_debit() {
-                continue;
-            }
-            let Some(leg_asset) = leg.asset.as_deref() else {
-                continue;
-            };
-            if !assets_equivalent(leg_asset, &criterion_asset, &ctx.profile.network_passphrase) {
-                continue;
-            }
-            let Some(amount) = leg.amount else {
-                continue;
-            };
-            matched = true;
-            sum =
-                sum.checked_add(amount)
-                    .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                        detail: "total_budget: sum overflows".to_owned(),
-                    })?;
-        }
-        if !matched {
-            return Ok(None);
-        }
         Ok(Some(
             WindowEntry::new(self.state_key(ctx), now_ms, sum, self.window_limit())
                 .with_epoch(Some(epoch)),

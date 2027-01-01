@@ -1,0 +1,10 @@
+# Build tools do not ship in the binaries.
+ignore-build-dependencies = true
+# Test dependencies do not ship either.
+ignore-dev-dependencies = true
+# Include platform dependencies for every release.yml target.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# Match the workspace license policy in deny.toml.
+accepted = ["Apache-2.0", "MIT", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Zlib", "ISC", "CDLA-Permissive-2.0", "BSD-2-Clause", "MPL-2.0", "Apache-2.0 WITH LLVM-exception"]
+# Look in the crate root to avoid licenses of nested projects.
+max-depth = 1

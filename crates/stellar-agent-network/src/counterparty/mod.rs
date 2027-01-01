@@ -1,45 +1,29 @@
-//! Counterparty resolution: `stellar.toml` (SEP-1) fetch + cache +
-//! HMAC-protected integrity.
+//! Looks up what a home domain publishes in its `stellar.toml` (SEP-1) and caches it.
 //!
-//! # Module layout
-//!
-//! | Submodule | Responsibility |
-//! |-----------|----------------|
-//! | [`fetch`]  | HTTPS-only `stellar.toml` retrieval with 5 s timeout, 64 KiB cap, redirect rejection |
-//! | [`parser`] | `toml_edit`-based extraction of SEP-1 fields into [`parser::MinimalSep1`] |
-//! | [`cache`]  | HMAC-protected per-profile cache; [`cache::StellarTomlResolver`] implements the trait |
-//! | [`validation`] | Shared lowercase LDH `home_domain` validation |
-//! | `lock`     | OFD-advisory single-writer flock (`std::fs::File::try_lock`) |
-//!
-//! # Threat model boundary
-//!
-//! The cache HMAC defends against post-fetch local cache tampering only.
-//! First-fetch TOFU, TLS-strip-at-refresh, and CT pinning are out of scope
-//! for this module.
-//!
-//! # CounterpartyCacheSnapshot
-//!
-//! Use [`CounterpartyCacheSnapshot`] for synchronous policy queries over a frozen view.
+//! The cache is authenticated with a key from the keyring, which detects a change to
+//! a file after the fetch. It does not detect a wrong first fetch: that rests on TLS
+//! alone, without certificate pinning.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::profile::{
+    name::derive_profile_name_from_owner_key,
+    owner_key::OwnerKeyContext,
+    schema::{Profile, default_counterparty_cache_dir},
+};
 use thiserror::Error;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Submodules
-// ─────────────────────────────────────────────────────────────────────────────
+use self::cache::COUNTERPARTY_KEY_FIELD;
+use crate::redact::quote_server_text;
 
 pub mod cache;
 pub mod fetch;
 pub mod parser;
 pub mod validation;
 
-// `lock` is public under `test` or `test-helpers` so integration tests can
-// call `CacheLock::acquire` to simulate the WriterLocked race scenario.
-// Production callers outside this crate do not access `lock` directly;
-// the public API is `StellarTomlResolver`, which acquires the lock internally.
-// Test-only public items are feature-gated to avoid exposing internals in
-// production builds.
+// Public for tests only: integration tests hold the lock to provoke `WriterLocked`.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod lock;
 #[cfg(not(any(test, feature = "test-helpers")))]
@@ -49,193 +33,178 @@ pub use cache::StellarTomlResolver;
 pub use parser::{MinimalCurrency, MinimalSep1, parse_minimal_sep1};
 pub use validation::is_valid_ldh_home_domain;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyKindParseError: structured parser failures for kind fields
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured failures for counterparty kind-field parsing.
+/// Why a counterparty kind field could not be read.
 ///
-/// Callers can match these variants directly instead of inspecting
-/// free-form parser detail strings.
-/// No variant stores a rejected value read from the stellar.toml document.
+/// The only text of the untrusted `stellar.toml` in a variant is a `kind` that is known.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CounterpartyKindParseError {
-    /// The TOML kind field contains an unrecognized discriminator string.
+    /// The kind is not a known one.
     #[error("unknown counterparty kind")]
     UnknownKind,
 
-    /// A recognized kind omits a field required to interpret that kind.
+    /// The kind needs a field that is absent.
     #[error("missing required field for kind '{kind}': {field}")]
     MissingField {
-        /// Recognized kind whose required field is absent.
+        /// The kind that needs the field.
         kind: String,
-        /// Missing TOML field name.
+        /// Name of the absent field.
         field: String,
     },
 
-    /// A kind-related TOML field is present but has an invalid value.
+    /// A field is present but has an invalid value.
     #[error("invalid value for {field}")]
     InvalidValue {
-        /// TOML field name.
+        /// Name of the field.
         field: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyError: typed resolver errors
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed errors returned by the counterparty resolver and cache substrate.
-///
-/// Each variant maps to a wire-stable JSON-RPC error code so that an agent
-/// observer can react deterministically.  The wire codes are:
-///
-/// | Variant | Wire code |
-/// |---|---|
-/// | [`CounterpartyError::WriterLocked`] | `counterparty.writer_locked` |
-/// | [`CounterpartyError::CacheInvalid`] | `counterparty.cache_invalid` |
-/// | [`CounterpartyError::HmacMismatch`] | `counterparty.hmac_mismatch` |
-/// | [`CounterpartyError::FetchFailed`] | `counterparty.fetch_failed` |
-/// | [`CounterpartyError::TomlInvalid`] | `counterparty.toml_invalid` |
-/// | [`CounterpartyError::KindParseError`] | `counterparty.kind_parse.unknown`, `counterparty.kind_parse.missing_field`, or `counterparty.kind_parse.invalid_value` |
-/// | [`CounterpartyError::HomeDomainInvalid`] | `counterparty.home_domain_invalid` |
-/// | [`CounterpartyError::KeyringUnavailable`] | `counterparty.keyring_unavailable` |
-/// | [`CounterpartyError::KeyMatchesOwnerPublicKey`] | `validation.key_matches_owner_public_key` |
-/// | [`CounterpartyError::InstallationKeyCoordinate`] | `validation.installation_key_coordinate` |
-/// | [`CounterpartyError::Io`] | `counterparty.io` |
+/// Why a lookup or an access to the counterparty cache failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CounterpartyError {
-    /// The cache lock is held, or its file contains unexpected content.
+    /// A refresh or a key rotation holds the cache lock, or the lock file is not empty.
     #[error("counterparty cache writer is locked by another process")]
     WriterLocked,
 
-    /// Cache file is structurally invalid (truncated, malformed, or missing
-    /// the expected HMAC prefix).
+    /// The cache file is truncated or malformed.
     #[error("counterparty cache file is invalid: {detail}")]
     CacheInvalid {
-        /// Operator-facing detail. MUST NOT include key material.
+        /// Text for the user. It must not contain key material.
         detail: String,
     },
 
-    /// The cache file's HMAC does not match the recomputed value.
-    /// [`CounterpartyResolver::list_cached`] skips the file and leaves it on
-    /// disk. See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty)
-    /// for recovery.
+    /// The cache file was changed, or was written under another key.
+    ///
+    /// [`CounterpartyResolver::list_cached`] skips such a file and leaves it on disk.
+    /// The next refresh of the domain replaces it.
     #[error("counterparty cache HMAC mismatch — possible tampering or rotation")]
     HmacMismatch,
 
-    /// HTTPS fetch of `stellar.toml` failed (network error, non-200 status,
-    /// body too large, or refused redirect). `transient` identifies failures
-    /// eligible for the bounded stale-if-error fallback.
+    /// The `stellar.toml` could not be fetched.
     #[error("counterparty stellar.toml fetch failed: {detail}")]
     FetchFailed {
-        /// Operator-facing detail.
+        /// Text for the user.
         detail: String,
-        /// Whether the failure permits the bounded stale-if-error fallback.
+        /// Whether a later attempt can succeed, so that an expired entry may stand in.
         transient: bool,
     },
 
-    /// The body exceeds the parser's size limit, has invalid TOML syntax,
-    /// or fails scalar, URL, public-key or account-member validation.
-    /// See [`parse_minimal_sep1`] for the accepted input and failure contracts.
+    /// The `stellar.toml` is too large, is not valid TOML, or has an invalid field.
+    ///
+    /// [`parse_minimal_sep1`] lists the checks.
     #[error("counterparty stellar.toml parse failed: {detail}")]
     TomlInvalid {
-        /// Operator-facing detail.
+        /// Text for the user.
         detail: String,
     },
 
-    /// A counterparty kind field was present but could not be interpreted.
+    /// A counterparty kind field could not be read.
     #[error(transparent)]
     KindParseError(#[from] CounterpartyKindParseError),
 
-    /// Home-domain string is invalid (not strict ASCII, contains control
-    /// chars, exceeds the SEP-1 length cap, or is not a valid hostname).
-    /// Strict ASCII enforcement defends against IDN homoglyph attacks.
+    /// The home domain is not a lowercase ASCII host name.
+    ///
+    /// Non-ASCII characters are refused, because they can imitate the name of another domain.
+    /// ASCII lookalikes and `xn--` labels pass.
     #[error("counterparty home_domain is invalid: {detail}")]
     HomeDomainInvalid {
-        /// Operator-facing detail.  MUST NOT echo the entire home_domain
-        /// when it could leak sensitive information.
+        /// Text for the user. It must not repeat the whole domain.
         detail: String,
     },
 
-    /// Keyring access for the profile's `counterparty_cache_key_id` entry failed.
+    /// The cache key could not be read, stored, or decoded, or the owner key to compare it
+    /// with could not be read.
     #[error("counterparty keyring entry unavailable: {detail}")]
     KeyringUnavailable {
-        /// Operator-facing detail.
+        /// Text for the user.
         detail: String,
     },
 
-    /// The cache key equals the profile's owner public key, or its
-    /// coordinate sits in the owner key namespace. No cache entry is
-    /// returned or written under it.
+    /// The cache key is the owner's public key, or its coordinate is reserved for owner keys.
+    ///
+    /// Anyone who knows a public key could forge entries under it, so no cache file is read
+    /// or written with it.
     #[error(
-        "the key for `counterparty_cache_key` is an owner public key or sits in the owner key namespace"
+        "the key for `counterparty_cache_key_id` is an owner public key or sits in the owner key namespace"
     )]
     KeyMatchesOwnerPublicKey,
 
-    /// The profile key coordinate names the reserved installation service.
+    /// The cache key coordinate names the service reserved for the installation.
     #[error(
         "`counterparty_cache_key_id` names the reserved service `stellar-agent-toolsets` (validation.installation_key_coordinate)"
     )]
     InstallationKeyCoordinate,
 
-    /// Underlying I/O failure during cache access or lock acquisition and inspection.
+    /// The cache key coordinate names a policy pin.
+    #[error("{}", ValidationError::PolicyPinCoordinate { field: COUNTERPARTY_KEY_FIELD })]
+    PolicyPinCoordinate,
+
+    /// A file of the cache could not be read or written, or the lock could not be taken.
     #[error("counterparty cache I/O failed: {kind}")]
     Io {
-        /// `io::ErrorKind` rendered at construction.  The full path is
-        /// deliberately omitted to avoid leaking the cache-dir layout.
+        /// Kind of the failure. The path is left out so that the message does not
+        /// show the directory layout.
         kind: std::io::ErrorKind,
     },
+
+    /// A failure inside the wallet, such as a key read that did not finish.
+    #[error(transparent)]
+    Internal(WalletError),
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlBinding: domain binding metadata
-// ─────────────────────────────────────────────────────────────────────────────
+impl CounterpartyError {
+    /// Returns the cause as quoted, bounded text, for an error of the caller that names the
+    /// fetch or the parse itself.
+    ///
+    /// A failed fetch or parse gives its detail without the prefix of the display text.
+    /// [`quote_server_text`] makes the text safe to show.
+    #[must_use]
+    pub fn quoted_cause(&self) -> String {
+        match self {
+            Self::FetchFailed { detail, .. } | Self::TomlInvalid { detail } => {
+                quote_server_text(detail)
+            }
+            other => quote_server_text(&other.to_string()),
+        }
+    }
+}
 
-/// Metadata and declared accounts associated with a home domain's `stellar.toml`.
+/// What the `stellar.toml` of a home domain says, and until when it counts.
 ///
-/// [`StellarTomlResolver`] produces bindings from validated fetched bodies or
-/// authenticated cached bytes. It stores the original fetched body in the
-/// [cache format](cache#cache-file-format-v2).
-/// Public construction and field mutation do not validate or authenticate these values.
+/// [`StellarTomlResolver`] fills it from a fetched or authenticated body. A value
+/// built with [`StellarTomlBinding::new`] is not checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StellarTomlBinding {
-    /// The home domain associated with the body, such as `"circle.com"`.
-    /// [`StellarTomlResolver`] validates it before refresh and when decoding cache headers.
+    /// The home domain, such as `"circle.com"`.
     pub home_domain: String,
 
-    /// The fetch instant represented by the binding.
-    /// Fresh resolver results retain clock precision; cache reads reconstruct whole seconds.
+    /// When the body was fetched. A value read from the cache has whole seconds.
     pub fetched_at: SystemTime,
 
-    /// The expiry instant represented by the binding.
-    /// The resolver derives it from `fetched_at` and its configured TTL. When
-    /// the TTL reaches past the platform's time range, the entry never expires
-    /// and this field holds `9999-12-31T23:59:59Z`, or `fetched_at` when that
-    /// is later.
+    /// From when on the binding no longer counts.
+    ///
+    /// A lifetime beyond the time range of the platform gives `9999-12-31T23:59:59Z`,
+    /// or `fetched_at` when that is later.
     pub expires_at: SystemTime,
 
-    /// For [`StellarTomlResolver`], `true` when the opt-in fallback returns HMAC-verified cached evidence
-    /// after a transient [`CounterpartyError::FetchFailed`], within one TTL past
-    /// expiry. The fallback never writes the binding back. Listing excludes
-    /// expired entries, so expired fallback evidence cannot enter policy snapshots.
+    /// Whether this is a cached entry that stands in for a failed fetch.
+    ///
+    /// It can be past its expiry by up to one lifetime. [`StellarTomlResolver`] neither writes
+    /// such a binding back nor lists it.
     pub stale: bool,
 
-    /// Account strings associated with the domain.
-    /// The resolver extracts these through [`parse_minimal_sep1`] from fetched or cached bodies.
-    /// The `HOME_DOMAIN` allowlist check requires the counterparty account to appear here.
+    /// The accounts that the domain lists.
+    ///
+    /// The `HOME_DOMAIN` policy check needs the counterparty's account here. Without
+    /// it, any account could name a trusted domain as its own.
     pub accounts: Vec<String>,
 }
 
 impl StellarTomlBinding {
-    /// Stores the supplied binding values without validation.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// Stores the values without checking them.
     #[must_use]
     pub fn new(
         home_domain: String,
@@ -254,78 +223,46 @@ impl StellarTomlBinding {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyResolver
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolves a destination's home domain and persists an HMAC-protected
-/// `stellar.toml` cache binding.
+/// Fetches and lists the published data of home domains.
 ///
-/// [`StellarTomlResolver`] is the production implementation (HTTPS fetch +
-/// parser + cache + flock).  The CLI commands `stellar-agent counterparty list`
-/// and `refresh` consume this trait.
-///
-/// # Async vs sync
-///
-/// The trait is async because `refresh` performs an HTTPS fetch and the cache
-/// write performs file I/O.  `list_cached` is async to allow async-locked
-/// directory enumeration on platforms where blocking I/O on the dispatch
-/// thread is forbidden.
-///
-/// # Single-writer invariant
-///
-/// `refresh` acquires the per-profile flock (`<cache_dir>/.lock`) before
-/// reading or writing the cache.  Concurrent calls from the same process or
-/// from another wallet process competing on the same profile receive
-/// [`CounterpartyError::WriterLocked`].
+/// [`StellarTomlResolver`] is the implementation for production.
 #[async_trait::async_trait]
 pub trait CounterpartyResolver: Send + Sync {
-    /// Forces a re-fetch of `https://<home_domain>/.well-known/stellar.toml`
-    /// and writes the HMAC-protected binding to the per-profile cache.
+    /// Fetches the `stellar.toml` of `home_domain` and replaces its cache entry.
     ///
-    /// On success returns the resolved binding.  On failure returns a typed
-    /// [`CounterpartyError`] without writing the cache file.
+    /// A failure leaves the existing entry unchanged.
     ///
     /// # Errors
     ///
-    /// See [`CounterpartyError`] for the variant table.
+    /// A [`CounterpartyError`]. Lock acquisition returns `WriterLocked` on contention or a
+    /// nonempty lock file.
     async fn refresh(&self, home_domain: &str) -> Result<StellarTomlBinding, CounterpartyError>;
 
-    /// Returns the live cached bindings for this profile.
+    /// Lists the cached bindings that have not expired, in no particular order.
     ///
-    /// A binding at or past its expiry is never returned.
-    ///
-    /// Reads the per-profile cache directory, validates each cache file's
-    /// HMAC against the keyring entry, and returns the resolved bindings in
-    /// arbitrary order (callers sort if needed).  The listing logs an HMAC
-    /// mismatch at warn and skips the file without deleting it.
-    /// `counterparty refresh <domain>` rewrites the affected entry.
-    /// `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the
-    /// policy allowlist.
+    /// Unusable cache files are skipped and left on disk; `counterparty refresh <domain>`
+    /// replaces the file of that domain. A missing cache directory gives an empty list before
+    /// any key access. An absent or unavailable key also gives an empty list, so checks that
+    /// need cached evidence refuse.
     ///
     /// # Errors
     ///
-    /// Returns [`CounterpartyError::Io`] when the cache directory cannot be
-    /// enumerated.  Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`]
-    /// when the key reference sits in the owner key namespace or the loaded
-    /// key equals the owner public key.  A key load that fails with
-    /// [`CounterpartyError::KeyringUnavailable`] yields an empty list, for a
-    /// missing entry and a keyring backend error alike.
+    /// A reserved key coordinate is refused before anything else, also when no cache
+    /// directory exists.
+    ///
+    /// - [`CounterpartyError::PolicyPinCoordinate`],
+    ///   [`CounterpartyError::KeyMatchesOwnerPublicKey`], or
+    ///   [`CounterpartyError::InstallationKeyCoordinate`] for a reserved coordinate.
+    /// - [`CounterpartyError::KeyMatchesOwnerPublicKey`] when the loaded key is an owner
+    ///   public key.
+    /// - [`CounterpartyError::Io`] when an existing cache directory cannot be listed.
+    /// - [`CounterpartyError::Internal`] when the key read does not finish.
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError>;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// NoopCounterpartyResolver: test/default fallback
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A resolver that performs no fetches and reports an empty cache.
+/// A resolver that fetches nothing and lists nothing.
 ///
-/// Used as the default at process start when the operator has not yet
-/// configured a profile with a counterparty cache key.  CLI / criterion paths
-/// that consult the resolver receive empty results. Criteria requiring live
-/// cached evidence fail closed.
-///
-/// Useful in tests and as a permissions-degraded fallback.
+/// Policy criteria that need cached evidence refuse with it.
 #[derive(Debug, Default)]
 pub struct NoopCounterpartyResolver;
 
@@ -343,48 +280,55 @@ impl CounterpartyResolver for NoopCounterpartyResolver {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyCacheSnapshot: synchronous frozen view of the resolved cache
-// ─────────────────────────────────────────────────────────────────────────────
+/// Returns the resolver over the cache that `counterparty refresh` fills for `profile`.
+///
+/// No directory is created. A profile whose resolver cannot be built gets a
+/// [`NoopCounterpartyResolver`], so criteria that need cached evidence refuse.
+#[must_use]
+pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> {
+    let Some(profile_name) = derive_profile_name_from_owner_key(profile) else {
+        tracing::debug!("counterparty resolver disabled: profile name derivation failed");
+        return Arc::new(NoopCounterpartyResolver);
+    };
+    let cache_dir = match default_counterparty_cache_dir(profile_name) {
+        Ok(cache_dir) => cache_dir,
+        Err(err) => {
+            tracing::debug!(error = %err, "counterparty resolver disabled: no cache directory");
+            return Arc::new(NoopCounterpartyResolver);
+        }
+    };
+    match StellarTomlResolver::new(
+        profile_name,
+        profile.counterparty_cache_key_id.clone(),
+        OwnerKeyContext::for_profile(profile_name, profile),
+        cache_dir,
+        cache::DEFAULT_TTL,
+    ) {
+        Ok(resolver) => Arc::new(resolver),
+        Err(err) => {
+            tracing::debug!(error = %err, "counterparty resolver disabled: construction failed");
+            Arc::new(NoopCounterpartyResolver)
+        }
+    }
+}
 
-/// A frozen, synchronous view implementing [`stellar_agent_core::policy::v1::CounterpartyCacheView`].
+/// The cached bindings at one moment, for policy checks that cannot wait for I/O.
 ///
-/// Construction calls the supplied resolver's [`CounterpartyResolver::list_cached`]
-/// once and retains domains and accounts only for bindings with a future expiry.
-/// This expiry filter also applies to third-party resolvers; provenance depends on the resolver.
-/// Queries inspect the stored map without I/O or another clock check.
-/// Later cache changes and elapsed time do not change the snapshot.
-/// Build one before each policy evaluation to keep its queries consistent.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::counterparty::{
-///     CounterpartyCacheSnapshot, CounterpartyError, NoopCounterpartyResolver,
-/// };
-/// use stellar_agent_core::policy::v1::CounterpartyCacheView;
-///
-/// # async fn example() -> Result<(), CounterpartyError> {
-/// let resolver = NoopCounterpartyResolver;
-/// let snapshot = CounterpartyCacheSnapshot::from_resolver(&resolver).await?;
-/// assert!(!snapshot.has_resolved("example.com"));
-/// assert!(!snapshot.is_account_listed("example.com", "account"));
-/// # Ok(()) }
-/// ```
+/// Later cache changes and expiries do not change it. A caller builds one right
+/// before each policy evaluation, so that all its queries see the same state.
 #[derive(Debug, Clone)]
 pub struct CounterpartyCacheSnapshot {
-    /// Maps each domain retained at construction to its account strings. Key presence
-    /// alone answers `has_resolved`; the value answers `is_account_listed`.
     resolved: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl CounterpartyCacheSnapshot {
-    /// Builds a snapshot from the current cache state of a
-    /// [`CounterpartyResolver`].
+    /// Takes the bindings of `resolver` that have not expired.
+    ///
+    /// Expiry is checked here as well, because another resolver might not do it.
     ///
     /// # Errors
     ///
-    /// Returns the [`CounterpartyError`] that `resolver.list_cached()` returns.
+    /// The error of [`CounterpartyResolver::list_cached`].
     pub async fn from_resolver(
         resolver: &dyn CounterpartyResolver,
     ) -> Result<Self, CounterpartyError> {
@@ -398,7 +342,7 @@ impl CounterpartyCacheSnapshot {
         Ok(Self { resolved })
     }
 
-    /// Returns `true` if the given `home_domain` is present in the snapshot.
+    /// Whether the cache held a live entry for `home_domain`, compared byte for byte.
     #[must_use]
     pub fn has_resolved(&self, home_domain: &str) -> bool {
         self.resolved.contains_key(home_domain)
@@ -406,27 +350,20 @@ impl CounterpartyCacheSnapshot {
 }
 
 impl stellar_agent_core::policy::v1::CounterpartyCacheView for CounterpartyCacheSnapshot {
-    /// Returns `true` if the snapshot contains a resolved binding for
-    /// `home_domain`.
-    ///
-    /// Uses case-sensitive byte equality.
     fn has_resolved(&self, home_domain: &str) -> bool {
         self.resolved.contains_key(home_domain)
     }
 
-    /// Returns `true` if `account_id` appears in `home_domain`'s cached
-    /// `ACCOUNTS` list, the bidirectional proof the `HOME_DOMAIN`
-    /// counterparty-allowlist check requires.
+    /// Whether the domain itself lists the account.
+    ///
+    /// This is the second half of the proof: an account can name any domain, but only
+    /// the domain's owner can list the account.
     fn is_account_listed(&self, home_domain: &str, account_id: &str) -> bool {
         self.resolved
             .get(home_domain)
             .is_some_and(|accounts| accounts.iter().any(|a| a == account_id))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -459,6 +396,58 @@ mod tests {
             .await
             .expect("list_cached cannot fail");
         assert!(entries.is_empty(), "Noop resolver must report empty cache");
+    }
+
+    /// The cause has no prefix for a failed fetch or parse, names no part of a
+    /// URL but its host, and is quoted and bounded.
+    #[test]
+    fn the_quoted_cause_is_bounded_and_holds_no_url() {
+        let fetch = |detail: String| CounterpartyError::FetchFailed {
+            detail,
+            transient: false,
+        };
+        assert_eq!(
+            fetch("fetch timed out".to_owned()).quoted_cause(),
+            "\"fetch timed out\""
+        );
+        assert_eq!(
+            CounterpartyError::TomlInvalid {
+                detail: "SIGNING_KEY: must be a string".to_owned(),
+            }
+            .quoted_cause(),
+            "\"SIGNING_KEY: must be a string\""
+        );
+        assert_eq!(
+            CounterpartyError::WriterLocked.quoted_cause(),
+            "\"counterparty cache writer is locked by another process\""
+        );
+        let url = fetch("https://user:SECRET@example.com/path?token=SECRET".to_owned());
+        for leaked in ["https:", "user", "SECRET", "/path"] {
+            assert!(!url.quoted_cause().contains(leaked), "{leaked}");
+        }
+        let bound = crate::redact::MAX_SERVER_TEXT_CHARS;
+        assert_eq!(
+            fetch("x".repeat(bound + 1)).quoted_cause(),
+            format!("\"{}\"...", "x".repeat(bound))
+        );
+    }
+
+    /// A profile name that leaves the cache directory gets no resolver over the
+    /// directory it points to.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resolver_refuses_a_name_that_leaves_the_cache_directory() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("../x", "s", "a", "n", "a").build();
+        let error = resolver_for_profile(&profile)
+            .refresh("example.com")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("NoopCounterpartyResolver"),
+            "{error}"
+        );
     }
 
     // ── CounterpartyCacheSnapshot ─────────────────────────────────────────────

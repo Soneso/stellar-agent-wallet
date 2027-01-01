@@ -1,88 +1,32 @@
-//! Bundle-aware rate-limit criterion (calls per rolling window).
-//!
-//! `BundleRateLimitCriterion` limits the total number of inner operations
-//! within a multicall bundle that count toward the rolling call-rate window.
-//! Each `TokenTransfer` inner (and each `Generic` inner) in the bundle counts as
-//! one call against the window.
-//!
-//! This criterion is **bundle-level** (`is_bundle_level() = true`): it runs once
-//! with the full `BundleView` available.
-//!
-//! # Why a separate criterion variant instead of extending `RateLimitCriterion`
-//!
-//! Additive new variant: existing `rate_limit` rules are unaffected.  Operators
-//! who want bundle-scoped rate limiting explicitly install `bundle_rate_limit`.
-//!
-//! # TOML shape
+//! Call rate limit over the inners of a bundle.
 //!
 //! ```toml
 //! { kind = "bundle_rate_limit", window = "1m", max_calls = 5 }
 //! ```
-//!
-//! # Single-tx path
-//!
-//! When `ctx.bundle` is `None`, the criterion passes unconditionally.
-//!
-//! # State store interaction
-//!
-//! Reads from the same state store and `StateKey` derivation as
-//! `RateLimitCriterion` (bucket `"rate_limit"`) so that single-tx calls
-//! already recorded in the window count toward the bundle cap.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
+use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
+use crate::policy::v1::loader::ScopeId;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BundleRateLimitCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Bundle-aware rate-limit criterion (inner calls per rolling window).
+/// Caps the inner calls of a bundle plus the calls already recorded in the
+/// rolling window.
 ///
-/// Counts every inner in the bundle as one call and checks that
-/// `calls_in_window + bundle_inner_count ≤ max_calls`.  If the limit is met or
-/// exceeded, returns [`DenyReason::BundleDenied`] wrapping
-/// [`DenyReason::RateLimitExceeded`] for the first inner that tips the count.
-///
-/// # Bundle semantics
-///
-/// This criterion is bundle-level (`is_bundle_level() = true`).  It runs once
-/// with the full [`crate::policy::v1::bundle::BundleView`] available.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::bundle_rate_limit::BundleRateLimitCriterion;
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let w = Window::parse("1m").unwrap();
-/// let c = BundleRateLimitCriterion::new(w, 5);
-/// assert_eq!(c.kind(), "bundle_rate_limit");
-/// ```
+/// Every inner counts as one call, also a `Generic` one, so this limit needs no
+/// generic-inner refusal. A single call has no bundle and passes.
 #[derive(Debug, Clone)]
 pub struct BundleRateLimitCriterion {
     /// Rolling window duration.
     window: Window,
-    /// Maximum calls allowed per window (existing + bundle inners).
+    /// Maximum of the recorded calls plus the inners of the bundle.
     max_calls: u32,
 }
 
 impl BundleRateLimitCriterion {
-    /// Constructs a new [`BundleRateLimitCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::bundle_rate_limit::BundleRateLimitCriterion;
-    /// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-    ///
-    /// let w = Window::parse("1h").unwrap();
-    /// let c = BundleRateLimitCriterion::new(w, 10);
-    /// assert_eq!(c.max_calls(), 10);
-    /// ```
+    /// Constructs a limit of `max_calls` within `window`.
     #[must_use]
     pub fn new(window: Window, max_calls: u32) -> Self {
         Self { window, max_calls }
@@ -94,13 +38,24 @@ impl BundleRateLimitCriterion {
         self.max_calls
     }
 
-    /// The limit every entry this criterion records carries, so the durable
-    /// reservation write re-applies the comparison `evaluate` makes.
+    /// The limit that every recorded entry carries, so the durable reservation
+    /// write repeats the comparison of `evaluate`.
     fn window_limit(&self) -> WindowLimit {
         WindowLimit::Count {
             window: self.window.label().to_owned(),
             max_calls: self.max_calls,
         }
+    }
+
+    /// The key of [`super::RateLimitCriterion`] for the same window, so single
+    /// calls and bundles share one count.
+    fn state_key(&self, profile_name: &str) -> StateKey {
+        StateKey::new(
+            profile_name,
+            ScopeId::AllProfiles.specificity(),
+            "rate_limit",
+            self.window.as_secs(),
+        )
     }
 }
 
@@ -109,35 +64,31 @@ impl Criterion for BundleRateLimitCriterion {
         true
     }
 
+    fn descriptors(&self) -> Vec<BucketDescriptor> {
+        vec![BucketDescriptor::calls(
+            BucketKind::BundleCalls,
+            self.max_calls,
+            self.window.label(),
+            &self.state_key(""),
+        )]
+    }
+
     fn kind(&self) -> &'static str {
         "bundle_rate_limit"
     }
 
-    /// Returns `true` — this criterion runs once at bundle-level with the full
-    /// bundle available.  It is skipped at per-inner evaluation.
+    /// `true`: the limit applies to the number of inners.
     fn is_bundle_level(&self) -> bool {
         true
     }
 
-    /// Evaluates the bundle rate limit.
-    ///
-    /// Reads the call count already recorded in the state store for the window,
-    /// then counts bundle inners one by one.  At each inner, checks whether
-    /// `calls_in_window + running_count >= max_calls`.  If so, returns
-    /// [`DenyReason::BundleDenied`] wrapping [`DenyReason::RateLimitExceeded`]
-    /// for that inner index.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)` — `ctx.bundle` is `None`, or the total call count does not
-    ///   reach `max_calls`.
-    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: RateLimitExceeded { .. } }))` —
-    ///   the first inner that tips the count.
+    /// The first inner above the limit returns [`DenyReason::BundleDenied`]
+    /// with its index around [`DenyReason::RateLimitExceeded`].
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the state store
-    /// detects clock skew exceeding 30 seconds against `ctx.now_ms`.
+    /// fails, for example on clock skew.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let Some(view) = ctx.bundle else {
             return Ok(None);
@@ -145,15 +96,7 @@ impl Criterion for BundleRateLimitCriterion {
 
         let now_ms = ctx.now_ms;
 
-        // Use the same StateKey derivation as RateLimitCriterion (bucket "rate_limit")
-        // so that single-tx calls already recorded in the window count toward the cap.
-        let state_key = StateKey::new(
-            ctx.profile_name,
-            // Scope specificity 1 (AllProfiles) — matches RateLimitCriterion default.
-            1,
-            "rate_limit",
-            self.window.as_secs(),
-        );
+        let state_key = self.state_key(ctx.profile_name);
 
         let (_, calls_in_window) =
             ctx.state_store
@@ -162,12 +105,7 @@ impl Criterion for BundleRateLimitCriterion {
                     detail: format!("bundle_rate_limit: state store error: {e}"),
                 })?;
 
-        // Count inners one by one so we can report the exact inner_index that
-        // tips the rate limit.
         for (idx, _inner) in view.inners.iter().enumerate() {
-            // running count = previously recorded + inners processed so far (idx).
-            // The current inner would be the (idx+1)-th call from this bundle.
-            // All inners (TokenTransfer and Generic) count as one call each.
             let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
             let bundle_calls_so_far = calls_in_window.saturating_add(idx_u32);
 
@@ -186,16 +124,15 @@ impl Criterion for BundleRateLimitCriterion {
         Ok(None)
     }
 
-    /// Appends one call-count entry (unit weight 1) per inner into
-    /// `ctx.state_store`, using the SAME `StateKey` derivation `evaluate`
-    /// uses. No-op on the single-tx path (`ctx.bundle` is `None`).
+    /// Appends one entry of weight 1 for each inner of the bundle. A single
+    /// call records nothing.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let Some(view) = ctx.bundle else {
             return Ok(Vec::new());
         };
 
         let now_ms = ctx.now_ms;
-        let state_key = StateKey::new(ctx.profile_name, 1, "rate_limit", self.window.as_secs());
+        let state_key = self.state_key(ctx.profile_name);
 
         let mut recorded = Vec::with_capacity(view.inners.len());
         for _inner in view.inners {
@@ -215,10 +152,6 @@ impl Criterion for BundleRateLimitCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -232,45 +165,27 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, generic_inner as make_generic_inner, make_bundle_ctx, make_profile,
+        make_tool as make_named_tool, token_transfer,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
     use crate::profile::schema::Profile;
 
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "wallet_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        make_named_tool("wallet_multicall")
     }
 
     fn generic_inner() -> InnerOpDescriptor {
-        InnerOpDescriptor::Generic {
-            target: "CSTRKEY".to_owned(),
-            fn_name: "transfer".to_owned(),
-        }
+        make_generic_inner("CSTRKEY", "transfer")
     }
 
     fn native_transfer_inner() -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: "native".to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount: 100_000_000,
-        }
+        token_transfer("native", 100_000_000)
     }
 
-    /// The fixture evaluation instant every context of this module carries.
     fn now_ms() -> u64 {
-        1_700_000_000_000
+        TEST_NOW_MS
     }
 
     fn make_ctx_with_bundle<'a>(
@@ -279,24 +194,7 @@ mod tests {
         store: &'a PolicyStateStore,
         view: Option<&'a BundleView<'a>>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args: &serde_json::Value::Null,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        }
+        make_bundle_ctx(tool, profile, &serde_json::Value::Null, store, view)
     }
 
     /// Single-tx path passes unconditionally.
@@ -362,13 +260,11 @@ mod tests {
         );
     }
 
-    /// 5 inners exactly at cap=5: inner 5 would exceed; deny at index 4 (0-based).
-    ///
-    /// After 4 inners pass (indices 0-3), index 4 is the 5th call which == max_calls,
-    /// triggering denial.
+    /// Five inners at cap 5 with no recorded calls all pass, because the last
+    /// inner sees 0 + 4 = 4 calls.
     #[test]
     #[serial]
-    fn bundle_at_cap_denies_at_last_inner() {
+    fn bundle_at_cap_passes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -377,9 +273,8 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let c = BundleRateLimitCriterion::new(w, 5); // max 5 calls per minute
-        // 5 inners: first 4 pass (0,1,2,3), inner 4 (0-based) == index 4 — bundle_calls=4 >= 5? No.
-        // Actually: at idx=4, bundle_calls_so_far = 0 + 4 = 4 >= 5? No, 4 < 5 → pass.
-        // So 5 inners under max=5 should all pass.
+        // Five inners at cap 5 with no recorded calls all pass, because the
+        // last inner sees 0 + 4 = 4 calls.
         let inners = (0..5).map(|_| generic_inner()).collect::<Vec<_>>();
         let overlay = BundleStateOverlay::default();
         let view = BundleView {

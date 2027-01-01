@@ -23,8 +23,8 @@
 //! - the zero-config synthesized profile, where the audit pre-flight is
 //!   fail-open, so only the request trace and the code separate a probe
 //!   refusal from a gate refusal;
-//! - a persisted profile fresh from `profile init`, which has the audit-log
-//!   keyring coordinate but no key material. Its pre-flight fails closed with
+//! - a persisted profile that has the audit-log keyring coordinate but no key
+//!   there. Its pre-flight fails closed with
 //!   `audit.chain_key_unavailable`, so that code appearing instead would mean
 //!   the probe ran after it.
 
@@ -230,21 +230,15 @@ fn run_cli(home: &Path, args: &[&str]) -> (i32, Value) {
     (code, json)
 }
 
-/// Creates a persisted `noop`-engine profile. It has the audit-log keyring
-/// coordinate but no key material, which is what makes the audit pre-flight
-/// fail closed for it.
-fn init_persisted_profile(home: &Path, profile: &str) {
-    let (code, envelope) = run_cli(
+/// Writes a persisted `noop`-engine profile without an audit key, which makes
+/// the audit pre-flight fail closed for it.
+fn write_persisted_profile(home: &Path, profile: &str) {
+    crate::v1_ceremony::write_keyless_profile(
         home,
-        &[
-            "profile",
-            "init",
-            "--engine",
-            "noop",
-            &format!("--profile={profile}"),
-        ],
+        profile,
+        stellar_agent_core::profile::schema::PolicyEngineKind::Noop,
+        stellar_agent_core::profile::caip2::TESTNET_RPC_URL,
     );
-    assert_eq!(code, 0, "profile init must succeed: {envelope}");
 }
 
 /// Asserts the run refused with the endpoint-mismatch code, having issued only
@@ -345,7 +339,7 @@ async fn pay_submit_only_checks_readiness_before_the_account_read() {
     let envelope = SignedTestEnvelope::for_source(SOURCE_SEED);
     let server = start_mock_on(&envelope, TESTNET_PASSPHRASE, FRESH_CLOSE_AGE_SECS).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "ready-pay");
+    write_persisted_profile(home.path(), "ready-pay");
     let uri = server.uri();
 
     let (_, out) = run_cli(
@@ -361,7 +355,7 @@ async fn pay_submit_only_refuses_a_stale_endpoint_before_the_account_read() {
     let envelope = SignedTestEnvelope::for_source(SOURCE_SEED);
     let server = start_mock_on(&envelope, TESTNET_PASSPHRASE, STALE_CLOSE_AGE_SECS).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "stale-pay");
+    write_persisted_profile(home.path(), "stale-pay");
     let uri = server.uri();
 
     let (code, out) = run_cli(
@@ -405,7 +399,7 @@ async fn pay_submit_only_probes_before_the_audit_preflight_on_a_persisted_profil
     let envelope = SignedTestEnvelope::for_source(SOURCE_SEED);
     let server = start_mock(&envelope).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "probe-order-pay");
+    write_persisted_profile(home.path(), "probe-order-pay");
 
     let (code, out) = run_cli(
         home.path(),
@@ -431,7 +425,7 @@ async fn pay_submit_only_probes_before_the_audit_preflight_on_a_persisted_profil
     assert_ne!(
         out["error"]["code"].as_str(),
         Some("audit.chain_key_unavailable"),
-        "the persisted profile's audit key is unminted, so this code appearing \
+        "the persisted profile has no audit key, so this code appearing \
          would mean the probe ran after the audit pre-flight: {out}"
     );
     assert_probe_refused_first("pay", code, &out, &server).await;
@@ -494,7 +488,7 @@ async fn claim_submit_only_probes_before_the_audit_preflight_on_a_persisted_prof
     let envelope = claim_envelope();
     let server = start_mock(&envelope).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "probe-order-claim");
+    write_persisted_profile(home.path(), "probe-order-claim");
 
     let (code, out) = run_cli(
         home.path(),
@@ -519,7 +513,7 @@ async fn claim_submit_only_probes_before_the_audit_preflight_on_a_persisted_prof
     assert_ne!(
         out["error"]["code"].as_str(),
         Some("audit.chain_key_unavailable"),
-        "the persisted profile's audit key is unminted, so this code appearing \
+        "the persisted profile has no audit key, so this code appearing \
          would mean the probe ran after the audit pre-flight: {out}"
     );
     assert_probe_refused_first("claim", code, &out, &server).await;
@@ -555,7 +549,7 @@ async fn claim_submit_only_checks_readiness_before_the_account_read() {
     let envelope = claim_envelope();
     let server = start_mock_on(&envelope, TESTNET_PASSPHRASE, FRESH_CLOSE_AGE_SECS).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "ready-claim");
+    write_persisted_profile(home.path(), "ready-claim");
     let uri = server.uri();
 
     let (_, out) = run_cli(
@@ -571,7 +565,7 @@ async fn claim_submit_only_refuses_a_stale_endpoint_before_the_account_read() {
     let envelope = claim_envelope();
     let server = start_mock_on(&envelope, TESTNET_PASSPHRASE, STALE_CLOSE_AGE_SECS).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
-    init_persisted_profile(home.path(), "stale-claim");
+    write_persisted_profile(home.path(), "stale-claim");
     let uri = server.uri();
 
     let (code, out) = run_cli(

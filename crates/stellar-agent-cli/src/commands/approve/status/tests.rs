@@ -6,15 +6,14 @@
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::Parser;
 use serde_json::{Value, json};
 use serial_test::serial;
 use std::sync::Arc;
 use stellar_agent_core::approval::{
     ApprovalKind, AttestationBinding, AttestedApprover, ConsumedOutcome, PendingApproval,
     PendingApprovalStore, compute_attestation_v4, fixtures,
-    mainnet_fixtures::{ALLOWED_DESTINATION, ATTESTATION_KEY, MainnetConsentFixture},
     presence::approval_view_subject,
+    protected_fixtures::{ALLOWED_DESTINATION, ATTESTATION_KEY, ProtectedConsentFixture},
 };
 use stellar_agent_mcp::server::WalletServer;
 
@@ -76,29 +75,42 @@ fn attest(entry: &mut PendingApproval, profile: &Profile) {
     )));
 }
 
-async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value) {
-    let parsed = crate::Cli::try_parse_from([
-        "stellar-agent",
-        "approve",
-        "status",
-        nonce,
-        "--profile",
-        name,
-    ])
+/// Runs an approval, transaction, or profile command and captures its JSON envelope.
+pub(crate) async fn dispatch(name: &str, words: &[&str]) -> (i32, Value) {
+    let (code, output) = dispatch_raw(name, words).await;
+    (code, serde_json::from_str(&output).unwrap())
+}
+
+pub(crate) async fn dispatch_raw(name: &str, words: &[&str]) -> (i32, String) {
+    use clap::Parser as _;
+    let parsed = crate::Cli::try_parse_from(
+        std::iter::once("stellar-agent")
+            .chain(words.iter().copied())
+            .chain(["--profile", name]),
+    )
     .unwrap();
-    let crate::Commands::Approve(args) = parsed.command else {
-        panic!("approve command")
+    crate::common::render::take_rendered_raw_for_test();
+    let code = match parsed.command {
+        crate::Commands::Approve(args) => {
+            assert_eq!(
+                args.profile_flag(),
+                Some(name),
+                "approve selects its own profile"
+            );
+            crate::commands::approve::dispatch(args).await
+        }
+        crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
+        crate::Commands::Profile(args) => crate::commands::profile::run(&args).await,
+        _ => panic!("unexpected command: {words:?}"),
     };
-    assert_eq!(
-        args.profile_flag(),
-        Some(name),
-        "status selects its own profile"
-    );
-    crate::common::render::take_rendered_for_test();
-    let rc = super::super::dispatch(args).await;
-    let cli = crate::common::render::take_rendered_for_test()
+    let envelope = crate::common::render::take_rendered_raw_for_test()
         .pop()
         .unwrap();
+    (code, envelope)
+}
+
+pub(crate) async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value) {
+    let (rc, cli) = dispatch(name, &["approve", "status", nonce]).await;
     let mcp = server
         .approval_status_for_test(nonce.to_owned())
         .await
@@ -122,7 +134,7 @@ async fn surfaces(name: &str, server: &WalletServer, nonce: &str) -> (i32, Value
 
 fn unsupported() -> Vec<PendingApproval> {
     let uid = "123".to_owned();
-    let rp = stellar_agent_core::approval::MAINNET_APPROVAL_RP_ID.to_owned();
+    let rp = stellar_agent_core::approval::PRESENCE_RP_ID.to_owned();
     vec![
         PendingApproval::new_passkey_pending(
             [0; 32],
@@ -193,7 +205,10 @@ async fn approval_status_cli_mcp_parity() {
     let mut expired = entry.clone();
     expired.created_at_unix_ms = 1;
     expired.expires_at_unix_ms = 2;
+    let undecided = expired.clone();
     attest(&mut expired, &profile);
+    let mut malformed = attested.clone();
+    malformed.attestation_blob_b64 = Some("invalid!".into());
     let mut rejected = entry.clone();
     rejected.created_at_unix_ms = 1;
     rejected.expires_at_unix_ms = 2;
@@ -207,7 +222,9 @@ async fn approval_status_cli_mcp_parity() {
         outcome: ConsumedOutcome::Confirmed,
     };
     for (stored, state, reason) in [
-        (&entry, "pending", "attestation_invalid"),
+        (&entry, "pending", "not_attested"),
+        (&undecided, "expired", "not_attested"),
+        (&malformed, "attested", "attestation_invalid"),
         (&attested, "attested", "ok"),
         (&expired, "expired", "expired"),
         (&rejected, "rejected", "rejected"),
@@ -445,23 +462,7 @@ async fn approval_status_cli_clock_failure() {
         })
     })));
     let before = crate::common::test_support::tree(root.path());
-    let parsed = crate::Cli::try_parse_from([
-        "stellar-agent",
-        "approve",
-        "status",
-        &nonce,
-        "--profile",
-        NAME,
-    ])
-    .unwrap();
-    let crate::Commands::Approve(args) = parsed.command else {
-        panic!("approve command")
-    };
-    crate::common::render::take_rendered_for_test();
-    let rc = super::super::dispatch(args).await;
-    let cli = crate::common::render::take_rendered_for_test()
-        .pop()
-        .unwrap();
+    let (rc, cli) = dispatch(NAME, &["approve", "status", &nonce]).await;
     assert_eq!(
         (rc, &cli["error"]["code"]),
         (1, &json!("wallet.clock_error")),
@@ -493,7 +494,7 @@ async fn approval_status_durable_cli_mcp_parity() {
         }
     }
     for canonical in [false, true] {
-        let fixture = MainnetConsentFixture::new(NAME);
+        let fixture = ProtectedConsentFixture::new(NAME);
         let (entry, intent) = if canonical {
             let (entry, intent) = fixture.intent_payment(600_000);
             (entry, Some(intent))
@@ -609,6 +610,17 @@ async fn approval_status_durable_cli_mcp_parity() {
             )
             .unwrap()
             .record;
+        inbox.remove(&entry.approval_nonce).unwrap();
+        drop(inbox);
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        let (rc, pending) = surfaces(NAME, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{pending}");
+        assert_eq!(pending["data"]["state"], "pending");
+        assert_eq!(
+            pending["data"]["verification"],
+            json!({"supported":true,"valid":false,"reason":"not_attested"})
+        );
         recorder
             .record_consent(
                 record.id,
@@ -625,10 +637,6 @@ async fn approval_status_durable_cli_mcp_parity() {
                 },
             )
             .unwrap();
-        inbox.remove(&entry.approval_nonce).unwrap();
-        drop(inbox);
-        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
-        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
         let before = crate::common::test_support::tree(fixture.home());
         let (rc, result) = surfaces(NAME, &server, &entry.approval_nonce).await;
         assert_eq!(rc, 0);

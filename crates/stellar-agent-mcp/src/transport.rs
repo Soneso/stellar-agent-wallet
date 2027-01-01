@@ -1,22 +1,13 @@
-//! Bounded stdio transport for the MCP JSON-RPC protocol.
+//! The bounded stdio transport, and the server's start and stop.
 //!
-//! Provides `BoundedStdioTransport`, a wallet-owned `Transport<RoleServer>`
-//! implementation that enforces the 1 MiB max-line bound, and the startup
-//! functions that wire a `WalletServer` to it as separate steps:
-//! [`crate::transport::build_selected_server`] for the binary's startup,
-//! [`crate::transport::build_server`], and [`crate::transport::serve`], with
-//! [`crate::transport::run`] composing the latter two.
-//!
-//! It also holds the startup refusals that are decided from the loaded profile
-//! alone: [`crate::transport::mcp_disabled_refusal`] for the per-profile kill-switch and
-//! [`crate::transport::profile_name_mismatch_refusal`] for a profile file whose owner-key
-//! coordinate names a different profile than the one selected. The latter is
-//! re-exported from `stellar-agent-core`, where it is shared with the CLI so
-//! both surfaces reconcile a profile against its own name identically.
+//! The process start uses [`build_selected_server`](crate::transport::build_selected_server)
+//! and [`serve_until`](crate::transport::serve_until). The build is separate
+//! from serving so the caller can name the recovery step of a refused start.
 
 use futures::SinkExt;
 use rmcp::{
     ErrorData, RoleServer, ServiceExt,
+    model::{ErrorCode, GetMeta as _, JsonRpcMessage},
     service::{RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage},
     transport::{
         Transport,
@@ -28,7 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::Mutex as TokioMutex;
 use tokio_util::bytes::BytesMut;
-use tokio_util::codec::{Decoder, FramedWrite};
+use tokio_util::codec::{Decoder, Encoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES;
@@ -36,46 +27,28 @@ use crate::server::WalletServer;
 use stellar_agent_core::policy::BuildRegistryError;
 use stellar_agent_core::profile::schema::Profile;
 
-/// The selected-name reconciliation both binaries apply, re-exported from
-/// `stellar-agent-core`.
+/// The check of the selected profile name against the profile's own, which
+/// the CLI also applies, so both refuse the same profile files.
 ///
-/// The implementation is shared so the MCP server and the CLI cannot reach
-/// different verdicts on the same profile file. This module keeps the names
-/// exported because they are part of this crate's published surface, and
-/// because the startup refusal below is the server's only caller.
-///
-/// Render [`ProfileNameMismatch`] with
-/// [`ProfileNameMismatch::message`] and [`ProfileStateLayout::DerivedThroughout`]:
-/// this server keys every per-profile store — signed policy, approval store,
-/// window state, audit log, counterparty cache — on the derived name.
+/// Render a [`ProfileNameMismatch`] under [`STARTUP_STATE_LAYOUT`] here.
 pub use stellar_agent_core::profile::name::{
     ProfileNameMismatch, ProfileStateLayout, profile_name_mismatch_refusal,
 };
 
 /// Loads the profile the operator selected.
 ///
-/// A profile named through `--profile` or `STELLAR_AGENT_PROFILE` is loaded
-/// with no fallback. The synthesized first-run profile is a **testnet**,
-/// **Noop-engine** configuration, and it never stands in for a named profile.
-/// The fallback applies only when no name was given at all, which is the
-/// first-run case it exists for.
+/// A name from `--profile` or `STELLAR_AGENT_PROFILE` loads that file or
+/// fails. Only a start without a name falls back to the synthesized profile,
+/// which is a testnet profile without policy rules. The fallback depends on how the
+/// name was given, so `--profile default` without a file fails too.
 ///
-/// The branch keys on the resolved name's source, never on the name itself:
-/// `--profile default` on a host with no `default.toml` is a named profile that
-/// must refuse, not a first run.
-///
-/// The returned origin is
-/// [`ProfileOrigin::Persisted`](stellar_agent_core::profile::loader::ProfileOrigin::Persisted)
-/// for every profile read from a file, the unnamed `default.toml` included;
-/// only the synthesized fallback is
-/// [`ProfileOrigin::Synthesized`](stellar_agent_core::profile::loader::ProfileOrigin::Synthesized).
-/// [`build_selected_server`] and [`build_server`] take the binding check the
-/// origin implies.
+/// Pass the binding check of the returned origin to
+/// [`build_selected_server`].
 ///
 /// # Errors
 ///
-/// The [`ProfileLoadError`](stellar_agent_core::profile::loader::ProfileLoadError)
-/// of the load, or the refusal of an implicitly selected protected profile.
+/// The refusal of the load, and that of a protected profile which `--profile`
+/// did not name.
 pub fn load_selected_profile(
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
 ) -> Result<
@@ -95,50 +68,134 @@ pub fn load_selected_profile(
     Ok((profile, origin))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Type aliases for BoundedTransport internals
-// ─────────────────────────────────────────────────────────────────────────────
+type BoundedWriter<W> = FramedWrite<W, BoundedEncoder>;
 
-/// Codec-framed writer of the bounded transport.
-type BoundedWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<RoleServer>>>;
+const REPLY_LIMIT_MESSAGE: &str = "The reply exceeds the size limit. The call may have taken \
+     effect: do not repeat it blindly. For a submission whose transaction hash or business ID you \
+     know, use `stellar_transaction_status`.";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BoundedTransport: max-line mitigation
-// ─────────────────────────────────────────────────────────────────────────────
+/// Holds every outbound frame to [`STELLAR_AGENT_MCP_MAX_LINE_BYTES`] bytes
+/// without its newline, because rmcp's encoder checks no length.
+///
+/// - A reply over the limit becomes a `-32603` error with the same `id`, or
+///   without it when the `id` makes that error too long.
+/// - A notification over the limit is dropped with a log line.
+/// - A request over the limit fails to encode. The server sends no requests.
+///
+/// It also removes the client text from the errors rmcp builds itself, since
+/// some of them never pass the server handler.
+struct BoundedEncoder {
+    codec: JsonRpcMessageCodec<TxJsonRpcMessage<RoleServer>>,
+}
 
-/// A custom `Transport` implementation that enforces the 1 MiB max-line bound.
+impl BoundedEncoder {
+    fn new() -> Self {
+        Self {
+            codec: JsonRpcMessageCodec::new(),
+        }
+    }
+
+    /// Appends `item` to `buf`. Returns `false` for a frame over the limit and
+    /// leaves `buf` as it was.
+    fn encode_within_limit(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+        buf: &mut BytesMut,
+    ) -> Result<bool, JsonRpcMessageCodecError> {
+        let start = buf.len();
+        self.codec.encode(item, buf)?;
+        let within = buf.len() - start - 1 <= STELLAR_AGENT_MCP_MAX_LINE_BYTES;
+        if !within {
+            buf.truncate(start);
+        }
+        Ok(within)
+    }
+}
+
+impl Encoder<TxJsonRpcMessage<RoleServer>> for BoundedEncoder {
+    type Error = JsonRpcMessageCodecError;
+
+    fn encode(
+        &mut self,
+        mut item: TxJsonRpcMessage<RoleServer>,
+        buf: &mut BytesMut,
+    ) -> Result<(), Self::Error> {
+        let reply_id = match &mut item {
+            JsonRpcMessage::Response(response) => Some(Some(response.id.clone())),
+            JsonRpcMessage::Error(error) => {
+                remove_client_text(&mut error.error);
+                Some(error.id.clone())
+            }
+            JsonRpcMessage::Notification(_) | JsonRpcMessage::Request(_) => None,
+        };
+        let is_request = matches!(item, JsonRpcMessage::Request(_));
+        if self.encode_within_limit(item, buf)? {
+            return Ok(());
+        }
+        let Some(id) = reply_id else {
+            if is_request {
+                return Err(JsonRpcMessageCodecError::MaxLineLengthExceeded);
+            }
+            tracing::error!("a notification over the line limit is dropped");
+            return Ok(());
+        };
+        tracing::error!("a reply over the line limit is replaced with an error");
+        let error = || ErrorData::internal_error(REPLY_LIMIT_MESSAGE, None);
+        if !self.encode_within_limit(TxJsonRpcMessage::<RoleServer>::error(error(), id), buf)? {
+            self.encode_within_limit(TxJsonRpcMessage::<RoleServer>::error(error(), None), buf)?;
+        }
+        Ok(())
+    }
+}
+
+/// Removes the client text from the two errors rmcp builds with it: the
+/// `requested` protocol version, and the parse detail of a malformed
+/// `tools/call`.
 ///
-/// The reader reads one line at a time and holds at most
-/// [`STELLAR_AGENT_MCP_MAX_LINE_BYTES`] of it. Each complete line is parsed by
-/// a `JsonRpcMessageCodec` constructed with
-/// `JsonRpcMessageCodec::new_with_max_length(STELLAR_AGENT_MCP_MAX_LINE_BYTES)`,
-/// and the writer is a `FramedWrite<W, JsonRpcMessageCodec>` built the same
-/// way, bypassing the default `usize::MAX` codec that `AsyncRwTransport::new`
-/// uses. rmcp's encoder does not check `max_length`, so outbound frames are
-/// not bounded.
+/// Both are recognized by code, message and the shape of `data`, so a changed
+/// rmcp text would let the client text through.
+fn remove_client_text(error: &mut ErrorData) {
+    let Some(data) = error.data.as_mut().and_then(|data| data.as_object_mut()) else {
+        return;
+    };
+    match (error.code, error.message.as_ref()) {
+        (ErrorCode::UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version")
+            if data.contains_key("supported") =>
+        {
+            data.remove("requested");
+        }
+        (ErrorCode::INVALID_PARAMS, "invalid parameters for tools/call")
+            if data.contains_key("detail") =>
+        {
+            error.data = None;
+        }
+        _ => {}
+    }
+}
+
+/// The MCP transport with a line limit in both directions.
 ///
-/// A line that is empty or holds only `\r` is skipped. A line that is not a
-/// JSON-RPC message, or one over the bound, is answered with a JSON-RPC
-/// `-32700` error without an `id`, and the transport reads the next line. A
-/// line that is not a JSON-RPC message and holds a `method` the server does
-/// not know and no `id` is skipped without an answer, under rmcp's
-/// compatibility parse. A line that is not a JSON-RPC message and holds an
-/// `id` and a `notifications/` method the server does not know is skipped too.
-/// A JSON-RPC notification with a method the server does not know is returned
-/// as a message. The session ends at end of input, on a read error, or when an
-/// answer cannot be written.
+/// The reader holds at most [`STELLAR_AGENT_MCP_MAX_LINE_BYTES`] of a line,
+/// so a client cannot exhaust the memory with one. The writer applies the
+/// same limit to each frame it sends.
 ///
-/// # Implements
+/// - An empty line is skipped.
+/// - A line over the limit, or one that is not a JSON-RPC message, is
+///   answered with a `-32700` error without an `id`, and the session goes on.
+/// - rmcp's compatibility rule skips two malformed lines without an answer.
+///   One has an unknown `method` and no `id`; the other has an `id` and an
+///   unknown `notifications/` method.
 ///
-/// `rmcp::transport::Transport<RoleServer>` — the trait required by
-/// `ServiceExt::serve` to drive the MCP JSON-RPC loop.
+/// A request loses its `progressToken`. The server sends no progress, and
+/// rmcp would keep the token of up to 1,024 canceled requests, each up to the
+/// limit.
+///
+/// The session ends at end of input, on a read error, or when the answer to a
+/// refused line cannot be written.
 pub struct BoundedTransport<R, W> {
     read: BufReader<R>,
     codec: JsonRpcMessageCodec<RxJsonRpcMessage<RoleServer>>,
-    /// The bytes of the current line read so far, at most the bound.
     line: Vec<u8>,
-    /// Whether the current line is over the bound and is being discarded up to
-    /// its newline.
     discarding: bool,
     /// The answer to a refused line that is not yet handed to the writer.
     ///
@@ -146,9 +203,8 @@ pub struct BoundedTransport<R, W> {
     /// the answer stays here until the writer takes it, and the next `receive`
     /// writes it.
     answer: Option<TxJsonRpcMessage<RoleServer>>,
-    /// Whether an answer is handed to the writer and its flush has not yet
-    /// completed. A `receive` dropped during the flush leaves it set, and the
-    /// next `receive` finishes the flush before it reads.
+    /// Set until the flush of an answer completes, because `receive` can be
+    /// dropped during the flush too.
     flush_owed: bool,
     write: Arc<TokioMutex<Option<BoundedWriter<W>>>>,
 }
@@ -163,12 +219,7 @@ impl Default for BoundedStdioTransport {
 }
 
 impl BoundedStdioTransport {
-    /// Constructs a `BoundedStdioTransport` with the 1 MiB max-line codec.
-    ///
-    /// # Panics
-    ///
-    /// Never panics — `tokio::io::stdin()` and `tokio::io::stdout()` are
-    /// infallible on all supported platforms.
+    /// Constructs the transport over the process's standard streams.
     #[must_use]
     pub fn new() -> Self {
         Self::over(tokio::io::stdin(), tokio::io::stdout())
@@ -176,17 +227,11 @@ impl BoundedStdioTransport {
 }
 
 impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
-    /// Constructs the transport over `read` and `write` with the 1 MiB
-    /// max-line codec on both directions.
-    ///
-    /// The bound applies to inbound lines. rmcp's encoder does not check
-    /// `max_length`, so the server's own outbound frames are not bounded.
+    /// Constructs the transport over `read` and `write`, for a session that is
+    /// not on the standard streams.
     #[must_use]
     pub fn over(read: R, write: W) -> Self {
         let codec_rx = JsonRpcMessageCodec::<RxJsonRpcMessage<RoleServer>>::new_with_max_length(
-            STELLAR_AGENT_MCP_MAX_LINE_BYTES,
-        );
-        let codec_tx = JsonRpcMessageCodec::<TxJsonRpcMessage<RoleServer>>::new_with_max_length(
             STELLAR_AGENT_MCP_MAX_LINE_BYTES,
         );
         Self {
@@ -196,18 +241,18 @@ impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
             discarding: false,
             answer: None,
             flush_owed: false,
-            write: Arc::new(TokioMutex::new(Some(FramedWrite::new(write, codec_tx)))),
+            write: Arc::new(TokioMutex::new(Some(FramedWrite::new(
+                write,
+                BoundedEncoder::new(),
+            )))),
         }
     }
 }
 
-/// The `-32700` answer, without an `id`, to a line that is not a JSON-RPC
-/// message.
 fn parse_error_answer() -> TxJsonRpcMessage<RoleServer> {
     TxJsonRpcMessage::<RoleServer>::error(ErrorData::parse_error("Parse error", None), None)
 }
 
-/// The `-32700` answer, without an `id`, to a line over the line limit.
 fn line_limit_answer() -> TxJsonRpcMessage<RoleServer> {
     TxJsonRpcMessage::<RoleServer>::error(
         ErrorData::parse_error(
@@ -221,8 +266,8 @@ fn line_limit_answer() -> TxJsonRpcMessage<RoleServer> {
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
     /// Parses one complete line without its newline.
     ///
-    /// Returns the message, or `None` for a line that is skipped or refused.
-    /// A refused line leaves its answer in `self.answer`.
+    /// Returns `None` for a skipped or refused line. A refused line leaves its
+    /// answer in `self.answer`, which the caller must write.
     fn parse_line(&mut self, line: &[u8]) -> Option<RxJsonRpcMessage<RoleServer>> {
         if line.is_empty() || line == b"\r" {
             return None;
@@ -230,11 +275,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
         let mut frame = BytesMut::with_capacity(line.len() + 1);
         frame.extend_from_slice(line);
         frame.extend_from_slice(b"\n");
-        // The frame holds one complete line within the bound, so the codec
-        // either parses it, skips it under rmcp's compatibility rule
-        // (`Ok(None)`), or returns its `Serde` error.
+        // The frame is one complete line, so `Ok(None)` is a line skipped under
+        // rmcp's compatibility rule and never an incomplete one.
         match self.codec.decode(&mut frame) {
-            Ok(message) => message,
+            Ok(mut message) => {
+                if let Some(JsonRpcMessage::Request(request)) = &mut message {
+                    request.request.get_meta_mut().remove("progressToken");
+                }
+                message
+            }
             Err(err) => {
                 log_frame_error(&err);
                 self.answer = Some(parse_error_answer());
@@ -243,13 +292,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
         }
     }
 
-    /// Hands the pending answer to the shared writer, under its lock, and
-    /// flushes it, or finishes the owed flush of an answer handed over before.
-    ///
-    /// The answer leaves `self.answer` only once the writer is ready to take
-    /// it, and `self.flush_owed` stays set from the hand-over until the flush
-    /// completes, so a call dropped at any await leaves the rest to the next
-    /// one. Returns `false` when the writer is closed or a write fails.
+    /// Writes the pending answer and finishes an owed flush. Returns `false`
+    /// when the session must end because the writer is closed or fails.
     async fn write_answer(&mut self) -> bool {
         let lock = Arc::clone(&self.write);
         let mut guard = lock.lock().await;
@@ -262,7 +306,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
         {
             return false;
         }
-        // With no answer left, the call only finishes an owed flush.
         if let Some(answer) = self.answer.take() {
             if writer.start_send_unpin(answer).is_err() {
                 return false;
@@ -276,7 +319,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
         true
     }
 
-    /// Reads the next message, skipping and answering refused lines.
     async fn next_message(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         loop {
             if (self.answer.is_some() || self.flush_owed) && !self.write_answer().await {
@@ -290,9 +332,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
                 }
             };
             if chunk.is_empty() {
-                // End of input. A last line without its newline is still a
-                // line; once it is parsed, the next pass ends the session. A
-                // discarded line holds no bytes.
+                // A last line without its newline is still a line. The next
+                // pass ends the session.
                 if self.line.is_empty() {
                     return None;
                 }
@@ -328,10 +369,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
     }
 }
 
-/// Logs a refused client frame.
-///
-/// The codec's own error text quotes the frame, so the event states the
-/// refusal with its position or I/O kind and holds no text of the frame.
+/// Logs a refused client frame without its text, which the codec's own error
+/// would quote.
 fn log_frame_error(err: &JsonRpcMessageCodecError) {
     match err {
         JsonRpcMessageCodecError::MaxLineLengthExceeded => {
@@ -387,20 +426,12 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Server startup
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Starts the MCP stdio server and runs until the client disconnects.
-///
-/// Constructs the bounded transport (max-line mitigation) and calls
-/// `rmcp::ServiceExt::serve` with the `WalletServer` handler. `binding` is
-/// passed to [`build_server`].
+/// Builds the server with [`build_server`] and serves it over stdio until the
+/// client disconnects.
 ///
 /// # Errors
 ///
-/// Returns a boxed error if the rmcp service encounters a fatal error during
-/// initialisation or operation.
+/// The build's refusals and the errors of [`serve_until`].
 pub async fn run(
     profile: Profile,
     binding: stellar_agent_core::audit_log::BindingCheck,
@@ -408,21 +439,21 @@ pub async fn run(
     serve(build_server(profile, binding)?).await
 }
 
-/// Constructs the [`WalletServer`] for `profile` without starting the MCP loop
-/// and without a profile selection, so installation verification does not
-/// run. The binary's startup uses [`build_selected_server`].
+/// Constructs a server for a `profile` without a profile selection, so
+/// installation verification does not run.
 ///
-/// `WalletServer::new` is fail-closed: a duplicate `McpToolRegistration` name
-/// causes [`BuildRegistryError::DuplicateRegistration`], and a V1 profile whose
-/// owner key, signed policy, or window state is not yet in place fails here
-/// rather than serving with a degraded engine.
+/// `binding` is the audit check that the profile's origin implies; see
+/// [`WalletServer::with_audit_binding_check`].
 ///
-/// `binding` is the audit binding check the profile's origin implies; the
-/// server stores it and every keyed audit acquisition applies it.
+/// The process start makes further checks that this function does not make. The
+/// caller must first refuse a profile that [`mcp_disabled_refusal`] or
+/// [`profile_name_mismatch_refusal`] refuses, and run
+/// [`enforce_key_scope`](stellar_agent_core::profile::key_scope::enforce_key_scope).
 ///
 /// # Errors
 ///
-/// Returns the [`BuildRegistryError`] produced by `WalletServer::new`.
+/// The refusals of [`WalletServer::new`]. No weaker engine takes over when a
+/// profile with policy rules fails.
 pub fn build_server(
     profile: Profile,
     binding: stellar_agent_core::audit_log::BindingCheck,
@@ -430,59 +461,44 @@ pub fn build_server(
     Ok(WalletServer::new(profile)?.with_audit_binding_check(binding))
 }
 
-/// Constructs the [`WalletServer`] for the startup's profile selection without
-/// starting the MCP loop. `source` is how the profile name was selected; the
-/// profile file is read from the OS-conventional profile directory, which
-/// installation verification binds to.
+/// Constructs the server for the profile the operator selected.
 ///
-/// Returns typed startup errors so the binary can name the required recovery
-/// step before serving.
-///
-/// `binding` is the audit binding check the profile's origin implies; the
-/// server stores it and every keyed audit acquisition applies it.
+/// `source` says how the name was given. Installation verification binds to
+/// the profile file in the default profile directory. `binding` and the checks
+/// that the caller must make first are as in [`build_server`].
 ///
 /// # Errors
 ///
-/// Returns [`BuildRegistryError::PolicyDirResolutionFailed`] when the profile
-/// directory cannot be resolved, and otherwise the [`BuildRegistryError`]
-/// produced by [`WalletServer::new_with_selection`].
+/// [`BuildRegistryError::ProfileDirResolutionFailed`] when the profile
+/// directory cannot be resolved, and the refusals of
+/// [`WalletServer::new_with_selection`].
 pub fn build_selected_server(
     profile: Profile,
     source: stellar_agent_core::profile::name::ProfileNameSource,
     binding: stellar_agent_core::audit_log::BindingCheck,
 ) -> Result<WalletServer, BuildRegistryError> {
     let profile_dir = stellar_agent_core::profile::schema::default_profile_dir()
-        .map_err(|_| BuildRegistryError::PolicyDirResolutionFailed)?;
+        .map_err(|_| BuildRegistryError::ProfileDirResolutionFailed)?;
     Ok(
         WalletServer::new_with_selection(profile, source, &profile_dir)?
             .with_audit_binding_check(binding),
     )
 }
 
-/// Runs the MCP stdio loop for an already-constructed server until the client
-/// disconnects.
+/// Runs [`serve_until`] without a shutdown event.
 ///
 /// # Errors
 ///
-/// Returns a boxed error if the rmcp service encounters a fatal error during
-/// initialisation or operation.
+/// As [`serve_until`].
 pub async fn serve(server: WalletServer) -> Result<(), Box<dyn std::error::Error>> {
     serve_until(server, std::future::pending::<()>()).await
 }
 
-/// Runs the MCP stdio loop for an already-constructed server until the client
-/// disconnects or `shutdown` resolves.
-///
-/// `shutdown` is polled from before the session starts. When it resolves, the
-/// service is cancelled and its session task is awaited for at most
-/// [`SHUTDOWN_WAIT`]. Within that wait the task closes the transport before
-/// this function returns. A tool call that runs past the session's own drain
-/// timeout keeps running; it reaches the audit log only through the writer mutex.
+/// Serves over stdio until the client disconnects or `shutdown` resolves.
 ///
 /// # Errors
 ///
-/// [`SessionStartError`] when the session does not start, or the join error of
-/// the running service.
+/// As [`serve_on_until`].
 pub async fn serve_until<F>(
     server: WalletServer,
     shutdown: F,
@@ -490,29 +506,14 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    // ── Max-line mitigation: BoundedStdioTransport with 1 MiB max-line bound ──
-    // Do NOT use `.serve(rmcp::transport::stdio())` or `.serve((stdin, stdout))`
-    // — those paths call `AsyncRwTransport::new` which internally uses
-    // `JsonRpcMessageCodec::default()` (max_length = usize::MAX, a DoS surface).
-    //
-    // `BoundedTransport` is a wallet-owned `Transport<RoleServer>` impl
-    // that constructs both codec instances with explicit
-    // `JsonRpcMessageCodec::new_with_max_length(STELLAR_AGENT_MCP_MAX_LINE_BYTES)`.
-    // It is passed directly to `.serve()`, which accepts any `T: IntoTransport`
-    // and the blanket impl `T: Transport<Role> => T: IntoTransport` applies.
-    //
-    // Verification point: the codec construction is in
-    // `BoundedTransport::over()` above in this file; the `default()`
-    // constructor is never called.
     serve_on_until(server, BoundedStdioTransport::new(), shutdown).await
 }
 
-/// Runs `server` on `transport` until the client disconnects.
+/// Runs [`serve_on_until`] without a shutdown event.
 ///
 /// # Errors
 ///
-/// [`SessionStartError`] when the session does not start, or the join error of
-/// the running service.
+/// As [`serve_on_until`].
 pub async fn serve_on<R, W>(
     server: WalletServer,
     transport: BoundedTransport<R, W>,
@@ -524,18 +525,18 @@ where
     serve_on_until(server, transport, std::future::pending::<()>()).await
 }
 
-/// Bounds the session's stop after a shutdown signal, allowing more than
-/// rmcp's two-second response drain.
+/// Longest wait for a session to stop after a shutdown event. It exceeds
+/// rmcp's own two-second response drain.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Runs `server` on `transport` until the client disconnects or `shutdown`
 /// resolves.
 ///
-/// One cancellation token reaches rmcp for the whole session: the handshake
-/// and the running service observe it. A `shutdown` that resolves during the
-/// handshake cancels the token, lets the handshake return, and yields
-/// `Ok(())`. A `shutdown` on a running session cancels the same token and
-/// waits at most [`SHUTDOWN_WAIT`] for the session to stop.
+/// A `shutdown` during the handshake cancels it and returns `Ok(())`. In a
+/// running session it cancels the service and waits at most [`SHUTDOWN_WAIT`]
+/// for it to stop. A tool call can still run after this function returns, so
+/// the caller must drain the audit outbox under the writer mutex before it
+/// exits.
 ///
 /// # Errors
 ///
@@ -566,9 +567,8 @@ where
                 "stellar-agent-mcp: shutdown signal received before the session started"
             );
             cancellation.cancel();
-            // The handshake observes the cancelled token and returns, so it
-            // ends through rmcp's own cancellation path. Its outcome is the
-            // shutdown's, not a startup failure.
+            // The handshake sees the canceled token and returns. Its outcome
+            // is the shutdown, not a failed start.
             drop(starting.await);
             return Ok(());
         }
@@ -605,14 +605,14 @@ where
 
 /// Why an MCP session did not start.
 ///
-/// rmcp's own error holds the client's rejected message and renders it in
-/// `Display` and `Debug`, so the conversion keeps the condition and drops the
-/// error.
+/// rmcp's own error renders the client's rejected message, so the conversion
+/// keeps only the condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionStartError {
-    /// The client's first message other than a `ping` request is not an
-    /// initialize request.
+    /// The client sent a response or an error before the session started. A
+    /// session starts with an `initialize` request, or with a request that
+    /// carries its protocol version and client capabilities in `_meta`.
     ExpectedInitializeRequest,
     /// The connection ended during the initialization handshake.
     ConnectionClosed,
@@ -644,46 +644,52 @@ impl From<ServerInitializeError> for SessionStartError {
     }
 }
 
-/// Returns the startup-refusal wire code when the active profile disables the
-/// MCP surface, or `None` when the server may start.
-///
-/// A profile with `mcp_disabled = true` is an operator kill-switch: the MCP
-/// server refuses to start so the surface cannot be used for that profile.
+/// Returns the refusal code when the operator has switched the MCP server off
+/// for this profile. The caller must then not start the server.
 #[must_use]
 pub fn mcp_disabled_refusal(profile: &Profile) -> Option<&'static str> {
     profile.mcp_disabled.then_some("mcp.disabled_per_profile")
 }
 
-/// The state layout a [`ProfileNameMismatch`] refusal must be rendered under on
-/// this surface.
+/// The layout under which this server renders a [`ProfileNameMismatch`].
 ///
-/// This server resolves every per-profile store through the name derived from
-/// `policy_owner_key_id.service`: the signed policy file, the pending-approval
-/// store (`server.rs` `profile_name_for_approval`), the policy-window state
-/// (read and write), the audit log, and the counterparty cache. A refusal
-/// rendered under any other layout would tell the operator something untrue
-/// about their own files.
+/// The server keys the profile's policy, approvals and window state by the name
+/// derived from the owner-key coordinate. Another layout would name the wrong
+/// files to the operator.
 pub const STARTUP_STATE_LAYOUT: ProfileStateLayout = ProfileStateLayout::DerivedThroughout;
 
 #[cfg(test)]
 mod receive_tests {
     #![allow(
         clippy::expect_used,
+        clippy::panic,
         clippy::unwrap_used,
         reason = "test-only; panics acceptable in unit tests"
     )]
 
-    use super::BoundedTransport;
+    use super::{BoundedEncoder, BoundedTransport, serve_on_until};
     use crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES;
+    use crate::server::WalletServer;
+    use rmcp::model::{
+        CallToolResult, ClientRequest, ContentBlock, CustomNotification, CustomRequest,
+        GetMeta as _, JsonRpcMessage, ProtocolVersion, RequestId, ServerNotification,
+        ServerRequest, ServerResult,
+    };
+    use rmcp::service::TxJsonRpcMessage;
     use rmcp::transport::Transport;
+    use rmcp::transport::async_rw::JsonRpcMessageCodecError;
+    use rmcp::{ErrorData, RoleServer};
     use serde_json::{Value, json};
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
+    use stellar_agent_core::profile::schema::Profile;
     use tokio::io::{
-        AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf,
-        WriteHalf,
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+        DuplexStream, ReadHalf, WriteHalf,
     };
+    use tokio_util::bytes::BytesMut;
+    use tokio_util::codec::Encoder as _;
 
     type Peer = (BufReader<ReadHalf<DuplexStream>>, WriteHalf<DuplexStream>);
 
@@ -716,9 +722,15 @@ mod receive_tests {
 
     /// Every line the transport wrote, read after the transport is dropped.
     async fn written(peer: &mut Peer) -> Vec<Value> {
-        let mut written = String::new();
-        peer.0.read_to_string(&mut written).await.unwrap();
-        written
+        let mut written = Vec::new();
+        peer.0.read_to_end(&mut written).await.unwrap();
+        frames(&written)
+    }
+
+    /// The lines of `buf` as JSON.
+    fn frames(buf: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(buf)
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -965,13 +977,8 @@ mod receive_tests {
             .receive()
             .await
             .map(|message| serde_json::to_value(message).unwrap()["id"].clone());
-        let written: Vec<Value> = String::from_utf8(gate.lock().unwrap().written.clone())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
         assert_eq!(
-            written,
+            frames(&gate.lock().unwrap().written),
             [json!({ "jsonrpc": "2.0", "error": { "code": -32700, "message": "Parse error" } })]
         );
         assert_eq!(id, Some(json!(1)));
@@ -1045,6 +1052,335 @@ mod receive_tests {
         assert!(transport.receive().await.is_none());
     }
 
+    type Reply = TxJsonRpcMessage<RoleServer>;
+
+    /// The line limit of the wire: 1 MiB without the newline.
+    const LINE_LIMIT: usize = 1_048_576;
+
+    /// The bytes `item` adds to an empty buffer.
+    fn encoded(item: Reply) -> BytesMut {
+        let mut buf = BytesMut::new();
+        BoundedEncoder::new().encode(item, &mut buf).unwrap();
+        buf
+    }
+
+    fn text_reply(id: RequestId, text: &str) -> Reply {
+        let result = CallToolResult::success(vec![ContentBlock::text(text)]);
+        Reply::response(ServerResult::CallToolResult(result), id)
+    }
+
+    /// The line of a [`text_reply`] with the id 7, without its newline.
+    /// `text` is in its escaped form.
+    fn text_line(text: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"result":{{"resultType":"complete","content":[{{"type":"text","text":"{text}"}}],"isError":false}}}}"#
+        )
+    }
+
+    fn reply_limit_error(id: Option<Value>) -> Value {
+        let mut frame = json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message":
+            "The reply exceeds the size limit. The call may have taken effect: do not repeat it \
+             blindly. For a submission whose transaction hash or business ID you know, use \
+             `stellar_transaction_status`." } });
+        if let Some(id) = id {
+            frame["id"] = id;
+        }
+        frame
+    }
+
+    /// A reply of exactly the limit is written; one byte more becomes the
+    /// fixed error with the same `id`.
+    #[test]
+    fn a_reply_over_the_limit_becomes_the_fixed_error() {
+        let text = "x".repeat(LINE_LIMIT - text_line("").len());
+        let exact = encoded(text_reply(RequestId::Number(7), &text));
+        assert_eq!(exact.len(), LINE_LIMIT + 1);
+        assert!(exact == format!("{}\n", text_line(&text)).as_bytes());
+
+        let over = encoded(text_reply(RequestId::Number(7), &format!("{text}x")));
+        assert_eq!(frames(&over), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// The limit counts the escaped bytes: a newline in a text takes two.
+    #[test]
+    fn the_limit_counts_escaped_bytes() {
+        let room = LINE_LIMIT - text_line("").len();
+        let (pairs, rest) = (room / 2, "x".repeat(room % 2));
+        let text = format!("{}{rest}", "\n".repeat(pairs));
+        let exact = encoded(text_reply(RequestId::Number(7), &text));
+        assert_eq!(exact.len(), LINE_LIMIT + 1);
+        let escaped = format!("{}{rest}", "\\n".repeat(pairs));
+        assert!(exact == format!("{}\n", text_line(&escaped)).as_bytes());
+
+        let over = encoded(text_reply(RequestId::Number(7), &format!("{text}x")));
+        assert_eq!(frames(&over), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// An `id` that leaves exactly enough room stays on the fixed error. With
+    /// one byte more the error goes out without it.
+    #[test]
+    fn an_id_that_does_not_fit_is_left_out_of_the_fixed_error() {
+        let overhead = serde_json::to_vec(&reply_limit_error(Some(json!(""))))
+            .unwrap()
+            .len();
+        let id = "i".repeat(LINE_LIMIT - overhead);
+        let text = "x".repeat(1024);
+
+        let fits = encoded(text_reply(RequestId::String(id.as_str().into()), &text));
+        assert_eq!(fits.len(), LINE_LIMIT + 1);
+        assert_eq!(frames(&fits), [reply_limit_error(Some(json!(id)))]);
+
+        let longer = RequestId::String(format!("{id}i").into());
+        let over = encoded(text_reply(longer, &text));
+        assert_eq!(frames(&over), [reply_limit_error(None)]);
+    }
+
+    /// An error of the server itself over the limit becomes the fixed one.
+    #[test]
+    fn an_error_over_the_limit_becomes_the_fixed_error() {
+        let long = "x".repeat(LINE_LIMIT);
+        let error = Reply::error(
+            ErrorData::invalid_params(long, None),
+            Some(RequestId::Number(7)),
+        );
+        assert_eq!(frames(&encoded(error)), [reply_limit_error(Some(json!(7)))]);
+    }
+
+    /// An oversized reply or notification leaves the frame queued before it
+    /// and the frame after it intact, and each is logged with a fixed text.
+    #[test]
+    fn an_oversized_frame_leaves_its_neighbors_intact() {
+        let log = stellar_agent_test_support::CaptureWriter::new();
+        let _inert = stellar_agent_test_support::log_capture::inert_dispatcher();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_writer(log.clone())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let long = "x".repeat(LINE_LIMIT);
+        let mut encoder = BoundedEncoder::new();
+        let mut buf = BytesMut::new();
+        encoder
+            .encode(text_reply(RequestId::Number(1), "before"), &mut buf)
+            .unwrap();
+        let queued = buf.clone();
+
+        let notification = Reply::notification(ServerNotification::CustomNotification(
+            CustomNotification::new("notifications/test", Some(json!({ "text": long }))),
+        ));
+        encoder.encode(notification, &mut buf).unwrap();
+        assert_eq!(buf, queued, "the notification leaves no byte");
+        assert_eq!(
+            log.captured_str(),
+            "ERROR a notification over the line limit is dropped\n"
+        );
+
+        encoder
+            .encode(text_reply(RequestId::Number(2), &long), &mut buf)
+            .unwrap();
+        encoder
+            .encode(text_reply(RequestId::Number(3), "after"), &mut buf)
+            .unwrap();
+        assert!(buf.starts_with(&queued));
+        let frames = frames(&buf);
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(frames[0]["result"]["content"][0]["text"], "before");
+        assert_eq!(frames[1], reply_limit_error(Some(json!(2))));
+        assert_eq!(frames[2]["id"], 3);
+        assert_eq!(frames[2]["result"]["content"][0]["text"], "after");
+    }
+
+    /// A request over the limit fails to encode and leaves the buffer as it
+    /// was, so its sender does not wait for an answer.
+    #[test]
+    fn a_request_over_the_limit_fails() {
+        let long = "x".repeat(LINE_LIMIT);
+        let request =
+            ServerRequest::CustomRequest(CustomRequest::new("test", Some(json!({ "text": long }))));
+        let mut buf = BytesMut::from(&b"queued\n"[..]);
+        let refused =
+            BoundedEncoder::new().encode(Reply::request(request, RequestId::Number(1)), &mut buf);
+        assert!(matches!(
+            refused,
+            Err(JsonRpcMessageCodecError::MaxLineLengthExceeded)
+        ));
+        assert_eq!(&buf[..], b"queued\n");
+    }
+
+    /// The transport writes the fixed error for an oversized reply, and the
+    /// next reply after it.
+    #[tokio::test]
+    async fn the_transport_bounds_the_replies_it_sends() {
+        let (mut transport, mut peer) = transport();
+        let long = "x".repeat(LINE_LIMIT);
+        transport
+            .send(text_reply(RequestId::Number(1), &long))
+            .await
+            .unwrap();
+        transport
+            .send(text_reply(RequestId::Number(2), "after"))
+            .await
+            .unwrap();
+        drop(transport);
+
+        let written = written(&mut peer).await;
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(written[0], reply_limit_error(Some(json!(1))));
+        assert_eq!(written[1]["result"]["content"][0]["text"], "after");
+    }
+
+    /// The encoder removes the client text of rmcp's two errors and keeps the
+    /// supported versions.
+    #[test]
+    fn the_client_text_of_rmcp_errors_is_removed() {
+        let unsupported = ErrorData::unsupported_protocol_version(
+            serde_json::from_value(json!("credmarker7")).unwrap(),
+            &[ProtocolVersion::V_2025_11_25],
+        );
+        assert_eq!(
+            frames(&encoded(Reply::error(
+                unsupported,
+                Some(RequestId::Number(1))
+            ))),
+            [json!({ "jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32022, "message": "Unsupported protocol version",
+                "data": { "supported": ["2025-11-25"] } } })]
+        );
+        let malformed = ErrorData::invalid_params(
+            "invalid parameters for tools/call",
+            Some(json!({ "detail": "credmarker7" })),
+        );
+        assert_eq!(
+            frames(&encoded(Reply::error(
+                malformed,
+                Some(RequestId::Number(1))
+            ))),
+            [json!({ "jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32602, "message": "invalid parameters for tools/call" } })]
+        );
+    }
+
+    /// A tool result and another error with the keys `requested`, `supported`
+    /// and `detail` pass unchanged.
+    #[test]
+    fn other_frames_with_the_same_keys_pass_unchanged() {
+        let data = json!({ "requested": "a", "supported": ["b"], "detail": "c" });
+        let mut result = CallToolResult::structured(data.clone());
+        result.content = vec![ContentBlock::text("text")];
+        let reply = Reply::response(ServerResult::CallToolResult(result), RequestId::Number(1));
+        assert_eq!(
+            frames(&encoded(reply)),
+            [json!({ "jsonrpc": "2.0", "id": 1, "result": {
+                "content": [{ "type": "text", "text": "text" }], "isError": false,
+                "resultType": "complete",
+                "structuredContent":
+                    { "requested": "a", "supported": ["b"], "detail": "c" } } })]
+        );
+        let error = Reply::error(
+            ErrorData::invalid_params("Unsupported protocol version", Some(data)),
+            Some(RequestId::Number(2)),
+        );
+        assert_eq!(
+            frames(&encoded(error)),
+            [json!({ "jsonrpc": "2.0", "id": 2, "error": {
+                "code": -32602, "message": "Unsupported protocol version",
+                "data": { "requested": "a", "supported": ["b"], "detail": "c" } } })]
+        );
+    }
+
+    /// A request leaves the transport without its progress token, so rmcp
+    /// keeps nothing of it after a cancel. Its other metadata and its
+    /// parameters are unchanged. The token of a method the server does not
+    /// know is removed too.
+    #[tokio::test]
+    async fn a_request_loses_its_progress_token_alone() {
+        let (mut transport, mut peer) = transport();
+        for (id, method) in [(1, "tools/call"), (2, "tools/list"), (3, "test/unknown")] {
+            for token in [json!("t".repeat(1024)), json!(5)] {
+                let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {
+                    "name": "stellar_balances", "arguments": { "progressToken": "argument" },
+                    "_meta": { "progressToken": token, "other": { "progressToken": "inner" },
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } });
+                peer.1
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let Some(JsonRpcMessage::Request(read)) = transport.receive().await else {
+                    panic!("{method}: the request is read");
+                };
+                assert_eq!(read.id, RequestId::Number(id));
+                let meta = read.request.get_meta();
+                assert_eq!(meta.get_progress_token(), None, "{method}");
+                assert_eq!(
+                    Value::Object(meta.0.0.clone()),
+                    json!({ "other": { "progressToken": "inner" },
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28" }),
+                    "{method}"
+                );
+                if let ClientRequest::CallToolRequest(call) = &read.request {
+                    assert_eq!(call.params.name, "stellar_balances");
+                    assert_eq!(
+                        call.params.arguments.clone().map(Value::Object),
+                        Some(json!({ "progressToken": "argument" }))
+                    );
+                } else {
+                    assert_ne!(method, "tools/call");
+                }
+            }
+        }
+    }
+
+    /// A `close` that waits for a held writer is bounded by the shutdown
+    /// wait of five seconds. The clock is paused, so the wait passes at once.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_shutdown_wait_bounds_a_close_that_blocks() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let server = WalletServer::new(
+            Profile::builder_testnet_named("shutdown-close", "s", "a", "n", "a")
+                .with_noop_engine()
+                .build(),
+        )
+        .unwrap();
+        let (transport, mut peer) = transport();
+        let lock = std::sync::Arc::clone(&transport.write);
+        let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            serve_on_until(server, transport, async {
+                let _ = signalled.await;
+            })
+            .await
+            .map_err(|error| error.to_string())
+        });
+        let initialize = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "close", "version": "0" } } });
+        peer.1
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        peer.0.read_line(&mut answer).await.unwrap();
+        assert!(answer.contains("\"result\""), "{answer}");
+
+        let guard = lock.lock().await;
+        let signalled_at = tokio::time::Instant::now();
+        signal.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        // The paused clock moves in steps of a millisecond.
+        let elapsed = signalled_at.elapsed();
+        assert!(
+            (Duration::from_secs(5)..Duration::from_millis(5_010)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        drop(guard);
+    }
+
     /// An answer after the transport is closed ends the session.
     #[tokio::test]
     async fn an_answer_after_close_ends_the_session() {
@@ -1067,9 +1403,10 @@ mod tests {
     )]
 
     use super::{
-        ProfileStateLayout, STARTUP_STATE_LAYOUT, mcp_disabled_refusal,
-        profile_name_mismatch_refusal,
+        BuildRegistryError, ProfileStateLayout, STARTUP_STATE_LAYOUT, build_selected_server,
+        mcp_disabled_refusal, profile_name_mismatch_refusal,
     };
+    use stellar_agent_core::profile::name::ProfileNameSource;
     use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
     fn testnet_profile() -> Profile {
@@ -1111,6 +1448,34 @@ mod tests {
         );
     }
 
+    /// A profile directory that cannot be resolved is named as such, not as the
+    /// policy directory.
+    #[test]
+    #[serial_test::serial]
+    fn unresolved_profile_directory_is_named() {
+        #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let profile = testnet_profile();
+        std::fs::remove_file(
+            storage_sandbox
+                .path()
+                .join(stellar_agent_test_support::sandbox::MARKER),
+        )
+        .expect("remove the sandbox marker");
+        let error = build_selected_server(
+            profile,
+            ProfileNameSource::Default,
+            stellar_agent_core::audit_log::BindingCheck::CheckOnly,
+        )
+        .err();
+        assert!(
+            matches!(error, Some(BuildRegistryError::ProfileDirResolutionFailed)),
+            "{error:?}"
+        );
+    }
+
     // ── D6: selected name vs. the name derived from the profile's contents ───
 
     #[test]
@@ -1131,7 +1496,7 @@ mod tests {
             "refusal must name the offending field: {message}"
         );
         assert!(
-            message.contains("profile init --profile <name>"),
+            message.contains("profile init --profile NAME"),
             "refusal must name the recovery command: {message}"
         );
         assert!(

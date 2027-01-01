@@ -9,13 +9,25 @@ pub mod v1_engine_mock;
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::CallToolResult;
+use stellar_agent_test_support::rpc_credential::{
+    RPC_CREDENTIAL, RPC_CREDENTIAL_HEADER, carries_rpc_credential,
+};
 use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, get_network_result};
+
+/// The code of a write entry that a mainnet profile without complete setup
+/// meets in this build.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub const UNADMITTED_MAINNET_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    "network.mainnet_write_forbidden"
+};
 
 /// Signed testnet provenance for a synthetic payment-approval engine's isolated fixture.
 #[allow(dead_code, clippy::expect_used, reason = "shared test fixture")]
 pub fn payment_recovery_policy(
     server: &stellar_agent_mcp::server::WalletServer,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::{
         PolicyStateStore,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -33,7 +45,7 @@ pub fn payment_recovery_policy(
     let owner = ed25519_dalek::SigningKey::from_bytes(&[61; 32]);
     std::fs::write(
         &path,
-        stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(&body, &owner),
+        stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &owner),
     )
     .expect("signed fixture policy");
     load_verified_policy(
@@ -538,6 +550,50 @@ pub fn business_envelope_details(result: &CallToolResult) -> Option<serde_json::
 // Timeout harness
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Overrides the confirmation poll of the Testnet submission fixtures.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub async fn report_failed_transaction(rpc: &wiremock::MockServer, result_xdr: Option<String>) {
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"method":"getTransaction"}),
+    ))
+    .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+        serde_json::json!({
+            "status":"FAILED", "latestLedger":1006, "oldestLedger":1, "resultXdr":result_xdr
+        }),
+    ))
+    .with_priority(1)
+    .mount(rpc)
+    .await;
+}
+
+/// Checks a tool's failure and looks up the identifiers from the bytes it sent.
+#[allow(dead_code, reason = "shared across integration-test binaries")]
+pub async fn assert_failed_submission(
+    rpc: &wiremock::MockServer,
+    result: &CallToolResult,
+    expected_code: &str,
+    reason: &str,
+) {
+    let (code, message, _) = assert_business_envelope(result);
+    assert_eq!(code, expected_code);
+    assert_eq!(
+        message,
+        format!(
+            "{reason}. {}",
+            stellar_agent_core::error::signed_retry(None)
+        )
+    );
+    let requests = stellar_agent_test_support::rpc_requests(rpc).await;
+    let signed = stellar_agent_test_support::sent_envelopes(&requests)
+        .next()
+        .expect("sent transaction");
+    stellar_agent_test_support::signed_envelope::assert_failed_transaction_hashes(
+        &business_envelope_details(result).expect("failure details"),
+        signed,
+        TESTNET_PASSPHRASE,
+    );
+}
+
 /// A mocked endpoint that accepts every send and never confirms it.
 ///
 /// This is the shape the durable record exists for: the transaction was taken
@@ -748,7 +804,10 @@ impl wiremock::Respond for RpcErrorAnswer {
 pub fn operational_result(rpc_method: &str) -> Option<serde_json::Value> {
     match rpc_method {
         "getHealth" => Some(health_result("healthy")),
-        "getLedgers" => Some(ledgers_result(0)),
+        "getLedgers" => Some(ledgers_result(
+            stellar_agent_core::timefmt::now_unix_ms().expect("test clock") / 1_000,
+            0,
+        )),
         _ => None,
     }
 }
@@ -770,17 +829,16 @@ pub fn health_result(status: &str) -> serde_json::Value {
 }
 
 /// A `getLedgers` answer whose latest ledger [`OPERATIONAL_LATEST_LEDGER`]
-/// closed `age_secs` seconds before the call.
+/// closed `age_secs` seconds before `now_secs`.
 #[allow(
     dead_code,
     reason = "shared across integration-test binaries; unused in some"
 )]
 #[must_use]
-pub fn ledgers_result(age_secs: u64) -> serde_json::Value {
-    let now = stellar_agent_core::timefmt::now_unix_ms().expect("test clock") / 1000;
+pub fn ledgers_result(now_secs: u64, age_secs: u64) -> serde_json::Value {
     serde_json::json!({
         "latestLedger": OPERATIONAL_LATEST_LEDGER,
-        "latestLedgerCloseTime": (now - age_secs).to_string(),
+        "latestLedgerCloseTime": (now_secs - age_secs).to_string(),
         "oldestLedger": 1,
         "oldestLedgerCloseTime": 1,
         "cursor": OPERATIONAL_LATEST_LEDGER.to_string(),
@@ -1183,7 +1241,7 @@ pub fn timeout_profile_for(
 ///
 /// # Panics
 ///
-/// Panics if a line is not JSON.
+/// Panics if the log exists but cannot be read, or if a line is not JSON.
 #[must_use]
 #[allow(
     dead_code,
@@ -1192,7 +1250,7 @@ pub fn timeout_profile_for(
 pub fn audit_rows(
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Vec<serde_json::Value> {
-    let raw = std::fs::read_to_string(&profile.audit_log_path).unwrap_or_default();
+    let raw = stellar_agent_test_support::read_or_empty(&profile.audit_log_path);
     raw.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("each audit row must be JSON"))
@@ -1204,7 +1262,7 @@ pub fn audit_rows(
 ///
 /// # Panics
 ///
-/// Panics if a line is not JSON.
+/// Panics if the log exists but cannot be read, or if a line is not JSON.
 #[must_use]
 #[allow(
     dead_code,
@@ -1215,7 +1273,7 @@ pub fn audit_rows_for(
     profile: &stellar_agent_core::profile::schema::Profile,
     case_label: &str,
 ) -> Vec<serde_json::Value> {
-    let raw = std::fs::read_to_string(&profile.audit_log_path).unwrap_or_default();
+    let raw = stellar_agent_test_support::read_or_empty(&profile.audit_log_path);
     raw.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
@@ -1235,62 +1293,6 @@ pub fn rows_of_kind<'a>(rows: &'a [serde_json::Value], kind: &str) -> Vec<&'a se
     rows.iter()
         .filter(|row| row.get("kind").and_then(serde_json::Value::as_str) == Some(kind))
         .collect()
-}
-
-/// The provider credential the credential tests store and require, sent as
-/// the value of [`RPC_CREDENTIAL_HEADER`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub const RPC_CREDENTIAL: &str = "Bearer mcp-rpc-credential-0123456789";
-
-/// The header that carries [`RPC_CREDENTIAL`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub const RPC_CREDENTIAL_HEADER: &str = "X-API-Key";
-
-/// Whether `request` carries [`RPC_CREDENTIAL`] in [`RPC_CREDENTIAL_HEADER`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-#[must_use]
-pub fn carries_rpc_credential(request: &wiremock::Request) -> bool {
-    request
-        .headers
-        .get(RPC_CREDENTIAL_HEADER)
-        .is_some_and(|value| value.as_bytes() == RPC_CREDENTIAL.as_bytes())
-}
-
-/// Matches a request without [`RPC_CREDENTIAL`].
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-struct LacksRpcCredential;
-
-impl wiremock::Match for LacksRpcCredential {
-    fn matches(&self, request: &wiremock::Request) -> bool {
-        !carries_rpc_credential(request)
-    }
-}
-
-/// Answers every request on `server` that lacks [`RPC_CREDENTIAL`] with HTTP
-/// 401, ahead of the server's other mocks.
-#[allow(
-    dead_code,
-    reason = "shared across integration-test binaries; unused in some"
-)]
-pub async fn require_rpc_credential(server: &wiremock::MockServer) {
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(LacksRpcCredential)
-        .respond_with(wiremock::ResponseTemplate::new(401))
-        .with_priority(1)
-        .mount(server)
-        .await;
 }
 
 /// The keyring entry [`bind_rpc_credential`] stores the credential at.
@@ -1383,6 +1385,72 @@ pub fn bind_rpc_credential_for(
             .unwrap_or_else(|e| {
                 panic!("case {case_label}: set_password for the RPC credential: {e}")
             });
+    }
+}
+
+/// Why a tool gets no client for the primary endpoint of its profile.
+#[allow(
+    dead_code,
+    reason = "shared across integration-test binaries; unused in some"
+)]
+#[derive(Clone, Copy, Debug)]
+pub enum PrimaryClientFault {
+    /// The keyring lacks the entry the profile names.
+    MissingEntry,
+    /// The entry holds an empty value.
+    UnusableCredential,
+    /// The transport refuses the URL of the profile.
+    RefusedUrl,
+}
+
+#[allow(
+    dead_code,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "shared across integration-test binaries; assertions name the fault"
+)]
+impl PrimaryClientFault {
+    pub const ALL: [Self; 3] = [
+        Self::MissingEntry,
+        Self::UnusableCredential,
+        Self::RefusedUrl,
+    ];
+
+    /// Gives `profile` this fault under the installed mock keyring.
+    pub fn apply(self, profile: &mut stellar_agent_core::profile::schema::Profile) {
+        use stellar_agent_core::profile::schema::ProviderRole::Primary;
+        if matches!(self, Self::RefusedUrl) {
+            profile.rpc_url = "ftp://transport.invalid".to_owned();
+            return;
+        }
+        bind_rpc_credential(profile, Primary, true);
+        let entry = rpc_credential_entry(Primary);
+        let entry =
+            keyring_core::Entry::new(&entry.service, &entry.account).expect("credential entry");
+        match self {
+            Self::MissingEntry => entry.delete_credential().expect("delete the credential"),
+            _ => entry.set_password("").expect("empty the credential"),
+        }
+    }
+
+    /// Asserts the answer of a tool to this fault: a business refusal for a
+    /// credential, and a protocol error for the URL.
+    pub fn assert_answer(self, tool: &str, answer: Result<CallToolResult, rmcp::ErrorData>) {
+        let code = match self {
+            Self::MissingEntry => "auth.keyring_not_found",
+            Self::UnusableCredential => "network.rpc_credential_refused",
+            Self::RefusedUrl => {
+                let error = answer.expect_err("a refused URL is a protocol error");
+                assert!(
+                    error.message.contains("rpc_client_error"),
+                    "{tool}: {error}"
+                );
+                return;
+            }
+        };
+        let answer = answer.unwrap_or_else(|error| panic!("{tool} {self:?}: {error}"));
+        let (got, _, text) = assert_business_envelope(&answer);
+        assert_eq!(got, code, "{tool} {self:?}: {text}");
     }
 }
 

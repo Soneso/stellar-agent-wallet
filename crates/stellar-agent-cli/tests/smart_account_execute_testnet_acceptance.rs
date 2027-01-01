@@ -81,7 +81,7 @@ use stellar_agent_smart_account::deployment::{
 use stellar_agent_smart_account::managers::rules::{
     parse_c_strkey_to_smart_account, parse_g_strkey_to_signer_address,
 };
-use stellar_agent_test_support::testnet_helpers::fund_sac_balance;
+use stellar_agent_test_support::testnet_helpers::{assert_submitted_address_v2, fund_sac_balance};
 use stellar_xdr::{
     Int128Parts, InvokeContractArgs, Limits, ScString, ScSymbol, ScVal, StringM, WriteXdr as _,
 };
@@ -296,7 +296,7 @@ async fn smart_account_execute_full_flow_testnet_acceptance() {
     let bootstrap_s_strkey = s_strkey_from_seed(&bootstrap_seed);
 
     // ── Fresh External-Ed25519 rule signer (the agent's key) ────────────────
-    let (_rule_signer_g, rule_signer_seed, rule_signer_pubkey) = fresh_keypair();
+    let (rule_signer_g, rule_signer_seed, rule_signer_pubkey) = fresh_keypair();
     let rule_signer_hex = hex::encode(rule_signer_pubkey);
     let rule_signer_s_strkey = s_strkey_from_seed(&rule_signer_seed);
 
@@ -530,6 +530,14 @@ async fn smart_account_execute_full_flow_testnet_acceptance() {
         Some(&rule_signer_hex[..8]),
         "envelope must report the rule signer's pubkey prefix"
     );
+    assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        tx_hash,
+        &smart_account,
+        &[&rule_signer_g],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 
     let balance_after = xlm_stroops_balance(&recipient_g).await;
     #[allow(

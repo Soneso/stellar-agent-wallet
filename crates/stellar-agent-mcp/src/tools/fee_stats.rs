@@ -2,12 +2,13 @@
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use stellar_agent_network::{
     FeeReadCompositionError, ReadClientError, ReadEndpoint, read_fee_statistics,
@@ -17,11 +18,10 @@ use stellar_agent_network::{
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarFeeStatsArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// Optional Stellar RPC URL override matching an endpoint configured on the
-    /// active security profile.
+    /// One of the endpoints that the wallet's profile names. Default: its first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_url: Option<String>,
 }
@@ -29,7 +29,6 @@ pub struct StellarFeeStatsArgs {
 #[mcp_tool_router]
 #[tool_router(router = fee_stats_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Fetches Stellar RPC `getFeeStats`.
     #[mcp_tool_item(
         name = "stellar_fee_stats",
         destructive_hint = false,
@@ -38,9 +37,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_fee_stats",
-        description = "Fetch Stellar RPC getFeeStats. Returns classic inclusion_fee and \
-                       soroban_inclusion_fee percentile distributions. read_only_hint=true; \
-                       destructive_hint=false.",
+        description = "Read what recent transactions bid for inclusion, in stroops per operation: \
+            inclusion_fee for classic ones, such as payments, and soroban_inclusion_fee for \
+            contract calls, each with percentiles. Needed only to explain or choose a fee: the fee \
+            value `auto` reads the same numbers itself.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_fee_stats(
@@ -51,7 +51,7 @@ impl WalletServer {
             "chain_id": &args.chain_id,
             "rpc_url_override": args.rpc_url.is_some(),
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_fee_stats", &args_value, &args.chain_id)
             .await
@@ -71,7 +71,7 @@ impl WalletServer {
                 let json = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
             Err(FeeReadCompositionError::Client(ReadClientError::InvalidInput(error))) => Err(
                 rmcp::ErrorData::invalid_params(format!("invalid rpc_url: {error}"), None),
@@ -80,14 +80,9 @@ impl WalletServer {
                 crate::tools::common::rpc_client_failure(&error)
             }
             Err(FeeReadCompositionError::Fetch(err)) => {
-                let wallet_err = stellar_agent_core::WalletError::Network(err);
-                let envelope = crate::tools::common::redacted_wallet_error_envelope(&wallet_err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                Ok(result)
+                Ok(crate::tools::common::ledger_err_result(
+                    &stellar_agent_core::WalletError::Network(err),
+                ))
             }
         }
     }
@@ -106,7 +101,7 @@ impl WalletServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -130,7 +125,7 @@ mod tests {
 
     const PROFILE_RPC: &str = "https://rpc.profile.example/v1";
 
-    fn fee_stats_payload(latest_ledger: u64) -> serde_json::Value {
+    pub(crate) fn fee_stats_payload(latest_ledger: u64) -> serde_json::Value {
         let fees = serde_json::json!({
             "max": "1000", "min": "100", "mode": "100",
             "p10": "100", "p20": "110", "p30": "120", "p40": "130",
@@ -289,11 +284,11 @@ mod tests {
             &profile,
             &stellar_agent_core::profile::ResolvedProfileName::from_flag("read"),
             &directory,
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         );
         if stellar_agent_core::build_info::MAINNET_WRITE {
             let context = context.unwrap();
-            server.mainnet_context = Some(Arc::new(context));
+            server.write_context = Some(Arc::new(crate::server::WriteContext::Mainnet(context)));
             // A stale public view cannot replace the checked profile's admission endpoints.
             Arc::make_mut(&mut server.profile).rpc_url = "https://stale.example/rpc".into();
             let active_res = server

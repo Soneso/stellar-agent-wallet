@@ -138,7 +138,7 @@ fn an_engine_build_leaves_another_profiles_older_form_entry() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout.contains("older base64 form"), "{stdout}");
     assert!(
-        stdout.contains("enroll-owner-key --profile owner-b --force"),
+        stdout.contains("enroll-owner-key --profile owner-b --secret-env OWNER_KEY --force"),
         "{stdout}"
     );
     assert_eq!(

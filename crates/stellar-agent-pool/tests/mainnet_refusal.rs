@@ -44,14 +44,10 @@ async fn pool() -> ChannelPool {
     ChannelPool::from_records(vec![ChannelRecord::new(CHANNEL_INDEX, &key)], vec![100]).unwrap()
 }
 
-/// Submits one payment through `pool` against `server` under `passphrase`
+/// Submits one payment through `pool` against `url` under `passphrase`
 /// and returns the result with the number of seed copies the call made.
-async fn submit(
-    pool: &ChannelPool,
-    server: &MockServer,
-    passphrase: &str,
-) -> (Result<(), PoolError>, usize) {
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
+async fn submit(pool: &ChannelPool, url: &str, passphrase: &str) -> (Result<(), PoolError>, usize) {
+    let client = StellarRpcClient::new(url).unwrap();
     let fixture = common::RecorderFixture::new();
     let before = SEED_COPIES.load(Ordering::SeqCst);
     let result = submit_pooled(
@@ -63,11 +59,12 @@ async fn submit(
         Duration::from_secs(1),
         &fixture.recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
     .await
@@ -75,28 +72,38 @@ async fn submit(
     (result, SEED_COPIES.load(Ordering::SeqCst) - before)
 }
 
-/// A mainnet passphrase is refused with the network's write refusal before
+/// A mainnet passphrase or recognized mainnet URL is refused with the network's write refusal before
 /// a channel is acquired, the seed is copied, or a request is made.
 #[tokio::test]
 #[serial]
 async fn submit_pooled_refuses_mainnet_before_the_seed_copy() {
-    let pool = pool().await;
     let server = MockServer::start().await;
 
-    let (result, copies) = submit(&pool, &server, MAINNET_PASSPHRASE).await;
-
-    assert!(
-        matches!(
-            result,
-            Err(PoolError::Wallet(WalletError::Network(
-                NetworkError::MainnetWriteForbidden
-            )))
+    for (url, passphrase) in [
+        (server.uri(), MAINNET_PASSPHRASE),
+        (
+            server.uri().replace("127.0.0.1", "pubnet.localhost"),
+            TESTNET_PASSPHRASE,
         ),
-        "got: {result:?}"
-    );
-    assert_eq!(copies, 0, "no seed copy before the refusal");
-    assert_eq!(pool.free_count(), 1);
-    assert_eq!(pool.in_flight_count(), 0);
+    ] {
+        let pool = pool().await;
+        let (result, copies) = submit(&pool, &url, passphrase).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(PoolError::Wallet(WalletError::Network(
+                    NetworkError::MainnetWriteForbidden
+                )))
+            ),
+            "got: {result:?}"
+        );
+        assert_eq!(copies, 0, "no seed copy before the refusal");
+        assert!(
+            pool.acquire().is_ok(),
+            "refusal must leave the channel free"
+        );
+    }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -108,7 +115,7 @@ async fn submit_pooled_copies_the_seed_once_on_testnet() {
     let pool = pool().await;
     let server = MockServer::start().await;
 
-    let (result, copies) = submit(&pool, &server, TESTNET_PASSPHRASE).await;
+    let (result, copies) = submit(&pool, &server.uri(), TESTNET_PASSPHRASE).await;
 
     assert!(result.is_err(), "the mock endpoint serves nothing");
     assert_eq!(copies, 1);

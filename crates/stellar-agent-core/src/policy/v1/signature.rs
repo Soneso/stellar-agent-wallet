@@ -1,121 +1,35 @@
-//! BLAKE3 digest and ed25519 signature verification for policy documents.
+//! BLAKE3 digests and ed25519 signatures of policy documents.
 //!
-//! Three primitives:
+//! An owner key signs three kinds of digest: a policy body, an owner
+//! rotation, and a reset of the window state. The last two start with their own
+//! domain text, so a signature for one purpose is not valid for another.
 //!
-//! 1. [`crate::policy::v1::signature::digest`] — computes a BLAKE3 hash of the canonical policy bytes.
-//! 2. [`crate::policy::v1::signature::sign`] — produces an ed25519 signature over the digest using the
-//!    owner signing key.  It is the exact inverse of [`crate::policy::v1::signature::verify`].
-//! 3. [`crate::policy::v1::signature::verify`] — verifies an ed25519 signature over the digest using the
-//!    owner public key.
-//!
-//! Owner rotation uses [`build_owner_rotation`](crate::policy::v1::signature::build_owner_rotation)
-//! and [`verify_owner_rotation`](crate::policy::v1::signature::verify_owner_rotation).
-//! The previous owner signs a separate domain that binds both keys and the body.
-//!
-//! ## Dependencies
-//!
-//! - `ed25519-dalek` is used for signature production and verification.  No
-//!   hand-rolled ed25519.
-//! - `blake3` is used for hashing.  `subtle::ConstantTimeEq` is NOT needed
-//!   here: `ed25519_dalek::VerifyingKey::verify_strict` is already
-//!   internally constant-time on the signature comparison step.
-//!
-//! ## blake3 non-secret-input note
-//!
-//! The `canonical_bytes` input to `digest` is the canonical form of the
-//! policy file — a non-secret operator-readable document.  BLAKE3's
-//! compression function is NOT required to be constant-time for this input
-//! (the input is not secret).  If a future change ever passes secret bytes
-//! into a `blake3` call, this property must be re-evaluated.
-//!
-//! ## Caller contract for `verify`
-//!
-//! The `profile` name is not used inside `verify` itself — it is supplied by
-//! the caller in [`crate::policy::v1::loader::load_signed_policy`] when constructing the
-//! [`crate::policy::PolicyError::OwnerSignatureInvalid`] error variant.
-//! `verify` returns a generic `()` on success or
-//! [`crate::policy::PolicyError::OwnerSignatureInvalid`] with the caller-
-//! supplied profile name on failure.  The split avoids coupling `signature.rs`
-//! to the loader's profile-name plumbing while preserving the typed error.
+//! Hashing and verification take public inputs only, so they need no constant
+//! time. Signing takes a secret key.
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
 use crate::policy::PolicyError;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the BLAKE3 digest of `canonical_bytes`.
+/// Computes the BLAKE3 digest that the owner signs.
 ///
-/// The output is a fixed 32-byte array suitable as the pre-image for
-/// [`verify`].
-///
-/// The input MUST be the output of
-/// [`super::canonical::canonical_bytes`] — non-secret, policy-file bytes
-/// with the `[signature]` table excluded.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::signature::digest;
-///
-/// let bytes = b"version = 1\nscope = \"profile:default\"\n";
-/// let d = digest(bytes);
-/// assert_eq!(d.len(), 32);
-///
-/// // Same input always yields the same digest.
-/// assert_eq!(digest(bytes), digest(bytes));
-/// ```
+/// For a policy, the input must be the output of
+/// [`super::canonical::canonical_bytes`]. The input must be public: hashing
+/// secret bytes here would need a new look at timing.
 #[must_use]
 pub fn digest(canonical_bytes: &[u8]) -> [u8; 32] {
-    // blake3::hash is deterministic and pure-Rust (the "pure" feature is
-    // enabled in the workspace dep, see Cargo.toml comment).
     let h = blake3::hash(canonical_bytes);
-    // `as_bytes()` returns `&[u8; 32]`; copy into an owned array.
     *h.as_bytes()
 }
 
-/// Verifies an ed25519 signature over `digest` using `owner_pubkey`.
+/// Verifies the owner's ed25519 signature over `digest`.
 ///
-/// Uses `ed25519_dalek::VerifyingKey::verify_strict` which is internally
-/// constant-time on the signature check (cofactor-checked, no malleability
-/// acceptance).
-///
-/// On success returns `Ok(())`.  On failure returns
-/// [`PolicyError::OwnerSignatureInvalid`] with the `profile` name supplied by
-/// the caller and an empty `rules_with_signed_optional_keys`.  The caller
-/// (typically [`crate::policy::v1::loader::load_signed_policy`]) provides
-/// `profile` so this function does not need to know the profile name itself,
-/// and fills the rule indexes from the document it holds.
+/// `profile` only names the profile in the error.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::OwnerSignatureInvalid`] when:
-///
-/// - `owner_pubkey` is not a valid compressed ed25519 point.
-/// - The signature does not verify against `digest` and `owner_pubkey`.
-///
-/// # Examples
-///
-/// ```
-/// use ed25519_dalek::{SigningKey, Signer};
-/// use rand_core::OsRng;
-/// use stellar_agent_core::policy::v1::signature::{digest, verify};
-///
-/// let signing_key = SigningKey::from_bytes(&{
-///     let mut bytes = [0u8; 32];
-///     rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-///     bytes
-/// });
-/// let pubkey_bytes = signing_key.verifying_key().to_bytes();
-///
-/// let canonical = b"version = 1\nscope = \"profile:default\"\n";
-/// let d = digest(canonical);
-/// let sig_bytes: [u8; 64] = signing_key.sign(&d).to_bytes();
-///
-/// verify(&d, &sig_bytes, &pubkey_bytes, "alice").unwrap();
-/// ```
+/// Returns [`PolicyError::OwnerSignatureInvalid`] when `owner_pubkey` is not a
+/// valid point or the signature does not verify.
 pub fn verify(
     digest: &[u8; 32],
     signature: &[u8; 64],
@@ -125,78 +39,52 @@ pub fn verify(
     let key =
         VerifyingKey::from_bytes(owner_pubkey).map_err(|_| PolicyError::OwnerSignatureInvalid {
             profile: profile.to_owned(),
-            rules_with_signed_optional_keys: Vec::new(),
         })?;
 
     let sig = Signature::from_bytes(signature);
 
-    // `verify_strict` requires that the signature passes the cofactor check
-    // and rejects the small-subgroup edge cases that `verify` accepts for
-    // batch-verification compatibility.  This is the correct choice for a
-    // single-signature path.
+    // `verify_strict` also refuses keys and signature points of small order.
+    // With such a key one signature can be valid for several messages.
     key.verify_strict(digest, &sig)
         .map_err(|_| PolicyError::OwnerSignatureInvalid {
             profile: profile.to_owned(),
-            rules_with_signed_optional_keys: Vec::new(),
         })
 }
 
-/// Produces an ed25519 signature over `digest` using `signing_key`.
+/// Signs `digest` with the owner key. [`verify`] accepts the result.
 ///
-/// This is the exact inverse of [`verify`]: for any `digest` and `signing_key`,
-///
-/// ```text
-/// verify(digest, &sign(digest, signing_key), &signing_key.verifying_key().to_bytes(), p)
-/// ```
-///
-/// returns `Ok(())` for every profile name `p`.
-///
-/// The `digest` MUST be the output of [`digest`] over the
-/// [`super::canonical::canonical_bytes`] of the policy document (the
-/// `[signature]` table excluded).  Signing any other pre-image produces a
-/// signature the loader will reject.
-///
-/// The returned bytes are the raw 64-byte ed25519 signature.  Callers writing
-/// the on-disk `[signature]` table hex-encode them; the loader hex-decodes and
-/// passes them straight to [`verify`].
+/// For a policy, `digest` must be the [`digest`] of its canonical bytes; the
+/// loader refuses a signature over anything else. The policy file holds the
+/// result as hex.
 ///
 /// # Examples
 ///
 /// ```
 /// use ed25519_dalek::SigningKey;
-/// use rand_core::OsRng;
 /// use stellar_agent_core::policy::v1::signature::{digest, sign, verify};
 ///
-/// let signing_key = SigningKey::from_bytes(&{
-///     let mut bytes = [0u8; 32];
-///     rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-///     bytes
-/// });
+/// let signing_key = SigningKey::from_bytes(&[7; 32]);
 /// let pubkey = signing_key.verifying_key().to_bytes();
 ///
 /// let d = digest(b"version = 1\nscope = \"profile:default\"\n");
-/// let sig = sign(&d, &signing_key);
-///
-/// verify(&d, &sig, &pubkey, "alice").unwrap();
+/// verify(&d, &sign(&d, &signing_key), &pubkey, "alice").unwrap();
 /// ```
 #[must_use]
 pub fn sign(digest: &[u8; 32], signing_key: &SigningKey) -> [u8; 64] {
-    // `ed25519_dalek::SigningKey::sign` is deterministic (RFC 8032 §5.1.6):
-    // the nonce is derived from the key and message, so signing the same
-    // digest with the same key always yields the same 64 bytes.  This matches
-    // `verify_strict` on the read side — no domain separation or pre-hashing
-    // is applied here because none is applied there.
+    // Ed25519 derives the nonce from the key and the message (RFC 8032, section
+    // 5.1.6), so no random source can weaken the signature.
     signing_key.sign(digest).to_bytes()
 }
 
-/// Builds the digest authorized by the previous owner.
+/// Computes the digest the previous owner signs to hand a policy over.
 ///
-/// The message is `stellar-agent-owner-rotation-v1`, followed by the previous
-/// and new public keys, then BLAKE3 of the canonical body without either
-/// signature table. Each key and digest occupies exactly 32 bytes.
+/// The message is `stellar-agent-owner-rotation-v1`, the previous and the new
+/// public key, and the digest of the canonical body without either signature
+/// table. Each key and digest has exactly 32 bytes, so no field can run into
+/// the next.
 ///
 /// # Errors
-/// Refuses a body that cannot be canonicalized.
+/// Returns an error when the body has no canonical form.
 pub fn owner_rotation_digest(
     raw: &str,
     previous_owner: &[u8; 32],
@@ -210,7 +98,13 @@ pub fn owner_rotation_digest(
     Ok(digest(&message))
 }
 
-/// The reset fields authorized by the pinned policy owner.
+/// The facts that an owner signs to authorize a reset of the window state.
+///
+/// The signer is the pinned owner, or the enrolled owner when no pin exists and
+/// the installation is not enabled. A reset clears rolling usage and keeps the
+/// use of total budgets. The store hash, the generations, and the
+/// challenge bind the signature to one state of the store and one attempt, so
+/// it cannot authorize a later reset.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowResetStatement<'a> {
     /// The selected profile name.
@@ -231,12 +125,12 @@ pub struct WindowResetStatement<'a> {
     pub challenge: [u8; 32],
 }
 
-/// Computes the domain-separated BLAKE3 digest for an owner-authorized reset.
+/// Computes the domain-separated BLAKE3 digest of a reset statement.
 ///
-/// Strings carry a u32 big-endian byte length. Optional fields carry a zero
-/// byte when absent, or a one byte followed by their value. Generations are
-/// u64 big-endian. Callers supply the bounded reason recorded in the row.
-/// The challenge follows the request id as 32 bytes.
+/// A string carries its byte length as a big-endian `u32`. An optional field is
+/// a zero byte when absent, or a one byte followed by its value. Generations
+/// are big-endian `u64` values. The lengths and markers keep two different
+/// statements from having the same message.
 #[must_use]
 pub fn window_reset_digest(statement: &WindowResetStatement<'_>) -> [u8; 32] {
     fn string(message: &mut Vec<u8>, value: &str) {
@@ -269,10 +163,11 @@ pub fn window_reset_digest(statement: &WindowResetStatement<'_>) -> [u8; 32] {
 
 /// Builds an `[owner_rotation]` table signed by the previous owner.
 ///
-/// The new owner's policy signature must cover the returned table too.
+/// The caller must insert the table before the new owner signs the policy,
+/// because that signature covers it.
 ///
 /// # Errors
-/// Refuses a body that cannot be canonicalized.
+/// Returns an error when the body has no canonical form.
 pub fn build_owner_rotation(
     raw: &str,
     previous_key: &SigningKey,
@@ -308,14 +203,12 @@ pub struct OwnerRotation {
 
 /// Parses the `[owner_rotation]` table of `doc`; `None` when it is absent.
 ///
-/// The table holds exactly `previous_owner` and `new_owner`, each a G-strkey
-/// string, and `sig`, a string of 128 hex characters.
+/// The table holds exactly `previous_owner` and `new_owner`, each a G-strkey,
+/// and `sig`, 128 hex digits. This function does not verify the signature;
+/// [`verify_owner_rotation`] does.
 ///
 /// # Errors
-/// Returns [`PolicyError::PolicyFileParseFailed`] naming the defect: a value
-/// that is not a table, a missing or unknown key, a value that is not a
-/// string, a key that is not a G-strkey, or a `sig` that is not 64 bytes of
-/// hex.
+/// Returns [`PolicyError::PolicyFileParseFailed`] naming the defect.
 pub fn parse_owner_rotation(
     doc: &toml_edit::DocumentMut,
 ) -> Result<Option<OwnerRotation>, PolicyError> {
@@ -326,14 +219,12 @@ pub fn parse_owner_rotation(
     let table = item
         .as_table_like()
         .ok_or_else(|| malformed("`owner_rotation` must be a table".into()))?;
-    let keys = super::schema::OWNER_ROTATION_KEYS;
-    // The rejected key is operator input and is not part of the detail.
-    if table.iter().any(|(key, _)| !keys.contains(&key)) {
-        return Err(malformed(format!(
-            "owner_rotation: unknown key; the owner rotation table accepts {}",
-            keys.join(", ")
-        )));
-    }
+    super::schema::reject_unknown_keys(
+        table,
+        super::schema::OWNER_ROTATION_KEYS,
+        Some("owner_rotation"),
+        "the owner rotation table",
+    )?;
     let text = |key: &str| {
         table
             .get(key)
@@ -357,8 +248,7 @@ pub fn parse_owner_rotation(
     }))
 }
 
-/// Decodes exactly 64 bytes of hex digits, either case. Signs, whitespace and
-/// non-ASCII text are refused.
+/// Decodes exactly 64 bytes of hex digits in either case.
 fn decode_signature_hex(hex: &str) -> Option<[u8; 64]> {
     if hex.len() != 128 || !hex.is_ascii() {
         return None;
@@ -370,13 +260,18 @@ fn decode_signature_hex(hex: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
-/// Verifies a rotation statement against the pinned and verifying owners.
+/// Verifies that `previous_owner` signed the handover of this policy body to
+/// `new_owner`.
+///
+/// `previous_owner` must be the pinned owner. The table names its own previous
+/// owner, and a caller that trusted that name would accept a statement by
+/// anyone.
 ///
 /// # Errors
-/// Returns `OwnerRotationRequired` for an absent statement,
-/// `PolicyFileParseFailed` for a malformed table, and `OwnerRotationInvalid`
-/// for a statement that names other owners or whose signature does not
-/// authorize this policy body.
+/// Returns [`PolicyError::OwnerRotationRequired`] for an absent statement and
+/// [`PolicyError::PolicyFileParseFailed`] for a malformed table. Returns
+/// [`PolicyError::OwnerRotationInvalid`] for a statement that names other
+/// owners or whose signature does not authorize this body.
 pub fn verify_owner_rotation(
     raw: &str,
     previous_owner: &[u8; 32],
@@ -395,10 +290,6 @@ pub fn verify_owner_rotation(
     key.verify_strict(&digest, &Signature::from_bytes(&rotation.sig))
         .map_err(|_| invalid())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -600,12 +491,10 @@ mod tests {
         let d = digest(CANONICAL);
         let sig: [u8; 64] = sk.sign(&d).to_bytes();
 
-        // All-zeros is not a valid compressed ed25519 point.
+        // `[0u8; 32]` encodes a small-order Curve25519 point (y = 0), not the
+        // signing key; strict verification rejects it.
         let invalid_pk = [0u8; 32];
         let result = verify(&d, &sig, &invalid_pk, "charlie");
-        // Some all-zero points are accepted as valid group elements by dalek;
-        // the sig will still fail to verify since the key doesn't match.
-        // Either way the result must not be Ok(()).
         if result.is_ok() {
             panic!("verification with wrong key (all-zeros) must not succeed");
         }
@@ -679,14 +568,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rotation_statement_binds_the_domain_keys_and_body_and_is_signed_by_new_owner() {
+    fn owner_rotation_fixture() -> (SigningKey, SigningKey, &'static str, toml_edit::Table) {
         let old = SigningKey::from_bytes(&[51; 32]);
         let new = SigningKey::from_bytes(&[52; 32]);
         let raw = "version = 2\nscope = \"profile:operator\"\nsequence = 2\n";
+        let table = build_owner_rotation(raw, &old, &new.verifying_key().to_bytes()).unwrap();
+        (old, new, raw, table)
+    }
+
+    #[test]
+    fn rotation_statement_binds_the_domain_keys_and_body_and_is_signed_by_new_owner() {
+        let (old, new, raw, table) = owner_rotation_fixture();
         let old_public = old.verifying_key().to_bytes();
         let new_public = new.verifying_key().to_bytes();
-        let table = build_owner_rotation(raw, &old, &new_public).unwrap();
         let sig = decode_signature_hex(table["sig"].as_str().unwrap()).unwrap();
         let mut message = b"stellar-agent-owner-rotation-v1".to_vec();
         message.extend(old_public);
@@ -714,10 +608,7 @@ mod tests {
     /// well-formed one.
     #[test]
     fn owner_rotation_parse_refuses_each_malformed_shape() {
-        let old = SigningKey::from_bytes(&[51; 32]);
-        let new = SigningKey::from_bytes(&[52; 32]);
-        let raw = "version = 2\nscope = \"profile:operator\"\nsequence = 2\n";
-        let table = build_owner_rotation(raw, &old, &new.verifying_key().to_bytes()).unwrap();
+        let (old, new, raw, table) = owner_rotation_fixture();
         let mut valid = raw.parse::<toml_edit::DocumentMut>().unwrap();
         valid["owner_rotation"] = toml_edit::Item::Table(table);
         let parsed = parse_owner_rotation(&valid).unwrap().unwrap();

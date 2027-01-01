@@ -1,92 +1,42 @@
-//! `toolsets run <name> <action>` subcommand.
+//! `toolsets run`: checks whether a toolset may use an action. It runs no tool.
 //!
-//! Runs the four-part capability enforcement check for an installed toolset action
-//! and reports the resolved trusted tool name.
-//!
-//! ## Scope
-//!
-//! This command performs the full enforcement check but does NOT execute the
-//! routed tool.  Full execution requires wiring the WalletServer / profile / MCP
-//! context into the CLI binary.
-//!
-//! The success envelope's `data` carries `routed_to` plus a `note` making
-//! clear that enforcement passed and routing was resolved, but no tool was
-//! run.
-//!
-//! The toolset gate is ADDITIVE: operator policy + chain gates of the routed
-//! tool also apply when wired through the MCP surface.
-//!
-//! The capabilities come from the install record, which must verify under the
-//! installation's toolset pin key; a record that does not verify refuses with
-//! `toolset.pin_unverifiable`.
-//!
-//! Note: this command performs the enforcement check and resolves the routed
-//! tool but does NOT execute it; use the MCP surface for execution.
+//! The capabilities come from the install record, which must verify under the pin key. Otherwise
+//! the check refuses with `toolset.pin_unverifiable`. The MCP tool `stellar_toolset_invoke` runs
+//! the action, and the policy of the routed tool still applies there.
 
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_toolsets_runtime::{resolve_toolset_and_check, resolve_toolsets_root};
 
+use crate::common::help;
 use crate::common::render::render_json;
 
-/// Arguments for `toolsets run`.
 #[derive(Debug, Args)]
-pub struct ToolsetRunArgs {
-    /// Package name of the installed toolset to invoke.
-    ///
-    /// Example: `balance-reporter`
-    #[arg(value_name = "TOOLSET-NAME")]
-    pub name: String,
+pub(super) struct ToolsetRunArgs {
+    #[arg(value_name = "TOOLSET-NAME", help = help::TOOLSET_NAME)]
+    name: String,
 
-    /// Action to invoke — must be an exact registry tool name that the toolset's
-    /// declared capabilities grant.
-    ///
-    /// Example: `stellar_balances`
+    /// Action to check, for example `stellar_balances`.
     #[arg(value_name = "ACTION")]
-    pub action: String,
+    action: String,
 
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
+    toolsets_dir: Option<std::path::PathBuf>,
 }
 
-/// JSON success payload for `toolsets run`'s enforcement-check pass, carried
-/// under the envelope `data` field.
-///
-/// Reaching this payload means enforcement passed and routing was resolved,
-/// but the routed tool is NOT executed by this command.
 #[derive(Debug, Serialize)]
 struct RunResult {
     toolset: String,
     action: String,
     routed_to: String,
-    /// Human-readable note explaining that enforcement passed but execution
-    /// is not wired in this command — prevents misreading `ok: true` as a
-    /// completed tool invocation.
+    /// Says that nothing ran, so that `ok: true` is not read as a finished action.
     note: &'static str,
 }
 
-/// Runs the `toolsets run <name> <action>` subcommand.
-///
-/// Performs the four-part capability enforcement check and prints the
-/// resolved trusted tool name under `data.routed_to` on success.
-///
-/// ## Scope
-///
-/// This command is an enforcement-check + routing-resolution command only.
-/// The routed tool is NOT executed. Use the MCP surface
-/// (`stellar_toolset_invoke`) for actual tool execution.
-///
-/// ## Exit codes
-///
-/// - `0` — enforcement passed (`{ ok: true, data: {...}, request_id }`).
-/// - `1` — enforcement failure or I/O error (`{ ok: false, error: { code,
-///   message }, request_id }`), `code` one of the `toolset.*` enforcement
-///   codes shared with the MCP `stellar_toolset_invoke` tool,
-///   `toolsets.dir_resolve_failed`, or a keyring error code when the pin key
-///   cannot be read.
-pub async fn run(args: &ToolsetRunArgs) -> i32 {
+/// Runs `toolsets run` and returns the exit code. The `toolset.*` codes are those of the MCP tool
+/// `stellar_toolset_invoke`.
+pub(super) async fn run(args: &ToolsetRunArgs) -> i32 {
     let toolsets_root = match resolve_toolsets_root(args.toolsets_dir.as_deref()) {
         Ok(root) => root,
         Err(e) => {

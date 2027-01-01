@@ -39,6 +39,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -173,7 +174,7 @@ fn build_challenge_xdr(
         }),
     };
 
-    let ops: VecM<Operation, 100> = vec![first_op, web_auth_op]
+    let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![first_op, web_auth_op]
         .try_into()
         .expect("ops VecM<100>");
 
@@ -349,19 +350,21 @@ async fn happy_gate_full_end_to_end_via_seam() {
     let server_key = gen_keypair();
     let signing_key_gstrkey = pubkey_to_gstrkey(&server_key);
 
-    // The home_domain for SSRF bind purposes.  In the test seam, home_domain
-    // does NOT have to be an LDH FQDN — it is the logical identity label used
-    // for the SSRF bind and the SEP-10 `home_domain` parameter.
-    // We use the mock server's host:port so the SSRF bind (endpoint host ==
-    // home_domain) accepts the mock WEB_AUTH_ENDPOINT.
-    let mock_host = server_host_port(&mock_server);
+    use stellar_agent_network::{
+        checked::{CheckedConsumer, audit_readiness::audit_readiness},
+        signing::test_support::{TESTNET_HOME_DOMAIN, TestnetSorobanFixture, native_testnet_sac},
+    };
+    use stellar_agent_x402_identity::{
+        CheckedIdentityInputs, resolve_and_verify_counterparty_authorized_at,
+    };
+    let mock_host = TESTNET_HOME_DOMAIN.to_owned();
 
     // TOML WEB_AUTH_ENDPOINT must be `https://` to pass the SEP-1 parser's
     // HTTPS-only validation.  The test seam overrides the actual Sep10 call to
     // use the mock server's plain-HTTP URL via `web_auth_override`.
     let toml_web_auth_endpoint = format!("https://{mock_host}{SEP10_AUTH_PATH}");
     // The actual HTTP URL used for the Sep10 challenge/response calls.
-    let http_web_auth_endpoint = format!("http://{mock_host}{SEP10_AUTH_PATH}");
+    let http_web_auth_endpoint = format!("{}{SEP10_AUTH_PATH}", mock_server.uri());
 
     // 1. stellar.toml mock
     let toml_body = build_stellar_toml(&signing_key_gstrkey, &toml_web_auth_endpoint);
@@ -457,6 +460,66 @@ async fn happy_gate_full_end_to_end_via_seam() {
         session.sub, signing_key_gstrkey,
         "session.sub must be the EPHEMERAL key, not the server SIGNING_KEY"
     );
+    let f = TestnetSorobanFixture::before_message(
+        "identity-gate",
+        CheckedConsumer::X402Authenticated,
+        true,
+        native_testnet_sac(),
+        42,
+    )
+    .await;
+    let profile = f.context.profile();
+    stellar_agent_network::keyring::load_or_mint_secret_32(&profile.audit_log_hash_chain_key_id)
+        .unwrap();
+    let authority = f.authority();
+    for case in ["other chain", "first use", "replay"] {
+        let mut intent = f.intent();
+        if case == "other chain" {
+            intent.network_id =
+                Sha256::digest(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.as_bytes())
+                    .into();
+        }
+        let result = resolve_and_verify_counterparty_authorized_at(
+            &mock_host,
+            &mock_server.uri(),
+            &http,
+            Some(&http_web_auth_endpoint),
+            CheckedIdentityInputs {
+                approval_operation: Some(f.link.operation_id),
+                context: &f.context,
+                intent: &intent,
+                policy: &f.policy,
+                enablement: &f.enablement,
+                authority: &authority,
+                audit: audit_readiness(profile, f.context.profile_name()).unwrap(),
+                store: &f.store,
+            },
+        )
+        .await;
+        let signed = stellar_agent_sep10::ephemeral::take_authorized_signings_for_test();
+        if case == "first use" {
+            let (session, receipt) = result.unwrap().into_parts();
+            assert_eq!(signed, [receipt.id()]);
+            assert_eq!(receipt.home_domain(), mock_host);
+            assert_eq!(session.sub, *captured_account.lock().unwrap());
+        } else {
+            assert!(signed.is_empty());
+            assert!(
+                matches!(result, Err(IdentityError::ProtectedAuthorizationRefused)),
+                "{case}: {result:?}"
+            );
+        }
+        assert_eq!(
+            mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            if case == "other chain" { 1 } else { 2 }
+        );
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -500,6 +563,39 @@ async fn gate_abort_missing_web_auth_endpoint() {
         matches!(result, Err(IdentityError::WebAuthEndpointMissing { .. })),
         "missing WEB_AUTH_ENDPOINT must return WebAuthEndpointMissing (full gate); got: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn gate_abort_web_auth_endpoint_with_userinfo() {
+    let mock_server = MockServer::start().await;
+    let server_key = gen_keypair();
+    let mock_host = server_host_port(&mock_server);
+    let toml_web_auth =
+        format!("https://userinfo-marker:password-marker@{mock_host}{SEP10_AUTH_PATH}");
+    let http_web_auth = format!("http://{mock_host}{SEP10_AUTH_PATH}");
+    mount_toml(
+        &mock_server,
+        build_stellar_toml(&pubkey_to_gstrkey(&server_key), &toml_web_auth),
+    )
+    .await;
+
+    let http = test_http_client();
+    let result = resolve_and_verify_counterparty_at(
+        &mock_host,
+        TESTNET_PASSPHRASE,
+        &mock_server.uri(),
+        &http,
+        Some(&http_web_auth),
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(IdentityError::TomlFetchFailed { .. })),
+        "WEB_AUTH_ENDPOINT with userinfo must return TomlFetchFailed; got: {result:?}"
+    );
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+    assert_eq!(requests[0].url.path(), "/.well-known/stellar.toml");
 }
 
 /// Gate abort (full-gate via seam): stellar.toml has WEB_AUTH_ENDPOINT but
@@ -774,7 +870,7 @@ fn assert_sep10_reason(result: Result<impl std::fmt::Debug, IdentityError>, reas
     let err = result.expect_err("the gate must refuse");
     let rendered = format!("{err} {err:?}");
     match &err {
-        IdentityError::Sep10AuthFailed { reason: actual } => assert_eq!(actual, reason),
+        IdentityError::Sep10AuthFailed { reason: actual, .. } => assert_eq!(actual, reason),
         other => panic!("expected Sep10AuthFailed, got {other:?}"),
     }
     for leaked in [
@@ -858,7 +954,7 @@ async fn unreachable_web_auth_endpoint_reports_no_path_or_query() {
 
         let result = run_gate(&mock_server, &server_key, &endpoint).await;
 
-        if let Err(IdentityError::Sep10AuthFailed { reason }) = &result
+        if let Err(IdentityError::Sep10AuthFailed { reason, .. }) = &result
             && reason.contains(" returned HTTP ")
         {
             answered.push(reason.clone());
@@ -980,10 +1076,7 @@ async fn stellar_toml_syntax_error_reports_line_and_column_only() {
     match &err {
         IdentityError::TomlFetchFailed { authority, reason } => {
             assert_eq!(authority, &mock_host);
-            assert_eq!(
-                reason,
-                &format!("\"counterparty stellar.toml parse failed: {detail}\"")
-            );
+            assert_eq!(reason, &format!("\"{detail}\""));
         }
         other => panic!("expected TomlFetchFailed, got {other:?}"),
     }
@@ -1176,6 +1269,7 @@ async fn gate_abort_unreachable_domain_returns_home_domain_unresolvable() {
 fn redaction_home_domain_unresolvable_authority_only() {
     let err = IdentityError::HomeDomainUnresolvable {
         authority: "example.com".to_owned(),
+        reason: "\"HTTP 404\"".to_owned(),
     };
     let display = err.to_string();
     assert!(
@@ -1228,6 +1322,7 @@ fn redaction_toml_fetch_failed_authority_only() {
 fn redaction_sep10_auth_failed_no_jwt() {
     let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJHQUJDIn0.SIG";
     let err = IdentityError::Sep10AuthFailed {
+        posted: false,
         reason: "challenge window expired".to_owned(),
     };
     let display = err.to_string();
@@ -1270,6 +1365,7 @@ fn all_identity_error_variants_have_stable_wire_codes() {
         },
         IdentityError::HomeDomainUnresolvable {
             authority: "x.com".to_owned(),
+            reason: "\"HTTP 404\"".to_owned(),
         },
         IdentityError::TomlFetchFailed {
             authority: "x.com".to_owned(),
@@ -1286,6 +1382,7 @@ fn all_identity_error_variants_have_stable_wire_codes() {
             home_domain: "x.com".to_owned(),
         },
         IdentityError::Sep10AuthFailed {
+            posted: false,
             reason: "expired".to_owned(),
         },
     ];

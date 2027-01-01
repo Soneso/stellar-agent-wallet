@@ -27,6 +27,9 @@
 #![cfg(feature = "testnet-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test-only")]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,24 +62,6 @@ async fn fund_via_friendbot(g_strkey: &str) {
     stellar_agent_test_support::testnet_helpers::friendbot_fund(&url)
         .await
         .expect("Friendbot funds the account");
-}
-
-/// Generates a fresh ed25519 keypair and returns `(g_strkey, signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
@@ -219,6 +204,7 @@ async fn sim_audit_happy_path_on_chain_submit() {
             "install_rule must succeed on testnet — \
              SaError::AuthMismatch here would indicate an audit-gate false-positive (byte-identity invariant broken)",
         );
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     // ── rule_id must be ≥ 1 ──────────────────────────────────────────────
     let rule_id = install_result.rule_id;

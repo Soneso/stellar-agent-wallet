@@ -1,27 +1,33 @@
 //! The one clock mainnet authorization reads.
 //!
-//! The authorization ledger in the window store, the signing points, and the
-//! submit gate decide freshness against [`now_ms`], so an authorization's
-//! issue time, its expiry, and the moment it is used are all measured on the
-//! same clock. A caller never supplies the time a transition is checked
-//! against.
+//! The authorization ledger, the signing points, and the submit gate take the
+//! time from [`now_ms`] themselves. Issue, expiry, and use of an authorization
+//! are therefore measured on one clock, and no caller can supply a time that
+//! revives an expired one.
 //!
-//! Under either test feature, and in this crate's own tests,
-//! `set_now_ms_for_test` fixes the clock for every caller in the process
-//! until its guard drops. Every caller holds the `mainnet_clock` serial key
-//! beside its other keys; the override itself serializes nothing.
-//! In each test binary, acquire shared serial keys in this order:
-//! `keyring` > `mainnet_clock` > `default`.
-//! Every test body naming `ClassicRun` also holds `mainnet_clock`.
+//! Tests can fix the clock with `set_now_ms_for_test` for the whole process.
+//! Every caller of it holds the `clock` serial key, and so does every test body
+//! that names `ClassicRun`. Tests write their `serial` keys in the order
+//! `keyring`, `clock`, default.
 
 use stellar_agent_core::error::{WalletError, WalletStateError};
+use stellar_agent_core::wallet::WalletLifecycleError;
+
+/// The variable that fixes [`now_ms`] in a child process, in Unix milliseconds.
+#[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
+#[doc(hidden)]
+pub const AUTHORIZATION_NOW_ENV: &str = "STELLAR_AGENT_TEST_AUTHORIZATION_NOW_MS";
 
 /// The current Unix time in milliseconds.
+///
+/// A build with `test-hooks` or `test-helpers` first consults the test overrides
+/// of this module, then the variable `AUTHORIZATION_NOW_ENV`.
 ///
 /// # Errors
 ///
 /// `wallet.clock_error` when the system clock is before the Unix epoch or
-/// its milliseconds do not fit a `u64`.
+/// its milliseconds do not fit a `u64`, and when that variable holds anything
+/// else than Unix milliseconds.
 pub fn now_ms() -> Result<u64, WalletError> {
     #[cfg(test)]
     test_reads::record();
@@ -34,11 +40,19 @@ pub fn now_ms() -> Result<u64, WalletError> {
             })),
         };
     }
-    stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-        WalletError::WalletState(WalletStateError::ClockError {
-            detail: error.to_string(),
-        })
-    })
+    let clock_error = |error: WalletLifecycleError| {
+        WalletError::WalletState(WalletStateError::clock_error(&error))
+    };
+    #[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
+    if let Some(now) = stellar_agent_core::timefmt::test_clock::variable_ms(
+        AUTHORIZATION_NOW_ENV,
+        std::env::var_os(AUTHORIZATION_NOW_ENV).as_deref(),
+    )
+    .map_err(clock_error)?
+    {
+        return Ok(now);
+    }
+    stellar_agent_core::timefmt::now_unix_ms().map_err(clock_error)
 }
 
 #[cfg(test)]
@@ -110,7 +124,7 @@ impl Drop for TestClockGuard {
 /// Fixes [`now_ms`] at `now_ms` for every caller until the guard drops.
 ///
 /// Every test that installs this process-global override holds the
-/// `mainnet_clock` serial key beside its other keys. This function does not
+/// `clock` serial key beside its other keys. This function does not
 /// serialize callers; keyless and keyed serial tests do not exclude each other.
 ///
 /// Available only with `test-hooks`, `test-helpers`, or this crate's tests.
@@ -132,7 +146,7 @@ mod tests {
     /// The override holds while its guard lives, moves with it, and the
     /// system clock returns when it drops.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_override_lasts_while_its_guard_lives() {
         let guard = set_now_ms_for_test(5);

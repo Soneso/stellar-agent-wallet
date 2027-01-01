@@ -1,14 +1,8 @@
-//! `toolsets install` subcommand.
+//! `toolsets install`: installs a toolset from a signed package.
 //!
-//! Installs a toolset from a signed `.tar.gz` package file.  The attestation gate
-//! flags `--attestation-file`, `--auditor-trust-set`, and `--override-attestation`
-//! govern the auditor-attestation check for key-touching toolsets.
-//!
-//! The install runs under the toolsets directory lock and authenticates the
-//! install record under the installation's toolset pin key, which the first
-//! install mints in the platform keyring.  The publisher and auditor trust
-//! sets default to plain files in the toolsets directory; they are
-//! operator-held files read at install time only.
+//! The install record is authenticated with the pin key of this installation, which the first
+//! install creates in the keyring. The lists of trusted publishers and auditors are plain files of
+//! the operator.
 
 use std::path::PathBuf;
 
@@ -16,129 +10,87 @@ use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::schema::{
-    KeyringEntryRef, canonical_data_root, default_toolsets_dir,
-};
+use stellar_agent_core::profile::schema::{KeyringEntryRef, canonical_data_root};
+use stellar_agent_core::regular_file::{FinalLink, read_regular_file};
 use stellar_agent_network::keyring::{init_platform_keyring_store, load_or_mint_secret_32};
 use stellar_agent_toolsets_install::{
-    InstallOptions, MAX_ATTESTATION_BYTES, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME,
-    ToolsetAttestation, install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
+    AUDITOR_TRUST_SET_FILE_NAME, InstallOptions, MAX_ATTESTATION_BYTES,
+    PUBLISHER_TRUST_SET_FILE_NAME, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME, ToolsetAttestation,
+    check_not_symlink_leaf, install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
 };
+use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
+use crate::common::help;
 use crate::common::render::render_json;
 
-/// Arguments for `toolsets install`.
 #[derive(Debug, Args)]
-pub struct ToolsetInstallArgs {
-    /// Package specification in `<name>@<version>` format.
-    ///
-    /// Example: `my-toolset@1.0.0`
+pub(super) struct ToolsetInstallArgs {
+    /// Name and version, for example `my-toolset@1.0.0`.
     #[arg(value_name = "PKG@VERSION")]
-    pub pkg_at_version: String,
+    pkg_at_version: String,
 
-    /// Path to the `.tar.gz` package file to install.
+    /// The `.tar.gz` package.
     #[arg(long, value_name = "PATH")]
-    pub file: PathBuf,
+    file: PathBuf,
 
-    /// Expected SHA-256 hex digest of the package file (64 lowercase hex chars).
+    /// Expected SHA-256 hash of the package: 64 hex characters.
     #[arg(long, value_name = "HEX")]
-    pub shasum: String,
+    shasum: String,
 
-    /// Publisher ed25519 signature over the canonical preimage (128 lowercase hex chars = 64 bytes).
+    /// Signature of the publisher: 128 hex characters.
     #[arg(long, value_name = "HEX")]
-    pub signature: String,
+    signature: String,
 
-    /// Publisher ed25519 public key as a Stellar G-strkey.
+    /// G address of the publisher.
     #[arg(long, value_name = "G-STRKEY")]
-    pub publisher: String,
+    publisher: String,
 
-    /// Path to the trust-set file (default: `<toolsets_dir>/trust.txt`).
+    /// File with the publishers you trust. Default: `trust.txt` in the toolsets folder.
     #[arg(long, value_name = "PATH")]
-    pub trust_set: Option<PathBuf>,
+    trust_set: Option<PathBuf>,
 
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
+    toolsets_dir: Option<PathBuf>,
 
-    /// Reinstall even if already installed.
+    /// Install again when the toolset is already installed, or when a folder with its name has no
+    /// install record.
     #[arg(long)]
-    pub force: bool,
+    force: bool,
 
-    /// Allow installing an older version over a newer one.
-    ///
-    /// Only effective with `--force`.
+    /// Allow an older version than the installed one, or an install record that cannot be
+    /// verified; needs `--force`.
     #[arg(long)]
-    pub allow_downgrade: bool,
+    allow_downgrade: bool,
 
-    /// Path to a JSON file containing a `ToolsetAttestation` (as produced by the
-    /// auditor tool).
-    ///
-    /// The file must contain a `ToolsetAttestation` serialised as JSON (hex-encoded
-    /// `auditor_pubkey` and `signature` fields, plus the full capability set the
-    /// auditor signed over).  The gate verifies the struct's `auditor_pubkey` against
-    /// the auditor trust set and runs `verify_strict` over the struct's `signature`.
-    ///
-    /// Required for toolsets that declare a key-touching capability (e.g. `sign-payment`),
-    /// unless `--override-attestation` is set.
+    /// Audit attestation as a JSON file. Required for a toolset that can sign, except with
+    /// `--override-attestation`.
     #[arg(long, value_name = "PATH")]
-    pub attestation_file: Option<PathBuf>,
+    attestation_file: Option<PathBuf>,
 
-    /// Path to the auditor trust-set file (default: `<toolsets_dir>/auditor-trust.txt`).
-    ///
-    /// Distinct from the publisher trust-set (`--trust-set` / `trust.txt`).
-    /// An absent or empty auditor trust set causes the attestation gate to fail
-    /// closed for key-touching toolsets.
+    /// File with the auditors you trust. Default: `auditor-trust.txt` in the toolsets folder.
     #[arg(long, value_name = "PATH")]
-    pub auditor_trust_set: Option<PathBuf>,
+    auditor_trust_set: Option<PathBuf>,
 
-    /// Bypass the attestation gate for key-touching toolsets.
-    ///
-    /// When set for a key-touching toolset with no valid attestation, the gate is
-    /// skipped with a structured `warn!` audit line and the JSON outcome reports
-    /// `"attestation": "overridden"`.
-    ///
-    /// This is the ONLY sanctioned bypass — no other input skips the gate.
-    /// The toolset installs with its key-touching capability (`sign-payment` or
-    /// `sign-rule-create`) inert in the pin. The first-invoke and per-action
-    /// approval gates still fire at runtime.
+    // The only way around the attestation gate. The signing capability stays without effect in the
+    // install record, and the first-use approval and the policy still apply.
+    /// Install a toolset that can sign without an attestation. Its first use still needs your
+    /// approval.
     #[arg(long)]
-    pub override_attestation: bool,
+    override_attestation: bool,
 }
 
-/// JSON success payload for `toolsets install`, carried under the envelope
-/// `data` field.
 #[derive(Debug, Serialize)]
 struct InstallResult {
-    /// Package name.
     package: String,
-    /// Installed version.
     version: String,
-    /// Attestation gate outcome.
-    ///
-    /// - `"attested"` — a valid attestation from a trusted auditor was verified.
-    /// - `"overridden"` — the gate was bypassed via `--override-attestation`
-    ///   (only set when the override actually suppressed a firing gate, i.e. the
-    ///   toolset is key-touching).
-    /// - `"not-required"` — the toolset has no key-touching capabilities (the gate
-    ///   never fired, regardless of flags).
-    ///
-    /// This field reflects the ACTUAL gate decision returned by
-    /// `install_toolset_from_path`, not an inference from CLI flags.
+    /// What the gate did: `attested`, `overridden` or `not-required`. It is `overridden` only when
+    /// the override suppressed a check that applied.
     attestation: &'static str,
 }
 
-/// Runs the `toolsets install` subcommand.
-///
-/// # Exit codes
-///
-/// - `0` on success (`{ ok: true, data: { package, version, attestation },
-///   request_id }`).
-/// - `1` on any error (`{ ok: false, error: { code, message }, request_id }`).
-///   `code` is `"toolsets.install_failed"` for every refusal reason (parse,
-///   attestation-gate, or install-library failure); the distinguishing detail
-///   is in `message`.  A keyring failure (store initialization, or reading or
-///   minting the toolset pin key) carries its own keyring error code.
-pub async fn run(args: &ToolsetInstallArgs) -> i32 {
+/// Runs `toolsets install` and returns the exit code. A keyring failure keeps its own code, and
+/// every other refusal is `toolsets.install_failed`.
+pub(super) async fn run(args: &ToolsetInstallArgs) -> i32 {
     if let Err(e) = init_platform_keyring_store() {
         render_json(&Envelope::err(&e));
         return 1;
@@ -163,64 +115,34 @@ fn install_failure_envelope(error: &(dyn std::error::Error + 'static)) -> Envelo
 }
 
 fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::error::Error>> {
-    // Parse `<name>@<version>`.
     let (package, version) = parse_pkg_at_version(&args.pkg_at_version)?;
-
-    // Decode the publisher signature (128 hex chars → 64 bytes).
     let sig_bytes = decode_sig_hex(&args.signature)?;
-
-    // Decode the publisher public key from G-strkey.
     let pk_bytes = decode_publisher_key(&args.publisher)?;
-
-    // Resolve toolsets root.
-    let toolsets_root = match &args.toolsets_dir {
-        Some(p) => p.clone(),
-        None => default_toolsets_dir().map_err(|_| "cannot resolve toolsets directory")?,
-    };
-
-    // Resolve publisher trust-set path.
+    let toolsets_root = resolve_toolsets_root(args.toolsets_dir.as_deref())
+        .map_err(|_| "cannot resolve toolsets directory")?;
     let trust_set_path = match &args.trust_set {
         Some(p) => p.clone(),
-        None => toolsets_root.join("trust.txt"),
+        None => toolsets_root.join(PUBLISHER_TRUST_SET_FILE_NAME),
     };
-
-    // Resolve auditor trust-set path (distinct from publisher trust.txt).
     let auditor_trust_set_path = match &args.auditor_trust_set {
         Some(p) => p.clone(),
-        None => toolsets_root.join("auditor-trust.txt"),
+        None => toolsets_root.join(AUDITOR_TRUST_SET_FILE_NAME),
     };
 
-    // Load the ToolsetAttestation from a JSON file if provided.
-    //
-    // The auditor tool produces a JSON-serialised `ToolsetAttestation` that carries
-    // the full capability set the auditor signed over.  The gate's field cross-check
-    // compares att.capabilities against the signature-verified TOOLSET.md parse; a
-    // correctly-produced attestation file always passes for the artefact it covers.
-    //
-    // The file path is attacker-controllable, so the read is capped at
-    // MAX_ATTESTATION_BYTES (16 KiB) via `take`, mirroring the trust-set and
-    // package-file caps elsewhere in this codebase.
+    // The file can come from someone else. So it must be a regular file or a link to one, and its
+    // size is limited. The gate compares the capabilities in it with those of the signed package.
     let attestation_owned: Option<ToolsetAttestation> = match &args.attestation_file {
         Some(path) => {
-            use std::io::Read as _;
+            let content = read_regular_file(path, FinalLink::Follow, MAX_ATTESTATION_BYTES as u64)
+                .map_err(|e| format!("cannot read attestation file: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "attestation file exceeds the {MAX_ATTESTATION_BYTES}-byte cap; \
+                             a valid ToolsetAttestation JSON is well under 1 KiB"
+                    )
+                })?;
 
-            let file = std::fs::File::open(path)
-                .map_err(|e| format!("cannot open attestation file: {e}"))?;
-            let mut limited = file.take((MAX_ATTESTATION_BYTES as u64) + 1);
-            let mut content = String::new();
-            limited
-                .read_to_string(&mut content)
-                .map_err(|e| format!("cannot read attestation file: {e}"))?;
-
-            if content.len() > MAX_ATTESTATION_BYTES {
-                return Err(format!(
-                    "attestation file exceeds the {MAX_ATTESTATION_BYTES}-byte cap; \
-                     a valid ToolsetAttestation JSON is well under 1 KiB"
-                )
-                .into());
-            }
-
-            let att: ToolsetAttestation = serde_json::from_str(&content).map_err(|e| {
+            let att: ToolsetAttestation = serde_json::from_slice(&content).map_err(|e| {
                 format!(
                     "attestation file must be valid attestation JSON; parse failed at line {}, column {}",
                     e.line(),
@@ -238,8 +160,10 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         override_attestation: args.override_attestation,
     };
 
-    // Lock order: the toolsets-root lock first, then the installation pin-key
-    // lock. The latter serializes the read-or-mint across every toolsets root.
+    // The order of the locks: the toolsets folder, then the pin key. The second lock keeps two
+    // installs into different folders from creating two keys. The first one creates a file in the
+    // folder, so a linked folder is refused before it.
+    check_not_symlink_leaf(&toolsets_root)?;
     let lock = lock_toolsets(&toolsets_root)?;
     let data_root = canonical_data_root()?;
     std::fs::create_dir_all(&data_root)?;
@@ -249,9 +173,8 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
         PinKey::from_bytes(load_or_mint_secret_32(&KeyringEntryRef::toolset_pin_key())?)
     };
 
-    // Use install_toolset_from_path so the streaming cap (MAX_PACKAGE_BYTES) is
-    // applied on the OS file handle BEFORE materialising the buffer — a
-    // multi-GB or FIFO source cannot OOM the process.
+    // This call limits the size before it loads the package, so a huge file cannot exhaust the
+    // memory, and it refuses a pipe.
     let outcome = install_toolset_from_path(
         &package,
         &version,
@@ -271,14 +194,10 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
     Ok(InstallResult {
         package,
         version,
-        // Report the ACTUAL gate decision returned by the library, not an inference
-        // from CLI flags.  --override-attestation on a non-key-touching toolset must
-        // report "not-required" (the gate never fires), not "overridden".
         attestation: outcome.as_str(),
     })
 }
 
-/// Parses `<name>@<version>` into `(name, version)`.
 fn parse_pkg_at_version(spec: &str) -> Result<(String, String), String> {
     let (name, version) = spec
         .split_once('@')
@@ -294,7 +213,6 @@ fn parse_pkg_at_version(spec: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), version.to_owned()))
 }
 
-/// Decodes a 128-char hex string into a 64-byte ed25519 publisher signature.
 fn decode_sig_hex(hex_str: &str) -> Result<[u8; 64], String> {
     if hex_str.len() != 128 {
         return Err(format!(
@@ -302,15 +220,12 @@ fn decode_sig_hex(hex_str: &str) -> Result<[u8; 64], String> {
             hex_str.len()
         ));
     }
-    let bytes = hex::decode(hex_str)
+    let mut signature = [0u8; 64];
+    hex::decode_to_slice(hex_str, &mut signature)
         .map_err(|_| "signature must be 128 hex chars (64 bytes)".to_owned())?;
-    let arr: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| "signature hex does not decode to 64 bytes".to_owned())?;
-    Ok(arr)
+    Ok(signature)
 }
 
-/// Decodes a Stellar G-strkey into 32 raw ed25519 public key bytes.
 fn decode_publisher_key(strkey: &str) -> Result<[u8; 32], String> {
     use stellar_strkey::ed25519::PublicKey;
     PublicKey::from_string(strkey)
@@ -326,19 +241,14 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
-    use std::io::Write as _;
     use std::path::Path;
 
     use ed25519_dalek::{Signer, SigningKey};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use sha2::{Digest, Sha256};
     use stellar_agent_network::keyring::read_secret_32;
     use stellar_agent_test_support::keyring_mock;
     use stellar_agent_toolsets::parse_capability_value_pub;
     use stellar_agent_toolsets_install::attestation::build_attestation_preimage;
     use stellar_agent_toolsets_install::read_pin;
-    use stellar_agent_toolsets_install::signature::build_preimage;
     use stellar_strkey::ed25519::PublicKey as StrPublicKey;
     use tempfile::TempDir;
 
@@ -360,46 +270,24 @@ mod tests {
 
     // ── Fixture helpers ───────────────────────────────────────────────────────
 
-    fn sha256_hex(data: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(data);
-        hex::encode(h.finalize())
-    }
-
-    fn make_toolset_tar_gz(package_name: &str, toolset_md_content: &str) -> Vec<u8> {
-        let mut ar = tar::Builder::new(Vec::new());
-        let mut dir_hdr = tar::Header::new_gnu();
-        dir_hdr.set_entry_type(tar::EntryType::Directory);
-        dir_hdr.set_path(format!("{package_name}/")).unwrap();
-        dir_hdr.set_size(0);
-        dir_hdr.set_mode(0o755);
-        dir_hdr.set_cksum();
-        ar.append(&dir_hdr, &[][..]).unwrap();
-        let content = toolset_md_content.as_bytes();
-        let mut file_hdr = tar::Header::new_gnu();
-        file_hdr.set_entry_type(tar::EntryType::Regular);
-        file_hdr
-            .set_path(format!("{package_name}/TOOLSET.md"))
-            .unwrap();
-        file_hdr.set_size(content.len() as u64);
-        file_hdr.set_mode(0o644);
-        file_hdr.set_cksum();
-        ar.append(&file_hdr, content).unwrap();
-        let tar_bytes = ar.into_inner().unwrap();
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&tar_bytes).unwrap();
-        gz.finish().unwrap()
-    }
-
-    fn toolset_md_sign_payment(name: &str) -> String {
-        format!(
-            "---\nname: {name}\ndescription: test.\nmetadata:\n  \
-             stellar-agent-capabilities: sign-payment\n---\n\nBody.\n"
+    fn write_package(
+        dir: &Path,
+        name: &str,
+        capabilities: &[&str],
+        key: &SigningKey,
+    ) -> (PathBuf, String, String) {
+        let manifest = stellar_agent_toolsets_install::manifest_for_test(name, capabilities);
+        let signed = stellar_agent_toolsets_install::pack::CheckedPackage::new(
+            name,
+            "1.0.0",
+            manifest.as_bytes(),
         )
-    }
-
-    fn toolset_md_no_caps(name: &str) -> String {
-        format!("---\nname: {name}\ndescription: test.\n---\n\nBody.\n")
+        .unwrap()
+        .sign(key)
+        .unwrap();
+        let path = dir.join(format!("{name}-1.0.0.tar.gz"));
+        std::fs::write(&path, signed.archive).unwrap();
+        (path, signed.shasum, hex::encode(signed.signature))
     }
 
     /// Writes a publisher trust file; returns its path.
@@ -445,10 +333,124 @@ mod tests {
         path
     }
 
-    /// Builds a publisher signature as a lowercase hex string.
-    fn publisher_sig_hex(sk: &SigningKey, package: &str, version: &str, shasum: &str) -> String {
-        let preimage = build_preimage(package, version, shasum);
-        hex::encode(sk.sign(&preimage).to_bytes())
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn packed_examples_install_with_the_reported_proofs() {
+        use crate::commands::toolsets::{ToolsetsArgs, ToolsetsSubcommand, pack};
+        use crate::common::{render, tty};
+        use clap::Parser as _;
+        use stellar_agent_toolsets::parse::TOOLSET_MD_FILE_NAME;
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let _tty = tty::tests::test_tty(true, true);
+        let publisher = keyring_mock::gstrkey_for_seed(PUBLISHER_SEED);
+        let secret = keyring_mock::sstrkey_for_seed(PUBLISHER_SEED);
+        let auditor = SigningKey::from_bytes(&AUDITOR_SEED);
+        let auditor_pk = auditor.verifying_key().to_bytes();
+        for (name, caps, required) in [
+            ("balance-reporter", "read-balance", false),
+            ("payment-sender", "propose-transaction sign-payment", true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let source = root.join(name);
+            std::fs::create_dir(&source).unwrap();
+            let manifest = source.join(TOOLSET_MD_FILE_NAME);
+            let original = std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../examples/toolsets")
+                    .join(name)
+                    .join(TOOLSET_MD_FILE_NAME),
+            )
+            .unwrap();
+            std::fs::write(&manifest, &original).unwrap();
+            let cli = crate::Cli::try_parse_from([
+                "stellar-agent",
+                "toolsets",
+                "pack",
+                source.to_str().unwrap(),
+                "1.0.0",
+            ])
+            .unwrap();
+            let crate::Commands::Toolsets(ToolsetsArgs {
+                command: ToolsetsSubcommand::Pack(args),
+            }) = cli.command
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = pack::run_with(&args, root, &mut out, &mut err, |prompt, stderr| {
+                tty::read_hidden_line_with(prompt, stderr, || {
+                    std::fs::write(&manifest, "changed while prompting").unwrap();
+                    Ok(secret.clone())
+                })
+            })
+            .await;
+            let answer = render::single_json_document(&out);
+            assert_eq!(code, 0, "{answer}");
+            let data = &answer["data"];
+            assert_eq!(data["package"], name);
+            assert_eq!(data["version"], "1.0.0");
+            assert_eq!(data["file"], format!("{name}-1.0.0.tar.gz"));
+            assert_eq!(data["publisher"], publisher);
+            assert_eq!(data["attestation_required"], required);
+            let value = |field: &str| data[field].as_str().unwrap().to_owned();
+            let shasum = value("shasum");
+            let stderr = String::from_utf8(err).unwrap();
+            let (displayed, rest) = stderr
+                .strip_prefix(&format!("----- BEGIN TOOLSET.md {shasum} -----\n"))
+                .unwrap()
+                .split_once(&format!("\n----- END TOOLSET.md {shasum} -----\n"))
+                .unwrap();
+            assert_eq!(displayed.as_bytes(), original);
+            let (summary, _) = rest.split_once("Publisher secret key").unwrap();
+            for text in [
+                name,
+                "1.0.0",
+                caps,
+                &shasum,
+                "Read from the BEGIN line with this checksum to the END line with the same checksum.",
+                "Cancel if you cannot see that BEGIN line. Your signature covers all of that text.",
+                "accounts generate-key",
+                "payment key",
+                "owner key",
+            ] {
+                assert!(summary.contains(text), "{text}");
+            }
+            assert!(!stderr.contains(&secret) && !answer.to_string().contains(&secret));
+            let installed = root.join("installed");
+            let args = ToolsetInstallArgs {
+                pkg_at_version: format!("{}@{}", value("package"), value("version")),
+                file: root.join(value("file")),
+                signature: value("signature"),
+                publisher: value("publisher"),
+                trust_set: Some(write_publisher_trust(
+                    root,
+                    decode_publisher_key(&publisher).unwrap(),
+                )),
+                toolsets_dir: Some(installed.clone()),
+                force: false,
+                allow_downgrade: false,
+                attestation_file: required.then(|| {
+                    write_attestation_file(root, &auditor, auditor_pk, name, "1.0.0", &shasum, caps)
+                }),
+                shasum,
+                auditor_trust_set: required.then(|| write_auditor_trust(root, auditor_pk)),
+                override_attestation: false,
+            };
+            let result = run_inner(&args).unwrap();
+            assert_eq!(
+                result.attestation,
+                if required { "attested" } else { "not-required" }
+            );
+            assert_eq!(
+                std::fs::read(installed.join(name).join(TOOLSET_MD_FILE_NAME)).unwrap(),
+                displayed.as_bytes()
+            );
+        }
     }
 
     // ── `run_inner` end-to-end assertions ─────────────────────────────────────
@@ -478,11 +480,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = write_auditor_trust(tmp.path(), auditor_pk);
@@ -499,8 +498,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -540,11 +539,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = write_auditor_trust(tmp.path(), auditor_pk);
@@ -553,8 +549,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -593,11 +589,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         // No auditor-trust.txt — would fail the gate if it fires; override bypasses it.
@@ -606,8 +599,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -647,10 +640,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes = make_toolset_tar_gz("read-toolset", &toolset_md_no_caps("read-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("read-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "read-toolset", &[], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = tmp.path().join("auditor-trust.txt"); // absent; fine for no-gate
@@ -658,8 +649,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "read-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "read-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -706,11 +697,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes =
-            make_toolset_tar_gz("sign-toolset", &toolset_md_sign_payment("sign-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("sign-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "sign-toolset", &["sign-payment"], &publisher_sk);
 
         // Only `auditor_pk` is in the trust file; `untrusted_pk` is NOT.
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
@@ -730,8 +718,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "sign-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "sign-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root.clone()),
@@ -809,15 +797,13 @@ mod tests {
 
         for package in ["alpha-toolset", "beta-toolset"] {
             let toolsets_root = tmp.path().join(package);
-            let pkg_bytes = make_toolset_tar_gz(package, &toolset_md_no_caps(package));
-            let shasum = sha256_hex(&pkg_bytes);
-            let pkg_path = tmp.path().join(format!("{package}-1.0.0.tar.gz"));
-            std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+            let (pkg_path, shasum, signature) =
+                write_package(tmp.path(), package, &[], &publisher_sk);
             let args = ToolsetInstallArgs {
                 pkg_at_version: format!("{package}@1.0.0"),
                 file: pkg_path,
-                shasum: shasum.clone(),
-                signature: publisher_sig_hex(&publisher_sk, package, "1.0.0", &shasum),
+                shasum,
+                signature,
                 publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
                 trust_set: Some(trust_path.clone()),
                 toolsets_dir: Some(toolsets_root.clone()),
@@ -880,10 +866,8 @@ mod tests {
         let toolsets_root = tmp.path().join("toolsets");
         std::fs::create_dir_all(&toolsets_root).unwrap();
 
-        let pkg_bytes = make_toolset_tar_gz("read-toolset", &toolset_md_no_caps("read-toolset"));
-        let shasum = sha256_hex(&pkg_bytes);
-        let pkg_path = tmp.path().join("read-toolset-1.0.0.tar.gz");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let (pkg_path, shasum, signature) =
+            write_package(tmp.path(), "read-toolset", &[], &publisher_sk);
 
         let trust_path = write_publisher_trust(tmp.path(), publisher_pk);
         let auditor_trust_path = tmp.path().join("auditor-trust.txt");
@@ -891,8 +875,8 @@ mod tests {
         let args = ToolsetInstallArgs {
             pkg_at_version: "read-toolset@1.0.0".to_owned(),
             file: pkg_path,
-            shasum: shasum.clone(),
-            signature: publisher_sig_hex(&publisher_sk, "read-toolset", "1.0.0", &shasum),
+            shasum,
+            signature,
             publisher: StrPublicKey(publisher_pk).to_string().as_str().to_owned(),
             trust_set: Some(trust_path),
             toolsets_dir: Some(toolsets_root),
@@ -930,6 +914,61 @@ mod tests {
         assert!(json.contains("line 2"));
     }
 
+    /// Arguments that parse and end at reading `attestation_file`.
+    fn args_with_attestation(dir: &Path, attestation_file: PathBuf) -> ToolsetInstallArgs {
+        ToolsetInstallArgs {
+            pkg_at_version: "test@1.0.0".to_owned(),
+            file: dir.join("unused.tar.gz"),
+            shasum: "0".repeat(64),
+            signature: "0".repeat(128),
+            publisher: StrPublicKey([1; 32]).to_string().as_str().to_owned(),
+            trust_set: None,
+            toolsets_dir: Some(dir.join("toolsets")),
+            force: false,
+            allow_downgrade: false,
+            attestation_file: Some(attestation_file),
+            auditor_trust_set: None,
+            override_attestation: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_attestation_file_is_refused_without_waiting() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("attestation.json");
+        let args = args_with_attestation(dir.path(), path.clone());
+        let error = stellar_agent_test_support::fifo::read_planted_fifo(&path, move || {
+            run_inner(&args).map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "cannot read attestation file: the path must name a regular file"
+        );
+    }
+
+    /// The install refuses a linked toolsets folder before it takes the lock,
+    /// which would create a file in the target of the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_toolsets_folder_is_refused_before_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("toolsets")).unwrap();
+        let args = ToolsetInstallArgs {
+            attestation_file: None,
+            ..args_with_attestation(dir.path(), PathBuf::new())
+        };
+        assert_eq!(
+            run_inner(&args).err().unwrap().to_string(),
+            "toolsets root invalid: the toolsets root must be a real directory; \
+             correct --toolsets-dir"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
     #[test]
     fn rejected_input_install_helpers() {
         capture_refusal(|| {
@@ -956,24 +995,8 @@ mod tests {
                 r#"{"package":"test","version":"1.0.0","capabilities":"CREDMARKER7"}"#,
             )
             .expect("invalid attestation fixture");
-            let args = ToolsetInstallArgs {
-                pkg_at_version: "test@1.0.0".to_owned(),
-                file: dir.path().join("unused.tar.gz"),
-                shasum: "0".repeat(64),
-                signature: "0".repeat(128),
-                publisher: stellar_strkey::ed25519::PublicKey([1; 32])
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
-                trust_set: None,
-                toolsets_dir: Some(dir.path().join("toolsets")),
-                force: false,
-                allow_downgrade: false,
-                attestation_file: Some(path),
-                auditor_trust_set: None,
-                override_attestation: false,
-            };
-            let error = run_inner(&args).expect_err("invalid attestation");
+            let error = run_inner(&args_with_attestation(dir.path(), path))
+                .expect_err("invalid attestation");
             assert_refusal_text(
                 error.as_ref(),
                 "attestation file must be valid attestation JSON; parse failed at line 1, column 64",

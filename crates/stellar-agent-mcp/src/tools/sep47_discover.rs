@@ -1,18 +1,9 @@
-//! `stellar_sep47_discover` MCP tool — SEP-47 Contract Interface Discovery.
-//!
-//! Returns the list of SEPs a contract claims to implement by reading the
-//! SEP-46 `Contract Meta` `sep` entry from the WASM's `contractmetav0` custom
-//! section.
-//!
-//! # SEP-47 reference
-//!
-//! `sep-0047.md` — "Contract Interface Discovery".  The `sep` meta entry value
-//! is a comma-separated list of SEP identifiers with leading zeros stripped
-//! (e.g. `"41,40"`).
+//! `stellar_sep47_discover` MCP tool: lists the SEPs a contract claims to
+//! implement (SEP-47).
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -20,65 +11,30 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep48::discover_claimed_seps;
 
+use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep47_discover` MCP tool.
-///
-/// # Schema
-///
-/// - `contract_id` — C-strkey of the contract to inspect.
-/// - `chain_id` — CAIP-2 chain identifier used to resolve the RPC endpoint.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep47DiscoverArgs {
-    /// The C-strkey of the contract to inspect (e.g.
-    /// `"CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"`).
+    /// C address of the contract.
     pub contract_id: String,
 
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Must match the loaded profile's `chain_id`. The endpoint comes from the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `{ "supported_seps": [...] }` — the list of SEPs the contract claims
-/// to implement per the SEP-47 `Contract Meta` `sep` entry.
+/// Router of the `stellar_sep47_discover` tool.
 ///
-/// # Tool annotations
+/// The list is the contract's own claim from the `sep` entries of its metadata.
+/// Nothing verifies it, so no caller may rely on it as proof of an interface.
+/// A contract without the entry answers an empty list. A Stellar Asset Contract
+/// has no Wasm and answers an error.
 ///
-/// - `readOnlyHint = true` — fetches WASM; does NOT sign or submit.
-/// - `destructiveHint = false` — safe to call without user confirmation.
-///
-/// # SEP-47 reference
-///
-/// `sep-0047.md` — "Contract Interface Discovery".
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `contract_id` is not a valid C-strkey.
-/// - The RPC endpoint is unreachable.
-/// - The WASM cannot be fetched.
-///
-/// Returns `{ "supported_seps": [] }` (not an error) when the contract has no
-/// `contractmetav0` section or no `sep` meta entry.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
-///   "chain_id": "stellar:testnet"
-/// }
-/// ```
+/// An RPC credential that is missing, unusable or refused by the endpoint keeps
+/// its own code, because only the owner can correct it. Other failed reads
+/// answer `sep47.discovery_failed`.
 #[mcp_tool_router]
 #[tool_router(router = sep47_discover_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -90,19 +46,18 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep47_discover",
-        description = "Returns the SEPs a contract claims to implement per SEP-47 Contract \
-                       Interface Discovery (reads the contractmetav0 'sep' meta entry). \
-                       Returns { supported_seps: [\"41\", \"40\"] }. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read which Stellar standards (SEPs) a contract claims to follow. \
+            supported_seps is the claim of its author and proves nothing; an empty list means that \
+            the contract claims none. To see what a call to the contract does, use \
+            stellar_sep48_preview_invocation.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep47_discover(
         &self,
         Parameters(args): Parameters<Sep47DiscoverArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Validate chain_id via dispatch_gate.
         let args_value = json!({ "chain_id": args.chain_id });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep47_discover", &args_value, &args.chain_id)
             .await
@@ -110,20 +65,23 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Resolve the RPC URL from the active profile.
-        let rpc_url = self.context.rpc_url.as_str();
+        let client = match self.context.primary_client() {
+            Ok(client) => client,
+            Err(error) => return crate::tools::common::rpc_client_failure(&error),
+        };
 
-        match discover_claimed_seps(rpc_url, &args.contract_id).await {
+        match discover_claimed_seps(&client, &args.contract_id).await {
             Ok(seps) => {
                 let envelope =
                     stellar_agent_core::envelope::Envelope::ok(json!({ "supported_seps": seps }));
                 let json_str = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
             }
             Err(e) => Ok(crate::tools::common::business_error_result(
-                "sep47.discovery_failed",
+                e.refused_credential_code()
+                    .unwrap_or("sep47.discovery_failed"),
                 e.to_string(),
             )),
         }
@@ -153,19 +111,9 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_sep47_discover` by value, bypassing the rmcp transport.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_sep47_discover`].
-    pub(crate) async fn invoke_stellar_sep47_discover(
+    /// Runs `stellar_sep47_discover` for the dispatch of `stellar_toolset_invoke`.
+    pub(super) async fn invoke_stellar_sep47_discover(
         &self,
         args: Sep47DiscoverArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

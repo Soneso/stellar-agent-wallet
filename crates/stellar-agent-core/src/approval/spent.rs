@@ -1,32 +1,57 @@
-//! Protected records of spent approvals, independent of the pending file.
+//! The keyring record of spent approvals. It outlives the editable pending
+//! file, so a restored copy of that file cannot replay an approval.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest as _, Sha256};
 
-/// Maximum live records per spent-record keyring coordinate. Profiles sharing
-/// one attestation key coordinate share this capacity. The time floor and
-/// sixteen records encode to 867 characters, keeping the UTF-16 value inside
-/// Windows Credential Manager's 2560-byte limit.
+/// Most live records under one keyring entry. Profiles that share an
+/// attestation key entry share this capacity.
+///
+/// The bound comes from the 2560-byte value limit of Windows Credential
+/// Manager. Sixteen records and the time floor encode to 867 characters, which
+/// fit as UTF-16.
 pub const MAX_SPENT_RULE_APPROVALS: usize = 16;
 
-/// Binds consumption to a profile, chain and approval nonce independently of
-/// the removable payload. The domain differs from proposal-bound markers.
+/// Length of the time floor and of each expiry, as big-endian `u64`.
+const FLOOR_BYTES: usize = 8;
+const MARKER_BYTES: usize = 32;
+const RECORD_BYTES: usize = MARKER_BYTES + FLOOR_BYTES;
+
+/// Appends the big-endian `u64` byte length of `value`, then `value`.
+pub(super) fn update_u64_len_prefixed(hash: &mut Sha256, value: &[u8]) {
+    hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hash.update(value);
+}
+
+fn spent_marker(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        update_u64_len_prefixed(&mut hash, part);
+    }
+    hash.finalize().into()
+}
+
+/// The marker of a spent approval nonce. It needs no part of the pending entry,
+/// so consumption stays provable after the entry is collected.
 #[must_use]
 pub fn approval_nonce_spent_marker(
     profile: &str,
     chain_id: &str,
     approval_nonce: &str,
 ) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"stellar-agent-approval-nonce-spent:v1\0");
-    for value in [profile, chain_id, approval_nonce] {
-        hash.update((value.len() as u64).to_be_bytes());
-        hash.update(value.as_bytes());
-    }
-    hash.finalize().into()
+    spent_marker(
+        b"stellar-agent-approval-nonce-spent:v1\0",
+        &[
+            profile.as_bytes(),
+            chain_id.as_bytes(),
+            approval_nonce.as_bytes(),
+        ],
+    )
 }
 
-/// Binds a spent approval to its profile, chain, nonce and proposal digest.
+/// The marker of a spent rule approval and its proposal. Its domain differs
+/// from [`approval_nonce_spent_marker`].
 #[must_use]
 pub fn rule_approval_spent_marker(
     profile: &str,
@@ -34,30 +59,27 @@ pub fn rule_approval_spent_marker(
     approval_nonce: &str,
     proposal_sha256: &[u8; 32],
 ) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"stellar-agent-rule-approval-spent:v1\0");
-    for value in [
-        profile.as_bytes(),
-        chain_id.as_bytes(),
-        approval_nonce.as_bytes(),
-        proposal_sha256,
-    ] {
-        hash.update((value.len() as u64).to_be_bytes());
-        hash.update(value);
-    }
-    hash.finalize().into()
+    spent_marker(
+        b"stellar-agent-rule-approval-spent:v1\0",
+        &[
+            profile.as_bytes(),
+            chain_id.as_bytes(),
+            approval_nonce.as_bytes(),
+            proposal_sha256,
+        ],
+    )
 }
 
-/// A spent record cannot be used or persisted. Diagnostics contain no stored value.
+/// Why a spent record cannot be used. No message contains a stored value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpentSetError {
-    /// The value is not a versioned sequence of complete records.
+    /// The value is not `v1.` with a time floor and complete records.
     #[error("spent rule approval record does not parse")]
     Malformed,
-    /// The set has no room until an approval expires.
+    /// The set has no room until a recorded approval expires.
     #[error("spent rule approval record is full")]
     Full,
-    /// The backend refuses an operation, identified only by its error code.
+    /// The backend refused the operation.
     #[error("spent rule approval record unavailable ({code})")]
     Unavailable {
         /// The backend's fixed error code.
@@ -65,12 +87,12 @@ pub enum SpentSetError {
     },
 }
 
-/// Marker and expiry pairs stored together beside the attestation key, with
-/// the latest clock reading a stored insert saw.
+/// The spent markers of one keyring entry with their expiries, and a time
+/// floor.
 ///
-/// Pruning and [`Self::lapsed`] both read that floor, which never moves back,
-/// so a pruned record's approval stays refused after the clock moves back
-/// before its expiry.
+/// The floor is the latest clock reading an insert saw, and it never moves
+/// back. Pruning and [`Self::lapsed`] both use it. An approval whose record was
+/// pruned therefore stays refused when the clock is set back before its expiry.
 #[derive(Default)]
 pub struct SpentSet {
     floor_unix_ms: u64,
@@ -78,10 +100,12 @@ pub struct SpentSet {
 }
 
 impl SpentSet {
-    /// Reads a versioned record; absence is the empty set.
+    /// Decodes a stored record; an absent value is the empty set.
     ///
     /// # Errors
-    /// Returns [`SpentSetError::Malformed`] for any other encoding.
+    /// Returns [`SpentSetError::Malformed`] for any other text than
+    /// [`Self::encode`] produces. The number of records is not checked against
+    /// [`MAX_SPENT_RULE_APPROVALS`].
     pub fn parse(value: Option<&str>) -> Result<Self, SpentSetError> {
         let Some(value) = value else {
             return Ok(Self::default());
@@ -91,19 +115,19 @@ impl SpentSet {
             .decode(payload)
             .map_err(|_| SpentSetError::Malformed)?;
         let (floor, records) = bytes
-            .split_first_chunk::<8>()
+            .split_first_chunk::<FLOOR_BYTES>()
             .ok_or(SpentSetError::Malformed)?;
-        let (records, remainder) = records.as_chunks::<40>();
+        let (records, remainder) = records.as_chunks::<RECORD_BYTES>();
         if !remainder.is_empty() {
             return Err(SpentSetError::Malformed);
         }
         let records = records
             .iter()
             .map(|record| {
-                let mut marker = [0; 32];
-                marker.copy_from_slice(&record[..32]);
-                let mut expiry = [0; 8];
-                expiry.copy_from_slice(&record[32..]);
+                let mut marker = [0; MARKER_BYTES];
+                marker.copy_from_slice(&record[..MARKER_BYTES]);
+                let mut expiry = [0; FLOOR_BYTES];
+                expiry.copy_from_slice(&record[MARKER_BYTES..]);
                 (marker, u64::from_be_bytes(expiry))
             })
             .collect();
@@ -113,25 +137,30 @@ impl SpentSet {
         })
     }
 
-    /// Whether the record holds this marker.
+    /// Whether `marker` is recorded. A pruned marker is absent, so also check
+    /// [`Self::lapsed`] with the approval's expiry.
     #[must_use]
     pub fn contains(&self, marker: &[u8; 32]) -> bool {
         self.records.iter().any(|(stored, _)| stored == marker)
     }
 
-    /// Whether an approval with this expiry lies at or below the time floor,
-    /// where its record may already be pruned.
+    /// Whether an approval with this expiry must be refused because its record
+    /// may already be pruned. The floor itself counts as lapsed.
     #[must_use]
     pub fn lapsed(&self, expires_at_unix_ms: u64) -> bool {
         expires_at_unix_ms <= self.floor_unix_ms
     }
 
-    /// Raises the time floor to `now_unix_ms`, prunes the records below it,
-    /// then inserts a marker with its attested expiry. The floor and the
-    /// pruning reach the store in the one encoded value.
+    /// Raises the time floor to `now_unix_ms`, prunes the records that expired
+    /// below it, and adds `marker`.
+    ///
+    /// Only memory changes: the caller stores [`Self::encode`]. A marker
+    /// already present is added again, so check [`Self::contains`] first.
     ///
     /// # Errors
-    /// Returns [`SpentSetError::Full`] when the live records reach the bound.
+    /// Returns [`SpentSetError::Full`] when the live records reach
+    /// [`MAX_SPENT_RULE_APPROVALS`]. The raised floor and the pruning stay in
+    /// memory.
     pub fn insert(
         &mut self,
         marker: [u8; 32],
@@ -148,11 +177,11 @@ impl SpentSet {
         Ok(())
     }
 
-    /// Encodes the floor and the records as URL-safe base64 without padding,
-    /// prefixed by `v1.`.
+    /// Encodes `v1.` and the unpadded URL-safe base64 of the floor and the
+    /// records.
     #[must_use]
     pub fn encode(&self) -> String {
-        let mut bytes = Vec::with_capacity(8 + self.records.len() * 40);
+        let mut bytes = Vec::with_capacity(FLOOR_BYTES + self.records.len() * RECORD_BYTES);
         bytes.extend_from_slice(&self.floor_unix_ms.to_be_bytes());
         for (marker, expiry) in &self.records {
             bytes.extend_from_slice(marker);
@@ -162,21 +191,25 @@ impl SpentSet {
     }
 }
 
-/// Protected storage whose read-modify-write callers hold its keyring-entry lock.
-/// Unlocked reads never write this record or grant authority. They can refuse
-/// replay or prove that a pending payload is safe to collect using a marker or floor.
+/// Protected storage of one spent record.
+///
+/// Writers hold the lock of the keyring entry from [`Self::load`] to
+/// [`Self::store`]; otherwise two writers can lose a marker. A read without the
+/// lock may refuse a replay, or prove that a consumed entry can be collected.
+/// It must not authorize anything.
 pub trait RuleApprovalSpentStore: Send + Sync {
-    /// Reads the record, returning `None` only for an absent entry.
+    /// Reads the record; `None` means that no entry exists.
     ///
     /// # Errors
     /// Returns [`SpentSetError::Unavailable`] when the backend cannot be read.
     fn load(&self) -> Result<Option<String>, SpentSetError>;
-    /// Persists the record before the approval is consumed or installed.
+    /// Replaces the record. Call it before the approval takes effect, so a
+    /// crash cannot leave a used approval unrecorded.
     ///
     /// # Errors
-    /// Returns [`SpentSetError::Unavailable`] when the backend cannot be
-    /// written. A backend can replace the value and then fail, so an error
-    /// leaves the stored value unknown.
+    /// Returns [`SpentSetError::Unavailable`] when the backend refuses the
+    /// write. A backend can replace the value and then fail, so the stored
+    /// value is unknown after an error.
     fn store(&self, value: &str) -> Result<(), SpentSetError>;
 }
 

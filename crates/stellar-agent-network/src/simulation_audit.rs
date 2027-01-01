@@ -1,18 +1,10 @@
-//! Checks that Soroban auth entries survive envelope assembly unchanged.
+//! Checks that signed Soroban authorization entries reach the transaction
+//! envelope unchanged.
 //!
-//! The smart-account submit path captures signed auth entries, resimulates with
-//! them, assembles the transaction, and signs the envelope.
-//! Before submission, [`verify_auth_entries_unchanged`] compares the envelope's
-//! entries with the captured fingerprint and refuses differences.
-//! Auth-entry signing precedes capture; envelope signing follows resimulation.
-//!
-//! # Equality contract
-//!
-//! Fingerprints compare ordered SHA-256 hashes of complete canonical
-//! [`SorobanAuthorizationEntry`] XDR, including credentials and root invocation.
-//! Both capture and verification serialize entries to compute these hashes.
-//! The envelope extractor accepts only a `Tx` containing one `InvokeHostFunction`;
-//! it rejects `TxV0` and `TxFeeBump` envelopes.
+//! The smart-account submit path fingerprints the signed entries, simulates again
+//! with them, assembles and signs the envelope, and then compares. The check
+//! refuses to send an envelope in which that work changed an entry the signers
+//! authorized. It checks no signature.
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::error::{AuthMismatchReason, ProtocolError, SubmissionError, WalletError};
@@ -20,42 +12,25 @@ use stellar_xdr::{
     Limits, OperationBody, ReadXdr, SorobanAuthorizationEntry, TransactionEnvelope, WriteXdr,
 };
 
-/// Ordered hashes of complete canonical [`SorobanAuthorizationEntry`] XDR.
+/// The SHA-256 of the canonical XDR of each authorization entry, in order.
 ///
-/// The digests are private. Equality compares each entry's SHA-256 digest in
-/// sequence, so reordering distinct entries changes the fingerprint.
+/// The XDR covers the credentials with their signature and the root invocation,
+/// so a change of either, and a reordering, changes the fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEntryFingerprint {
-    /// Ordered `sha256(entry.to_xdr(Limits::none()))` for each auth entry.
-    ///
-    /// Empty when the `InvokeHostFunction` carries no auth entries (host
-    /// function that needs no auth, e.g. a pure read).
-    ///
-    /// Private: callers compare `AuthEntryFingerprint` values as a whole via
-    /// `PartialEq`; the raw digests are not part of the public API.
     digests: Vec<[u8; 32]>,
 }
 
 impl AuthEntryFingerprint {
-    /// Compute the fingerprint directly from a slice of already-built
-    /// [`SorobanAuthorizationEntry`] values.
+    /// Fingerprints entries that are not in an envelope yet: the value to capture
+    /// right after signing.
     ///
-    /// This is the **capture path** used at end-of-signing before an envelope
-    /// string exists.  The caller guarantees that `entries` is the auth slice
-    /// of a single `InvokeHostFunctionOp`.
+    /// The caller passes all entries of the one `InvokeHostFunction` operation, in
+    /// order. The slice alone cannot show that.
     ///
     /// # Errors
     ///
-    /// Returns `WalletError::Protocol(ProtocolError::XdrCodecFailed)` if any
-    /// entry fails XDR serialisation (should not occur for well-formed entries
-    /// produced by the wallet's own signing path).
-    ///
-    /// # Examples
-    ///
-    /// ```rust,ignore
-    /// use stellar_agent_network::simulation_audit::AuthEntryFingerprint;
-    /// let fp = AuthEntryFingerprint::from_entries(&auth_entries)?;
-    /// ```
+    /// [`ProtocolError::XdrCodecFailed`] when an entry does not encode.
     pub fn from_entries(
         entries: &[SorobanAuthorizationEntry],
     ) -> Result<AuthEntryFingerprint, WalletError> {
@@ -66,36 +41,21 @@ impl AuthEntryFingerprint {
         Ok(AuthEntryFingerprint { digests })
     }
 
-    /// Returns the number of auth entries in this fingerprint.
+    /// The number of authorization entries.
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.digests.len()
     }
 }
 
-/// Computes the fingerprint of every [`SorobanAuthorizationEntry`] in a
-/// single-operation Soroban envelope.
-///
-/// Decodes `envelope_xdr` (base64 `TransactionEnvelope`), requires exactly
-/// one operation whose body is `OperationBody::InvokeHostFunction`, and hashes
-/// each auth entry via `sha256(entry.to_xdr(Limits::none()))` in order.
-///
-/// All credential variants are hashed; envelope signatures are not checked.
+/// Fingerprints the authorization entries of a base64 `TransactionEnvelope`.
 ///
 /// # Errors
 ///
-/// - `WalletError::Submission(SubmissionError::AuthMismatch { reason: NotSingleInvokeHostFunction })`
-///   if the envelope is not a `Tx` with exactly one `InvokeHostFunction` operation.
-///   This includes `TxFeeBump` and `TxV0` envelopes.
-/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` for XDR decode
-///   or encode failures.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// use stellar_agent_network::simulation_audit::fingerprint_soroban_auth_entries;
-/// let fp = fingerprint_soroban_auth_entries(&envelope_xdr)?;
-/// ```
+/// - [`SubmissionError::AuthMismatch`] with `NotSingleInvokeHostFunction` when
+///   the envelope is not a `Tx` with exactly one `InvokeHostFunction`
+///   operation. Fee-bump and V0 envelopes refuse too.
+/// - [`ProtocolError::XdrCodecFailed`] when the XDR does not decode or encode.
 pub fn fingerprint_soroban_auth_entries(
     envelope_xdr: &str,
 ) -> Result<AuthEntryFingerprint, WalletError> {
@@ -103,51 +63,20 @@ pub fn fingerprint_soroban_auth_entries(
     AuthEntryFingerprint::from_entries(&entries)
 }
 
-/// Verifies ordered canonical auth-entry equality with `expected` before submission.
-///
-/// Fingerprints the `envelope_to_submit_xdr` and compares it ordered-equal to
-/// `expected`.  On any divergence returns
-/// `WalletError::Submission(SubmissionError::AuthMismatch { reason })` with
-/// the most specific [`AuthMismatchReason`] available:
-///
-/// | Condition | `reason` |
-/// |-----------|----------|
-/// | Envelope is not a single `InvokeHostFunction` | `NotSingleInvokeHostFunction` |
-/// | Entry-count mismatch (before ordered compare) | `EntryCountMismatch` |
-/// | All digests equal | `Ok(())` |
-/// | At least one digest differs | `EntryMutated` |
-///
-/// `EntryCountMismatch` covers both added and removed entries.
+/// Checks that an envelope carries exactly the entries of `expected`, in order.
+/// Run it on the signed envelope before sending.
 ///
 /// # Errors
 ///
-/// - `WalletError::Submission(SubmissionError::AuthMismatch { .. })` for
-///   unsupported envelope shapes or fingerprint divergence.
-/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` for XDR decode or
-///   encode failures.
-///
-/// # Redaction
-///
-/// `AuthMismatch` carries only an [`AuthMismatchReason`] label, without entry
-/// bytes, signature bytes, or strkeys. Codec errors carry diagnostic details.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// use stellar_agent_network::simulation_audit::{
-///     AuthEntryFingerprint, verify_auth_entries_unchanged,
-/// };
-/// // captured at sign time
-/// let expected = AuthEntryFingerprint::from_entries(&signed_entries)?;
-/// // verify before sendTransaction
-/// verify_auth_entries_unchanged(&expected, &final_xdr)?;
-/// ```
+/// - [`SubmissionError::AuthMismatch`] with `EntryCountMismatch` when an entry was
+///   added or removed, with `EntryMutated` when one differs or moved, and as
+///   [`fingerprint_soroban_auth_entries`] returns it. It names the reason and
+///   holds no entry, signature, or address.
+/// - [`ProtocolError::XdrCodecFailed`] when the XDR does not decode or encode.
 pub fn verify_auth_entries_unchanged(
     expected: &AuthEntryFingerprint,
     envelope_to_submit_xdr: &str,
 ) -> Result<(), WalletError> {
-    // fingerprint_soroban_auth_entries returns NotSingleInvokeHostFunction for
-    // non-single-op envelopes.
     let actual = fingerprint_soroban_auth_entries(envelope_to_submit_xdr)?;
 
     if actual.digests.len() != expected.digests.len() {
@@ -161,18 +90,9 @@ pub fn verify_auth_entries_unchanged(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extract the `SorobanAuthorizationEntry` slice from a base64
-/// `TransactionEnvelope` that must be a single-op `InvokeHostFunction`.
-///
-/// Returns `AuthMismatchReason::NotSingleInvokeHostFunction` on any structural
-/// violation (multi-op, non-InvokeHostFunction, TxFeeBump, TxV0).
 fn extract_auth_entries(envelope_xdr: &str) -> Result<Vec<SorobanAuthorizationEntry>, WalletError> {
-    // The envelope is caller-supplied and untrusted; bounded limits prevent a
-    // deeply nested auth-invocation tree from exhausting the stack.
+    // Bounded limits keep a deeply nested invocation tree from exhausting the
+    // stack.
     let envelope = TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
@@ -185,7 +105,6 @@ fn extract_auth_entries(envelope_xdr: &str) -> Result<Vec<SorobanAuthorizationEn
 
     let ops = match &envelope {
         TransactionEnvelope::Tx(v1) => &v1.tx.operations,
-        // TxFeeBump and TxV0 are not single-op InvokeHostFunction shapes.
         _ => {
             return Err(auth_mismatch(
                 AuthMismatchReason::NotSingleInvokeHostFunction,
@@ -193,8 +112,8 @@ fn extract_auth_entries(envelope_xdr: &str) -> Result<Vec<SorobanAuthorizationEn
         }
     };
 
-    // CAP-46 restricts Soroban tx to exactly one InvokeHostFunction operation;
-    // enforce it as a precondition so the audit surface is predictable.
+    // The protocol allows a Soroban operation only as the single operation of its
+    // transaction.
     if ops.len() != 1 {
         return Err(auth_mismatch(
             AuthMismatchReason::NotSingleInvokeHostFunction,
@@ -209,13 +128,6 @@ fn extract_auth_entries(envelope_xdr: &str) -> Result<Vec<SorobanAuthorizationEn
     }
 }
 
-/// Compute `sha256(entry.to_xdr(Limits::none()))` for a single
-/// [`SorobanAuthorizationEntry`].
-///
-/// `SorobanAuthorizationEntry` (stellar-xdr) has two fields:
-/// `credentials: SorobanCredentials` and `root_invocation:
-/// SorobanAuthorizedInvocation`.  `WriteXdr::write_xdr` serialises both in
-/// order; `to_xdr(Limits::none())` returns the complete canonical XDR bytes.
 fn digest_entry(entry: &SorobanAuthorizationEntry) -> Result<[u8; 32], WalletError> {
     let xdr_bytes = entry.to_xdr(Limits::none()).map_err(|e| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -225,15 +137,9 @@ fn digest_entry(entry: &SorobanAuthorizationEntry) -> Result<[u8; 32], WalletErr
     Ok(Sha256::digest(&xdr_bytes).into())
 }
 
-/// Construct a `WalletError::Submission(SubmissionError::AuthMismatch)` with
-/// the given `reason`.
 fn auth_mismatch(reason: AuthMismatchReason) -> WalletError {
     WalletError::Submission(SubmissionError::AuthMismatch { reason })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +150,7 @@ mod tests {
         reason = "test-only"
     )]
 
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
     use stellar_xdr::{
         AccountId, ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
         Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress,
@@ -295,7 +202,7 @@ mod tests {
                 auth: auth_vecm,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,
@@ -585,7 +492,8 @@ mod tests {
             }),
         };
 
-        let ops: VecM<Operation, 100> = vec![ihf_op, create_op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> =
+            vec![ihf_op, create_op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,
@@ -626,7 +534,7 @@ mod tests {
                 starting_balance: 10_000_000,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![create_op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![create_op].try_into().unwrap();
         let source_acct = MuxedAccount::Ed25519(Uint256([1u8; 32]));
         let tx = Transaction {
             source_account: source_acct,

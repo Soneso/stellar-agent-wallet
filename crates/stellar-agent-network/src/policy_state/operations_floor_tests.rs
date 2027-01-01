@@ -13,7 +13,7 @@ fn observed_floor_sum(fx: &Fx) -> Result<u64, WindowStoreError> {
         ledger: 100,
         close_time_floor_ms: T0 - 5_000,
         observed_at_ms: T0,
-    }))
+    }), None)
 }
 
 #[test]
@@ -28,6 +28,8 @@ fn floor_non_native_zero_requires_bound_provenance() {
         .to_string()
         .to_string();
     intent.asset = stellar_strkey::Contract([3; 32]).to_string().to_string();
+    // The accounting reads the digest of the payment, not the bound one.
+    intent.home_domain = Some("a.example".to_owned());
     let open = request(
         "floor-zero",
         IntentSlot::X402 {
@@ -234,7 +236,7 @@ fn floor_duplicate_operation_identity_refuses() {
     ] {
         let malformed = matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: super::super::store::StateDefect::Malformed
             }
         );

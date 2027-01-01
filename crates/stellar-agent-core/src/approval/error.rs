@@ -1,74 +1,84 @@
-//! `ApprovalError` taxonomy for the wallet-owned approval spine.
-//!
-//! All error variants redact secret material.  The `attestation_blob_b64`
-//! field MUST NOT appear in any error message.  `approval_nonce` values are
-//! redacted to first-5-last-5 characters when the nonce length exceeds 10
-//! characters.
+//! The errors of the approval stores and their redaction rule.
 
-/// Errors produced by the wallet-owned approval spine.
+/// Display information from a matching payment binding. The inbox cannot grant authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentRejection {
+    /// The standard payment stays refused until this Unix millisecond.
+    Until(u64),
+    /// The operation cannot reopen under the same business id.
+    Operation,
+}
+
+/// Failures of the approval, toolset grant and operator credential stores.
 ///
-/// `#[non_exhaustive]` ensures callers cannot exhaustively match all variants
-/// without a wildcard arm, permitting future additions without breaking changes.
+/// An error must never carry an attestation blob. A nonce or a credential ID
+/// appears only in the form of [`redact_nonce`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ApprovalError {
-    /// An I/O error occurred.
+    /// A file operation failed.
     ///
-    /// Display exposes only [`std::io::ErrorKind`] so user paths embedded in
-    /// platform I/O error strings do not leak through user-facing errors.
+    /// The message shows only the kind, because the text of the source can hold
+    /// a path of the user.
     #[error("approval I/O error: {kind:?}")]
     Io {
-        /// The I/O error kind, safe to display without path details.
+        /// The kind that the message shows.
         kind: std::io::ErrorKind,
-        /// The original source error, retained for error chaining but not shown in Display.
+        /// The original error. Its text must not reach a user or a log unredacted.
         #[source]
         source: std::io::Error,
     },
 
-    /// A TOML parse or serialise error occurred.
+    /// A store file was replaced, but a sync failed afterwards, so a crash can
+    /// still bring the earlier file back.
     ///
-    /// Parse diagnostics name only the position of the error.
+    /// An open pending-approval or toolset-grant store then answers every later
+    /// write with this error. Opening the store again reads what the disk holds.
+    #[error(
+        "the store was written but not confirmed; run the command again. A refusal because the change is already there means that it took effect"
+    )]
+    UnconfirmedWrite {
+        /// The sync failure, not shown in Display. `None` for a later write on a
+        /// store that an earlier write left unconfirmed.
+        #[source]
+        source: Option<std::io::Error>,
+    },
+
+    /// A store file is not valid TOML, or a store cannot be serialized.
     #[error("approval TOML error: {detail}")]
     Toml {
-        /// Non-secret diagnostic; parse errors name the position only.
+        /// The position of a parse error, never the text there, or the message of a
+        /// failed serialization.
         detail: String,
     },
 
-    /// The approval store or toolset grant store is locked by another handle.
+    /// Another handle, in this or another process, holds the store's lock.
     ///
-    /// Only one `PendingApprovalStore` per store file, and one
-    /// `ToolsetGrantStore` per grant file, is permitted across all processes.
-    /// A `ToolsetGrantReader` also excludes grant writers. The caller should
-    /// retry after a short delay or surface `approval.writer_locked` to the user.
+    /// The caller retries after a short delay, or reports the store as busy.
     #[error("approval store is locked by another writer (approval.writer_locked)")]
     WriterLocked,
 
-    /// An entry with the same `approval_nonce` already exists in the store.
-    ///
-    /// The `approval_nonce_redacted` field shows first-5-last-5 characters of
-    /// the nonce to aid forensic correlation without leaking the full value.
-    #[error("duplicate approval nonce: {approval_nonce_redacted}")]
+    /// The store already holds an entry with this nonce.
+    #[error("duplicate approval ID: {approval_nonce_redacted}")]
     DuplicateNonce {
-        /// Redacted nonce (first-5-last-5 characters, or the full nonce if
-        /// length ≤ 10).
+        /// The nonce, redacted by [`redact_nonce`].
         approval_nonce_redacted: String,
     },
 
-    /// No entry with the given `approval_nonce` was found.
+    /// The store holds no entry with this nonce or credential ID.
     #[error("approval entry not found")]
     NotFound,
 
     /// The approval entry has expired.
     ///
-    /// Expired entries are distinct from absent entries at this internal layer.
-    /// The MCP commit path collapses both to `policy.approval_required`
-    /// (indistinguishability invariant).
+    /// An MCP commit must answer this and [`Self::NotFound`] with the same code,
+    /// `policy.approval_required`, so an agent cannot learn which nonces exist.
     #[error("approval entry has expired")]
     Expired,
 
     /// The operator rejected the retained payment approval.
     #[error("approval was rejected")]
-    Rejected,
+    Rejected(Option<PaymentRejection>),
 
     /// The retained payment approval was already spent.
     #[error("approval was consumed")]
@@ -80,232 +90,184 @@ pub enum ApprovalError {
     #[error("the payment recovery binding is inconsistent")]
     RecoveryInconsistent,
 
-    /// The attestation blob has already been set on this entry.
+    /// The entry already holds an attestation or a passkey response.
     ///
-    /// `record_attestation` is one-shot; calling it again returns this error.
+    /// The first one stays, so a later one cannot replace a given consent.
     #[error("attestation already set on this approval entry")]
     AlreadyAttested,
 
-    /// A filesystem permission error occurred.
+    /// A store path cannot get its owner-only permissions.
     ///
-    /// Raised when the store directory or file cannot be created with the
-    /// required permissions (`0o700` for directory, `0o600` for file).
+    /// No store of this crate returns this variant: a permission failure is
+    /// [`Self::Io`].
     #[error("approval permission error: {detail}")]
     Permission {
-        /// Non-secret diagnostic detail string.
+        /// A diagnostic without secrets.
         detail: String,
     },
 
-    /// The nonce length did not match expectations.
+    /// A nonce does not have the length of an approval nonce.
     ///
-    /// The approval nonce must be exactly 22 characters (16 bytes encoded as
-    /// URL-safe base64 no-pad).
-    #[error("invalid approval nonce length: expected {expected} characters, got {actual}")]
+    /// No store of this crate returns this variant: a stored nonce with a wrong
+    /// length is [`Self::Toml`].
+    #[error("invalid approval ID length: expected {expected} characters, got {actual}")]
     InvalidNonceLength {
-        /// Expected length in characters.
+        /// The required length in characters.
         expected: usize,
-        /// Actual length in characters.
+        /// The length found, in characters.
         actual: usize,
     },
 
-    /// The platform UID derivation failed.
+    /// The operating system did not give the identity of the current user.
     ///
-    /// On Unix, this means both `/proc/self` stat (Linux) and the ephemeral
-    /// `tempfile` UID strategy (macOS/BSD) failed.  The `"0"` silent fallback
-    /// is deliberately absent: `0` collides with root's UID and would create a
-    /// cross-root-replay vector.
-    ///
-    /// Callers MUST propagate this error and not fall back to a static string.
+    /// The caller must refuse and not use a fixed value instead. An attestation
+    /// bound to a fixed value would be valid for another local user, and `0`
+    /// names root.
     #[error("process UID unavailable for attestation binding: {detail}")]
     ProcessUidUnavailable {
-        /// Non-secret diagnostic detail string.
+        /// A diagnostic without secrets.
         detail: String,
     },
 
-    /// A store entry failed validation on `PendingApprovalStore::open`.
-    ///
-    /// Raised when a deserialised `PendingApproval` entry contains a field
-    /// that fails the format invariants (nonce not base64url no-pad 22 chars,
-    /// process_uid containing non-numeric-or-stub content, etc.).
+    /// An entry or a stored record breaks a rule of its store.
     #[error("invalid approval store entry: {detail}")]
     InvalidEntry {
-        /// Non-secret diagnostic detail string.
+        /// A diagnostic without secrets.
         detail: String,
     },
 
-    /// A kind-guarded operation was called on an entry of the wrong
-    /// [`super::store::ApprovalKind`].
-    ///
-    /// `record_attestation` requires `PaymentSimulated`; `record_passkey_assertion`
-    /// requires `SignWithPasskey`. Calling either method on the other kind returns
-    /// this error.
-    ///
-    /// Wire codes carried in `expected` and `actual` are one of:
-    /// `"PaymentSimulated"` or `"SignWithPasskey"`.
+    /// A store method was called on an entry of a kind it does not accept.
     #[error(
         "approval kind mismatch: expected {expected}, actual {actual} \
          (approval.wrong_kind)"
     )]
     WrongKind {
-        /// The kind that the called method operates on.
+        /// The kind or kinds that the method accepts.
         expected: &'static str,
-        /// The kind that the entry actually holds.
+        /// The [`super::store::ApprovalKind::kind_name`] of the entry.
         actual: &'static str,
     },
 
-    /// A field value supplied to a `PendingApproval` constructor or a
-    /// validator failed an invariant check.
-    ///
-    /// `reason` is a non-secret human-readable diagnostic string.
-    ///
-    /// Raised for:
-    /// - Empty or oversized `credential_id` (CTAP2 range: 16–64 bytes).
-    /// - Empty or oversized `rule_ids` (max 8 entries per OZ context-rule limits).
-    /// - `smart_account_redacted` that does not match the
-    ///   `^C[A-Z2-7]{4}\.\.\.[A-Z2-7]{5}$` first-5-last-5 redaction shape.
+    /// A value passed to a constructor or a validator breaks its rule.
     #[error("invalid approval field: {reason}")]
     Invalid {
-        /// Non-secret diagnostic detail string.
+        /// A diagnostic without secrets that names the field and the rule.
         reason: String,
     },
 
-    /// The pending approval store has reached its maximum capacity.
+    /// The pending approval store holds its maximum of `max` nonces.
     ///
-    /// After eligible expiry pruning, retained payloads and recovery bindings
-    /// occupy `max` distinct nonces. Consumed tombstones without durable
-    /// evidence remain counted even after expiry.
+    /// The store first drops what it may. A consumed entry without durable
+    /// evidence of its submission stays and counts, also after its expiry.
     #[error("pending approval store full: maximum {max} entries reached")]
     PendingStoreFull {
-        /// The hard cap enforced by the store.
+        /// The maximum number of nonces.
         max: usize,
     },
 
-    /// An operator-approval credential enrollment named a `credential_id_b64url`
-    /// already present in the store.
+    /// An enrolled operator credential already has this credential ID.
     ///
-    /// `enroll` refuses silent overwrite: replacing an already-enrolled
-    /// operator's public key without an explicit prior removal could let a
-    /// compromised enrollment path substitute an attacker-controlled key
-    /// under a credential ID the operator still recognises.
+    /// The stored key stays. An enrollment that replaced it could put another
+    /// key under an ID that the operator still recognizes.
     #[error("operator-approval credential already enrolled: {credential_id_redacted}")]
     DuplicateCredentialId {
-        /// Redacted credential ID (first-5-last-5 characters, or the full
-        /// value if length ≤ 10).
+        /// The credential ID, redacted by [`redact_nonce`].
         credential_id_redacted: String,
     },
 
-    /// A WebAuthn sign-counter update presented a counter that did not
-    /// advance past the stored counter, for a credential where both are
-    /// non-zero.
+    /// The sign counter of an assertion does not exceed the stored one.
     ///
-    /// Per WebAuthn Level 2, a non-advancing counter across two verified
-    /// assertions from the same credential is a cloned-authenticator signal:
-    /// the presented value is refused and the stored counter is left
-    /// unchanged.  A presented or stored counter of `0` means the
-    /// authenticator does not report counters and is exempt from this check.
+    /// WebAuthn treats this as a sign of a cloned authenticator. The stored
+    /// counter stays unchanged. Two zeros pass, because an authenticator without
+    /// a counter always sends zero.
     #[error(
         "sign counter did not advance for {credential_id_redacted}: presented {presented}, \
          stored {stored} (possible cloned authenticator)"
     )]
     SignCounterRegression {
-        /// Redacted credential ID (first-5-last-5 characters, or the full
-        /// value if length ≤ 10).
+        /// The credential ID, redacted by [`redact_nonce`].
         credential_id_redacted: String,
-        /// The counter value presented by the verified assertion.
+        /// The counter of the assertion.
         presented: u32,
-        /// The counter value previously stored for this credential.
+        /// The counter in the store.
         stored: u32,
     },
 
-    /// A stored record names a payment destination that is not a canonical
-    /// G account or M address, so this use of it refuses.
+    /// The destination of a stored record is not one that
+    /// [`super::verify_stored_destination`] admits for its kind.
     ///
-    /// The record stays stored unchanged. [`super::attest::record_error`]
-    /// maps this to `approval.entry_inconsistent`.
+    /// Only this use refuses; the record stays in the store.
+    /// [`record_error`](super::attest::record_error) maps it to
+    /// `approval.entry_inconsistent`.
     #[error(
-        "approval record {nonce_redacted} names a payment destination that is not a canonical \
-         G account or M address"
+        "the payment destination of approval record {nonce_redacted} must be a canonical G or M \
+         address for a classic payment, a C address for a contract payment"
     )]
     DestinationRefused {
-        /// Redacted approval nonce (first-5-last-5 characters, or the full
-        /// value if it has at most 10 characters).
+        /// The nonce of the record, redacted by [`redact_nonce`].
         nonce_redacted: String,
     },
 }
 
-/// Names a TOML error's line and character column without including input text.
-///
-/// A missing start or a start outside a character boundary gives the fixed
-/// diagnostic `TOML parse error`.
-pub(crate) fn toml_error_position(body: &str, start: Option<usize>) -> String {
-    let Some(prefix) = start.and_then(|start| body.get(..start)) else {
-        return "TOML parse error".to_owned();
-    };
-    let line = prefix.matches('\n').count() + 1;
-    let column = prefix
-        .rsplit_once('\n')
-        .map_or(prefix, |(_, tail)| tail)
-        .chars()
-        .count()
-        + 1;
-    format!("TOML parse error at line {line}, column {column}")
+/// Names only the position, because the text of a store file can hold an
+/// attestation.
+pub(super) fn toml_error_position(body: &str, start: Option<usize>) -> String {
+    match crate::profile::toml_diagnostic::toml_error_coordinates(body, start) {
+        Some((line, column)) => format!("TOML parse error at line {line}, column {column}"),
+        None => "TOML parse error".to_owned(),
+    }
 }
 
 impl ApprovalError {
-    /// Constructs an [`ApprovalError::Io`] from an `io::Error`.
-    ///
-    /// Takes by value so the error can be used as a `map_err` function pointer.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "taken by value to serve as `map_err(ApprovalError::from_io)` function pointer"
     )]
-    pub(crate) fn from_io(e: std::io::Error) -> Self {
+    pub(super) fn from_io(e: std::io::Error) -> Self {
         let kind = e.kind();
         Self::Io { kind, source: e }
     }
 
-    /// Constructs an [`ApprovalError::Io`] for synthetic I/O-shaped failures.
-    pub(crate) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
+    /// The message shows only `kind`, so `detail` is visible only as the source.
+    pub(super) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
         Self::Io {
             kind,
             source: std::io::Error::new(kind, detail.into()),
         }
     }
 
-    /// Constructs a [`ApprovalError::DuplicateNonce`] with the nonce redacted.
-    ///
-    /// Redaction rule: if `nonce.len() > 10`, keeps first 5 and last 5
-    /// characters separated by `"..."`.  Otherwise uses the full nonce.
-    pub(crate) fn duplicate_nonce(nonce: &str) -> Self {
+    /// The clock error that caused this error, when the time could not be read.
+    #[must_use]
+    pub fn clock_cause(&self) -> Option<&crate::wallet::WalletLifecycleError> {
+        let Self::Io { source, .. } = self else {
+            return None;
+        };
+        source.get_ref()?.downcast_ref()
+    }
+
+    pub(super) fn duplicate_nonce(nonce: &str) -> Self {
         Self::DuplicateNonce {
             approval_nonce_redacted: redact_nonce(nonce),
         }
     }
 
-    /// Constructs an [`ApprovalError::PendingStoreFull`] with the cap value.
-    pub(crate) fn pending_store_full(max: usize) -> Self {
+    pub(super) fn pending_store_full(max: usize) -> Self {
         Self::PendingStoreFull { max }
     }
 
-    /// Constructs a [`ApprovalError::DuplicateCredentialId`] with the
-    /// credential ID redacted.
-    pub(crate) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
+    pub(super) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
         Self::DuplicateCredentialId {
             credential_id_redacted: redact_nonce(credential_id_b64url),
         }
     }
 
-    /// Constructs an [`ApprovalError::DestinationRefused`] with the nonce
-    /// redacted.
-    pub(crate) fn destination_refused(nonce: &str) -> Self {
+    pub(super) fn destination_refused(nonce: &str) -> Self {
         Self::DestinationRefused {
             nonce_redacted: redact_nonce(nonce),
         }
     }
 
-    /// Constructs a [`ApprovalError::SignCounterRegression`] with the
-    /// credential ID redacted.
-    pub(crate) fn sign_counter_regression(
+    pub(super) fn sign_counter_regression(
         credential_id_b64url: &str,
         presented: u32,
         stored: u32,
@@ -318,12 +280,9 @@ impl ApprovalError {
     }
 }
 
-/// Redacts a nonce for use in error messages.
+/// Shortens a nonce or a credential ID for a message.
 ///
-/// Returns first-5-last-5 characters separated by `"..."` if the nonce is
-/// longer than 10 characters; otherwise returns the full nonce unchanged.
-/// Characters are Unicode scalar values, so any UTF-8 text redacts without
-/// splitting a character.
+/// A value of at most 10 characters stays whole, so do not pass a short secret.
 ///
 /// # Examples
 ///
@@ -334,11 +293,8 @@ impl ApprovalError {
 /// assert_eq!(redact_nonce("abcdefghijk"), "abcde...ghijk");
 /// ```
 pub fn redact_nonce(nonce: &str) -> String {
-    let count = nonce.chars().count();
-    if count > 10 {
-        let head: String = nonce.chars().take(5).collect();
-        let tail: String = nonce.chars().skip(count - 5).collect();
-        format!("{head}...{tail}")
+    if nonce.chars().count() > 10 {
+        crate::redact_first5_last5(nonce)
     } else {
         nonce.to_owned()
     }
@@ -406,7 +362,7 @@ mod tests {
 
     #[test]
     fn redact_nonce_22_chars() {
-        let nonce = "AAAAAAAAAAAABBBBBBBBBBBB"; // typical 22-char nonce
+        let nonce = "AAAAAAAAAAABBBBBBBBBBB"; // typical 22-char nonce
         let redacted = redact_nonce(nonce);
         assert!(redacted.contains("..."));
         assert_eq!(&redacted[..5], "AAAAA");

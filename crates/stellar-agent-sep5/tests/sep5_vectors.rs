@@ -2,11 +2,10 @@
 //!
 //! This file verifies:
 //! 1. The `m/44'/148'` intermediate key (hex) matches the published value for
-//!    each test — this localises path-vs-leaf bugs.
+//!    each test. This localizes path-vs-leaf bugs.
 //! 2. Each derived `G...` public address matches the published value for
 //!    accounts 0-9 per test.
-//! 3. Negative: invalid mnemonic → `DeriveError::InvalidMnemonic`.
-//! 4. Negative: `index >= 2^31` → `DeriveError::IndexOutOfRange`.
+//! 3. Negative: `index >= 2^31` → `DeriveError::IndexOutOfRange`.
 //!
 //! SECURITY NOTE: No `S...` strkey (Stellar secret seed) appears anywhere in
 //! this file.  The test corpus is derived from the published G-address column
@@ -24,6 +23,27 @@ use stellar_agent_sep5::{DeriveError, Sep5Wallet};
 use zeroize::Zeroizing;
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
+
+// Published BIP-39 seed from SEP-0005, Test 1.
+const TEST1_SEED_HEX: &str = "e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186";
+
+// Published BIP-39 seed from SEP-0005, Test 2.
+const TEST2_SEED_HEX: &str = "7b36d4e725b48695c3ffd2b4b317d5552cb157c1a26c46d36a05317f0d3053eb8b3b6496ba39ebd9312d10e3f9937b47a6790541e7c577da027a564862e92811";
+
+// Published BIP-39 seed from SEP-0005, Test 3.
+const TEST3_SEED_HEX: &str = "937ae91f6ab6f12461d9936dfc1375ea5312d097f3f1eb6fed6a82fbe38c85824da8704389831482db0433e5f6c6c9700ff1946aa75ad8cc2654d6e40f567866";
+
+// Published BIP-39 seed from SEP-0005, Test 4.
+const TEST4_SEED_HEX: &str = "d425d39998fb42ce4cf31425f0eaec2f0a68f47655ea030d6d26e70200d8ff8bd4326b4bdf562ea8640a1501ae93ccd0fd7992116da5dfa24900e570a742a489";
+
+// Published BIP-39 seed from SEP-0005, Test 5.
+const TEST5_SEED_HEX: &str = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4";
+
+fn wallet_from_seed(seed_hex: &str) -> Sep5Wallet {
+    let mut seed = Zeroizing::new([0u8; 64]);
+    hex::decode_to_slice(seed_hex, &mut seed[..]).unwrap();
+    Sep5Wallet::from_bip39_seed_zeroizing(seed)
+}
 
 /// Derive the m/44'/148' intermediate key (32 bytes) from a 64-byte BIP-39
 /// seed by running just the master + purpose + coin-type steps.
@@ -84,8 +104,7 @@ fn hardened_ckd(key_par: &[u8], chain_par: &[u8], index: u32) -> Vec<u8> {
 fn test1_intermediate_key() {
     // m/44'/148' key published in SEP-0005, Test 1.
     let expected = "e0eec84fe165cd427cb7bc9b6cfdef0555aa1cb6f9043ff1fe986c3c8ddd22e3";
-    let seed_hex = "e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186";
-    let got = compute_m44_148_key(seed_hex);
+    let got = compute_m44_148_key(TEST1_SEED_HEX);
     assert_eq!(
         hex::encode(got),
         expected,
@@ -109,11 +128,7 @@ fn test1_g_addresses() {
         "GDJTCF62UUYSAFAVIXHPRBR4AUZV6NYJR75INVDXLLRZLZQ62S44443R",
         "GBTVYYDIYWGUQUTKX6ZMLGSZGMTESJYJKJWAATGZGITA25ZB6T5REF44",
     ];
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .expect("Test 1 mnemonic must parse");
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
 
     for (idx, &expected_g) in EXPECTED.iter().enumerate() {
         let account = wallet
@@ -135,8 +150,7 @@ fn test1_g_addresses() {
 #[test]
 fn test2_intermediate_key() {
     let expected = "2e5d4e6b54a4b96c5e887c9ec92f619a3c134d8b1059dcef15c1a9b228ae3751";
-    let seed_hex = "7b36d4e725b48695c3ffd2b4b317d5552cb157c1a26c46d36a05317f0d3053eb8b3b6496ba39ebd9312d10e3f9937b47a6790541e7c577da027a564862e92811";
-    let got = compute_m44_148_key(seed_hex);
+    let got = compute_m44_148_key(TEST2_SEED_HEX);
     assert_eq!(
         hex::encode(got),
         expected,
@@ -158,11 +172,7 @@ fn test2_g_addresses() {
         "GD3KWA24OIM7V3MZKDAVSLN3NBHGKVURNJ72ZCTAJSDTF7RIGFXPW5FQ",
         "GB3C6RRQB3V7EPDXEDJCMTS45LVDLSZQ46PTIGKZUY37DXXEOAKJIWSV",
     ];
-    let wallet = Sep5Wallet::from_mnemonic(
-        "resource asthma orphan phone ice canvas fire useful arch jewel impose vague theory cushion top",
-        "",
-    )
-    .expect("Test 2 mnemonic must parse");
+    let wallet = wallet_from_seed(TEST2_SEED_HEX);
 
     for (idx, &expected_g) in EXPECTED.iter().enumerate() {
         let account = wallet
@@ -184,8 +194,7 @@ fn test2_g_addresses() {
 #[test]
 fn test3_intermediate_key() {
     let expected = "df474e0dc2711089b89af6b089aceeb77e73120e9f895bd330a36fa952835ea8";
-    let seed_hex = "937ae91f6ab6f12461d9936dfc1375ea5312d097f3f1eb6fed6a82fbe38c85824da8704389831482db0433e5f6c6c9700ff1946aa75ad8cc2654d6e40f567866";
-    let got = compute_m44_148_key(seed_hex);
+    let got = compute_m44_148_key(TEST3_SEED_HEX);
     assert_eq!(
         hex::encode(got),
         expected,
@@ -207,11 +216,7 @@ fn test3_g_addresses() {
         "GDHX4LU6YBSXGYTR7SX2P4ZYZSN24VXNJBVAFOB2GEBKNN3I54IYSRM4",
         "GDXOY6HXPIDT2QD352CH7VWX257PHVFR72COWQ74QE3TEV4PK2KCKZX7",
     ];
-    let wallet = Sep5Wallet::from_mnemonic(
-        "bench hurt jump file august wise shallow faculty impulse spring exact slush thunder author capable act festival slice deposit sauce coconut afford frown better",
-        "",
-    )
-    .expect("Test 3 mnemonic must parse");
+    let wallet = wallet_from_seed(TEST3_SEED_HEX);
 
     for (idx, &expected_g) in EXPECTED.iter().enumerate() {
         let account = wallet
@@ -230,13 +235,11 @@ fn test3_g_addresses() {
 /// SEP-5 Test 4: 24-word mnemonic WITH BIP-39 passphrase `p4ssphr4se`.
 ///
 /// Source: SEP-0005, Test 4.
-/// This is the one published test with a non-empty BIP-39 passphrase; it
-/// verifies the `to_seed_normalized` passphrase path in `Sep5Wallet::from_mnemonic`.
+/// The published seed incorporates the non-empty BIP-39 passphrase.
 #[test]
 fn test4_intermediate_key() {
     let expected = "c83c61dc97d37832f0f20e258c3ba4040a258800fd14abaff124a4dee114b17e";
-    let seed_hex = "d425d39998fb42ce4cf31425f0eaec2f0a68f47655ea030d6d26e70200d8ff8bd4326b4bdf562ea8640a1501ae93ccd0fd7992116da5dfa24900e570a742a489";
-    let got = compute_m44_148_key(seed_hex);
+    let got = compute_m44_148_key(TEST4_SEED_HEX);
     assert_eq!(
         hex::encode(got),
         expected,
@@ -258,11 +261,7 @@ fn test4_g_addresses() {
         "GDS5I7L7LWFUVSYVAOHXJET2565MGGHJ4VHGVJXIKVKNO5D4JWXIZ3XU",
         "GBOSMFQYKWFDHJWCMCZSMGUMWCZOM4KFMXXS64INDHVCJ2A2JAABCYRR",
     ];
-    let wallet = Sep5Wallet::from_mnemonic(
-        "cable spray genius state float twenty onion head street palace net private method loan turn phrase state blanket interest dry amazing dress blast tube",
-        "p4ssphr4se",
-    )
-    .expect("Test 4 mnemonic must parse");
+    let wallet = wallet_from_seed(TEST4_SEED_HEX);
 
     for (idx, &expected_g) in EXPECTED.iter().enumerate() {
         let account = wallet
@@ -286,8 +285,7 @@ fn test4_g_addresses() {
 #[test]
 fn test5_intermediate_key() {
     let expected = "03df7921b4f789040e361d07d5e4eddad277c376350d7b5d585400a0ef18f2f5";
-    let seed_hex = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4";
-    let got = compute_m44_148_key(seed_hex);
+    let got = compute_m44_148_key(TEST5_SEED_HEX);
     assert_eq!(
         hex::encode(got),
         expected,
@@ -309,11 +307,7 @@ fn test5_g_addresses() {
         "GABTYCZJMCP55SS6I46SR76IHETZDLG4L37MLZRZKQDGBLS5RMP65TSX",
         "GAKFARYSPI33KUJE7HYLT47DCX2PFWJ77W3LZMRBPSGPGYPMSDBE7W7X",
     ];
-    let wallet = Sep5Wallet::from_mnemonic(
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
-        "",
-    )
-    .expect("Test 5 mnemonic must parse");
+    let wallet = wallet_from_seed(TEST5_SEED_HEX);
 
     for (idx, &expected_g) in EXPECTED.iter().enumerate() {
         let account = wallet
@@ -329,51 +323,10 @@ fn test5_g_addresses() {
 
 // ─── Negative tests ───────────────────────────────────────────────────────────
 
-/// Invalid mnemonic (bad checksum) returns `DeriveError::InvalidMnemonic`.
-#[test]
-fn invalid_mnemonic_bad_checksum() {
-    // "abandon" × 12 fails the BIP-39 checksum (valid mnemonic is "abandon"×11 + "about").
-    let result = Sep5Wallet::from_mnemonic(
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon",
-        "",
-    );
-    assert!(
-        matches!(result, Err(DeriveError::InvalidMnemonic(_))),
-        "expected InvalidMnemonic, got {result:?}"
-    );
-}
-
-/// Wrong word count returns `DeriveError::InvalidMnemonic`.
-#[test]
-fn invalid_mnemonic_wrong_word_count() {
-    let result = Sep5Wallet::from_mnemonic("illness spike retreat", "");
-    assert!(
-        matches!(result, Err(DeriveError::InvalidMnemonic(_))),
-        "expected InvalidMnemonic, got {result:?}"
-    );
-}
-
-/// Unknown word returns `DeriveError::InvalidMnemonic`.
-#[test]
-fn invalid_mnemonic_unknown_word() {
-    let result = Sep5Wallet::from_mnemonic(
-        "notaword spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    );
-    assert!(
-        matches!(result, Err(DeriveError::InvalidMnemonic(_))),
-        "expected InvalidMnemonic, got {result:?}"
-    );
-}
-
 /// `index = 2^31` (== `0x80000000`) is rejected as `IndexOutOfRange`.
 #[test]
 fn index_at_boundary_rejected() {
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     let result = wallet.derive_account(0x8000_0000);
     assert!(
         matches!(
@@ -387,11 +340,7 @@ fn index_at_boundary_rejected() {
 /// `index = u32::MAX` is rejected as `IndexOutOfRange`.
 #[test]
 fn index_max_u32_rejected() {
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     let result = wallet.derive_account(u32::MAX);
     assert!(
         matches!(
@@ -405,11 +354,7 @@ fn index_max_u32_rejected() {
 /// `index = 2^31 - 1` (== `0x7FFF_FFFF`) is the maximum valid index.
 #[test]
 fn index_max_valid_accepted() {
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     assert!(
         wallet.derive_account(0x7FFF_FFFF).is_ok(),
         "index 2^31-1 must be accepted"
@@ -419,11 +364,7 @@ fn index_max_valid_accepted() {
 /// `Debug` output of `Sep5Wallet` must not contain the seed.
 #[test]
 fn wallet_debug_redacted() {
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     let debug = format!("{wallet:?}");
     assert!(
         debug.contains("[redacted]"),
@@ -434,11 +375,7 @@ fn wallet_debug_redacted() {
 /// `Debug` output of `DerivedAccount` must not contain the secret seed bytes.
 #[test]
 fn account_debug_redacted() {
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     let account = wallet.derive_account(0).unwrap();
     let debug = format!("{account:?}");
     assert!(
@@ -451,24 +388,6 @@ fn account_debug_redacted() {
     );
 }
 
-/// Round-trip: `from_bip39_seed_zeroizing` with a known seed hex produces the
-/// expected account.
-#[test]
-fn from_bip39_seed_zeroizing_roundtrip() {
-    // Test 1 seed hex from SEP-0005.
-    let seed_hex = "e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186";
-    let seed_bytes = hex::decode(seed_hex).unwrap();
-    let mut seed = [0u8; 64];
-    seed.copy_from_slice(&seed_bytes);
-    let wallet = Sep5Wallet::from_bip39_seed_zeroizing(Zeroizing::new(seed));
-    let account = wallet.derive_account(0).unwrap();
-    assert_eq!(
-        account.public_key_strkey(),
-        "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
-        "from_bip39_seed_zeroizing round-trip must match Test 1 account 0"
-    );
-}
-
 /// `secret_seed` exposes the 32-byte ed25519 seed; re-deriving the public key
 /// from it reproduces the account's `G...` address.
 #[test]
@@ -477,11 +396,7 @@ fn secret_seed_reproduces_public_key() {
     use secrecy::ExposeSecret;
     use stellar_strkey::ed25519::PublicKey as StrkeyPublicKey;
 
-    let wallet = Sep5Wallet::from_mnemonic(
-        "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "",
-    )
-    .unwrap();
+    let wallet = wallet_from_seed(TEST1_SEED_HEX);
     let account = wallet.derive_account(0).unwrap();
     let addr = account.public_key_strkey();
 

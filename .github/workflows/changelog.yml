@@ -23,6 +23,8 @@ jobs:
         run: python3 .github/scripts/changelog.py check
       - name: Test changelog fragments
         run: python3 .github/scripts/test-changelog.py
+      # The next two steps guard the changelog. The guard script comes from
+      # the base commit, or from the checkout when the base commit has none.
       - name: Fetch main for changelog protection
         shell: bash
         run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main

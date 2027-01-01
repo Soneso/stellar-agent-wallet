@@ -5,8 +5,8 @@
 //! Every record comes from the window store's own producers: an operation
 //! opens through [`OperationRecorder::open`], begins its attempt with a mint,
 //! is claimed as its signing boundary claims it, exposes its classic
-//! identity and reaches `sent_outcome_unknown`; a tombstone is the library's
-//! own compaction of a cancelled record. Nothing is signed or sent. The
+//! identity and reaches `sent_outcome_unknown`. Settled cancelled records
+//! compact to tombstones; unresolved protected pairs remain. Nothing is signed or sent. The
 //! profile's endpoint keeps its stored HTTPS identity and is routed to the
 //! mock on this thread.
 
@@ -44,6 +44,14 @@ pub(crate) const ORACLE_HOST: &str = "oracle.example.invalid";
 /// The source account of every seeded submission.
 pub(crate) const SOURCE: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
 
+/// Authorization lifetime used by the status and selection test fixtures, in
+/// milliseconds (1 minute).
+pub(crate) const FIXTURE_AUTHORIZATION_TTL_MS: u64 = 60_000;
+
+/// Governing policy-authority horizon used by the status and selection test
+/// fixtures, in milliseconds (10 minutes).
+pub(crate) const FIXTURE_GOVERNING_HORIZON_MS: u64 = 600_000;
+
 /// The sequence every seeded submission consumes.
 pub(crate) const SEQUENCE: i64 = 7;
 
@@ -69,7 +77,7 @@ pub(crate) struct TestnetFixture {
     /// The server answering as a testnet [`ClassicRpc`] funding [`SOURCE`].
     pub(crate) server: wiremock::MockServer,
     seed_writer: Arc<Mutex<AuditWriter>>,
-    _routes: Option<crate::common::mainnet_write::TestRoutesGuard>,
+    _routes: Option<crate::common::protected_write::TestRoutesGuard>,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     sandbox: stellar_agent_test_support::sandbox::StateSandbox,
 }
@@ -83,7 +91,7 @@ impl TestnetFixture {
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
         let server = ClassicRpc::testnet(&[SOURCE]).serve().await;
         let routes =
-            crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
+            crate::common::protected_write::set_test_routes(&[(PRIMARY_HOST, &server.uri())]);
         let profile = build_profile(name, protected, sandbox.path());
         stellar_agent_network::keyring::rotate_keyring_secret_32(
             &profile.audit_log_hash_chain_key_id.service,
@@ -129,7 +137,7 @@ impl TestnetFixture {
     /// Re-routes the stored primary and oracle hosts on this thread.
     pub(crate) fn route_oracle(&mut self, oracle_uri: &str) {
         self._routes = None;
-        self._routes = Some(crate::common::mainnet_write::set_test_routes(&[
+        self._routes = Some(crate::common::protected_write::set_test_routes(&[
             (PRIMARY_HOST, &self.server.uri()),
             (ORACLE_HOST, oracle_uri),
         ]));
@@ -148,7 +156,8 @@ impl TestnetFixture {
         };
         use stellar_agent_core::policy::v1::{PolicyStateStore, canonical, signature};
         use stellar_agent_core::profile::schema::{
-            PrimaryProviderRecord, ProviderRecord, default_policy_dir, mainnet_enablement_entry_ref,
+            PrimaryProviderRecord, ProviderRecord, default_policy_dir,
+            protections_enablement_entry_ref,
         };
 
         let submit_timeout_seconds = self.profile.submit_timeout_seconds;
@@ -240,7 +249,8 @@ impl TestnetFixture {
         )
         .expect("pin enabled protected testnet policy");
 
-        let nonce_coord = mainnet_enablement_entry_ref(&self.profile.policy_window_state_key_id);
+        let nonce_coord =
+            protections_enablement_entry_ref(&self.profile.policy_window_state_key_id);
         keyring_core::Entry::new(&nonce_coord.service, &nonce_coord.account)
             .expect("nonce entry")
             .set_password(nonce)
@@ -345,12 +355,16 @@ impl TestnetFixture {
             }
         };
         let mint = MintRequest {
-            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+            pair_policy: if self.profile.protection_requirements().is_protected() {
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+            } else {
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+            },
             intent_digest: Some(tx_hash),
             predecessor: None,
             approval_operation: None,
             chain: self.profile.chain_id,
-            consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+            consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
             binding: DomainBinding::Transaction {
                 unsigned_envelope_sha256: envelope,
                 tx_hash,
@@ -365,13 +379,13 @@ impl TestnetFixture {
                 policy_sequence: 1,
                 rule_index: 0,
                 evaluated_at_ms: now_ms,
-                governing_until_ms: now_ms + 600_000,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                governing_until_ms: now_ms + FIXTURE_GOVERNING_HORIZON_MS,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             }),
             chain_deadline_ms: None,
             restriction_end_ms: None,
-            authorization_ttl_ms: 60_000,
-            bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+            authorization_ttl_ms: FIXTURE_AUTHORIZATION_TTL_MS,
+            bindings: stellar_agent_network::checked::digest::BindingFacts {
                 endpoint: None,
                 signer: [2; 32],
                 policy: [3; 32],
@@ -448,9 +462,9 @@ impl TestnetFixture {
     }
 
     /// Seeds an exposed operation as [`Self::seed_exposed`] does, cancels it
-    /// with its transaction hash as its result, and lets the library compact
-    /// it to a tombstone past its terminal retention.
-    pub(crate) fn seed_tombstone(&self, business_id: &str, n: u8) -> Seeded {
+    /// with its transaction hash as its result, and runs pruning past terminal
+    /// retention. An unresolved protected pair keeps its record.
+    pub(crate) fn seed_cancelled(&self, business_id: &str, n: u8) -> Seeded {
         let seeded = self.seed_exposed(business_id, n, 0);
         let id = seeded.operation_id.expect("operation");
         let window = self.window();
@@ -479,7 +493,7 @@ impl TestnetFixture {
     }
 
     /// Runs one operation write past the terminal retention of every
-    /// record closed so far, so the library compacts them to tombstones.
+    /// record closed so far. The library compacts only settled records.
     pub(crate) fn compact(&self, n: u8) {
         let later = stellar_agent_core::timefmt::now_unix_ms().expect("clock")
             + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS

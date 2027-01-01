@@ -322,6 +322,31 @@ async fn stellar_toolset_balances_admission_precedes_inputs() {
                 100,
             ));
             assert_eq!(body["params"]["keys"], serde_json::json!(expected));
+            let with_unknown = serde_json::json!({"chain_id": chain, "account_id": account,
+                "assets": [{"code": "USDC", "issuer": TEST_USDC_ISSUER, "limit": "1"}]});
+            let response = super::rejected_client_input::tool_response_on(
+                server.clone(),
+                "stellar_balances",
+                with_unknown.clone(),
+            )
+            .await;
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                "stellar_balances: the arguments have a missing field or a field of the wrong type or value"
+            );
+            let response = super::rejected_client_input::tool_response_on(
+                server.clone(),
+                "stellar_toolset_invoke",
+                serde_json::json!({"toolset": "balance-reporter", "action": "stellar_balances",
+                    "chain_id": chain, "args": with_unknown}),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                response["error"]["message"],
+                "toolset.args_deserialise: stellar_balances: the arguments have a missing field or a field of the wrong type or value"
+            );
             let error = server.call_stellar_toolset_invoke(StellarToolsetInvokeArgs { toolset: "balance-reporter".into(),
                 action: "stellar_balances".into(), chain_id: Some(chain.into()), args: serde_json::json!({"account_id": account,
                 "assets": vec![serde_json::json!({"code":"USDC", "issuer": TEST_USDC_ISSUER}); 101]}) }).await.unwrap_err();

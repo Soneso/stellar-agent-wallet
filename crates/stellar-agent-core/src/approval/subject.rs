@@ -1,43 +1,38 @@
-//! The subjects an approval attests, and the Soroban intent digests the
-//! x402 subjects are built from.
+//! The digests that stand for a transaction or an x402 payment in an approval.
 //!
-//! Each subject is the 32-byte value an approval's attestation binds in its
-//! envelope-digest slot. The conventions are frozen here, and the mainnet
-//! authorization store and resolvers consume them by these names:
+//! Each subject is the 32-byte value an attestation binds as its envelope
+//! digest. Stored approvals and durable records hold these values, so a changed
+//! layout invalidates them. Other kinds define their subjects elsewhere: see
+//! [`super::attestation`], [`super::mpp`] and [`super::rule_proposal`].
 //!
 //! | Approval | Subject |
 //! |---|---|
-//! | classic transaction | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction, [`SubjectKind::EnvelopeText`] | `SHA256(unsigned base64 envelope text bytes)` |
+//! | classic transaction, [`SubjectKind::IntentDigest`] | [`super::intent::ClassicIntent::digest`] |
 //! | x402 payment | `SHA256("stellar-agent-x402-intent:v1" \|\| intent_digest)` |
-//! | authenticated x402 payment | see below |
-//!
-//! The authenticated x402 subject also binds the home domain:
+//! | authenticated x402 payment | the layout below |
 //!
 //! ```text
 //! SHA256("stellar-agent-x402-authenticated-intent:v1" || intent_digest
 //!        || u32be(len(home_domain)) || home_domain)
 //! ```
 //!
-//! The classic subject hashes the base64 text exactly as the approval record
-//! stores it, not the decoded XDR; the network transaction hash of the same
-//! envelope is a different digest.
+//! The envelope subject hashes the base64 text as the approval record stores
+//! it. It is neither a hash of the decoded XDR nor the network transaction
+//! hash.
 //!
-//! The Soroban intent digest names a payment's authorized invocation tree on
-//! one network:
+//! The Soroban intent digest names the invocation tree a payment authorizes on
+//! one network. The root digest names the same tree without a network:
 //!
 //! ```text
 //! SHA256("stellar-agent-soroban-intent:v1" || network_id || u32be(len(root_xdr)) || root_xdr)
-//! ```
-//!
-//! where `root_xdr` is the XDR of the root `SorobanAuthorizedInvocation`:
-//! the contract, function, arguments, and ordered sub-invocations. The
-//! credentials' nonce, signature expiration, and signature, and the
-//! simulation's ledger and resource data, are outside the root and do not
-//! enter the digest. The root digest names the same tree without a network:
-//!
-//! ```text
 //! SHA256("stellar-agent-soroban-root:v1" || u32be(len(root_xdr)) || root_xdr)
 //! ```
+//!
+//! `root_xdr` is the XDR of the root `SorobanAuthorizedInvocation`: contract,
+//! function, arguments and ordered sub-invocations. The nonce, expiration and
+//! signature of the credentials are outside the root. So are the ledger and
+//! resource data of the simulation. None of them changes the digest.
 
 use sha2::{Digest as _, Sha256};
 use stellar_xdr::{Limits, SorobanAuthorizedInvocation, WriteXdr as _};
@@ -56,10 +51,9 @@ pub const SOROBAN_INTENT_LABEL: &[u8] = b"stellar-agent-soroban-intent:v1";
 /// Domain label of the Soroban root invocation digest.
 pub const SOROBAN_ROOT_LABEL: &[u8] = b"stellar-agent-soroban-root:v1";
 
-/// Appends a big-endian u32 length and its bytes to a SHA-256 input.
+/// Appends the big-endian `u32` byte length of `bytes`, then `bytes`.
 ///
-/// Shared with the network crate's digest layouts, so it is public, but it is
-/// not part of the documented API.
+/// Public because the network crate builds its digest layouts with it.
 #[doc(hidden)]
 pub fn length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -67,8 +61,8 @@ pub fn length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The approval subject of a classic transaction: SHA-256 of the unsigned
-/// envelope's base64 text bytes, as the approval record stores it.
+/// The envelope subject of a classic transaction. Pass the base64 text exactly
+/// as the approval record stores it.
 ///
 /// # Examples
 ///
@@ -80,22 +74,23 @@ pub fn length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 /// ```
 #[must_use]
 pub fn approval_subject_classic(unsigned_envelope_b64: &str) -> [u8; 32] {
-    Sha256::digest(unsigned_envelope_b64.as_bytes()).into()
+    super::attestation::envelope_sha256(unsigned_envelope_b64.as_bytes())
 }
 
-/// The binding convention of an approval subject.
+/// How the subject of an approval names its transaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SubjectKind {
-    /// SHA-256 of the unsigned envelope's base64 text.
+    /// SHA-256 of the unsigned envelope's base64 text, which names one exact
+    /// envelope.
     #[default]
     EnvelopeText,
-    /// The canonical intent digest.
+    /// Digest of the canonical intent, which later envelopes of the same intent
+    /// share.
     IntentDigest,
 }
 
-/// The approval subject of an x402 payment whose intent digest is
-/// `intent_digest`.
+/// The subject of an x402 payment that authenticates to no home domain.
 #[must_use]
 pub fn approval_subject_x402(intent_digest: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -104,12 +99,10 @@ pub fn approval_subject_x402(intent_digest: &[u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The approval subject of an authenticated x402 payment: the intent digest
-/// and the home domain the payment authenticates to.
+/// The subject of an x402 payment that authenticates to `home_domain`.
 ///
-/// Distinct from [`approval_subject_x402`] for the same intent, so an
-/// approval of an unauthenticated payment never stands for an authenticated
-/// one.
+/// It differs from [`approval_subject_x402`] for the same intent. An approval
+/// of a plain payment therefore cannot stand for an authenticated one.
 #[must_use]
 pub fn approval_subject_x402_authenticated(
     intent_digest: &[u8; 32],
@@ -122,21 +115,28 @@ pub fn approval_subject_x402_authenticated(
     hasher.finalize().into()
 }
 
-pub(crate) fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
+/// The subject of an x402 payment, with or without an authenticated home
+/// domain.
+#[must_use]
+pub fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
     match home_domain {
         Some(domain) => approval_subject_x402_authenticated(intent_digest, domain),
         None => approval_subject_x402(intent_digest),
     }
 }
 
-/// The subject of a stored x402 approval, after checking that its intent
-/// digest is the digest of its stored invocation on the network of
-/// `passphrase`.
+/// The subject of a stored x402 approval, once its invocation proves its
+/// digest.
+///
+/// The stored digest must be the digest of `root_invocation_xdr` on the network
+/// of `passphrase`. A changed invocation or network therefore cannot keep the
+/// digest that was approved.
 ///
 /// # Errors
 ///
-/// `approval.attestation_invalid` when the invocation does not decode or its
-/// digest differs from `intent_digest`.
+/// Returns `approval.attestation_invalid` when the invocation does not decode
+/// or its digest differs. Returns `protocol.xdr_codec_failed` when the decoded
+/// invocation does not encode.
 pub fn verified_x402_subject(
     intent_digest: &[u8; 32],
     root_invocation_xdr: &str,
@@ -170,8 +170,8 @@ fn root_xdr(root: &SorobanAuthorizedInvocation) -> Result<Vec<u8>, WalletError> 
     })
 }
 
-/// The Soroban intent digest of the authorized invocation tree `root` on the
-/// network whose id is `network_id`.
+/// The digest of the invocation tree `root` on the network with id
+/// `network_id`.
 ///
 /// # Errors
 ///
@@ -188,7 +188,7 @@ pub fn soroban_intent_digest(
     Ok(hasher.finalize().into())
 }
 
-/// The root invocation digest of the authorized invocation tree `root`.
+/// The digest of the invocation tree `root` without a network.
 ///
 /// # Errors
 ///

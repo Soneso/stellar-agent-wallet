@@ -24,7 +24,7 @@ fn floor_sum(
     seen: Option<super::super::operations::WindowObservation>,
 ) -> Result<u64, WindowStoreError> {
     super::super::operations::OperationStatus::new(&l.store, &l.profile)
-        .floor_reserved_stroops(seen)
+        .floor_reserved_stroops(seen, None)
 }
 
 fn floor_unread<T>(result: Result<T, WindowStoreError>) -> bool {
@@ -40,13 +40,14 @@ fn seal_floor(l: &Ledger, mut wire: WireFile) {
 fn malformed_floor(error: &WindowStoreError) -> bool {
     matches!(
         error,
-        WindowStoreError::MainnetStateUnverifiable {
+        WindowStoreError::ProtectedStateUnverifiable {
             defect: super::super::store::StateDefect::Malformed
         }
     )
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_projection_release_and_legacy_matrix() {
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
@@ -151,6 +152,13 @@ fn floor_release_on_chain(chain: Caip2) {
         .invalidate_authorization(&l.profile, legacy.id, "unused")
         .unwrap();
     assert_eq!(l.record(legacy.id).state, AuthorizationState::Invalidated);
+    // Nothing can sign under a revoked authorization that was never claimed,
+    // so the revocation proves it unspent. Only a claimed one keeps counting.
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "an unclaimed revocation releases without inferred amounts"
+    );
     let expiring = l.mint(&l.request(tx(3), vec![])).unwrap();
     l.clock.set(T0 + TTL_MS + 1);
     l.store.record_and_persist(&l.profile, &[]).unwrap();
@@ -160,9 +168,10 @@ fn floor_release_on_chain(chain: Caip2) {
         ReleaseBound::Always,
         "unused expiry proves release without inferred amounts"
     );
-    assert!(
-        floor_unread(floor_sum(&l, Some(floor_seen()))),
-        "revocation is not release evidence"
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "neither unused record counts"
     );
     l.clock.set(T0 + 100 * 86_400_000);
     l.store.record_and_persist(&l.profile, &[]).unwrap();
@@ -172,12 +181,13 @@ fn floor_release_on_chain(chain: Caip2) {
             .iter()
             .map(|auth| auth.id)
             .collect::<Vec<_>>(),
-        vec![legacy.id],
-        "released and valueless records are collected; the revoked value record has no release row and stays"
+        Vec::new(),
+        "released and valueless records are collected, the revoked one among them"
     );
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_numeric_and_ambiguous_zero_refuse_only_use() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -231,10 +241,100 @@ fn floor_numeric_and_ambiguous_zero_refuse_only_use() {
         AuthorizationState::Invalidated,
         "revocation remains available"
     );
-    assert!(
-        floor_unread(floor_sum(&l, Some(floor_seen()))),
-        "revocation alone is not release evidence"
+    // No claim precedes the revocation, so no signature exists and the
+    // ambiguous amount cannot be spent. Only a claimed one keeps refusing.
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "an unclaimed revocation is release evidence"
     );
+}
+
+/// An unlinked payment that is abandoned before its signing claim stops
+/// counting toward the native floor, so the next payment is admitted, and a
+/// later reset drops its record.
+#[test]
+#[serial(clock)]
+#[serial]
+fn an_unused_invalidation_frees_the_floor_and_a_reset_drops_it() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let l = Ledger::new();
+    cover(&l);
+    let abandoned = l.mint(&floor_request(&l, 1, T0, 100)).unwrap();
+    let blocked = l.mint(&floor_request(&l, 2, T0, 100));
+    assert!(
+        matches!(blocked, Err(WindowStoreError::PolicyDenied { .. })),
+        "the open payment blocks a second one: {blocked:?}"
+    );
+    assert!(
+        l.store
+            .invalidate_authorization(&l.profile, abandoned.id, "abandoned")
+            .unwrap()
+    );
+    let record = l.record(abandoned.id);
+    assert_eq!(record.state, AuthorizationState::Invalidated);
+    assert_eq!(record.invalidation.as_deref(), Some("abandoned"));
+    assert_eq!(record.disposition, Some(Disposition::Unused));
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 0);
+    let next = l.mint(&floor_request(&l, 2, T0, 100)).unwrap();
+
+    l.clock.set(T0 + APPROVAL_MS + 1);
+    l.reset(T0 + APPROVAL_MS + 1).unwrap();
+    let kept: Vec<_> = l.wire().authorizations.iter().map(|auth| auth.id).collect();
+    assert!(!kept.contains(&abandoned.id), "{kept:?}");
+    assert!(!kept.contains(&next.id), "{kept:?}");
+}
+
+/// The next write heals an invalidated record that a store holds without a
+/// release row, and the write after that finds nothing to commit. A reset
+/// that is the next write heals the record first and then drops it.
+#[test]
+#[serial(clock)]
+#[serial]
+fn a_stored_invalidation_heals_once() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let l = Ledger::new();
+    cover(&l);
+    let minted = l.mint(&floor_request(&l, 1, T0, 100)).unwrap();
+    let mut wire = l.wire();
+    wire.holds.clear();
+    let auth = &mut wire.authorizations[0];
+    auth.state = AuthorizationState::Invalidated;
+    auth.settled_ms = Some(T0);
+    auth.invalidation = Some("abandoned".to_owned());
+    seal_floor(&l, wire);
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 50);
+
+    let mut reset = l.wire();
+    reset_survivors(&mut reset, T0 + APPROVAL_MS + 1);
+    assert!(
+        reset.authorizations.is_empty(),
+        "a reset heals before it retains"
+    );
+
+    let again = || {
+        l.store
+            .invalidate_authorization(&l.profile, minted.id, "again")
+            .unwrap()
+    };
+    assert!(!again(), "a settled record is not invalidated twice");
+    let record = l.record(minted.id);
+    assert_eq!(record.disposition, Some(Disposition::Unused));
+    assert_eq!(record.invalidation.as_deref(), Some("abandoned"));
+    let release = record.native_release.unwrap();
+    assert_eq!(release.class, ReleaseClass::ProvedUnspent);
+    assert_eq!(
+        release.bound,
+        super::super::operations::ReleaseBound::Always
+    );
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 0);
+    let healed = l.bytes();
+    assert!(!again());
+    assert_eq!(l.bytes(), healed, "a second sweep commits nothing");
 }
 
 fn floor_request(l: &Ledger, id: u8, at: u64, balance: i64) -> MintRequest {
@@ -250,6 +350,7 @@ fn floor_request(l: &Ledger, id: u8, at: u64, balance: i64) -> MintRequest {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_locked_admission_rechecks_and_preserves_refusals() {
     use stellar_agent_core::policy::DenyReason;
@@ -286,7 +387,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
         100,
         "funding resumes once"
     );
-    assert_eq!(refusal(l.mint(&funded)), MainnetPrecondition::DuplicateOpen);
+    assert_eq!(refusal(l.mint(&funded)), CheckedPrecondition::DuplicateOpen);
     let mut repeated = under_policy(funded.clone(), T0 + APPROVAL_MS);
     repeated.floor = Some(super::super::accounting::CheckedFloor::for_test(
         &repeated, "ledger", T0, 1_000,
@@ -295,7 +396,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
         matches!(
             l.mint(&repeated),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::DuplicateOpen
+                precondition: CheckedPrecondition::DuplicateOpen
             })
         ),
         "policy replay with ample balance still refuses duplicate content"
@@ -331,6 +432,7 @@ fn floor_locked_admission_rechecks_and_preserves_refusals() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn two_process_floor_admission_is_serial() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -384,6 +486,7 @@ fn two_process_floor_admission_is_serial() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_mint_commit_crash_matrix() {
     use super::super::store::{
@@ -445,13 +548,14 @@ fn floor_mint_commit_crash_matrix() {
         assert_eq!(floor_sum(&restarted, Some(floor_seen())).unwrap(), 60);
         assert_eq!(
             refusal(restarted.mint(&request)),
-            MainnetPrecondition::DuplicateOpen,
+            CheckedPrecondition::DuplicateOpen,
             "retry at {point}"
         );
     }
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_first_image_failure_never_reads_empty() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -474,7 +578,7 @@ fn floor_first_image_failure_never_reads_empty() {
     ] {
         let missing = matches!(
             error,
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: super::super::store::StateDefect::MissingFileWithGeneration
             }
         );
@@ -486,6 +590,7 @@ fn floor_first_image_failure_never_reads_empty() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_capacity_sweeps_only_provably_unused_entries() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -503,7 +608,7 @@ fn floor_capacity_sweeps_only_provably_unused_entries() {
     assert!(matches!(
         l.mint(&floor_request(&l, 17, T0 + 1, 100)),
         Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::TooManyOpen
+            precondition: CheckedPrecondition::TooManyOpen
         })
     ));
     assert_eq!(
@@ -529,6 +634,7 @@ fn floor_capacity_sweeps_only_provably_unused_entries() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_refusal_does_not_consume_durable_approval() {
     use super::super::approvals::{ApprovalState, tests::Fx};
@@ -574,6 +680,7 @@ fn floor_refusal_does_not_consume_durable_approval() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_malformed_native_shape_refuses_every_read_and_mint() {
     use hmac::{Hmac, KeyInit, Mac};
@@ -658,6 +765,7 @@ fn floor_malformed_native_shape_refuses_every_read_and_mint() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn two_process_floor_removal_keeps_coverage() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -763,6 +871,7 @@ fn seen_at_close(close_time_floor_ms: u64) -> super::super::operations::WindowOb
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_unreleased_history_is_retained() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -787,6 +896,7 @@ fn floor_unreleased_history_is_retained() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn legacy_unlinked_rows_refuse_floor_use_forever() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -834,6 +944,7 @@ fn legacy_unlinked_rows_refuse_floor_use_forever() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn native_coverage_writes_version_18_and_older_max_refuses() {
     use super::super::store::{
@@ -866,6 +977,7 @@ fn native_coverage_writes_version_18_and_older_max_refuses() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn native_coverage_below_version_18_is_invalid() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -895,6 +1007,7 @@ fn native_coverage_below_version_18_is_invalid() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn reset_keeps_unreleased_native_rows() {
     use stellar_agent_core::profile::receipt::EnvelopeIdentity;
@@ -963,6 +1076,7 @@ fn reset_keeps_unreleased_native_rows() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn settled_native_release_without_pair_release_survives_reset_and_pruning() {
     use stellar_agent_core::profile::receipt::EnvelopeIdentity;
@@ -1067,6 +1181,7 @@ fn settled_native_release_without_pair_release_survives_reset_and_pruning() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn reset_carries_floors_and_marker() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1089,6 +1204,7 @@ fn reset_carries_floors_and_marker() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn removal_of_unreleased_row_clears_marker() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1113,22 +1229,36 @@ fn removal_of_unreleased_row_clears_marker() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn marker_establishment_matrix() {
-    use super::super::store::ESTABLISHMENT_ALLOWANCE_MS;
+    use super::super::store::{ESTABLISHMENT_ALLOWANCE_MS, WireBucket, WireRecord};
+    use stellar_agent_core::policy::DenyReason;
+    use stellar_agent_test_support::window_file::body_without_coverage;
     let later = T0 + 1_000;
     let above = later + ESTABLISHMENT_ALLOWANCE_MS + 600_000;
-    for case in [
-        "fresh",
-        "v16 upgrade",
-        "v17 upgrade",
-        "v17 upgrade above the floor",
-        "reset",
+    for (case, floor_read) in [
+        ("fresh", false),
+        ("v16 upgrade", false),
+        ("v17 upgrade", false),
+        ("v17 upgrade above the floor", false),
+        ("reset", false),
+        ("fresh", true),
+        ("v16 upgrade", true),
+        ("v17 upgrade", true),
+        ("v17 upgrade above the floor", true),
     ] {
+        let write = |l: &Ledger| {
+            if floor_read {
+                l.store.ensure_native_coverage(&l.profile).map(|_| ())
+            } else {
+                l.store.record_and_persist(&l.profile, &[]).map(|_| ())
+            }
+        };
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let l = Ledger::new();
-        l.store.record_and_persist(&l.profile, &[]).unwrap();
+        write(&l).unwrap();
         let established = if case == "fresh" {
             T0
         } else {
@@ -1140,12 +1270,31 @@ fn marker_establishment_matrix() {
             wire.native_coverage = None;
             wire.admissible_floor_close_time_ms =
                 (case == "v17 upgrade above the floor").then_some(above);
+            // A recording write drops a debit past the retention.
+            wire.entries.push(WireBucket {
+                scope_specificity: 1,
+                bucket: "native".to_owned(),
+                window_secs: 86_400,
+                records: vec![WireRecord {
+                    ts_ms: T0 - RETENTION_MS,
+                    amount: 1,
+                    ..WireRecord::confirmed_defaults()
+                }],
+            });
             seal_floor(&l, wire);
             l.clock.set(later);
+            let before = std::fs::read(l.store.path()).unwrap();
             if case == "reset" {
                 l.reset(later).unwrap();
             } else {
-                l.store.record_and_persist(&l.profile, &[]).unwrap();
+                write(&l).unwrap();
+            }
+            if floor_read {
+                assert_eq!(
+                    body_without_coverage(&std::fs::read(l.store.path()).unwrap()),
+                    body_without_coverage(&before),
+                    "{case}: a floor read changes nothing but the marker"
+                );
             }
             later
         };
@@ -1168,27 +1317,71 @@ fn marker_establishment_matrix() {
             Some(floor),
             "{case}: the establishing write raises the floor and never lowers it"
         );
+        let refusal = if floor > established + ESTABLISHMENT_ALLOWANCE_MS {
+            DenyReason::AccountUnread
+        } else {
+            // A gap of 1 ms rounds up to one second, and two ledgers are added.
+            DenyReason::AccountCoveragePending {
+                retry_after_seconds: 11,
+            }
+        };
         assert!(
-            floor_unread(floor_sum(&l, Some(seen_at_close(floor - 1)))),
-            "{case}: an observation below the establishment floor refuses"
+            matches!(
+                floor_sum(&l, Some(seen_at_close(floor - 1))),
+                Err(WindowStoreError::PolicyDenied { reason }) if *reason == refusal
+            ),
+            "{case}: an observation below the establishment floor refuses {refusal:?}"
         );
         assert_eq!(
             floor_sum(&l, Some(seen_at_close(floor))).unwrap(),
             0,
             "{case}: an observation at the establishment floor counts"
         );
+        // The last gap is that of a marker set at the close time.
+        for (gap_ms, seconds) in [
+            (1_000, 11),
+            (1_001, 12),
+            (ESTABLISHMENT_ALLOWANCE_MS, 310),
+        ] {
+            let Err(WindowStoreError::PolicyDenied { reason }) =
+                floor_sum(&l, Some(seen_at_close(floor - gap_ms)))
+            else {
+                panic!("{case}: a gap of {gap_ms} ms refuses");
+            };
+            let expected = if refusal == DenyReason::AccountUnread {
+                String::new()
+            } else {
+                format!("; repeat the operation after about {seconds} seconds")
+            };
+            assert_eq!(reason.retry_hint(), expected, "{case}: {gap_ms}");
+        }
         l.clock.set(later + 60_000);
-        l.store.record_and_persist(&l.profile, &[]).unwrap();
+        write(&l).unwrap();
         let again = l.wire();
         assert_eq!(
             (again.native_coverage, again.admissible_floor_close_time_ms),
             (wire.native_coverage, Some(floor)),
             "{case}: a later write keeps the marker and its floor"
         );
+        let marker_floor = established + ESTABLISHMENT_ALLOWANCE_MS;
+        for (bound, ledger, close) in [
+            ("a higher close-time bound", None, marker_floor + 1),
+            ("an unmet ledger bound", Some(101), marker_floor),
+        ] {
+            let mut wire = l.wire();
+            wire.admissible_floor_ledger = ledger;
+            wire.admissible_floor_close_time_ms = Some(close);
+            seal_floor(&l, wire);
+            assert!(
+                floor_unread(floor_sum(&l, Some(seen_at_close(marker_floor - 1)))),
+                "{case}: {bound} still refuses after the wait"
+            );
+        }
     }
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn floor_projection_requires_native_coverage() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

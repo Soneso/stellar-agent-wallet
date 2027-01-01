@@ -1,16 +1,7 @@
-//! CLI binary for the Stellar agent wallet.
+//! The `stellar-agent` binary: the CLI of the Stellar agent wallet and, in the server role, its MCP
+//! server.
 //!
-//! Installed as `stellar-agent` on PATH; discovered as `stellar agent ...` by
-//! the incumbent `stellar-cli` via the external-binary plugin convention.
-//!
-//! # Subcommands
-//!
-//! Run `stellar-agent --help` for the current authoritative subcommand list.
-//!
-//! # Non-goals
-//!
-//! - Command-line parsing internals: see `crate::commands` submodules.
-//! - Rendering internals: see `crate::render` submodules.
+//! `stellar-cli` finds the binary on `PATH` and offers it as `stellar agent`.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -24,7 +15,7 @@ use acceptance_child_fixture::route as acceptance_storage;
 mod acceptance_storage;
 mod advisory;
 mod commands;
-pub mod common;
+mod common;
 mod process_hardening;
 mod render;
 mod role;
@@ -39,9 +30,9 @@ use stellar_agent_core::observability;
 
 use crate::common::resolve_profile_name;
 
-/// Version value clap prints after the binary name: the package version, then
-/// core's build-state marker on its own line. Built once at runtime because
-/// clap takes a `&'static str` and `concat!` accepts only literals.
+/// The package version, then core's mainnet-write marker on its own line.
+///
+/// Built at run time because `concat!` accepts only literals.
 static VERSION: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{}\n{}",
@@ -50,18 +41,28 @@ static VERSION: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Stellar agent wallet command-line interface.
+/// Hold keys, set rules and move money on Stellar for your agent.
 ///
-/// A self-custodial, autonomous Stellar wallet that operates without a
-/// central server. Outputs JSON by default for scripting.
+/// A profile holds the network, the endpoints, the keys and the rules of one wallet. Create one
+/// with `profile init`. `--profile` selects it, else the variable `STELLAR_AGENT_PROFILE`, else the
+/// profile named `default`. A command that selects it in another way says so.
+///
+/// A protected profile is one on mainnet, or one on testnet that you gave the same protections.
+/// Every other profile is called standard testnet in this help.
+///
+/// On a protected profile, `pay`, `claim`, `trustline` and `accounts create` need `--profile` and
+/// `--business-id`. They act only within rules that the owner signed, and wait for your passkey when
+/// the rules ask for approval. They sign with the enrolled signer or, except `trustline`, with a
+/// Ledger, and refuse the options marked standard testnet only. On mainnet they also need a build
+/// that can write there; its `--version` ends with `MAINNET_WRITE=on`.
+///
+/// A command prints one line of JSON on stdout: `ok`, and `data` or an `error` with `code` and
+/// `message`. Exit code 0 means done, 1 means refused or failed. The help of a command names other
+/// output and, except for `mcp serve`, other exit codes: that command also uses 2 for wrong
+/// arguments and 3 for a second stop signal. Questions appear on stderr, previews there or in the
+/// output.
 #[derive(Debug, Parser)]
-#[command(
-    name = "stellar-agent",
-    author,
-    version = VERSION.as_str(),
-    about = "Self-custodial Stellar agent wallet CLI",
-    long_about = None,
-)]
+#[command(name = "stellar-agent", author, version = VERSION.as_str())]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -70,123 +71,73 @@ struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the MCP stdio server.
+    /// Run the MCP server that gives an agent access to this wallet.
     Mcp(commands::mcp::McpArgs),
 
-    /// Approve a pending approval: a terminal prompt on testnet, a pinned passkey on mainnet.
+    /// Approve one waiting payment or action.
     ///
-    /// Provides:
-    /// - `approve --id <nonce> --profile <name>`: read a pending approval from the store,
-    ///   render a wallet-controlled summary, and record the approval. A testnet
-    ///   profile prompts y/n at the terminal. A mainnet profile approves with a
-    ///   passkey, in the local browser or at the signed approval origin.
-    /// - `approve --id <nonce> --profile <name> --yes`: approves without a prompt
-    ///   on testnet. A mainnet profile refuses it with
-    ///   `approve.yes_refused_on_mainnet`.
-    /// - Subcommands: `revoke`, `gc`, `list`, `status`, `serve`, `operator`, and
-    ///   `credential`.
+    /// The wallet shows the action that `--id` names, then asks. On standard testnet you answer
+    /// y or n in the terminal, unless you pass `--yes`. A protected profile asks for your
+    /// passkey in the browser, or at the approval address that its signed rules name. Approving
+    /// sends nothing by itself: afterwards let the agent continue, or run the command that
+    /// asked again. When the result holds an `approval_attestation`, give it to the agent that
+    /// asked.
+    ///
+    /// `approve list` shows what is waiting, and `approve serve` shows it in the browser.
     Approve(commands::approve::ApproveArgs),
 
-    /// Submission-record subcommand group.
-    ///
-    /// Provides:
-    /// - `tx status <HASH>`: reconcile one submitted transaction against the
-    ///   chain and record a reported success. This is the way out of
-    ///   `submission.tx_timeout`.
-    /// - `tx receipt clear <ENVELOPE_HASH> --acknowledge`: close a submission
-    ///   record after reconciling it against the chain.
+    /// Look up sent transactions and close their records.
     Tx(commands::tx::TxArgs),
 
-    /// Audit-log management subcommand group.
-    ///
-    /// Provides:
-    /// - `audit verify <log-path>` — walk the hash-chained audit log at
-    ///   `<log-path>` and verify the chain integrity from the oldest rotated
-    ///   file to the current active file.
-    /// - `audit reanchor`, `audit acknowledge-outbox-loss`, and
-    ///   `audit bind-carriers`.
+    /// Check and repair the audit log, the wallet's record of its actions.
     Audit(commands::audit::AuditArgs),
 
-    /// Account-management subcommand group.
-    ///
-    /// Provides:
-    /// - `accounts create` — create a new Stellar account on-chain via
-    ///   sponsored `CreateAccount` op or Friendbot (testnet only).
-    /// - `accounts deploy-c` — deploy a new OZ smart-account (C-account)
-    ///   contract instance via Soroban `CreateContractV2`.
+    /// Generate a key, create a Stellar account, or deploy a smart account.
     Accounts(commands::accounts::AccountsArgs),
 
-    /// Display native XLM and trustline balances for an account.
+    /// Show the XLM and asset balances of an account.
     ///
-    /// Uses the Stellar RPC endpoint (not Horizon).
+    /// The endpoint is `--rpc-url`, else the one of the profile that `--profile` or
+    /// `STELLAR_AGENT_PROFILE` names, else the public testnet endpoint. A protected profile
+    /// refuses `--rpc-url`. An asset that the account does not hold a trustline for is left out
+    /// of the answer.
     Balances(commands::balances::BalancesArgs),
 
-    /// Counterparty-resolution cache management.
-    ///
-    /// Provides:
-    /// - `counterparty list [--profile <name>]` — list cached stellar.toml
-    ///   bindings for the profile (home domain + expiry timestamps).
-    /// - `counterparty refresh <home-domain> [--profile <name>]` — force-fetch
-    ///   `https://<home-domain>/.well-known/stellar.toml`, HMAC-protect it, and
-    ///   write to the per-profile cache.
-    /// - `counterparty evict`, `counterparty warm-up`, and
-    ///   `counterparty rotate-hmac-key`.
+    /// Manage the stored identity files of the domains you pay.
     Counterparty(commands::counterparty::CounterpartyArgs),
 
-    /// Fund a testnet or futurenet account via the Stellar Friendbot endpoint.
+    /// Fund a test account with free XLM from Friendbot.
     ///
-    /// Structurally refuses mainnet (returns error
-    /// `network.friendbot_mainnet_forbidden` before any HTTP call is issued).
+    /// Works on testnet and futurenet and refuses mainnet. No profile is used. The command waits
+    /// until the account is visible at the RPC endpoint.
     Friendbot(commands::friendbot::FriendbotArgs),
 
-    /// Fee statistics and classic fee selection helpers.
+    /// Show what the network currently charges.
     Fees(commands::fees::FeesArgs),
 
-    /// Send a payment from source to destination.
+    /// Send XLM or another asset to an address.
     ///
-    /// Enforces SEP-29 memo-required destinations. On mainnet only the full
-    /// pipeline runs, under the mainnet authorization; the staged modes, and
-    /// every mainnet run of a build without `mainnet-write`, refuse with
-    /// `network.mainnet_write_forbidden` before any RPC call.
-    /// Supports three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
-    /// `--submit-only <xdr>`. Default: build → sign → submit atomically.
+    /// Building and signing need `--source`. On standard testnet, signing also needs
+    /// `--secret-env` or `--sign-with-ledger`. The recipient must accept the asset, and a G
+    /// address that requires a memo is refused without one. A C address, which is a contract,
+    /// takes no memo, and the network adds a resource fee to `--fee`.
+    ///
+    /// A protected profile needs `--business-id` and signs with the enrolled signer unless you
+    /// choose the Ledger. When its rules ask for your approval, the command waits for your
+    /// passkey and then sends. On standard testnet it refuses such a payment: let the agent make
+    /// it.
+    ///
+    /// `--build-only`, `--sign-only` and `--submit-only` split the work into steps.
+    /// `DESTINATION` and `AMOUNT` stay required for each step.
     Pay(Box<commands::pay::PayArgs>),
 
-    /// Testnet-only sponsored Machine Payments Protocol charges.
+    /// Pay online services per request on testnet (Machine Payments Protocol).
     Mpp(commands::mpp::MppArgs),
 
-    /// Channel-account pool subcommand group.
-    ///
-    /// Provides:
-    /// - `pool init --size N [--profile P]` — fund N channel accounts via
-    ///   one CAP-33 sponsored-reserve sandwich. `--size` must be 1..=19.
-    /// - `pool list [--profile P]` — list channels + cached seq / status.
-    /// - `pool status [--profile P]` — utilisation: free / in-flight / total.
+    /// Manage extra accounts that send transactions in parallel.
     Pool(commands::pool::PoolArgs),
 
-    /// Profile-management subcommand group.
-    ///
-    /// Provides:
-    /// - `profile list` — list known profile names.
-    /// - `profile show <name>` — print a profile's resolved configuration.
-    /// - `profile migrate <name>` — migrate a profile schema to the current
-    ///   version.
-    /// - `profile enroll-signer` — import the MCP signer seed into the
-    ///   profile's keyring entry.
-    /// - `profile enroll-owner-key` — enroll the policy-file owner ed25519
-    ///   PUBLIC key into the profile's keyring entry.
-    /// - `profile sign-policy` — sign a V1 policy file with the owner key.
-    /// - `profile rotate-nonce-key <name>` — rotate the HMAC nonce key.
-    /// - `profile rotate-attestation-key <name>` — rotate the approval-spine
-    ///   attestation HMAC key.
-    /// - `profile rotate-audit-key <name>` — rotate the hash-chain audit-log
-    ///   chain-root HMAC key.
-    /// - `profile rotate-counterparty-key <name>` — rotate the stellar.toml
-    ///   cache-integrity HMAC key.
-    /// - `profile init`, `policy`, `policy-check`, `apply-fragment`,
-    ///   `bind-signer`, `enable-mainnet`, `enroll-rpc-credential`,
-    ///   `add-counterparty`, `rotate-policy-state-key`, `reset-window-state`,
-    ///   `reset-mpp-state`, `halt`, and `resume`.
+    /// Create, protect and maintain wallet profiles.
     Profile(commands::profile::ProfileArgs),
 
     /// WebAuthn passkey credential lifecycle.
@@ -200,58 +151,44 @@ enum Commands {
     /// - `credentials delete <name> [--yes]` — delete a named passkey.
     /// - `credentials show <name>` — show credential metadata (no secret
     ///   material).
+    #[command(after_help = commands::smart_account::SMART_ACCOUNT_STATUS)]
     Credentials(commands::credentials::CredentialsArgs),
 
-    /// Deposit or withdraw from a DeFindex vault.
-    ///
-    /// Enforces the ordered trust gate: vault WASM-hash pin, upgradable-flag
-    /// check, role disclosure.  Signs and submits via the wallet's
-    /// smart-account. Testnet only. A mainnet profile refuses with
-    /// `network.mainnet_write_forbidden` before any key access or RPC request.
+    /// Deposit into a DeFindex vault or withdraw from it.
     Vault(commands::vault::VaultArgs),
 
-    /// Swap tokens via the Soroswap ROUTER-DIRECT path.
+    /// Swap one token for another on Soroswap.
     ///
-    /// Enforces the ordered trust gate: venue allowlist, router WASM-hash pin,
-    /// on-chain slippage re-verify.  Requires absolute `amount_out_min` (not a
-    /// percent).  Signs and submits via the wallet's smart-account. Testnet
-    /// only. A mainnet profile refuses with `network.mainnet_write_forbidden`
-    /// before any key access or RPC request.
+    /// Works on standard testnet only and spends from your smart account. Before it signs, the
+    /// wallet compares the exchange contract with the known one at two RPC endpoints and asks
+    /// for the current price. The swap fails when it would return less than `--amount-out-min`.
     Trade(commands::trade::TradeArgs),
 
-    /// Create or remove a Stellar classic trustline (`ChangeTrust`).
+    /// Add, change or remove the trustline for an asset.
     ///
-    /// Enforces the full ordered trust gate before signing:
-    /// operator policy evaluation, denomination resolver (USDT refusal +
-    /// known-lookalike denylist + pinned-issuer-mismatch + unpinned-bare-code),
-    /// live issuer-flag fetch (an issuer read error refuses),
-    /// wallet-controlled clawback opt-in check, and preview disclosure.
+    /// The account must be the enrolled signer, on every network. The wallet shows what the
+    /// issuer may do with the asset and refuses known imitations. When the issuer can take the
+    /// asset back, the wallet needs your approval for that. Without a current one, it asks for
+    /// it. If that works, it returns an approval ID with `ok: true` and exit code 1: approve it
+    /// and run the command again. A limit of 0 removes the trustline; the balance must be 0 then.
+    ///
+    /// A protected profile also needs `--business-id`.
     Trustline(commands::trustline::TrustlineArgs),
 
-    /// Claim a Stellar claimable balance (`ClaimClaimableBalance`).
+    /// Claim a claimable balance into your account.
     ///
-    /// Fetches the on-chain `ClaimableBalanceEntry`, renders a typed preview,
-    /// then enforces the claim guards before signing: claimant membership,
-    /// predicate satisfaction, non-native trustline state, and native-XLM fee
-    /// affordability. On mainnet only the full pipeline runs, under the
-    /// mainnet authorization; the staged modes, and every mainnet run of a
-    /// build without `mainnet-write`, refuse with
-    /// `network.mainnet_write_forbidden` before any RPC call. Supports the
-    /// three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
-    /// `--submit-only <xdr>`. Default: build → sign → submit atomically.
+    /// The account must be one of the claimants, the claim must be open at this time, and an
+    /// asset other than XLM needs a trustline first. On standard testnet, signing needs
+    /// `--secret-env` or `--sign-with-ledger`.
+    ///
+    /// A protected profile needs `--business-id` and signs with the enrolled signer unless you
+    /// choose the Ledger.
+    ///
+    /// `--build-only`, `--sign-only` and `--submit-only` split the work into steps.
+    /// `BALANCE_ID` and `--source` stay required for each step.
     Claim(Box<commands::claim::ClaimArgs>),
 
-    /// Toolset install, uninstall, list, and capability check (`toolsets run`).
-    ///
-    /// Provides:
-    /// - `toolsets install <pkg>@<version> --file <path> --shasum <hex>
-    ///   --signature <hex> --publisher <G-strkey> [--force] [--allow-downgrade]`
-    ///   — install a toolset from a signed `.tar.gz` package with cryptographic
-    ///   provenance verification (hash + ed25519 signature + trust set).
-    /// - `toolsets uninstall <pkg>` — remove an installed toolset.
-    /// - `toolsets list` and `toolsets run`.
-    ///
-    /// No MCP tool or capability registration at install time.
+    /// Pack, install, and manage signed toolsets for the agent.
     Toolsets(commands::toolsets::ToolsetsArgs),
 
     /// Smart-account administration (alias `sa`).
@@ -288,22 +225,20 @@ enum Commands {
     /// Every subcommand that signs refuses mainnet. `signers list`,
     /// `signers refresh`, the read verbs, and the multicall registry verbs
     /// accept a mainnet profile.
-    #[command(visible_alias = "sa")]
+    #[command(
+        visible_alias = "sa",
+        after_help = commands::smart_account::SMART_ACCOUNT_STATUS
+    )]
     SmartAccount(commands::smart_account::SmartAccountArgs),
 }
 
 impl Commands {
-    /// The profile name the selected subcommand operates on, before the
-    /// environment-variable and `"default"` fall-through.
+    /// The profile name given to the subcommand: `--profile` or a positional name.
     ///
-    /// `Some(name)` is a name the subcommand itself will use — an explicit
-    /// `--profile` or a positional `<NAME>`. `None` means the subcommand
-    /// supplied nothing, so [`resolve_profile_name`] falls through exactly as
-    /// the subcommand does.
-    ///
-    /// Feeding this to [`resolve_profile_name`] is what makes the startup
-    /// advisory's profile equal the command's own: both sides consume the same
-    /// parsed value through the same resolver.
+    /// The startup advisory resolves this value with [`resolve_profile_name`], as a command with a
+    /// profile does. On `None` it falls back to the environment variable, then to `"default"`. It
+    /// does so also for `balances` and `fees stats`, whose reads never fall back to `"default"`, and
+    /// for `friendbot`, which uses no profile.
     fn profile_flag(&self) -> Option<&str> {
         match self {
             Self::Mcp(_) => None,
@@ -324,23 +259,18 @@ impl Commands {
             Self::Claim(a) => a.profile.as_deref(),
             Self::Toolsets(a) => a.profile_flag(),
             Self::SmartAccount(a) => a.profile_flag(),
-            // No profile selector: `balances` targets an account through
-            // `--rpc-url`, `friendbot` funds one through a funding endpoint.
-            Self::Balances(_) | Self::Friendbot(_) => None,
+            Self::Balances(a) => a.profile.as_deref(),
+            Self::Friendbot(_) => None,
         }
     }
 }
 
-/// Stack size of the thread that runs the body of either role.
+/// Stack size in bytes of the thread that runs the body of either role.
 ///
-/// The main thread's stack is set by the platform: 1 MiB on Windows, 8 MiB on
-/// Linux and macOS. Parsing the command line and polling the command futures
-/// take more than 1 MiB in a debug build, whose frames and future state
-/// machines are not compacted. Each role therefore runs on a thread with this
-/// stack, the size the Linux and macOS main thread provides, so every
-/// platform and build profile runs the body with the same stack. A unit test
-/// whose command body needs more than the test thread's stack runs it on a
-/// thread of this size through `test_rpc::on_body_stack`.
+/// The main thread has 1 MiB on Windows and 8 MiB by default on Linux and macOS. In a debug build,
+/// parsing the command line and polling the command futures take more than 1 MiB. One fixed size
+/// gives every platform and build profile the same stack. A unit test that needs more than a test
+/// thread has runs its body on this size through `test_rpc::on_body_stack`.
 pub(crate) const BODY_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Opens native storage only for the explicit live acceptance entry point.
@@ -381,12 +311,12 @@ fn live_acceptance_entry(explicit: bool) -> Result<(), stellar_agent_core::error
     .map_err(refusal)?
 }
 
-/// Selects the process role before either role initializes its runtime.
+/// Selects the process role, hardens the process, and runs the role's body on its own thread.
 ///
-/// Both roles harden on the initial thread before spawning any other thread.
-/// The tool role sets non-dumpable and exits on failure; the server role sets
-/// non-dumpable and no-new-privs so every server thread inherits both.
-/// Each role's body then runs on a thread of [`BODY_STACK_SIZE`] bytes.
+/// Both roles harden on the initial thread before another thread exists, because later threads
+/// inherit no-new-privs from the thread that starts them. On Linux, both roles set non-dumpable and
+/// exit with code 1 when that fails, and the server role also sets no-new-privs and starts with a
+/// warning when that fails.
 fn main() {
     #[allow(unused_mut)]
     let mut args = std::env::args_os().collect::<Vec<_>>();
@@ -408,26 +338,32 @@ fn main() {
     }
     match role::select(&args, cfg!(windows)) {
         role::Role::Server { skip, display_name } => {
-            stellar_agent_mcp::entry::harden_process();
             #[allow(
                 clippy::expect_used,
                 reason = "no thread means no server, as no runtime does in run_server_process"
             )]
-            let code = on_body_thread(move || -> i32 {
-                #[cfg(not(feature = "live-platform-keyring"))]
-                let server_args = std::env::args().skip(skip);
-                #[cfg(feature = "live-platform-keyring")]
-                let server_args = args
-                    .into_iter()
-                    .skip(skip)
-                    .map(|arg| arg.into_string().expect("Unicode argument"));
-                stellar_agent_mcp::entry::run_server_process(display_name, server_args)
-            })
-            .expect("Failed starting the server thread");
+            let code = process_hardening::guarded_start(
+                stellar_agent_mcp::entry::harden_process,
+                |errno| process_hardening::report_server_refusal(&mut std::io::stderr(), errno),
+                || {
+                    on_body_thread(move || -> i32 {
+                        #[cfg(not(feature = "live-platform-keyring"))]
+                        let server_args = std::env::args().skip(skip);
+                        #[cfg(feature = "live-platform-keyring")]
+                        let server_args = args
+                            .into_iter()
+                            .skip(skip)
+                            .map(|arg| arg.into_string().expect("Unicode argument"));
+                        stellar_agent_mcp::entry::run_server_process(display_name, server_args)
+                    })
+                    .expect("Failed starting the server thread")
+                },
+            );
             std::process::exit(code)
         }
         role::Role::Tool => std::process::exit(process_hardening::guarded_start(
             process_hardening::harden_process,
+            process_hardening::report_tool_refusal,
             || {
                 on_body_thread(move || run(args))
                     .unwrap_or_else(|err| render_runtime_unavailable(&err))
@@ -436,18 +372,15 @@ fn main() {
     }
 }
 
-/// Runs `body` on a thread with a [`BODY_STACK_SIZE`] stack and returns its
-/// result once the thread ends.
+/// Runs `body` on a thread with a [`BODY_STACK_SIZE`] stack and returns its result.
 ///
-/// The thread is named `main`, so a panic or stack-overflow report names the
-/// thread as it would on the main thread. A panic in `body` resumes on the
-/// calling thread without a second report, and the process ends with the
-/// panic exit code. A `std::process::exit` inside `body` ends the process
-/// directly.
+/// The thread is named `main`, so a panic or stack-overflow report reads as on the main thread. A
+/// panic in `body` resumes on the calling thread without a second report, and the process ends with
+/// the panic exit code.
 ///
 /// # Errors
 ///
-/// The operating system's error when the thread cannot be created.
+/// The operating system's error when the thread cannot be created. `body` did not run then.
 fn on_body_thread<T: Send + 'static>(
     body: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<T> {
@@ -460,8 +393,6 @@ fn on_body_thread<T: Send + 'static>(
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
 }
 
-/// Renders the refusal for a command whose runtime could not be started and
-/// returns the exit code `1`.
 fn render_runtime_unavailable(err: &dyn std::fmt::Display) -> i32 {
     common::render::render_json(&stellar_agent_core::envelope::Envelope::<()>::err_raw(
         "wallet.runtime_unavailable",
@@ -470,11 +401,10 @@ fn render_runtime_unavailable(err: &dyn std::fmt::Display) -> i32 {
     1
 }
 
-/// Builds the multi-thread runtime and runs [`async_main`] on it, returning
-/// the command's exit code.
+/// Runs [`async_main`] on a multi-thread runtime and returns its exit code.
 ///
-/// The runtime is shut down without waiting for its remaining tasks, so a
-/// task still blocked on a terminal or socket read does not hold the exit.
+/// The runtime shuts down without waiting for its remaining tasks, so a task still blocked on a
+/// terminal or socket read does not hold the exit.
 fn run(args: Vec<std::ffi::OsString>) -> i32 {
     stellar_agent_core::test_trace::record("runtime");
     match tokio::runtime::Builder::new_multi_thread()
@@ -490,17 +420,13 @@ fn run(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
-/// Runs the parsed command and returns its exit code.
 async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
-    // Install the subscriber first so any subsequent `tracing::*` call
-    // participates in the redaction pipeline.
+    // First, so that later `tracing` events pass the redaction layer. When this fails, this call
+    // did not install that layer.
     let init_result = observability::init_subscriber(None);
 
     if let Err(err) = &init_result {
-        // Subscriber install failed; emit a plain fallback to stderr before
-        // exiting. Using `eprintln!` here rather than `tracing::error!` is
-        // deliberate: without an installed subscriber, `tracing::error!`
-        // would silently drop the event.
+        // Without a subscriber, `tracing::error!` would drop this event.
         #[allow(clippy::print_stderr)]
         {
             eprintln!("stellar-agent: subscriber init failed ({err}); continuing without logs");
@@ -512,22 +438,7 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
         Err(error) => return report_parse_error(&error),
     };
 
-    // ── Startup advisory ────────────────────────────────────────────────────
-    //
-    // Scans the local audit log for context rules referencing revoked or retired
-    // verifier wasm hashes (VERIFIER_ALLOWLIST). Non-fatal — errors are logged
-    // at warn level; CLI startup is never aborted.
-    //
-    // Profile name: the name the parsed subcommand itself operates on, run
-    // through the same resolver the subcommand uses. The advisory therefore
-    // scans the audit log of the profile the command uses.
-    //
-    // `profile init` and `profile enable-mainnet` skip the scan. Each shows
-    // its spending preview on stderr before its first write. The scan may
-    // append an audit row and write to stderr ahead of that preview.
-    //
-    // `run_startup_advisory` accepts no `StellarRpcClient`: the advisory scan is
-    // strictly local and issues no network calls.
+    // A failed scan never stops the command.
     let _ = startup_advisory_for(&cli.command, |path, open_writer| {
         advisory::run_startup_advisory(path, open_writer)
     });
@@ -562,13 +473,12 @@ async fn async_main(args: Vec<std::ffi::OsString>) -> i32 {
     }
 }
 
-/// Reports an argument-parsing outcome that ends the process and returns the
-/// exit code.
+/// Reports an argument-parsing outcome and returns the exit code.
 ///
-/// `--help` and `--version` print their text to stdout through clap and exit
-/// `0`. Every other parse failure prints one `validation.usage_error` error
-/// envelope on stdout and exits `1`, the code of every other error, so a
-/// script sees one envelope for every invocation and nothing on stderr.
+/// `--help` and `--version` print to stdout and exit `0` here. Every other outcome is one
+/// `validation.usage_error` envelope on stdout and exit code `1`, so a script reads a usage refusal
+/// like every other refusal. `mcp serve` does not come here: the server role parses its own
+/// arguments.
 fn report_parse_error(error: &clap::Error) -> i32 {
     use clap::error::ErrorKind;
     match error.kind() {
@@ -580,14 +490,20 @@ fn report_parse_error(error: &clap::Error) -> i32 {
     }
 }
 
-/// Builds a usage refusal from the error class and schema-defined argument names.
-/// Parser renderings and rejected values never enter the envelope.
+/// Builds a usage refusal from the error class and the argument names of the schema.
+///
+/// Rejected values and the text of an unknown error never enter the envelope, because a mistyped
+/// command line can hold a secret. The accepted values come from the schema, and the text of
+/// `OutputFormatInvalid` is fixed.
 fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::Envelope<()> {
+    use std::error::Error as _;
+
     use clap::CommandFactory;
     use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use stellar_agent_core::error::ValidationError;
 
-    // Match the parser's argument context against the schema before using it.
-    // Unknown flags and subcommands are caller input, even in this context.
+    // Even in the argument context, an unknown flag or subcommand is caller input. Only a name that
+    // the schema defines passes.
     let reported = match error.get(ContextKind::InvalidArg) {
         Some(ContextValue::String(name)) => vec![name.as_str()],
         Some(ContextValue::Strings(names)) => names.iter().map(String::as_str).collect(),
@@ -599,8 +515,14 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
         .into_iter()
         .filter_map(|name| schema_argument_name(&command, name))
         .collect();
+    let output_refusal = error
+        .source()
+        .and_then(|source| source.downcast_ref::<ValidationError>())
+        .filter(|refusal| matches!(refusal, ValidationError::OutputFormatInvalid));
     let message = if names.is_empty() {
         "command-line arguments are not valid; run the command with --help for the accepted arguments".to_owned()
+    } else if let Some(refusal) = output_refusal {
+        format!("{}: {refusal}", names.join(", "))
     } else {
         let class = match error.kind() {
             ErrorKind::MissingRequiredArgument => "a required argument is missing",
@@ -614,18 +536,26 @@ fn usage_error_envelope(error: &clap::Error) -> stellar_agent_core::envelope::En
             }
             _ => "command-line arguments are not valid",
         };
-        format!(
-            "{class}: {}; run the command with --help for the accepted arguments",
-            names.join(", ")
-        )
+        // The list is empty when an option without fixed choices gets no value.
+        let hint = match error.get(ContextKind::ValidValue) {
+            Some(ContextValue::Strings(values)) if !values.is_empty() => {
+                format!("accepted values: {}", values.join(", "))
+            }
+            _ => "run the command with --help for the accepted arguments".to_owned(),
+        };
+        format!("{class}: {}; {hint}", names.join(", "))
     };
     stellar_agent_core::envelope::Envelope::<()>::err_raw("validation.usage_error", message)
 }
 
-/// Returns only a name defined by the command schema, never the supplied text.
+/// Returns the schema's own name for `reported`, never the supplied text.
 fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<String> {
     for argument in command.get_arguments() {
         if reported == argument.to_string()
+            || (argument.is_positional()
+                && argument.get_value_names().is_some_and(
+                    |names| matches!(names, [name] if reported == format!("<{name}>")),
+                ))
             || argument
                 .get_long()
                 .is_some_and(|long| reported == format!("--{long}"))
@@ -641,13 +571,10 @@ fn schema_argument_name(command: &clap::Command, reported: &str) -> Option<Strin
         .find_map(|subcommand| schema_argument_name(subcommand, reported))
 }
 
-/// Loads the selected profile locally before scanning its configured audit log.
+/// Loads the profile and passes its audit log path, with an opener for its writer, to `scan`.
 ///
-/// A profile-load failure skips the advisory silently: subcommand dispatch
-/// owns every refusal, and the commands that need no profile (`profile init`
-/// on a fresh installation, the vault verbs) run without a profile on disk.
-/// The skip is recorded at `debug!` only, so stderr carries one report per
-/// failure and none for a profile that does not exist yet.
+/// A profile that does not load skips the advisory with a `debug!` event only. The subcommand owns
+/// the refusal, and some commands run without a profile file.
 fn run_profile_startup_advisory(
     profile_flag: Option<&str>,
     scan: impl FnOnce(
@@ -660,7 +587,7 @@ fn run_profile_startup_advisory(
         Ok(profile) => scan(
             &profile.audit_log_path,
             Box::new(|| {
-                commands::value_audit::open_best_effort_audit_writer(
+                stellar_agent_network::audit_acquisition::open_unregistered(
                     &profile,
                     &resolved.name,
                     common::profile_access::ProfileOrigin::Persisted,
@@ -681,26 +608,29 @@ fn run_profile_startup_advisory(
 
 /// Whether `command` skips the startup advisory.
 ///
-/// `profile init`, `profile enable-protections` (alias `enable-mainnet`), and policy verbs
-/// write their spending preview to stderr before their first write. An
-/// advisory scan ahead of them could write an audit row and stderr text
-/// first, so they skip it.
+/// Profile creation, signing, enablement, and policy edits show a preview before writing.
+/// Policy usage must leave the audit log untouched.
+/// Profile deletion asks for confirmation. The advisory can append an audit row
+/// and write to stderr, so it would come before that preview or question.
+/// `accounts generate-key` and `toolsets pack` must never touch a profile, even through
+/// the environment.
 fn defers_startup_advisory(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Profile(args)
-            if matches!(
-                args.subcommand,
-                commands::profile::ProfileSubcommand::Init(_)
-                    | commands::profile::ProfileSubcommand::EnableProtections(_)
-                    | commands::profile::ProfileSubcommand::Policy(_)
-            )
-    )
+    matches!(command, Commands::Accounts(args) if args.generates_key_offline())
+        || matches!(command, Commands::Toolsets(args) if args.packs_offline())
+        || matches!(
+            command,
+            Commands::Profile(args)
+                if matches!(
+                    args.subcommand,
+                    commands::profile::ProfileSubcommand::Init(_)
+                        | commands::profile::ProfileSubcommand::SignPolicy(_)
+                        | commands::profile::ProfileSubcommand::Delete(_)
+                        | commands::profile::ProfileSubcommand::EnableProtections(_)
+                        | commands::profile::ProfileSubcommand::Policy(_)
+                )
+        )
 }
 
-/// Runs the startup advisory for `command`: nothing for a command that
-/// defers it (see [`defers_startup_advisory`]), and otherwise the scan of the
-/// audit log of the profile the command operates on.
 fn startup_advisory_for(
     command: &Commands,
     scan: impl FnOnce(
@@ -998,13 +928,30 @@ mod tests {
         );
     }
 
+    /// `balances` reports its flag. Without the flag it reports nothing, because
+    /// its read never falls back to `"default"`.
+    #[test]
+    fn balances_reports_its_flag_or_nothing() {
+        let argv = [
+            "stellar-agent",
+            "balances",
+            "--account",
+            "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+        ];
+        assert_eq!(advisory_profile_flag(&argv), None);
+        assert_eq!(
+            advisory_profile_flag(&[&argv[..], &["--profile", "alice"]].concat()),
+            Some("alice".to_owned())
+        );
+    }
+
     /// A verb with no profile selector reports none rather than a literal.
     #[test]
     fn a_profile_less_verb_reports_nothing() {
         assert_eq!(
             advisory_profile_flag(&[
                 "stellar-agent",
-                "balances",
+                "friendbot",
                 "--account",
                 "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
             ]),

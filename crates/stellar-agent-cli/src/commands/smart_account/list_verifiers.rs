@@ -44,14 +44,18 @@
 //!
 //! NOT applicable: `list-verifiers` is read-only (no signing, no submission).
 
+use std::io::{self, Write};
+
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::hex::wasm_hash_first8_hex;
-use stellar_agent_smart_account::verifier_allowlist::{VERIFIER_ALLOWLIST, VerifierAuditStatus};
+use stellar_agent_smart_account::verifier_allowlist::{
+    VERIFIER_ALLOWLIST, VerifierAllowlistEntry, VerifierAuditStatus,
+};
 
-use crate::common::render::render_json;
+use crate::common::render::{exit_on_output_failure, render_json};
 
 // ── CLI Args ───────────────────────────────────────────────────────────────────
 
@@ -65,13 +69,13 @@ use crate::common::render::render_json;
                   Pass --output table for human-readable columns. \
                   The allowlist is compiled in (no network call)."
 )]
-pub struct ListVerifiersArgs {
+pub(super) struct ListVerifiersArgs {
     /// Output format: `json` (default) or `table`.
     ///
     /// `table` mode renders human-friendly columns. Default `json` for
     /// deterministic, scriptable output.
     #[arg(long, default_value = "json", value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 // ── JSON envelope types ────────────────────────────────────────────────────────
@@ -89,41 +93,41 @@ pub struct ListVerifiersArgs {
 /// - `"unaudited"`: no extra fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct ListVerifiersEntry {
+struct ListVerifiersEntry {
     /// First 8 bytes of the wasm hash as 16 lower-case hex characters, the
     /// form the pin records carry.
-    pub wasm_hash_first8: String,
+    wasm_hash_first8: String,
 
     /// Full 64-char lower-case hex of the wasm hash.
-    pub wasm_hash_full: String,
+    wasm_hash_full: String,
 
     /// Closed-set audit status discriminator (`"audited"` / `"provisional"` /
     /// `"unaudited"` / `"revoked"` / `"retired"`).
-    pub audit_status: String,
+    audit_status: String,
 
     /// Auditor name. Present only when `audit_status == "audited"`.
     ///
     /// Omitted (serialised as absent, not `null`) for all other statuses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auditor: Option<String>,
+    auditor: Option<String>,
 
     /// ISO-8601 UTC audit date. Present only when `audit_status == "audited"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub audited_at: Option<String>,
+    audited_at: Option<String>,
 
     /// Name of the party that performed the internal artefact review. Present
     /// only when `audit_status == "provisional"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attested_by: Option<String>,
+    attested_by: Option<String>,
 
     /// ISO-8601 UTC date of the internal artefact review. Present only when
     /// `audit_status == "provisional"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attested_at: Option<String>,
+    attested_at: Option<String>,
 
     /// ISO-8601 UTC revocation date. Present for `"revoked"` and `"retired"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<String>,
+    revoked_at: Option<String>,
 
     /// Short revocation reason. Present only for `"revoked"`.
     ///
@@ -131,34 +135,37 @@ pub struct ListVerifiersEntry {
     /// drops out of the JSON envelope once the 24-month retention window
     /// elapses and the entry rotates to `Retired`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    reason: Option<String>,
 
     /// ISO-8601 UTC retirement date. Present only for `"retired"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<String>,
+    retired_at: Option<String>,
 }
 
 /// Top-level JSON envelope for `smart-account list-verifiers`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct ListVerifiersResult {
+struct ListVerifiersResult {
     /// All entries in [`VERIFIER_ALLOWLIST`] in index order.
-    pub entries: Vec<ListVerifiersEntry>,
+    entries: Vec<ListVerifiersEntry>,
 
     /// Total number of entries.
-    pub entry_count: usize,
+    entry_count: usize,
 }
 
 impl ListVerifiersResult {
     /// Builds a [`ListVerifiersResult`] from the compile-time [`VERIFIER_ALLOWLIST`].
     #[must_use]
-    pub fn from_allowlist() -> Self {
-        let entries: Vec<ListVerifiersEntry> = VERIFIER_ALLOWLIST
+    fn from_allowlist() -> Self {
+        Self::from_entries(VERIFIER_ALLOWLIST)
+    }
+
+    fn from_entries(allowlist: &[VerifierAllowlistEntry]) -> Self {
+        let entries: Vec<ListVerifiersEntry> = allowlist
             .iter()
             .map(|entry| {
                 let wasm_hash_first8 = wasm_hash_first8_hex(&entry.wasm_hash);
-                let wasm_hash_full: String =
-                    entry.wasm_hash.iter().map(|b| format!("{b:02x}")).collect();
+                let wasm_hash_full = hex::encode(entry.wasm_hash);
 
                 match &entry.audit_status {
                     VerifierAuditStatus::Audited {
@@ -258,15 +265,27 @@ impl ListVerifiersResult {
     /// Renders a human-readable table to stdout.
     ///
     /// Called when `--output table` is passed. Prints a header line followed
-    /// by one row per entry.
-    #[allow(
-        clippy::print_stdout,
-        clippy::print_literal,
-        reason = "table output is the intended operator-visible CLI surface for --output table"
-    )]
-    pub fn render_table(&self) {
-        println!("{:<18}  {:<12}  DETAIL", "WASM_HASH_FIRST8", "STATUS");
-        println!("{}", "-".repeat(72));
+    /// by one row per entry. A table that cannot be written or flushed ends
+    /// the process through `exit_on_output_failure`, so the command exits
+    /// `1`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    fn render_table(&self) {
+        let mut stdout = io::stdout().lock();
+        if let Err(e) = self.write_table(&mut stdout).and_then(|()| stdout.flush()) {
+            exit_on_output_failure(&e);
+        }
+    }
+
+    fn write_table(&self, output: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            output,
+            "{:<18}  {:<12}  DETAIL",
+            "WASM_HASH_FIRST8", "STATUS"
+        )?;
+        writeln!(output, "{}", "-".repeat(72))?;
         for entry in &self.entries {
             let detail = match entry.audit_status.as_str() {
                 "audited" => format!(
@@ -292,11 +311,13 @@ impl ListVerifiersResult {
                 "unaudited" => "unaudited".to_owned(),
                 other => other.to_owned(),
             };
-            println!(
+            writeln!(
+                output,
                 "{:<18}  {:<12}  {}",
                 entry.wasm_hash_first8, entry.audit_status, detail
-            );
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -313,20 +334,15 @@ impl ListVerifiersResult {
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListVerifiersArgs) -> i32 {
+pub(super) async fn run(args: &ListVerifiersArgs) -> i32 {
     let result = ListVerifiersResult::from_allowlist();
 
     match args.output {
-        OutputFormat::Json => {
-            let envelope = Envelope::ok(result);
-            render_json(&envelope);
-            0
-        }
         OutputFormat::Table => {
             result.render_table();
             0
         }
-        // Forward-compat: unknown future OutputFormat variants fall back to JSON.
+        // JSON and any other format render the JSON envelope.
         _ => {
             let envelope = Envelope::ok(result);
             render_json(&envelope);
@@ -347,6 +363,164 @@ mod tests {
     )]
 
     use super::*;
+
+    /// Entry `index` hashes to bytes `index * 0x20 ..= index * 0x20 + 0x1f`, so
+    /// every byte differs and the first-8 slice and byte order are observable.
+    fn synthetic_entries() -> Vec<VerifierAllowlistEntry> {
+        [
+            VerifierAuditStatus::Audited {
+                auditor: "Auditor",
+                audited_at: "2026-01-02",
+            },
+            VerifierAuditStatus::Provisional {
+                attested_by: "Attestor",
+                attested_at: "2026-02-03",
+            },
+            VerifierAuditStatus::Unaudited,
+            VerifierAuditStatus::Revoked {
+                revoked_at: "2026-03-04",
+                reason: "disclosed issue",
+            },
+            VerifierAuditStatus::Retired {
+                revoked_at: "2026-04-05",
+                retired_at: "2028-04-05",
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, status)| {
+            let hash: [u8; 32] =
+                std::array::from_fn(|byte| u8::try_from(index * 0x20 + byte).unwrap());
+            VerifierAllowlistEntry::new_for_test(hash, status)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn verifier_status_projection_matrix() {
+        let entries = synthetic_entries();
+        let result = ListVerifiersResult::from_entries(&entries);
+        assert_eq!(result.entry_count, 5);
+        assert_eq!(result.entries.len(), 5);
+
+        let json: serde_json::Value = serde_json::to_value(&result).expect("serialise");
+        assert_eq!(json["entry_count"], 5);
+        let projected = json["entries"].as_array().expect("entries array");
+        let expected = [
+            (
+                "audited",
+                "0001020304050607",
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ),
+            (
+                "provisional",
+                "2021222324252627",
+                "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            ),
+            (
+                "unaudited",
+                "4041424344454647",
+                "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+            ),
+            (
+                "revoked",
+                "6061626364656667",
+                "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+            ),
+            (
+                "retired",
+                "8081828384858687",
+                "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            ),
+        ];
+        assert_eq!(projected.len(), expected.len());
+
+        for (entry, (status, first8, full)) in projected.iter().zip(expected) {
+            assert_eq!(entry["audit_status"], status);
+            assert_eq!(entry["wasm_hash_first8"], first8);
+            assert_eq!(entry["wasm_hash_full"], full);
+        }
+        assert_eq!(projected[0]["auditor"], "Auditor");
+        assert_eq!(projected[0]["audited_at"], "2026-01-02");
+        assert_eq!(projected[1]["attested_by"], "Attestor");
+        assert_eq!(projected[1]["attested_at"], "2026-02-03");
+        assert_eq!(projected[3]["revoked_at"], "2026-03-04");
+        assert_eq!(projected[3]["reason"], "disclosed issue");
+        assert_eq!(projected[4]["revoked_at"], "2026-04-05");
+        assert_eq!(projected[4]["retired_at"], "2028-04-05");
+
+        let expected_fields = [
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "auditor",
+                "audited_at",
+            ][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "attested_by",
+                "attested_at",
+            ][..],
+            &["wasm_hash_first8", "wasm_hash_full", "audit_status"][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "revoked_at",
+                "reason",
+            ][..],
+            &[
+                "wasm_hash_first8",
+                "wasm_hash_full",
+                "audit_status",
+                "revoked_at",
+                "retired_at",
+            ][..],
+        ];
+        for (entry, expected) in projected.iter().zip(expected_fields) {
+            let mut actual: Vec<_> = entry
+                .as_object()
+                .expect("entry object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn verifier_status_table_matrix() {
+        let result = ListVerifiersResult::from_entries(&synthetic_entries());
+        let mut output = Vec::new();
+        result.write_table(&mut output).expect("write table");
+        assert_eq!(
+            String::from_utf8(output).expect("utf-8 table"),
+            concat!(
+                "WASM_HASH_FIRST8    STATUS        DETAIL\n",
+                "------------------------------------------------------------------------\n",
+                "0001020304050607    audited       auditor=Auditor audited_at=2026-01-02\n",
+                "2021222324252627    provisional   attested_by=Attestor attested_at=2026-02-03\n",
+                "4041424344454647    unaudited     unaudited\n",
+                "6061626364656667    revoked       revoked_at=2026-03-04 reason=disclosed issue\n",
+                "8081828384858687    retired       revoked_at=2026-04-05 retired_at=2028-04-05\n",
+            )
+        );
+
+        let mut empty_output = Vec::new();
+        ListVerifiersResult::from_entries(&[])
+            .write_table(&mut empty_output)
+            .expect("write empty table");
+        assert_eq!(
+            String::from_utf8(empty_output).expect("utf-8 empty table"),
+            "WASM_HASH_FIRST8    STATUS        DETAIL\n------------------------------------------------------------------------\n"
+        );
+    }
 
     #[test]
     fn list_verifiers_result_from_allowlist_has_correct_entry_count() {
@@ -395,6 +569,20 @@ mod tests {
         assert_eq!(legacy.attested_at.as_deref(), Some("2025-11-01"));
         assert!(legacy.auditor.is_none());
         assert!(legacy.audited_at.is_none());
+    }
+
+    /// `--output json` renders the allowlist envelope.
+    #[tokio::test]
+    async fn run_renders_the_allowlist_envelope_as_json() {
+        let _ = crate::common::render::take_rendered_for_test();
+        let code = run(&ListVerifiersArgs {
+            output: OutputFormat::Json,
+        })
+        .await;
+        assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "one envelope: {rendered:?}");
+        assert_eq!(rendered[0]["data"]["entry_count"], VERIFIER_ALLOWLIST.len());
     }
 
     #[test]

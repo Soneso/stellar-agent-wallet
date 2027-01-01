@@ -173,10 +173,6 @@ fn unique_profile(label: &str) -> String {
 /// When the RPC returns an `AccountEntry` with `AccountEntryExt::V1` carrying
 /// non-zero buying and selling liabilities, `fetch_account` must surface them
 /// in `balances[0].buying_liabilities` and `balances[0].selling_liabilities`.
-///
-/// The Stellar XDR `AccountEntryExt::V1` branch in `extract_liabilities`
-/// returns `(v1.liabilities.buying, v1.liabilities.selling)`.  The V0 path
-/// returns `(0, 0)`.  This test exercises the V1 arm.
 #[tokio::test]
 async fn fetch_account_v1_extension_surfaces_liabilities() {
     let mock_server = MockServer::start().await;
@@ -536,9 +532,8 @@ fn read_cache_entry_fetched_at_round_trips_exactly() {
 /// contains a home_domain that does not match the requested domain.
 ///
 /// The v2 format stores the canonical home_domain inside the HMAC-protected
-/// body.  The filename is non-canonical (`cache_file_path` sanitises `.` and
-/// `-` to `_`), so two domains may share a filename.  When this collision
-/// occurs, `read_stale_binding` reads the file but finds that
+/// body.  Each domain has its own filename, so this test places one domain's
+/// valid entry at the other's path.  `read_stale_binding` finds that
 /// `cached_home_domain != home_domain` and returns `Ok(None)` rather than
 /// returning a stale binding for the wrong domain.
 #[tokio::test]
@@ -550,12 +545,8 @@ async fn stale_if_error_domain_mismatch_returns_none() {
     let profile = unique_profile("domain-mismatch");
     let mock_server = MockServer::start().await;
 
-    // The two domains that collide in `cache_file_path`:
-    // "my-bank.com" → "my_bank_com.toml.cache"
-    // "my.bank.com" → "my_bank_com.toml.cache"
-    // We write a cache for "my-bank.com" then trigger stale-if-error for "my.bank.com".
     let domain_a = "my-bank.com"; // Written to cache
-    let domain_b = "my.bank.com"; // Queried via stale_if_error; file exists but domain differs
+    let domain_b = "my.bank.com"; // Queried via stale_if_error; its file holds domain_a's entry
 
     // Serve a valid stellar.toml for domain_a (first refresh call).
     Mock::given(method("GET"))
@@ -594,16 +585,14 @@ async fn stale_if_error_domain_mismatch_returns_none() {
         "cache for domain_a must have been written"
     );
 
-    // Confirm that domain_b maps to the SAME file path (the filename collision).
+    // Place domain_a's valid entry at domain_b's path.
     let cache_path_b = cache_file_path(tmp.path(), domain_b);
-    assert_eq!(
-        cache_path_a, cache_path_b,
-        "domain_a and domain_b must map to the same cache file to test the mismatch guard"
-    );
+    assert_ne!(cache_path_a, cache_path_b);
+    std::fs::copy(&cache_path_a, &cache_path_b).expect("copy domain_a's entry");
 
     // Now create a resolver that targets an unreachable endpoint with stale_if_error=true.
-    // On stale_if_error path, `read_stale_binding` is called.  The cache file
-    // contains domain_a's entry.  The guard `cached_home_domain != home_domain`
+    // On stale_if_error path, `read_stale_binding` is called.  domain_b's cache
+    // file contains domain_a's entry.  The guard `cached_home_domain != home_domain`
     // must fire and return `Ok(None)`, propagating the original fetch error.
     let stale_resolver = StellarTomlResolver::with_test_base_url(
         &profile,
@@ -614,6 +603,12 @@ async fn stale_if_error_domain_mismatch_returns_none() {
         "http://127.0.0.1:9", // port 9 is always unreachable (discard service)
     )
     .with_stale_if_error(true);
+
+    let stale = stale_resolver
+        .refresh(domain_a)
+        .await
+        .expect("the same entry must serve domain_a");
+    assert!(stale.stale);
 
     let err = stale_resolver
         .refresh(domain_b)

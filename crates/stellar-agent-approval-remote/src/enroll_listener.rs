@@ -1,81 +1,60 @@
-//! The TLS listener of a protected approval credential enrollment at a signed
-//! origin.
+//! The TLS listener that enrolls an approval credential for a policy that is not yet signed.
 //!
-//! [`start_signed_enrollment`] serves the enrollment ceremony of
-//! `stellar_agent_approval_ui::operator_enroll` at the `approval_origin` of
-//! an unsigned policy body, for the RP that origin's host names. The caller
-//! validates the body and passes its origin and its certificate pin; this
-//! module reads neither a signed policy nor any request header for them.
+//! The owner adds the confirmed credential to the policy and signs it; enrollment alone grants nothing.
+//! The listener writes no profile, policy, credential store or keyring item.
+//! `stellar_agent_approval_ui::operator_enroll` runs the ceremony.
 //!
-//! Startup refuses before it binds, in this order:
+//! The origin and the certificate pin come from the caller, never from the profile or a request.
 //!
-//! The profile name must reconcile (`profile.name_mismatch`), and its protected
-//! scope must agree with its passphrase (`approval.presence_policy_unavailable`).
-//! After these bootstrap scope checks:
+//! # Order of the startup checks
 //!
-//! 1. The profile has no enabled `[remote_approval]` table:
+//! Every check precedes the bind, and the first failure decides the refusal:
+//!
+//! 1. The requested profile name is not the name stored in the profile: `profile.name_mismatch`.
+//! 2. The profile is not protected, or its passphrase is not that of its chain:
+//!    `approval.presence_policy_unavailable`.
+//! 3. The profile has no enabled `[remote_approval]` table:
 //!    `internal.unexpected_state` naming `approve.remote_not_configured`.
-//! 2. The profile `rp_id` is not the signed host:
-//!    `approval.origin_profile_mismatch`.
-//! 3. The configured `bind` or `rp_id` is invalid:
-//!    `internal.unexpected_state` naming `approve.remote_config_invalid`.
-//! 4. The configured TLS pair fails [`crate::tls::select_tls`] with the pin.
-//!    A missing or unusable file names its field under
-//!    `approve.remote_tls_unavailable`. A key looser than `0600` keeps its
-//!    permission refusal, and another leaf key returns
-//!    `approval.cert_pin_mismatch`. No certificate is generated.
+//! 4. The profile's `rp_id` is not the host of the origin: `approval.origin_profile_mismatch`.
+//! 5. `bind` or `rp_id` is invalid: `internal.unexpected_state` naming `approve.remote_config_invalid`.
+//! 6. [`crate::tls::select_tls`] refuses the configured TLS pair or its pin. No certificate is generated.
 //!
-//! Then it binds the configured socket. A held socket returns
-//! `approval.listener_busy` and nothing else is tried. The router admits
-//! only the signed `Host` authority and, on every state-changing request,
-//! the exact signed `Origin`.
-//!
-//! After the bind, a startup callback receives the enrollment code once, for
-//! the terminal. The handle's `Debug` output and the release API carry no
-//! code. The listener writes no profile, policy, credential store or keyring
-//! item; the confirmed credential is only exported by its caller.
+//! An occupied socket then refuses with `approval.listener_busy`; no other port is tried.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum_server::tls_rustls::RustlsConfig;
 use stellar_agent_approval_ui::operator_enroll::{
-    OperatorEnrollAwaitError, PendingOperatorEnrollment, SignedEnrollmentCeremony,
-    signed_mainnet_approval_enroll,
+    OperatorEnrollAwaitError, PendingOperatorEnrollment, PresenceApprovalEnrollment,
+    SignedEnrollmentCeremony, signed_presence_approval_enroll,
 };
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::{ApprovalFailure, WalletError};
-use tokio::task::JoinHandle;
 
-use crate::{PageIdentity, RemoteServeStartError, ServerHandle, validate_remote_config};
-
-/// Deadline for [`SignedEnrollmentHandle::shutdown`].
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+use crate::{
+    ListenerServer, PageIdentity, RemoteServeStartError, origin_layers, validate_remote_config,
+};
 
 /// What [`start_signed_enrollment`] serves.
 #[non_exhaustive]
 pub struct SignedEnrollmentConfig {
-    /// The profile name, which also names the default TLS paths that a
-    /// signed origin never uses.
-    pub profile_name: String,
-    /// The protected profile with its `[remote_approval]` table.
-    pub profile: Profile,
-    /// The validated `approval_origin` of the unsigned policy body.
-    pub origin: ApprovalOrigin,
-    /// The body's `approval_cert_spki_sha256` pin.
-    pub cert_spki_sha256: [u8; 32],
-    /// The ceremony timeout; the enrollment code lives at most ten minutes
-    /// of it.
-    pub timeout: Duration,
-    /// Optional pre-fill of the page's label field.
-    pub label_prefill: Option<String>,
-    /// The identity the pages announce.
-    pub page_identity: PageIdentity,
+    profile_name: String,
+    profile: Profile,
+    origin: ApprovalOrigin,
+    cert_spki_sha256: [u8; 32],
+    timeout: Duration,
+    label_prefill: Option<String>,
+    page_identity: PageIdentity,
 }
 
 impl SignedEnrollmentConfig {
     /// A configuration with no label pre-fill and the neutral page identity.
+    ///
+    /// `origin` and `cert_spki_sha256` must come from one validated policy body.
+    /// The enrollment code lives for `timeout`, but at most ten minutes.
+    /// The wait has its own limit, the `deadline` of [`SignedEnrollmentHandle::await_completion_until`].
     #[must_use]
     pub fn new(
         profile_name: impl Into<String>,
@@ -95,7 +74,7 @@ impl SignedEnrollmentConfig {
         }
     }
 
-    /// Sets the label pre-fill.
+    /// Sets the text that the page's label field starts with.
     #[must_use = "builder setters return the updated configuration by value"]
     pub fn with_label(mut self, label_prefill: Option<String>) -> Self {
         self.label_prefill = label_prefill;
@@ -110,26 +89,15 @@ impl SignedEnrollmentConfig {
     }
 }
 
-/// Handle to a running signed-origin enrollment listener.
+/// Handle to a running enrollment listener.
 ///
-/// `Debug` shows the public origin and the bound address only. Dropping the
-/// handle, also through the cancellation of the task that owns it, stops
-/// the listener at once and releases its socket.
+/// Dropping it stops the listener, which then releases its socket. A canceled task that owns it does the same.
+/// `Debug` omits the enrollment code.
 pub struct SignedEnrollmentHandle {
     local_addr: SocketAddr,
     public_origin: String,
     ceremony: SignedEnrollmentCeremony,
-    guard: ShutdownGuard,
-    server_join: JoinHandle<()>,
-}
-
-/// Signals the server to stop when it goes out of scope.
-struct ShutdownGuard(ServerHandle);
-
-impl Drop for ShutdownGuard {
-    fn drop(&mut self) {
-        self.0.shutdown();
-    }
+    server: ListenerServer,
 }
 
 impl std::fmt::Debug for SignedEnrollmentHandle {
@@ -146,22 +114,23 @@ impl SignedEnrollmentHandle {
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 1] {
-        [self.server_join.abort_handle()]
+        [self.server.abort_handle()]
     }
 
-    /// The bound backend socket.
+    /// The bound socket address, with the assigned port when the configured port is 0.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
     /// The signed origin, with its canonical port.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn public_origin(&self) -> &str {
         &self.public_origin
     }
 
-    /// The page URL: the signed origin and `/enroll`, without any secret.
+    /// The page URL, which carries no secret.
     #[must_use]
     pub fn enroll_url(&self) -> String {
         self.ceremony.enroll_url().to_owned()
@@ -178,8 +147,7 @@ impl SignedEnrollmentHandle {
     /// test can end it as a failed server does.
     #[cfg(feature = "test-helpers")]
     pub fn stop_trigger(&self) -> impl Fn() + Send + Sync + 'static {
-        let server = self.guard.0.clone();
-        move || server.shutdown()
+        self.server.stop_trigger()
     }
 
     /// How long the enrollment code lives.
@@ -189,45 +157,43 @@ impl SignedEnrollmentHandle {
         self.ceremony.code_lifetime()
     }
 
-    /// Await the verified registration until `deadline`.
+    /// Waits for the verified registration until `deadline`, or until the unused enrollment code expires.
     ///
     /// # Errors
     ///
-    /// The errors of [`SignedEnrollmentCeremony::await_completion_until`]:
-    /// a timeout or code expiry, code exhaustion, a second call, or a
-    /// stopped server.
+    /// Returns the errors of [`SignedEnrollmentCeremony::await_completion_until`].
     pub async fn await_completion_until(
         &mut self,
         deadline: Instant,
-    ) -> Result<PendingOperatorEnrollment, OperatorEnrollAwaitError> {
+    ) -> Result<PendingOperatorEnrollment<PresenceApprovalEnrollment>, OperatorEnrollAwaitError>
+    {
         self.ceremony.await_completion_until(deadline).await
     }
 
-    /// Stops the listener and waits for its task, releasing the socket.
+    /// Stops the listener and waits for its task, which releases the socket.
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic string when the task does not stop within the
-    /// deadline or ends in a panic.
+    /// Returns a diagnostic string when the task does not end within the
+    /// shutdown deadline or panicked.
     pub async fn shutdown(self) -> Result<(), String> {
-        self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + Duration::from_secs(1), self.server_join)
-            .await
-            .map_err(|_| {
-                "enrollment listener did not stop within the shutdown deadline".to_owned()
-            })?
-            .map_err(|error| format!("enrollment listener task panicked: {error}"))
+        self.server.shutdown().await
     }
 }
 
-/// Starts the signed-origin enrollment listener and hands the enrollment
-/// code to `on_code` once, after the bind succeeds.
+/// Starts the enrollment listener and passes the enrollment code to `on_code` once.
+///
+/// The code opens the enrollment session, so the caller shows it only at its own terminal.
+/// A refused start never calls `on_code`.
 ///
 /// # Errors
 ///
-/// Every refusal happens before the bind, in the order of the module
-/// documentation; a held socket returns `approval.listener_busy`.
-/// [`RemoteServeStartError::into_wallet_error`] renders each one.
+/// Refuses before the bind in the order of the module documentation, or when the socket cannot be bound or set up.
+///
+/// # Panics
+///
+/// Panics when the operating system supplies no randomness, or outside a Tokio runtime
+/// when it reaches the spawn of the server task.
 pub async fn start_signed_enrollment(
     config: SignedEnrollmentConfig,
     on_code: impl FnOnce(&str),
@@ -287,44 +253,26 @@ pub async fn start_signed_enrollment(
         .map_err(|error| RemoteServeStartError::Bind { kind: error.kind() })?;
 
     let origin = config.origin.as_str().to_owned();
-    let (router, ceremony) = signed_mainnet_approval_enroll(
+    let (router, ceremony) = signed_presence_approval_enroll(
         &config.origin,
         config.profile_name.clone(),
         config.label_prefill,
         config.page_identity,
         config.timeout,
     );
-    // The security headers sit outermost, so the Host and Origin refusals
-    // carry them too, as on the signed consent listener.
-    let router = router
-        .layer(stellar_agent_loopback_http::signed_origin::SignedOriginLayer::new(&origin))
-        .layer(stellar_agent_loopback_http::signed_origin::SignedHostLayer::new(&origin))
-        .layer(stellar_agent_loopback_http::security_headers::SecurityHeadersLayer::new());
-
-    let axum_handle = ServerHandle::new();
-    let server_handle = axum_handle.clone();
-    let server_join = tokio::spawn(async move {
-        let result = match axum_server::tls_rustls::from_tcp_rustls(std_listener, rustls_config) {
-            Ok(server) => {
-                server
-                    .handle(server_handle)
-                    .serve(router.into_make_service())
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            tracing::error!(error = %error, "enrollment listener task exited with error");
-        }
-    });
+    let server = ListenerServer::spawn(
+        "enrollment listener",
+        std_listener,
+        rustls_config,
+        origin_layers(router, &origin),
+    );
     tracing::info!(local_addr = %local_addr, origin = %origin, "signed-origin enrollment listener started");
     on_code(ceremony.enrollment_code());
     Ok(SignedEnrollmentHandle {
         local_addr,
         public_origin: origin,
         ceremony,
-        guard: ShutdownGuard(axum_handle),
-        server_join,
+        server,
     })
 }
 
@@ -342,17 +290,17 @@ mod tests {
     use stellar_agent_approval_ui::operator_enroll::test_support::{
         EnrollmentClient, SoftwareRegistrar, signed_origin_request,
     };
-    use stellar_agent_core::approval::mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
+    use stellar_agent_core::approval::protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_ORIGIN, SIGNED_RP_ID,
     };
 
-    /// A mainnet profile whose `[remote_approval]` table names a free
-    /// loopback socket and a pinned leaf for the signed host. The signed
-    /// origin comes from a policy body with that leaf's pin.
+    /// A mainnet profile whose `[remote_approval]` table binds loopback
+    /// port 0 and names a pinned leaf for the signed host. The listener
+    /// picks the port, and a test reads it from the running handle. The
+    /// signed origin comes from a policy body with that leaf's pin.
     struct Setup {
-        fixture: MainnetConsentFixture,
+        fixture: ProtectedConsentFixture,
         leaf: PinnedLeaf,
-        bind: SocketAddr,
         _files: tempfile::TempDir,
     }
 
@@ -360,7 +308,7 @@ mod tests {
     #[serial_test::serial]
     async fn signed_enrollment_scope_errors_precede_remote_configuration() {
         use stellar_agent_core::profile::ProtectionSetting;
-        let mut fixture = MainnetConsentFixture::on_chain(
+        let mut fixture = ProtectedConsentFixture::on_chain(
             "bootstrap",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -370,7 +318,7 @@ mod tests {
         );
         let origin = fixture
             .current_policy()
-            .mainnet()
+            .protections()
             .unwrap()
             .approval_origin
             .clone()
@@ -430,14 +378,10 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let bind = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let mut fixture = MainnetConsentFixture::with_profile("enroll-listener", |profile| {
+            let mut fixture = ProtectedConsentFixture::with_profile("enroll-listener", |profile| {
                 profile.remote_approval = Some(
                     serde_json::from_value(serde_json::json!({
-                        "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
+                        "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
                         "cert_path": cert, "key_path": key,
                     }))
                     .unwrap(),
@@ -450,7 +394,6 @@ mod tests {
             Self {
                 fixture,
                 leaf,
-                bind,
                 _files: files,
             }
         }
@@ -458,7 +401,7 @@ mod tests {
         fn origin(&self) -> ApprovalOrigin {
             self.fixture
                 .current_policy()
-                .mainnet()
+                .protections()
                 .unwrap()
                 .approval_origin
                 .clone()
@@ -475,6 +418,13 @@ mod tests {
             )
         }
 
+        /// The configuration with its `[remote_approval]` bind set to `addr`.
+        fn config_at(&self, pin: [u8; 32], addr: SocketAddr) -> SignedEnrollmentConfig {
+            let mut config = self.config(pin);
+            config.profile.remote_approval.as_mut().unwrap().bind = addr.to_string();
+            config
+        }
+
         async fn start(&self) -> SignedEnrollmentHandle {
             start_signed_enrollment(self.config(self.leaf.pin), |_| {})
                 .await
@@ -483,13 +433,14 @@ mod tests {
 
         async fn request(
             &self,
+            addr: SocketAddr,
             method: &str,
             path: &str,
             headers: &[(&str, &str)],
             body: Option<&str>,
         ) -> stellar_agent_approval_ui::operator_enroll::test_support::HttpReply {
             signed_origin_request(
-                self.bind,
+                addr,
                 SIGNED_ORIGIN,
                 &self.leaf.cert_pem,
                 method,
@@ -502,17 +453,14 @@ mod tests {
         }
     }
 
-    fn socket_is_free(addr: SocketAddr) -> bool {
-        std::net::TcpListener::bind(addr).is_ok()
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn signed_enrollment_checks_bootstrap_scope_before_tls_or_bind() {
         let setup = Setup::new();
-        let _held = std::net::TcpListener::bind(setup.bind).unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_addr = held.local_addr().unwrap();
         for defect in ["name", "standard", "passphrase", "rp"] {
-            let mut config = setup.config([0; 32]);
+            let mut config = setup.config_at([0; 32], held_addr);
             let expected = match defect {
                 "name" => {
                     config.profile_name = "another-profile".into();
@@ -557,12 +505,14 @@ mod tests {
             .unwrap_err()
             .into_wallet_error();
         assert_eq!(error.code(), "approval.cert_pin_mismatch");
-        assert!(socket_is_free(setup.bind));
-        let held = std::net::TcpListener::bind(setup.bind).unwrap();
-        let error = start_signed_enrollment(setup.config(other.pin), |_| delivered = true)
-            .await
-            .unwrap_err()
-            .into_wallet_error();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_addr = held.local_addr().unwrap();
+        let error = start_signed_enrollment(setup.config_at(other.pin, held_addr), |_| {
+            delivered = true;
+        })
+        .await
+        .unwrap_err()
+        .into_wallet_error();
         assert_eq!(
             error.code(),
             "approval.cert_pin_mismatch",
@@ -606,8 +556,9 @@ mod tests {
     async fn signed_enrollment_admits_only_the_signed_host_and_origin() {
         let setup = Setup::new();
         let handle = setup.start().await;
-        assert_ne!(setup.bind.port(), 8443);
-        let served = setup.request("GET", "/enroll", &[], None).await;
+        let addr = handle.local_addr();
+        assert_ne!(addr.port(), 8443);
+        let served = setup.request(addr, "GET", "/enroll", &[], None).await;
         assert_eq!(served.status, 200);
         let page_headers = security_headers(&served);
         for name in [
@@ -622,8 +573,8 @@ mod tests {
                 "the page carries {name}: {page_headers:?}"
             );
         }
-        let backend = format!("127.0.0.1:{}", setup.bind.port());
-        let backend_host = format!("{SIGNED_RP_ID}:{}", setup.bind.port());
+        let backend = format!("127.0.0.1:{}", addr.port());
+        let backend_host = format!("{SIGNED_RP_ID}:{}", addr.port());
         for host in [
             "foreign.example",
             SIGNED_RP_ID,
@@ -632,6 +583,7 @@ mod tests {
         ] {
             let reply = setup
                 .request(
+                    addr,
                     "GET",
                     "/enroll",
                     &[
@@ -661,7 +613,7 @@ mod tests {
                 headers.push(("origin", origin));
             }
             let reply = setup
-                .request("POST", "/enroll/code", &headers, Some(&code_body))
+                .request(addr, "POST", "/enroll/code", &headers, Some(&code_body))
                 .await;
             assert_eq!(reply.status, 403, "{origin:?}");
             assert!(reply.set_cookie.is_none());
@@ -669,6 +621,7 @@ mod tests {
         }
         let page = setup
             .request(
+                addr,
                 "GET",
                 "/enroll",
                 &[("x-forwarded-host", "foreign.example")],
@@ -679,7 +632,7 @@ mod tests {
         assert!(page.body.contains(&format!("<code>{SIGNED_ORIGIN}</code>")));
         assert!(!page.body.contains("foreign.example"));
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             handle.enrollment_code(),
@@ -699,8 +652,9 @@ mod tests {
         use base64::Engine as _;
         let setup = Setup::new();
         let mut handle = setup.start().await;
+        let addr = handle.local_addr();
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             handle.enrollment_code(),
@@ -716,7 +670,7 @@ mod tests {
             .unwrap();
         let signed = SoftwareRegistrar::new([0x41; 32], vec![0x6b; 18]).with_rp_id(SIGNED_RP_ID);
         let localhost = SoftwareRegistrar::new([0x41; 32], vec![0x6b; 18]);
-        let backend_origin = format!("https://{SIGNED_RP_ID}:{}", setup.bind.port());
+        let backend_origin = format!("https://{SIGNED_RP_ID}:{}", addr.port());
         for (name, builder) in [
             ("localhost RP", localhost.builder(&challenge, SIGNED_ORIGIN)),
             ("backend port", signed.builder(&challenge, &backend_origin)),
@@ -744,11 +698,11 @@ mod tests {
             .unwrap();
         let credential = pending
             .confirm(
-                &valid.confirmation_code_for(EnrollmentPurpose::MainnetApproval),
+                &valid.confirmation_code_for(EnrollmentPurpose::PresenceApproval),
                 std::time::Instant::now(),
             )
             .unwrap()
-            .into_mainnet_policy_credential()
+            .into_presence_policy_credential()
             .unwrap();
         assert_eq!(credential.credential_id(), signed.credential_id());
         handle.shutdown().await.unwrap();
@@ -763,10 +717,6 @@ mod tests {
         let setup = Setup::new();
         let mut delivered = Vec::new();
         let mut handle = start_signed_enrollment(setup.config(setup.leaf.pin), |code| {
-            assert!(
-                !socket_is_free(setup.bind),
-                "the callback runs after the bind"
-            );
             delivered.push(code.to_owned());
         })
         .await
@@ -774,10 +724,12 @@ mod tests {
         assert_eq!(delivered, [handle.enrollment_code().to_owned()]);
         assert_eq!(handle.public_origin(), SIGNED_ORIGIN);
         assert_eq!(handle.enroll_url(), format!("{SIGNED_ORIGIN}/enroll"));
-        assert_eq!(handle.local_addr(), setup.bind);
+        let addr = handle.local_addr();
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
         assert!(!format!("{handle:?}").contains(handle.enrollment_code()));
         let client = EnrollmentClient::connect_signed(
-            setup.bind,
+            addr,
             SIGNED_ORIGIN,
             &setup.leaf.cert_pem,
             &delivered[0],
@@ -799,7 +751,6 @@ mod tests {
 
     /// Waits for the listener task to finish, for at most five seconds.
     async fn released_within_bound(tasks: &[tokio::task::AbortHandle]) -> bool {
-        assert_eq!(tasks.len(), 1, "one enrollment listener task");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if tasks.iter().all(tokio::task::AbortHandle::is_finished) {
@@ -810,45 +761,86 @@ mod tests {
         false
     }
 
-    /// The listener stops and frees its socket when the handle is dropped
-    /// right after startup and when the task that owns the handle is
-    /// aborted, without an explicit shutdown.
+    /// A listener stops and frees its socket when its handle is dropped right
+    /// after startup and when the task that owns the handle is aborted,
+    /// without an explicit shutdown.
+    async fn assert_drop_and_abort_release_the_socket<H: Send + 'static>(
+        dropped: H,
+        aborted: H,
+        tasks: impl Fn(&H) -> [tokio::task::AbortHandle; 1],
+    ) {
+        let listener = tasks(&dropped);
+        tokio::task::yield_now().await;
+        assert!(
+            !listener[0].is_finished(),
+            "listener is running before drop"
+        );
+        drop(dropped);
+        assert!(
+            released_within_bound(&listener).await,
+            "a dropped handle releases the socket within five seconds"
+        );
+
+        let listener = tasks(&aborted);
+        let owner = tokio::spawn(async move {
+            let _held = aborted;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !listener[0].is_finished(),
+            "listener is running before abort"
+        );
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        assert!(
+            released_within_bound(&listener).await,
+            "an aborted owner task releases the socket within five seconds"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn signed_enrollment_handle_drop_and_abort_release_the_socket() {
         let setup = Setup::new();
-        let config = || {
-            let mut config = setup.config(setup.leaf.pin);
-            config.profile.remote_approval.as_mut().unwrap().bind = "127.0.0.1:0".to_owned();
-            config
-        };
-        let handle = start_signed_enrollment(config(), |_| {}).await.unwrap();
-        let tasks = handle.listener_tasks();
-        tokio::task::yield_now().await;
-        assert!(!tasks[0].is_finished(), "listener is running before drop");
-        drop(handle);
-        assert!(
-            released_within_bound(&tasks).await,
-            "a dropped handle releases the socket within five seconds"
-        );
+        assert_drop_and_abort_release_the_socket(
+            setup.start().await,
+            setup.start().await,
+            SignedEnrollmentHandle::listener_tasks,
+        )
+        .await;
+    }
 
-        let config = config();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let owner = tokio::spawn(async move {
-            let handle = start_signed_enrollment(config, |_| {}).await.unwrap();
-            let _ = started_tx.send(handle.listener_tasks());
-            let _held = handle;
-            std::future::pending::<()>().await;
-        });
-        let tasks = started_rx.await.unwrap();
-        tokio::task::yield_now().await;
-        assert!(!tasks[0].is_finished(), "listener is running before abort");
-        owner.abort();
-        assert!(owner.await.unwrap_err().is_cancelled());
-        assert!(
-            released_within_bound(&tasks).await,
-            "an aborted owner task releases the socket within five seconds"
-        );
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn remote_serve_handle_drop_and_abort_release_the_socket() {
+        use stellar_agent_core::approval::{ApprovalContext, PendingApprovalStore};
+        let setup = Setup::new();
+        let fixture = &setup.fixture;
+        let entry = fixture.payment(600_000);
+        PendingApprovalStore::open(fixture.store_path())
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let start = || async {
+            crate::start_remote_presence(stellar_agent_approval_ui::presence::PresenceConfig {
+                business_id: None,
+                intent: None,
+                entry: entry.clone(),
+                context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+                authority: fixture.authority(),
+                store_path: fixture.store_path(),
+                page_identity: PageIdentity::neutral(),
+            })
+            .await
+            .unwrap()
+        };
+        assert_drop_and_abort_release_the_socket(
+            start().await,
+            start().await,
+            crate::RemoteServeHandle::listener_tasks,
+        )
+        .await;
     }
 
     /// The enrollment listener offers only HTTP/1.1 over ALPN: a client that
@@ -860,8 +852,9 @@ mod tests {
         use crate::test_helpers::{alpn_get, alpn_handshake};
         let setup = Setup::new();
         let handle = setup.start().await;
+        let port = handle.local_addr().port();
         let reply = alpn_get(
-            setup.bind.port(),
+            port,
             SIGNED_RP_ID,
             &setup.leaf.issuer_pem,
             &[b"h2", b"http/1.1"],
@@ -877,13 +870,7 @@ mod tests {
             "{}",
             reply.response
         );
-        let h2_only = alpn_handshake(
-            setup.bind.port(),
-            SIGNED_RP_ID,
-            &setup.leaf.issuer_pem,
-            &[b"h2"],
-        )
-        .await;
+        let h2_only = alpn_handshake(port, SIGNED_RP_ID, &setup.leaf.issuer_pem, &[b"h2"]).await;
         assert!(h2_only.is_err(), "an h2-only client negotiated {h2_only:?}");
         handle.shutdown().await.unwrap();
     }

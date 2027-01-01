@@ -88,14 +88,14 @@ fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
 
 /// The active backend follows `STELLAR_AGENT_KEYRING_BACKEND` when no headless
 /// store is registered; `require_platform_keyring` refuses every value but the
-/// platform keyring with `network.mainnet_keyring_backend_unsupported` for
+/// platform keyring with `network.protected_keyring_backend_unsupported` for
 /// protected profiles and accepts standard profiles.
 #[test]
 #[serial]
 fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_protected_profiles() {
     use stellar_agent_core::profile::{ProtectionSetting, schema::Profile};
+    use stellar_agent_network::checked::audit_readiness::require_platform_keyring;
     use stellar_agent_network::keyring::{KeyringBackend, active_keyring_backend};
-    use stellar_agent_network::mainnet::audit_readiness::require_platform_keyring;
 
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -146,7 +146,7 @@ fn the_requested_backend_is_the_active_backend_and_only_the_platform_serves_prot
             let err = require_platform_keyring(requirements).unwrap_err();
             assert_eq!(
                 err.code(),
-                "network.mainnet_keyring_backend_unsupported",
+                "network.protected_keyring_backend_unsupported",
                 "{requested} ({label})"
             );
             assert!(
@@ -186,7 +186,10 @@ fn a_registered_headless_store_stays_the_active_backend() {
         init_platform_keyring_store().expect("headless dispatch must succeed");
     }
     assert!(
-        stellar_agent_headless_keyring::requested_backend().is_none(),
+        matches!(
+            stellar_agent_headless_keyring::requested_backend(),
+            Ok(None)
+        ),
         "the guard removed the variable"
     );
     assert_eq!(active_keyring_backend(), KeyringBackend::HeadlessEnv);
@@ -254,9 +257,9 @@ mod keyring_policy_discipline {
     use syn::visit::{self, Visit};
     use syn::{Attribute, Expr, ImplItemFn, Item, ItemFn, Meta, Path, Stmt, UnOp};
 
-    const AUDIT_READINESS_SOURCE: &str = include_str!("../../src/mainnet/audit_readiness.rs");
-    const ENABLE_MAINNET_SOURCE: &str =
-        include_str!("../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs");
+    const AUDIT_READINESS_SOURCE: &str = include_str!("../../src/checked/audit_readiness.rs");
+    const ENABLE_PROTECTIONS_SOURCE: &str =
+        include_str!("../../../stellar-agent-cli/src/commands/profile/enable_protections.rs");
 
     fn is_test_only_meta(meta: &Meta) -> bool {
         match meta {
@@ -390,7 +393,8 @@ mod keyring_policy_discipline {
         }
 
         fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            if path_last_ident(&node.path).as_deref() == Some("MainnetKeyringBackendUnsupported") {
+            if path_last_ident(&node.path).as_deref() == Some("ProtectedKeyringBackendUnsupported")
+            {
                 self.facts.decides_keyring_backend = true;
             }
             visit::visit_expr_path(self, node);
@@ -618,7 +622,7 @@ mod keyring_policy_discipline {
         enable_mainnet_source: &str,
     ) -> Result<(), String> {
         let audit_fns = collect_prod_fns(audit_readiness_source, "audit_readiness")?;
-        let enable_fns = collect_prod_fns(enable_mainnet_source, "enable_mainnet")?;
+        let enable_fns = collect_prod_fns(enable_mainnet_source, "enable_protections")?;
 
         let audit_owner_defs = audit_fns
             .iter()
@@ -636,7 +640,7 @@ mod keyring_policy_discipline {
             .count();
         if enable_owner_defs != 0 {
             return Err(format!(
-                "enable_mainnet must not define require_platform_keyring, found {enable_owner_defs}"
+                "enable_protections must not define require_platform_keyring, found {enable_owner_defs}"
             ));
         }
 
@@ -658,7 +662,7 @@ mod keyring_policy_discipline {
             .collect();
         if !enable_backend_deciders.is_empty() {
             return Err(format!(
-                "enable_mainnet must delegate keyring policy instead of deciding directly in {enable_backend_deciders:?}"
+                "enable_protections must delegate keyring policy instead of deciding directly in {enable_backend_deciders:?}"
             ));
         }
 
@@ -667,7 +671,7 @@ mod keyring_policy_discipline {
             .any(|f| f.facts.calls_require_platform_keyring)
         {
             return Err(
-                "enable_mainnet must call require_platform_keyring in a production function"
+                "enable_protections must call require_platform_keyring in a production function"
                     .to_owned(),
             );
         }
@@ -723,7 +727,7 @@ mod keyring_policy_discipline {
 
     #[test]
     fn keyring_policy_owner_and_audit_readiness_order_hold_in_production_sources() {
-        verify_keyring_policy_discipline(AUDIT_READINESS_SOURCE, ENABLE_MAINNET_SOURCE)
+        verify_keyring_policy_discipline(AUDIT_READINESS_SOURCE, ENABLE_PROTECTIONS_SOURCE)
             .expect("production sources must obey keyring-policy ownership and refusal ordering");
     }
 
@@ -733,7 +737,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -755,8 +759,8 @@ mod keyring_policy_discipline {
             }
         "#;
         let valid_enable = r#"
-            fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
-                stellar_agent_network::mainnet::audit_readiness::require_platform_keyring(
+            fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
+                stellar_agent_network::checked::audit_readiness::require_platform_keyring(
                     profile.protection_requirements(),
                 )?;
                 Ok(())
@@ -776,7 +780,7 @@ mod keyring_policy_discipline {
         assert!(verify_keyring_policy_discipline(valid_audit, &second_owner_def).is_err());
 
         let second_owner_direct_read = r#"
-            fn check_mainnet_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
+            fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
                 let _ = active_keyring_backend();
                 require_platform_keyring(profile.protection_requirements())?;
                 Ok(())
@@ -785,7 +789,7 @@ mod keyring_policy_discipline {
         assert!(verify_keyring_policy_discipline(valid_audit, second_owner_direct_read).is_err());
 
         let comment_and_string_only_enable = r#"
-            fn check_mainnet_and_keyring_backend(_profile: &Profile) -> Result<(), Failure> {
+            fn check_protected_and_keyring_backend(_profile: &Profile) -> Result<(), Failure> {
                 // require_platform_keyring(profile.protection_requirements())?;
                 let _s = "require_platform_keyring(profile.protection_requirements())";
                 Ok(())
@@ -805,7 +809,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -824,7 +828,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {
@@ -845,7 +849,7 @@ mod keyring_policy_discipline {
             pub fn require_platform_keyring(requirements: ProtectionRequirements) -> Result<(), WalletError> {
                 match active_keyring_backend() {
                     KeyringBackend::Platform => Ok(()),
-                    backend => Err(WalletError::Network(NetworkError::MainnetKeyringBackendUnsupported { backend })),
+                    backend => Err(WalletError::Network(NetworkError::ProtectedKeyringBackendUnsupported { backend })),
                 }
             }
             pub fn audit_readiness(profile: &Profile) -> Result<(), WalletError> {

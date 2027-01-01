@@ -1,17 +1,8 @@
 # stellar-agent-soroban-auth
 
-Internal support crate for the stellar-agent-wallet.
+Builds the bytes that a signature over a Soroban authorization entry covers, for both address credential formats of CAP-71.
 
-This leaf crate builds the `HashIdPreimage` that a Soroban address-credentialed authorization entry is signed over and hashes it into the 32-byte signature payload. It maps each `SorobanCredentials` arm to its preimage: `Address` credentials use envelope type 9 (`SorobanAuthorization`) and CAP-71 `AddressV2` credentials use envelope type 10 (`SorobanAuthorizationWithAddress`), which also binds the credential's address.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. It is internal to the wallet: other projects should not depend on it, because its API carries no stability promise. It is on crates.io only because published crates of the wallet depend on it.
 
-It is published as part of the stellar-agent-wallet workspace to complete the dependency graph on crates.io and is not designed for standalone use.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-soroban-auth)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

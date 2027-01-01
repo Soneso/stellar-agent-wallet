@@ -5,28 +5,30 @@
 # platforms. Each validator sources this file from its own directory after
 # its fixed values and defines the platform probes this file calls:
 # platform_version, executable_sha, owner_mode, home_listing, acl_listing,
-# acl_inject_command, acl_restore_command, and binary_identity.
+# acl_inject_command, and acl_restore_command. Each validator also calls its
+# own binary_identity, which sets the IDENTITY that finish reads.
 #
-# Record format. Each observation writes one entry file, NN-<id>.txt, whose
-# header holds the observation ID, the phase, the platform version, and the
-# SHA-256 of the installed executable, read when the entry starts. The
-# entry ends with one line "assessment: ok", "failed", "incomplete", or
-# "not applicable"; incomplete covers inconclusive, not collected,
-# blocked, and not available.
+# Record format. Each observation writes one entry file, NN-<id>.txt.
+# "incomplete" covers inconclusive, not collected, blocked, and not available.
 #
-# Safe output. A wrapper step holds standard output and standard error in
-# a variable, never in a file; its entry gets the command, the exit code,
-# the wrapper refusal line, native error codes, and the "not available"
-# signs. A ceremony keeps standard input and standard error on the
-# terminal, so prompts and single-use URLs reach the operator and no file.
-# Only the two credential enrollments keep their standard output, the
-# exported entry the operator adds to the policy.
+# Safe output. run_wrapper holds the output of a step in a variable, never in
+# a file, and records only the command, the exit code, the refusal line, error
+# codes, and signs of a missing command. A ceremony keeps standard input and
+# standard error on the terminal, so prompts and single-use URLs reach the
+# operator and no file. The signing command shows the rules and asks for
+# confirmation there. Of the ceremonies, only the two credential enrollments
+# keep their standard output, which names the passkey. On macOS the
+# mcp-stdio entry also keeps the standard error of mcp-launch.
+#
+# The record holds the arguments of each wrapper call, so the URL of --rpc-url
+# must carry no credential.
 #
 # Exit codes: 1 when an applicable observation or the binary identity
 # failed, else 2 when one is incomplete or has no entry, else 0; 64 for a
 # usage error.
 
 # Each observation: its ID, the platforms it applies to, and its phases.
+# The binary-identity entry is not listed, because finish checks IDENTITY.
 OBSERVATIONS="account both both
 private-directories both both
 profile-integrity both both
@@ -34,7 +36,7 @@ installed-ownership both both
 acl-refusal both both
 argument-refusal both both
 ownership-eligibility-refusal both both
-process-refusal both both
+approval-list-beside-server both both
 keychain-unlock both both
 keychain-lock both both
 file-denial both both
@@ -166,12 +168,10 @@ error_codes() {
     sed -E 's/.*"([a-z0-9._]+)"$/\1/' | tr '\n' ' ' | sed 's/ $//' || true
 }
 
-# Runs wrapper $1 with arguments $2... as the wallet account and records
-# the command, the exit code, the wrapper refusal line, the native error
-# codes, and a sign that a command, verb, or option is missing. With -i
-# <file> first, the shell opens the file as standard input; the script
-# never reads it. The output stays in STEP_OUTPUT and reaches no file.
-# Sets STEP_RC, STEP_REFUSAL, and STEP_CODES.
+# Runs wrapper $1 with arguments $2... as the wallet account and records how
+# it ended. With -i <file> first, the shell opens the file as standard input.
+# The output stays in STEP_OUTPUT and reaches no file. Sets STEP_RC,
+# STEP_REFUSAL, and STEP_CODES.
 run_wrapper() {
   local input=/dev/null
   if [ "$1" = -i ]; then
@@ -239,10 +239,10 @@ quoted() {
   printf "'%s'" "$1"
 }
 
-# Prints root commands $2... of step $1 for a separate root terminal,
-# records them, and waits for the operator. Returns 1 when the operator
-# types skip, which leaves the step not collected. The operator's answer
-# alone is no evidence: the evidence is what the wrapper reports after it.
+# Prints root commands $2... of step $1 for a separate root terminal, records
+# them, and waits for the operator. Returns 1 when the operator types skip.
+# The answer alone is no evidence: the caller judges the wrapper call after
+# it.
 root_step() {
   local label=$1 command
   shift
@@ -272,9 +272,8 @@ step_result() {
   printf '%s' "${!name-not run}"
 }
 
-# Runs trace step $1, the command "$2"..., unless an earlier step of the
-# trace ended unexpectedly; then the step records blocked. A step is as
-# expected when it exits 0.
+# Runs trace step $1, the command "$2"..., or records it as blocked once an
+# earlier step of the trace did not exit 0.
 trace_step() {
   local label=$1 result
   shift
@@ -291,14 +290,6 @@ trace_step() {
   fi
   note "step $label: $result"
   printf -v "$(step_variable "$label")" '%s' "$result"
-}
-
-# The pause in which the operator adds the exported credential entry to
-# the policy file, which the next policy-install opens again.
-pause_for_policy() {
-  note "command: pause for the policy edit"
-  ask "Add the exported entry to $POLICY, then press Enter:"
-  STEP_RC=0
 }
 
 # The exit handler attempts a bounded server join and removes the UID fixture.
@@ -353,7 +344,7 @@ regex_escape() {
 }
 
 # Prints the PIDs of wallet-account processes whose command line matches
-# pattern $1.
+# pattern $1. A failed pgrep looks like no process.
 account_processes() {
   pgrep -u "$ACCOUNT" -f -- "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
 }
@@ -371,7 +362,8 @@ wait_gone() {
 
 # Starts the wallet MCP server with its standard input on a FIFO that this
 # script holds open on descriptor 7, standard output to $1, and standard
-# error to $2. Sets SERVER_PID.
+# error to $2. The open of descriptor 7 waits for a reader, so it comes
+# after the start in the background. Sets SERVER_PID.
 start_server() {
   SERVER_INPUT="$RECORD/.server-input"
   mkfifo -m 600 "$SERVER_INPUT"
@@ -403,9 +395,8 @@ join_server() {
   SERVER_PID=""
 }
 
-# installed-ownership: the prefix, its bin directory, the wrappers, and
-# both names root-owned with mode 0755, the project file with 0644, and the
-# sudoers file with 0440.
+# installed-ownership: everything that bootstrap installs must be root-owned
+# with its fixed mode.
 observe_installed_ownership() {
   local path want facts result=ok
   begin installed-ownership
@@ -429,14 +420,26 @@ observe_installed_ownership() {
   esac
 }
 
-# argument-refusal: a caller --profile refuses with 64 and the fixed reason.
+# A caller's --profile must be refused with 64. Sudo must reject a SUDO_UID
+# assignment, and the wrapper must refuse resume with an exported SUDO_UID.
 observe_argument_refusal() {
   begin argument-refusal
   run_wrapper cli-launch profile show --profile other
-  if step_is 64 "the form is not one of the listed forms"; then
+  if ! step_is 64 "the form is not one of the listed forms"; then
+    assess failed "expected exit 64 with the refusal of an unlisted form"
+    return 0
+  fi
+  local status=0 output
+  note "command: $SUDO -n SUDO_UID=0 -u $ACCOUNT $PREFIX/cli-launch profile resume"
+  output=$("$SUDO" -n SUDO_UID=0 -u "$ACCOUNT" "$PREFIX/cli-launch" profile resume </dev/null 2>&1) || status=$?
+  note "sudo output: $output"
+  note "exit: $status"
+  note "export SUDO_UID=0 for the next command"
+  SUDO_UID=0 run_wrapper cli-launch profile resume
+  if [ "$status" -eq 1 ] && step_is 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume"; then
     assess ok
   else
-    assess failed "expected exit 64 with the refusal of an unlisted form"
+    assess failed "expected sudo and the wrapper to refuse a caller-supplied SUDO_UID"
   fi
 }
 
@@ -471,9 +474,8 @@ observe_keychain_unlock() {
   fi
 }
 
-# provisioning-<phase>: the recipe order of docs/dedicated-user.md, one
-# step after the other, each run only after every earlier step ended as
-# expected.
+# Validation starts with a prepared rules file. Install it once so enrollment
+# updates the copy that enable-protections signs.
 observe_provisioning() {
   begin "provisioning-$PHASE"
   if [ "$FRESH" != yes ]; then
@@ -490,20 +492,18 @@ observe_provisioning() {
   trace_step rotate-nonce-key run_wrapper provision profile rotate-nonce-key
   trace_step rotate-attestation-key run_wrapper provision profile rotate-attestation-key
   trace_step providers run_wrapper -i "$PROVIDERS" provision providers
-  if [ "$PHASE" = local ]; then
-    trace_step enroll ceremony keep cli-launch approve credential enroll --open-by-operator
-  else
+  if [ "$PHASE" != local ]; then
     trace_step remote-config run_wrapper provision remote-config --bind "$BIND" --rp-id "$RP_ID"
     trace_step remote-cert run_wrapper -i "$CERT" provision remote-cert
     trace_step remote-key run_wrapper provision remote-key
-    trace_step origin-policy-install run_wrapper -i "$POLICY" provision policy-install
+  fi
+  trace_step policy-install run_wrapper -i "$POLICY" provision policy-install
+  if [ "$PHASE" = local ]; then
+    trace_step enroll ceremony keep cli-launch approve credential enroll --open-by-operator
+  else
     trace_step enroll ceremony keep cli-launch approve credential enroll --origin-from-installed
   fi
-  trace_step policy-edit pause_for_policy
-  trace_step policy-install run_wrapper -i "$POLICY" provision policy-install
-  trace_step sign-policy run_wrapper provision profile sign-policy
-  trace_step enable-mainnet run_wrapper provision profile enable-mainnet
-  trace_step sign-policy-again run_wrapper provision profile sign-policy
+  trace_step enable-mainnet ceremony show provision profile enable-mainnet
   trace_step state run_wrapper cli-launch profile enable-mainnet --state
   trace_step check run_wrapper cli-launch profile enable-mainnet --check
   if [ "$TRACE_BLOCKED" = no ]; then
@@ -548,10 +548,9 @@ observe_platform_read() {
   fi
 }
 
-# private-directories: profile show exits 0 after provisioning, which
-# passes the wrapper's owner, mode, symlink, and ACL checks of the home,
-# the data root, and the profile. The entry keeps the operator's listing
-# of the home.
+# private-directories: a successful profile show stands for the wrapper's
+# owner, mode, symlink, and ACL checks of the home, the data root, and the
+# profile. The entry keeps the operator's listing of the home.
 observe_private_directories() {
   begin private-directories
   note "home listing:"
@@ -566,7 +565,7 @@ observe_private_directories() {
   fi
 }
 
-# Prints the lines of $1 as the elements of LINES.
+# Sets LINES to the lines of $1.
 split_lines() {
   local line
   LINES=()
@@ -575,10 +574,10 @@ split_lines() {
   done <<<"$1"
 }
 
-# Runs a guided drift of observation $1: the root commands of $2, one per
-# line; the refusal of profile show with exit 65 and reason $4; the
-# restore commands of $3; and the control profile show with exit 0. Sets
-# DRIFT_RESULT to ok, failed, or not collected.
+# Runs a guided drift of observation $1: root commands $2, one per line, a
+# profile show that must refuse with 65 and reason $4, restore commands $3,
+# and a profile show that must pass. Sets DRIFT_RESULT to ok, failed, or not
+# collected.
 guided_drift() {
   DRIFT_RESULT="not collected"
   split_lines "$2"
@@ -600,10 +599,9 @@ guided_drift() {
   fi
 }
 
-# profile-integrity: profile show refuses the missing profile before init,
-# passes after provisioning, and refuses a symlink that root puts in the
-# profile's place. A provisioned run passed the freshness check, so the
-# first result is in place whenever the others are collected.
+# profile-integrity: profile show refuses a missing profile and a symlink in
+# its place. The first result comes from the freshness check, which every
+# provisioned run passed.
 observe_profile_integrity() {
   local profile="$DATA_ROOT/profiles/mainnet.toml"
   begin profile-integrity
@@ -622,10 +620,10 @@ mv $(quoted "$profile.real") $(quoted "$profile")" "the profile is a symlink"
   fi
 }
 
-# acl-refusal: root adds an entry that grants access to the home; profile
-# show refuses it; root removes it, and successful, nonempty listings
-# before and after must match. Until restore is confirmed the exit handler prints
-# the restore command and records the entry incomplete.
+# acl-refusal: root adds an access control entry to the home, and profile show
+# must refuse it. The listings before and after must match. Until the restore
+# is confirmed, the exit handler prints the restore command and records the
+# entry incomplete.
 observe_acl_refusal() {
   local before after before_rc=0 after_rc=0
   begin acl-refusal
@@ -694,28 +692,18 @@ observe_ownership_eligibility() {
   fi
 }
 
-# process-refusal: while this script holds an MCP server open, pgrep with
-# the wrapper's own pattern finds it, and the serve form refuses with 66;
-# after the server's input closes and the script joins it, pgrep finds
-# none.
-observe_process_refusal() {
-  local pattern found refused after
-  begin process-refusal
+# Confirm the server is present during the listing and gone after the join.
+observe_approval_list_beside_server() {
+  local pattern found listing after
+  begin approval-list-beside-server
   require_provisioned || return 0
   pattern="^$(regex_escape "$PREFIX")/bin/stellar-agent-mcp( |\$)"
   start_server /dev/null /dev/null
   sleep "$SETTLE_SECONDS"
   found=$(account_processes "$pattern")
   note "server processes while held: ${found:-none}"
-  if [ "$PHASE" = local ]; then
-    run_wrapper cli-launch approve serve --open-by-operator
-  else
-    run_wrapper cli-launch approve serve --remote --confirm-remote-exposure
-  fi
-  refused=no
-  if step_is 66 "the wallet MCP server is running"; then
-    refused=yes
-  fi
+  run_wrapper cli-launch approve list
+  listing=$STEP_RC
   join_server
   note "server end: $SERVER_END"
   after=$(account_processes "$pattern")
@@ -724,17 +712,17 @@ observe_process_refusal() {
     assess failed "the server did not end after its input closed"
   elif [ -z "$found" ]; then
     assess incomplete "pgrep found no server while it was held"
-  elif [ "$refused" = yes ] && [ -z "$after" ]; then
+  elif [ "$listing" -eq 0 ] && [ -z "$after" ]; then
     assess ok
   else
-    assess failed "the serve form did not refuse with 66, or a server remained"
+    assess failed "approve list failed, or a server remained"
   fi
 }
 
-# mcp-stdio: the server answers initialize on standard output with a JSON
-# object with top-level numeric id 1, a result and no error, nothing precedes it, and
-# the server ends within the bounded wait once its input closes. The
-# initialize request is the only request this script sends to a server.
+# mcp-stdio: the first line of the server's output is a JSON object with id 1,
+# a result member, and no error member, and the server ends once its input
+# closes. The initialize request is the only request this script sends to a
+# server.
 observe_mcp_stdio() {
   local output errors line=""
   local request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"validate","version":"1"}}}'
@@ -794,7 +782,7 @@ observe_file_denial() {
 # Asks for the pending approval that the maintainer's MCP client created
 # and sets APPROVAL_ID when it matches the wrapper's id grammar.
 ask_approval_id() {
-  ask "Create a pending Mainnet payment with a new business_id through the MCP client, then enter its approval id:"
+  ask "Create a pending Mainnet payment with a new business_id through the MCP client, then enter its approval ID:"
   if [[ "$ANSWER" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
     APPROVAL_ID=$ANSWER
   fi
@@ -810,10 +798,10 @@ observe_approval_uid() {
   begin approval-uid
   require_provisioned || return 0
   if [ -z "$APPROVAL_ID" ]; then
-    assess incomplete "no pending approval id was entered"
+    assess incomplete "no pending approval ID was entered"
     return 0
   fi
-  note "approval id: $APPROVAL_ID (operator-entered)"
+  note "approval ID: $APPROVAL_ID (operator-entered)"
   relative=${DATA_ROOT#"$HOME_DIR"/}
   UID_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/stellar-agent-uid.XXXXXX")
   (umask 077 && mkdir -p "$UID_FIXTURE/$relative/profiles" "$UID_FIXTURE/$relative/approvals")
@@ -907,10 +895,10 @@ observe_approval_commit() {
   begin approval-commit
   require_provisioned || return 0
   if [ -z "$APPROVAL_ID" ]; then
-    assess incomplete "no pending approval id was entered"
+    assess incomplete "no pending approval ID was entered"
     return 0
   fi
-  note "approval id: $APPROVAL_ID (operator-entered)"
+  note "approval ID: $APPROVAL_ID (operator-entered)"
   if [ "$PHASE" = local ]; then
     ceremony show cli-launch approve --id "$APPROVAL_ID" --open-by-operator
   else
@@ -936,10 +924,9 @@ observe_approval_commit() {
   fi
 }
 
-# audit-writer-race: while the maintainer's MCP server holds the audit
-# writer after its commit, provision rotate-audit-key reaches the native
-# verb and refuses with audit.writer_locked; after the server ends, the
-# rotation and audit verify exit 0.
+# audit-writer-race: rotate-audit-key must refuse with audit.writer_locked
+# while the maintainer's MCP server holds the audit writer after its commit,
+# and must pass after the server ends.
 observe_audit_writer_race() {
   local pattern holder token="" contender codes refusal tries=0 rotated
   begin audit-writer-race
@@ -955,10 +942,10 @@ observe_audit_writer_race() {
   contender=$STEP_RC
   codes=$STEP_CODES
   refusal=$STEP_REFUSAL
-  # The native verb reports the held writer as internal.unexpected_state
-  # whose message starts with the subcode; only that token is recorded.
-  if [[ " $codes " == *" internal.unexpected_state "* ]] &&
-    printf '%s\n' "$STEP_OUTPUT" | grep -qE '"message"[[:space:]]*:[[:space:]]*"audit\.writer_locked[:"]'; then
+  # The native verb reports the held writer as audit.chain_key_unavailable
+  # whose message names the subcode; only that token is recorded.
+  if [[ " $codes " == *" audit.chain_key_unavailable "* ]] &&
+    printf '%s\n' "$STEP_OUTPUT" | grep -qE '"message"[[:space:]]*:[[:space:]]*"[^"]* audit\.writer_locked:'; then
     token=audit.writer_locked
   fi
   note "contender exit: $contender"
@@ -991,11 +978,10 @@ observe_audit_writer_race() {
   fi
 }
 
-# integrated-interfaces: the referenced trace steps of this record ended as
-# expected. A completed trace ended every step as expected, so the entry
-# lists the steps it references.
+# integrated-interfaces: lists the trace steps that this record references. A
+# completed trace ended every step as expected.
 observe_integrated_interfaces() {
-  local label labels="state sign-policy enable-mainnet sign-policy-again check"
+  local label labels="state enable-mainnet check"
   begin integrated-interfaces
   require_provisioned || return 0
   if [ "$PHASE" = signed-origin ]; then

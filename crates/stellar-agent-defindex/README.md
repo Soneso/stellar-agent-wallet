@@ -1,19 +1,8 @@
 # stellar-agent-defindex
 
-DeFindex vault adapter for the stellar-agent-wallet.
+Deposits into and withdraws from DeFindex vaults on Stellar. It inspects a vault, shows who controls it, and requires a minimum result before it signs.
 
-This crate implements the `stellar-agent-defi` `DefiAdapter` trait for the DeFindex vault protocol. It provides typed deposit and withdraw preview and submit with no raw-vector or opaque-calldata signing; a minimum-output floor is required (`amounts_min` on deposit, `min_amounts_out` on withdraw), and its absence is a structural pre-sign refusal. It discloses the four vault roles (Manager, EmergencyManager, RebalanceManager, VaultFeeReceiver), detects self-managed versus delegated vaults, and detects Blend-strategy vaults by WASM hash. An ordered trust gate refuses an upgradable vault, with an opt-in override that logs a `vault.upgradable_override` warning. A self-managed vault, whose depositor controls every fund-affecting role, is exempt.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. Use it through the `vault` command or the MCP server of the wallet. It is experimental: its API can change without migration notes. It refuses deposits and withdrawals on mainnet.
 
-Flash-loan, zapper, and rebalance operations are out of scope.
-
-It is part of the stellar-agent-wallet workspace. Most users interact with it through the CLI `vault deposit` and `vault withdraw` commands and the MCP tools `stellar_defindex_vault_deposit` and `stellar_defindex_vault_withdraw` rather than directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-defindex)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

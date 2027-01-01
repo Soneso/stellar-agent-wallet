@@ -18,12 +18,16 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use serial_test::serial;
+use stellar_agent_core::policy::v1::criteria::state_store::POLICY_NOW_ENV;
+use stellar_agent_core::profile::halt;
 use stellar_agent_core::profile::receipt::default_receipts_dir;
 use stellar_agent_core::profile::schema::{
     default_approval_dir, default_policy_window_state_path_for,
 };
 use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
+use stellar_agent_network::clock::AUTHORIZATION_NOW_ENV;
 use stellar_agent_network::policy_state::PersistedWindowStore;
+use stellar_agent_test_support::window_file::body_without_coverage;
 use stellar_agent_test_support::xdr_fixtures::{
     account_entry_xdr, account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
 };
@@ -34,7 +38,8 @@ use stellar_xdr::{
     LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
 };
 
-use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger};
+use super::output_failure_exit_code::assert_output_failure;
+use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger, now_unix};
 use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
 const SIGNER_SEED: [u8; 32] = [0x14; 32];
@@ -49,9 +54,9 @@ const COUNT_SIGNS_ENV: &str = "STELLAR_AGENT_TEST_COUNT_SIGNS";
 // Past the unexported 300 s native-coverage establishment allowance so an observation now is covered.
 const NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS: u64 = 310_000;
 
-// Past MAX_OBSERVATION_AGE_MS with margin for child-process startup so evaluation sees a stale read.
-const STALE_OBSERVATION_AGE_LEAD_MS: u64 =
-    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 80_000;
+// 1 ms past MAX_OBSERVATION_AGE_MS so the staleness threshold rejects the observation.
+const STALE_OBSERVATION_AGE_MS: u64 =
+    stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS + 1;
 
 /// The payment destination, funded on the mock ledger.
 const DESTINATION: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
@@ -172,17 +177,16 @@ fn claimable_entry(claimant: &str) -> (String, String) {
     (key, entry)
 }
 
-/// Masks the one value that varies between invocations: the generated
-/// correlation id. The signer keys are fixed and a testnet envelope carries
-/// no time bound, so the envelope and its hash are stable.
-fn normalize(text: &str) -> String {
-    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
-    let id = value["request_id"].as_str().unwrap();
-    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
-    text.replace(id, "REQUEST_ID")
-}
-
-async fn check(verb: Verb) {
+/// A home with an enabled policy for `verb`, the endpoint it uses and the
+/// arguments of one run.
+async fn provisioned(
+    verb: Verb,
+) -> (
+    IsolatedHome,
+    ClassicLedger,
+    wiremock::MockServer,
+    Vec<String>,
+) {
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
@@ -204,6 +208,22 @@ async fn check(verb: Verb) {
     );
     let mut args = verb.args(signer.public(), issuer.public());
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
+    (home, ledger, rpc, args)
+}
+
+/// Masks the one value that varies between invocations: the generated
+/// correlation id. The signer keys are fixed and a testnet envelope carries
+/// no time bound, so the envelope and its hash are stable.
+fn normalize(text: &str) -> String {
+    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    let id = value["request_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    text.replace(id, "REQUEST_ID")
+}
+
+async fn check(verb: Verb) {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let (home, ledger, _rpc, args) = provisioned(verb).await;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let run = home.run(
         &argv,
@@ -214,6 +234,21 @@ async fn check(verb: Verb) {
     assert_eq!(ledger.sends(), 1, "the transaction is sent once");
     let actual = normalize(&run.stdout);
     assert_eq!(actual, verb.expected(), "{actual}");
+}
+
+/// A sent transaction whose table line cannot be written exits `1` and names
+/// the output failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sent_transaction_without_a_written_line_exits_one() {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    for verb in [Verb::Pay, Verb::Create] {
+        let (home, ledger, _rpc, mut args) = provisioned(verb).await;
+        let format = args.iter_mut().find(|arg| *arg == "json").unwrap();
+        *format = "table".to_owned();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_output_failure(home.command(&argv).env(SIGNER_ENV, signer.secret()));
+        assert_eq!(ledger.sends(), 1, "the transaction is sent once");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -312,12 +347,13 @@ fn with_home_store<T>(home: &IsolatedHome, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn cover_native_history(home: &IsolatedHome) {
+/// Marks the native coverage of the profile long enough before `now_ms`, the
+/// instant of the child and of the ledger.
+fn cover_native_history(home: &IsolatedHome, now_ms: u64) {
     with_home_store(home, || {
         let profile = home.load_profile(PROFILE);
-        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(
-            now - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
+            now_ms - NATIVE_OBSERVATION_COVERAGE_BACKDATE_MS,
         );
         PersistedWindowStore::for_profile(PROFILE)
             .record_and_persist(&profile, &[])
@@ -330,11 +366,24 @@ fn assert_refusal_wrote_nothing(
     ledger: &ClassicLedger,
     window_path: &std::path::Path,
     window_before: Option<&[u8]>,
+    marked: bool,
 ) {
     assert_eq!(home.sign_requests(), 0);
     assert_eq!(ledger.sends(), 0);
     assert!(home.audit_rows(PROFILE, "value_action_pending").is_empty());
-    assert_eq!(std::fs::read(window_path).ok().as_deref(), window_before);
+    let window = std::fs::read(window_path).ok();
+    if marked {
+        assert_eq!(window_before, None);
+        let mut body = body_without_coverage(&window.unwrap());
+        body["chain_scope"].take();
+        assert_eq!(
+            body,
+            serde_json::json!({"chain_scope": null, "entries": []}),
+            "the first refusal writes the coverage marker and nothing else"
+        );
+    } else {
+        assert_eq!(window.as_deref(), window_before);
+    }
     with_home_store(home, || {
         let approval_path = default_approval_dir()
             .unwrap()
@@ -362,14 +411,41 @@ fn assert_refusal_wrote_nothing(
     });
 }
 
+/// `text`, whose message ends with the advice of a refusal that `marked` the
+/// window.
+fn with_retry_hint(text: &str, marked: bool) -> String {
+    if marked {
+        text.replace(
+            "of the account balance",
+            "of the account balance; repeat the operation after about 310 seconds",
+        )
+    } else {
+        text.to_owned()
+    }
+}
+
+/// How far the fixed authorization clock of the unread case is behind the host.
+/// A child that ignores the variable then names another wait. The lag is well
+/// below the age at which a balance reading becomes stale.
+const AUTHORIZATION_CLOCK_LAG_SECS: u64 = 20;
+
 async fn check_refusal(refusal: PayRefusal) {
+    let marked = matches!(refusal, PayRefusal::AccountUnread);
+    // The authorization clock of the child and the close time of the ledger are
+    // one instant.
+    let close_secs = if marked {
+        now_unix() - AUTHORIZATION_CLOCK_LAG_SECS
+    } else {
+        now_unix()
+    };
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
     let ledger = ClassicLedger::new(
         &[signer.public(), DESTINATION, issuer.public()],
         &[claimable_entry(signer.public())],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let document = v2_policy_document(
@@ -389,7 +465,7 @@ async fn check_refusal(refusal: PayRefusal) {
         &document,
     );
     if refusal.covers_native_history() {
-        cover_native_history(&home);
+        cover_native_history(&home, close_secs * 1_000);
     }
     let (window_path, window_before) = with_home_store(&home, || {
         let path = default_policy_window_state_path_for(PROFILE);
@@ -399,18 +475,31 @@ async fn check_refusal(refusal: PayRefusal) {
     let mut args = Verb::Pay.args(signer.public(), issuer.public());
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stale_now = (stellar_agent_core::timefmt::now_unix_ms().unwrap()
-        + STALE_OBSERVATION_AGE_LEAD_MS)
-        .to_string();
-    let mut envs = vec![(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")];
+    let now_ms = (close_secs * 1_000).to_string();
+    let stale_now = (close_secs * 1_000 + STALE_OBSERVATION_AGE_MS).to_string();
+    let mut envs = vec![
+        (SIGNER_ENV, signer.secret()),
+        (COUNT_SIGNS_ENV, "1"),
+        (AUTHORIZATION_NOW_ENV, now_ms.as_str()),
+    ];
     if refusal.stale_observation() {
-        envs.push(("STELLAR_AGENT_TEST_POLICY_NOW_MS", stale_now.as_str()));
+        envs.push((POLICY_NOW_ENV, stale_now.as_str()));
     }
     let run = home.run(&argv, &envs);
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
-    assert_eq!(actual, refusal.expected(), "{actual}");
-    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    assert_eq!(
+        actual,
+        with_retry_hint(refusal.expected(), marked),
+        "{actual}"
+    );
+    assert_refusal_wrote_nothing(
+        &home,
+        &ledger,
+        &window_path,
+        window_before.as_deref(),
+        marked,
+    );
     if matches!(&refusal, PayRefusal::UnlistedBudgetExceeded) {
         // A denied payment issued no approval nonce. Confirmation cannot
         // create authority for it, and retrying still applies the budget.
@@ -432,47 +521,53 @@ async fn check_refusal(refusal: PayRefusal) {
         let retried = home.run(&argv, &envs);
         assert_eq!(retried.code, 1, "{}", retried.stdout);
         assert_eq!(normalize(&retried.stdout), refusal.expected());
-        assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+        assert_refusal_wrote_nothing(
+            &home,
+            &ledger,
+            &window_path,
+            window_before.as_deref(),
+            false,
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_total_budget_exhausted_wire_text() {
     check_refusal(PayRefusal::TotalBudgetExhausted).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_unlisted_budget_exceeded_wire_text() {
     check_refusal(PayRefusal::UnlistedBudgetExceeded).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_memo_binding_mismatch_wire_text() {
     check_refusal(PayRefusal::MemoBindingMismatch).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_floor_refused_wire_text() {
     check_refusal(PayRefusal::AccountFloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_unread_wire_text() {
     check_refusal(PayRefusal::AccountUnread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_stale_wire_text() {
     check_refusal(PayRefusal::AccountStale).await;
@@ -645,13 +740,16 @@ fn stage_claim_envelope(rpc_uri: &str, signer: &Keypair, owner: &Keypair, signed
 }
 
 async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
+    // The clock of the child and the close time of the ledger are one instant.
+    let close_secs = now_unix();
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
     let ledger = ClassicLedger::new(
         &[signer.public(), DESTINATION, issuer.public()],
         &[claimable_entry(signer.public())],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let criteria = match kind {
@@ -677,7 +775,7 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
         &document,
     );
     if matches!(kind, FloorKind::FloorRefused) {
-        cover_native_history(&home);
+        cover_native_history(&home, close_secs * 1_000);
     }
     let (window_path, window_before) = with_home_store(&home, || {
         let path = default_policy_window_state_path_for(PROFILE);
@@ -766,120 +864,159 @@ async fn check_route_floor(route: FloorRoute, kind: FloorKind) {
         FloorRoute::Trustline => Verb::Trustline.args(signer.public(), issuer.public()),
         FloorRoute::Create => Verb::Create.args(signer.public(), issuer.public()),
     };
+    if matches!(route, FloorRoute::PayBuildOnly | FloorRoute::ClaimBuildOnly) {
+        // A halted profile still builds, so the build reaches its floor read.
+        halt::write_halt(home.path(), PROFILE, &halt::HaltMarker::now(None).unwrap()).unwrap();
+    }
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let run = home.run(
         &argv,
-        &[(SIGNER_ENV, signer.secret()), (COUNT_SIGNS_ENV, "1")],
+        &[
+            (SIGNER_ENV, signer.secret()),
+            (COUNT_SIGNS_ENV, "1"),
+            (AUTHORIZATION_NOW_ENV, &(close_secs * 1_000).to_string()),
+        ],
     );
     assert_eq!(run.code, 1, "{} stderr={}", run.stdout, run.stderr);
     let actual = normalize(&run.stdout);
-    assert_eq!(actual, route.expected(kind), "{actual}");
-    assert_refusal_wrote_nothing(&home, &ledger, &window_path, window_before.as_deref());
+    let marked = matches!(kind, FloorKind::Unread)
+        && matches!(
+            route,
+            FloorRoute::Claim | FloorRoute::Trustline | FloorRoute::Create
+        );
+    assert_eq!(
+        actual,
+        with_retry_hint(route.expected(kind), marked),
+        "{actual}"
+    );
+    assert_refusal_wrote_nothing(
+        &home,
+        &ledger,
+        &window_path,
+        window_before.as_deref(),
+        marked,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_sign_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PaySignOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_submit_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PaySubmitOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_sign_only_account_unread_wire_text() {
     check_route_floor(FloorRoute::PaySignOnly, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Claim, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_account_unread_wire_text() {
     check_route_floor(FloorRoute::Claim, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_sign_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_submit_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimSubmitOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_sign_only_account_unread_wire_text() {
     check_route_floor(FloorRoute::ClaimSignOnly, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn trustline_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Trustline, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn trustline_account_unread_wire_text() {
     check_route_floor(FloorRoute::Trustline, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn create_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::Create, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn create_account_unread_wire_text() {
     check_route_floor(FloorRoute::Create, FloorKind::Unread).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_build_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::PayBuildOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
+#[serial]
+async fn pay_build_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::PayBuildOnly, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(clock)]
+#[serial]
+async fn claim_build_only_account_unread_wire_text() {
+    check_route_floor(FloorRoute::ClaimBuildOnly, FloorKind::Unread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn claim_build_only_account_floor_refused_wire_text() {
     check_route_floor(FloorRoute::ClaimBuildOnly, FloorKind::FloorRefused).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
+    // The clock of the child and the close time of the ledger are one instant.
+    let close_secs = now_unix();
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
@@ -896,7 +1033,8 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
                 trustline_entry_xdr(signer.public(), "USD", issuer.public(), 0),
             ),
         ],
-    );
+    )
+    .closed_at(close_secs);
     let rpc = ledger.serve().await;
     let home = IsolatedHome::new();
     let document = v2_policy_document(
@@ -915,7 +1053,7 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
         &owner,
         &document,
     );
-    cover_native_history(&home);
+    cover_native_history(&home, close_secs * 1_000);
     let asset = format!("USD:{}", issuer.public());
     let run = home.run(
         &[
@@ -929,7 +1067,10 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
             "--profile",
             PROFILE,
         ],
-        &[(COUNT_SIGNS_ENV, "1")],
+        &[
+            (COUNT_SIGNS_ENV, "1"),
+            (AUTHORIZATION_NOW_ENV, &(close_secs * 1_000).to_string()),
+        ],
     );
     assert_eq!(run.code, 0, "{} stderr={}", run.stdout, run.stderr);
     assert_eq!(home.sign_requests(), 1);
@@ -937,7 +1078,7 @@ async fn trustline_held_under_floor_and_reserve_passes_wire_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn sign_observer_panics_when_counter_path_is_directory() {
     let signer = Keypair::from_seed(SIGNER_SEED);

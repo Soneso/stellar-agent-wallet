@@ -1,4 +1,4 @@
-//! Signer-set manager — atomic add/remove/set-threshold for OZ context rules.
+//! Signer-set manager: atomic add/remove/set-threshold for OZ context rules.
 //!
 //! Implements `SignersManager`, the off-chain orchestrator for atomic
 //! signer-threshold updates against OpenZeppelin `stellar-accounts` v0.7.2
@@ -16,8 +16,8 @@
 //!    version before every signer mutation.
 //! 4. **Refusal path**: signer mutations that would cross the threshold-vs-count
 //!    invariant are refused with [`crate::SaError::ThresholdUnreachable`] carrying
-//!    a `safe_ordering_hint` guiding the safe two-command sequence (atomic bundle
-//!    dropped; CAP-46 prohibits two `InvokeHostFunctionOp` per Soroban transaction).
+//!    a `safe_ordering_hint` guiding the safe two-command sequence (CAP-46 prohibits
+//!    two `InvokeHostFunctionOp` operations per Soroban transaction).
 //! 5. **Recorded confirmed state**: after a signer mutation confirms, both
 //!    endpoints are read again at or past the confirmation ledger, the
 //!    resulting set must be exactly the intended change, and it is recorded as
@@ -102,7 +102,7 @@ use stellar_agent_core::audit_log::health::{AuditWriterHealth, AuditWriterHealth
 use stellar_agent_core::audit_log::reader::PinnedHashesRecord;
 use stellar_agent_core::audit_log::schema::{ContractKind, PinsUpdateReason, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::{
-    BaselineReason, ObservedSignerSet, SignerEntryV2, SignerIdentityV2, SignerPubkey,
+    BaselineReason, ObservedSignerSet, RuleAccount, SignerEntryV2, SignerIdentityV2, SignerPubkey,
     SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload, ThresholdObservation, account_digest,
     compute_signer_set_digest, compute_signer_set_digest_v2,
 };
@@ -113,16 +113,16 @@ use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_network::simulated_resources::decode_simulation_results;
+use stellar_agent_network::{StellarRpcClient, fetch_account, quote_server_text};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::LedgerKey;
 use stellar_xdr::{
-    ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
-    Operation, OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec,
-    Uint256, VecM,
+    ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Operation,
+    OperationBody, PublicKey, ScAddress, ScBytes, ScMap, ScSymbol, ScVal, ScVec, Uint256, VecM,
 };
 use tracing::{debug, info, warn};
 
@@ -153,16 +153,16 @@ pub const SPENDING_LIMIT_POSITIVE_REASON: &str =
 /// and per-signer weight map.
 ///
 /// The `signer_weights` map is decoded generically as `(key ScVal, weight)`
-/// pairs — byte-equality against a target signer's canonical key (built via
-/// [`build_delegated_signer_scval`] / [`build_external_signer_scval`]),
-/// never a semantic `Signer` decode.
+/// pairs (byte-equality against a target signer's canonical key built via
+/// [`build_delegated_signer_scval`] / [`build_external_signer_scval`],
+/// never a semantic `Signer` decode).
 pub struct WeightedThresholdView {
     /// Current on-chain threshold.
     pub threshold: u32,
     /// Per-signer weight map, decoded generically as `(key ScVal, weight)`
     /// pairs. Look up a specific signer's weight via [`Self::weight_of`]
     /// using a canonical key built via [`build_delegated_signer_scval`] /
-    /// [`build_external_signer_scval`] — never decode the key semantically.
+    /// [`build_external_signer_scval`]; never decode the key semantically.
     pub signer_weights: Vec<(ScVal, u32)>,
 }
 
@@ -311,7 +311,7 @@ impl RuleLockGuard {
     }
 
     /// The smart account whose rule is locked, as its C-strkey.
-    pub(crate) fn smart_account_strkey(&self) -> &str {
+    fn smart_account_strkey(&self) -> &str {
         &self.key.2
     }
 
@@ -439,7 +439,7 @@ impl<'a> BorrowedRuleLocks<'a> {
 /// of the borrows the submission captures. The type records that `'env`
 /// outlives `'l`, so a submission closure that borrows its caller's data can
 /// return a future tied to the context.
-pub(crate) struct LockedSubmission<'l, 'env> {
+pub(super) struct LockedSubmission<'l, 'env> {
     rule_locks: &'l BorrowedRuleLocks<'l>,
     _env: std::marker::PhantomData<&'l &'env ()>,
 }
@@ -454,13 +454,13 @@ impl<'l> LockedSubmission<'l, '_> {
     }
 
     /// The held-lock context to pass to the submission.
-    pub(crate) fn rule_locks(&self) -> &'l BorrowedRuleLocks<'l> {
+    pub(super) fn rule_locks(&self) -> &'l BorrowedRuleLocks<'l> {
         self.rule_locks
     }
 }
 
 /// The submission a policy entry runs under its locks.
-pub(crate) type LockedSubmitFuture<'l> = std::pin::Pin<
+type LockedSubmitFuture<'l> = std::pin::Pin<
     Box<dyn Future<Output = Result<crate::submit::SubmitInvokeResult, SaError>> + Send + 'l>,
 >;
 
@@ -577,14 +577,14 @@ impl SignersManagerConfig {
     ///
     /// # Arguments
     ///
-    /// - `primary_rpc_url` — primary Soroban RPC endpoint.
-    /// - `secondary_rpc_url` — secondary Soroban RPC endpoint for two-RPC consultation.
-    /// - `audit_writer` — shared audit-log writer handle.
-    /// - `audit_log_path` — filesystem path of the audit log (mutex-registry key).
-    /// - `network_passphrase` — Stellar network passphrase.
-    /// - `profile_name` — non-sensitive profile display label.
-    /// - `timeout` — submission polling timeout.
-    /// - `chain_id` — CAIP-2 chain identifier.
+    /// - `primary_rpc_url`: primary Soroban RPC endpoint.
+    /// - `secondary_rpc_url`: secondary Soroban RPC endpoint for two-RPC consultation.
+    /// - `audit_writer`: shared audit-log writer handle.
+    /// - `audit_log_path`: filesystem path of the audit log (mutex-registry key).
+    /// - `network_passphrase`: Stellar network passphrase.
+    /// - `profile_name`: non-sensitive profile display label.
+    /// - `timeout`: submission polling timeout.
+    /// - `chain_id`: CAIP-2 chain identifier.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -695,6 +695,9 @@ impl std::fmt::Debug for SignersManager {
 impl SignersManager {
     /// Constructs a new `SignersManager`.
     ///
+    /// The caller passes two independent endpoints, which this constructor does
+    /// not verify.
+    ///
     /// # Errors
     ///
     /// Returns [`SaError::AuthEntryConstructionFailed`] (stage `"auth_payload"`)
@@ -728,24 +731,14 @@ impl SignersManager {
     }
 
     /// Returns a reference to the primary RPC client.
-    ///
-    /// `pub(crate)` — used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
-    pub(crate) fn primary_rpc_client(&self) -> &StellarRpcClient {
+    pub(super) fn primary_rpc_client(&self) -> &StellarRpcClient {
         &self.primary_rpc_client
     }
 
     /// Returns a reference to the secondary RPC client.
-    ///
-    /// `pub(crate)` — used by `managers::verifiers::pin_referenced_contracts`
-    /// to forward the manager's two-RPC clients into
-    /// `detect_contract_mutability` and `identify_policy_wasm_hash`.
-    /// Not part of the public `SignersManager` API surface.
     #[must_use]
-    pub(crate) fn secondary_rpc_client(&self) -> &StellarRpcClient {
+    pub(super) fn secondary_rpc_client(&self) -> &StellarRpcClient {
         &self.secondary_rpc_client
     }
 
@@ -762,20 +755,16 @@ impl SignersManager {
     ///
     /// [`SaError::MainnetWriteForbidden`] for a mainnet passphrase or a
     /// mainnet-pattern primary endpoint.
-    pub(crate) fn refuse_mainnet_write(&self) -> Result<(), SaError> {
+    pub(super) fn refuse_mainnet_write(&self) -> Result<(), SaError> {
         refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)
     }
 
     /// Returns a clone of the shared `Arc<Mutex<AuditWriter>>`.
     ///
-    /// `pub(crate)` — used by `CredentialsManager::sign_with_passkey_rule`
-    /// to obtain the shared audit writer so that both the `PasskeyAssertion`
-    /// outer row and the inner `SaSignerSetDiverged` row land through the same
-    /// writer instance.  This eliminates the `FileLocked` panic that occurred
-    /// when credentials tried to open a second `AuditWriter` against the same
-    /// exclusive-lock path.
+    /// The shared writer keeps audit rows on the same handle to the exclusively
+    /// locked audit-log path.
     #[must_use]
-    pub(crate) fn audit_writer(&self) -> Arc<Mutex<AuditWriter>> {
+    pub(super) fn audit_writer(&self) -> Arc<Mutex<AuditWriter>> {
         Arc::clone(&self.audit_writer)
     }
 
@@ -787,8 +776,8 @@ impl SignersManager {
     /// `false` to `true` on first poison-detection and never resets.
     /// `Ordering::Relaxed` is appropriate because (1) the underlying
     /// `Mutex::lock()` result already carries its own synchronisation; (2) no
-    /// other state is published via this flag — it is a pure observability
-    /// signal; (3) the swap-and-warn idiom in `mark_audit_writer_degraded` uses
+    /// other state is published via this flag (it is a pure observability
+    /// signal); (3) the swap-and-warn idiom in `mark_audit_writer_degraded` uses
     /// the prior-value return of `swap` to make the warning one-shot independent
     /// of memory ordering.  See [`AuditWriterHealth`] module-level rustdoc for
     /// the full ordering rationale.
@@ -802,21 +791,15 @@ impl SignersManager {
     /// Delegates to [`AuditWriterHealth::mark_degraded`]; write-once monotone
     /// latch semantics and warning emission are handled there.  The ordering
     /// rationale is documented in [`AuditWriterHealth`].
-    pub(crate) fn mark_audit_writer_degraded(&self) {
+    pub(super) fn mark_audit_writer_degraded(&self) {
         self.health.mark_degraded();
     }
 
     /// Returns a cheap-clone handle to the shared health state.
     ///
-    /// Handles are distributed to free-standing helpers in `rules.rs` and
-    /// `verifiers.rs` that do not have access to the full `SignersManager`
-    /// but need to mark the session degraded on mutex-poison events.
-    ///
-    /// Cloning is `O(1)` — only the `Arc` reference count is incremented.
-    ///
-    /// `pub(crate)` — only `managers::*` helpers consume this.
+    /// Cloning is `O(1)` (only the `Arc` reference count is incremented).
     #[must_use]
-    pub(crate) fn health_handle(&self) -> AuditWriterHealthHandle {
+    pub(super) fn health_handle(&self) -> AuditWriterHealthHandle {
         self.health.handle()
     }
 
@@ -824,9 +807,9 @@ impl SignersManager {
     /// each signing rule.
     ///
     /// The returned proof is bound to this manager's network, the account and
-    /// the complete rule set. Rule `0` and a rule without a pin record pass
-    /// unchecked: neither has a pin to compare the live verifier with, so
-    /// neither is status-checked.
+    /// the complete rule set. Rule `0` passes unread, and a rule without a pin
+    /// record passes once both endpoints agree on it: neither has a pin to
+    /// compare the live verifier with, so neither is status-checked.
     ///
     /// # Errors
     ///
@@ -842,33 +825,39 @@ impl SignersManager {
             smart_account,
             rule_ids,
             request_id,
-            crate::managers::auth_entry::PreSubmitBudget {
-                deadline: tokio::time::Instant::now() + self.timeout,
-                total: self.timeout,
-            },
+            self.lock_budget(),
         )
         .await
     }
 
     pub(crate) fn signing_network_id(&self) -> [u8; 32] {
-        use sha2::Digest as _;
-        sha2::Sha256::digest(self.network_passphrase.as_bytes()).into()
+        Sha256::digest(self.network_passphrase.as_bytes()).into()
     }
 
     /// Returns the CAIP-2 chain identifier for drift audit entries.
     #[must_use]
-    pub(crate) fn chain_id(&self) -> &str {
+    pub(super) fn chain_id(&self) -> &str {
         &self.chain_id
+    }
+
+    /// The account and network that the pin rows of `smart_account_strkey`,
+    /// a full C-strkey, are written for and matched on.
+    pub(crate) fn rule_account(&self, smart_account_strkey: &str) -> RuleAccount {
+        RuleAccount::new(
+            &self.network_passphrase,
+            &self.chain_id,
+            smart_account_strkey,
+        )
     }
 
     /// Returns the Stellar network passphrase.
     ///
-    /// `pub(crate)` — used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only` for `get_context_rules_count` /
     /// `get_context_rule` read-only simulation calls.
     #[must_use]
-    pub(crate) fn network_passphrase_ref(&self) -> String {
-        self.network_passphrase.clone()
+    pub(super) fn network_passphrase(&self) -> &str {
+        &self.network_passphrase
     }
 
     /// Returns the audit log this manager writes and keys its rule locks by.
@@ -879,34 +868,11 @@ impl SignersManager {
 
     /// Returns the configured submission timeout.
     ///
-    /// `pub(crate)` — used by [`crate::managers::migration::MigrationPlanner`] to
+    /// Used by [`crate::managers::migration::MigrationPlanner`] to
     /// pass to `simulate_read_only`.
     #[must_use]
-    pub(crate) fn timeout_ref(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         self.timeout
-    }
-
-    /// Returns the chain ID string.
-    ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`]
-    /// to configure the rule manager it lists the account's rules through.
-    #[must_use]
-    pub(crate) fn chain_id_ref(&self) -> &str {
-        &self.chain_id
-    }
-
-    /// Returns the shared `Arc<Mutex<AuditWriter>>` for the migration
-    /// planner.
-    ///
-    /// `pub(crate)`: used by [`crate::managers::migration::MigrationPlanner`]
-    /// to give the rule manager it lists the account's rules through this
-    /// manager's audit writer. Mirrors the `audit_writer()` accessor used by
-    /// `CredentialsManager`.
-    #[must_use]
-    pub(crate) fn audit_writer_arc_migration(
-        &self,
-    ) -> std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::writer::AuditWriter>> {
-        Arc::clone(&self.audit_writer)
     }
 
     // ── migrate_signer_pair ───────────────────────────────────────────────────
@@ -955,9 +921,8 @@ impl SignersManager {
     /// A completed pair writes `[SaSignerRemovedV2, SaContextRulePinsUpdatedV2,
     /// SaSignerAddedV2, SaVerifierMigrated]`; the pins row is written only
     /// for a rule with a pin record that does not already name the
-    /// destination alone. The pins row and `SaVerifierMigrated` are logged
-    /// and skipped when the audit log refuses them; the two state rows are
-    /// required.
+    /// destination alone. `SaVerifierMigrated` is logged and skipped when the
+    /// audit log refuses it; the two state rows and the pins row are required.
     ///
     /// # Pin record
     ///
@@ -967,7 +932,8 @@ impl SignersManager {
     /// required it in the allowlist and refused a mutable one, which
     /// includes every external reference. It runs as soon as the removal
     /// was sent and before the add, so a pair that stops after the send
-    /// leaves a record that already names the destination. A rule without a
+    /// leaves a record that already names the destination, unless the write
+    /// failed. A rule without a
     /// pin record stays unpinned, and a record that already names the
     /// destination alone, compared in all 32 bytes, is not rewritten.
     ///
@@ -976,12 +942,13 @@ impl SignersManager {
     /// A failure after the removal was sent returns the add that completes
     /// the pair as [`PendingAddStep`] data. That is the case when the
     /// removal confirmed and a later step before the add's confirmation
-    /// failed, and when the removal's outcome is unknown
+    /// failed, a refused pins row included, and when the removal's outcome is
+    /// unknown
     /// ([`SaError::SubmissionUnresolved`], `remove_confirmed: false`). An
     /// add whose outcome is unknown sets `add_tx_hash`. Once the add
     /// confirmed, a failure to validate or record its state returns no
-    /// pending add: the add is on chain, and
-    /// `signers refresh --accept-divergence` records the chain state. A
+    /// pending add: the add is on chain, and `signers refresh` records the
+    /// chain state (see [`crate::error::signer_refresh_review`]). A
     /// failure before the removal was sent returns no pending add and
     /// leaves the rule unchanged.
     ///
@@ -994,7 +961,7 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// Raised by the entry and returned unchanged:
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::SignerSetMissingBaseline`] /
     ///   [`SaError::SignerSetBaselineLegacy`]: the rule has no state row, or
@@ -1007,6 +974,10 @@ impl SignersManager {
     ///   [`SaError::ThresholdUnreachable`]: the removal's preconditions.
     /// - [`SaError::BaselineWriteFailed`]: a confirmed step's state was not
     ///   observed (stage `observe`) or not recorded (stage `write`).
+    /// - [`SaError::PinRecordWriteFailed`] with the removal's hash: the
+    ///   removal confirmed and was recorded, and the pin record was not
+    ///   repointed. The add is not sent, since it would append a second pin
+    ///   to the previous record.
     /// - [`SaError::AuditLog`] / [`SaError::NetworkRpcDivergence`]: a
     ///   comparison met an audit-log integrity error or endpoints that
     ///   disagree.
@@ -1022,7 +993,7 @@ impl SignersManager {
         reason = "the rule and the signer, the destination and both hash labels, both steps' \
                   arguments, the signer and its source account, and the correlation id"
     )]
-    pub(crate) async fn migrate_signer_pair(
+    pub(super) async fn migrate_signer_pair(
         &self,
         smart_account: &ScAddress,
         rule_id: u32,
@@ -1074,7 +1045,7 @@ impl SignersManager {
         )
         .map_err(|detail| {
             without_pending_add(SaError::VerifierMigrationFailed {
-                phase: crate::error::MIGRATION_PHASES[2], // "plan_build"
+                phase: crate::error::MIGRATION_PHASE_PLAN_BUILD,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.as_str(),
                 ),
@@ -1084,15 +1055,13 @@ impl SignersManager {
         })?;
         check_remove_preconditions(&compared[0], signer_id, &smart_account_redacted, request_id)
             .map_err(without_pending_add)?;
+        let account = self.rule_account(&smart_account_strkey);
         // A record of eight-byte prefixes refuses before the removal is sent:
         // the repoint after the send would otherwise replace a record whose
         // pins never authenticated the code they name.
         if let Err(error @ SaError::WasmPinIncomplete { .. }) =
             crate::managers::verifiers::read_pinned_hashes_for_rule(
-                self,
-                rule_id,
-                &smart_account_redacted,
-                request_id,
+                self, rule_id, &account, request_id,
             )
         {
             return Err(without_pending_add(error));
@@ -1117,7 +1086,6 @@ impl SignersManager {
                 "remove_signer",
                 remove_args,
                 signer,
-                source_pubkey_strkey,
                 &smart_account_redacted,
                 request_id,
                 &borrowed(&guards, &compared),
@@ -1127,19 +1095,17 @@ impl SignersManager {
         let removed = match removal {
             Ok(removed) => removed,
             Err(error) => {
-                let pending_add = match &error {
+                let pending_add = match error.inner() {
                     // The removal was sent and may land: the record names the
                     // destination before the pair stops.
                     SaError::SubmissionUnresolved {
                         tx_hash: Some(tx_hash),
                         ..
                     } => {
-                        self.repoint_migrated_pins(
-                            rule_id,
-                            &smart_account_redacted,
-                            to_hash,
-                            request_id,
-                        );
+                        // The unknown outcome stays the pair's error; a
+                        // refused repoint is a warning in the log.
+                        let _ = self
+                            .repoint_migrated_pins(rule_id, &account, to_hash, None, request_id);
                         Some(pending(tx_hash, false))
                     }
                     _ => None,
@@ -1148,9 +1114,15 @@ impl SignersManager {
             }
         };
         let pending_add = pending(&removed.tx_hash, true);
-        let stopped = |error: SaError| PairFailure {
-            error,
-            pending_add: Some(pending_add.clone()),
+        let stopped = |error: SaError| {
+            let add_tx_hash = match error.inner() {
+                SaError::SubmissionUnresolved { tx_hash, .. } => tx_hash.clone(),
+                _ => None,
+            };
+            PairFailure {
+                error: removed.confirmed_error(error),
+                pending_add: Some(pending_add.clone().with_add_tx_hash(add_tx_hash)),
+            }
         };
 
         let recorded = self
@@ -1168,8 +1140,12 @@ impl SignersManager {
             .await;
         // The removal is on chain: the record names the destination whatever
         // its recording returned.
-        self.repoint_migrated_pins(rule_id, &smart_account_redacted, to_hash, request_id);
+        let repointed =
+            self.repoint_migrated_pins(rule_id, &account, to_hash, Some(&removed), request_id);
         recorded.map_err(stopped)?;
+        // A record that can still pin the source stops the pair: the add
+        // would append the destination as a second pin.
+        repointed.map_err(stopped)?;
 
         // The add's comparison, against the removal's state row.
         let compared_add = [self
@@ -1189,23 +1165,13 @@ impl SignersManager {
                 "add_signer",
                 add_args,
                 signer,
-                source_pubkey_strkey,
                 &smart_account_redacted,
                 request_id,
                 &borrowed(&guards, &compared_add),
                 Some(ExpectedReturn::U32),
             )
             .await
-            .map_err(|error| {
-                let add_tx_hash = match &error {
-                    SaError::SubmissionUnresolved { tx_hash, .. } => tx_hash.clone(),
-                    _ => None,
-                };
-                PairFailure {
-                    error,
-                    pending_add: Some(pending_add.clone().with_add_tx_hash(add_tx_hash)),
-                }
-            })?;
+            .map_err(stopped)?;
 
         // The add confirmed: a failure from here on returns no pending add,
         // since the add is on chain and the refresh records the chain state.
@@ -1226,7 +1192,7 @@ impl SignersManager {
         self.write_confirmed_state_row(
             rule_id,
             &smart_account_redacted,
-            &mutation.tx_hash,
+            &mutation.submitted,
             request_id,
             |_| {
                 AuditEntry::new_sa_signer_added_v2(
@@ -1248,13 +1214,13 @@ impl SignersManager {
             &smart_account_redacted,
             from_hash,
             to_hash,
-            &mutation.tx_hash,
+            &mutation.submitted.tx_hash,
             request_id,
         );
 
         Ok(MigratedPair {
             remove_tx_hash: removed.tx_hash,
-            add_tx_hash: mutation.tx_hash,
+            add_tx_hash: mutation.submitted.tx_hash,
             new_signer_id,
         })
     }
@@ -1301,49 +1267,44 @@ impl SignersManager {
             smart_account_redacted,
             without_signer(before, signer_id),
             observation,
-            &removed.tx_hash,
+            removed,
             request_id,
         )?;
         let account = account_digest(&self.network_passphrase, smart_account_strkey);
-        self.write_confirmed_state_row(
-            rule_id,
-            smart_account_redacted,
-            &removed.tx_hash,
-            request_id,
-            |_| {
-                AuditEntry::new_sa_signer_removed_v2(
-                    rule_id,
-                    signer_id,
-                    &resulting,
-                    account,
-                    RedactedStrkey::from_already_redacted(smart_account_redacted),
-                    self.chain_id.as_str(),
-                    request_id,
-                )
-            },
-        )
+        self.write_confirmed_state_row(rule_id, smart_account_redacted, removed, request_id, |_| {
+            AuditEntry::new_sa_signer_removed_v2(
+                rule_id,
+                signer_id,
+                &resulting,
+                account,
+                RedactedStrkey::from_already_redacted(smart_account_redacted),
+                self.chain_id.as_str(),
+                request_id,
+            )
+        })
     }
 
     /// Repoints the pin record of rule `rule_id` to the destination verifier
     /// of a migration pair; see "Pin record" on
     /// [`Self::migrate_signer_pair`].
     ///
-    /// Every caller holds the rule's lock. The pair's removal was sent, so a
-    /// record that cannot be read or written is logged and the rule keeps
-    /// its previous record, which the drift check compares against the live
-    /// verifier set.
+    /// Every caller holds the rule's lock. The pair's removal was sent;
+    /// `submitted` is its confirmation, `None` while its outcome is unknown.
+    ///
+    /// # Errors
+    ///
+    /// [`SaError::PinRecordWriteFailed`], logged here, when the record cannot
+    /// be read or its write fails. `rules verify-pins` shows the record then.
     fn repoint_migrated_pins(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         to_hash: WasmHashPin,
+        submitted: Option<&crate::submit::SubmitInvokeResult>,
         request_id: &str,
-    ) {
+    ) -> Result<(), SaError> {
         match crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         ) {
             Ok(Some(record)) => {
                 if record.pinned_verifier_hashes == [to_hash]
@@ -1355,31 +1316,44 @@ impl SignersManager {
                         "migrate_signer_pair: the pin record already names the destination; \
                          no pin update is written"
                     );
-                    return;
+                    return Ok(());
                 }
                 let mut update = PlannedPinUpdate::unchanged(record);
                 update.record.pinned_verifier_hashes = vec![to_hash];
                 update.record.pinned_verifier_executable_refs = Vec::new();
                 self.write_pin_rows(
                     rule_id,
-                    smart_account_redacted,
+                    account,
                     Some(update),
                     PinsUpdateReason::VerifierMigrated,
+                    submitted,
                     request_id,
-                );
+                )
             }
-            Ok(None) => debug!(
-                rule_id,
-                request_id,
-                "migrate_signer_pair: the rule has no pin record; no pin update is written"
-            ),
-            Err(e) => warn!(
-                rule_id,
-                error = %e,
-                request_id,
-                "migrate_signer_pair: the pin record is unreadable after the removal was sent; \
-                 SaContextRulePinsUpdatedV2 row not written"
-            ),
+            Ok(None) => {
+                debug!(
+                    rule_id,
+                    request_id,
+                    "migrate_signer_pair: the rule has no pin record; no pin update is written"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                warn!(
+                    rule_id,
+                    error = %e,
+                    request_id,
+                    "migrate_signer_pair: the pin record is unreadable after the removal was \
+                     sent; SaContextRulePinsUpdatedV2 row not written"
+                );
+                Err(pin_record_write_failed(
+                    rule_id,
+                    account.smart_account_redacted(),
+                    submitted,
+                    baseline_observe_reason(&e),
+                    request_id,
+                ))
+            }
         }
     }
 
@@ -1449,6 +1423,8 @@ impl SignersManager {
     ///   rule's pin record.
     /// - [`SaError::PinnedPolicyAbsent`]: the rule's pin record holds policy
     ///   pins while the rule has no policy on chain.
+    /// - [`SaError::PolicyPinMissing`]: the rule holds a policy on chain while
+    ///   its pin record pins none.
     /// - [`SaError::PinCheckUnavailable`]: the drift check could not run,
     ///   including an audit-log integrity error or an endpoint divergence it
     ///   met.
@@ -1481,7 +1457,6 @@ impl SignersManager {
         entrypoint: &'static str,
         invoke_args: Vec<ScVal>,
         signer: &(dyn Signer + Send + Sync),
-        source_pubkey_strkey: &str,
         smart_account_redacted: &str,
         request_id: &str,
         rule_locks: &BorrowedRuleLocks<'_>,
@@ -1490,14 +1465,11 @@ impl SignersManager {
         let auth_rule_ids = vec![ContextRuleId::from(rule_id)];
 
         self.submit_signed_invoke(
-            smart_account.clone(),
-            &smart_account,
+            smart_account,
             entrypoint,
             invoke_args,
             &auth_rule_ids,
             signer,
-            source_pubkey_strkey,
-            entrypoint,
             // Migration steps operate on an existing rule_id but are part of
             // the verifier-diversification path, not the session-key expiry
             // path. The expiry check is not wired here: migration must be
@@ -1508,7 +1480,7 @@ impl SignersManager {
             // The verifier check of the migrating rule is skipped; its policy
             // check runs. See `PinCheck::migrating_rule`.
             Some(crate::submit::MigratingRule::new(rule_id)),
-            Some(rule_locks),
+            rule_locks,
             expected_return,
         )
         .await
@@ -1527,7 +1499,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         request_id: &str,
     ) -> SaError {
-        use crate::error::MIGRATION_PHASES;
+        use crate::error::{MIGRATION_PHASE_SUBMIT_SEND, MIGRATION_PHASE_SUBMIT_SIMULATE};
 
         // The drift check's findings, every argument and lock stage, an
         // unknown submission outcome, and a mainnet refusal keep their own
@@ -1535,10 +1507,12 @@ impl SignersManager {
         // audit log, the transaction hash, or the profile's network, not the
         // migration. The step signs under the migrating rule alone, whose
         // verifier check is skipped, so no verifier finding reaches it.
+        let inner = e.inner();
         if matches!(
-            e,
+            inner,
             SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
+                | SaError::PolicyPinMissing { .. }
                 | SaError::PinCheckUnavailable { .. }
                 | SaError::AuthEntryConstructionFailed { .. }
                 | SaError::SubmissionUnresolved { .. }
@@ -1548,18 +1522,19 @@ impl SignersManager {
         }
         // `submit_signed_invoke` reports both phases as
         // `SaError::DeploymentFailed`; the migration names the phase.
-        let phase = match &e {
+        let phase = match inner {
             SaError::DeploymentFailed { phase, .. } if *phase == "simulate" => {
-                MIGRATION_PHASES[3] // "submit_simulate"
+                MIGRATION_PHASE_SUBMIT_SIMULATE
             }
-            _ => MIGRATION_PHASES[4], // "submit_send"
+            _ => MIGRATION_PHASE_SUBMIT_SEND,
         };
-        SaError::VerifierMigrationFailed {
+        let mapped = SaError::VerifierMigrationFailed {
             phase,
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
-            detail: format!("{entrypoint} migration step failed: {e}"),
+            detail: format!("{entrypoint} migration step failed: {inner}"),
             request_id: request_id.to_owned(),
-        }
+        };
+        e.with_inner(mapped)
     }
 
     /// Returns the verifier and policy `ScAddress`es registered in the on-chain
@@ -1569,20 +1544,23 @@ impl SignersManager {
     /// to obtain the live contract addresses for drift-detection re-fetch without
     /// requiring the caller to know the verifier addresses up front.
     ///
-    /// Performs a single read-only `get_context_rule` simulation against the
-    /// primary RPC.  Returns:
+    /// Reads the rule with one read-only `get_context_rule` simulation per RPC
+    /// endpoint, both at the same time, and requires the endpoints to agree on
+    /// it ([`Self::read_rule_from_both`]).  Returns:
     ///
     /// - First element: unique verifier `ScAddress`es from `External` signers.
     /// - Second element: `ScAddress`es from the rule's policies list.
     ///
     /// Duplicate verifier addresses are deduplicated (same verifier, multiple
-    /// External signers — common in OZ multisig-webauthn-verifier rules).
+    /// External signers, common in OZ multisig-webauthn-verifier rules).
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] — simulation or decode error.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode error on either
+    ///   endpoint.
     /// - [`SaError::AuthEntryConstructionFailed`]: RPC or XDR construction
-    ///   failure.
+    ///   failure on either endpoint.
+    /// - [`SaError::NetworkRpcDivergence`]: the endpoints disagree on the rule.
     ///
     /// # Implements
     ///
@@ -1590,12 +1568,21 @@ impl SignersManager {
     /// so callers can detect drift without knowing the addresses up front.
     pub(crate) async fn fetch_verifier_and_policy_addresses(
         &self,
-        smart_account: ScAddress,
+        smart_account: &ScAddress,
         rule_id: u32,
         source_account_strkey: Option<&str>,
+        smart_account_redacted: &str,
+        request_id: &str,
     ) -> Result<(Vec<ScAddress>, Vec<ScAddress>), SaError> {
-        let rule = self
-            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
+        let (EndpointRead { rule, .. }, _) = self
+            .read_rule_from_both(
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                None,
+                smart_account_redacted,
+                request_id,
+            )
             .await?;
 
         let verifier_addrs = external_verifiers(rule.signers.iter().map(|(_, signer)| signer));
@@ -1697,10 +1684,7 @@ impl SignersManager {
     /// The budget a holder's lock wait runs under: the manager's timeout from
     /// now.
     fn lock_budget(&self) -> PreSubmitBudget {
-        PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + self.timeout,
-            total: self.timeout,
-        }
+        PreSubmitBudget::new(self.timeout)
     }
 
     // ── list_signers ──────────────────────────────────────────────────────────
@@ -1726,12 +1710,12 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule to query.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule to query.
     /// - `source_account_strkey`: the source of the read simulations. `None`
     ///   simulates from [`SIMULATE_SENTINEL_G`] with no account lookup;
     ///   `Some(G)` fetches the account `G`, which must exist. No fee is paid.
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     ///
     /// # Errors
     ///
@@ -1905,14 +1889,14 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule to baseline.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule to baseline.
     /// - `source_account_strkey`: the source of the read simulations. `None`
     ///   simulates from [`SIMULATE_SENTINEL_G`] with no account lookup;
     ///   `Some(G)` fetches the account `G`, which must exist. No fee is paid.
     /// - `options`: whether a differing state is recorded, and the verifier
     ///   overrides of the reconciliation.
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     ///
     /// # Errors
     ///
@@ -1926,7 +1910,9 @@ impl SignersManager {
     /// - [`SaError::MultiplePinnedHashesUnsupported`] (kind `verifier`): the
     ///   live verifiers' pins differ in hash or executable reference.
     /// - [`SaError::BaselineWriteFailed`] (stage `write`): the baseline row
-    ///   was not written.
+    ///   was not written, and no pin row was attempted.
+    /// - [`SaError::PinRecordWriteFailed`] (no transaction hash): the baseline
+    ///   row was written, and a row of the verifier reconciliation was not.
     /// - [`SaError::AuditLog`]: audit-log integrity violation.
     /// - The observation errors of [`Self::list_signers`].
     ///
@@ -2021,10 +2007,11 @@ impl SignersManager {
             }
         };
 
+        let account = self.rule_account(&smart_account_strkey);
         let pin_update = self
             .plan_refresh_pin_update(
                 rule_id,
-                &smart_account_redacted,
+                &account,
                 &observation.snapshot,
                 PinOverrides {
                     accept_mutable_verifier: options.accept_mutable_verifier(),
@@ -2050,11 +2037,12 @@ impl SignersManager {
         )?;
         self.write_pin_rows(
             rule_id,
-            &smart_account_redacted,
+            &account,
             pin_update,
             PinsUpdateReason::BaselineRefreshed,
+            None,
             &request_id,
-        );
+        )?;
 
         info!(
             profile = %self.profile_name,
@@ -2102,7 +2090,7 @@ impl SignersManager {
     async fn plan_refresh_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         observed: &SignerSetSnapshotV2,
         overrides: PinOverrides,
         request_id: &str,
@@ -2117,10 +2105,7 @@ impl SignersManager {
             }
         }
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(
@@ -2149,7 +2134,7 @@ impl SignersManager {
                 verifier,
                 PinnedKind::Verifier,
                 rule_id,
-                smart_account_redacted,
+                account.smart_account_redacted(),
                 overrides.accept_mutable_verifier,
                 overrides.accept_unknown_verifier,
                 request_id,
@@ -2175,7 +2160,7 @@ impl SignersManager {
                     rule_id,
                     count: 2,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
+                        account.smart_account_redacted(),
                     ),
                     request_id: request_id.to_owned(),
                 });
@@ -2218,20 +2203,20 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule to verify.
-    /// - `source_account_strkey` — `Some(G...)` for a real fee-paying account,
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule to verify.
+    /// - `source_account_strkey`: `Some(G...)` for a real fee-paying account,
     ///   or `None` when no fee-payer is available. When `None`, the
     ///   underlying simulations use [`SIMULATE_SENTINEL_G`] with sequence
     ///   number `"0"`.
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     ///
     /// # Errors
     ///
-    /// - [`SaError::SignerSetMissingBaseline`] — no baseline row in audit log.
-    /// - [`SaError::AuditLog`] — audit-log integrity violation.
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree.
-    /// - [`SaError::SignerSetDiverged`] — on-chain state differs from baseline.
+    /// - [`SaError::SignerSetMissingBaseline`]: no baseline row in audit log.
+    /// - [`SaError::AuditLog`]: audit-log integrity violation.
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree.
+    /// - [`SaError::SignerSetDiverged`]: on-chain state differs from baseline.
     /// - [`SaError::ThresholdPolicyNotInstalled`] /
     ///   [`SaError::ThresholdPolicyIdentificationFailed`]: a version-1
     ///   baseline needs a threshold and the rule observes none.
@@ -2314,12 +2299,12 @@ impl SignersManager {
     ///
     /// # Pin record
     ///
-    /// A rule's pin record is its newest `SaContextRuleCreated` or
-    /// `SaContextRulePinsUpdated` row. When the new signer is `External` (a
-    /// passkey signer included) and the rule has a pin record, the add keeps
-    /// the record in step with the rule's live verifier set. The
-    /// signing-time drift check then does not refuse the rule the wallet
-    /// itself changed:
+    /// A rule's pin record is the row that
+    /// `AuditReader::find_latest_context_rule_pinned_hashes` selects. When the
+    /// new signer is `External` (a passkey signer included) and the rule has a
+    /// pin record, the add keeps the record in step with the rule's live
+    /// verifier set. The signing-time drift check then does not refuse the rule
+    /// the wallet itself changed:
     ///
     /// - before submission, each new verifier address not already live on
     ///   the rule is identified and probed with the checks rule install
@@ -2350,18 +2335,20 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule to update.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule to update.
     /// - `new_signer`: the signer to add (encoded as an OZ `Signer` ScVal);
     ///   its identity for the comparison, the audit row and pin planning is
     ///   decoded from this value.
-    /// - `signer` — the ed25519 signer for auth-entry signing + fee envelope.
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `signer`: the ed25519 signer for auth-entry signing + fee envelope.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     /// - `accept_mutable_verifier` / `accept_unknown_verifier`: the overrides
     ///   `rules create` takes, applied to a new verifier pinned under
     ///   "Pin record".
     ///
     /// # Errors
+    ///
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
@@ -2370,13 +2357,14 @@ impl SignersManager {
     ///   [`SaError::ContractInstanceUnsupported`]: a new verifier of a pinned
     ///   rule was refused under "Pin record".
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinCheckUnavailable`]:
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
+    ///   [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of the rule refused before signing.
-    /// - [`SaError::ContextRuleCapsExceeded`] — signer count would exceed `MAX_SIGNERS`.
-    /// - [`SaError::ThresholdUnreachable`] — threshold invariant violated.
-    /// - [`SaError::SignerSetMissingBaseline`] — no audit-log baseline.
+    /// - [`SaError::ContextRuleCapsExceeded`]: signer count would exceed `MAX_SIGNERS`.
+    /// - [`SaError::ThresholdUnreachable`]: threshold invariant violated.
+    /// - [`SaError::SignerSetMissingBaseline`]: no audit-log baseline.
     /// - [`SaError::SignerSetBaselineLegacy`]: the baseline is version 1.
-    /// - [`SaError::AuditLog`] — audit-log integrity violation.
+    /// - [`SaError::AuditLog`]: audit-log integrity violation.
     /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement before
     ///   submission.
     /// - [`SaError::SignerSetDiverged`]: the chain differs from the baseline
@@ -2385,7 +2373,9 @@ impl SignersManager {
     /// - [`SaError::BaselineWriteFailed`]: the transaction confirmed and its
     ///   resulting state was not observed (stage `observe`) or not recorded
     ///   (stage `write`).
-    /// - [`SaError::DeploymentFailed`] — submission or on-chain rejection.
+    /// - [`SaError::PinRecordWriteFailed`]: the transaction confirmed and its
+    ///   state was recorded, and a row of its pin record was not written.
+    /// - [`SaError::DeploymentFailed`]: submission or on-chain rejection.
     /// - [`SaError::AuthEntryConstructionFailed`]: XDR or RPC construction
     ///   failure, or `new_signer` is not a signer the wallet can decode.
     ///
@@ -2441,7 +2431,6 @@ impl SignersManager {
             "add_signer",
             rule_id,
             &smart_account_strkey,
-            &smart_account_redacted,
             confirmed,
             &request_id,
         )?;
@@ -2474,11 +2463,11 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule to update.
-    /// - `signer_id` — the on-chain signer ID to remove.
-    /// - `signer` — the ed25519 signer for auth-entry signing + fee envelope.
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule to update.
+    /// - `signer_id`: the on-chain signer ID to remove.
+    /// - `signer`: the ed25519 signer for auth-entry signing + fee envelope.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     ///
     /// # Errors
     ///
@@ -2495,10 +2484,6 @@ impl SignersManager {
     /// Atomic signer-threshold update: the signer is removed in a single
     /// `InvokeHostFunctionOp` transaction; the threshold invariant is checked
     /// before submission to prevent unreachable configurations.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "irreducible signer + auth + audit arg set"
-    )]
     pub async fn remove_signer(
         &self,
         smart_account: ScAddress,
@@ -2536,7 +2521,7 @@ impl SignersManager {
         self.write_confirmed_state_row(
             rule_id,
             &smart_account_redacted,
-            &confirmed.tx_hash,
+            &confirmed.submitted,
             &request_id,
             |_| {
                 AuditEntry::new_sa_signer_removed_v2(
@@ -2630,23 +2615,14 @@ impl SignersManager {
         let (previous, confirmed) = outcome
             .inspect_err(|err| warn_failed("set_threshold", &smart_account_redacted, err))?;
 
-        let account = account_digest(&self.network_passphrase, &smart_account_strkey);
-        self.write_confirmed_state_row(
-            rule_id,
+        self.write_threshold_changed(
+            &smart_account_strkey,
             &smart_account_redacted,
-            &confirmed.tx_hash,
+            rule_id,
+            Some(previous),
+            &confirmed.resulting,
+            &confirmed.submitted,
             &request_id,
-            |_| {
-                AuditEntry::new_sa_threshold_changed_v2(
-                    rule_id,
-                    Some(previous),
-                    &confirmed.resulting,
-                    account,
-                    RedactedStrkey::from_already_redacted(smart_account_redacted.as_str()),
-                    self.chain_id.as_str(),
-                    request_id.as_str(),
-                )
-            },
         )
     }
 
@@ -2671,6 +2647,8 @@ impl SignersManager {
     ///
     /// # Errors
     ///
+    /// After a signed request, match these errors through [`SaError::inner`].
+    ///
     /// - [`SaError::BaselineWriteFailed`] with the transaction hash: the
     ///   rule's lock was not acquired within the manager's timeout or the
     ///   confirmed rule was not observed (stage `observe`), or the row was
@@ -2683,7 +2661,7 @@ impl SignersManager {
         reason = "the account identity, the new rule, its expected state, the confirmed \
                   transaction, the source account and the correlation id"
     )]
-    pub(crate) async fn baseline_confirmed_install(
+    pub(super) async fn baseline_confirmed_install(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -2703,7 +2681,7 @@ impl SignersManager {
                 observe_failed_after(
                     rule_id,
                     smart_account_redacted,
-                    &submitted.tx_hash,
+                    submitted,
                     &cause,
                     request_id,
                 )
@@ -2728,14 +2706,14 @@ impl SignersManager {
                 expected_signer_count = expected.signers.len(),
                 "baseline_confirmed_install: the confirmed rule is not the authorized definition"
             );
-            return Err(SaError::InstallStateMismatch {
+            return Err(submitted.confirmed_error(SaError::InstallStateMismatch {
                 rule_id: Some(rule_id),
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted,
                 ),
                 tx_hash: submitted.tx_hash.clone(),
                 request_id: request_id.to_owned(),
-            });
+            }));
         }
         self.emit_baseline(
             &observation,
@@ -2746,6 +2724,7 @@ impl SignersManager {
             Some(&submitted.tx_hash),
             request_id,
         )
+        .map_err(|error| submitted.confirmed_error(error))
     }
 
     /// Attaches `policy` to rule `rule_id` through `submit`, and writes the
@@ -2800,9 +2779,9 @@ impl SignersManager {
     /// `Err` when the entry returned before a confirmation; nothing was
     /// recorded. `Ok` once the transaction confirmed. Then `parsed` is the
     /// policy id, `None` only when the return value is not a `u32`.
-    /// `recorded` is the outcome of the threshold recording of step 5,
-    /// `Ok(())` for any other policy, or the stage-`observe` refusal of a
-    /// return value that is not a `u32`.
+    /// `recorded` is the refusal of the threshold recording of step 5 or of a
+    /// return value that is not a `u32`, otherwise the outcome of the rows of
+    /// step 6.
     ///
     /// # Errors
     ///
@@ -2818,15 +2797,16 @@ impl SignersManager {
     /// - [`SaError::AuthEntryConstructionFailed`] when the budget elapses.
     /// - The errors of `submit`.
     /// - After confirmation, `recorded` carries
-    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`) or
-    ///   [`SaError::SignerSetDiverged`] with the transaction hash.
+    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`),
+    ///   [`SaError::SignerSetDiverged`] or [`SaError::PinRecordWriteFailed`]
+    ///   with the transaction hash.
     #[allow(
         clippy::too_many_arguments,
         reason = "the account identity, the rule and its auth rules, the policy and its \
                   parameter, the pin overrides, the source account, the submission and the \
                   correlation id"
     )]
-    pub(crate) async fn attach_policy<'env>(
+    pub(super) async fn attach_policy<'env>(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -2839,7 +2819,7 @@ impl SignersManager {
         source_account_strkey: Option<&str>,
         submit: impl for<'l> FnOnce(LockedSubmission<'l, 'env>, Vec<ScVal>) -> LockedSubmitFuture<'l>,
         request_id: &str,
-    ) -> Result<ConfirmedThresholdChange<Option<u32>>, SaError> {
+    ) -> Result<ConfirmedPolicyAttach, SaError> {
         let budget = self.lock_budget();
         let guards = self
             .acquire_rule_locks(
@@ -2878,13 +2858,14 @@ impl SignersManager {
             None
         };
 
+        let account = self.rule_account(smart_account_strkey);
         let pin_update = bound_pre_submit_stage(
             budget,
             "pin_plan",
             "auth_payload",
             self.plan_policy_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 compared[0].policies(),
                 policy,
                 overrides,
@@ -2900,17 +2881,14 @@ impl SignersManager {
         ];
         let rule_locks = borrowed(&guards, &compared);
         let submitted = submit(LockedSubmission::new(&rule_locks), invoke_args).await?;
-        let (parsed, recorded) = match extract_u32_return(&submitted.return_val, "add_policy") {
-            Err(cause) => (
-                None,
-                Err(observe_failed_after(
-                    rule_id,
-                    smart_account_redacted,
-                    &submitted.tx_hash,
-                    &cause,
-                    request_id,
-                )),
-            ),
+        let mut outcome = match extract_u32_return(&submitted.return_val, "add_policy") {
+            Err(cause) => PolicyAttachOutcome::UnparsedReturn(observe_failed_after(
+                rule_id,
+                smart_account_redacted,
+                &submitted,
+                &cause,
+                request_id,
+            )),
             Ok(policy_id) => {
                 let recorded = match expected_threshold {
                     Some(threshold) => {
@@ -2936,21 +2914,27 @@ impl SignersManager {
                     }
                     None => Ok(()),
                 };
-                (Some(policy_id), recorded)
+                PolicyAttachOutcome::Recorded {
+                    policy_id,
+                    recorded,
+                }
             }
         };
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_update,
             PinsUpdateReason::PolicyAdded,
+            Some(&submitted),
             request_id,
         );
-        Ok(ConfirmedThresholdChange {
-            submitted,
-            parsed,
-            recorded,
-        })
+        // A refusal of the recording stays: it says more about the chain.
+        if let PolicyAttachOutcome::Recorded { recorded, .. } = &mut outcome
+            && recorded.is_ok()
+        {
+            *recorded = pinned;
+        }
+        Ok(ConfirmedPolicyAttach { submitted, outcome })
     }
 
     /// Removes the policy with on-chain id `policy_id` from rule `rule_id`
@@ -3015,7 +2999,8 @@ impl SignersManager {
     ///
     /// `Err` when the entry returned before a confirmation; nothing was
     /// recorded. `Ok` once the transaction confirmed, with `recorded` the
-    /// outcome of the threshold recording, `Ok(())` for any other policy.
+    /// refusal of the threshold recording, otherwise the outcome of the pins
+    /// row.
     ///
     /// # Errors
     ///
@@ -3028,14 +3013,15 @@ impl SignersManager {
     ///   [`SaError::AuthEntryConstructionFailed`] when the budget elapses.
     /// - The rule read errors and the errors of `submit`.
     /// - After confirmation, `recorded` carries
-    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`) or
-    ///   [`SaError::SignerSetDiverged`] with the transaction hash.
+    ///   [`SaError::BaselineWriteFailed`] (stage `observe` or `write`),
+    ///   [`SaError::SignerSetDiverged`] or [`SaError::PinRecordWriteFailed`]
+    ///   with the transaction hash.
     #[allow(
         clippy::too_many_arguments,
         reason = "the account identity, the rule and its auth rules, the policy id, the source \
                   account, the submission and the correlation id"
     )]
-    pub(crate) async fn detach_policy<'env>(
+    pub(super) async fn detach_policy<'env>(
         &self,
         smart_account: &ScAddress,
         smart_account_strkey: &str,
@@ -3111,12 +3097,13 @@ impl SignersManager {
             });
         }
 
+        let account = self.rule_account(smart_account_strkey);
         // The plan's only read is a synchronous scan: the wrapper records the
         // `pin_plan` stage's timing, and the plan checks the budget itself.
         let pin_record = bound_pre_submit_stage(budget, "pin_plan", "auth_payload", async {
             self.plan_policy_remove_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 policy_id,
                 observation.effective_hash.as_ref(),
                 rule_policy_count,
@@ -3149,17 +3136,19 @@ impl SignersManager {
         } else {
             Ok(())
         };
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
+            Some(&submitted),
             request_id,
         );
         Ok(ConfirmedThresholdChange {
             submitted,
             parsed: (),
-            recorded,
+            // A refusal of the recording stays: it says more about the chain.
+            recorded: recorded.and(pinned),
         })
     }
 
@@ -3206,30 +3195,16 @@ impl SignersManager {
             }
         };
 
-        let (primary, secondary) = tokio::join!(
-            self.read_rule(
-                &self.primary_rpc_client,
+        let (primary, _) = self
+            .read_rule_from_both(
                 smart_account,
                 rule_id,
                 source_account_strkey,
                 None,
-            ),
-            self.read_rule(
-                &self.secondary_rpc_client,
-                smart_account,
-                rule_id,
-                source_account_strkey,
-                None,
-            ),
-        );
-        let (primary, secondary) = (primary?, secondary?);
-        Self::require_same_rule(
-            &primary.rule,
-            &secondary.rule,
-            rule_id,
-            smart_account_redacted,
-            request_id,
-        )?;
+                smart_account_redacted,
+                request_id,
+            )
+            .await?;
         let RulePolicy {
             address: policy,
             rule_policy_count,
@@ -3276,12 +3251,13 @@ impl SignersManager {
             });
         }
 
+        let account = self.rule_account(smart_account_strkey);
         // The plan's only read is a synchronous scan: the wrapper records the
         // `pin_plan` stage's timing, and the plan checks the budget itself.
         let pin_record = bound_pre_submit_stage(budget, "pin_plan", "auth_payload", async {
             self.plan_policy_remove_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &account,
                 policy_id,
                 Some(&removed_hash),
                 rule_policy_count,
@@ -3307,17 +3283,19 @@ impl SignersManager {
                 request_id,
             )
             .await;
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             pin_record.map(PlannedPinUpdate::unchanged),
             PinsUpdateReason::PolicyRemoved,
+            Some(&submitted),
             request_id,
         );
         Ok(ConfirmedThresholdChange {
             submitted,
             parsed: (),
-            recorded,
+            // A refusal of the recording stays: it says more about the chain.
+            recorded: recorded.and(pinned),
         })
     }
 
@@ -3375,17 +3353,14 @@ impl SignersManager {
     async fn plan_policy_add_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         live_policies: &[ScAddress],
         policy: &ScAddress,
         overrides: PinOverrides,
         request_id: &str,
     ) -> Result<Option<PlannedPinUpdate>, SaError> {
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(
@@ -3403,7 +3378,7 @@ impl SignersManager {
             policy,
             PinnedKind::Policy,
             rule_id,
-            smart_account_redacted,
+            account.smart_account_redacted(),
             overrides.accept_mutable_verifier,
             overrides.accept_unknown_verifier,
             request_id,
@@ -3455,7 +3430,7 @@ impl SignersManager {
     fn plan_policy_remove_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         policy_id: u32,
         removed_hash: Option<&[u8; 32]>,
         rule_policy_count: usize,
@@ -3463,10 +3438,7 @@ impl SignersManager {
         request_id: &str,
     ) -> Result<Option<PinnedHashesRecord>, SaError> {
         let record = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?;
         budget.check_at("pin_plan", "auth_payload")?;
         let Some(mut record) = record else {
@@ -3544,7 +3516,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )?;
         self.write_threshold_changed(
@@ -3553,7 +3525,7 @@ impl SignersManager {
             rule_id,
             previous,
             &resulting,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )
     }
@@ -3607,7 +3579,7 @@ impl SignersManager {
                 smart_account_redacted,
                 baseline,
                 observation.snapshot,
-                &submitted.tx_hash,
+                submitted,
                 request_id,
             ));
         }
@@ -3617,7 +3589,7 @@ impl SignersManager {
             rule_id,
             None,
             &observation.snapshot,
-            &submitted.tx_hash,
+            submitted,
             request_id,
         )
     }
@@ -3641,21 +3613,27 @@ impl SignersManager {
         rule_id: u32,
         previous: Option<ThresholdObservation>,
         resulting: &SignerSetSnapshotV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> Result<(), SaError> {
         let account = account_digest(&self.network_passphrase, smart_account_strkey);
-        self.write_confirmed_state_row(rule_id, smart_account_redacted, tx_hash, request_id, |_| {
-            AuditEntry::new_sa_threshold_changed_v2(
-                rule_id,
-                previous,
-                resulting,
-                account,
-                RedactedStrkey::from_already_redacted(smart_account_redacted),
-                self.chain_id.as_str(),
-                request_id,
-            )
-        })
+        self.write_confirmed_state_row(
+            rule_id,
+            smart_account_redacted,
+            submitted,
+            request_id,
+            |_| {
+                AuditEntry::new_sa_threshold_changed_v2(
+                    rule_id,
+                    previous,
+                    resulting,
+                    account,
+                    RedactedStrkey::from_already_redacted(smart_account_redacted),
+                    self.chain_id.as_str(),
+                    request_id,
+                )
+            },
+        )
     }
 
     // ── set_spending_limit ─────────────────────────────────────────────────────
@@ -3667,14 +3645,15 @@ impl SignersManager {
     ///
     /// 1. Refuses `new_limit <= 0` client-side (OZ `set_spending_limit` panics
     ///    `InvalidLimitOrPeriod`, code 3222, for a non-positive value).
-    /// 2. Identifies the spending-limit-policy address via wasm-hash lookup.
+    /// 2. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its spending-limit policy via wasm-hash lookup.
     /// 3. Reads the current on-chain data (`old_limit` for the audit row;
     ///    this also fails closed early with
     ///    [`SaError::SpendingLimitNotInstalled`] if the policy's storage was
     ///    never initialised, before any submission).
     /// 4. Constructs and submits a single `InvokeHostFunctionOp` routed
     ///    through the smart account's `execute()` entrypoint (avoids Soroban
-    ///    re-entry — see the inline rationale in
+    ///    re-entry; see the inline rationale in
     ///    `set_threshold_locked_inner`).
     /// 5. Emits `SaSpendingLimitRetuned` audit row.
     ///
@@ -3687,41 +3666,41 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule whose spending-limit policy is retuned
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule whose spending-limit policy is retuned
     ///   (the ARGUMENT rule: it keys the policy's storage mutation, but does
     ///   NOT authorize the call).
-    /// - `auth_rule_ids` — the rule(s) AUTHORIZING the retune. Must be
+    /// - `auth_rule_ids`: the rule(s) AUTHORIZING the retune. Must be
     ///   admin-capable (typically the genesis Default rule): the auth context
     ///   is `execute` on the smart account, which a CallContract-scoped rule
-    ///   refuses with `UnvalidatedContext` (3002) — so the target rule can
+    ///   refuses with `UnvalidatedContext` (3002), so the target rule can
     ///   never authorize its own retune. The client-side expiry pre-flight
     ///   covers only the FIRST entry; expiry of any additional auth rule is
     ///   still enforced on-chain, just without the early local refusal.
-    /// - `new_limit` — the desired new spending limit, in stroops.
-    /// - `signer` — the ed25519 signer (must satisfy the auth rule).
-    /// - `request_id` — caller-supplied UUID.
+    /// - `new_limit`: the desired new spending limit, in stroops.
+    /// - `signer`: the ed25519 signer (must satisfy the auth rule).
+    /// - `request_id`: caller-supplied UUID.
     ///
     /// # Errors
     ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
     ///   before any signer key access and any request.
-    /// - [`SaError::SpendingLimitInstallRefused`] — `new_limit <= 0`, or
+    /// - [`SaError::SpendingLimitInstallRefused`]: `new_limit <= 0`, or
     ///   `auth_rule_ids` empty.
-    /// - [`SaError::SpendingLimitNotInstalled`] — no accessible spending-limit
+    /// - [`SaError::SpendingLimitNotInstalled`]: no accessible spending-limit
     ///   policy for this rule (client-side identification, or on-chain 3220).
-    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`] — ambiguous
-    ///   multi-match.
-    /// - [`SaError::NetworkRpcDivergence`] — two-RPC disagreement on policy
-    ///   hash.
-    /// - [`SaError::DeploymentFailed`] — submission or on-chain rejection.
+    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`]: ambiguous multi-match.
+    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement on the rule
+    ///   or a policy hash.
+    /// - [`SaError::DeploymentFailed`]: an answer that holds another rule id,
+    ///   or a submission or on-chain rejection.
     ///
     /// # Implements
     ///
     /// Policy observability: the write side of the spending-limit budget
-    /// surface — retuning the limit without tearing down rolling spend
-    /// history (GH issue #7).
+    /// surface, retuning the limit without tearing down rolling spend
+    /// history.
     pub async fn set_spending_limit(
         &self,
         smart_account: ScAddress,
@@ -3736,20 +3715,20 @@ impl SignersManager {
         // The AUTHORIZING rule must be admin-capable (typically the genesis
         // Default rule): the retune's auth context is `execute` on the smart
         // account itself, and the CallContract-scoped rule being retuned can
-        // never validate that context — on-chain `get_validated_context_by_id`
+        // never validate that context; on-chain `get_validated_context_by_id`
         // refuses it with `UnvalidatedContext` (3002, OZ storage.rs:272-324,
         // SHA `a9c4216`). This is why `auth_rule_ids` is caller-supplied
         // rather than derived from `rule_id` (the `set_threshold` convention
         // of auth == target only works because threshold policies sit on
         // Default-scoped rules).
-        if auth_rule_ids.is_empty() {
+        let Some(&first_auth_rule) = auth_rule_ids.first() else {
             return Err(SaError::SpendingLimitInstallRefused {
                 reason: "set-spending-limit refused: auth_rule_ids must not be empty; supply \
                          an admin-capable rule (the CallContract rule being retuned cannot \
                          authorize a smart-account admin call)"
                     .to_owned(),
             });
-        }
+        };
         if new_limit <= 0 {
             return Err(SaError::SpendingLimitInstallRefused {
                 reason: SPENDING_LIMIT_POSITIVE_REASON.to_owned(),
@@ -3774,6 +3753,7 @@ impl SignersManager {
                 smart_account.clone(),
                 rule_id,
                 auth_rule_ids,
+                first_auth_rule,
                 &guards,
                 new_limit,
                 signer,
@@ -3787,28 +3767,27 @@ impl SignersManager {
                     .map(|s| redact_strkey_first5_last5(&s))
                     .unwrap_or_else(|_| "unknown".to_owned());
                 let tx_hash_redacted = stellar_agent_network::redact_tx_hash(tx_hash);
-                match self.audit_writer.lock() {
-                    Ok(mut writer) => {
-                        let entry = AuditEntry::new_sa_spending_limit_retuned(
-                            rule_id,
-                            *old_limit,
-                            new_limit,
-                            *period_ledgers,
-                            RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
-                            tx_hash_redacted.clone(),
-                            RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
-                            self.chain_id.as_str(),
-                            request_id.clone(),
+                match self.write_state_row(|_| {
+                    AuditEntry::new_sa_spending_limit_retuned(
+                        rule_id,
+                        *old_limit,
+                        new_limit,
+                        *period_ledgers,
+                        RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
+                        tx_hash_redacted.clone(),
+                        RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
+                        self.chain_id.as_str(),
+                        request_id.clone(),
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(BaselineWriteError::Write(e)) => {
+                        warn!(
+                            error = %e,
+                            "set_spending_limit: SaSpendingLimitRetuned audit write failed"
                         );
-                        if let Err(e) = writer.write_entry(entry) {
-                            warn!(
-                                error = %e,
-                                "set_spending_limit: SaSpendingLimitRetuned audit write failed"
-                            );
-                        }
                     }
-                    Err(_poison) => {
-                        self.mark_audit_writer_degraded();
+                    Err(BaselineWriteError::Poisoned) => {
                         warn!(
                             target: "stellar_agent::audit",
                             rule_id,
@@ -3850,28 +3829,20 @@ impl SignersManager {
         smart_account: ScAddress,
         rule_id: u32,
         auth_rule_ids: &[ContextRuleId],
+        first_auth_rule: ContextRuleId,
         guards: &[RuleLockGuard],
         new_limit: i128,
         signer: &(dyn Signer + Send + Sync),
         request_id: &str,
     ) -> Result<(i128, u32, ScAddress, String), SaError> {
-        let source_pubkey =
-            signer
-                .public_key()
-                .await
-                .map_err(|e| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: format!("signer public_key fetch failed: {e}"),
-                })?;
-        let source_pubkey_strkey = stellar_strkey::ed25519::PublicKey(source_pubkey.0).to_string();
+        let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        // Identify the spending-limit policy (fail-closed).
-        let policy_addr = self
-            .identify_spending_limit_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::SpendingLimit,
+                request_id,
             )
             .await?;
 
@@ -3890,13 +3861,8 @@ impl SignersManager {
         let old_limit = current_data.spending_limit;
         let period_ledgers = current_data.period_ledgers;
 
-        // Fetch context rule for the set_spending_limit args.
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-
         // Route `set_spending_limit` through the smart account's `execute()`
-        // entrypoint to avoid Soroban re-entry — the same rationale as
+        // entrypoint to avoid Soroban re-entry (the same rationale as
         // `set_threshold_locked_inner`: a direct call would re-enter
         // `smart_account.require_auth()` via the policy's own
         // `require_auth` call.
@@ -3906,15 +3872,7 @@ impl SignersManager {
                 redacted_reason: format!("encode set_spending_limit symbol: {e:?}"),
             }
         })?;
-        let context_rule_scval = context_rule.as_scval()?;
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
-        let new_limit_parts = Int128Parts {
-            hi: (new_limit >> 64) as i64,
-            lo: new_limit as u64,
-        };
+        let new_limit_parts = crate::managers::spending_limit_data::i128_to_parts(new_limit);
         // `target_args` = [spending_limit: i128, context_rule: ContextRule,
         // smart_account: Address], per the example contract signature
         // `set_spending_limit(e, spending_limit, context_rule, smart_account)`
@@ -3939,35 +3897,28 @@ impl SignersManager {
         // Both contract and auth_address are the smart account; `execute()`
         // calls `e.current_contract_address().require_auth()`. That auth
         // context (`execute` on the smart account) is validated against
-        // `auth_rule_ids` — the caller-supplied ADMIN rule — never against
+        // `auth_rule_ids` (the caller-supplied ADMIN rule), never against
         // `rule_id`: the CallContract-scoped rule being retuned refuses this
         // context with `UnvalidatedContext` (3002). The target rule enters
         // the call only through the `context_rule` ARGUMENT, which is what
         // keys the policy's storage mutation
         // (`AccountContext(smart_account, context_rule.id)`,
         // spending_limit.rs:328, SHA `a9c4216`).
-        let expiry_rule_id = auth_rule_ids
-            .first()
-            .map(ContextRuleId::as_u32)
-            .unwrap_or(rule_id);
         let submit_result = self
             .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
                 "execute",
                 execute_args,
                 auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
-                "execute",
                 // Expiry check on the AUTHORIZING rule at signing-path entry
                 // (the on-chain expiry refusal applies to the auth rule).
                 Some(ExpiryCheck {
-                    rule_id: expiry_rule_id,
+                    rule_id: first_auth_rule.as_u32(),
                 }),
                 request_id,
                 None,
-                Some(&borrowed(guards, &[])),
+                &borrowed(guards, &[]),
                 None,
             )
             .await?;
@@ -3991,7 +3942,7 @@ impl SignersManager {
     ///
     /// Unlike the two-entry simple-threshold allowlist (current deploy hash
     /// plus one grandfathered legacy version), the spending-limit
-    /// allowlist has exactly one entry — decoded at call time from
+    /// allowlist has exactly one entry, decoded at call time from
     /// [`crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256`],
     /// the same hex string the deploy-time
     /// `deployment::deploy::verify_post_deploy_wasm_hash` check
@@ -4003,43 +3954,33 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule whose policies are examined.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule whose policies are examined.
     /// - `source_account_strkey`: the source of the read simulations. `None`
     ///   simulates from [`SIMULATE_SENTINEL_G`] with no account lookup;
     ///   `Some(G)` fetches the account `G`, which must exist. No fee is paid.
-    /// - `request_id` — caller-supplied UUID for error reporting.
+    /// - `request_id`: caller-supplied UUID for error reporting.
     ///
     /// # Errors
     ///
-    /// - [`SaError::SpendingLimitNotInstalled`] — the rule's `policies` list
+    /// - [`SaError::SpendingLimitNotInstalled`]: the rule's `policies` list
     ///   is empty, or none of the attached policies' wasm-hash matches the
     ///   allowlist entry.
-    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`] — more than one
+    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`]: more than one
     ///   attached policy matches the allowlist entry (ambiguous).
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
     ///   disagree on wasm-hash.
-    /// - [`SaError::DeploymentFailed`] — RPC `getLedgerEntries` failure, or
-    ///   the pinned `SPENDING_LIMIT_POLICY_WASM_SHA256` constant is not
-    ///   valid 64-char hex (unreachable in practice; guarded by
+    /// - [`SaError::DeploymentFailed`]: the rule read fails or its answer holds
+    ///   another rule id, an RPC `getLedgerEntries` failure, or the pinned
+    ///   `SPENDING_LIMIT_POLICY_WASM_SHA256` constant is not valid 64-char hex
+    ///   (unreachable in practice; guarded by
     ///   `spending_limit_policy::tests::spending_limit_policy_wasm_sha256_matches_provenance`).
-    ///
-    /// # Panics
-    ///
-    /// Does not panic in practice: the infallible `expect` on the
-    /// `Option<ScAddress>` guarded by `match_count == 1` is provably safe.
-    /// See inline comment.
     ///
     /// # Implements
     ///
     /// Spending-limit-policy identification: locates the single installed
     /// spending-limit policy by matching its wasm-hash against the allowlist,
-    /// ensuring `get_spending_limit_data` / `set_spending_limit` target the
-    /// correct contract.
-    #[allow(
-        clippy::expect_used,
-        reason = "infallible: match_count == 1 guarantees Some"
-    )]
+    /// ensuring `get_spending_limit_data` targets the correct contract.
     pub async fn identify_spending_limit_policy(
         &self,
         smart_account: ScAddress,
@@ -4047,53 +3988,158 @@ impl SignersManager {
         source_account_strkey: Option<&str>,
         request_id: String,
     ) -> Result<ScAddress, SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
-        let allowed_hash = stellar_agent_core::hex::decode_hex32(
-            crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256,
-        )
-        .map_err(|_| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: "SPENDING_LIMIT_POLICY_WASM_SHA256 const is not valid 64-char hex"
-                .to_owned(),
-        })?;
-
-        // Fetch the on-chain context rule to get the policies list.
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(&smart_account)?);
         let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, source_account_strkey)
+            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
             .await?;
+        self.single_allowlisted_policy(
+            &context_rule,
+            RetunedPolicyKind::SpendingLimit,
+            &smart_account_redacted,
+            &request_id,
+        )
+        .await
+    }
 
-        // Empty policies list: nothing to check (fail-closed, same reported
-        // outcome as a zero-match against a non-empty list).
-        if context_rule.policies.is_empty() {
-            return Err(SaError::SpendingLimitNotInstalled {
+    /// Reads rule `rule_id` from both endpoints for a retune of its policy of
+    /// `kind`. Returns the policy's address and the value the retune signs as
+    /// its `context_rule` argument, both from the primary's answer once the
+    /// endpoints agree.
+    ///
+    /// The simulations name no source account, so a secondary that does not
+    /// know the signer's account still answers.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::read_rule_from_both`], then those of
+    /// [`Self::single_allowlisted_policy`].
+    async fn rule_policy_to_retune(
+        &self,
+        smart_account: &ScAddress,
+        rule_id: u32,
+        kind: RetunedPolicyKind,
+        request_id: &str,
+    ) -> Result<(ScAddress, ScVal), SaError> {
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
+        let (primary, _) = self
+            .read_rule_from_both(
+                smart_account,
                 rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
+                None,
+                None,
+                &smart_account_redacted,
                 request_id,
-            });
+            )
+            .await?;
+        let policy = self
+            .single_allowlisted_policy(&primary.rule, kind, &smart_account_redacted, request_id)
+            .await?;
+        // The endpoints agree on the id, the signers and the policy addresses
+        // of this value. Its name, context type, expiry and policy ids are the
+        // primary's alone: the vendored policy contracts (v0.7.2) decode them
+        // and select the storage they change by the rule id only.
+        Ok((policy, primary.rule.raw_scval))
+    }
+
+    /// Returns the one policy of `rule` whose wasm-hash is in the allowlist
+    /// of `kind`, with the hashes both endpoints agree on.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::SpendingLimitNotInstalled`] or
+    ///   [`SaError::WeightedThresholdNotInstalled`]: the rule has no policy,
+    ///   or none matches.
+    /// - [`SaError::SpendingLimitPolicyIdentificationFailed`] or
+    ///   [`SaError::WeightedThresholdPolicyIdentificationFailed`]: more than
+    ///   one policy matches.
+    /// - The errors of [`Self::agreed_policy_hashes`].
+    async fn single_allowlisted_policy(
+        &self,
+        rule: &OnChainContextRule,
+        kind: RetunedPolicyKind,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<ScAddress, SaError> {
+        let allowlist = match kind {
+            RetunedPolicyKind::SpendingLimit => vec![spending_limit_policy_wasm_hash()?],
+            RetunedPolicyKind::WeightedThreshold => WEIGHTED_THRESHOLD_POLICY_WASM_HASHES.to_vec(),
+        };
+        // A rule without policies has no contract to read.
+        let hashes = if rule.policies.is_empty() {
+            vec![]
+        } else {
+            self.agreed_policy_hashes(&rule.policies, rule.id, smart_account_redacted, request_id)
+                .await?
+        };
+
+        let mut matches = Vec::new();
+        for (hash, policy) in hashes.iter().zip(&rule.policies) {
+            let Some(hash) = hash else { continue };
+            let allowlisted = allowlist.contains(hash);
+            debug!(?kind, allowlisted, "observed a policy wasm hash");
+            if allowlisted {
+                matches.push(policy);
+            }
         }
 
-        // Build LedgerKey::ContractData(ContractInstance) keys for each policy address.
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        if policy_keys.is_empty() {
-            return Err(SaError::SpendingLimitNotInstalled {
+        let rule_id = rule.id;
+        let smart_account_redacted = RedactedStrkey::from_already_redacted(smart_account_redacted);
+        let request_id = request_id.to_owned();
+        let observed_policy_count = u32::try_from(hashes.len()).unwrap_or(u32::MAX);
+        match (matches.as_slice(), kind) {
+            ([policy], _) => Ok((*policy).clone()),
+            ([], RetunedPolicyKind::SpendingLimit) => Err(SaError::SpendingLimitNotInstalled {
                 rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
+                smart_account_redacted,
                 request_id,
-            });
+            }),
+            ([], RetunedPolicyKind::WeightedThreshold) => {
+                Err(SaError::WeightedThresholdNotInstalled {
+                    rule_id,
+                    smart_account_redacted,
+                    request_id,
+                })
+            }
+            (_, RetunedPolicyKind::SpendingLimit) => {
+                Err(SaError::SpendingLimitPolicyIdentificationFailed {
+                    rule_id,
+                    smart_account_redacted,
+                    observed_policy_count,
+                    request_id,
+                })
+            }
+            (_, RetunedPolicyKind::WeightedThreshold) => {
+                Err(SaError::WeightedThresholdPolicyIdentificationFailed {
+                    rule_id,
+                    smart_account_redacted,
+                    observed_policy_count,
+                    request_id,
+                })
+            }
         }
+    }
 
-        // Two-RPC parallel wasm-hash fetch.
+    /// Fetches the wasm-hash of each policy in `policies` from both RPCs in
+    /// parallel and returns the primary view, one entry per policy, when both
+    /// views agree.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::DeploymentFailed`]: the primary, then the secondary,
+    ///   `getLedgerEntries` request fails.
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
+    ///   disagree on wasm-hash.
+    async fn agreed_policy_hashes(
+        &self,
+        policies: &[ScAddress],
+        rule_id: u32,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<Vec<Option<[u8; 32]>>, SaError> {
+        let policy_keys: Vec<LedgerKey> = policies.iter().map(contract_instance_key).collect();
+
         let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
             fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
             fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
@@ -4108,8 +4154,7 @@ impl SignersManager {
             redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
         })?;
 
-        // Two-RPC agreement check.
-        if primary_hashes.len() != secondary_hashes.len() || primary_hashes != secondary_hashes {
+        if primary_hashes != secondary_hashes {
             let primary_digest: [u8; 32] = Sha256::digest(
                 primary_hashes
                     .iter()
@@ -4124,62 +4169,17 @@ impl SignersManager {
                     .collect::<Vec<u8>>(),
             )
             .into();
-            let primary_first8 = primary_digest[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let secondary_first8 = secondary_digest[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
             return Err(SaError::NetworkRpcDivergence {
                 rule_id: Some(rule_id),
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted,
                 ),
-                primary_view_digest_first8: primary_first8,
-                secondary_view_digest_first8: secondary_first8,
-                request_id,
+                primary_view_digest_first8: hash_first8_hex(&primary_digest),
+                secondary_view_digest_first8: hash_first8_hex(&secondary_digest),
+                request_id: request_id.to_owned(),
             });
         }
-
-        // Single-entry allowlist match: exactly-one-match required, fail-closed.
-        let mut matched_policy_addr: Option<ScAddress> = None;
-        let mut match_count = 0usize;
-        for (opt_hash, policy_addr) in primary_hashes.iter().zip(context_rule.policies.iter()) {
-            let Some(hash) = opt_hash else { continue };
-            let allowlisted = hash == &allowed_hash;
-            debug!(
-                allowlisted,
-                "identify_spending_limit_policy: observed a policy wasm hash"
-            );
-            if allowlisted {
-                match_count += 1;
-                matched_policy_addr = Some(policy_addr.clone());
-            }
-        }
-
-        match match_count {
-            1 => Ok(matched_policy_addr.expect("match_count == 1 guarantees Some")),
-            0 => Err(SaError::SpendingLimitNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            }),
-            _ => {
-                let count = u32::try_from(primary_hashes.len()).unwrap_or(u32::MAX);
-                Err(SaError::SpendingLimitPolicyIdentificationFailed {
-                    rule_id,
-                    smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
-                    ),
-                    observed_policy_count: count,
-                    request_id,
-                })
-            }
-        }
+        Ok(primary_hashes)
     }
 
     // ── get_spending_limit_data ────────────────────────────────────────────────
@@ -4188,7 +4188,7 @@ impl SignersManager {
     /// from the spending-limit-policy contract.
     ///
     /// `policy` MUST be the result of a prior
-    /// [`SignersManager::identify_spending_limit_policy`] call — callers are
+    /// [`SignersManager::identify_spending_limit_policy`] call; callers are
     /// responsible for identifying the policy first and passing the result
     /// here (fail-closed: no unvalidated address is read).
     ///
@@ -4200,7 +4200,7 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::SpendingLimitNotInstalled`] — the on-chain call panics
+    /// - [`SaError::SpendingLimitNotInstalled`]: the on-chain call panics
     ///   `SpendingLimitError::SmartAccountNotInstalled` (code 3220,
     ///   `packages/accounts/src/policies/spending_limit.rs:124-127`, SHA
     ///   `a9c4216`), meaning `install` was never called for this
@@ -4208,9 +4208,9 @@ impl SignersManager {
     ///   defense in depth: `identify_spending_limit_policy` can succeed
     ///   against a raw-attached policy address whose storage was never
     ///   initialised.
-    /// - [`SaError::DeploymentFailed`] — any other simulation failure, or a
+    /// - [`SaError::DeploymentFailed`]: any other simulation failure, or a
     ///   malformed / unexpected-shape return value.
-    /// - [`SaError::AuthEntryConstructionFailed`] — strkey or XDR
+    /// - [`SaError::AuthEntryConstructionFailed`]: strkey or XDR
     ///   construction failure.
     ///
     /// # Implements
@@ -4242,7 +4242,7 @@ impl SignersManager {
         .await;
 
         // Mirrors the `ContextRuleNotFound` decode pattern
-        // (`managers::rules::get_rule`) — the on-chain panic is surfaced as a
+        // (`managers::rules::get_rule`): the on-chain panic is surfaced as a
         // simulation `error` string containing `Error(Contract, #3220)`
         // with the symbolic `[OZ:SmartAccountNotInstalled]` name its
         // `SimulationErrorClass` attaches. Unlike `get_rule`, absence of
@@ -4286,30 +4286,21 @@ impl SignersManager {
     /// wasm-hash of each `Address` in the rule's `policies` list via batched
     /// `getLedgerEntries` on BOTH RPCs in parallel (two-RPC consultation),
     /// then matches against [`WEIGHTED_THRESHOLD_POLICY_WASM_HASHES`] (a
-    /// single-entry allowlist, separate from [`THRESHOLD_POLICY_WASM_HASHES`]
-    /// — the two policy kinds cannot cross-identify). Exactly one match is
+    /// single-entry allowlist, separate from [`THRESHOLD_POLICY_WASM_HASHES`],
+    /// so the two policy kinds cannot cross-identify). Exactly one match is
     /// required (fail-closed).
     ///
     /// # Errors
     ///
-    /// - [`SaError::WeightedThresholdNotInstalled`] — the rule's `policies`
+    /// - [`SaError::WeightedThresholdNotInstalled`]: the rule's `policies`
     ///   list is empty, or none of the attached policies' wasm-hash matches
     ///   the allowlist.
-    /// - [`SaError::WeightedThresholdPolicyIdentificationFailed`] — more than
+    /// - [`SaError::WeightedThresholdPolicyIdentificationFailed`]: more than
     ///   one attached policy matches the allowlist (ambiguous).
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC
     ///   disagree on wasm-hash.
-    /// - [`SaError::DeploymentFailed`] — RPC `getLedgerEntries` failure.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic in practice: the infallible `expect` on a SHA-256
-    /// slice and on the `Option<ScAddress>` guarded by `match_count == 1`
-    /// are provably safe. See inline comments.
-    #[allow(
-        clippy::expect_used,
-        reason = "infallible: match_count == 1 guarantees Some"
-    )]
+    /// - [`SaError::DeploymentFailed`]: the rule read fails or its answer holds
+    ///   another rule id, or an RPC `getLedgerEntries` failure.
     pub async fn identify_weighted_threshold_policy(
         &self,
         smart_account: ScAddress,
@@ -4317,149 +4308,42 @@ impl SignersManager {
         source_account_strkey: Option<&str>,
         request_id: String,
     ) -> Result<ScAddress, SaError> {
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
+        let smart_account_redacted =
+            redact_strkey_first5_last5(&scaddress_to_strkey(&smart_account)?);
         let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, source_account_strkey)
+            .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
             .await?;
-
-        if context_rule.policies.is_empty() {
-            return Err(SaError::WeightedThresholdNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            });
-        }
-
-        let policy_keys: Vec<LedgerKey> = context_rule
-            .policies
-            .iter()
-            .map(contract_instance_key)
-            .collect();
-
-        if policy_keys.is_empty() {
-            return Err(SaError::WeightedThresholdNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            });
-        }
-
-        let (primary_hashes_result, secondary_hashes_result) = tokio::join!(
-            fetch_contract_wasm_hashes(&self.primary_rpc_client, &policy_keys),
-            fetch_contract_wasm_hashes(&self.secondary_rpc_client, &policy_keys),
-        );
-
-        let primary_hashes = primary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("primary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-        let secondary_hashes = secondary_hashes_result.map_err(|e| SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: format!("secondary RPC policy wasm-hash fetch failed: {e}"),
-        })?;
-
-        if primary_hashes.len() != secondary_hashes.len() || primary_hashes != secondary_hashes {
-            let primary_digest: [u8; 32] = Sha256::digest(
-                primary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            let secondary_digest: [u8; 32] = Sha256::digest(
-                secondary_hashes
-                    .iter()
-                    .flat_map(|h| h.iter().flat_map(|b| b.iter()).copied())
-                    .collect::<Vec<u8>>(),
-            )
-            .into();
-            let primary_first8 = primary_digest[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let secondary_first8 = secondary_digest[..8]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            return Err(SaError::NetworkRpcDivergence {
-                rule_id: Some(rule_id),
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                primary_view_digest_first8: primary_first8,
-                secondary_view_digest_first8: secondary_first8,
-                request_id,
-            });
-        }
-
-        let mut matched_policy_addr: Option<ScAddress> = None;
-        let mut match_count = 0usize;
-        for (opt_hash, policy_addr) in primary_hashes.iter().zip(context_rule.policies.iter()) {
-            let Some(hash) = opt_hash else { continue };
-            let allowlisted = WEIGHTED_THRESHOLD_POLICY_WASM_HASHES
-                .iter()
-                .any(|allowed| allowed == hash);
-            debug!(
-                allowlisted,
-                "identify_weighted_threshold_policy: observed a policy wasm hash"
-            );
-            if allowlisted {
-                match_count += 1;
-                matched_policy_addr = Some(policy_addr.clone());
-            }
-        }
-
-        match match_count {
-            1 => Ok(matched_policy_addr.expect("match_count == 1 guarantees Some")),
-            0 => Err(SaError::WeightedThresholdNotInstalled {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id,
-            }),
-            _ => {
-                let count = u32::try_from(primary_hashes.len()).unwrap_or(u32::MAX);
-                Err(SaError::WeightedThresholdPolicyIdentificationFailed {
-                    rule_id,
-                    smart_account_redacted: RedactedStrkey::from_already_redacted(
-                        smart_account_redacted,
-                    ),
-                    observed_policy_count: count,
-                    request_id,
-                })
-            }
-        }
+        self.single_allowlisted_policy(
+            &context_rule,
+            RetunedPolicyKind::WeightedThreshold,
+            &smart_account_redacted,
+            &request_id,
+        )
+        .await
     }
 
     // ── get_weighted_threshold_data ────────────────────────────────────────────
 
     /// Reads the current on-chain `threshold` and `signer_weights` map for an
-    /// installed weighted-threshold policy — the public read side of the
+    /// installed weighted-threshold policy, the public read side of the
     /// weighted-threshold surface, mirroring [`Self::get_spending_limit_data`].
     ///
     /// `policy` MUST be the result of a prior
-    /// [`SignersManager::identify_weighted_threshold_policy`] call — callers
+    /// [`SignersManager::identify_weighted_threshold_policy`] call; callers
     /// are responsible for identifying the policy first and passing the
     /// result here (fail-closed: no unvalidated address is read).
     ///
     /// Fetches the rule's [`crate::managers::rules::ContextRuleDefinition`]
     /// (`get_signer_weights` takes the full context-rule value, not just its
-    /// ID — OZ `weighted_threshold.rs` exported view), then reads the
+    /// ID, per the OZ `weighted_threshold.rs` exported view), then reads the
     /// on-chain `threshold` and `signer_weights` map.
     ///
     /// # Errors
     ///
-    /// - [`SaError::WeightedThresholdNotInstalled`] — `install` was never
+    /// - [`SaError::WeightedThresholdNotInstalled`]: `install` was never
     ///   called for this `(smart_account, rule_id)` pair on the policy
     ///   contract.
-    /// - [`SaError::DeploymentFailed`] — simulation or decode failure.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode failure.
     ///
     /// # Implements
     ///
@@ -4477,7 +4361,7 @@ impl SignersManager {
         let context_rule = self
             .fetch_context_rule_primary(smart_account.clone(), rule_id, source_account_strkey)
             .await?;
-        let context_rule_scval = context_rule.as_scval()?;
+        let context_rule_scval = context_rule.as_scval();
         self.get_weighted_threshold_view(
             policy,
             rule_id,
@@ -4498,8 +4382,8 @@ impl SignersManager {
     /// smart_account)` and `get_signer_weights(context_rule, smart_account)`
     /// views (`examples/multisig-smart-account/weighted-threshold-policy/src/contract.rs:46,50`,
     /// SHA `a9c4216`). The signer-weights map is decoded generically as
-    /// `(key ScVal, weight)` pairs — byte-equality against a target signer's
-    /// canonical key (built via [`build_delegated_signer_scval`] /
+    /// `(key ScVal, weight)` pairs, compared by byte-equality against a target
+    /// signer's canonical key (built via [`build_delegated_signer_scval`] /
     /// [`build_external_signer_scval`]), never a semantic `Signer` decode.
     ///
     /// Called both by [`Self::get_weighted_threshold_data`] (the public read
@@ -4507,11 +4391,11 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::WeightedThresholdNotInstalled`] — the policy's
+    /// - [`SaError::WeightedThresholdNotInstalled`]: the policy's
     ///   `get_threshold` view panics `WeightedThresholdError::SmartAccountNotInstalled`
     ///   (code 3210, `weighted_threshold.rs:180-196`, SHA `a9c4216`), meaning
     ///   `install` was never called for this `(smart_account, rule_id)` pair.
-    /// - [`SaError::DeploymentFailed`] — simulation or decode failure.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode failure.
     async fn get_weighted_threshold_view(
         &self,
         policy: ScAddress,
@@ -4606,13 +4490,14 @@ impl SignersManager {
     ///
     /// Acquires the per-rule mutex, then:
     ///
-    /// 1. Identifies the weighted-threshold-policy address.
+    /// 1. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its weighted-threshold policy.
     /// 2. Pre-reads the current `threshold` and `signer_weights` (MANDATORY
-    ///    pre-flight — the vendored example contract exports both views).
+    ///    pre-flight; the vendored example contract exports both views).
     /// 3. Refuses client-side if `new_threshold == 0` or `new_threshold`
     ///    exceeds the checked sum of current signer weights (mirrors OZ
     ///    `InvalidThreshold`, code 3211, `weighted_threshold.rs:352-383`, SHA
-    ///    `a9c4216` — defense in depth, not a substitute for the on-chain check).
+    ///    `a9c4216`; defense in depth, not a substitute for the on-chain check).
     /// 4. Submits `set_threshold(threshold, context_rule, smart_account)`
     ///    routed through the smart account's `execute()` entrypoint (avoids
     ///    Soroban re-entry; same rationale as `set_threshold_locked_inner`).
@@ -4624,31 +4509,33 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule whose weighted-threshold policy is
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule whose weighted-threshold policy is
     ///   changed (the ARGUMENT rule; keys the policy's storage mutation).
-    /// - `new_threshold` — the desired new threshold.
-    /// - `auth_rule_ids` — the rule(s) AUTHORIZING the change. Defaults to
+    /// - `new_threshold`: the desired new threshold.
+    /// - `auth_rule_ids`: the rule(s) AUTHORIZING the change. Defaults to
     ///   `[rule_id]` at the CLI layer (a weighted policy commonly sits on a
     ///   Default-scoped rule that self-authorizes); pass an explicit
     ///   admin-capable rule when the target rule is scoped (a CallContract- or
     ///   CreateContract-scoped rule cannot validate the `execute` auth context
     ///   and refuses with `UnvalidatedContext`, 3002).
-    /// - `signer` — the ed25519 signer.
-    /// - `request_id` — caller-supplied UUID.
+    /// - `signer`: the ed25519 signer.
+    /// - `request_id`: caller-supplied UUID.
     ///
     /// # Errors
     ///
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
     ///   before any signer key access and any request.
-    /// - [`SaError::WeightedThresholdInstallRefused`] — `new_threshold == 0`
+    /// - [`SaError::WeightedThresholdInstallRefused`]: `new_threshold == 0`
     ///   or exceeds the current weight sum, or `auth_rule_ids` is empty.
     /// - [`SaError::WeightedThresholdNotInstalled`] /
-    ///   [`SaError::WeightedThresholdPolicyIdentificationFailed`] —
+    ///   [`SaError::WeightedThresholdPolicyIdentificationFailed`]:
     ///   identification failure.
-    /// - [`SaError::NetworkRpcDivergence`] — two-RPC disagreement.
-    /// - [`SaError::DeploymentFailed`] — submission or on-chain rejection.
+    /// - [`SaError::NetworkRpcDivergence`]: two-RPC disagreement on the rule
+    ///   or a policy hash.
+    /// - [`SaError::DeploymentFailed`]: an answer that holds another rule id,
+    ///   or a submission or on-chain rejection.
     pub async fn set_weighted_threshold(
         &self,
         smart_account: ScAddress,
@@ -4660,12 +4547,12 @@ impl SignersManager {
     ) -> Result<(), SaError> {
         self.refuse_mainnet_write()?;
 
-        if auth_rule_ids.is_empty() {
+        let Some(&first_auth_rule) = auth_rule_ids.first() else {
             return Err(SaError::WeightedThresholdInstallRefused {
                 reason: "set-weighted-threshold refused: auth_rule_ids must not be empty"
                     .to_owned(),
             });
-        }
+        };
 
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
         let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
@@ -4685,6 +4572,7 @@ impl SignersManager {
                 smart_account.clone(),
                 rule_id,
                 auth_rule_ids,
+                first_auth_rule,
                 &guards,
                 new_threshold,
                 signer,
@@ -4698,27 +4586,26 @@ impl SignersManager {
                     .map(|s| redact_strkey_first5_last5(&s))
                     .unwrap_or_else(|_| "unknown".to_owned());
                 let tx_hash_redacted = stellar_agent_network::redact_tx_hash(tx_hash);
-                match self.audit_writer.lock() {
-                    Ok(mut writer) => {
-                        let entry = AuditEntry::new_sa_weighted_threshold_changed(
-                            rule_id,
-                            *old_threshold,
-                            new_threshold,
-                            RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
-                            tx_hash_redacted.clone(),
-                            RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
-                            self.chain_id.as_str(),
-                            request_id.clone(),
+                match self.write_state_row(|_| {
+                    AuditEntry::new_sa_weighted_threshold_changed(
+                        rule_id,
+                        *old_threshold,
+                        new_threshold,
+                        RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
+                        tx_hash_redacted.clone(),
+                        RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
+                        self.chain_id.as_str(),
+                        request_id.clone(),
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(BaselineWriteError::Write(e)) => {
+                        warn!(
+                            error = %e,
+                            "set_weighted_threshold: SaWeightedThresholdChanged audit write failed"
                         );
-                        if let Err(e) = writer.write_entry(entry) {
-                            warn!(
-                                error = %e,
-                                "set_weighted_threshold: SaWeightedThresholdChanged audit write failed"
-                            );
-                        }
                     }
-                    Err(_poison) => {
-                        self.mark_audit_writer_degraded();
+                    Err(BaselineWriteError::Poisoned) => {
                         warn!(
                             target: "stellar_agent::audit",
                             rule_id,
@@ -4756,34 +4643,22 @@ impl SignersManager {
         smart_account: ScAddress,
         rule_id: u32,
         auth_rule_ids: &[ContextRuleId],
+        first_auth_rule: ContextRuleId,
         guards: &[RuleLockGuard],
         new_threshold: u32,
         signer: &(dyn Signer + Send + Sync),
         request_id: &str,
     ) -> Result<(u32, ScAddress, String), SaError> {
-        let source_pubkey =
-            signer
-                .public_key()
-                .await
-                .map_err(|e| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: format!("signer public_key fetch failed: {e}"),
-                })?;
-        let source_pubkey_strkey = stellar_strkey::ed25519::PublicKey(source_pubkey.0).to_string();
+        let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        let policy_addr = self
-            .identify_weighted_threshold_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::WeightedThreshold,
+                request_id,
             )
             .await?;
-
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-        let context_rule_scval = context_rule.as_scval()?;
 
         let view = self
             .get_weighted_threshold_view(
@@ -4835,26 +4710,19 @@ impl SignersManager {
             ScVal::Vec(Some(ScVec(target_args_vec))),
         ];
 
-        let expiry_rule_id = auth_rule_ids
-            .first()
-            .map(ContextRuleId::as_u32)
-            .unwrap_or(rule_id);
         let submit_result = self
             .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
                 "execute",
                 execute_args,
                 auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
-                "execute",
                 Some(ExpiryCheck {
-                    rule_id: expiry_rule_id,
+                    rule_id: first_auth_rule.as_u32(),
                 }),
                 request_id,
                 None,
-                Some(&borrowed(guards, &[])),
+                &borrowed(guards, &[]),
                 None,
             )
             .await?;
@@ -4868,15 +4736,16 @@ impl SignersManager {
     ///
     /// Acquires the per-rule mutex, then:
     ///
-    /// 1. Identifies the weighted-threshold-policy address.
+    /// 1. Reads the rule from both endpoints, which must agree on it, and
+    ///    identifies its weighted-threshold policy.
     /// 2. Pre-reads the current `threshold` and `signer_weights` (MANDATORY
     ///    pre-flight). The target signer's OLD weight is looked up by
-    ///    canonical-key byte-equality — `0` if the signer is absent from the
-    ///    map (matching OZ "no weight configured contributes zero" semantics).
+    ///    canonical-key byte-equality (`0` if the signer is absent from the
+    ///    map, matching OZ "no weight configured contributes zero" semantics).
     /// 3. Refuses client-side if the adjusted weight sum (current sum minus
     ///    the old weight plus the new weight) would fall below the current
     ///    threshold (mirrors OZ `InvalidThreshold`, code 3211,
-    ///    `weighted_threshold.rs:413-447`, SHA `a9c4216` — defense in depth).
+    ///    `weighted_threshold.rs:413-447`, SHA `a9c4216`, defense in depth).
     /// 4. Submits `set_signer_weight(signer, weight, context_rule,
     ///    smart_account)` routed through `execute()`.
     /// 5. Emits `SaSignerWeightChanged` audit row with the pre-read old weight.
@@ -4912,11 +4781,11 @@ impl SignersManager {
     ) -> Result<(), SaError> {
         self.refuse_mainnet_write()?;
 
-        if auth_rule_ids.is_empty() {
+        let Some(&first_auth_rule) = auth_rule_ids.first() else {
             return Err(SaError::WeightedThresholdInstallRefused {
                 reason: "set-signer-weight refused: auth_rule_ids must not be empty".to_owned(),
             });
-        }
+        };
 
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
         let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
@@ -4937,6 +4806,7 @@ impl SignersManager {
                 smart_account.clone(),
                 rule_id,
                 auth_rule_ids,
+                first_auth_rule,
                 &guards,
                 target_signer,
                 new_weight,
@@ -4951,28 +4821,27 @@ impl SignersManager {
                     .map(|s| redact_strkey_first5_last5(&s))
                     .unwrap_or_else(|_| "unknown".to_owned());
                 let tx_hash_redacted = stellar_agent_network::redact_tx_hash(tx_hash);
-                match self.audit_writer.lock() {
-                    Ok(mut writer) => {
-                        let entry = AuditEntry::new_sa_signer_weight_changed(
-                            rule_id,
-                            signer_identity_redacted.clone(),
-                            *old_weight,
-                            new_weight,
-                            RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
-                            tx_hash_redacted.clone(),
-                            RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
-                            self.chain_id.as_str(),
-                            request_id.clone(),
+                match self.write_state_row(|_| {
+                    AuditEntry::new_sa_signer_weight_changed(
+                        rule_id,
+                        signer_identity_redacted.clone(),
+                        *old_weight,
+                        new_weight,
+                        RedactedStrkey::from_already_redacted(policy_addr_redacted.clone()),
+                        tx_hash_redacted.clone(),
+                        RedactedStrkey::from_already_redacted(smart_account_redacted.clone()),
+                        self.chain_id.as_str(),
+                        request_id.clone(),
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(BaselineWriteError::Write(e)) => {
+                        warn!(
+                            error = %e,
+                            "set_signer_weight: SaSignerWeightChanged audit write failed"
                         );
-                        if let Err(e) = writer.write_entry(entry) {
-                            warn!(
-                                error = %e,
-                                "set_signer_weight: SaSignerWeightChanged audit write failed"
-                            );
-                        }
                     }
-                    Err(_poison) => {
-                        self.mark_audit_writer_degraded();
+                    Err(BaselineWriteError::Poisoned) => {
                         warn!(
                             target: "stellar_agent::audit",
                             rule_id,
@@ -5010,35 +4879,23 @@ impl SignersManager {
         smart_account: ScAddress,
         rule_id: u32,
         auth_rule_ids: &[ContextRuleId],
+        first_auth_rule: ContextRuleId,
         guards: &[RuleLockGuard],
         target_signer: crate::weighted_threshold_policy::WeightedThresholdSignerInput,
         new_weight: u32,
         signer: &(dyn Signer + Send + Sync),
         request_id: &str,
     ) -> Result<(u32, ScAddress, String), SaError> {
-        let source_pubkey =
-            signer
-                .public_key()
-                .await
-                .map_err(|e| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: format!("signer public_key fetch failed: {e}"),
-                })?;
-        let source_pubkey_strkey = stellar_strkey::ed25519::PublicKey(source_pubkey.0).to_string();
+        let source_pubkey_strkey = signer_source_strkey(signer).await?;
 
-        let policy_addr = self
-            .identify_weighted_threshold_policy(
-                smart_account.clone(),
+        let (policy_addr, context_rule_scval) = self
+            .rule_policy_to_retune(
+                &smart_account,
                 rule_id,
-                Some(&source_pubkey_strkey),
-                request_id.to_owned(),
+                RetunedPolicyKind::WeightedThreshold,
+                request_id,
             )
             .await?;
-
-        let context_rule = self
-            .fetch_context_rule_primary(smart_account.clone(), rule_id, Some(&source_pubkey_strkey))
-            .await?;
-        let context_rule_scval = context_rule.as_scval()?;
 
         let view = self
             .get_weighted_threshold_view(
@@ -5104,26 +4961,19 @@ impl SignersManager {
             ScVal::Vec(Some(ScVec(target_args_vec))),
         ];
 
-        let expiry_rule_id = auth_rule_ids
-            .first()
-            .map(ContextRuleId::as_u32)
-            .unwrap_or(rule_id);
         let submit_result = self
             .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
                 "execute",
                 execute_args,
                 auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
-                "execute",
                 Some(ExpiryCheck {
-                    rule_id: expiry_rule_id,
+                    rule_id: first_auth_rule.as_u32(),
                 }),
                 request_id,
                 None,
-                Some(&borrowed(guards, &[])),
+                &borrowed(guards, &[]),
                 None,
             )
             .await?;
@@ -5136,8 +4986,8 @@ impl SignersManager {
     /// Adds multiple signers to a context rule in ONE transaction via OZ
     /// `batch_add_signer(context_rule_id, Vec<Signer>)`
     /// (`examples/multisig-smart-account/account/src/contract.rs:43`,
-    /// `packages/accounts/src/smart_account/storage.rs:1053`, SHA `a9c4216`
-    /// — on-chain dup-check across existing + new signers, one
+    /// `packages/accounts/src/smart_account/storage.rs:1053`, SHA `a9c4216`;
+    /// on-chain dup-check across existing + new signers, one
     /// `SignerAdded` event per signer).
     ///
     /// Acquires the per-rule mutex, then:
@@ -5162,9 +5012,6 @@ impl SignersManager {
     /// A rule without a simple-threshold policy accepts a batch; adding
     /// signers cannot make a threshold unreachable.
     ///
-    /// The single-signer `add_signer` verb and its arg contract are
-    /// unchanged; this is an additive verb for the batch case.
-    ///
     /// # Pin record
     ///
     /// The batch keeps a pinned rule's pin record in step as
@@ -5180,10 +5027,10 @@ impl SignersManager {
     /// - [`SaError::MainnetWriteForbidden`]: the manager's passphrase names
     ///   mainnet or its primary endpoint is a mainnet-pattern URL; refused
     ///   before any signer key access and any request.
-    /// - [`SaError::BatchSignerAddRefused`] — the batch is empty (nothing to
+    /// - [`SaError::BatchSignerAddRefused`]: the batch is empty (nothing to
     ///   add), refused before acquiring the per-rule mutex, or one of its
     ///   signers is not a signer the wallet can decode.
-    /// - [`SaError::ContextRuleCapsExceeded`] — the batch would exceed
+    /// - [`SaError::ContextRuleCapsExceeded`]: the batch would exceed
     ///   `MAX_SIGNERS`.
     /// - The comparison, submission and recording errors of
     ///   [`Self::add_signer`].
@@ -5191,7 +5038,8 @@ impl SignersManager {
     ///   [`SaError::ContractInstanceUnsupported`]: a new verifier of a pinned
     ///   rule was refused under "Pin record".
     /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
-    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinCheckUnavailable`]:
+    ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PolicyPinMissing`] /
+    ///   [`SaError::PinCheckUnavailable`]:
     ///   the pinned-hash drift check of the rule refused before signing.
     #[allow(
         clippy::too_many_arguments,
@@ -5247,7 +5095,6 @@ impl SignersManager {
             "batch_add_signers",
             rule_id,
             &smart_account_strkey,
-            &smart_account_redacted,
             confirmed,
             &request_id,
         )
@@ -5299,21 +5146,12 @@ impl SignersManager {
             .await?];
         let before = compared[0].snapshot();
 
-        let current_signer_count = before.signer_count();
         let batch_len = u32::try_from(new_signers.len()).unwrap_or(u32::MAX);
-        let post_op_signer_count = current_signer_count.saturating_add(batch_len);
-
         // Mandatory pre-check (OZ MAX_SIGNERS = 15, mod.rs:526): the batch is
         // refused client-side BEFORE any submission if it would exceed the
-        // cap — the on-chain enforcement is a raw panic (storage.rs:1072 ->
+        // cap; the on-chain enforcement is a raw panic (storage.rs:1072 ->
         // :379), so this check names the cap explicitly for the operator.
-        if post_op_signer_count > MAX_SIGNERS {
-            return Err(SaError::ContextRuleCapsExceeded {
-                kind: "signers",
-                cur: current_signer_count,
-                max: MAX_SIGNERS,
-            });
-        }
+        check_signer_cap(before.signer_count(), batch_len)?;
 
         let signers_vec: VecM<ScVal> =
             new_signers
@@ -5327,7 +5165,7 @@ impl SignersManager {
         let pin_update = self
             .plan_signer_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &self.rule_account(smart_account_strkey),
                 before,
                 &external_verifiers(added.iter()),
                 overrides,
@@ -5337,17 +5175,15 @@ impl SignersManager {
 
         let auth_rule_ids = vec![ContextRuleId::from(rule_id)];
         let submitted = self
-            .submit_single_op(
+            .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
-                rule_id,
                 "batch_add_signer",
                 batch_add_signer_args,
                 &auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
                 Some(ExpiryCheck { rule_id }),
                 request_id,
+                None,
                 &borrowed(guards, &compared),
                 None,
             )
@@ -5419,7 +5255,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -5427,7 +5263,7 @@ impl SignersManager {
             added_ids,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
@@ -5446,28 +5282,28 @@ impl SignersManager {
     /// or unobservable hash degrades to [`PolicyIdentifiedKind::Unknown`]
     /// rather than failing the whole read.
     ///
-    /// Uses a single-RPC (primary only) wasm-hash fetch — this is a read-only
+    /// Uses a single-RPC (primary only) wasm-hash fetch; this is a read-only
     /// display aid, not a security gate, so the two-RPC divergence check used
     /// by the identify_* functions is not warranted here.
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `rule_id` — the context rule whose policies are classified.
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `rule_id`: the context rule whose policies are classified.
     /// - `source_account_strkey`: the source of the read simulations. `None`
     ///   simulates from [`SIMULATE_SENTINEL_G`] with no account lookup;
     ///   `Some(G)` fetches the account `G`, which must exist. No fee is paid.
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] — the `get_context_rule` simulation or
+    /// - [`SaError::DeploymentFailed`]: the `get_context_rule` simulation or
     ///   the `getLedgerEntries` wasm-hash fetch failed. Per-policy hash
     ///   absence/mismatch does NOT error; it classifies as `Unknown`.
     ///
     /// # Implements
     ///
     /// Policy observability: `stellar_rules_get`'s `policies: [{ address,
-    /// identified_kind }]` field (GH issue #7).
+    /// identified_kind }]` field.
     pub async fn classify_rule_policies(
         &self,
         smart_account: ScAddress,
@@ -5495,14 +5331,7 @@ impl SignersManager {
                 redacted_reason: format!("policy classification wasm-hash fetch failed: {e}"),
             })?;
 
-        let spending_limit_hash = stellar_agent_core::hex::decode_hex32(
-            crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256,
-        )
-        .map_err(|_| SaError::DeploymentFailed {
-            phase: "build",
-            redacted_reason: "SPENDING_LIMIT_POLICY_WASM_SHA256 const is not valid 64-char hex"
-                .to_owned(),
-        })?;
+        let spending_limit_hash = spending_limit_policy_wasm_hash()?;
 
         let mut out = Vec::with_capacity(context_rule.policies.len());
         for (addr, hash_opt) in context_rule.policies.iter().zip(primary_hashes.iter()) {
@@ -5532,8 +5361,8 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] — the simulation failed.
-    /// - [`SaError::AuthEntryConstructionFailed`] — RPC or XDR construction failure.
+    /// - [`SaError::DeploymentFailed`]: the simulation failed.
+    /// - [`SaError::AuthEntryConstructionFailed`]: RPC or XDR construction failure.
     pub async fn fetch_current_ledger(
         &self,
         smart_account: ScAddress,
@@ -5572,14 +5401,14 @@ impl SignersManager {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`], used for
+    /// - `smart_account`: the smart-account contract's [`ScAddress`], used for
     ///   forensic fields in error variants (`smart_account_redacted`).
-    /// - `verifier_addr` — the deployed verifier contract's [`ScAddress`].
-    /// - `rule_id` — the context rule this verifier is associated with (used for
+    /// - `verifier_addr`: the deployed verifier contract's [`ScAddress`].
+    /// - `rule_id`: the context rule this verifier is associated with (used for
     ///   error forensics only; no on-chain read against this rule).
-    /// - `source_account_strkey` — G-strkey of the fee-paying account (passed
+    /// - `source_account_strkey`: G-strkey of the fee-paying account (passed
     ///   through but not used for forensic ID).
-    /// - `request_id` — caller-supplied UUID for error correlation.
+    /// - `request_id`: caller-supplied UUID for error correlation.
     ///
     /// # Errors
     ///
@@ -5589,13 +5418,13 @@ impl SignersManager {
     /// - [`SaError::VerifierWasmNotInAllowlist`]: no code, or an effective
     ///   hash outside the allowlist (fail-closed; allowlist is the
     ///   authoritative gate).
-    /// - [`SaError::ContractInstanceUnsupported`] — the verifier's executable
+    /// - [`SaError::ContractInstanceUnsupported`]: the verifier's executable
     ///   is an external reference with no live tag entry (reason
     ///   `ExternalRefUnresolved`) or an endpoint returned a malformed entry
     ///   (reason `UndecodableInstance`); no flag overrides it.
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree
     ///   on the contract's executable before the allowlist check runs.
-    /// - [`SaError::DeploymentFailed`] (phase `"simulate"`) — `getLedgerEntries`
+    /// - [`SaError::DeploymentFailed`] (phase `"simulate"`): `getLedgerEntries`
     ///   RPC failure on primary or secondary.
     ///
     /// # Implements
@@ -5675,9 +5504,9 @@ impl SignersManager {
     /// - [`SaError::ContractInstanceUnsupported`]: an external reference
     ///   with no live tag entry (reason `ExternalRefUnresolved`), or a
     ///   malformed entry (reason `UndecodableInstance`); no flag overrides it.
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree.
-    /// - [`SaError::DeploymentFailed`] — RPC fetch failed.
-    pub(crate) async fn observe_contract(
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree.
+    /// - [`SaError::DeploymentFailed`]: RPC fetch failed.
+    pub(super) async fn observe_contract(
         &self,
         contract_addr: &ScAddress,
         contract_kind: ContractKind,
@@ -5773,7 +5602,7 @@ impl SignersManager {
     /// - [`SaError::SignerSetBaselineLegacy`]: the newest row is version 1
     ///   and `on_v1` is [`V1Handling::RefuseLegacy`].
     /// - [`SaError::AuditLog`]: audit-log integrity violation.
-    pub(crate) fn read_baseline_sync(
+    pub(super) fn read_baseline_sync(
         &self,
         rule_id: u32,
         smart_account_strkey: &str,
@@ -5798,7 +5627,7 @@ impl SignersManager {
                 request_id: request_id.to_owned(),
             });
         }
-        Ok(BaselineRead { payload, rule_id })
+        Ok(BaselineRead { payload })
     }
 
     /// Reads the newest signer-set state row of the rule `guard` locks, of
@@ -5844,8 +5673,6 @@ impl SignersManager {
     ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] (phase `simulate`): `baseline` was read
-    ///   for another rule than the one `guard` locks.
     /// - [`SaError::SignerSetDiverged`]: the chain differs from the row.
     /// - The observation errors of [`Self::list_signers`] and the version-1
     ///   projection errors of [`Self::verify_signer_set_against_chain`].
@@ -5857,16 +5684,6 @@ impl SignersManager {
         request_id: &str,
     ) -> Result<ComparedState, SaError> {
         let rule_id = guard.rule_id();
-        if baseline.rule_id != rule_id {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "signer-set comparison: the state row of rule {} was presented for rule \
-                     {rule_id}",
-                    baseline.rule_id
-                ),
-            });
-        }
         let smart_account_redacted = guard.smart_account_redacted();
         let smart_account =
             crate::managers::rules::parse_c_strkey_to_smart_account(guard.smart_account_strkey())?;
@@ -5919,7 +5736,7 @@ impl SignersManager {
     /// # Errors
     ///
     /// The errors of the two steps.
-    pub(crate) async fn verify_signer_set_locked(
+    async fn verify_signer_set_locked(
         &self,
         guard: &RuleLockGuard,
         on_v1: V1Handling,
@@ -5966,30 +5783,16 @@ impl SignersManager {
         let smart_account_redacted =
             redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
 
-        let (primary, secondary) = tokio::join!(
-            self.read_rule(
-                &self.primary_rpc_client,
+        let (primary, secondary) = self
+            .read_rule_from_both(
                 smart_account,
                 rule_id,
                 source_account_strkey,
                 catch_up,
-            ),
-            self.read_rule(
-                &self.secondary_rpc_client,
-                smart_account,
-                rule_id,
-                source_account_strkey,
-                catch_up,
-            ),
-        );
-        let (primary, secondary) = (primary?, secondary?);
-        Self::require_same_rule(
-            &primary.rule,
-            &secondary.rule,
-            rule_id,
-            &smart_account_redacted,
-            request_id,
-        )?;
+                &smart_account_redacted,
+                request_id,
+            )
+            .await?;
 
         let policies = primary.rule.policies.clone();
         let (threshold_policy, policy_count) = self
@@ -6004,7 +5807,7 @@ impl SignersManager {
 
         let (primary, secondary) = tokio::join!(
             self.complete_endpoint(
-                &self.primary_rpc_client,
+                RpcEndpointRole::Primary,
                 smart_account,
                 rule_id,
                 source_account_strkey,
@@ -6015,7 +5818,7 @@ impl SignersManager {
                 request_id,
             ),
             self.complete_endpoint(
-                &self.secondary_rpc_client,
+                RpcEndpointRole::Secondary,
                 smart_account,
                 rule_id,
                 source_account_strkey,
@@ -6089,6 +5892,51 @@ impl SignersManager {
         })
     }
 
+    /// Reads rule `rule_id` from both endpoints at the same time and requires
+    /// them to agree on it; returns the primary's read, then the secondary's.
+    ///
+    /// `catch_up` applies to each read; see [`Self::read_rule`].
+    ///
+    /// # Errors
+    ///
+    /// - The errors of [`Self::read_rule`], the primary's first.
+    /// - [`SaError::NetworkRpcDivergence`] of [`Self::require_same_rule`].
+    async fn read_rule_from_both(
+        &self,
+        smart_account: &ScAddress,
+        rule_id: u32,
+        source_account_strkey: Option<&str>,
+        catch_up: Option<CatchUp<'_>>,
+        smart_account_redacted: &str,
+        request_id: &str,
+    ) -> Result<(EndpointRead, EndpointRead), SaError> {
+        let (primary, secondary) = tokio::join!(
+            self.read_rule(
+                RpcEndpointRole::Primary,
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                catch_up,
+            ),
+            self.read_rule(
+                RpcEndpointRole::Secondary,
+                smart_account,
+                rule_id,
+                source_account_strkey,
+                catch_up,
+            ),
+        );
+        let (primary, secondary) = (primary?, secondary?);
+        Self::require_same_rule(
+            &primary.rule,
+            &secondary.rule,
+            rule_id,
+            smart_account_redacted,
+            request_id,
+        )?;
+        Ok((primary, secondary))
+    }
+
     /// Reads rule `rule_id` from one endpoint with the read's `latestLedger`.
     ///
     /// With `catch_up`, a read reporting a ledger below the floor is repeated
@@ -6096,14 +5944,22 @@ impl SignersManager {
     /// budget ends, whether its simulation succeeded or failed: an endpoint
     /// behind the confirmation does not hold a rule the confirmed transaction
     /// created yet.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::AuthEntryConstructionFailed`]: RPC or XDR construction
+    ///   failure, or a catch-up budget that ends.
+    /// - [`SaError::DeploymentFailed`]: simulation or decode failure, or an
+    ///   answer that holds another rule id.
     async fn read_rule(
         &self,
-        rpc_client: &StellarRpcClient,
+        role: RpcEndpointRole,
         smart_account: &ScAddress,
         rule_id: u32,
         source_account_strkey: Option<&str>,
         catch_up: Option<CatchUp<'_>>,
     ) -> Result<EndpointRead, SaError> {
+        let rpc_client = self.rpc_client(role);
         loop {
             let (outcome, ledger) = simulate_read_only_at_ledger(
                 rpc_client.url(),
@@ -6118,12 +5974,15 @@ impl SignersManager {
             if let Some(catch_up) = catch_up
                 && ledger < catch_up.floor
             {
-                self.catch_up_pause(rpc_client, "get_context_rule", ledger, catch_up)
+                self.catch_up_pause(role, "get_context_rule", ledger, catch_up)
                     .await?;
                 continue;
             }
             return Ok(EndpointRead {
-                rule: decode_context_rule_scval(outcome.map_err(SimulationFailure::into_shown)?)?,
+                rule: decode_requested_rule(
+                    outcome.map_err(SimulationFailure::into_shown)?,
+                    rule_id,
+                )?,
                 ledger,
                 threshold: None,
             });
@@ -6146,7 +6005,7 @@ impl SignersManager {
     )]
     async fn complete_endpoint(
         &self,
-        rpc_client: &StellarRpcClient,
+        role: RpcEndpointRole,
         smart_account: &ScAddress,
         rule_id: u32,
         source_account_strkey: Option<&str>,
@@ -6162,7 +6021,7 @@ impl SignersManager {
         loop {
             let (outcome, ledger) = self
                 .read_threshold(
-                    rpc_client,
+                    role,
                     policy,
                     smart_account,
                     rule_id,
@@ -6174,11 +6033,11 @@ impl SignersManager {
             if let Some(catch_up) = catch_up
                 && ledger < catch_up.floor
             {
-                self.catch_up_pause(rpc_client, "get_threshold", ledger, catch_up)
+                self.catch_up_pause(role, "get_threshold", ledger, catch_up)
                     .await?;
                 read = self
                     .read_rule(
-                        rpc_client,
+                        role,
                         smart_account,
                         rule_id,
                         source_account_strkey,
@@ -6215,7 +6074,7 @@ impl SignersManager {
     )]
     async fn read_threshold(
         &self,
-        rpc_client: &StellarRpcClient,
+        role: RpcEndpointRole,
         policy: &ScAddress,
         smart_account: &ScAddress,
         rule_id: u32,
@@ -6223,7 +6082,8 @@ impl SignersManager {
         smart_account_redacted: &str,
         request_id: &str,
     ) -> Result<(Result<u32, SaError>, u32), SaError> {
-        let source_kind = self.rpc_source_kind(rpc_client);
+        let source_kind = role.as_str();
+        let rpc_client = self.rpc_client(role);
         let read = simulate_read_only_at_ledger(
             rpc_client.url(),
             policy.clone(),
@@ -6275,12 +6135,12 @@ impl SignersManager {
     /// deadline.
     async fn catch_up_pause(
         &self,
-        rpc_client: &StellarRpcClient,
+        role: RpcEndpointRole,
         read: &'static str,
         latest_ledger: u32,
         catch_up: CatchUp<'_>,
     ) -> Result<(), SaError> {
-        let source_kind = self.rpc_source_kind(rpc_client);
+        let source_kind = role.as_str();
         let behind = BehindRead {
             read,
             source_kind,
@@ -6425,7 +6285,7 @@ impl SignersManager {
         request_id: &str,
     ) -> Result<(), SaError> {
         if primary.id == secondary.id
-            && primary.identities() == secondary.identities()
+            && primary.signer_entries() == secondary.signer_entries()
             && primary.policies == secondary.policies
         {
             return Ok(());
@@ -6521,7 +6381,7 @@ impl SignersManager {
         Err(observe_failed_after(
             rule_id,
             smart_account_redacted,
-            &submitted.tx_hash,
+            submitted,
             &cause,
             request_id,
         ))
@@ -6539,7 +6399,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         intended: SignerSetSnapshotV2,
         observation: ObservationV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> Result<SignerSetSnapshotV2, SaError> {
         let intended_digest = compute_signer_set_digest_v2(&intended).ok();
@@ -6552,7 +6412,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation.snapshot,
-            tx_hash,
+            submitted,
             request_id,
         ))
     }
@@ -6566,7 +6426,7 @@ impl SignersManager {
         smart_account_redacted: &str,
         intended: SignerSetSnapshotV2,
         observed: SignerSetSnapshotV2,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
     ) -> SaError {
         let expected = SignerSetView::V2(intended);
@@ -6578,14 +6438,14 @@ impl SignersManager {
             &observed,
             request_id,
         );
-        SaError::SignerSetDiverged {
+        submitted.confirmed_error(SaError::SignerSetDiverged {
             rule_id,
             expected,
             observed,
-            tx_hash: Some(tx_hash.to_owned()),
+            tx_hash: Some(submitted.tx_hash.clone()),
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
             request_id: request_id.to_owned(),
-        }
+        })
     }
 
     /// Writes a `SaSignerSetBaselinedV2` row recording `observation` as the
@@ -6704,9 +6564,13 @@ impl SignersManager {
     /// `build` receives the locked writer, so a row that anchors the chain
     /// tip reads it inside the same critical section as the write. A
     /// poisoned writer lock marks the manager's audit writer degraded and
-    /// returns [`BaselineWriteError::Poisoned`]; a failed write returns
-    /// [`BaselineWriteError::Write`]. Nothing is written in either case.
-    fn write_state_row(
+    /// returns [`BaselineWriteError::Poisoned`] with nothing written. A
+    /// failed write returns [`BaselineWriteError::Write`]; when it failed
+    /// after the row reached the file, the row stays. A later open of the log
+    /// accepts it, unless this writer refused another row behind it: on an
+    /// anchored log the anchor then names the refused state, the open refuses
+    /// with a tip-anchor mismatch, and `audit reanchor` comes first.
+    pub(super) fn write_state_row(
         &self,
         build: impl FnOnce(&AuditWriter) -> AuditEntry,
     ) -> Result<(), BaselineWriteError> {
@@ -6726,17 +6590,20 @@ impl SignersManager {
     ///
     /// # Errors
     ///
+    /// After a signed request, match these errors through [`SaError::inner`].
+    ///
     /// [`SaError::BaselineWriteFailed`] at stage `write` with the transaction
     /// hash when the row is not written.
     fn write_confirmed_state_row(
         &self,
         rule_id: u32,
         smart_account_redacted: &str,
-        tx_hash: &str,
+        submitted: &crate::submit::SubmitInvokeResult,
         request_id: &str,
         build: impl FnOnce(&AuditWriter) -> AuditEntry,
     ) -> Result<(), SaError> {
         self.write_state_row(build).map_err(|e| {
+            let tx_hash = submitted.tx_hash.as_str();
             warn!(
                 target: "stellar_agent::audit",
                 rule_id,
@@ -6746,7 +6613,7 @@ impl SignersManager {
                 request_id = %request_id,
                 "signer-set state row of a confirmed transaction not written"
             );
-            SaError::BaselineWriteFailed {
+            submitted.confirmed_error(SaError::BaselineWriteFailed {
                 rule_id,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted,
@@ -6755,7 +6622,7 @@ impl SignersManager {
                 stage: BASELINE_WRITE_STAGE_WRITE,
                 reason: baseline_write_reason(&e.to_string()),
                 request_id: request_id.to_owned(),
-            }
+            })
         })
     }
 
@@ -6773,17 +6640,18 @@ impl SignersManager {
     ///   log usually refuses them as well.
     ///
     /// Returns the added ids, or the refusal of the outcome or of a state
-    /// row write.
+    /// row write. A pin row that is not written is a warning beside such a
+    /// refusal, and [`SaError::PinRecordWriteFailed`] otherwise.
     fn record_confirmed_add<Ids: AsRef<[u32]>>(
         &self,
         verb: &str,
         rule_id: u32,
         smart_account_strkey: &str,
-        smart_account_redacted: &str,
         confirmed: ConfirmedSignerAdd<Ids>,
         request_id: &str,
     ) -> Result<Ids, SaError> {
-        let account = account_digest(&self.network_passphrase, smart_account_strkey);
+        let account = self.rule_account(smart_account_strkey);
+        let smart_account_redacted = account.smart_account_redacted();
         let recorded = confirmed
             .outcome
             .inspect_err(|err| warn_failed(verb, smart_account_redacted, err))
@@ -6792,14 +6660,14 @@ impl SignersManager {
                     self.write_confirmed_state_row(
                         rule_id,
                         smart_account_redacted,
-                        &mutation.tx_hash,
+                        &mutation.submitted,
                         request_id,
                         |_| {
                             AuditEntry::new_sa_signer_added_v2(
                                 rule_id,
                                 *signer_id,
                                 &mutation.resulting,
-                                account,
+                                *account.account_digest(),
                                 RedactedStrkey::from_already_redacted(smart_account_redacted),
                                 self.chain_id.as_str(),
                                 request_id,
@@ -6807,16 +6675,18 @@ impl SignersManager {
                         },
                     )?;
                 }
-                Ok(added_ids)
+                Ok((added_ids, mutation.submitted))
             });
-        self.write_pin_rows(
+        let pinned = self.write_pin_rows(
             rule_id,
-            smart_account_redacted,
+            &account,
             confirmed.pin_update,
             PinsUpdateReason::SignerAdded,
+            recorded.as_ref().ok().map(|(_, submitted)| submitted),
             request_id,
         );
-        recorded
+        let (added_ids, _) = recorded?;
+        pinned.map(|()| added_ids)
     }
 
     /// Writes the pin rows a wallet mutation of rule `rule_id` planned: the
@@ -6826,32 +6696,49 @@ impl SignersManager {
     /// Every caller holds the rule's lock, from the read of the record it
     /// planned from through this write, so no other wallet verb on the rule
     /// writes a pin row in between.
+    ///
+    /// # Errors
+    ///
+    /// [`SaError::PinRecordWriteFailed`] with the reason of the first row that
+    /// was not written; every row is attempted. `submitted` is the confirmed
+    /// change the rows record, `None` when nothing was submitted.
     fn write_pin_rows(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         pin_update: Option<PlannedPinUpdate>,
         reason: PinsUpdateReason,
+        submitted: Option<&crate::submit::SubmitInvokeResult>,
         request_id: &str,
-    ) {
+    ) -> Result<(), SaError> {
         let Some(update) = pin_update else {
-            return;
+            return Ok(());
         };
-        crate::managers::verifiers::write_pending_override_rows(
+        let smart_account_redacted = account.smart_account_redacted();
+        let overrides = crate::managers::verifiers::write_pending_override_rows(
             self,
             smart_account_redacted,
             rule_id,
             request_id,
             &update.pending_overrides,
         );
-        crate::managers::verifiers::write_pins_updated_row(
+        let pins = crate::managers::verifiers::write_pins_updated_row(
             self,
-            smart_account_redacted,
+            account,
             rule_id,
             reason,
             &update.record,
             request_id,
         );
+        overrides.and(pins).map_err(|e| {
+            pin_record_write_failed(
+                rule_id,
+                smart_account_redacted,
+                submitted,
+                baseline_write_reason(&e.to_string()),
+                request_id,
+            )
+        })
     }
 
     /// Fetches the on-chain `ContextRule` via the primary RPC (simulate read-only).
@@ -6883,8 +6770,8 @@ impl SignersManager {
     /// # Errors
     ///
     /// - [`SaError::DeploymentFailed`]: simulation or decode failure (the
-    ///   rule does not exist, the `ContextRule` ScVal is malformed, or a
-    ///   signer does not decode).
+    ///   rule does not exist, the `ContextRule` ScVal is malformed or holds
+    ///   another rule id, or a signer does not decode).
     pub async fn get_rule_signers(
         &self,
         smart_account: ScAddress,
@@ -6894,14 +6781,7 @@ impl SignersManager {
         let rule = self
             .fetch_context_rule_primary(smart_account, rule_id, source_account_strkey)
             .await?;
-        Ok(rule
-            .signers
-            .iter()
-            .map(|(id, signer)| SignerEntryV2 {
-                id: *id,
-                identity: signer.to_identity_v2(),
-            })
-            .collect())
+        Ok(rule.signer_entries())
     }
 
     async fn fetch_context_rule(
@@ -6922,16 +6802,13 @@ impl SignersManager {
             self.timeout,
         )
         .await?;
-        decode_context_rule_scval(scval)
+        decode_requested_rule(scval, rule_id)
     }
 
-    fn rpc_source_kind(&self, rpc_client: &StellarRpcClient) -> &'static str {
-        if std::ptr::eq(rpc_client, &self.primary_rpc_client) {
-            "primary"
-        } else if std::ptr::eq(rpc_client, &self.secondary_rpc_client) {
-            "secondary"
-        } else {
-            "rpc"
+    fn rpc_client(&self, role: RpcEndpointRole) -> &StellarRpcClient {
+        match role {
+            RpcEndpointRole::Primary => &self.primary_rpc_client,
+            RpcEndpointRole::Secondary => &self.secondary_rpc_client,
         }
     }
 
@@ -6976,17 +6853,8 @@ impl SignersManager {
             .await?];
         let before = compared[0].snapshot();
 
-        let current_signer_count = before.signer_count();
-        let post_op_signer_count = current_signer_count.saturating_add(1);
-
         // Cap check (MAX_SIGNERS = 15 per OZ `mod.rs:526`).
-        if post_op_signer_count > MAX_SIGNERS {
-            return Err(SaError::ContextRuleCapsExceeded {
-                kind: "signers",
-                cur: current_signer_count,
-                max: MAX_SIGNERS,
-            });
-        }
+        let post_op_signer_count = check_signer_cap(before.signer_count(), 1)?;
 
         // Adding a signer raises the count, so the invariant only fails for
         // a threshold already above the count (a corrupted on-chain state). A
@@ -6998,7 +6866,7 @@ impl SignersManager {
                 threshold.threshold,
                 threshold.threshold,
                 &ThresholdAffectingOp::AddSigner {
-                    signer_type: identity_kind_label(&identity).to_owned(),
+                    signer_type: "unknown".to_owned(),
                     signer_id: None,
                 },
                 smart_account_redacted,
@@ -7009,7 +6877,7 @@ impl SignersManager {
         let pin_update = self
             .plan_signer_add_pin_update(
                 rule_id,
-                smart_account_redacted,
+                &self.rule_account(smart_account_strkey),
                 before,
                 &external_verifiers(std::iter::once(&added)),
                 overrides,
@@ -7024,20 +6892,18 @@ impl SignersManager {
         let add_signer_args = vec![ScVal::U32(rule_id), new_signer];
 
         let submitted = self
-            .submit_single_op(
+            .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
-                rule_id,
                 "add_signer",
                 add_signer_args,
                 &auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
                 // Expiry check at signing-path entry.
                 // Refuses with `SaError::RuleExpired` when `valid_until <
                 // latest_ledger`.
                 Some(ExpiryCheck { rule_id }),
                 request_id,
+                None,
                 &borrowed(guards, &compared),
                 // The add reads the assigned signer id from the return value.
                 Some(ExpectedReturn::U32),
@@ -7092,13 +6958,7 @@ impl SignersManager {
     ) -> Result<(u32, ConfirmedMutation), SaError> {
         let simulated_id =
             extract_u32_return(&submitted.return_val, "add_signer").map_err(|e| {
-                observe_failed_after(
-                    rule_id,
-                    smart_account_redacted,
-                    &submitted.tx_hash,
-                    &e,
-                    request_id,
-                )
+                observe_failed_after(rule_id, smart_account_redacted, &submitted, &e, request_id)
             })?;
         let observation = self
             .observe_confirmed(
@@ -7124,7 +6984,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -7136,7 +6996,7 @@ impl SignersManager {
                 smart_account_redacted,
                 with_added_signers(before, [(simulated_id, identity)]),
                 resulting,
-                &submitted.tx_hash,
+                &submitted,
                 request_id,
             ));
         }
@@ -7145,7 +7005,7 @@ impl SignersManager {
             simulated_id,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
@@ -7181,7 +7041,7 @@ impl SignersManager {
     async fn plan_signer_add_pin_update(
         &self,
         rule_id: u32,
-        smart_account_redacted: &str,
+        account: &RuleAccount,
         live: &SignerSetSnapshotV2,
         new_verifiers: &[ScAddress],
         overrides: PinOverrides,
@@ -7190,6 +7050,7 @@ impl SignersManager {
         if new_verifiers.is_empty() {
             return Ok(None);
         }
+        let smart_account_redacted = account.smart_account_redacted();
         for verifier in new_verifiers {
             let observation = self
                 .observe_contract(
@@ -7213,10 +7074,7 @@ impl SignersManager {
             }
         }
         let Some(record) = crate::managers::verifiers::read_pinned_hashes_for_rule(
-            self,
-            rule_id,
-            smart_account_redacted,
-            request_id,
+            self, rule_id, account, request_id,
         )?
         else {
             debug!(
@@ -7310,18 +7168,16 @@ impl SignersManager {
         let remove_signer_args = vec![ScVal::U32(rule_id), ScVal::U32(signer_id)];
 
         let submitted = self
-            .submit_single_op(
+            .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
-                rule_id,
                 "remove_signer",
                 remove_signer_args,
                 &auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
                 // Expiry check at signing-path entry.
                 Some(ExpiryCheck { rule_id }),
                 request_id,
+                None,
                 &borrowed(guards, &compared),
                 None,
             )
@@ -7343,13 +7199,13 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
         Ok(ConfirmedMutation {
             resulting,
-            tx_hash: submitted.tx_hash,
+            submitted,
         })
     }
 
@@ -7407,7 +7263,7 @@ impl SignersManager {
         // `smart_account.__check_auth` → `policy.enforce` →
         // `smart_account.require_auth()` → re-entry (forbidden).
         // Via execute: `execute(smart_account, policy, "set_threshold", ...)` →
-        // top-level `execute` auth satisfies the inner `require_auth` — no re-entry.
+        // top-level `execute` auth satisfies the inner `require_auth` (no re-entry).
         //
         // The OpenZeppelin smart-account contract exposes
         // `execute(target, target_fn, target_args)`, and the threshold policy
@@ -7443,18 +7299,16 @@ impl SignersManager {
         // `e.current_contract_address().require_auth()`.
         let policy_auth_rule_ids = vec![ContextRuleId::from(rule_id)];
         let submitted = self
-            .submit_single_op(
+            .submit_signed_invoke(
                 smart_account.clone(),
-                &smart_account,
-                rule_id,
                 "execute",
                 execute_args,
                 &policy_auth_rule_ids,
                 signer,
-                &source_pubkey_strkey,
                 // Expiry check at signing-path entry.
                 Some(ExpiryCheck { rule_id }),
                 request_id,
+                None,
                 &borrowed(guards, &compared),
                 None,
             )
@@ -7482,7 +7336,7 @@ impl SignersManager {
             smart_account_redacted,
             intended,
             observation,
-            &submitted.tx_hash,
+            &submitted,
             request_id,
         )?;
 
@@ -7490,119 +7344,47 @@ impl SignersManager {
             previous,
             ConfirmedMutation {
                 resulting,
-                tx_hash: submitted.tx_hash,
+                submitted,
             },
         ))
     }
 
-    /// Submits a single `InvokeHostFunction` op transaction and returns the
-    /// confirmed result: the simulated return value, the transaction hash
-    /// and the confirmation ledger.
-    ///
-    /// `rule_locks` is the verb's held-lock context: the target's guard and
-    /// the verb's comparison of it, so the submit path compares nothing
-    /// again for the target and acquires no lock.
-    ///
-    /// Uses the six-stage flow (build → simulate → build_auth →
-    /// sign_auth → delegated_entry → resimulate → envelope-sign → submit).
-    ///
-    /// `auth_address` — the `ScAddress` the simulation records a
-    /// `SorobanCredentials::Address` auth entry for.  For all current callers,
-    /// `contract == auth_address` (smart account): `add_signer`, `remove_signer`,
-    /// and `execute` all call `e.current_contract_address().require_auth()`.
-    /// The `set_threshold` path is always routed through `execute()` to avoid
-    /// Soroban re-entry (see `set_threshold_locked_inner` execute-path inline).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "irreducible six-stage flow args + additive expiry_check param"
-    )]
-    async fn submit_single_op(
-        &self,
-        contract: ScAddress,
-        auth_address: &ScAddress,
-        _rule_id: u32,
-        entrypoint: &'static str,
-        invoke_args: Vec<ScVal>,
-        auth_rule_ids: &[ContextRuleId],
-        signer: &(dyn Signer + Send + Sync),
-        source_pubkey_strkey: &str,
-        expiry_check: Option<ExpiryCheck>,
-        request_id: &str,
-        rule_locks: &BorrowedRuleLocks<'_>,
-        expected_return: Option<ExpectedReturn>,
-    ) -> Result<crate::submit::SubmitInvokeResult, SaError> {
-        self.submit_signed_invoke(
-            contract,
-            auth_address,
-            entrypoint,
-            invoke_args,
-            auth_rule_ids,
-            signer,
-            source_pubkey_strkey,
-            entrypoint,
-            expiry_check,
-            request_id,
-            None,
-            Some(rule_locks),
-            expected_return,
-        )
-        .await
-    }
-
-    /// Thin delegating wrapper that forwards to
+    /// Thin delegating wrapper that forwards a smart-account invocation to
     /// [`crate::submit::submit_signed_invoke`].
     ///
-    /// `auth_address` — the `ScAddress` the simulation records a
-    /// `SorobanCredentials::Address` auth entry for. In all current call sites,
-    /// `contract == auth_address` (smart account) because all invoked entrypoints
-    /// (`add_signer`, `remove_signer`, `execute`) call
-    /// `e.current_contract_address().require_auth()`. The parameter is retained
-    /// for correctness should a future entrypoint require a different credential.
-    ///
-    /// The caller-supplied `_source_pubkey_strkey` is no longer forwarded —
-    /// the free function derives the pubkey inline from the signer. The
-    /// parameter is kept on this wrapper signature to avoid a breaking change
-    /// to the six call sites in this file; the leading `_` discards the value
-    /// at the binding site without a `let _ =` drop statement.
+    /// All invoked entrypoints (`add_signer`, `batch_add_signer`,
+    /// `remove_signer`, `execute`) call
+    /// `e.current_contract_address().require_auth()`, so `contract` is both
+    /// the target contract and the address of the signed credentials.
+    /// `entrypoint` also serves as the observability `op_label`.
     ///
     /// Every call runs the pinned-hash drift check through this manager
     /// ([`crate::submit::PinCheck`]) with `request_id`; `migrating_rule`
     /// names the rule whose verifier check is skipped, and only
     /// [`Self::submit_migration_step`] sets it. `rule_locks` is the caller's
-    /// held-lock context, `None` when the caller holds no lock and the
-    /// submit path acquires the locks of the rules it checks.
-    /// `expected_return` is the shape a caller that reads an id from the
-    /// return value requires of the simulated result before signing
-    /// ([`ExpectedReturn`]).
-    ///
-    /// # Implements
-    ///
-    /// Atomic signer-threshold update — delegated to free function.
-    /// Session-key expiry check — `expiry_check` passed through.
+    /// held-lock context. `expected_return` is the shape a caller that reads
+    /// an id from the return value requires of the simulated result before
+    /// signing ([`ExpectedReturn`]).
     #[allow(
         clippy::too_many_arguments,
-        reason = "expiry_check and _source_pubkey_strkey are additive to the pre-existing \
-                  arg set; the free function carries the full body"
+        reason = "target contract, entrypoint, args, auth rules, signer, expiry check, \
+                  correlation id, migration flag, held rule locks and expected return shape"
     )]
     async fn submit_signed_invoke(
         &self,
         contract: ScAddress,
-        auth_address: &ScAddress,
         entrypoint: &'static str,
         invoke_args: Vec<ScVal>,
         auth_rule_ids: &[ContextRuleId],
         signer: &(dyn Signer + Send + Sync),
-        _source_pubkey_strkey: &str,
-        op_label: &'static str,
         expiry_check: Option<ExpiryCheck>,
         request_id: &str,
         migrating_rule: Option<crate::submit::MigratingRule>,
-        rule_locks: Option<&BorrowedRuleLocks<'_>>,
+        rule_locks: &BorrowedRuleLocks<'_>,
         expected_return: Option<ExpectedReturn>,
     ) -> Result<crate::submit::SubmitInvokeResult, SaError> {
         // Convert ScAddress → C-strkey for the free function.
         let contract_strkey = scaddress_to_strkey(&contract)?;
-        let auth_address_strkey = scaddress_to_strkey(auth_address)?;
 
         let admission = self
             .intent_admission
@@ -7619,14 +7401,13 @@ impl SignersManager {
             })?;
         let invoke_args_vecm: VecM<ScVal> =
             invoke_args
-                .clone()
                 .try_into()
                 .map_err(|e| SaError::AuthEntryConstructionFailed {
                     stage: "auth_contexts_args",
                     redacted_reason: format!("encode {entrypoint} args VecM: {e:?}"),
                 })?;
         let host_function = HostFunction::InvokeContract(InvokeContractArgs {
-            contract_address: contract.clone(),
+            contract_address: contract,
             function_name,
             args: invoke_args_vecm,
         });
@@ -7635,10 +7416,7 @@ impl SignersManager {
             crate::submit::SubmitInvokeArgs::builder()
                 .admission(stellar_agent_network::SigningAdmission::NoValue(admission))
                 .target_contract(&contract_strkey)
-                // auth_address differs from target_contract when the entrypoint's
-                // require_auth credential is a different address; pass it
-                // explicitly so the auth-entry locator finds the right entry.
-                .auth_address(auth_address_strkey.as_str())
+                .auth_address(contract_strkey.as_str())
                 .auth_rule_ids(auth_rule_ids)
                 .host_function(host_function)
                 .signer(signer)
@@ -7647,14 +7425,14 @@ impl SignersManager {
                 .network_passphrase(&self.network_passphrase)
                 .chain_id(&self.chain_id)
                 .timeout(self.timeout)
-                .op_label(op_label)
+                .op_label(entrypoint)
                 .maybe_expiry_check(expiry_check)
                 .pin_check(crate::submit::PinCheck {
                     signers_manager: self,
                     request_id,
                     migrating_rule,
                 })
-                .maybe_rule_locks(rule_locks)
+                .rule_locks(rule_locks)
                 .maybe_expected_return(expected_return)
                 .build(),
         )
@@ -7667,12 +7445,20 @@ impl SignersManager {
 /// The overrides `rules create` takes, applied to a verifier or policy a
 /// wallet mutation pins for an existing rule.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PinOverrides {
+pub(super) struct PinOverrides {
     /// Admit a mutable contract, recording a mutable-contract override.
-    pub(crate) accept_mutable_verifier: bool,
+    pub(super) accept_mutable_verifier: bool,
     /// Admit a contract whose hash is outside the allowlist, recording an
     /// unknown-contract override.
-    pub(crate) accept_unknown_verifier: bool,
+    pub(super) accept_unknown_verifier: bool,
+}
+
+/// The kind of policy a retune changes, each with its own wasm-hash
+/// allowlist and refusals.
+#[derive(Clone, Copy, Debug)]
+enum RetunedPolicyKind {
+    SpendingLimit,
+    WeightedThreshold,
 }
 
 /// A policy of an on-chain `ContextRule`, with the number of policies the
@@ -7835,11 +7621,40 @@ pub(crate) enum V1Handling {
     RefuseLegacy,
 }
 
+/// Which configured RPC endpoint of a [`SignersManager`] a read targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcEndpointRole {
+    Primary,
+    Secondary,
+}
+
+impl RpcEndpointRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+        }
+    }
+}
+
+/// Checks that adding `added` signers to `current_signer_count` does not exceed
+/// OZ `MAX_SIGNERS`, returning the post-op signer count.
+fn check_signer_cap(current_signer_count: u32, added: u32) -> Result<u32, SaError> {
+    let post_op_signer_count = current_signer_count.saturating_add(added);
+    if post_op_signer_count > MAX_SIGNERS {
+        return Err(SaError::ContextRuleCapsExceeded {
+            kind: "signers",
+            cur: current_signer_count,
+            max: MAX_SIGNERS,
+        });
+    }
+    Ok(post_op_signer_count)
+}
+
 /// A rule's newest signer-set state row, read under the rule's lock by
 /// [`SignersManager::read_baseline_locked`] for one comparison.
 pub(crate) struct BaselineRead {
     payload: SignerSetViewPayload,
-    rule_id: u32,
 }
 
 /// The result of a comparison that matched: the observed view in the row's
@@ -7853,7 +7668,7 @@ pub(crate) struct ComparedState {
 
 impl ComparedState {
     /// The compared rule.
-    pub(crate) fn rule_id(&self) -> u32 {
+    fn rule_id(&self) -> u32 {
         self.observation.rule_id
     }
 
@@ -7868,17 +7683,17 @@ impl ComparedState {
     }
 
     /// The version-2 snapshot the observation built.
-    pub(crate) fn snapshot(&self) -> &SignerSetSnapshotV2 {
+    fn snapshot(&self) -> &SignerSetSnapshotV2 {
         &self.observation.snapshot
     }
 
     /// The rule's attached policies, in the rule's order.
-    pub(crate) fn policies(&self) -> &[ScAddress] {
+    fn policies(&self) -> &[ScAddress] {
         &self.observation.policies
     }
 
     /// The number of attached policies, for a threshold-policy refusal.
-    pub(crate) fn policy_count(&self) -> u32 {
+    fn policy_count(&self) -> u32 {
         self.observation.policy_count
     }
 
@@ -7888,7 +7703,7 @@ impl ComparedState {
     }
 
     /// The primary endpoint's verbatim `get_context_rule` value.
-    pub(crate) fn primary_rule(&self) -> &ScVal {
+    fn primary_rule(&self) -> &ScVal {
         &self.observation.primary_rule
     }
 }
@@ -7918,8 +7733,8 @@ enum Classified {
 struct ConfirmedMutation {
     /// The validated resulting snapshot.
     resulting: SignerSetSnapshotV2,
-    /// The confirmed transaction's hash.
-    tx_hash: String,
+    /// The transaction and the signed request that produced this state.
+    submitted: crate::submit::SubmitInvokeResult,
 }
 
 /// The verifier reconciliation a refresh plans for a rule's pin record.
@@ -7936,24 +7751,25 @@ enum RefreshPinPlan {
 
 /// A migration pair that completed: both transactions confirmed and both
 /// state rows were written.
-pub(crate) struct MigratedPair {
+pub(super) struct MigratedPair {
     /// The confirmed removal's transaction hash.
-    pub(crate) remove_tx_hash: String,
+    pub(super) remove_tx_hash: String,
     /// The confirmed add's transaction hash.
-    pub(crate) add_tx_hash: String,
+    pub(super) add_tx_hash: String,
     /// The id the chain assigned to the restored signer.
-    pub(crate) new_signer_id: u32,
+    pub(super) new_signer_id: u32,
 }
 
 /// A migration pair that stopped: the refusal or failure, and the add that
 /// completes the pair once its removal was sent.
-pub(crate) struct PairFailure {
-    /// The error the pair stopped on, as the step raised it.
-    pub(crate) error: SaError,
+pub(super) struct PairFailure {
+    /// The error the pair stopped on. After a signed request, match it through
+    /// [`SaError::inner`].
+    pub(super) error: SaError,
     /// The add that completes the pair; `None` when the removal was not
     /// sent or the add confirmed. See "Pending add" on
     /// [`SignersManager::migrate_signer_pair`].
-    pub(crate) pending_add: Option<PendingAddStep>,
+    pub(super) pending_add: Option<PendingAddStep>,
 }
 
 /// A signer add whose transaction confirmed: the outcome of the steps after
@@ -7969,28 +7785,51 @@ struct ConfirmedSignerAdd<Ids> {
     pin_update: Option<PlannedPinUpdate>,
 }
 
-/// A policy attach or removal whose transaction confirmed.
+/// A policy attach whose transaction confirmed.
+pub(crate) struct ConfirmedPolicyAttach {
+    /// The confirmed submission.
+    pub(crate) submitted: crate::submit::SubmitInvokeResult,
+    /// The parsed policy id and threshold-recording outcome, or the refusal
+    /// when the confirmed return value carries no `u32` policy id.
+    pub(crate) outcome: PolicyAttachOutcome,
+}
+
+/// Post-confirmation outcome of [`SignersManager::attach_policy`].
+pub(crate) enum PolicyAttachOutcome {
+    /// Confirmed return value carried `policy_id`; `recorded` is the outcome
+    /// of recording the threshold change (`Ok(())` for non-threshold policies).
+    Recorded {
+        /// On-chain policy id returned by `add_policy`.
+        policy_id: u32,
+        /// Recording outcome for a simple-threshold policy, or `Ok(())`.
+        recorded: Result<(), SaError>,
+    },
+    /// Confirmed return value did not carry a `u32` policy id.
+    UnparsedReturn(SaError),
+}
+
+/// A policy removal whose transaction confirmed.
 ///
 /// A confirmed policy change is a fact on chain, so what the entry read from
 /// the confirmed return value sits beside the recording outcome. The entry
 /// has written its pin rows, and the caller writes its policy row from
 /// `parsed` whatever `recorded` holds.
-pub(crate) struct ConfirmedThresholdChange<T> {
+pub(super) struct ConfirmedThresholdChange<T> {
     /// The confirmed submission.
-    pub(crate) submitted: crate::submit::SubmitInvokeResult,
+    pub(super) submitted: crate::submit::SubmitInvokeResult,
     /// What the entry read from `submitted.return_val`: the attach's policy
     /// id, `None` only when the return value is not a `u32`; nothing for a
     /// detach.
-    pub(crate) parsed: T,
-    /// The outcome of the observation, the validation and the threshold row
-    /// after confirmation; `Ok(())` for a policy other than the
-    /// simple-threshold policy.
-    pub(crate) recorded: Result<(), SaError>,
+    pub(super) parsed: T,
+    /// The refusal of the observation, the validation or the threshold row of
+    /// the simple-threshold policy after confirmation, otherwise the outcome
+    /// of the pin rows.
+    pub(super) recorded: Result<(), SaError>,
 }
 
 /// Why an audit row was not written.
 #[derive(Debug, thiserror::Error)]
-enum BaselineWriteError {
+pub(super) enum BaselineWriteError {
     /// The audit-log writer lock is poisoned.
     #[error("the audit-log writer lock is poisoned")]
     Poisoned,
@@ -8131,7 +7970,10 @@ fn project_v1(obs: &ObservationV2) -> Result<ObservedSignerSet, SaError> {
         Err((index, id, reason)) => {
             return Err(SaError::DeploymentFailed {
                 phase: "simulate",
-                redacted_reason: unrecognised_signer_reason(*index, *id, reason),
+                redacted_reason: format!(
+                    "get_context_rule: {}",
+                    unrecognised_signer_reason(*index, *id, reason)
+                ),
             });
         }
     };
@@ -8199,12 +8041,10 @@ fn classify_against(view: &SignerSetView, obs: &ObservationV2) -> Result<Classif
     Ok(Classified::Matched { observed })
 }
 
-/// The reason a rule read refuses a signer at `index` (id `id`) the wallet
-/// cannot represent.
+/// The unprefixed reason a rule read refuses a signer at `index` (id `id`) the
+/// wallet cannot represent.
 fn unrecognised_signer_reason(index: usize, id: u32, reason: &SignerDecodeError) -> String {
-    format!(
-        "get_context_rule: signer at index {index} (id {id}) is not a recognised Signer: {reason}"
-    )
+    format!("signer at index {index} (id {id}) is not a recognised Signer: {reason}")
 }
 
 /// The first 8 bytes, as hex, of the SHA-256 of `value`'s XDR encoding, or
@@ -8213,7 +8053,7 @@ fn scval_digest_first8(value: &ScVal) -> String {
     use stellar_xdr::{Limits, WriteXdr};
     value.to_xdr(Limits::none()).map_or_else(
         |_| "encode_error".to_owned(),
-        |bytes| hex::encode(&Sha256::digest(bytes)[..8]),
+        |bytes| hash_first8_hex(&Sha256::digest(bytes).into()),
     )
 }
 
@@ -8255,14 +8095,7 @@ fn snapshot_of_rule(
     rule: &OnChainContextRule,
     threshold: Option<ThresholdObservation>,
 ) -> Result<SignerSetSnapshotV2, SaError> {
-    let mut signers: Vec<SignerEntryV2> = rule
-        .signers
-        .iter()
-        .map(|(id, signer)| SignerEntryV2 {
-            id: *id,
-            identity: signer.to_identity_v2(),
-        })
-        .collect();
+    let mut signers = rule.signer_entries();
     signers.sort_by_key(|entry| entry.id);
     let snapshot = SignerSetSnapshotV2 { signers, threshold };
     snapshot.validate().map_err(|e| SaError::DeploymentFailed {
@@ -8272,31 +8105,56 @@ fn snapshot_of_rule(
     Ok(snapshot)
 }
 
+/// The [`SaError::PinRecordWriteFailed`] of a pin or override row of rule
+/// `rule_id` that was not written because of `reason`, a bounded text.
+///
+/// `submitted` is the confirmed change the row records, which the error names
+/// and whose signed request it carries. `None` when nothing was submitted.
+pub(super) fn pin_record_write_failed(
+    rule_id: u32,
+    smart_account_redacted: &str,
+    submitted: Option<&crate::submit::SubmitInvokeResult>,
+    reason: String,
+    request_id: &str,
+) -> SaError {
+    let error = SaError::PinRecordWriteFailed {
+        rule_id,
+        smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
+        tx_hash: submitted.map(|submitted| submitted.tx_hash.clone()),
+        reason,
+        request_id: request_id.to_owned(),
+    };
+    match submitted {
+        Some(submitted) => submitted.confirmed_error(error),
+        None => error,
+    }
+}
+
 /// The [`SaError::BaselineWriteFailed`] at stage `observe` of a confirmed
 /// transaction whose resulting state could not be observed because of
 /// `cause`.
-pub(crate) fn observe_failed_after(
+fn observe_failed_after(
     rule_id: u32,
     smart_account_redacted: &str,
-    tx_hash: &str,
+    submitted: &crate::submit::SubmitInvokeResult,
     cause: &SaError,
     request_id: &str,
 ) -> SaError {
     warn!(
         rule_id,
         smart_account_redacted = %smart_account_redacted,
-        tx_hash,
+        tx_hash = %submitted.tx_hash,
         cause = cause.wire_code(),
         "the confirmed signer-set state could not be observed"
     );
-    SaError::BaselineWriteFailed {
+    submitted.confirmed_error(SaError::BaselineWriteFailed {
         rule_id,
         smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
-        tx_hash: Some(tx_hash.to_owned()),
+        tx_hash: Some(submitted.tx_hash.clone()),
         stage: BASELINE_WRITE_STAGE_OBSERVE,
         reason: baseline_observe_reason(cause),
         request_id: request_id.to_owned(),
-    }
+    })
 }
 
 /// `before` with `added` signers inserted, in ascending id order, and the
@@ -8401,18 +8259,6 @@ fn external_verifiers<'a>(
         }
     }
     verifiers
-}
-
-/// The kind label a threshold refusal names for a signer being added. The
-/// CLI's `signer_kinds` envelope uses its own labels (`delegated_ed25519`).
-fn identity_kind_label(identity: &SignerIdentityV2) -> &'static str {
-    match identity {
-        SignerIdentityV2::Ed25519 { .. } => "ed25519",
-        SignerIdentityV2::External { .. } => "external",
-        SignerIdentityV2::DelegatedContract { .. } => "delegated_contract",
-        // `SignerIdentityV2` is `#[non_exhaustive]`.
-        _ => "unknown",
-    }
 }
 
 /// The G-strkey of `signer`'s public key, the source account of a signer
@@ -8566,13 +8412,13 @@ fn check_remove_preconditions(
 ///
 /// # Arguments
 ///
-/// - `rule_id` — context rule identifier (for error context).
-/// - `post_op_signer_count` — signer count AFTER the proposed operation.
-/// - `current_threshold` — current threshold (before the operation).
-/// - `effective_threshold` — threshold that would apply post-op.
-/// - `requested_op` — the operation that triggered the check.
-/// - `smart_account_redacted` — redacted smart-account address (for error context).
-/// - `request_id` — correlation ID (for error context).
+/// - `rule_id`: context rule identifier (for error context).
+/// - `post_op_signer_count`: signer count AFTER the proposed operation.
+/// - `current_threshold`: current threshold (before the operation).
+/// - `effective_threshold`: threshold that would apply post-op.
+/// - `requested_op`: the operation that triggered the check.
+/// - `smart_account_redacted`: redacted smart-account address (for error context).
+/// - `request_id`: correlation ID (for error context).
 fn compute_post_op_invariant(
     rule_id: u32,
     post_op_signer_count: u32,
@@ -8625,10 +8471,8 @@ fn compute_post_op_invariant(
 /// Fetches the effective Wasm hash of each `ContractInstance` from one
 /// endpoint.
 ///
-/// Generic over any contract address slice; its consumers are the on-chain
-/// policy identification helpers `identify_spending_limit_policy`,
-/// `identify_weighted_threshold_policy` and `classify_rule_policies`. The two
-/// identify helpers compare aligned results from both endpoints. The
+/// Generic over any contract address slice. `agreed_policy_hashes` compares
+/// aligned results from both endpoints for the policy identifications. The
 /// display-only `classify_rule_policies` uses the primary endpoint.
 ///
 /// Returns `Vec<Option<[u8; 32]>>` **aligned with `keys`**:
@@ -8650,23 +8494,11 @@ fn compute_post_op_invariant(
 /// owner-mutable, so the result is a snapshot for the caller's allowlist
 /// decision and is never stored as a pin.
 ///
-/// The `LedgerEntryResult.xdr` field from `stellar-rpc-client` (rs-stellar-rpc-client)
-/// contains `LedgerEntryData` XDR — NOT a full `LedgerEntry` wrapper.
-/// `LedgerEntryResult` carries the data portion directly (confirmed from the
-/// `stellar-rpc-client` source: `LedgerEntryResult.xdr` is decoded as
-/// `LedgerEntryData`).
-/// Using `LedgerEntry::from_xdr_base64` would fail with "xdr value invalid"
-/// because the wire bytes do not contain the outer `LedgerEntry` discriminant
-/// and the `last_modified_ledger_seq` / `ext` fields that wrap `LedgerEntryData`.
-///
-/// The `LedgerEntryResult.key` field contains base64-encoded `LedgerKey` XDR.
-/// We decode it to match each response entry back to its request position, since
-/// the RPC server MAY reorder entries relative to the request.
-///
-/// Mirrors the decode path of `deployment::deploy::verify_post_deploy_wasm_hash`
-/// (`crates/stellar-agent-smart-account/src/deployment/deploy.rs:492-563`) —
-/// the established known-working reference for the
-/// `getLedgerEntries` + `ContractData` + `ContractInstance::executable` walk.
+/// The `LedgerEntryResult.xdr` field from `stellar-rpc-client` carries
+/// `LedgerEntryData` XDR directly, and `LedgerEntryResult.key` carries
+/// base64-encoded `LedgerKey` XDR, decoded by
+/// [`stellar_agent_network::fetch_contract_wasm_hashes`] under the untrusted
+/// decode limits and matched back to each request position.
 ///
 /// # Errors
 ///
@@ -8676,117 +8508,9 @@ pub(crate) async fn fetch_contract_wasm_hashes(
     client: &StellarRpcClient,
     keys: &[LedgerKey],
 ) -> Result<Vec<Option<[u8; 32]>>, String> {
-    use stellar_xdr::ContractExecutable;
-
-    if keys.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // Instance data per request position. A malformed key or entry is
-    // skipped and leaves its position `None`.
-    let instances = fetch_entries_by_key(client, keys).await?;
-
-    let mut hashes: Vec<Option<[u8; 32]>> = vec![None; keys.len()];
-    // Request position -> index into `tag_keys` for external references.
-    let mut tag_key_index: Vec<Option<usize>> = vec![None; keys.len()];
-    let mut tag_keys: Vec<LedgerKey> = Vec::new();
-
-    for (pos, entry_data) in instances.into_iter().enumerate() {
-        let Some(stellar_xdr::LedgerEntryData::ContractData(cd)) = entry_data else {
-            continue;
-        };
-        let ScVal::ContractInstance(instance) = &cd.val else {
-            continue;
-        };
-        match &instance.executable {
-            ContractExecutable::Wasm(Hash(bytes)) => hashes[pos] = Some(*bytes),
-            ContractExecutable::ExternalRef(external) => {
-                let tag_key = stellar_agent_network::executable_tag_ledger_key(
-                    &external.executable_owner,
-                    &external.tag,
-                );
-                let index = match tag_keys.iter().position(|k| k == &tag_key) {
-                    Some(index) => index,
-                    None => {
-                        tag_keys.push(tag_key);
-                        tag_keys.len() - 1
-                    }
-                };
-                tag_key_index[pos] = Some(index);
-            }
-            ContractExecutable::StellarAsset => {}
-        }
-    }
-
-    if tag_keys.is_empty() {
-        return Ok(hashes);
-    }
-
-    // Resolve every tag key at the same endpoint. No live tag entry, an
-    // undecodable entry, or a value that is not a 32-byte hash leaves the
-    // referencing positions `None`.
-    let resolved: Vec<Option<[u8; 32]>> = fetch_entries_by_key(client, &tag_keys)
-        .await?
-        .into_iter()
-        .map(|entry_data| match entry_data {
-            Some(stellar_xdr::LedgerEntryData::ContractData(tag_entry)) => match &tag_entry.val {
-                ScVal::Bytes(bytes) => <[u8; 32]>::try_from(bytes.0.as_vec().as_slice()).ok(),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-
-    for (pos, index) in tag_key_index.into_iter().enumerate() {
-        if let Some(index) = index {
-            hashes[pos] = resolved.get(index).copied().flatten();
-        }
-    }
-
-    Ok(hashes)
-}
-
-/// Requests `keys` from one endpoint and returns the decoded
-/// `LedgerEntryData` of the entry whose own key equals each requested key,
-/// aligned with `keys`.
-///
-/// Both the entry key and the entry data come from an untrusted RPC response
-/// and are decoded under the depth- and length-bounded untrusted-decode
-/// limits. A returned entry whose data does not decode is skipped, so its
-/// position reads `None` like a missing entry. A returned entry whose key
-/// does not decode or was not requested reads as `None`, which never matches
-/// an allowlist, so identification fails closed.
-async fn fetch_entries_by_key(
-    client: &StellarRpcClient,
-    keys: &[LedgerKey],
-) -> Result<Vec<Option<stellar_xdr::LedgerEntryData>>, String> {
-    use stellar_xdr::{LedgerEntryData, ReadXdr};
-
-    let response = client
-        .get_ledger_entries(keys)
+    stellar_agent_network::fetch_contract_wasm_hashes(client, keys)
         .await
-        .map_err(|e| e.to_string())?;
-
-    let mut by_pos: Vec<Option<LedgerEntryData>> = vec![None; keys.len()];
-    for entry_result in response.entries.unwrap_or_default() {
-        let Ok(response_key) = LedgerKey::from_xdr_base64(
-            &entry_result.key,
-            stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.key.len()),
-        ) else {
-            continue;
-        };
-        let Some(pos) = keys.iter().position(|k| k == &response_key) else {
-            continue;
-        };
-        let Ok(entry_data) = LedgerEntryData::from_xdr_base64(
-            &entry_result.xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(entry_result.xdr.len()),
-        ) else {
-            continue;
-        };
-        by_pos[pos] = Some(entry_data);
-    }
-    Ok(by_pos)
+        .map_err(|e| e.to_string())
 }
 
 /// The executable a verifier or policy contract instance runs, as agreed by
@@ -8848,10 +8572,22 @@ impl ObservedExecutable {
 
 /// Returns `true` when `hash` is the Wasm hash of a
 /// [`crate::VERIFIER_ALLOWLIST`] entry.
-pub(crate) fn verifier_hash_allowlisted(hash: &[u8; 32]) -> bool {
+pub(super) fn verifier_hash_allowlisted(hash: &[u8; 32]) -> bool {
     crate::VERIFIER_ALLOWLIST
         .iter()
         .any(|entry| &entry.wasm_hash == hash)
+}
+
+/// Decodes the pinned spending-limit policy Wasm hash constant into 32 bytes.
+fn spending_limit_policy_wasm_hash() -> Result<[u8; 32], SaError> {
+    stellar_agent_core::hex::decode_hex32(
+        crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256,
+    )
+    .map_err(|_| SaError::DeploymentFailed {
+        phase: "build",
+        redacted_reason: "SPENDING_LIMIT_POLICY_WASM_SHA256 const is not valid 64-char hex"
+            .to_owned(),
+    })
 }
 
 /// Returns `true` when `hash` is a policy Wasm the wallet vendors, the set a
@@ -8859,12 +8595,12 @@ pub(crate) fn verifier_hash_allowlisted(hash: &[u8; 32]) -> bool {
 /// hashes ([`THRESHOLD_POLICY_WASM_HASHES`]), the weighted-threshold hashes
 /// ([`WEIGHTED_THRESHOLD_POLICY_WASM_HASHES`]) and the spending-limit hash
 /// ([`crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256`]).
-pub(crate) fn policy_hash_allowlisted(hash: &[u8; 32]) -> bool {
+pub(super) fn policy_hash_allowlisted(hash: &[u8; 32]) -> bool {
     THRESHOLD_POLICY_WASM_HASHES
         .iter()
         .chain(WEIGHTED_THRESHOLD_POLICY_WASM_HASHES)
         .any(|allowed| allowed == hash)
-        || hex::encode(hash) == crate::spending_limit_policy::SPENDING_LIMIT_POLICY_WASM_SHA256
+        || spending_limit_policy_wasm_hash().is_ok_and(|allowed| &allowed == hash)
 }
 
 /// The labeled first-8 display projection of a hash that drift rows,
@@ -8874,21 +8610,21 @@ pub(crate) use stellar_agent_core::hex::wasm_hash_first8_hex as hash_first8_hex;
 /// Identification result of one verifier or policy contract: the observed
 /// executable, its effective hash, and whether that hash is allowlisted.
 #[derive(Clone, Debug)]
-pub(crate) struct ContractObservation {
+pub(super) struct ContractObservation {
     /// The executable both endpoints agreed on.
-    pub(crate) observed: ObservedExecutable,
+    pub(super) observed: ObservedExecutable,
     /// The effective hash: the Wasm hash or the hash an external reference
     /// resolved to; `None` for no Wasm code, which has no hash.
-    pub(crate) effective_hash: Option<[u8; 32]>,
+    pub(super) effective_hash: Option<[u8; 32]>,
     /// `true` when the instance has code and its effective hash is in the
     /// caller's allowlist.
-    pub(crate) allowlisted: bool,
+    pub(super) allowlisted: bool,
 }
 
 impl ContractObservation {
     /// First-8 hex of the effective hash, or `"none"` for no code; the form
     /// the unknown-hash override row carries.
-    pub(crate) fn observed_hash_first8(&self) -> String {
+    pub(super) fn observed_hash_first8(&self) -> String {
         self.effective_hash
             .as_ref()
             .map_or_else(|| "none".to_owned(), hash_first8_hex)
@@ -8922,7 +8658,7 @@ impl ContractObservation {
 ///   overrides either refusal.
 /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC responses
 ///   differ, including on an external reference's owner, tag or resolved hash.
-/// - [`SaError::DeploymentFailed`] (phase `"simulate"`) — `getLedgerEntries` RPC
+/// - [`SaError::DeploymentFailed`] (phase `"simulate"`): `getLedgerEntries` RPC
 ///   failure on primary or secondary.
 ///
 /// # Implements
@@ -8930,7 +8666,7 @@ impl ContractObservation {
 /// Verifier pinning: fetches the live on-chain executable without allowlist
 /// enforcement, for install-time identification, signing-time drift
 /// detection and migration planning.
-pub(crate) async fn fetch_observed_executable(
+pub(super) async fn fetch_observed_executable(
     primary: &StellarRpcClient,
     secondary: &StellarRpcClient,
     contract_addr: &ScAddress,
@@ -9017,6 +8753,46 @@ fn extract_u32_return(val: &ScVal, context: &str) -> Result<u32, SaError> {
     }
 }
 
+/// Encodes an OZ `Signer::Delegated(Address)` ScVal from a resolved [`ScAddress`].
+pub(super) fn encode_delegated_signer_scval(signer_addr: ScAddress) -> Result<ScVal, SaError> {
+    let tag =
+        ScSymbol::try_from("Delegated").map_err(|e| SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: format!("encode Delegated symbol: {e:?}"),
+        })?;
+    let scvec: VecM<ScVal> = vec![ScVal::Symbol(tag), ScVal::Address(signer_addr)]
+        .try_into()
+        .map_err(|e| SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: format!("encode Delegated ScVec: {e:?}"),
+        })?;
+    Ok(ScVal::Vec(Some(ScVec(scvec))))
+}
+
+/// Encodes an OZ `Signer::External(Address, Bytes)` ScVal, formatting any XDR
+/// encoding error with the caller's labels.
+pub(super) fn encode_external_signer_scval(
+    verifier_sc_addr: ScAddress,
+    key_data: &[u8],
+    symbol_label: &str,
+    bytes_label: &str,
+    vec_label: &str,
+) -> Result<ScVal, String> {
+    let tag = ScSymbol::try_from("External").map_err(|e| format!("{symbol_label}: {e:?}"))?;
+    let key_bytes: stellar_xdr::BytesM = key_data
+        .to_vec()
+        .try_into()
+        .map_err(|e| format!("{bytes_label}: {e:?}"))?;
+    let scvec: VecM<ScVal> = vec![
+        ScVal::Symbol(tag),
+        ScVal::Address(verifier_sc_addr),
+        ScVal::Bytes(ScBytes(key_bytes)),
+    ]
+    .try_into()
+    .map_err(|e| format!("{vec_label}: {e:?}"))?;
+    Ok(ScVal::Vec(Some(ScVec(scvec))))
+}
+
 /// Builds an OZ `Signer::Delegated(Address)` ScVal from a delegated signer
 /// G-strkey.
 ///
@@ -9030,18 +8806,7 @@ fn extract_u32_return(val: &ScVal, context: &str) -> Result<u32, SaError> {
 /// if the fixed symbol/vector cannot be encoded.
 pub fn build_delegated_signer_scval(g_strkey: &str) -> Result<ScVal, SaError> {
     let signer_addr = crate::managers::rules::parse_g_strkey_to_signer_address(g_strkey)?;
-    let tag =
-        ScSymbol::try_from("Delegated").map_err(|e| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: format!("encode Delegated symbol: {e:?}"),
-        })?;
-    let scvec: VecM<ScVal> = vec![ScVal::Symbol(tag), ScVal::Address(signer_addr)]
-        .try_into()
-        .map_err(|e| SaError::AuthEntryConstructionFailed {
-            stage: "auth_payload",
-            redacted_reason: format!("encode Delegated ScVec: {e:?}"),
-        })?;
-    Ok(ScVal::Vec(Some(ScVec(scvec))))
+    encode_delegated_signer_scval(signer_addr)
 }
 
 /// Builds an OZ `Signer::External(Address, Bytes)` ScVal from a verifier
@@ -9064,29 +8829,17 @@ pub fn build_external_signer_scval(
     verifier_sc_addr: ScAddress,
     key_data: &[u8],
 ) -> Result<ScVal, SaError> {
-    let tag = ScSymbol::try_from("External").map_err(|e| SaError::AuthEntryConstructionFailed {
+    encode_external_signer_scval(
+        verifier_sc_addr,
+        key_data,
+        "encode External symbol",
+        "key_data BytesM encode failed",
+        "encode External ScVec",
+    )
+    .map_err(|redacted_reason| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
-        redacted_reason: format!("encode External symbol: {e:?}"),
-    })?;
-    let key_bytes: stellar_xdr::BytesM =
-        key_data
-            .to_vec()
-            .try_into()
-            .map_err(|e| SaError::AuthEntryConstructionFailed {
-                stage: "auth_payload",
-                redacted_reason: format!("key_data BytesM encode failed: {e:?}"),
-            })?;
-    let scvec: VecM<ScVal> = vec![
-        ScVal::Symbol(tag),
-        ScVal::Address(verifier_sc_addr),
-        ScVal::Bytes(ScBytes(key_bytes)),
-    ]
-    .try_into()
-    .map_err(|e| SaError::AuthEntryConstructionFailed {
-        stage: "auth_payload",
-        redacted_reason: format!("encode External ScVec: {e:?}"),
-    })?;
-    Ok(ScVal::Vec(Some(ScVec(scvec))))
+        redacted_reason,
+    })
 }
 
 /// Standalone read-only simulate helper (no auth, no signing).
@@ -9094,11 +8847,7 @@ pub fn build_external_signer_scval(
 /// Thin wrapper over [`simulate_read_only_with_ledger`] that discards the
 /// simulation's `latestLedger`; see that function's rustdoc for the full
 /// argument and behavior contract.
-///
-/// `pub(crate)` — used by `managers::migration::MigrationPlanner` for
-/// `get_context_rules_count` and `get_context_rule` read-only calls.
-/// Not part of the public `SignersManager` API surface.
-pub(crate) async fn simulate_read_only(
+pub(super) async fn simulate_read_only(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -9127,14 +8876,11 @@ pub(crate) async fn simulate_read_only(
 /// sequence number `"0"` and skips the `fetch_account` RPC call.
 ///
 /// The returned `u32` is the ledger sequence the RPC node observed while
-/// simulating (`SimulateTransactionResponse::latest_ledger`) — the "as of"
+/// simulating (`SimulateTransactionResponse::latest_ledger`), the "as of"
 /// ledger for any budget or expiry computation derived from the return
 /// value. [`simulate_read_only`] is a thin wrapper that discards it for
 /// callers that only need the decoded `ScVal`.
-///
-/// `pub(crate)` — used by `SignersManager::get_spending_limit_data`, which
-/// needs the as-of ledger for `compute_spending_window`.
-pub(crate) async fn simulate_read_only_with_ledger(
+pub(super) async fn simulate_read_only_with_ledger(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -9158,7 +8904,7 @@ pub(crate) async fn simulate_read_only_with_ledger(
 
 /// [`simulate_read_only_with_ledger`] whose refusal keeps the text error a
 /// caller's decision reads beside the error the wallet shows.
-pub(crate) async fn simulate_read_only_described(
+pub(super) async fn simulate_read_only_described(
     rpc_url: &str,
     smart_account: ScAddress,
     entrypoint: &'static str,
@@ -9183,7 +8929,7 @@ pub(crate) async fn simulate_read_only_described(
 /// Selects a simulation source without imposing a caller's timeout policy.
 /// `None` uses the sentinel and sequence zero without an account lookup;
 /// `Some(G)` fetches the existing account's sequence.
-pub(crate) async fn read_only_source<'a>(
+async fn read_only_source<'a>(
     rpc_client: &StellarRpcClient,
     source: Option<&'a str>,
 ) -> Result<(&'a str, String), SaError> {
@@ -9215,6 +8961,24 @@ async fn absent_read_only_source_is_sentinel_with_zero_sequence() -> Result<(), 
     Ok(())
 }
 
+/// Caller-specific stage and error-message formatting for
+/// [`simulate_read_only_at_ledger_with_client`].
+#[derive(Clone, Copy)]
+pub(super) struct ReadOnlySimulateErrors {
+    /// `SaError::AuthEntryConstructionFailed::stage` for `invoke_args` `VecM` encoding failure.
+    pub(super) args_stage: &'static str,
+    /// Separator placed between `entrypoint` and `"simulate results decode failed: {e}"`.
+    pub(super) results_decode_sep: &'static str,
+    /// Suffix appended to `entrypoint` when simulation returns no result entry.
+    pub(super) no_result_suffix: &'static str,
+}
+
+const SIGNERS_READ_ONLY_ERRORS: ReadOnlySimulateErrors = ReadOnlySimulateErrors {
+    args_stage: "auth_contexts_args",
+    results_decode_sep: ": ",
+    no_result_suffix: ": simulate returned no result entry",
+};
+
 /// Read-only simulate helper (no auth, no signing) that returns the
 /// simulation's outcome beside the `latestLedger` its response reported.
 ///
@@ -9237,6 +9001,38 @@ async fn simulate_read_only_at_ledger(
     network_passphrase: &str,
     timeout: Duration,
 ) -> Result<(Result<ScVal, SimulationFailure>, u32), SaError> {
+    simulate_read_only_at_ledger_with_client(
+        rpc_url,
+        None,
+        smart_account,
+        entrypoint,
+        invoke_args,
+        source_account_strkey,
+        network_passphrase,
+        Some(timeout),
+        SIGNERS_READ_ONLY_ERRORS,
+    )
+    .await
+}
+
+/// Shared read-only simulation pipeline parameterized by client reuse,
+/// timeout policy, and caller error formatting.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "endpoint URL, optional reused client, target, entrypoint, args, source, \
+              network passphrase, timeout policy and error-formatting labels"
+)]
+pub(super) async fn simulate_read_only_at_ledger_with_client(
+    rpc_url: &str,
+    existing_client: Option<&StellarRpcClient>,
+    smart_account: ScAddress,
+    entrypoint: &'static str,
+    invoke_args: Vec<ScVal>,
+    source_account_strkey: Option<&str>,
+    network_passphrase: &str,
+    timeout: Option<Duration>,
+    errors: ReadOnlySimulateErrors,
+) -> Result<(Result<ScVal, SimulationFailure>, u32), SaError> {
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
@@ -9248,13 +9044,13 @@ async fn simulate_read_only_at_ledger(
         invoke_args
             .try_into()
             .map_err(|e| SaError::AuthEntryConstructionFailed {
-                stage: "auth_contexts_args",
+                stage: errors.args_stage,
                 redacted_reason: format!("encode {entrypoint} args VecM: {e:?}"),
             })?;
 
     let invoke = InvokeContractArgs {
-        contract_address: smart_account.clone(),
-        function_name: function_name.clone(),
+        contract_address: smart_account,
+        function_name,
         args: invoke_args_vecm,
     };
     let host_fn = HostFunction::InvokeContract(invoke);
@@ -9266,15 +9062,25 @@ async fn simulate_read_only_at_ledger(
         }),
     };
 
-    let rpc_client = StellarRpcClient::new(rpc_url)
-        .map_err(|e| auth_payload_err(format!("StellarRpcClient construction failed: {e}")))?;
+    let owned_client;
+    let rpc_client = match existing_client {
+        Some(client) => client,
+        None => {
+            owned_client = StellarRpcClient::new(rpc_url).map_err(|e| {
+                auth_payload_err(format!("StellarRpcClient construction failed: {e}"))
+            })?;
+            &owned_client
+        }
+    };
 
-    let (effective_source, sequence) = tokio::time::timeout(
-        timeout,
-        read_only_source(&rpc_client, source_account_strkey),
-    )
-    .await
-    .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))??;
+    let (effective_source, sequence) = match timeout {
+        Some(timeout) => {
+            tokio::time::timeout(timeout, read_only_source(rpc_client, source_account_strkey))
+                .await
+                .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))??
+        }
+        None => read_only_source(rpc_client, source_account_strkey).await?,
+    };
 
     let mut source_account = BaselibAccount::new(effective_source, &sequence)
         .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
@@ -9284,29 +9090,42 @@ async fn simulate_read_only_at_ledger(
     tx_builder.add_operation(op);
     let tx_for_simulate = tx_builder.build_for_simulation();
 
-    let server = Client::new(rpc_url)
-        .map_err(|e| auth_payload_err(format!("RPC Client construction failed: {e}")))?;
+    let server = Client::new(rpc_url).map_err(|e| {
+        auth_payload_err(format!(
+            "RPC Client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ))
+    })?;
 
     let sim_envelope = tx_for_simulate
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("to_envelope failed: {e:?}")))?;
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
-    let sim = tokio::time::timeout(
-        timeout,
-        stellar_agent_network::retry::retry_preflight_busy(deadline, || {
+    let sim = match timeout {
+        Some(timeout) => {
+            let deadline = tokio::time::Instant::now().checked_add(timeout);
+            tokio::time::timeout(
+                timeout,
+                stellar_agent_network::retry::retry_preflight_busy(deadline, || {
+                    server.simulate_transaction_envelope(&sim_envelope, None)
+                }),
+            )
+            .await
+            .map_err(|_| auth_payload_err("simulate_transaction_envelope timed out".to_owned()))?
+            .map_err(|e| match e {
+                stellar_agent_network::retry::BusyRetryError::Rpc(_) => {
+                    auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
+                }
+                stellar_agent_network::retry::BusyRetryError::Expired => {
+                    auth_payload_err("simulate_transaction_envelope timed out".to_owned())
+                }
+            })?
+        }
+        None => stellar_agent_network::retry::retry_preflight_busy(None, || {
             server.simulate_transaction_envelope(&sim_envelope, None)
-        }),
-    )
-    .await
-    .map_err(|_| auth_payload_err("simulate_transaction_envelope timed out".to_owned()))?
-    .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-            auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
-        }
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            auth_payload_err("simulate_transaction_envelope timed out".to_owned())
-        }
-    })?;
+        })
+        .await
+        .map_err(|e| auth_payload_err(format!("simulate_transaction_envelope failed: {e}")))?,
+    };
 
     let latest_ledger = sim.latest_ledger;
     if let Some(err) = &sim.error {
@@ -9322,16 +9141,19 @@ async fn simulate_read_only_at_ledger(
     }
 
     let return_val =
-        sim.results()
+        decode_simulation_results(&sim)
             .map_err(|e| SaError::DeploymentFailed {
                 phase: "simulate",
-                redacted_reason: format!("{entrypoint}: simulate results decode failed: {e}"),
+                redacted_reason: format!(
+                    "{entrypoint}{}simulate results decode failed: {e}",
+                    errors.results_decode_sep
+                ),
             })
             .and_then(|results| {
                 results.into_iter().next().map(|result| result.xdr).ok_or(
                     SaError::DeploymentFailed {
                         phase: "simulate",
-                        redacted_reason: format!("{entrypoint}: simulate returned no result entry"),
+                        redacted_reason: format!("{entrypoint}{}", errors.no_result_suffix),
                     },
                 )
             });
@@ -9347,21 +9169,24 @@ async fn simulate_read_only_at_ledger(
 /// signer is kept in full ([`DecodedOnChainSigner`]); the version-2 identity
 /// and the version-1 projection are derived from it. The `raw_scval` field
 /// preserves the verbatim simulation return value so it can be round-tripped
-/// back to the chain as the `context_rule` argument for `set_threshold`
-/// without re-encoding risk.
+/// back to the chain as the `context_rule` argument of the threshold, limit
+/// and weight changes and of the weight read, without re-encoding risk.
 ///
 /// # Round-trip strategy
 ///
-/// `set_threshold(e, threshold, context_rule, smart_account)` reads:
-///   - `context_rule.id` — storage key for the threshold
-///   - `context_rule.signers.len()` — upper bound for threshold validation
+/// `set_threshold(e, threshold, context_rule, smart_account)` of the
+/// simple-threshold policy reads:
+///   - `context_rule.id`: storage key for the threshold
+///   - `context_rule.signers.len()`: upper bound for threshold validation
 ///     (enforced by the threshold policy contract)
 ///
-/// Rather than hand-rolling the 8-field `#[contracttype]` ScVal encoding off-chain
-/// (which risks field-order or variant drift), we store the exact `ScVal::Map`
-/// returned by the `get_context_rule` simulation and pass it through verbatim.
-/// The simulation uses the OZ soroban-sdk contracttype derive — the SAME encoder
-/// the host runs on-chain — guaranteeing byte-identity.
+/// `set_spending_limit`, and `set_threshold`, `set_signer_weight` and
+/// `get_signer_weights` of the weighted-threshold policy, read only
+/// `context_rule.id`.
+///
+/// The exact `ScVal::Map` returned by the `get_context_rule` simulation is
+/// stored and passed through verbatim, preserving byte-identity with the
+/// host's `#[contracttype]` derive encoder.
 struct OnChainContextRule {
     /// The rule id the contract returned.
     id: u32,
@@ -9369,8 +9194,9 @@ struct OnChainContextRule {
     signers: Vec<(u32, DecodedOnChainSigner)>,
     /// The attached policies in the rule's order.
     policies: Vec<ScAddress>,
-    /// Verbatim `ScVal::Map` from `get_context_rule` simulation — passed through
-    /// as the `context_rule` argument to `set_threshold`.
+    /// Verbatim `ScVal::Map` from `get_context_rule` simulation, passed through
+    /// as the `context_rule` argument of the threshold, limit and weight
+    /// changes and of the weight read.
     ///
     /// Stores the full on-chain `#[contracttype]` ScVal encoding so the wallet
     /// never re-encodes the 8-field struct off-chain.
@@ -9378,20 +9204,23 @@ struct OnChainContextRule {
 }
 
 impl OnChainContextRule {
-    /// The signers as `(signer_id, version-2 identity)` pairs, in the rule's
-    /// order.
-    fn identities(&self) -> Vec<(u32, SignerIdentityV2)> {
+    /// The signers as version-2 entries, in the rule's order.
+    fn signer_entries(&self) -> Vec<SignerEntryV2> {
         self.signers
             .iter()
-            .map(|(id, signer)| (*id, signer.to_identity_v2()))
+            .map(|(id, signer)| SignerEntryV2 {
+                id: *id,
+                identity: signer.to_identity_v2(),
+            })
             .collect()
     }
 
     /// Returns the verbatim `ScVal::Map` encoding of the ContextRule for use as
-    /// the `context_rule` argument to `set_threshold`.
+    /// the `context_rule` argument of the `get_signer_weights` read in
+    /// `get_weighted_threshold_data`.
     ///
     /// The stored ScVal is the exact value returned by the `get_context_rule`
-    /// simulation — produced by the OZ soroban-sdk `#[contracttype]` derive on-chain.
+    /// simulation, produced by the OZ soroban-sdk `#[contracttype]` derive on-chain.
     /// Passing it back verbatim ensures byte-identity with the host decoder.
     ///
     /// # Byte-layout
@@ -9401,9 +9230,101 @@ impl OnChainContextRule {
     /// (soroban-sdk-macros `derive_type_struct`) produces `ScVal::Map(ScMap([sorted entries]))`.
     /// Field ordering by `ScVal::Symbol` lexicographic key:
     /// `context_type`, `id`, `name`, `policies`, `policy_ids`, `signer_ids`, `signers`, `valid_until`.
-    fn as_scval(&self) -> Result<ScVal, SaError> {
-        Ok(self.raw_scval.clone())
+    fn as_scval(&self) -> ScVal {
+        self.raw_scval.clone()
     }
+}
+
+/// Accumulator for the `signer_ids` and `signers` fields of a `ContextRule`
+/// `ScMap` while iterating map entries.
+#[derive(Default)]
+struct ContextRuleSignerLists<'a> {
+    signer_ids: Option<Vec<u32>>,
+    signers_scvals: Option<Vec<&'a ScVal>>,
+}
+
+impl<'a> ContextRuleSignerLists<'a> {
+    /// Inspects one `(key, val)` map entry, decoding `signer_ids` and `signers`
+    /// eagerly so malformed list fields fail inside the map loop.
+    fn visit_entry(&mut self, key: &str, val: &'a ScVal) -> Result<(), String> {
+        match key {
+            "signer_ids" => {
+                let items = context_rule_list_items(val, "signer_ids")?;
+                let mut ids = Vec::with_capacity(items.len());
+                for (i, item) in items.into_iter().enumerate() {
+                    let ScVal::U32(n) = item else {
+                        return Err(format!(
+                            "signer_ids[{i}] is not a u32: {}",
+                            scval_variant_name(item)
+                        ));
+                    };
+                    ids.push(*n);
+                }
+                self.signer_ids = Some(ids);
+            }
+            "signers" => {
+                self.signers_scvals = Some(context_rule_list_items(val, "signers")?);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Validates that both lists were present with equal length and decodes
+    /// every signer via [`decode_signer_scval_full`].
+    fn finish(self) -> Result<Vec<(u32, DecodedOnChainSigner)>, String> {
+        let signer_ids = self
+            .signer_ids
+            .ok_or("missing 'signer_ids' field in ContextRule map")?;
+        let signers_scvals = self
+            .signers_scvals
+            .ok_or("missing 'signers' field in ContextRule map")?;
+
+        // `signer_ids[i]` is the id of `signers[i]` (OZ keeps the two lists
+        // parallel), so a length mismatch leaves a signer without an id or an id
+        // without a signer.
+        if signer_ids.len() != signers_scvals.len() {
+            return Err(format!(
+                "signer_ids has {} entries and signers has {}",
+                signer_ids.len(),
+                signers_scvals.len()
+            ));
+        }
+
+        signer_ids
+            .into_iter()
+            .zip(signers_scvals)
+            .enumerate()
+            .map(|(i, (sid, sv))| {
+                decode_signer_scval_full(sv)
+                    .map(|signer| (sid, signer))
+                    .map_err(|e| unrecognised_signer_reason(i, sid, &e))
+            })
+            .collect()
+    }
+}
+
+/// Decodes the parallel `signer_ids` and `signers` fields of a `ContextRule`
+/// `ScMap` into `(signer_id, DecodedOnChainSigner)` pairs.
+///
+/// # Errors
+///
+/// Returns the refusal reason without the caller's prefix for a missing or
+/// non-`Vec` `signer_ids` or `signers` field, a `signer_ids` item that is not
+/// a `u32`, unequal list lengths, or a signer that fails
+/// [`decode_signer_scval_full`].
+pub(super) fn decode_context_rule_signers(
+    map: &stellar_xdr::ScMap,
+) -> Result<Vec<(u32, DecodedOnChainSigner)>, String> {
+    let mut lists = ContextRuleSignerLists::default();
+    for entry in map.iter() {
+        let key = match &entry.key {
+            ScVal::Symbol(s) => std::str::from_utf8(s.as_slice()).unwrap_or(""),
+            _ => continue,
+        };
+        lists.visit_entry(key, &entry.val)?;
+    }
+    lists.finish()
 }
 
 /// Decodes a `ScVal` returned by `get_context_rule` into an [`OnChainContextRule`].
@@ -9477,7 +9398,7 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
             });
         }
     };
-    // Preserve the verbatim ScVal — used as the `context_rule` arg in set_threshold.
+    // Preserve the verbatim ScVal, used as the `context_rule` arg in set_threshold.
     // This round-trips the on-chain #[contracttype] encoding without re-encoding risk.
     let raw_scval = val;
 
@@ -9487,43 +9408,24 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
     };
 
     let mut id: Option<u32> = None;
-    let mut signer_ids: Option<Vec<u32>> = None;
-    let mut signers_scvals: Option<Vec<ScVal>> = None;
+    let mut signer_lists = ContextRuleSignerLists::default();
     let mut policies_val: Option<&ScVal> = None;
     let mut policy_ids_val: Option<&ScVal> = None;
 
     for entry in map.iter() {
-        let key_str = match &entry.key {
-            ScVal::Symbol(s) => s.as_slice().to_vec(),
+        let key = match &entry.key {
+            ScVal::Symbol(s) => std::str::from_utf8(s.as_slice()).unwrap_or(""),
             _ => continue,
         };
-        let key = std::str::from_utf8(&key_str).unwrap_or("");
         match key {
             "id" => {
                 if let ScVal::U32(n) = &entry.val {
                     id = Some(*n);
                 }
             }
-            "signer_ids" => {
-                let items = context_rule_list_items(&entry.val, "signer_ids")
-                    .map_err(|e| refuse(format!("get_context_rule: {e}")))?;
-                let mut ids = Vec::with_capacity(items.len());
-                for (i, item) in items.into_iter().enumerate() {
-                    let ScVal::U32(n) = item else {
-                        return Err(refuse(format!(
-                            "get_context_rule: signer_ids[{i}] is not a u32: {}",
-                            scval_variant_name(item)
-                        )));
-                    };
-                    ids.push(*n);
-                }
-                signer_ids = Some(ids);
-            }
-            "signers" => {
-                let items = context_rule_list_items(&entry.val, "signers")
-                    .map_err(|e| refuse(format!("get_context_rule: {e}")))?;
-                signers_scvals = Some(items.into_iter().cloned().collect());
-            }
+            "signer_ids" | "signers" => signer_lists
+                .visit_entry(key, &entry.val)
+                .map_err(|e| refuse(format!("get_context_rule: {e}")))?,
             "policies" => policies_val = Some(&entry.val),
             "policy_ids" => policy_ids_val = Some(&entry.val),
             _ => {}
@@ -9534,34 +9436,10 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
         phase: "simulate",
         redacted_reason: "get_context_rule: missing 'id' field in ContextRule map".to_owned(),
     })?;
-    let signer_ids = signer_ids.ok_or_else(|| {
-        refuse("get_context_rule: missing 'signer_ids' field in ContextRule map".to_owned())
-    })?;
-    let signers_scvals = signers_scvals.ok_or_else(|| {
-        refuse("get_context_rule: missing 'signers' field in ContextRule map".to_owned())
-    })?;
 
-    // `signer_ids[i]` is the id of `signers[i]` (OZ keeps the two lists
-    // parallel), so a length mismatch leaves a signer without an id or an id
-    // without a signer.
-    if signer_ids.len() != signers_scvals.len() {
-        return Err(refuse(format!(
-            "get_context_rule: signer_ids has {} entries and signers has {}",
-            signer_ids.len(),
-            signers_scvals.len()
-        )));
-    }
-
-    let signers: Vec<(u32, DecodedOnChainSigner)> = signer_ids
-        .iter()
-        .zip(signers_scvals.iter())
-        .enumerate()
-        .map(|(i, (sid, sv))| {
-            decode_signer_scval_full(sv)
-                .map(|signer| (*sid, signer))
-                .map_err(|e| refuse(unrecognised_signer_reason(i, *sid, &e)))
-        })
-        .collect::<Result<_, _>>()?;
+    let signers = signer_lists
+        .finish()
+        .map_err(|e| refuse(format!("get_context_rule: {e}")))?;
 
     let policies = context_rule_policies(policies_val, policy_ids_val)
         .map_err(|e| refuse(format!("get_context_rule: {e}")))?;
@@ -9574,6 +9452,24 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
     })
 }
 
+/// Decodes the answer to a `get_context_rule` read of rule `rule_id`.
+///
+/// # Errors
+///
+/// [`SaError::DeploymentFailed`] (phase `"simulate"`) as
+/// [`decode_context_rule_scval`] lists, or when the answer holds another
+/// rule id.
+fn decode_requested_rule(val: ScVal, rule_id: u32) -> Result<OnChainContextRule, SaError> {
+    let rule = decode_context_rule_scval(val)?;
+    if rule.id != rule_id {
+        return Err(SaError::DeploymentFailed {
+            phase: "simulate",
+            redacted_reason: "get_context_rule: 'id' is not the requested rule id".to_owned(),
+        });
+    }
+    Ok(rule)
+}
+
 /// Returns the signer count and the policy count of a context rule the shared
 /// decoder accepts.
 ///
@@ -9581,7 +9477,7 @@ fn decode_context_rule_scval(val: ScVal) -> Result<OnChainContextRule, SaError> 
 ///
 /// Returns the [`SaError::DeploymentFailed`] (phase `"simulate"`) refusal of
 /// the shared context-rule decoder.
-pub(crate) fn decode_context_rule_counts(scval: &ScVal) -> Result<(u32, u32), SaError> {
+pub(super) fn decode_context_rule_counts(scval: &ScVal) -> Result<(u32, u32), SaError> {
     let rule = decode_context_rule_scval(scval.clone())?;
     // invariant: each decoded list holds one entry per item of an `ScVec`, a
     // `VecM` of at most `u32::MAX` items, so neither conversion fails. The
@@ -9675,10 +9571,7 @@ fn context_rule_policies(
 ///
 /// Returns `"{field} is not a Vec: {variant}"` when the value is not an
 /// `ScVal::Vec`; the caller prefixes its own context.
-pub(crate) fn context_rule_list_items<'a>(
-    val: &'a ScVal,
-    field: &str,
-) -> Result<Vec<&'a ScVal>, String> {
+fn context_rule_list_items<'a>(val: &'a ScVal, field: &str) -> Result<Vec<&'a ScVal>, String> {
     match val {
         ScVal::Vec(list) => Ok(list.iter().flat_map(|l| l.iter()).collect()),
         other => Err(format!(
@@ -9893,7 +9786,7 @@ pub enum SignerDecodeError {
     ExternalKeyDataEmpty,
 }
 
-/// Full-fidelity decode of an OZ `Signer` ScVal — the single decode site for
+/// Full-fidelity decode of an OZ `Signer` ScVal, the single decode site for
 /// all OZ `Signer` variant routing and field extraction.
 ///
 /// Production callers (the rule decoder and the verifier-migration planner)
@@ -10071,7 +9964,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ledger_read_simulate_retries_busy() {
         use crate::managers::rules::event_reason_tests::{
-            SMART_ACCOUNT, address, busy_replies, read_only_server, successful_read_result,
+            SMART_ACCOUNT, address, busy_replies, quoted_long_error, read_only_server,
+            successful_read_result,
         };
         let source = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
         let server = read_only_server(&source, successful_read_result()).await;
@@ -10095,13 +9989,79 @@ pub(crate) mod tests {
         );
         let error = busy_ledger_read(Duration::from_secs(30), 4, false).await;
         assert!(
-            matches!(error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason } if redacted_reason.starts_with("simulate_transaction_envelope failed: ")),
+            matches!(error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason } if *redacted_reason == format!("simulate_transaction_envelope failed: {}", quoted_long_error(-32004))),
             "{error:?}"
         );
         let error = busy_ledger_read(Duration::from_secs(2), 1, true).await;
         assert!(
             matches!(error, SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason } if redacted_reason == "simulate_transaction_envelope timed out"),
             "{error:?}"
+        );
+
+        let empty_server = read_only_server(
+            &source,
+            serde_json::json!({
+                "latestLedger": 100,
+                "minResourceFee": "100",
+                "results": []
+            }),
+        )
+        .await;
+        let (outcome, ledger) = simulate_read_only_at_ledger(
+            &empty_server.uri(),
+            address(SMART_ACCOUNT),
+            "get_context_rules_count",
+            vec![],
+            None,
+            "Test SDF Network ; September 2015",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ledger, 100);
+        let failure = outcome.unwrap_err();
+        assert_eq!(
+            failure.text_error().to_string(),
+            SaError::DeploymentFailed {
+                phase: "simulate",
+                redacted_reason: "get_context_rules_count: simulate returned no result entry"
+                    .to_owned(),
+            }
+            .to_string()
+        );
+
+        let bad_xdr_server = read_only_server(
+            &source,
+            serde_json::json!({
+                "latestLedger": 100,
+                "minResourceFee": "100",
+                "results": [{"auth": [], "xdr": "!!!"}]
+            }),
+        )
+        .await;
+        let (outcome, _) = simulate_read_only_at_ledger(
+            &bad_xdr_server.uri(),
+            address(SMART_ACCOUNT),
+            "get_context_rules_count",
+            vec![],
+            None,
+            "Test SDF Network ; September 2015",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let failure = outcome.unwrap_err();
+        assert!(
+            matches!(
+                failure.text_error(),
+                SaError::DeploymentFailed {
+                    phase: "simulate",
+                    redacted_reason,
+                } if redacted_reason
+                    .starts_with("get_context_rules_count: simulate results decode failed: ")
+            ),
+            "{:?}",
+            failure.text_error()
         );
     }
 
@@ -10119,7 +10079,8 @@ pub(crate) mod tests {
 
     /// A migration step keeps a mainnet refusal as itself, so
     /// `MigrationPlan::submit` reports the canonical code; another failure is
-    /// still folded into `VerifierMigrationFailed`.
+    /// still folded into `VerifierMigrationFailed`, at `submit_simulate` for a
+    /// simulation failure and at `submit_send` otherwise.
     #[test]
     fn migration_step_error_passes_the_mainnet_refusal_through() {
         let kept = SignersManager::migration_step_error(
@@ -10138,6 +10099,34 @@ pub(crate) mod tests {
             SaError::DeploymentFailed {
                 phase: "simulate",
                 redacted_reason: "simulation failed".to_owned(),
+            }
+            .after_signed_request(Some(456)),
+            "remove_signer",
+            "CAAAA...D2KM",
+            "req-migrate",
+        );
+        assert!(
+            matches!(
+                folded.inner(),
+                SaError::VerifierMigrationFailed {
+                    phase: "submit_simulate",
+                    ..
+                }
+            ),
+            "another failure must still be folded, got {folded:?}"
+        );
+
+        assert_eq!(
+            folded.to_string().matches("A signed object left").count(),
+            1
+        );
+        assert!(
+            matches!(folded, SaError::AfterSignedRequest(_, request) if request.ledger == Some(456))
+        );
+        let sent = SignersManager::migration_step_error(
+            SaError::DeploymentFailed {
+                phase: "submit",
+                redacted_reason: "send failed".to_owned(),
             },
             "remove_signer",
             "CAAAA...D2KM",
@@ -10145,13 +10134,13 @@ pub(crate) mod tests {
         );
         assert!(
             matches!(
-                folded,
+                sent,
                 SaError::VerifierMigrationFailed {
-                    phase: "submit_simulate",
+                    phase: "submit_send",
                     ..
                 }
             ),
-            "another failure must still be folded, got {folded:?}"
+            "a failure after the simulation must name the send phase, got {sent:?}"
         );
     }
 
@@ -10181,7 +10170,7 @@ pub(crate) mod tests {
 
     #[test]
     fn post_op_invariant_allows_valid_remove() {
-        // 3-of-3, removing one signer WITH atomic threshold decrement → 2-of-2.
+        // 3-of-3, removing one signer with threshold lowered to 2 → 2-of-2.
         let result = compute_post_op_invariant(
             1,
             2, // post_op_signer_count
@@ -10666,9 +10655,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A budget refusal renders the behind read as history, and the capped
-    /// `sa.baseline_write_failed` reason keeps that read whole at the largest
-    /// ledgers, the budget clause after it.
+    /// A budget refusal renders the behind read as history, and the
+    /// `sa.baseline_write_failed` reason holds it whole at the largest ledgers.
     #[test]
     fn a_budget_refusal_keeps_the_behind_read_within_the_reason_cap() {
         let behind = BehindRead {
@@ -10682,19 +10670,14 @@ pub(crate) mod tests {
             "get_context_rule (secondary) was last seen at latestLedger 4294967294, below \
              the confirmation ledger 4294967295"
         );
-        let reason = baseline_observe_reason(&behind.refusal(
-            "the confirmation_recording budget of 600000 ms leaves no time for another read",
-        ));
-        // The premise: the full reason exceeds the cap, so the cap cuts it.
         assert_eq!(
-            reason.len(),
-            crate::error::BASELINE_WRITE_REASON_MAX_BYTES,
-            "{reason}"
-        );
-        assert!(reason.ends_with("..."), "{reason}");
-        assert!(
-            reason.starts_with("sa.deployment_failed: ") && reason.contains(&behind.to_string()),
-            "{reason}"
+            baseline_observe_reason(&behind.refusal(
+                "the confirmation_recording budget of 600000 ms leaves no time for another read",
+            )),
+            "sa.deployment_failed: smart-account operation failed at phase simulate: \
+             get_context_rule (secondary) was last seen at latestLedger 4294967294, below the \
+             confirmation ledger 4294967295; the confirmation_recording budget of 600000 ms \
+             leaves no time for another read"
         );
     }
 
@@ -10796,7 +10779,7 @@ pub(crate) mod tests {
     /// `mark_audit_writer_degraded` delegates to the health field and propagates
     /// via `health_handle()`.
     ///
-    /// Verifies that after the `Arc<AtomicBool>` → `AuditWriterHealth` migration:
+    /// Verifies `AuditWriterHealth` delegation:
     /// 1. A freshly constructed manager reports `audit_writer_degraded() == false`.
     /// 2. Calling `mark_audit_writer_degraded()` transitions to `true`.
     /// 3. A handle obtained via `health_handle()` reflects the same flag.
@@ -11190,10 +11173,7 @@ pub(crate) mod tests {
     }
 
     fn lock_test_budget() -> PreSubmitBudget {
-        PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            total: std::time::Duration::from_secs(5),
-        }
+        PreSubmitBudget::new(std::time::Duration::from_secs(5))
     }
 
     /// A held-lock context that holds no guard for a rule the submission
@@ -11345,10 +11325,7 @@ pub(crate) mod tests {
             vec![1, 3]
         );
 
-        let short = PreSubmitBudget {
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(50),
-            total: std::time::Duration::from_millis(50),
-        };
+        let short = PreSubmitBudget::new(std::time::Duration::from_millis(50));
         let err = manager
             .acquire_rule_locks(LOCK_TEST_ACCOUNT, [2, 3], short)
             .await
@@ -11424,8 +11401,8 @@ pub(crate) mod tests {
             })
         };
 
-        let key_a = make_ledger_key(addr_a);
-        let key_b = make_ledger_key(addr_b);
+        let key_a = make_ledger_key(addr_a.clone());
+        let key_b = make_ledger_key(addr_b.clone());
 
         // Encode keys to base64 XDR (the format used by `getLedgerEntries`).
         let key_a_b64 = key_a
@@ -11441,15 +11418,15 @@ pub(crate) mod tests {
 
         // Build LedgerEntryData::ContractData(ContractInstance{Wasm(hash)}) XDR.
         // ScVal::ContractInstance takes ScContractInstance directly
-        // (not Box<ScContractInstance>).
-        let make_contract_instance_xdr = |wasm_hash: [u8; 32]| -> String {
+        // (not Box<ScContractInstance>). The data names the contract of its key.
+        let make_contract_instance_xdr = |contract: ScAddress, wasm_hash: [u8; 32]| -> String {
             let instance = ScContractInstance {
                 executable: ContractExecutable::Wasm(Hash(wasm_hash)),
                 storage: None,
             };
             let data = LedgerEntryData::ContractData(ContractDataEntry {
                 ext: ExtensionPoint::V0,
-                contract: ScAddress::Contract(ContractId(Hash([0u8; 32]))),
+                contract,
                 key: ScVal::LedgerKeyContractInstance,
                 durability: ContractDataDurability::Persistent,
                 val: ScVal::ContractInstance(instance),
@@ -11457,8 +11434,8 @@ pub(crate) mod tests {
             data.to_xdr_base64(Limits::none()).expect("must encode")
         };
 
-        let entry_a_xdr = make_contract_instance_xdr(hash_a);
-        let entry_b_xdr = make_contract_instance_xdr(hash_b);
+        let entry_a_xdr = make_contract_instance_xdr(addr_a, hash_a);
+        let entry_b_xdr = make_contract_instance_xdr(addr_b, hash_b);
 
         // Mock server: returns entries for B FIRST, then A (reversed from request order).
         // This tests that the alignment logic uses key matching, not response order.
@@ -11596,11 +11573,11 @@ pub(crate) mod tests {
     /// - **Non-Wasm / SAC** case: a `ContractExecutable::StellarAsset` instance
     ///   (`ContractExecutable::StellarAsset` in `Stellar-contract.x`);
     ///   the network primitive returns `WasmHashFetch::Sac` and the multi-key
-    ///   primitive returns `None` — both agree "not a plain WASM hash"
+    ///   primitive returns `None`, so both agree "not a plain WASM hash"
     ///   (`wasm_hash_parse_parity_network_vs_smart_account_sac`).
     ///
-    /// The remaining nominal variants — `Divergent` (two-RPC disagreement) and
-    /// `Unavailable` (fetch error) — are covered at the shared network-primitive
+    /// The remaining nominal variants (`Divergent`, two-RPC disagreement, and
+    /// `Unavailable`, fetch error) are covered at the shared network-primitive
     /// level by `wasm_hash.rs` unit tests; `fetch_observed_executable` maps those
     /// errors to `SaError::NetworkRpcDivergence` / `SaError::DeploymentFailed`.
     ///
@@ -11621,7 +11598,7 @@ pub(crate) mod tests {
             matchers::{method, path},
         };
 
-        // Shared test contract and WASM hash — same values used in network
+        // Shared test contract and WASM hash, using the same values as the network
         // crate wasm_hash.rs tests so any cross-test drift is immediately visible.
         const TEST_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
         let shared_hash = [0xdeu8; 32];
@@ -11633,7 +11610,7 @@ pub(crate) mod tests {
             serde_json::from_str(&fixture_json).expect("fixture is valid JSON");
         let result_payload = fixture_result["result"].clone();
 
-        // Build the LedgerKey for the smart-account parser — mirrors
+        // Build the LedgerKey for the smart-account parser, mirroring
         // `contract_instance_key` in rules.rs and `contract_instance_ledger_key`
         // in network/wasm_hash.rs.
         let contract = stellar_strkey::Contract::from_string(TEST_CONTRACT)
@@ -11646,7 +11623,7 @@ pub(crate) mod tests {
         });
 
         // ── Path A: network primitive ────────────────────────────────────────
-        // `fetch_contract_wasm_hash` — single-RPC, no secondary.
+        // `fetch_contract_wasm_hash` (single-RPC, no secondary).
         let server_a = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/"))
@@ -11666,7 +11643,7 @@ pub(crate) mod tests {
         };
 
         // ── Path B: smart-account primitive ─────────────────────────────────
-        // `fetch_contract_wasm_hashes` — same fixture, same XDR bytes.
+        // `fetch_contract_wasm_hashes` (same fixture, same XDR bytes).
         let server_b = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/"))
@@ -11711,9 +11688,9 @@ pub(crate) mod tests {
 
     /// Asserts that both `fetch_contract_wasm_hash` (network primitive) and
     /// `fetch_contract_wasm_hashes` (smart-account primitive) correctly handle
-    /// a `ContractExecutable::StellarAsset` instance — the most drift-prone
+    /// a `ContractExecutable::StellarAsset` instance (the most drift-prone
     /// parse divergence, since one parser could treat a SAC differently from
-    /// the other.
+    /// the other).
     ///
     /// The fixture is a `getLedgerEntries` response whose `executable` field is
     /// `ContractExecutable::StellarAsset` (the `ContractExecutable` union in
@@ -11766,7 +11743,7 @@ pub(crate) mod tests {
         });
 
         // ── Path A: network primitive ────────────────────────────────────────
-        // Expected: WasmHashFetch::Sac — the explicit SAC variant.
+        // Expected: WasmHashFetch::Sac (the explicit SAC variant).
         let server_a = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/"))
@@ -12101,11 +12078,19 @@ pub(crate) mod tests {
 
         const WASM_CONTRACT: &str = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526";
         const ABSENT_CONTRACT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
+        let shared_tag_contract = stellar_strkey::Contract([0x44u8; 32]).to_string();
         let resolved = [0x5au8; 32];
         let wasm_hash = [0x6bu8; 32];
         let server = external_ref_responder(resolved)
             .with_entry(xdr_fixtures::ledger_entry_from_response_json(
                 &xdr_fixtures::contract_instance_ledger_entries_json(WASM_CONTRACT, wasm_hash),
+            ))
+            .with_entry(xdr_fixtures::ledger_entry_from_response_json(
+                &xdr_fixtures::external_ref_instance_ledger_entries_json(
+                    &shared_tag_contract,
+                    EXTERNAL_REF_OWNER,
+                    b"verifier",
+                ),
             ))
             .serve()
             .await;
@@ -12127,12 +12112,16 @@ pub(crate) mod tests {
                 key_for(WASM_CONTRACT),
                 key_for(ABSENT_CONTRACT),
                 external_ref_instance_key(),
+                key_for(&shared_tag_contract),
             ],
         )
         .await
         .expect("batch fetch succeeds");
 
-        assert_eq!(results, vec![Some(wasm_hash), None, Some(resolved)]);
+        assert_eq!(
+            results,
+            vec![Some(wasm_hash), None, Some(resolved), Some(resolved)]
+        );
     }
 
     /// The batch fetch yields `None` for an external reference whose tag entry
@@ -12444,7 +12433,7 @@ pub(crate) mod tests {
         use stellar_xdr::{AccountId, ScAddress, ScSymbol, ScVec, Uint256};
 
         let sym = ScVal::Symbol(ScSymbol::try_from("External").unwrap());
-        // Provide Address but omit Bytes — 2-element External vec.
+        // Provide Address but omit Bytes (2-element External vec).
         let addr = ScVal::Address(ScAddress::Account(AccountId(
             PublicKey::PublicKeyTypeEd25519(Uint256([0u8; 32])),
         )));
@@ -12825,10 +12814,16 @@ pub(crate) mod tests {
         ))
         .expect("equal lists of decodable signers must decode");
         assert_eq!(
-            rule.identities(),
+            rule.signer_entries(),
             vec![
-                (4, SignerIdentityV2::Ed25519 { pubkey: [0xaa; 32] }),
-                (9, SignerIdentityV2::Ed25519 { pubkey: [0xbb; 32] }),
+                SignerEntryV2 {
+                    id: 4,
+                    identity: SignerIdentityV2::Ed25519 { pubkey: [0xaa; 32] },
+                },
+                SignerEntryV2 {
+                    id: 9,
+                    identity: SignerIdentityV2::Ed25519 { pubkey: [0xbb; 32] },
+                },
             ]
         );
 
@@ -12922,6 +12917,25 @@ pub(crate) mod tests {
         ]))
         .expect("absent Vec bodies are empty lists");
         assert!(rule.signers.is_empty());
+    }
+
+    /// A malformed `signer_ids` field is refused during the map scan, before
+    /// the missing-`id` check runs.
+    #[test]
+    fn decode_context_rule_scval_refuses_non_vec_signer_ids_before_missing_id() {
+        use stellar_xdr::{ScMap, ScMapEntry};
+        let val = ScVal::Map(Some(ScMap(
+            vec![ScMapEntry {
+                key: ScVal::Symbol(ScSymbol::try_from("signer_ids").unwrap()),
+                val: ScVal::U32(1),
+            }]
+            .try_into()
+            .unwrap(),
+        )));
+        assert_eq!(
+            refused_rule_reason(val),
+            "get_context_rule: signer_ids is not a Vec: U32"
+        );
     }
 
     /// A signer with more items than its variant encodes refuses the rule
@@ -13073,24 +13087,23 @@ pub(crate) mod tests {
         );
         let rule = decode_context_rule_scval(val).expect("a contract delegate decodes");
         assert_eq!(
-            rule.identities(),
+            rule.signer_entries(),
             vec![
-                (3, SignerIdentityV2::Ed25519 { pubkey: [0xaa; 32] }),
-                (
-                    8,
-                    SignerIdentityV2::DelegatedContract {
-                        contract: [0x55; 32]
-                    }
-                ),
+                SignerEntryV2 {
+                    id: 3,
+                    identity: SignerIdentityV2::Ed25519 { pubkey: [0xaa; 32] },
+                },
+                SignerEntryV2 {
+                    id: 8,
+                    identity: SignerIdentityV2::DelegatedContract {
+                        contract: [0x55; 32],
+                    },
+                },
             ]
         );
 
         let mut observation = test_observation(SignerSetSnapshotV2 {
-            signers: rule
-                .identities()
-                .into_iter()
-                .map(|(id, identity)| SignerEntryV2 { id, identity })
-                .collect(),
+            signers: rule.signer_entries(),
             threshold: Some(ThresholdObservation {
                 policy: [0x66; 32],
                 threshold: 1,
@@ -13149,35 +13162,6 @@ pub(crate) mod tests {
             err,
             "get_context_rule: signer at index 0 (id 0) is not a recognised Signer: \
              expected ScVal::Vec, got String",
-        );
-    }
-
-    // ── identity_kind_label ───────────────────────────────────────────────────
-
-    /// `identity_kind_label` returns a distinct label for each version-2
-    /// identity kind; a passkey signer is an `External` identity.
-    ///
-    /// The labels are embedded in `ThresholdUnreachable::requested_op::AddSigner::signer_type`
-    /// error messages visible to operators; they must be stable.
-    #[test]
-    fn identity_kind_label_returns_correct_labels() {
-        assert_eq!(
-            identity_kind_label(&SignerIdentityV2::Ed25519 { pubkey: [0u8; 32] }),
-            "ed25519"
-        );
-        assert_eq!(
-            identity_kind_label(&SignerIdentityV2::External {
-                verifier: [0u8; 32],
-                key_data_sha256: [0u8; 32],
-                key_data_len: 97,
-            }),
-            "external"
-        );
-        assert_eq!(
-            identity_kind_label(&SignerIdentityV2::DelegatedContract {
-                contract: [0u8; 32]
-            }),
-            "delegated_contract"
         );
     }
 
@@ -13247,8 +13231,16 @@ pub(crate) mod tests {
         );
         let result = SignersManager::new(config);
         match result {
-            Err(SaError::AuthEntryConstructionFailed { stage, .. }) => {
+            Err(SaError::AuthEntryConstructionFailed {
+                stage,
+                redacted_reason,
+            }) => {
                 assert_eq!(stage, "auth_payload", "error stage must be 'auth_payload'");
+                assert_eq!(
+                    redacted_reason,
+                    "StellarRpcClient construction failed for <invalid-url>: RPC endpoint \
+                     '<invalid-url>' is unreachable: \"invalid rpc url: invalid uri character\""
+                );
             }
             other => panic!("expected AuthEntryConstructionFailed, got: {other:?}"),
         }
@@ -13298,12 +13290,11 @@ pub(crate) mod tests {
         );
     }
 
-    // ── rpc_source_kind ───────────────────────────────────────────────────────
+    // ── RpcEndpointRole ───────────────────────────────────────────────────────
 
-    /// `rpc_source_kind` must return `"primary"` for the primary client,
-    /// `"secondary"` for the secondary client, and `"rpc"` for any other client.
+    /// `RpcEndpointRole` maps each configured endpoint to its label and client.
     #[test]
-    fn rpc_source_kind_returns_correct_labels() {
+    fn rpc_endpoint_role_maps_label_and_client() {
         let dir = tempfile::tempdir().expect("tempdir");
         let audit_log_path = dir.path().join("audit.jsonl");
         let audit_writer = Arc::new(Mutex::new(
@@ -13321,20 +13312,16 @@ pub(crate) mod tests {
         ))
         .expect("manager must construct");
 
-        // Primary client.
-        assert_eq!(
-            manager.rpc_source_kind(manager.primary_rpc_client()),
-            "primary"
-        );
-        // Secondary client.
-        assert_eq!(
-            manager.rpc_source_kind(manager.secondary_rpc_client()),
-            "secondary"
-        );
-        // An unrelated third client — must return "rpc".
-        let third_client = stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:3")
-            .expect("third client must construct");
-        assert_eq!(manager.rpc_source_kind(&third_client), "rpc");
+        assert_eq!(RpcEndpointRole::Primary.as_str(), "primary");
+        assert!(std::ptr::eq(
+            manager.rpc_client(RpcEndpointRole::Primary),
+            manager.primary_rpc_client()
+        ));
+        assert_eq!(RpcEndpointRole::Secondary.as_str(), "secondary");
+        assert!(std::ptr::eq(
+            manager.rpc_client(RpcEndpointRole::Secondary),
+            manager.secondary_rpc_client()
+        ));
     }
 
     // ── fetch_contract_wasm_hashes: empty keys path ───────────────────────────
@@ -13381,7 +13368,7 @@ pub(crate) mod tests {
             5, // rule_id
             2, // post_op_signer_count
             3, // current_threshold
-            3, // effective_threshold — unchanged, violates 3 <= 2
+            3, // effective_threshold (unchanged, violates 3 <= 2)
             &ThresholdAffectingOp::AddSigner {
                 signer_type: "ed25519".to_owned(),
                 signer_id: None,
@@ -13453,7 +13440,7 @@ pub(crate) mod tests {
 
     // ── accessor methods ──────────────────────────────────────────────────────
 
-    /// `network_passphrase_ref` and `timeout_ref` must return the configured values.
+    /// `network_passphrase` and `timeout` must return the configured values.
     #[test]
     fn signers_manager_accessor_methods_return_configured_values() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -13474,26 +13461,19 @@ pub(crate) mod tests {
         .expect("manager must construct");
 
         assert_eq!(
-            manager.network_passphrase_ref(),
+            manager.network_passphrase(),
             "Test SDF Network ; September 2015",
-            "network_passphrase_ref must return the configured passphrase"
+            "network_passphrase must return the configured passphrase"
         );
         assert_eq!(
-            manager.timeout_ref(),
+            manager.timeout(),
             Duration::from_secs(30),
-            "timeout_ref must return the configured timeout"
+            "timeout must return the configured timeout"
         );
         assert_eq!(
-            manager.chain_id_ref(),
+            manager.chain_id(),
             "stellar:testnet",
-            "chain_id_ref must return the configured chain ID"
-        );
-        // audit_writer_arc_migration must return the same Arc (pointer equality).
-        let w1 = manager.audit_writer();
-        let w2 = manager.audit_writer_arc_migration();
-        assert!(
-            Arc::ptr_eq(&w1, &w2),
-            "audit_writer and audit_writer_arc_migration must return the same Arc"
+            "chain_id must return the configured chain ID"
         );
     }
 
@@ -13525,7 +13505,7 @@ pub(crate) mod tests {
     /// Total simultaneous frames: **4·N + 3**.
     ///
     /// Note: the `ScValType` and `i32` frames that decode the outer Vec
-    /// discriminants are **not** active at this point — they returned before
+    /// discriminants are **not** active at this point; they returned before
     /// the inner reads began.
     ///
     /// With `depth = 500` (the [`stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH`]
@@ -13567,7 +13547,7 @@ pub(crate) mod tests {
             base64::engine::general_purpose::STANDARD.encode(&raw)
         };
 
-        // ── Part 1: N=125 → simultaneous depth 4·125+3 = 503 — must REJECT ──
+        // ── Part 1: N=125 → simultaneous depth 4·125+3 = 503 (must REJECT) ──
         let b64_bomb = make_xdr_b64(125);
         assert!(
             stellar_xdr::ScVal::from_xdr_base64(
@@ -13578,7 +13558,7 @@ pub(crate) mod tests {
             "untrusted_decode_limits must reject N=125 nesting levels (simultaneous depth 503 > 500)"
         );
 
-        // ── Part 2: N=124 → simultaneous depth 4·124+3 = 499 — must ACCEPT ──
+        // ── Part 2: N=124 → simultaneous depth 4·124+3 = 499 (must ACCEPT) ──
         let b64_safe = make_xdr_b64(124);
         assert!(
             stellar_xdr::ScVal::from_xdr_base64(
@@ -13682,19 +13662,19 @@ pub(crate) mod tests {
             &self,
             _: &stellar_agent_network::signing::TxSigningPayload,
         ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            unimplemented!("stub — must not be called by the empty-batch refusal test")
+            unimplemented!("stub: must not be called by the empty-batch refusal test")
         }
         async fn sign_auth_digest(
             &self,
             _: &stellar_agent_network::signing::SmartAccountAuthDigest,
         ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            unimplemented!("stub — must not be called by the empty-batch refusal test")
+            unimplemented!("stub: must not be called by the empty-batch refusal test")
         }
         async fn sign_soroban_address_auth_payload(
             &self,
             _: &stellar_agent_network::signing::SorobanAuthPayload,
         ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            unimplemented!("stub — must not be called by the empty-batch refusal test")
+            unimplemented!("stub: must not be called by the empty-batch refusal test")
         }
         async fn sign_message(
             &self,
@@ -13710,19 +13690,19 @@ pub(crate) mod tests {
             stellar_agent_network::signing::WebAuthnAssertion,
             stellar_agent_core::error::WalletError,
         > {
-            unimplemented!("stub — must not be called by the empty-batch refusal test")
+            unimplemented!("stub: must not be called by the empty-batch refusal test")
         }
         async fn public_key(
             &self,
         ) -> Result<stellar_strkey::ed25519::PublicKey, stellar_agent_core::error::WalletError>
         {
-            unimplemented!("stub — must not be called by the empty-batch refusal test")
+            unimplemented!("stub: must not be called by the empty-batch refusal test")
         }
     }
 
     /// `batch_add_signers` with an empty `new_signers` vec must refuse with
     /// `SaError::BatchSignerAddRefused` before acquiring the per-rule mutex,
-    /// touching the audit log, or making any network call — the guard lives
+    /// touching the audit log, or making any network call; the guard lives
     /// in the public manager function itself, not only at the CLI layer.
     #[tokio::test]
     async fn batch_add_signers_refuses_empty_batch_before_any_io() {
@@ -14090,6 +14070,64 @@ pub(crate) mod tests {
         .await;
     }
 
+    #[test]
+    fn check_signer_cap_enforces_max_signers() {
+        assert_eq!(check_signer_cap(MAX_SIGNERS - 1, 1).unwrap(), MAX_SIGNERS);
+        assert_eq!(check_signer_cap(MAX_SIGNERS, 0).unwrap(), MAX_SIGNERS);
+        assert!(matches!(
+            check_signer_cap(MAX_SIGNERS, 1),
+            Err(SaError::ContextRuleCapsExceeded {
+                kind: "signers",
+                cur: MAX_SIGNERS,
+                max: MAX_SIGNERS,
+            })
+        ));
+        assert!(matches!(
+            check_signer_cap(u32::MAX, 1),
+            Err(SaError::ContextRuleCapsExceeded {
+                kind: "signers",
+                cur: u32::MAX,
+                max: MAX_SIGNERS,
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn policy_mutators_refuse_empty_auth_rule_ids() {
+        let (manager, _dir) = manager_for("http://127.0.0.1:1");
+        let target = mainnet_target();
+        let signer = UnreachableSigner;
+
+        assert!(matches!(
+            manager
+                .set_spending_limit(target.clone(), 2, &[], 1_000, &signer, "req-sl".to_owned())
+                .await,
+            Err(SaError::SpendingLimitInstallRefused { .. })
+        ));
+        assert!(matches!(
+            manager
+                .set_weighted_threshold(target.clone(), 1, 1, &[], &signer, "req-wt".to_owned())
+                .await,
+            Err(SaError::WeightedThresholdInstallRefused { .. })
+        ));
+        assert!(matches!(
+            manager
+                .set_signer_weight(
+                    target,
+                    1,
+                    crate::weighted_threshold_policy::WeightedThresholdSignerInput::Delegated {
+                        g_strkey: SIMULATE_SENTINEL_G.to_owned(),
+                    },
+                    2,
+                    &[],
+                    &signer,
+                    "req-sw".to_owned(),
+                )
+                .await,
+            Err(SaError::WeightedThresholdInstallRefused { .. })
+        ));
+    }
+
     /// The testnet write passes its guard and reaches the first RPC.
     #[tokio::test]
     #[serial_test::serial]
@@ -14434,11 +14472,10 @@ pub(crate) mod tests {
             .acquire_rule_lock(&account, 1, lock_test_budget())
             .await
             .unwrap();
-        let read = manager
+        manager
             .read_baseline_locked(&guard, V1Handling::RefuseLegacy, "req-locked")
             .await
             .unwrap();
-        assert_eq!(read.rule_id, 1);
     }
 
     /// H3 (`S:5824-5831`): `read_baseline_locked` forwards guard identity,
@@ -14510,10 +14547,9 @@ pub(crate) mod tests {
             other => panic!("expected SignerSetBaselineLegacy, got {other:?}"),
         }
 
-        let read = manager
+        manager
             .read_baseline_locked(&guard, V1Handling::Compare, "req-locked-compare")
             .await
             .unwrap();
-        assert_eq!(read.rule_id, 2);
     }
 }

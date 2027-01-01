@@ -44,13 +44,97 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_core::timefmt;
+use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
 
 use crate::auth::{
     AuthState, OpaqueToken, SESSION_ABSOLUTE_TIMEOUT, SESSION_IDLE_TIMEOUT, SessionClock,
     SessionPurpose, compute_csrf,
 };
 use crate::decision::DecisionContext;
+use crate::presence::test_support::assert_busy_page;
 use crate::{PageIdentity, ServeConfig, ServeStartError, ServeState, build_router, start_serve};
+
+/// A pair with one connection whose request never ends, so it outlives every
+/// graceful shutdown. The connection stays open while the stream lives.
+pub(crate) async fn stalled_pair() -> (
+    stellar_agent_loopback_http::PairServer,
+    tokio::net::TcpStream,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let handler_entered = Arc::clone(&entered);
+    let router = Router::new().fallback(move || async move {
+        handler_entered.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let pair = stellar_agent_loopback_http::LoopbackPair::bind(0)
+        .await
+        .unwrap();
+    let address = pair.v4_addr();
+    let server = pair.serve(router);
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    entered.notified().await;
+    (server, stream)
+}
+
+/// A listener or watcher task that outlives the shutdown deadline has ended
+/// when the shutdown returns, for the single listener, the pair and the watcher.
+#[tokio::test]
+async fn shutdown_ends_a_task_that_outlives_the_deadline() {
+    use crate::{InboxServer, ServeHandle, ServeShutdownError};
+    for stalled in ["single listener", "pair", "watcher"] {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let (watcher_shutdown_tx, _watcher_rx) = tokio::sync::oneshot::channel();
+        let single = |stalls: bool| InboxServer::Single {
+            shutdown_tx,
+            join: tokio::spawn(async move {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+            }),
+        };
+        let stalls = stalled == "watcher";
+        let watcher_join = tokio::spawn(async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+        });
+        let watcher = watcher_join.abort_handle();
+        // The stream keeps the connection of the pair open until the end.
+        let (server, _stream) = if stalled == "pair" {
+            let (pair, stream) = stalled_pair().await;
+            (InboxServer::Pair(pair), Some(stream))
+        } else {
+            (single(stalled == "single listener"), None)
+        };
+        let handle = ServeHandle {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            bootstrap_host: "localhost",
+            bootstrap_token_hex: String::new(),
+            server,
+            watcher_shutdown_tx,
+            watcher_join,
+        };
+        let mut tasks = handle.listener_tasks();
+        tasks.push(watcher);
+        tokio::time::pause();
+        let result = handle.shutdown().await;
+        // Checked without yielding, so the shutdown itself waited for the end.
+        assert!(
+            tasks.iter().all(tokio::task::AbortHandle::is_finished),
+            "{stalled}"
+        );
+        assert!(
+            matches!(result, Err(ServeShutdownError::Timeout)),
+            "{stalled}: {result:?}"
+        );
+        tokio::time::resume();
+    }
+}
 
 /// The approve body a freshly loaded detail page sends: the view digest of
 /// the entry the store holds for `nonce` now, or `null` when the page would
@@ -108,7 +192,7 @@ impl Harness {
             store_path.clone(),
             KeyringEntryRef::new(svc, "default"),
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-            audit_writer,
+            crate::decision::shared_writer(audit_writer),
             Some(grant_path),
         )
         .with_consent_recording(Arc::new(RecordingConsent::default()));
@@ -124,6 +208,7 @@ impl Harness {
             ))),
             ctx: Arc::new(ctx),
             identity: Arc::new(PageIdentity::neutral()),
+            include_expired: false,
         };
         Self {
             _dir: dir,
@@ -241,12 +326,17 @@ pub(crate) struct RecordingConsent {
     pub(crate) refuse: std::sync::atomic::AtomicBool,
     pub(crate) missing_record: std::sync::atomic::AtomicBool,
     pub(crate) revoked: std::sync::atomic::AtomicBool,
+    pub(crate) inbox_path: Option<std::path::PathBuf>,
+    pub(crate) revoked_nonces: std::collections::BTreeSet<String>,
+    pub(crate) mark_inbox_calls: std::sync::atomic::AtomicUsize,
     pub(crate) revocation_calls: std::sync::atomic::AtomicUsize,
     pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
     pub(crate) origin_protected: std::sync::atomic::AtomicBool,
     pub(crate) origin_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) on_origin_read: Option<Box<dyn Fn(usize) + Send + Sync>>,
     pub(crate) publish: std::sync::atomic::AtomicBool,
     pub(crate) published: StdMutex<Vec<bool>>,
+    pub(crate) on_complete: Option<Box<dyn Fn() + Send + Sync>>,
 }
 impl RecordingConsent {
     pub(crate) fn calls(&self) -> Vec<CompletionCall> {
@@ -257,19 +347,40 @@ impl RecordingConsent {
     }
 }
 impl crate::decision::ConsentRecording for RecordingConsent {
+    fn mark_inbox(
+        &self,
+        views: &mut [stellar_agent_core::approval::PendingApprovalView],
+    ) -> Result<(), stellar_agent_core::WalletError> {
+        self.mark_inbox_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let unavailable = self
+            .origin_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst);
+        fixtures::mark_revoked(
+            views,
+            self.inbox_path.as_deref(),
+            (!unavailable).then_some(&self.revoked_nonces),
+        )
+    }
+
     fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
         self.revocation_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(stellar_agent_core::WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+                stellar_agent_core::ApprovalFailure::revoked(),
             ));
         }
         Ok(())
     }
     fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
-        self.origin_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let read = self
+            .origin_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(on_read) = &self.on_origin_read {
+            on_read(read);
+        }
         if self
             .origin_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -283,18 +394,24 @@ impl crate::decision::ConsentRecording for RecordingConsent {
             .load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
+    fn precheck(
+        &self,
+        _: &PendingApproval,
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::error::WalletError,
+    > {
         if self
             .missing_record
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(stellar_agent_core::error::WalletError::Approval(
                 stellar_agent_core::ApprovalFailure::NotFound {
-                    detail: "no durable approval record for that nonce".to_owned(),
+                    detail: "no durable approval record for that approval ID".to_owned(),
                 },
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
@@ -306,6 +423,9 @@ impl crate::decision::ConsentRecording for RecordingConsent {
         consent: crate::decision::VerifiedConsent,
         row: crate::decision::ConsentRowSource,
     ) -> Result<(), stellar_agent_core::error::WalletError> {
+        if let Some(on_complete) = &self.on_complete {
+            on_complete();
+        }
         self.published
             .lock()
             .unwrap()
@@ -323,13 +443,17 @@ impl crate::decision::ConsentRecording for RecordingConsent {
     }
 }
 
+/// Counts the lookups of one record, which is pending until its first
+/// revocation.
 pub(crate) struct CountingRevocations {
     pub(crate) calls: std::sync::atomic::AtomicUsize,
+    revoked: std::sync::atomic::AtomicBool,
 }
 impl CountingRevocations {
     pub(crate) fn new() -> Self {
         Self {
             calls: std::sync::atomic::AtomicUsize::new(0),
+            revoked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -338,15 +462,19 @@ impl crate::decision::RevocationAccess for CountingRevocations {
         &self,
         _: &str,
     ) -> Result<crate::decision::RevocationView, crate::decision::RevocationFailure> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        let revoked = self.revoked.load(SeqCst);
         Ok(crate::decision::RevocationView {
-            state: "pending".to_owned(),
+            business_id: None,
+            state: if revoked { "revoked" } else { "pending" }.to_owned(),
             expired: false,
             waiting_expires_at_ms: u64::MAX,
             execution_expires_at_ms: None,
             consent_at_ms: None,
-            revoked_at_ms: None,
+            revoked_at_ms: revoked.then_some(1),
             closed_at_ms: None,
+            audit_row: None,
         })
     }
     fn revoke(
@@ -355,29 +483,33 @@ impl crate::decision::RevocationAccess for CountingRevocations {
         _: stellar_agent_core::approval::Surface,
         _: Option<&str>,
     ) -> Result<crate::decision::RevocationView, crate::decision::RevocationFailure> {
-        let mut view = self.lookup(nonce)?;
-        view.state = "revoked".to_owned();
-        view.revoked_at_ms = Some(1);
-        Ok(view)
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.lookup(nonce)
     }
 }
 
 #[tokio::test]
 #[serial]
 async fn revocation_control_matches_record_eligibility() {
+    const BLOCKED: &str = "Blocked. This request can no longer be approved.";
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let mut h = Harness::new("revoke-controls");
+    // A standard profile has a durable record only from the time when it was
+    // protected, so the record has a protected origin.
+    let consent = Arc::new(RecordingConsent {
+        origin_protected: true.into(),
+        ..RecordingConsent::default()
+    });
     let ctx = Arc::try_unwrap(h.state.ctx).ok().unwrap();
-    h.state.ctx = Arc::new(ctx.with_revocation_access(Arc::new(CountingRevocations::new())));
+    h.state.ctx = Arc::new(
+        ctx.with_revocation_access(Arc::new(CountingRevocations::new()))
+            .with_consent_recording(consent.clone()),
+    );
     let cookie = h.bootstrap().await;
-    for eligible in [true, false] {
-        let mut entry = payment_entry(DEFAULT_TTL_MS);
-        if !eligible {
-            entry.process_uid = "4294967294".to_owned();
-        }
-        let nonce = h.insert(entry);
+    let page = async |nonce: &str| {
         let response = h
             .router()
             .oneshot(
@@ -391,22 +523,94 @@ async fn revocation_control_matches_record_eligibility() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(
+        String::from_utf8(
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap()
                 .to_vec(),
         )
-        .unwrap();
+        .unwrap()
+    };
+    let mut open_page = None;
+    for eligible in [true, false] {
+        let mut entry = payment_entry(DEFAULT_TTL_MS);
+        if !eligible {
+            entry.process_uid = "4294967294".to_owned();
+        }
+        let nonce = h.insert(entry);
+        let html = page(&nonce).await;
         for marker in [
-            "id=\"revoke-btn\"",
+            "id=\"revoke-btn\" type=\"button\">Block this request</button>",
+            "Nothing is approved yet. After a block, this request can never be approved.",
             "id=\"revoke-data\"",
             "/static/revoke.js",
             "/static/revoke.css",
         ] {
             assert_eq!(html.contains(marker), eligible, "{marker}");
         }
+        assert!(!html.contains(BLOCKED), "{html}");
+        open_page.get_or_insert((nonce, html));
     }
+    // A page that was open before the block can still post. A repeated block
+    // answers as the first one, an approve is refused, and a rejection works.
+    let (nonce, html) = open_page.unwrap();
+    let island = json_island(&html, "approval-data");
+    let approve = serde_json::json!({ "view_digest": island["view_digest"] });
+    for (action, body, status, answer) in [
+        (
+            "revoke",
+            None,
+            200,
+            serde_json::json!({ "message": BLOCKED }),
+        ),
+        (
+            "revoke",
+            None,
+            200,
+            serde_json::json!({ "message": BLOCKED }),
+        ),
+        (
+            "approve",
+            Some(approve),
+            503,
+            serde_json::json!({ "error": "approval.presence_policy_unavailable" }),
+        ),
+        (
+            "reject",
+            None,
+            200,
+            serde_json::json!({ "status": "rejected" }),
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/approval/{nonce}/{action}"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .header("x-stellar-approval-csrf", island["csrf"].as_str().unwrap())
+            .header("x-session-proof", h.proof())
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let response = h.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{action}");
+        let body = body_json(response).await;
+        for (field, value) in answer.as_object().unwrap() {
+            assert_eq!(&body[field], value, "{action}: {body}");
+        }
+        if action != "reject" {
+            let html = page(&nonce).await;
+            for shown in ["<h1>Request blocked</h1>", BLOCKED] {
+                assert!(html.contains(shown), "{shown}: {html}");
+            }
+            assert!(!html.contains("<button"), "{html}");
+        }
+    }
+    assert!(
+        consent.calls().is_empty(),
+        "no durable consent is completed"
+    );
     for (path, content) in [
         ("/static/revoke.js", crate::web::REVOKE_JS),
         ("/static/revoke.css", crate::web::REVOKE_CSS),
@@ -592,7 +796,13 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
             "detail",
             hash(
                 crate::templates::render_detail_page(
-                    &view, &context, "00", "11", None, None, &identity,
+                    &view,
+                    &context,
+                    "00",
+                    "11",
+                    &crate::ConsentState::NotSettled,
+                    None,
+                    &identity,
                 )
                 .as_bytes(),
             ),
@@ -600,10 +810,11 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         (
             "consent",
             hash(
-                crate::templates::render_mainnet_consent_page(
+                crate::templates::render_presence_consent_page(
                     &view,
                     &context,
                     &data,
+                    None,
                     None,
                     None,
                     crate::templates::ConsentPageMode::Inbox,
@@ -615,36 +826,41 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         (
             "intent_pay",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[0]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[0], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_trustline",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[1]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[1], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_unlimited",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[2]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[2], None)
+                    .as_bytes(),
             ),
         ),
         (
             "intent_claim",
             hash(
-                crate::templates::render_intent_html(&view.approval_nonce, &intents[3]).as_bytes(),
+                crate::templates::render_intent_html(&view.approval_nonce, &intents[3], None)
+                    .as_bytes(),
             ),
         ),
         (
             "consent_intent",
             hash(
-                crate::templates::render_mainnet_consent_page(
+                crate::templates::render_presence_consent_page(
                     &view,
                     &context,
                     &data,
                     Some("ab12"),
                     Some(&intents[0]),
+                    None,
                     crate::templates::ConsentPageMode::Inbox,
                     &identity,
                 )
@@ -655,18 +871,18 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
         ("app_shared.js", hash(crate::web::APP_SHARED_JS)),
         (
             "mainnet-presence.js",
-            hash(include_bytes!("web/mainnet-presence.js")),
+            hash(include_bytes!("web/presence.js")),
         ),
     ]
 }
 
-/// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs.
-/// Consent page titles and browser messages use neutral protected-consent copy;
-/// the remaining renderings and scripts retain their prior byte pins.
+/// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs. A
+/// change of a page or a script changes its digest here, so it is never
+/// unintended.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
-        "affc57a44007272a557beb87cabc27e32ec05d116b057a8c8e23c0f562a32ea2",
+        "013664384217e5817d46dbb789e7309aab42c7574a33aa9e61ce9f8221a27aba",
     ),
     (
         "context",
@@ -674,44 +890,43 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "detail",
-        "ea8ca599025c533524f83479246fbe4576b090f4b1310a9cc3a465a6280c1d6b",
+        "32247686e83f9efcca730d4d86312960e0c37cf1f034d564002da2d39abd076b",
     ),
     (
         "consent",
-        "138bd9d9093c856f84f49915ec3d6d1787250b530c7a51621e4a6f5335c4b0ed",
+        "0876b17f1173ce967be13f739d5f96bfc552f9b49b41188411853fb4e96938f1",
     ),
     (
         "intent_pay",
-        "697cf8a3705b791e4b59ffabc8a5b6dc745aa3cb75c09a5bb8e1ba12fad3b14f",
+        "4e0863867835a3b4a5ba585c386cbab592a473aaa8e63f879531f5aafd4346f0",
     ),
     (
         "intent_trustline",
-        "c3cf390434d64615c68d365f57f13de7faf4f1dad17d1032ffd02a7bf7e72470",
+        "4dbfea5b149b1b54f1cf7a57d990a44de0706c465ac681d8cd126228bb0a1dce",
     ),
     (
         "intent_unlimited",
-        "a3b71d75c756a8a3ec744fadde393cbcef26d0ac829364edf4790d9b8920b5ed",
+        "eb6867c66104840362b153e3f790f64497947614096d5402a3eee20153aeb38e",
     ),
     (
         "intent_claim",
-        // Canonical claim labels name ledger-entry facts; other snapshots stay unchanged.
-        "868acfa84eb594c21b1ea727285b6ce2a343f884f3a4fe2ec50fe9381f472fcc",
+        "c1757ba9f20da25bfdb92a231c9fe8d2ae43a7164d6088d7888491f28db2f486",
     ),
     (
         "consent_intent",
-        "4ac295c97237d2aa3affd3e87bdc4b6f01d7b7c8fa2cc763b373de702b28d689",
+        "7960e205ddd5cc8adf28e25e0b9ef693c77b11cc377356ca0c6c63ea87bfb7d0",
     ),
     (
         "app.js",
-        "d9d9539353991cf5f404b8c05555530f91eed203747afaca0ee2bc54aab1d18d",
+        "d9e5a19d51685af8cd6d1cbdfaa7223ebf733d566acad3c9b1153fbf73d5dccd",
     ),
     (
         "app_shared.js",
-        "2b322abfb843c8b828e37230e088fea2b9780cf3c01176aff735735bfed510ec",
+        "b424f78574004755bfd2ecb736202944176da4b6914f2cbfe4a3048aacba3c5c",
     ),
     (
         "mainnet-presence.js",
-        "e05448996a93e07c41572775e4e934824ec2badad48a3741f27664210999a07b",
+        "cba5641d0e52ed47858617ae4fe1e7db9d16fb2c6ccca7d29d7deee2b8b0867b",
     ),
 ];
 
@@ -744,6 +959,17 @@ fn payment_entry(ttl_ms: u64) -> PendingApproval {
         uid(),
         ttl_ms,
     )
+}
+
+/// Asserts that `answer` reports a recorded approval and shows its owner the
+/// next step, without the attestation.
+fn assert_names_the_next_step(answer: &serde_json::Value) {
+    assert_eq!(answer["status"], "attested", "{answer}");
+    assert_eq!(
+        answer["message"],
+        stellar_agent_core::approval::APPROVED_MESSAGE
+    );
+    assert!(answer.get("attestation").is_none(), "{answer}");
 }
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -800,6 +1026,7 @@ async fn protected_route_without_cookie_is_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+/// A request for another host is refused, with the security headers.
 #[tokio::test]
 #[serial]
 async fn wrong_host_is_421() {
@@ -814,6 +1041,7 @@ async fn wrong_host_is_421() {
         .unwrap();
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    stellar_agent_loopback_http::security_headers::assert_security_headers(resp.headers());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -925,8 +1153,7 @@ async fn approve_payment_mints_verifiable_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "attested");
-    let blob_b64 = json["attestation"].as_str().unwrap();
+    assert_names_the_next_step(&json);
 
     let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
     let expected = compute_attestation_v4(
@@ -938,15 +1165,11 @@ async fn approve_payment_mints_verifiable_attestation() {
         &attested.attested_lifetime(),
         &AttestedApprover::Local,
     );
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(blob_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(blob, expected);
     let store = PendingApprovalStore::open(h.state.ctx.store_path.clone()).unwrap();
     let persisted = store.get(&nonce).unwrap().clone();
     drop(store);
+    let blob = persisted.decoded_attestation_blob().unwrap();
+    assert_eq!(blob, expected);
     assert!(persisted.attested_approver == Some(AttestedApprover::Local));
     assert!(verify_attestation(
         &h.raw_key,
@@ -961,7 +1184,7 @@ async fn approve_payment_mints_verifiable_attestation() {
 
 #[tokio::test]
 #[serial]
-async fn serve_trustline_json_returns_attestation() {
+async fn approve_trustline_mints_verifiable_attestation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1006,8 +1229,7 @@ async fn serve_trustline_json_returns_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "attested");
-    let blob_b64 = json["attestation"].as_str().unwrap();
+    assert_names_the_next_step(&json);
 
     let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
     let expected = compute_attestation_v4(
@@ -1019,15 +1241,11 @@ async fn serve_trustline_json_returns_attestation() {
         &attested.attested_lifetime(),
         &AttestedApprover::Local,
     );
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(blob_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(blob, expected);
     let store = PendingApprovalStore::open(h.state.ctx.store_path.clone()).unwrap();
     let persisted = store.get(&nonce).unwrap().clone();
     drop(store);
+    let blob = persisted.decoded_attestation_blob().unwrap();
+    assert_eq!(blob, expected);
     assert!(persisted.attested_approver == Some(AttestedApprover::Local));
     assert!(verify_attestation(
         &h.raw_key,
@@ -1047,8 +1265,9 @@ async fn serve_trustline_json_returns_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let snapshot = body_json(resp).await;
-    assert_eq!(snapshot["pending"][0]["summary"]["kind"], "trustline");
-    assert_eq!(snapshot["pending"][0]["attested"], true);
+    assert_eq!(snapshot["pending"], serde_json::json!([]));
+    assert_eq!(snapshot["settled"][0]["summary"]["kind"], "trustline");
+    assert_eq!(snapshot["settled"][0]["attested"], true);
 }
 
 #[tokio::test]
@@ -1106,14 +1325,60 @@ async fn second_approve_is_idempotent_already_resolved() {
     };
 
     let first = h.router().oneshot(mk()).await.unwrap();
-    let first_json = body_json(first).await;
-    let first_blob = first_json["attestation"].as_str().unwrap().to_owned();
+    assert_names_the_next_step(&body_json(first).await);
 
     let second = h.router().oneshot(mk()).await.unwrap();
     assert_eq!(second.status(), StatusCode::OK);
-    let second_json = body_json(second).await;
-    assert_eq!(second_json["status"], "already_resolved");
-    assert_eq!(second_json["attestation"], first_blob);
+    assert_eq!(
+        body_json(second).await,
+        serde_json::json!({
+            "status": "already_resolved",
+            "message": stellar_agent_core::approval::APPROVED_MESSAGE,
+        })
+    );
+}
+
+/// A repeated decision on a rejected and on a used entry names neither a next
+/// step nor an attestation, although the used entry keeps its record.
+#[tokio::test]
+#[serial]
+async fn a_repeated_decision_on_a_closed_entry_shows_no_approval() {
+    use stellar_agent_core::approval::ConsumedOutcome;
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("closed-entry");
+    let cookie = h.bootstrap().await;
+    for closed in ["rejected", "used"] {
+        let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
+        let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+        if closed == "rejected" {
+            let answer = body_json(post_reject(&h, &cookie, &nonce).await).await;
+            assert_eq!(answer["status"], "rejected", "{answer}");
+        } else {
+            let answer = post_approve(&h, &cookie, &nonce, digest.clone()).await;
+            assert_names_the_next_step(&body_json(answer).await);
+            assert!(
+                PendingApprovalStore::open(h.store_path.clone())
+                    .unwrap()
+                    .consume(&nonce, &"ab".repeat(32), ConsumedOutcome::Confirmed)
+                    .unwrap()
+            );
+        }
+        for response in [
+            post_approve(&h, &cookie, &nonce, digest).await,
+            post_reject(&h, &cookie, &nonce).await,
+        ] {
+            assert_eq!(
+                body_json(response).await,
+                serde_json::json!({
+                    "status": "already_resolved",
+                    "message": "This request is no longer open.",
+                }),
+                "{closed}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1317,7 +1582,8 @@ async fn approve_when_store_locked_returns_503_busy() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "busy");
+    assert_eq!(json["error"], "store_busy");
+    assert_eq!(json["message"], crate::STORE_BUSY_MESSAGE);
     assert_eq!(json["retriable"], true);
 }
 
@@ -1325,13 +1591,13 @@ async fn approve_when_store_locked_returns_503_busy() {
 // start_serve bind guards
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn config_for(
-    bind_addr: SocketAddr,
-    store_path: std::path::PathBuf,
-    audit: std::path::PathBuf,
-) -> ServeConfig {
+/// The profile builder resolves its default paths in the test home.
+pub(crate) fn context_for(dir: &TempDir) -> DecisionContext {
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+    let store_path = dir.path().join("default.toml");
+    let audit = dir.path().join("audit.log");
     let audit_writer = Arc::new(StdMutex::new(AuditWriter::open(audit, None).unwrap()));
-    let ctx = DecisionContext::new(
+    DecisionContext::new(
         stellar_agent_core::approval::ApprovalContext::from_profile(
             "ui-bind-test",
             &stellar_agent_core::profile::schema::Profile::builder_testnet(
@@ -1342,9 +1608,13 @@ fn config_for(
         store_path,
         KeyringEntryRef::new("stellar-agent-attestation-ui-bind", "default"),
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-        audit_writer,
+        crate::decision::shared_writer(audit_writer),
         None,
-    );
+    )
+}
+
+fn config_for(bind_addr: SocketAddr, dir: &TempDir) -> ServeConfig {
+    let ctx = context_for(dir);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     ServeConfig::new(bind_addr, ctx, tx, false)
 }
@@ -1356,11 +1626,7 @@ async fn start_serve_rejects_non_loopback_bind() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let dir = TempDir::new().unwrap();
-    let config = config_for(
-        "0.0.0.0:0".parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for("0.0.0.0:0".parse().unwrap(), &dir);
     let err = start_serve(config).await.unwrap_err();
     assert!(matches!(err, ServeStartError::NonLoopbackBind { .. }));
 }
@@ -1375,11 +1641,7 @@ async fn start_serve_bind_conflict_is_clean_error() {
     // Occupy a loopback port, then ask the server to bind the same one.
     let occupier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupier.local_addr().unwrap().port();
-    let config = config_for(
-        format!("127.0.0.1:{port}").parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for(format!("127.0.0.1:{port}").parse().unwrap(), &dir);
     let err = start_serve(config).await.unwrap_err();
     assert!(matches!(err, ServeStartError::Bind { .. }));
 }
@@ -1396,11 +1658,7 @@ async fn start_serve_end_to_end_over_real_tcp_bind() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let dir = TempDir::new().unwrap();
-    let config = config_for(
-        "127.0.0.1:0".parse().unwrap(),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    );
+    let config = config_for("127.0.0.1:0".parse().unwrap(), &dir);
 
     let handle = start_serve(config)
         .await
@@ -1488,8 +1746,8 @@ async fn localhost_request(addr: SocketAddr, path: &str, cookie: Option<&str>) -
 #[tokio::test]
 #[serial]
 async fn the_mainnet_inbox_binds_both_families() {
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-    let fixture = MainnetConsentFixture::new("inbox-pair");
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+    let fixture = ProtectedConsentFixture::new("inbox-pair");
     let context = DecisionContext::new(
         stellar_agent_core::approval::ApprovalContext::from_profile(
             fixture.name(),
@@ -1501,10 +1759,10 @@ async fn the_mainnet_inbox_binds_both_families() {
             fixture.name(),
             fixture.profile(),
         ),
-        Arc::new(StdMutex::new(fixture.audit_writer())),
+        crate::decision::shared_writer(Arc::new(StdMutex::new(fixture.audit_writer()))),
         None,
     )
-    .with_mainnet_authority(fixture.authority());
+    .with_presence_authority(fixture.authority());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let handle = start_serve(ServeConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -1571,13 +1829,7 @@ async fn the_testnet_inbox_keeps_one_listener() {
     for _ in 0..64 {
         let held_v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port = held_v6.local_addr().unwrap().port();
-        match start_serve(config_for(
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            dir.path().join("default.toml"),
-            dir.path().join("audit.log"),
-        ))
-        .await
-        {
+        match start_serve(config_for(SocketAddr::from(([127, 0, 0, 1], port)), &dir)).await {
             Ok(handle) => {
                 started = Some((held_v6, port, handle));
                 break;
@@ -1741,8 +1993,82 @@ async fn inbox_get_without_cookie_is_404() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// `?include_expired=1` on `/inbox` and `/pending.json` includes an already
-/// expired entry that the default (unset) query omits.
+/// The nonces of the inbox rows `entries`, in their order.
+fn nonces_of(entries: &serde_json::Value) -> Vec<&str> {
+    entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["approval_nonce"].as_str().unwrap())
+        .collect()
+}
+
+/// Both inbox sinks list an approved, a rejected and a spent entry as settled,
+/// and every undecided one as pending, also one that no page can approve. A
+/// settled row carries a memo's U+202E only as the visible escape.
+#[tokio::test]
+#[serial]
+async fn inbox_sinks_list_settled_entries_apart_from_waiting_ones() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mut h = Harness::new("inbox-settled");
+    let payments = fixtures::insert_payment_per_state(&h.store_path, Some("memo\u{202e}"));
+    let [waiting, settled @ ..] = payments.clone();
+    let [inconsistent, passkey] = fixtures::insert_unapprovable(&h.store_path);
+    let consent = Arc::new(RecordingConsent {
+        inbox_path: Some(h.store_path.clone()),
+        revoked_nonces: payments.into(),
+        ..RecordingConsent::default()
+    });
+    let ctx = Arc::try_unwrap(h.state.ctx).ok().unwrap();
+    h.state.ctx = Arc::new(ctx.with_consent_recording(consent.clone()));
+    let cookie = h.bootstrap().await;
+    for unavailable in [true, false] {
+        consent
+            .origin_unavailable
+            .store(unavailable, std::sync::atomic::Ordering::SeqCst);
+
+        let response = h.router().oneshot(cookie_get("/inbox", &cookie)).await;
+        let island = json_island(&body_text(response.unwrap()).await, "pending-data");
+        assert_eq!(island["unavailable"], false);
+        let response = h
+            .router()
+            .oneshot(cookie_get("/pending.json", &cookie))
+            .await;
+        let body = body_text(response.unwrap()).await;
+        assert!(!body.contains('\u{202e}'), "{body}");
+        let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            poll["settled"][0]["summary"]["memo"]["value"],
+            r"memo\u{202e}"
+        );
+        for data in [&island, &poll] {
+            if unavailable {
+                assert_eq!(
+                    nonces_of(&data["pending"]),
+                    [&waiting, &inconsistent, &passkey]
+                );
+                assert_eq!(nonces_of(&data["settled"]), settled);
+                assert!(data["settled"][0].get("revoked").is_none());
+            } else {
+                assert_eq!(nonces_of(&data["pending"]), [&inconsistent, &passkey]);
+                let resolved = nonces_of(&data["settled"]);
+                assert_eq!(resolved[0], waiting);
+                assert_eq!(resolved[1..], settled);
+                assert_eq!(data["settled"][0]["revoked"], true);
+                assert_eq!(data["settled"][1]["revoked"], true);
+                assert_eq!(data["settled"][1]["attested"], true);
+                for tombstone in &data["settled"].as_array().unwrap()[2..] {
+                    assert!(tombstone.get("revoked").is_none(), "{tombstone}");
+                }
+            }
+        }
+    }
+}
+
+/// `?include_expired=1` on `/inbox` and `/pending.json` lists an already
+/// expired entry as settled, which the default (unset) query omits.
 #[tokio::test]
 #[serial]
 async fn include_expired_query_flag_controls_expired_visibility() {
@@ -1762,7 +2088,8 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         .unwrap();
     let default_resp = h.router().oneshot(default_req).await.unwrap();
     let default_json = body_json(default_resp).await;
-    assert_eq!(default_json["pending"].as_array().unwrap().len(), 0);
+    assert_eq!(default_json["pending"], serde_json::json!([]));
+    assert_eq!(default_json["settled"], serde_json::json!([]));
     assert_eq!(default_json["expired_count"], 1);
 
     let included_req = Request::builder()
@@ -1773,23 +2100,55 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         .unwrap();
     let included_resp = h.router().oneshot(included_req).await.unwrap();
     let included_json = body_json(included_resp).await;
-    assert_eq!(included_json["pending"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        included_json["pending"][0]["approval_nonce"],
-        nonce.as_str()
-    );
+    assert_eq!(included_json["pending"], serde_json::json!([]));
+    assert_eq!(nonces_of(&included_json["settled"]), [nonce.as_str()]);
 
-    // Same flag on the inbox HTML shell.
-    let inbox_req = Request::builder()
-        .uri("/inbox?include_expired=1")
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let inbox_resp = h.router().oneshot(inbox_req).await.unwrap();
-    let bytes = to_bytes(inbox_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(&nonce));
+    // The inbox page follows the last choice in its query, else its own default.
+    let page = async |include_expired: bool, uri: &str| {
+        let mut state = h.state.clone();
+        state.include_expired = include_expired;
+        let request = Request::builder()
+            .uri(uri)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router(state, BOUND.parse().unwrap())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    for (default, uri, shown) in [
+        (false, "/inbox", false),
+        (false, "/inbox?include_expired=1", true),
+        (true, "/inbox", true),
+        (true, "/inbox?other=1", true),
+        (true, "/inbox?include_expired=2", true),
+        (true, "/inbox?include_expired=0", false),
+        (true, "/inbox?include_expired=1&include_expired=0", false),
+        (false, "/inbox?include_expired=0&include_expired=1", true),
+        // The poll of the page names its choice, so it needs no default.
+        (true, "/pending.json", false),
+        (false, "/pending.json", false),
+        (
+            false,
+            "/pending.json?include_expired=1&include_expired=0",
+            false,
+        ),
+        (
+            false,
+            "/pending.json?include_expired=0&include_expired=1&include_expired=2",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            page(default, uri).await.contains(&nonce),
+            shown,
+            "{default} {uri}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1856,50 +2215,149 @@ async fn detail_page_unknown_nonce_returns_not_found_page() {
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
     let html = std::str::from_utf8(&bytes).unwrap();
     assert!(html.contains("Approval not found"));
-    assert!(html.contains("Approval nonce must identify a pending approval"));
+    assert!(html.contains("Approval ID must identify a pending approval"));
     assert!(html.contains(r#"href="/inbox""#));
     assert!(!html.contains("credmarker7"), "{html}");
 }
 
+/// The page hands the attestation over for a rule proposal alone: in the
+/// answer to the approval, in the answers to a second approval and to a
+/// rejection that comes too late, and after a reload. A payment, an MPP charge
+/// and a trustline clawback opt-in show the next step instead.
 #[tokio::test]
 #[serial]
-async fn detail_page_reshows_attestation_after_approve() {
+async fn only_a_rule_proposal_shows_its_attestation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let h = Harness::new("detail-reshow");
+    let h = Harness::new("shown-attestation");
+    let cookie = h.bootstrap().await;
+    for (kind, entry) in [
+        ("payment", payment_entry(DEFAULT_TTL_MS)),
+        ("mpp", fixtures::mpp_pending_for("ui-router-test", &uid())),
+        (
+            "clawback",
+            fixtures::clawback_opt_in_pending("stellar:testnet", DEST_G),
+        ),
+        ("rule", rule_entry("")),
+    ] {
+        let nonce = h.insert(entry);
+        let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+        let approved = body_json(post_approve(&h, &cookie, &nonce, digest.clone()).await).await;
+        let recorded = PendingApprovalStore::open(h.store_path.clone())
+            .unwrap()
+            .get(&nonce)
+            .unwrap()
+            .attestation_blob_b64
+            .clone();
+        let again = body_json(post_approve(&h, &cookie, &nonce, digest).await).await;
+        let rejected = body_json(post_reject(&h, &cookie, &nonce).await).await;
+        assert_eq!(again["status"], "already_resolved", "{kind}: {again}");
+        assert_eq!(rejected["status"], "already_resolved", "{kind}: {rejected}");
+        let page = detail_html(&h, &cookie, &nonce).await;
+        assert!(!page.contains(r#"id="approve-btn""#), "{kind}: {page}");
+        if kind == "rule" {
+            let recorded = recorded.unwrap();
+            for answer in [&approved, &again, &rejected] {
+                assert_eq!(answer["attestation"], recorded, "{answer}");
+            }
+            assert_eq!(approved["status"], "attested", "{approved}");
+            assert!(page.contains(&recorded), "{page}");
+        } else {
+            assert_names_the_next_step(&approved);
+            for answer in [&again, &rejected] {
+                assert_eq!(
+                    answer["message"],
+                    stellar_agent_core::approval::APPROVED_MESSAGE,
+                    "{kind}: {answer}"
+                );
+                assert!(answer.get("attestation").is_none(), "{kind}: {answer}");
+            }
+            assert!(
+                page.contains(stellar_agent_core::approval::APPROVED_MESSAGE),
+                "{kind}: {page}"
+            );
+            if let Some(recorded) = recorded {
+                assert!(!page.contains(&recorded), "{kind}: {page}");
+            }
+        }
+    }
+}
+
+/// The page and a repeated decision show neither the next step nor the
+/// attestation of an approval that its own entry contradicts.
+#[tokio::test]
+#[serial]
+async fn an_unusable_approval_shows_no_result() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("unusable-approval");
+    let cookie = h.bootstrap().await;
+    for (case, edit) in fixtures::UNUSABLE_APPROVAL_EDITS {
+        for entry in [payment_entry(DEFAULT_TTL_MS), rule_entry("")] {
+            if case == "inconsistent" && entry.kind.kind_name() != "PaymentSimulated" {
+                continue;
+            }
+            let nonce = h.insert(entry);
+            let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+            let approved = post_approve(&h, &cookie, &nonce, digest.clone()).await;
+            assert_eq!(body_json(approved).await["status"], "attested", "{case}");
+            fixtures::edit_inbox_row(&h.store_path, &nonce, edit);
+            let page = detail_html(&h, &cookie, &nonce).await;
+            assert!(!page.contains(r#"class="attested""#), "{case}: {page}");
+            assert_eq!(
+                page.contains(crate::INCONSISTENT_RECORDED_NOTICE),
+                case == "inconsistent",
+                "{case}: {page}"
+            );
+            assert!(!page.contains("Reject it."), "{case}: {page}");
+            if case == "inconsistent" {
+                let undecided = h.insert(payment_entry(DEFAULT_TTL_MS));
+                fixtures::edit_inbox_row(&h.store_path, &undecided, edit);
+                let page = detail_html(&h, &cookie, &undecided).await;
+                assert!(page.contains(crate::INCONSISTENT_NOTICE), "{page}");
+            }
+            for response in [
+                post_approve(&h, &cookie, &nonce, digest).await,
+                post_reject(&h, &cookie, &nonce).await,
+            ] {
+                let answer = body_json(response).await;
+                assert_ne!(
+                    answer["message"],
+                    stellar_agent_core::approval::APPROVED_MESSAGE,
+                    "{case}"
+                );
+                assert!(answer.get("attestation").is_none(), "{case}: {answer}");
+            }
+        }
+    }
+}
+
+/// The page of an approved request stops saying `Approved` once the stored
+/// profile selects protection, because its ordinary consent does not count there.
+#[tokio::test]
+#[serial]
+async fn a_switch_to_protection_withdraws_the_approved_page() {
+    use stellar_agent_core::{approval::APPROVED_MESSAGE, profile};
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("switched-protection");
     let cookie = h.bootstrap().await;
     let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
-    let csrf = h.csrf_for(&nonce);
+    let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+    assert_names_the_next_step(&body_json(post_approve(&h, &cookie, &nonce, digest).await).await);
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(page.contains(APPROVED_MESSAGE), "{page}");
 
-    let approve_req = Request::builder()
-        .method("POST")
-        .uri(format!("/approval/{nonce}/approve"))
-        .header(header::HOST, HOST)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, &cookie)
-        .header("x-stellar-approval-csrf", csrf)
-        .header("x-session-proof", h.proof())
-        .body(h.view_digest_body(&nonce))
-        .unwrap();
-    let approve_resp = h.router().oneshot(approve_req).await.unwrap();
-    let attestation = body_json(approve_resp).await["attestation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let detail_req = Request::builder()
-        .uri(format!("/approval/{nonce}"))
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let detail_resp = h.router().oneshot(detail_req).await.unwrap();
-    assert_eq!(detail_resp.status(), StatusCode::OK);
-    let bytes = to_bytes(detail_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(&attestation));
-    assert!(!html.contains(r#"id="approve-btn""#));
+    let standard = profile::schema::Profile::builder_testnet("svc", "default", "nonce", "default");
+    let mut stored = serde_json::to_value(standard.build()).unwrap();
+    stored["protections"] = "mainnet-equivalent".into();
+    stored["version"] = 3.into();
+    profile::loader::save("ui-router-test", &serde_json::from_value(stored).unwrap()).unwrap();
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(!page.contains(APPROVED_MESSAGE), "{page}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1987,7 +2445,7 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
     let cookie = h.bootstrap().await;
     let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
 
-    let _holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    let holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
 
     // /pending.json: a data endpoint — busy surfaces as 503.
     let pending_req = Request::builder()
@@ -2000,18 +2458,14 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
     assert_eq!(pending_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(pending_resp).await["error"], "store_busy");
 
-    // /approval/{nonce}: its own store open also surfaces 503 when locked.
-    let detail_req = Request::builder()
-        .uri(format!("/approval/{nonce}"))
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let detail_resp = h.router().oneshot(detail_req).await.unwrap();
-    assert_eq!(detail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // /approval/{nonce}: a page that needs the entry, so it says that the
+    // wallet is busy and loads itself again.
+    let detail_path = format!("/approval/{nonce}");
+    let detail = || h.router().oneshot(cookie_get(&detail_path, &cookie));
+    assert_busy_response(detail().await.unwrap(), TRUST_LINE_LOOPBACK, &nonce).await;
 
-    // /inbox: a page, not a data endpoint — it still renders (empty list);
-    // the client-side poll of /pending.json recovers once the lock clears.
+    // /inbox: a page, not a data endpoint. It still renders, says that the
+    // list cannot be read, and does not claim that nothing waits.
     let inbox_req = Request::builder()
         .uri("/inbox")
         .header(header::HOST, HOST)
@@ -2020,9 +2474,29 @@ async fn get_endpoints_report_busy_or_degrade_when_store_locked() {
         .unwrap();
     let inbox_resp = h.router().oneshot(inbox_req).await.unwrap();
     assert_eq!(inbox_resp.status(), StatusCode::OK);
-    let bytes = to_bytes(inbox_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(r#""pending":[]"#));
+    let html = body_text(inbox_resp).await;
+    assert_eq!(json_island(&html, "pending-data")["unavailable"], true);
+    assert!(html.contains(r#"id="empty-state" hidden>"#), "{html}");
+    let notice = "The list cannot be read right now. This page tries again.";
+    assert!(
+        html.contains(&format!(
+            r#"id="status" data-unavailable="{notice}">{notice}</p>"#
+        )),
+        "{html}"
+    );
+    drop(holder);
+
+    let shown = detail().await.unwrap();
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert!(!shown.headers().contains_key(header::REFRESH));
+    assert!(body_text(shown).await.contains(&nonce));
+
+    // An ended session stops the reloads, also beside a held store.
+    let _holder = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    h.clock.advance(SESSION_IDLE_TIMEOUT);
+    let ended = detail().await.unwrap();
+    assert_eq!(ended.status(), StatusCode::NOT_FOUND);
+    assert!(!ended.headers().contains_key(header::REFRESH));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2161,7 +2635,7 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         store_path.clone(),
         KeyringEntryRef::new("stellar-agent-attestation-ui-router-unseeded", "default"),
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-        audit_writer,
+        crate::decision::shared_writer(audit_writer),
         Some(dir.path().join("grants.toml")),
     )
     .with_consent_recording(Arc::new(RecordingConsent::default()));
@@ -2175,6 +2649,7 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         ))),
         ctx: Arc::new(ctx),
         identity: Arc::new(PageIdentity::neutral()),
+        include_expired: false,
     };
     let bound: SocketAddr = BOUND.parse().unwrap();
     let router = build_router(state.clone(), bound);
@@ -2321,6 +2796,7 @@ async fn get_endpoints_report_unavailable_on_corrupt_store_file() {
         .unwrap();
     let detail_resp = h.router().oneshot(detail_req).await.unwrap();
     assert_eq!(detail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!detail_resp.headers().contains_key(header::REFRESH));
     assert_eq!(body_json(detail_resp).await["error"], "store_unavailable");
 }
 
@@ -2409,6 +2885,16 @@ fn cookie_get(path: &str, cookie: &str) -> Request<Body> {
         .header(header::COOKIE, cookie)
         .body(Body::empty())
         .unwrap()
+}
+
+/// [`assert_busy_page`] for a response of a router.
+pub(crate) async fn assert_busy_response(
+    resp: axum::response::Response,
+    trust_line: &str,
+    nonce: &str,
+) {
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    assert_busy_page(status, &headers, &body_text(resp).await, trust_line, nonce);
 }
 
 async fn body_text(resp: axum::response::Response) -> String {
@@ -2624,7 +3110,7 @@ async fn bootstrap_sets_max_age_and_distinct_cookie_names() {
 /// cookie keeps its exact bytes and carries no `Secure`.
 #[test]
 fn secure_session_cookie_adds_only_secure() {
-    for purpose in [SessionPurpose::Inbox, SessionPurpose::MainnetPresence] {
+    for purpose in [SessionPurpose::Inbox, SessionPurpose::Presence] {
         let token = OpaqueToken::generate();
         let hex = token.to_hex();
         let mut auth = AuthState::new(token, purpose);
@@ -2988,6 +3474,18 @@ async fn bootstrap_trace_redacts_token() {
 
 /// The `#approval-data` island of the detail page of `nonce`.
 async fn detail_island(h: &Harness, cookie: &str, nonce: &str) -> serde_json::Value {
+    json_island(&detail_html(h, cookie, nonce).await, "approval-data")
+}
+
+/// The detail page of `nonce`.
+async fn detail_html(h: &Harness, cookie: &str, nonce: &str) -> String {
+    let (status, page) = detail_answer(h, cookie, nonce).await;
+    assert_eq!(status, StatusCode::OK);
+    page
+}
+
+/// The status and the body of the detail page of `nonce`.
+async fn detail_answer(h: &Harness, cookie: &str, nonce: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .uri(format!("/approval/{nonce}"))
         .header(header::HOST, HOST)
@@ -2995,9 +3493,9 @@ async fn detail_island(h: &Harness, cookie: &str, nonce: &str) -> serde_json::Va
         .body(Body::empty())
         .unwrap();
     let resp = h.router().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
-    json_island(std::str::from_utf8(&bytes).unwrap(), "approval-data")
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 /// Posts an approve of `nonce` with `body`.
@@ -3021,6 +3519,21 @@ async fn post_approve(
     h.router().oneshot(req).await.unwrap()
 }
 
+/// Posts a reject of `nonce`.
+async fn post_reject(h: &Harness, cookie: &str, nonce: &str) -> axum::response::Response {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/approval/{nonce}/reject"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header("x-stellar-approval-csrf", h.csrf_for(nonce))
+        .header("x-session-proof", h.proof())
+        .body(Body::empty())
+        .unwrap();
+    h.router().oneshot(req).await.unwrap()
+}
+
 fn digest_body(digest: &serde_json::Value) -> String {
     serde_json::json!({ "view_digest": digest }).to_string()
 }
@@ -3039,7 +3552,7 @@ async fn an_approve_of_a_replaced_entry_answers_changed_consent() {
     let path = h.store_path.clone();
     let fired = std::rc::Rc::new(std::cell::Cell::new(false));
     let hook_fired = fired.clone();
-    crate::decision::wait_hook::install(move || {
+    crate::decision::wait_hook::install(crate::decision::wait_hook::Wait::Key, move || {
         hook_fired.set(true);
         let text = std::fs::read_to_string(&path).unwrap();
         let before = format!("expires_at_unix_ms = {}", entry.expires_at_unix_ms);
@@ -3180,10 +3693,11 @@ async fn an_entry_swapped_after_the_page_loaded_is_not_attested() {
         assert_eq!(resp.status(), StatusCode::OK, "{kind}");
         let json = body_json(resp).await;
         assert_eq!(json["status"], "attested", "{kind}");
-        let blob: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(json["attestation"].as_str().unwrap())
+        let blob = PendingApprovalStore::open(h.store_path.clone())
             .unwrap()
-            .try_into()
+            .get(&nonce)
+            .unwrap()
+            .decoded_attestation_blob()
             .unwrap();
         let binding = h.state.ctx.context.binding();
         let expected = compute_attestation_v4(
@@ -3199,6 +3713,129 @@ async fn an_entry_swapped_after_the_page_loaded_is_not_attested() {
             blob, expected,
             "{kind}: the attestation binds the reloaded entry"
         );
+    }
+}
+
+/// The inbox shows both buttons for an x402 payment and decides it like every
+/// other payment. The attestation passes the check `stellar_x402_create_payment`
+/// makes over the entry's intent.
+#[tokio::test]
+#[serial]
+async fn the_inbox_approves_and_rejects_an_x402_payment() {
+    use stellar_agent_core::profile::caip2::Caip2;
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("x402");
+    let cookie = h.bootstrap().await;
+    let entry = |byte| {
+        fixtures::x402_pending_on_chain(
+            Caip2::Testnet,
+            fixtures::sc_contract(4),
+            fixtures::sc_contract(byte),
+            DEFAULT_TTL_MS,
+        )
+    };
+
+    let nonce = h.insert(entry(5));
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(page.contains(r#"id="approve-btn""#), "{page}");
+    assert!(page.contains("Approve payment"), "{page}");
+    assert!(page.contains(r#"id="reject-btn""#), "{page}");
+    let resp = post_approve(&h, &cookie, &nonce, h.view_digest_body(&nonce)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_names_the_next_step(&json);
+    let store = PendingApprovalStore::open(h.store_path.clone()).unwrap();
+    let stored = store.get(&nonce).unwrap().clone();
+    drop(store);
+    let blob = stored.decoded_attestation_blob().unwrap();
+    let ApprovalKind::X402Payment {
+        intent_digest,
+        home_domain,
+        ..
+    } = &stored.kind
+    else {
+        panic!("x402 entry: {}", stored.kind.kind_name());
+    };
+    assert!(verify_attestation(
+        &h.raw_key,
+        &h.state.ctx.context.binding(),
+        &nonce,
+        &stellar_agent_core::approval::subject::x402_kind_subject(
+            intent_digest,
+            home_domain.as_deref()
+        ),
+        &stored.process_uid,
+        &stored.attestation_scope().unwrap(),
+        &blob
+    ));
+
+    let nonce = h.insert(entry(6));
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/approval/{nonce}/reject"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header("x-stellar-approval-csrf", h.csrf_for(&nonce))
+        .header("x-session-proof", h.proof())
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.router().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["status"], "rejected");
+}
+
+/// An x402 entry without readable terms shows no Approve button, and an approve
+/// refuses it and writes nothing. An invocation that is no transfer is
+/// inconsistent. One that does not decode stops the store from loading.
+#[tokio::test]
+#[serial]
+async fn the_inbox_refuses_an_x402_payment_without_terms() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+    for (label, entry, page_status, refusal_status, refusal) in [
+        (
+            "x402-no-transfer",
+            fixtures::x402_without_terms(chain, DEFAULT_TTL_MS),
+            StatusCode::OK,
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "status": "inconsistent",
+                "error": "approval.entry_inconsistent",
+                "message": "This request cannot be approved: what it shows does not match what it would authorize. Reject it.",
+            }),
+        ),
+        (
+            "x402-undecodable",
+            fixtures::x402_undecodable(chain, DEFAULT_TTL_MS),
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "status": "unavailable", "retriable": false }),
+        ),
+    ] {
+        let h = Harness::new(label);
+        let cookie = h.bootstrap().await;
+        let nonce = h.insert(entry);
+        let written = || (std::fs::read(&h.store_path).unwrap(), h.audit_bytes());
+        let before = written();
+        let (status, page) = detail_answer(&h, &cookie, &nonce).await;
+        assert_eq!(status, page_status, "{label}: {page}");
+        assert!(!page.contains(r#"id="approve-btn""#), "{label}: {page}");
+        assert_eq!(
+            page.contains(r#"id="reject-btn""#),
+            page_status == StatusCode::OK,
+            "{label}: {page}"
+        );
+        // The page of such an entry carries no view digest.
+        let body = digest_body(&serde_json::Value::Null);
+        let resp = post_approve(&h, &cookie, &nonce, body).await;
+        assert_eq!(resp.status(), refusal_status, "{label}");
+        assert_eq!(body_json(resp).await, refusal, "{label}");
+        assert_eq!(written(), before, "{label}: nothing is written");
     }
 }
 

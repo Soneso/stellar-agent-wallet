@@ -4,20 +4,7 @@
 # The operator calls it through sudo:
 #   sudo -n -u @ACCOUNT@ @PREFIX@/cli-launch <form>
 #
-# Forms (tier, eligibility):
-#   keychain-unlock                                   B, exempt
-#   keychain-lock                                     R, Y
-#   keychain-access-lists (macOS)                     B, exempt
-#   profile show                                      R, Y
-#   profile enable-mainnet --check                    R, Y
-#   profile enable-mainnet --state                    B, exempt
-#   audit verify                                      R, Y
-#   approve credential enroll --open-by-operator      P, Y
-#   approve credential enroll --origin-from-installed P, Y
-#   approve serve --open-by-operator                  R, Y
-#   approve serve --remote --confirm-remote-exposure  R, Y
-#   approve --id <id> --open-by-operator              R, Y
-#   approve --id <id>                                 R, Y
+# docs/dedicated-user.md lists the forms.
 #
 # keychain-access-lists prints the item attributes and access lists of the
 # login keychain through security dump-keychain -a, which prints no secret
@@ -31,20 +18,24 @@ WRAPPER=cli-launch
 PREFIX='@PREFIX@'
 
 # --- shared wrapper checks: begin ---
-# The text up to the end marker is identical in the three wrappers.
+# Keep the text up to the end marker identical in the three wrappers;
+# test-deploy.sh compares it.
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment.
+# runs itself again with only sudo's caller id. Keep that id local so no
+# native command inherits it.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
   case "$exported" in
-    PWD | SHLVL | _) ;;
-    *) exec "$ENV_TOOL" -i /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
+    PWD | SHLVL | _ | SUDO_UID) ;;
+    *) exec "$ENV_TOOL" -i ${SUDO_UID+"SUDO_UID=$SUDO_UID"} /bin/bash -p "$PREFIX/$WRAPPER" ${1+"$@"} ;;
   esac
 done
-unset exported
+# shellcheck disable=SC2034 # Only cli-launch checks who invoked sudo.
+CALLER_UID=${SUDO_UID-}
+unset exported SUDO_UID
 export -n PWD SHLVL
 unset OLDPWD
 set -euo pipefail
@@ -63,7 +54,6 @@ GETFACL='@GETFACL@'
   CLI="$PREFIX/bin/stellar-agent"
   MCP="$PREFIX/bin/stellar-agent-mcp"
   CLI_PATTERN='^@PREFIX_RE@/bin/stellar-agent( |$)'
-  MCP_PATTERN='^@PREFIX_RE@/bin/stellar-agent-mcp( |$)'
   PROFILE_FILE="$DATA_ROOT/profiles/$PROFILE.toml"
   POLICY_FILE="$DATA_ROOT/policies/$PROFILE.toml"
   RUN_DIR="$ACCOUNT_HOME/run"
@@ -117,10 +107,8 @@ owner_and_mode() {
 . "${BASH_SOURCE[0]%/*}/acl-check.sh"
 # acl-check: end
 
-# Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no access control entry that grants access. A
-# path whose access control list cannot be read refuses. $3 names it in
-# the refusal.
+# Refuses unless $1 exists, is no symlink, belongs to the wallet account, has
+# mode $2, and passes acl_state. $3 names it in the refusal.
 require_private() {
   local facts rc=0
   if [ -L "$1" ]; then
@@ -144,10 +132,9 @@ require_private() {
   esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent, and
-# a present profile meets the checks of P and R; P and R require it
-# account-owned with mode 0600. A symlink at the profile, also a dangling
-# one, is a present profile.
+# Runs the ownership checks of tier $1. B accepts an absent profile; P and R
+# require one. A symlink at the profile, also a dangling one, counts as
+# present.
 require_tier() {
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
@@ -204,10 +191,10 @@ refuse_while_running() {
   esac
 }
 
-# Reads one line from the operator's terminal without echo into SECRET.
-# $1 is the prompt, which names no caller token. The prompt and the line
-# break after the answer go to the terminal, so standard error carries no
-# more than the one refusal line.
+# Reads one line from the operator's terminal without echo into SECRET. $1 is
+# the prompt; of the caller's arguments it holds at most a validated role. The
+# prompt and the line break after the answer go to the terminal, so standard
+# error carries no more than the one refusal line.
 prompt_secret() {
   if [ ! -e "$TTY" ] || ! { : <"$TTY" && : >>"$TTY"; } 2>/dev/null; then
     refuse 65 "no terminal is available for the prompt"
@@ -289,8 +276,10 @@ require_operator_open() {
   fi
 }
 
-# Succeeds when the process in PID file $1 runs and its command line holds
-# the argument $2, which only the daemon this wrapper started carries.
+# Succeeds when the process in PID file $1 runs and its command line holds the
+# argument $2. The text match makes it unlikely that stop_daemon signals
+# another process that got the PID. stop_daemon reads the PID again before the
+# signal.
 daemon_alive() {
   local pid args
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -325,6 +314,11 @@ wait_for() {
   done
 }
 
+# Starts the session bus and the keyring daemon, or reuses both when they run,
+# and hands over the password. After a new start only the control socket is
+# checked, not the unlock. setsid gives each daemon a session of its own, so
+# it outlives the operator's terminal. The password reaches the keyring daemon
+# on standard input only, never as a process argument.
 linux_keychain_unlock() {
   local bus_arg="--address=unix:path=$RUN_DIR/bus"
   local control_arg="--control-directory=$RUN_DIR/keyring"
@@ -374,10 +368,13 @@ linux_keychain_lock() {
   stop_daemon "$RUN_DIR/dbus.pid" "--address=unix:path=$RUN_DIR/bus"
 }
 
-# The keychain password reaches security only through its own prompt or
-# its standard input; no call passes -p. security prompts on the terminal
-# itself, and its other output stays with the wrapper, so a failed call
-# shows only the refusal line.
+# Creates the login keychain when it is missing, selects it, and unlocks it.
+# The keychain password reaches security only through its own prompt or its
+# standard input; no call passes -p. security prompts on the terminal
+# itself. The other output of every call but the last is dropped, so a failed
+# call shows only the refusal line. The last call replaces the wrapper:
+# without an option it removes the lock timeout and the lock on sleep, so
+# the keychain stays unlocked until keychain-lock or a reboot.
 macos_keychain_unlock() {
   if [ ! -e "$KEYCHAIN" ]; then
     if [ ! -d "$ACCOUNT_HOME/Library/Keychains" ]; then
@@ -400,6 +397,13 @@ elif form_is keychain-lock "$@"; then
   FORM=keychain-lock TIER=R ELIGIBILITY=Y
 elif [ "$PLATFORM" = macos ] && form_is keychain-access-lists "$@"; then
   FORM=keychain-access-lists TIER=B ELIGIBILITY=E
+elif form_is "profile halt" "$@"; then
+  FORM=profile-halt TIER=R ELIGIBILITY=E
+elif form_is "profile resume" "$@"; then
+  [ "$CALLER_UID" = 0 ] || refuse 65 "run sudo sudo -u $ACCOUNT $PREFIX/cli-launch profile resume"
+  FORM=profile-resume TIER=R ELIGIBILITY=E
+elif form_is "approve list" "$@"; then
+  FORM=approve-list TIER=R ELIGIBILITY=Y
 elif form_is "profile show" "$@"; then
   FORM=profile-show TIER=R ELIGIBILITY=Y
 elif form_is "profile enable-mainnet --check" "$@"; then
@@ -421,7 +425,7 @@ elif [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ "$1" = approve ] && [ "$2" = --id ]; 
     refuse 64 "the form is not one of the listed forms"
   fi
   if [[ ! "$3" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-    refuse 64 "the approval id does not match the id grammar"
+    refuse 64 "the approval ID does not match the ID grammar"
   fi
   ID=$3
   if [ "$#" -eq 4 ]; then
@@ -436,9 +440,6 @@ fi
 
 prepare_account
 require_tier "$TIER"
-case "$FORM" in
-  serve-open | serve-remote) refuse_while_running "$MCP_PATTERN" "the wallet MCP server" ;;
-esac
 require_eligible "$ELIGIBILITY"
 case "$FORM" in
   keychain-unlock)
@@ -454,10 +455,13 @@ case "$FORM" in
     linux_keychain_lock
     ;;
   keychain-access-lists) exec "$SECURITY" dump-keychain -a "$KEYCHAIN" ;;
+  profile-halt) exec_native "$CLI" profile halt --profile "$PROFILE" ;;
+  profile-resume) exec_native "$CLI" profile resume --profile "$PROFILE" ;;
+  approve-list) exec_native "$CLI" approve list --profile "$PROFILE" ;;
   profile-show) exec_native "$CLI" profile show --profile "$PROFILE" ;;
   enable-check) exec_native "$CLI" profile enable-mainnet --check --profile "$PROFILE" ;;
   enable-state) exec_native "$CLI" profile enable-mainnet --state --profile "$PROFILE" ;;
-  audit-verify) exec_native "$CLI" audit verify "$DATA_ROOT/audit/$PROFILE.jsonl" --profile "$PROFILE" ;;
+  audit-verify) exec_native "$CLI" audit verify --profile "$PROFILE" ;;
   enroll-open)
     require_operator_open
     exec_native "$CLI" approve credential enroll --open-by-operator --profile "$PROFILE"
@@ -475,7 +479,7 @@ case "$FORM" in
   approve)
     classify_origin
     if [ "$ORIGIN" = local ]; then
-      refuse 65 "the profile is local-only; use approve --id <approval-id> --open-by-operator"
+      refuse 65 "the profile is local-only; use approve --id <APPROVAL_ID> --open-by-operator"
     fi
     exec_native "$CLI" approve --id "$ID" --profile "$PROFILE"
     ;;

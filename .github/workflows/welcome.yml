@@ -3,7 +3,8 @@ name: Welcome
 # Welcomes an account's first contribution across issues and pull requests.
 # The repository search counts both kinds, including closed contributions.
 # Owners, members, collaborators, and bots receive no welcome.
-# Event fields enter the shell through the step environment.
+# Event fields enter the shell through the step environment, so none of them
+# is parsed as shell code.
 # .github/scripts/test-welcome-workflow.py exercises the script with a simulated API.
 
 on:
@@ -103,7 +104,7 @@ jobs:
           - Keep one pull request per issue.
           - Keep editor and tool directories out of the branch.
 
-          The checks CI runs are listed in CONTRIBUTING.md under "Gate suite". Nothing else is needed from you until the review.' "$LOGIN")
+          The checks to run are in AGENTS.md under "Verify". Nothing else is needed from you until the review.' "$LOGIN")
           else
             body=$(printf 'Thanks for the report, @%s, and welcome. A maintainer replies within one working day. A security vulnerability goes through SECURITY.md, never a public issue.' "$LOGIN")
           fi

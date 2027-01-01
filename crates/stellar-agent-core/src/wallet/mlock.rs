@@ -1,29 +1,18 @@
-//! Region-backed memory-locked seed and signing key.
-//!
-//! [`LockedSeed`] allocates an isolated home, attempts its configured lock before
-//! copying the seed, builds its signing key there, and keeps that address stable
-//! through ownership transfers. Drop zeroizes both before unlocking and freeing
-//! the home, including during panic unwind.
-//!
-//! `region::lock` uses `mlock(2)` on POSIX and `VirtualLock` on Windows.
-//! It rounds the range to whole pages. Locks do not nest, so each seed owns
-//! a separate aligned allocation to keep another seed's drop from unlocking it.
-//!
-//! `region::LockGuard` is `Send + Sync`: unlocking is process-scoped, and the
-//! guard exposes no shared-reference operation that touches the locked memory.
+//! [`LockedSeed`]: one seed and its signing key in a page locked in RAM.
 
 use zeroize::Zeroize;
 
 use super::{config::MlockRequired, error::WalletLifecycleError};
 
-// Memory locks do not nest. A separate 64 KiB-aligned allocation isolates each
-// seed on supported 4 KiB, 16 KiB, and 64 KiB pages, including at unlock time.
+// Locks cover whole pages and do not nest, so unlocking one seed would unlock
+// any other seed on its page. An allocation of its own, aligned to 64 KiB,
+// keeps each seed alone on pages of 4, 16, and 64 KiB.
 const SEED_PAGE_ALIGN: usize = 65536;
 
 use allocation::{HeapSeedPage, SeedPage};
 
-// Only this owner may allocate or release the over-aligned page. Constructing
-// a page by value can realign a Windows x64 stack past its probed guard page.
+// The page is built in place. Building it by value would put a 64 KiB aligned
+// object on the stack, which can step past the probed guard page on Windows x64.
 #[allow(
     unsafe_code,
     reason = "in-place allocation and ownership of the seed page"
@@ -116,12 +105,16 @@ mod allocation {
     };
 }
 
+// The lock covers the seed and the whole key slot with its padding, because the
+// signing key is as secret as the seed. A shorter range could leave a part of the
+// key on a page that can be swapped out.
 const LOCKED_LEN: usize =
     std::mem::offset_of!(SeedPage, key) + std::mem::size_of::<Option<ed25519_dalek::SigningKey>>();
 
 const _: () = assert!(std::mem::align_of::<SeedPage>() == SEED_PAGE_ALIGN);
 
-// Clearing the key slot relies on dalek zeroizing its secret on drop.
+// Setting the key slot to `None` clears the key only because the key type
+// zeroizes on drop.
 const _: fn() = || {
     fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<ed25519_dalek::SigningKey>();
@@ -157,6 +150,10 @@ pub fn force_lock_failure_for_test(on: bool) {
     FORCE_LOCK_FAILURE.set(on);
 }
 
+/// Pins the pages of the range at once, through `mlock(2)` or `VirtualLock`.
+///
+/// Nothing is deferred to the first access, so after a success the page is locked
+/// before the seed is copied.
 fn lock_region(addr: *const u8, len: usize) -> Result<region::LockGuard, region::Error> {
     #[cfg(any(test, feature = "test-helpers"))]
     LOCK_ATTEMPT.set(Some((addr as usize, len)));
@@ -175,44 +172,49 @@ fn build_key(seed: &[u8; 32]) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(seed)
 }
 
-/// A seed and its signing key in one stable, isolated, zeroize-on-drop home.
+/// A seed and its signing key, alone in one page.
 ///
-/// The configured lock attempt completes before the seed and key enter the home.
-/// A tolerated failure leaves both unlocked and is available through the wallet's
-/// degradation accessor.
+/// The page keeps its address when the value moves, so the lock keeps covering
+/// it. Dropping the value clears the key and the seed, then unlocks the page,
+/// then frees it, also during a panic unwind. Unlocking first would let the
+/// seed reach swap.
 ///
-/// [`Drop`] and [`LockedSeed::dispose`] zeroize the key and seed, unlock, then free.
+/// The page is never locked when [`MlockRequired::False`] applied or
+/// [`MlockRequired::Warn`] tolerated a failure.
 pub struct LockedSeed {
-    /// Drop clears the fields before unlock; the owner then wipes and frees the page.
+    /// Clears itself once more and wipes the whole page before it is freed.
     home: HeapSeedPage,
-    /// Absent when locking is disabled or a failure is tolerated.
+    /// `None` when the page is not locked.
     guard: Option<region::LockGuard>,
     mlock_degradation: Option<MlockDegradation>,
     #[cfg(any(test, feature = "test-helpers"))]
     lock_target: Option<(usize, usize)>,
 }
 
-/// Details of an `mlock` failure tolerated under `MlockRequired::Warn`.
+/// A lock failure that [`MlockRequired::Warn`] tolerated.
 #[derive(Debug, Clone)]
 pub struct MlockDegradation {
-    /// Human-readable reason for the lock failure.
+    /// The text of the lock failure.
     pub reason: String,
-    /// OS error number, when the failure exposes one.
+    /// The OS error number, or `None` when the failure carries none.
     pub errno: Option<i32>,
 }
 
 impl LockedSeed {
-    /// Allocate a zeroed home, attempt its lock, then copy the borrowed seed.
+    /// Attempts the configured lock if enabled, then stores the seed and the
+    /// signing key.
     ///
-    /// `True` refuses a lock failure before copying any seed bytes. `Warn`
-    /// records the failure and proceeds. `False` skips the lock attempt.
-    /// The caller keeps responsibility for zeroizing the borrowed input.
+    /// The attempt comes first. After a successful lock, the page never holds a
+    /// byte of the seed while it can be swapped out. After a refusal under
+    /// [`MlockRequired::True`] there is nothing to clear. The caller clears
+    /// `seed`.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletLifecycleError::MlockUnavailable`] under `True` when
-    /// the OS refuses the lock or its page size exceeds the home's alignment.
-    pub(crate) fn new(
+    /// Returns [`WalletLifecycleError::MlockUnavailable`] under
+    /// [`MlockRequired::True`] when the operating system refuses the lock or its
+    /// pages are larger than [`SEED_PAGE_ALIGN`].
+    pub(super) fn new(
         seed: &[u8; 32],
         required: MlockRequired,
         profile_name: &str,
@@ -220,8 +222,7 @@ impl LockedSeed {
         Self::with_page_size(seed, required, profile_name, region::page::size())
     }
 
-    /// Build the home as [`LockedSeed::new`] does, checking isolation against
-    /// `page_size` instead of the host's page size.
+    /// [`LockedSeed::new`] with the page size as a parameter, for tests.
     fn with_page_size(
         seed: &[u8; 32],
         required: MlockRequired,
@@ -285,21 +286,20 @@ impl LockedSeed {
         })
     }
 
-    /// Return details of a tolerated lock failure, if any.
-    pub(crate) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
+    pub(super) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
         self.mlock_degradation.as_ref()
     }
 
-    /// Borrow the seed from its stable home for this owner's lifetime.
+    /// Borrows the seed. No clock applies here; the owner decides how long.
     pub fn seed(&self) -> &[u8; 32] {
         &self.home.seed
     }
 
-    /// Borrow the signing key from the same stable home as the seed.
+    /// Borrows the signing key. No clock applies here.
     ///
     /// # Panics
     ///
-    /// Panics if the live home's key slot is empty, which construction prevents.
+    /// Never in practice: construction fills the key slot.
     #[allow(
         clippy::expect_used,
         reason = "construction fills the key before publishing the home"
@@ -311,7 +311,7 @@ impl LockedSeed {
             .expect("the live home holds its signing key")
     }
 
-    /// Zeroize the key and seed, unlock their page, and free their home.
+    /// Clears, unlocks, and frees the page now, as dropping the value does.
     pub fn dispose(self) {
         drop(self);
     }
@@ -326,7 +326,7 @@ impl LockedSeed {
         self.lock_target.map(|(_, len)| len)
     }
 
-    /// Release the memory lock on the home. The caller zeroizes the home first.
+    /// Unlocks the page. The caller clears it first.
     fn release_lock(&mut self) {
         #[cfg(test)]
         ZEROIZED_BEFORE_UNLOCK.set(Some(
@@ -343,7 +343,7 @@ impl Drop for LockedSeed {
     }
 }
 
-/// Extract the OS errno from a `region::Error`, falling back to `0`.
+/// The OS error number of `err`, or `0` when it carries none.
 fn extract_os_errno(err: &region::Error) -> i32 {
     if let region::Error::SystemCall(io_err) = err {
         io_err.raw_os_error().unwrap_or(0)
@@ -364,6 +364,11 @@ mod tests {
         0x08, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         0x11, 0x22,
     ];
+
+    // 2 MiB thread stack gives headroom well above the largest 61_440-byte
+    // alignment-sweep frame so only an unintended 64 KiB SeedPage stack
+    // temporary can skip a Windows guard page.
+    const STACK_SWEEP_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
     /// Vary the live caller frame across a 64 KiB alignment period. Each
     /// thread starts with untouched stack below that frame, so Windows x64
@@ -402,7 +407,7 @@ mod tests {
         ];
         for offset in offsets {
             std::thread::Builder::new()
-                .stack_size(2 * 1024 * 1024)
+                .stack_size(STACK_SWEEP_THREAD_STACK_BYTES)
                 .spawn(offset)
                 .unwrap()
                 .join()
@@ -458,47 +463,6 @@ mod tests {
         locked.dispose();
     }
 
-    #[test]
-    fn false_mode_seed_matches_input() {
-        let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let locked = LockedSeed::new(&seed, MlockRequired::False, "test-profile").unwrap();
-        assert_eq!(locked.seed(), &seed);
-        locked.dispose();
-    }
-
-    // ── MlockRequired::Warn ──────────────────────────────────────────────────
-
-    #[test]
-    fn warn_mode_succeeds_or_falls_back() {
-        // Warn mode must return Ok regardless of whether mlock succeeds.
-        let locked = LockedSeed::new(&TEST_SEED, MlockRequired::Warn, "test-profile").unwrap();
-        assert_eq!(locked.seed(), &TEST_SEED);
-        locked.dispose();
-    }
-
-    // ── MlockRequired::True ──────────────────────────────────────────────────
-
-    #[test]
-    fn true_mode_succeeds_when_lock_available() {
-        // On most development machines RLIMIT_MEMLOCK allows at least one page.
-        // If the lock fails, skip rather than fail — we cannot control rlimit
-        // in CI without root.
-        match LockedSeed::new(&TEST_SEED, MlockRequired::True, "test-profile") {
-            Ok(locked) => {
-                assert_eq!(locked.seed(), &TEST_SEED);
-                locked.dispose();
-            }
-            Err(WalletLifecycleError::MlockUnavailable { reason, errno }) => {
-                eprintln!(
-                    "mlock unavailable in this environment (errno {errno}): {reason}; skipping"
-                );
-            }
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    // ── Dispose + zeroise ────────────────────────────────────────────────────
-
     // ── Panic-safety regression ──────────────────────────────────────────────
 
     #[test]
@@ -525,7 +489,7 @@ mod tests {
 
     #[test]
     fn invalid_parameter_errno_is_zero() {
-        // region::Error::InvalidParameter has no errno — should return 0.
+        // region::Error::InvalidParameter has no errno: should return 0.
         // The variant takes a &'static str parameter (per error.rs:19).
         let region_err: region::Error = region::Error::InvalidParameter("size");
         assert_eq!(extract_os_errno(&region_err), 0);
@@ -649,7 +613,7 @@ mod tests {
                 locked.dispose();
             }
             Err(WalletLifecycleError::MlockUnavailable { errno, .. }) => {
-                // mlock unavailable in this environment — guard assertion skipped.
+                // mlock unavailable in this environment; guard assertion skipped.
                 eprintln!("mlock unavailable (errno {errno}); skipping guard assertion");
             }
             Err(other) => panic!("unexpected error variant: {other:?}"),

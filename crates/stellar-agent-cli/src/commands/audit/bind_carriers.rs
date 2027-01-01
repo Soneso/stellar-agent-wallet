@@ -1,39 +1,37 @@
-//! `stellar-agent audit bind-carriers --profile <NAME>`: records the
-//! identities of a log's three audit lock files in the protected audit state
-//! and starts a new outbox generation, with every wallet process stopped.
+//! `audit bind-carriers`: records which three lock files belong to an audit log.
 //!
-//! A log with keyed history refuses keyed use with `audit.carriers_unbound`
-//! until this verb runs once, and a log whose lock file was renamed, replaced
-//! or restored refuses with `audit.carrier_replaced` until it runs again. The
-//! verb takes all three lock files with one try-lock each and refuses with
-//! `audit.carriers_busy` while any wallet process holds one. The committed
-//! queued operator rows move to the new generation; the previous outbox file
-//! is kept under the retired name the result reports. An interrupted run
-//! leaves a staged generation that refuses every other open with
-//! `audit.carrier_binding_incomplete`, and a rerun finishes it.
+//! A log with keyed history refuses keyed use with `audit.carriers_unbound` until this command
+//! runs. If a lock file was renamed, replaced or restored, the log refuses with
+//! `audit.carrier_replaced` until it runs again.
+//!
+//! Every wallet process must be stopped first. The command tries each lock once and refuses with
+//! `audit.carriers_busy` when one is held. It starts a new outbox generation, moves the committed
+//! rows into it and keeps the old outbox file under the name in the result.
+//!
+//! After an interruption, other opens can refuse with `audit.carrier_binding_incomplete`. Running
+//! the command again finishes the binding, or refuses when a staged file stands beside an installed
+//! queue.
+use crate::commands::profile::audit_emit::absent_key_as_none;
+use crate::common::help;
 use crate::common::{profile_access::load_profile_reconciled, render};
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::{
     audit_log::{AuditWriter, BindingCheck, CarrierBindingReport},
     envelope::Envelope,
-    error::{AuthError, WalletError},
+    error::WalletError,
     profile::{ResolvedProfileName, schema::Profile},
 };
 use stellar_agent_network::keyring::{
     KeyringTipAnchorStore, init_platform_keyring_store, keyed_audit_access,
 };
 
-/// Arguments for `audit bind-carriers`.
 #[derive(Debug, Args)]
-pub struct BindCarriersArgs {
-    /// Profile whose audit lock files are recorded. Stop every wallet process
-    /// first.
-    #[arg(long)]
-    pub profile: String,
+pub(super) struct BindCarriersArgs {
+    #[arg(long, help = help::PROFILE_REQUIRED)]
+    pub(super) profile: String,
 }
 
-/// The JSON result: the profile and the binding report.
 #[derive(Serialize)]
 struct BindingResult {
     profile: String,
@@ -41,8 +39,7 @@ struct BindingResult {
     report: CarrierBindingReport,
 }
 
-/// Binds the carriers and renders the result. Returns 1 on refusal.
-pub async fn run(args: &BindCarriersArgs) -> i32 {
+pub(super) async fn run(args: &BindCarriersArgs) -> i32 {
     let result = (|| -> Result<BindingResult, WalletError> {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(&args.profile))
             .map_err(|error| error.to_wallet_error())?;
@@ -65,22 +62,21 @@ pub async fn run(args: &BindCarriersArgs) -> i32 {
     }
 }
 
-/// Binds the carriers of `profile`'s log. A profile without an audit key yet
-/// binds through the unkeyed open, so minting the first key later needs no
-/// second binding.
+/// Binds the lock files of the profile's log. A profile without an audit key binds unkeyed, so its
+/// first key later needs no second binding. Every other key failure refuses.
 fn bind_profile(profile: &Profile, name: &str) -> Result<CarrierBindingReport, WalletError> {
-    let opened = match keyed_audit_access(profile, name, BindingCheck::CheckOnly) {
-        Ok(access) => AuditWriter::open_for_carrier_binding(profile.audit_log_path.clone(), access),
-        Err(WalletError::Auth(AuthError::KeyringNotFound { .. })) => {
-            AuditWriter::open_for_carrier_binding_unkeyed(
-                profile.audit_log_path.clone(),
-                KeyringTipAnchorStore::shared(
-                    &profile.audit_log_hash_chain_key_id,
-                    &profile.audit_log_path,
-                ),
-            )
+    let access = absent_key_as_none(keyed_audit_access(profile, name, BindingCheck::CheckOnly))?;
+    let opened = match access {
+        Some(access) => {
+            AuditWriter::open_for_carrier_binding(profile.audit_log_path.clone(), access)
         }
-        Err(error) => return Err(error),
+        None => AuditWriter::open_for_carrier_binding_unkeyed(
+            profile.audit_log_path.clone(),
+            KeyringTipAnchorStore::shared(
+                &profile.audit_log_hash_chain_key_id,
+                &profile.audit_log_path,
+            ),
+        ),
     };
     let mut writer = opened
         .map_err(|error| super::audit_writer_error(&error, "audit.carrier_binding_failed", name))?;
@@ -102,6 +98,7 @@ mod tests {
         AuditEntry, KeyedAuditAccess, OutboxState, TipAnchorStore, WriterError, outbox_path,
         tip_anchor::InMemoryTipAnchorStore,
     };
+    use stellar_agent_core::error::AuthError;
     use zeroize::Zeroizing;
 
     fn access(store: &Arc<InMemoryTipAnchorStore>) -> KeyedAuditAccess {
@@ -363,6 +360,9 @@ mod tests {
         }
     }
 
+    /// After the first rename a rerun installs the stage, unless a queue
+    /// stands beside the retired file: the files then look like those of a
+    /// finished binding, and the rerun refuses and changes nothing.
     #[test]
     fn a_rerun_after_the_first_rename_installs_the_stage() {
         let (_dir, path, store, bytes) = fixture();
@@ -375,6 +375,28 @@ mod tests {
         // A refused stale appender can leave an empty active file between the
         // two renames.
         std::fs::write(outbox_path(&path), []).unwrap();
+        let refused = bind(&path, &store).unwrap_err().to_string();
+        assert!(
+            refused.contains("move the staged file aside and rerun"),
+            "{refused}"
+        );
+        assert!(std::fs::read(outbox_path(&path)).unwrap().is_empty());
+        assert_eq!(std::fs::read(&retired).unwrap(), bytes);
+        let staged = sibling(&path, "audit.jsonl.outbox.g1");
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+
+        // With the stage aside, the empty queue is reported as a loss.
+        let aside = sibling(&path, "saved-stage");
+        std::fs::rename(&staged, &aside).unwrap();
+        assert!(matches!(
+            bind(&path, &store),
+            Err(WriterError::OutboxRowsMissing {
+                recorded: 1,
+                found: 0
+            })
+        ));
+        std::fs::rename(&aside, &staged).unwrap();
+        std::fs::remove_file(outbox_path(&path)).unwrap();
         let report = bind(&path, &store).unwrap();
         assert_eq!(report.generation, 1);
         assert_eq!(

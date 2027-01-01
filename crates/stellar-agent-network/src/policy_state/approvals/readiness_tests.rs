@@ -104,7 +104,7 @@ fn unlistable(dir: &Path) -> Box<dyn FnOnce()> {
 /// with the same audit key under another log path has its own scope, and a
 /// scope of one profile is ready.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn readiness_enumerates_the_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -187,7 +187,7 @@ fn readiness_enumerates_the_scope() {
 /// consent without delivery facts refuses admission of a Payment request in
 /// its scope and writes nothing. A window that fails authentication refuses.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn migration_readiness_preserves_all_live_grants() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -415,7 +415,7 @@ fn fill(fx: &Fx, free: usize) {
 /// live grant whose conservative deadline overflows refuses with `expiry
 /// overflow` and adopts nothing.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn exact_pin_adoption_at_capacity() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

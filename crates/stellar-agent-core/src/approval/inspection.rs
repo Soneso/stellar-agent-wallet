@@ -1,56 +1,63 @@
-//! Non-consuming verification of strictly loaded approval evidence.
+//! Read-only verification of a stored approval, for status output.
 //!
-//! Inspection grants no signing or retry authority. A commit still compares
-//! its independent expected subject and checks receipt and nonce single use.
-//! Expiry is a view at the supplied time, with no durable clock watermark.
+//! An inspection reports whether the retained consent verifies at one time. It
+//! is no permission to sign or retry: a commit compares its own expected
+//! subject and checks single use. The time comes from the caller, and no stored
+//! clock floor is read or raised.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use zeroize::Zeroizing;
 
 use super::attestation::{AttestationScope, AttestedApprover, AttestedLifetime};
-use super::presence::{MainnetPresenceReceipt, approval_view_subject};
+use super::presence::{PresenceReceipt, approval_view_subject};
 use super::subject::SubjectKind;
 use super::witness::{ApprovalDisposition, ApprovalFacts, ApprovedKind, intent_clocks};
 use super::{ApprovalError, ApprovalKind, AttestationBinding, PendingApproval};
 use crate::error::{ApprovalFailure, WalletError};
-use crate::mainnet::verified_policy::VerifiedPolicy;
 use crate::policy::v1::{PolicyStateStore, verified};
 use crate::profile::{caip2::Caip2, owner_key::OwnerKeyContext, schema::Profile};
+use crate::protected::verified_policy::VerifiedPolicy;
 
-/// The closed diagnostic reasons, ordered by the inspection boundary.
+/// Why an inspection gave its result. One entry can fail several checks; the
+/// result names the first check that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectionReason {
-    /// The stored approval was consumed.
+    /// The approval was consumed.
     Consumed,
-    /// The operator rejected the stored approval.
+    /// The operator rejected the approval.
     Rejected,
     /// The durable approval was revoked.
     Revoked,
-    /// Stored proof or its bindings do not verify.
+    /// The entry holds no attestation.
+    NotAttested,
+    /// The proof, or a fact it binds, does not verify.
     AttestationInvalid,
-    /// Required provenance, retained proof, key or policy is unavailable.
+    /// Evidence, the attestation key or the current policy cannot be read, or
+    /// the entry has no form this inspection can verify.
     VerificationUnavailable,
-    /// The applicable stored upper clock boundary has passed.
+    /// The stored expiry or execution boundary has passed.
     Expired,
-    /// The receipt names another policy signature.
+    /// The stored intent or receipt names an earlier signature of the policy.
     PolicyResigned,
-    /// The policy has no key for the receipt's credential.
+    /// The stored intent names a different signer from the enrolled one.
+    EnrolledSignerMismatch,
+    /// The current policy no longer lists the receipt's credential.
     CredentialRemoved,
-    /// The attestation layout does not belong to this subject kind.
+    /// The attestation version or the kind does not belong to the subject kind.
     KindMismatch,
-    /// Consent or inspection falls outside the signed execution window.
+    /// The consent or the supplied time is outside the signed or supplied
+    /// window.
     WindowClosed,
-    /// Every applicable check passed.
+    /// Every check passed.
     Ok,
 }
 
-/// A diagnostic result, without an approval witness or consumption effect.
+/// The result of one inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Inspection {
     /// Whether the retained evidence verifies at the supplied time.
     pub valid: bool,
-    /// The first applicable diagnostic reason.
+    /// The first failed check, or [`InspectionReason::Ok`].
     pub reason: InspectionReason,
 }
 
@@ -62,37 +69,38 @@ impl Inspection {
         }
     }
 
-    /// Required evidence or verification context could not be loaded.
+    /// The result when evidence or its verification context cannot be loaded.
     #[must_use]
     pub fn unavailable() -> Self {
         Self::because(InspectionReason::VerificationUnavailable)
     }
 }
 
-/// Stored evidence from the inbox or the authenticated durable reader.
+/// The stored evidence to inspect.
 #[derive(Debug, Clone, Copy)]
 pub enum InspectionEntry<'a> {
-    /// A strictly decoded inbox entry, cloned before releasing its lock.
+    /// An entry of the pending store. Clone it with [`read_pending_approval`],
+    /// so its lock is free during the inspection.
     Pending(&'a PendingApproval),
-    /// Facts from the authenticated durable store, selected by public nonce.
+    /// The authenticated durable record of the nonce.
     Durable(&'a ApprovalFacts),
 }
 
-/// Additional authenticated execution bounds. They can only narrow the
-/// lifetime verified from the retained consent.
+/// Execution bounds from another authenticated source. They can only narrow the
+/// window of the retained consent.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionWindow {
-    /// The inclusive consent boundary.
+    /// First allowed time in Unix milliseconds.
     pub consent_at_ms: u64,
-    /// The exclusive execution boundary.
+    /// First refused time in Unix milliseconds.
     pub expires_at_ms: u64,
 }
 
-/// One verification context, loaded after kind and structural checks.
-/// The key is zeroized on drop; debug output contains no key or proof bytes.
+/// The key and policy one inspection verifies under. The key is zeroized on
+/// drop, and debug output names no field.
 pub struct InspectionContext<'a> {
     key: Zeroizing<[u8; 32]>,
-    policy: Option<VerifiedPolicy>,
+    policy: Option<(VerifiedPolicy, Profile)>,
     profile: &'a str,
     chain: Caip2,
     execution_window: Option<ExecutionWindow>,
@@ -105,12 +113,15 @@ impl std::fmt::Debug for InspectionContext<'_> {
 }
 
 impl<'a> InspectionContext<'a> {
-    /// Prechecks stored evidence before loading the gate's HMAC key and one
-    /// compare-only signed policy when the profile requires protected consent.
-    /// `Ok(None)` identifies an unsupported inbox kind.
+    /// Checks the structure of `entry`, then loads the attestation key and, for
+    /// a protected profile, the current signed policy. A consumed, rejected or
+    /// malformed entry therefore answers without a keyring prompt.
+    ///
+    /// Returns `Ok(None)` for a pending kind that inspection does not support.
     ///
     /// # Errors
-    /// Returns the first tombstone, structural or unavailable inspection.
+    /// Returns the inspection result when the structure refuses, or when the
+    /// key or the policy cannot be loaded.
     pub fn for_entry(
         entry: InspectionEntry<'_>,
         profile_name: &'a str,
@@ -145,8 +156,12 @@ impl<'a> InspectionContext<'a> {
     }
 }
 
-fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
-    let inputs = super::presence_policy::MainnetApprovalAuthority::for_profile(name)
+/// The verified policy and the persisted profile used for a read-only inspection.
+/// A running inbox can outlive a signer change. The signer still needs its own
+/// owner-signed identity check.
+#[must_use]
+pub fn load_policy(name: &str, profile: &Profile) -> Option<(VerifiedPolicy, Profile)> {
+    let inputs = super::presence_policy::PresenceApprovalAuthority::for_profile(name)
         .ok()?
         .load_inputs()
         .ok()?;
@@ -157,19 +172,21 @@ fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
         verified::inspect_verified_policy(&inputs.policy_load(name), PolicyStateStore::new())
             .verified
             .ok()?;
-    crate::mainnet::enablement::verify_enablement_bindings(
+    crate::protected::enablement::verify_enablement_bindings(
         &policy,
         name,
         &inputs.profile,
         &inputs.profile_dir,
-        &crate::mainnet::enablement::read_enablement_nonce,
+        &crate::protected::enablement::read_enablement_nonce,
     )
     .ok()?;
-    Some(policy)
+    Some((policy, inputs.profile))
 }
 
-/// Inspects stored evidence using a freshly loaded context. Unsupported inbox
-/// kinds return `None`; callers must report unsupported validity as null.
+/// Inspects stored evidence under a freshly loaded context.
+///
+/// Returns `None` for a pending kind that inspection does not support. Report
+/// its validity as unknown, not as invalid.
 #[must_use]
 pub fn inspect_stored_approval(
     entry: InspectionEntry<'_>,
@@ -178,17 +195,35 @@ pub fn inspect_stored_approval(
     profile: &Profile,
     execution_window: Option<ExecutionWindow>,
 ) -> Option<Inspection> {
+    inspect_stored_approval_with_profile(entry, now_ms, profile_name, profile, execution_window).0
+}
+
+/// Returns the inspection and the persisted profile used to verify its receipt.
+/// An entry without an attestation needs no receipt check and returns no profile.
+#[must_use]
+pub fn inspect_stored_approval_with_profile(
+    entry: InspectionEntry<'_>,
+    now_ms: u64,
+    profile_name: &str,
+    profile: &Profile,
+    execution_window: Option<ExecutionWindow>,
+) -> (Option<Inspection>, Option<Profile>) {
     match InspectionContext::for_entry(entry, profile_name, profile, execution_window) {
-        Ok(Some(ctx)) => Some(inspect_approval(entry, now_ms, &ctx)),
-        Ok(None) => None,
-        Err(inspection) => Some(inspection),
+        Ok(Some(ctx)) => (
+            Some(inspect_approval(entry, now_ms, &ctx)),
+            ctx.policy.map(|(_, profile)| profile),
+        ),
+        Ok(None) => (None, None),
+        Err(inspection) => (Some(inspection), None),
     }
 }
 
-/// Verifies stored proof without loading, consuming, repairing or auditing.
-/// The context supplies no independent commit expectation or spend permission.
-/// An unsupported inbox kind reports unavailable here; identify it through
-/// [`inspect_stored_approval`] or [`InspectionContext::for_entry`].
+/// Verifies stored evidence under `ctx` and changes nothing.
+///
+/// A pending kind that inspection does not support reports
+/// [`InspectionReason::VerificationUnavailable`]. Use
+/// [`inspect_stored_approval`] or [`InspectionContext::for_entry`] to tell it
+/// apart.
 #[must_use]
 pub fn inspect_approval(
     entry: InspectionEntry<'_>,
@@ -213,7 +248,7 @@ struct Proof<'a> {
     expires: u64,
     version: u32,
     approver: AttestedApprover,
-    receipt: Option<&'a MainnetPresenceReceipt>,
+    receipt: Option<&'a PresenceReceipt>,
     attestation: [u8; 32],
 }
 
@@ -234,6 +269,7 @@ fn precheck<'a>(
 ) -> Result<Option<Proof<'a>>, Inspection> {
     use InspectionReason as R;
     let invalid = || Inspection::because(R::AttestationInvalid);
+    let not_attested = || Inspection::because(R::NotAttested);
     let proof = match entry {
         InspectionEntry::Pending(entry) => {
             match entry.kind {
@@ -245,17 +281,19 @@ fn precheck<'a>(
             if entry.expires_at_unix_ms < entry.created_at_unix_ms {
                 return Err(invalid());
             }
-            let attestation = entry
-                .attestation_blob_b64
-                .as_ref()
-                .and_then(|blob| URL_SAFE_NO_PAD.decode(blob).ok())
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(invalid)?;
+            if entry.attestation_blob_b64.is_none() {
+                return Err(not_attested());
+            }
+            let attestation = entry.decoded_attestation_blob().ok_or_else(invalid)?;
             if entry
                 .mainnet_presence
                 .as_ref()
                 .is_some_and(|r| !r.is_well_formed())
-                || matches!(entry.attestation_version, 5 | 6) && entry.mainnet_presence.is_none()
+                || matches!(
+                    entry.attestation_version,
+                    super::PROTECTED_ATTESTATION_VERSION
+                        | super::PROTECTED_INTENT_ATTESTATION_VERSION
+                ) && entry.mainnet_presence.is_none()
             {
                 return Err(invalid());
             }
@@ -263,15 +301,21 @@ fn precheck<'a>(
             let subject =
                 approval_view_subject(entry, &AttestationBinding::new(profile, chain.caip2_str()))
                     .map_err(|_| invalid())?;
-            if !matches!(entry.attestation_version, 4..=6) {
+            if !matches!(
+                entry.attestation_version,
+                super::PENDING_ATTESTATION_VERSION
+                    | super::PROTECTED_ATTESTATION_VERSION
+                    | super::PROTECTED_INTENT_ATTESTATION_VERSION
+            ) {
                 return Err(Inspection::unavailable());
             }
             let approver = entry
                 .attested_approver
                 .clone()
                 .ok_or_else(Inspection::unavailable)?;
-            // The inbox retains the envelope, but no canonical intent digest.
-            // That digest and the original challenge subject need durable facts.
+            // A pending entry holds no intent digest and no challenge subject.
+            // An intent approval therefore verifies only from its durable
+            // record.
             if entry.subject_kind == SubjectKind::IntentDigest {
                 return Err(Inspection::unavailable());
             }
@@ -299,7 +343,7 @@ fn precheck<'a>(
             if record.expires_at_ms < record.created_at_ms {
                 return Err(invalid());
             }
-            let consent = record.consent.as_ref().ok_or_else(invalid)?;
+            let consent = record.consent.as_ref().ok_or_else(not_attested)?;
             let payload = consent
                 .payload
                 .as_ref()
@@ -315,7 +359,7 @@ fn precheck<'a>(
                 subject: record.subject,
                 created: record.created_at_ms,
                 expires: record.expires_at_ms,
-                version: super::mainnet_attestation_version(record.subject_kind),
+                version: super::protected_attestation_version(record.subject_kind),
                 approver: AttestedApprover::MainnetPasskey {
                     credential_id_b64url: payload.receipt.credential_id_b64url(),
                 },
@@ -335,9 +379,7 @@ fn inspect_proof(
 ) -> InspectionReason {
     use InspectionReason as R;
     let canonical = proof.subject_kind == SubjectKind::IntentDigest;
-    let consent = proof
-        .receipt
-        .map(MainnetPresenceReceipt::verified_at_unix_ms);
+    let consent = proof.receipt.map(PresenceReceipt::verified_at_unix_ms);
     let expiry = match entry {
         InspectionEntry::Durable(facts) => facts
             .record()
@@ -349,13 +391,13 @@ fn inspect_proof(
     if expiry.is_some_and(|expiry| now >= expiry) || (!canonical && now >= proof.expires) {
         return R::Expired;
     }
-    if let Some(policy) = &ctx.policy
+    if let Some((policy, _)) = &ctx.policy
         && let Some(receipt) = proof.receipt
     {
         if !receipt.names_policy(policy) {
             return R::PolicyResigned;
         }
-        if policy.mainnet().is_none_or(|body| {
+        if policy.protections().is_none_or(|body| {
             !body.approval_credentials.iter().any(|credential| {
                 credential.credential_id_b64url() == receipt.credential_id_b64url()
             })
@@ -371,7 +413,7 @@ fn inspect_proof(
         proof.subject_kind,
     );
     let Some(scope) = scope else {
-        return if proof.version != super::mainnet_attestation_version(proof.subject_kind)
+        return if proof.version != super::protected_attestation_version(proof.subject_kind)
             && proof.version != super::PENDING_ATTESTATION_VERSION
         {
             R::KindMismatch
@@ -379,7 +421,7 @@ fn inspect_proof(
             R::AttestationInvalid
         };
     };
-    if canonical && (proof.kind == ApprovedKind::X402Payment.kind_name() || consent.is_none()) {
+    if canonical && proof.kind == ApprovedKind::X402Payment.kind_name() {
         return R::KindMismatch;
     }
     if now < proof.created
@@ -428,15 +470,14 @@ fn inspect_proof(
             || record.expires_at_ms.checked_sub(record.created_at_ms) != Some(record.rule_ttl_ms)
             || record.consent.as_ref().is_none_or(|c| {
                 Some(c.consent_at_ms) != consent
-                    || proof.receipt.and_then(MainnetPresenceReceipt::digest)
-                        != Some(c.receipt_sha256)
+                    || proof.receipt.and_then(PresenceReceipt::digest) != Some(c.receipt_sha256)
             })
         {
             return R::AttestationInvalid;
         }
     }
     if let AttestationScope::V5(_, _, receipt) | AttestationScope::V6(_, _, receipt) = scope {
-        let Some(policy) = &ctx.policy else {
+        let Some((policy, _)) = &ctx.policy else {
             return R::VerificationUnavailable;
         };
         let digest = canonical.then_some(&proof.subject);
@@ -455,11 +496,12 @@ fn inspect_proof(
     R::Ok
 }
 
-/// Strictly opens and clones the first matching nonce, releasing the inbox
-/// sidecar before the caller reads policy or durable state. It never collects.
+/// Opens the pending store, clones the entry of `nonce` and releases the lock,
+/// so the caller can read policy or durable state without holding it.
 ///
 /// # Errors
-/// Every open failure is `approval.store_open_failed` with a safe cause class.
+/// Every failure to open the store returns `approval.store_open_failed`, as
+/// [`store_open_error`] states.
 pub fn read_pending_approval(
     path: &std::path::Path,
     nonce: &str,
@@ -473,7 +515,31 @@ pub fn read_pending_approval(
     .map_err(|error| store_open_error(&error))
 }
 
-/// Maps status opening failures without exposing stored values or paths.
+/// The unexpired rejection of `nonce` in the inbox at `path`. A missing, locked
+/// or unreadable inbox gives none: a rejection only informs the agent, and the
+/// caller decides without it.
+#[must_use]
+pub fn read_live_rejection(
+    path: &std::path::Path,
+    nonce: &str,
+    now_ms: u64,
+) -> Option<PendingApproval> {
+    read_pending_approval(path, nonce)
+        .inspect_err(|error| {
+            tracing::debug!(
+                code = error.code(),
+                "the inbox cannot be read for a rejection"
+            );
+        })
+        .ok()
+        .flatten()
+        .filter(|entry| {
+            matches!(entry.kind, ApprovalKind::Rejected { .. }) && !entry.is_expired(now_ms)
+        })
+}
+
+/// Maps a failure to open the store to `approval.store_open_failed`. The detail
+/// names the cause, never a path or a stored value.
 #[must_use]
 pub fn store_open_error(error: &ApprovalError) -> WalletError {
     let cause = match error {
@@ -481,7 +547,7 @@ pub fn store_open_error(error: &ApprovalError) -> WalletError {
         ApprovalError::Permission { .. } => "permission",
         ApprovalError::Io { .. } => "I/O",
         ApprovalError::Toml { .. } => "decoding",
-        ApprovalError::InvalidNonceLength { .. } => "nonce decoding",
+        ApprovalError::InvalidNonceLength { .. } => "approval ID decoding",
         ApprovalError::InvalidEntry { .. } => "entry decoding",
         _ => "store",
     };

@@ -15,14 +15,13 @@
 //!   `args.authorization` is `Some`, `submit_signed_invoke` calls
 //!   `plan_quorum_signatures` internally instead of a single-signer path.
 //! - Current implementation supports homogeneous signer groups only:
-//!   all members are Ed25519 software signers via the `Signer` trait.
-//!   Heterogeneous groups (Ed25519 + WebAuthn passkey within one group) are
-//!   deferred (not yet supported: heterogeneous `SignerGroup` members).
+//!   all members are Ed25519 software signers via the `Signer` trait. A group
+//!   cannot mix Ed25519 and WebAuthn passkey members.
 //!
 //! # Fail-closed semantics
 //!
 //! An empty `AuthorizationInfo::groups` vec returns
-//! [`QuorumError::EmptyAuthorizationInfo`] — the helper never silently produces
+//! [`QuorumError::EmptyAuthorizationInfo`]; the helper never silently produces
 //! an empty auth-entry set that would pass through to on-chain submission as a
 //! no-auth transaction.
 
@@ -34,11 +33,11 @@ use thiserror::Error;
 
 use crate::SaError;
 use crate::managers::auth_entry::{
-    AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
-    SIGN_AUTH_DIGEST_STAGE, build_authorization_entry,
-    complete_authorization_entry_multi_signer_within_budget, network_id_of, sign_within_budget,
+    AuthorizationSimulation, MULTI_SIGNER_KEY_READ_FAILED, PartialSorobanAuthorizationEntry,
+    PreSubmitBudget, SIGN_AUTH_DIGEST_STAGE, build_and_sign_delegated_g_key_entry,
+    build_authorization_entry, complete_authorization_entry_multi_signer_within_budget,
+    network_id_of, sign_within_budget,
 };
-use crate::managers::rules::build_and_sign_delegated_g_key_entry;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 
@@ -107,11 +106,7 @@ impl SignerGroup {
         if threshold == 0 {
             return Err("SignerGroup threshold must be at least 1".to_owned());
         }
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "members.len() is bounded by u32 max in practice"
-        )]
-        if threshold > members.len() as u32 {
+        if usize::try_from(threshold).map_or(true, |t| t > members.len()) {
             return Err("SignerGroup threshold must not exceed the member count".to_owned());
         }
         Ok(Self {
@@ -178,14 +173,9 @@ pub enum Combinator {
 /// Declares one or more signer groups, each with its own M-of-N threshold,
 /// and a cross-group combinator.  Used by
 /// [`plan_quorum_signatures`] to select signing authority and by
-/// the [`crate::managers::policies`]-side `quorum_satisfied` criterion to validate
-/// adequacy before submission.
-///
-/// # Forward-compat serialisation
-///
-/// `Serialize + Deserialize` are implemented so that future TOML-profile
-/// persistence (serialisation is additive) can load this type
-/// without breaking the wire format.
+/// the `quorum_satisfied` policy criterion
+/// ([`stellar_agent_core::policy::v1::criteria::QuorumSatisfiedCriterion`]) to
+/// validate adequacy before submission.
 ///
 /// # Examples
 ///
@@ -296,27 +286,30 @@ pub enum QuorumError {
         detail: String,
     },
 
-    /// `authz.groups` was empty — fail-closed.
+    /// `authz.groups` was empty (fail-closed).
     ///
     /// Wire code: `sa.quorum.empty_authorization_info`.
     #[error("AuthorizationInfo has no groups (fail-closed)")]
     EmptyAuthorizationInfo,
 
     /// Quorum signing was refused before any signer key access: the
-    /// passphrase names mainnet, or the passphrase and the simulation name
-    /// different networks.
-    ///
-    /// A mismatch shares the mainnet code because the delegated G-key entries
-    /// are signed for the passphrase and the smart-account entry for the
-    /// simulation's network ID: with the two apart, the declared network does
-    /// not establish which network a signature commits to.
+    /// passphrase names mainnet.
     ///
     /// Wire code: `sa.quorum.mainnet_write_forbidden`.
-    #[error(
-        "quorum signing refused: the network is mainnet, or the passphrase and the simulation \
-         name different networks"
-    )]
+    #[error("quorum signing refused: the network is mainnet")]
     MainnetWriteForbidden,
+
+    /// Quorum signing was refused before any signer key access: the
+    /// passphrase and the simulation name different networks.
+    ///
+    /// The delegated G-key entries are signed for the passphrase and the
+    /// smart-account entry for the simulation's network ID: with the two
+    /// apart, the declared network does not establish which network a
+    /// signature commits to.
+    ///
+    /// Wire code: `sa.quorum.network_mismatch`.
+    #[error("quorum signing refused: the passphrase and the simulation name different networks")]
+    NetworkMismatch,
 }
 
 impl QuorumError {
@@ -354,6 +347,7 @@ impl QuorumError {
             Self::SignatureProductionFailed { .. } => "sa.quorum.signature_production_failed",
             Self::EmptyAuthorizationInfo => "sa.quorum.empty_authorization_info",
             Self::MainnetWriteForbidden => "sa.quorum.mainnet_write_forbidden",
+            Self::NetworkMismatch => "sa.quorum.network_mismatch",
         }
     }
 }
@@ -500,10 +494,11 @@ pub(crate) async fn plan_quorum_signatures_within_budget(
     budget: Option<PreSubmitBudget>,
 ) -> Result<QuorumPlan, QuorumFailure> {
     use stellar_agent_network::{IntentSubject, SignerDescriptor};
-    if network_passphrase == MAINNET_PASSPHRASE
-        || network_id_of(network_passphrase) != simulation.network_id
-    {
+    if network_passphrase == MAINNET_PASSPHRASE {
         return Err(QuorumError::MainnetWriteForbidden.into());
+    }
+    if network_id_of(network_passphrase) != simulation.network_id {
+        return Err(QuorumError::NetworkMismatch.into());
     }
     if authz.groups.is_empty() {
         return Err(QuorumError::EmptyAuthorizationInfo.into());
@@ -605,20 +600,13 @@ pub(crate) async fn plan_quorum_signatures_within_budget(
         .map_err(failure)?;
         let mut nonces = Vec::new();
         for key in &keys {
-            use rand_core::RngCore as _;
-            let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
-            let address = stellar_xdr::ScAddress::Account(stellar_xdr::AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(*key)),
-            ));
-            subjects.push(
-                IntentSubject::account_key(
-                    &address,
-                    nonce,
-                    signature_expiration_ledger,
-                    &invocation,
-                )
-                .map_err(|field| QuorumFailure::Intent(SaError::IntentBindingMismatch { field }))?,
-            );
+            let (nonce, subject) = crate::managers::auth_entry::plan_delegated_g_key_subject(
+                key,
+                &invocation,
+                signature_expiration_ledger,
+            )
+            .map_err(|field| QuorumFailure::Intent(SaError::IntentBindingMismatch { field }))?;
+            subjects.push(subject);
             nonces.push(nonce);
         }
         groups.push(PlannedGroup {
@@ -700,6 +688,7 @@ pub(crate) async fn sign_quorum_plan_within_budget(
                 group.partial.clone(),
                 &signers,
                 budget,
+                MULTI_SIGNER_KEY_READ_FAILED,
             )
             .await
             .map_err(|error| QuorumFailure::of_signing(budget, "", error))?,
@@ -725,15 +714,15 @@ pub(crate) async fn sign_quorum_plan_within_budget(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// test_helpers — adversarial fixture construction
+// test_helpers: adversarial fixture construction
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Test-only construction helpers for [`AuthorizationInfo`] and siblings.
 ///
-/// These helpers exist because [`AuthorizationInfo`], [`SignerGroup`], and
-/// [`Combinator`] are `#[non_exhaustive]` — adversarial fixture tests in
-/// `tests/` cannot use struct-literal construction.  Gate-guarded per
-/// `feedback_non_exhaustive_test_helpers_pattern`.
+/// Fixture builders for the unit tests and for the adversarial fixture tests
+/// in `tests/`: `make_group` panics on an invalid
+/// group, and the other builders fix the combinator. The module compiles only
+/// in test builds and with the `test-helpers` feature.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers {
     use super::{AuthorizationInfo, Combinator, SignerGroup};
@@ -744,7 +733,7 @@ pub mod test_helpers {
     /// # Panics
     ///
     /// Panics when `threshold` is 0 or greater than `members.len()`.
-    /// This is intentional — test helpers should fail loudly on invalid inputs
+    /// This is intentional: test helpers should fail loudly on invalid inputs
     /// rather than silently returning `Err`.
     #[must_use]
     #[allow(
@@ -798,6 +787,7 @@ mod tests {
     )]
 
     use super::*;
+    use stellar_agent_core::profile::caip2::{FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
 
     // ── SignerGroup construction ───────────────────────────────────────────────
 
@@ -868,6 +858,10 @@ mod tests {
         assert_eq!(
             QuorumError::MainnetWriteForbidden.wire_code(),
             "sa.quorum.mainnet_write_forbidden"
+        );
+        assert_eq!(
+            QuorumError::NetworkMismatch.wire_code(),
+            "sa.quorum.network_mismatch"
         );
     }
 
@@ -1022,7 +1016,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1048,7 +1042,7 @@ mod tests {
             simulation.context.context_rule_ids.clone(),
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1104,7 +1098,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1130,7 +1124,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1190,7 +1184,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1216,7 +1210,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1274,7 +1268,7 @@ mod tests {
                     resource_fee: 1000,
                 },
             },
-            network_id: network_id_of("Test SDF Network ; September 2015"),
+            network_id: network_id_of(TESTNET_PASSPHRASE),
             nonce: 42,
             signature_expiration_ledger: 100,
         };
@@ -1301,7 +1295,7 @@ mod tests {
             vec![rule_id],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             100,
         )
         .await;
@@ -1319,9 +1313,6 @@ mod tests {
     }
 
     // ── Mainnet refusal and network binding before any key access ───────────
-
-    /// A non-mainnet network other than testnet.
-    const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
 
     /// Runs a 1-of-1 quorum over one counting signer, declaring
     /// `network_passphrase` with a simulation of the network of
@@ -1414,13 +1405,15 @@ mod tests {
 
     #[tokio::test]
     async fn plan_quorum_signatures_refuses_the_mainnet_passphrase_before_any_key_access() {
-        let (result, key_accesses) = quorum_over(MAINNET_PASSPHRASE, MAINNET_PASSPHRASE).await;
+        for simulation in [MAINNET_PASSPHRASE, TESTNET_PASSPHRASE] {
+            let (result, key_accesses) = quorum_over(MAINNET_PASSPHRASE, simulation).await;
 
-        assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
-            "{result:?}"
-        );
-        assert_eq!(key_accesses, 0);
+            assert!(
+                matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+                "{simulation}: {result:?}"
+            );
+            assert_eq!(key_accesses, 0, "{simulation}");
+        }
     }
 
     #[tokio::test]
@@ -1432,7 +1425,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+            matches!(result, Err(QuorumError::NetworkMismatch)),
             "{result:?}"
         );
         assert_eq!(key_accesses, 0);
@@ -1448,7 +1441,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(QuorumError::MainnetWriteForbidden)),
+            matches!(result, Err(QuorumError::NetworkMismatch)),
             "{result:?}"
         );
         assert_eq!(key_accesses, 0);
@@ -1462,11 +1455,8 @@ mod tests {
         use stellar_xdr::{ContractId, Hash};
         let address = ScAddress::Contract(ContractId(Hash([0x31; 32])));
         let rule = ContextRuleId::new(1);
-        let simulation = baseline_authorization_simulation(
-            "Test SDF Network ; September 2015",
-            "stellar:testnet",
-            vec![rule],
-        );
+        let simulation =
+            baseline_authorization_simulation(TESTNET_PASSPHRASE, "stellar:testnet", vec![rule]);
         let envelope = matching_envelope_context(&simulation);
         let checked = crate::submit::checked_context_for_test(
             &address,
@@ -1488,7 +1478,7 @@ mod tests {
             vec![rule],
             &simulation,
             &envelope,
-            "Test SDF Network ; September 2015",
+            TESTNET_PASSPHRASE,
             9999,
         )
         .await
@@ -1509,7 +1499,6 @@ mod tests {
         use crate::managers::auth_entry::test_helpers::{
             baseline_authorization_simulation, matching_envelope_context,
         };
-        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_agent_network::signing::test_doubles::CountingSigner;
         let seeds = [[0x21; 32], [0x22; 32]];
         let keys = seeds.map(|seed| {
@@ -1591,6 +1580,14 @@ mod tests {
         let entries = sign_quorum_plan(&plan, &signers, &gate).await.unwrap();
         assert_eq!(entries.len(), 4);
         assert_eq!((a.sign_calls(), b.sign_calls()), (2, 2));
+        // Each group's entry precedes the delegated entry of its one signer.
+        for (entry, key) in entries.iter().zip([keys[0], keys[0], keys[1], keys[1]]) {
+            stellar_agent_test_support::signed_auth::verified_address_v2(
+                entry,
+                TESTNET_PASSPHRASE,
+                &[key],
+            );
+        }
 
         let actual: Vec<_> = entries
             .iter()

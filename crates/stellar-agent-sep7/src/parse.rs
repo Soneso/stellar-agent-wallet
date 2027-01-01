@@ -1,185 +1,142 @@
-//! SEP-7 URI parsing and strict validation.
+//! Parser for SEP-7 URIs, the gate for text from untrusted dApps.
 //!
-//! # What this module does
+//! A known parameter with a malformed value refuses the whole URI. After the
+//! percent-decoding, these checks are skipped:
 //!
-//! Parses a `web+stellar:<operation>?<params>` URI into a typed [`Sep7Request`]
-//! enum.  Every parameter is strictly validated BEFORE the preview is
-//! assembled — malformed values are rejected (not silently ignored).
-//!
-//! # Untrusted-input hardening
-//!
-//! This module is the primary untrusted-input gate.  The wallet receives URIs
-//! from untrusted dApps; every field is validated with these principles:
-//!
-//! - Reject, never silently ignore, malformed values.
-//! - Validate the `xdr` parameter by fully decoding the XDR envelope before
-//!   proceeding.
-//! - Reject duplicate parameters (last-value-wins semantics are a parameter
-//!   injection vector).
-//! - Enforce the 300-character `msg` limit strictly.
-//! - Validate `callback` scheme (`url:` prefix) and flag non-HTTPS schemes for
-//!   operator inspection — the wallet NEVER POSTs to a callback.
+//! - the value check of a parameter that the operation does not read, such as
+//!   `chain` in `pay`; it is dropped
+//! - the base64 of `signature`, which only the signature check decodes
+//! - the comparison of `network_passphrase` with the caller's network
+//! - the operation-specific validation and the signature of a nested `chain` URI
 
+use stellar_agent_core::observability::redact::is_untrusted_format_character;
+use stellar_agent_network::counterparty::validation::is_public_fqdn;
 use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope, WriteXdr};
 
 use crate::error::Sep7Error;
 
-/// Maximum `msg` length in Unicode scalar values before URL-encoding.
-///
-/// Per `sep-0007.md`.
-const MSG_MAX_CHARS: usize = 300;
+/// Maximum `msg` length in Unicode scalar values after decoding, from SEP-7.
+pub const MSG_MAX_CHARS: usize = 300;
 
-/// Maximum `MEMO_TEXT` length in UTF-8 bytes, the size of the XDR memo text field.
+/// Size in bytes of the XDR memo text field.
 const MEMO_TEXT_MAX_BYTES: usize = 28;
 
-/// Decoded length in bytes of a `MEMO_HASH` or `MEMO_RETURN` value, the size of an XDR `Hash`.
+/// Size in bytes of an XDR `Hash`.
 const MEMO_HASH_BYTES: usize = 32;
 
-/// Maximum allowed `chain` nesting depth.
-///
-/// Per `sep-0007.md`.
-const MAX_CHAIN_DEPTH: u8 = 7;
+/// Maximum number of `chain` URIs nested in one request, from SEP-7.
+pub const MAX_CHAIN_DEPTH: u8 = 7;
 
-/// The form every `origin_domain` refusal names, without the refused text.
+/// The accepted form. A refusal names it instead of the refused text.
 const ORIGIN_DOMAIN_FORM: &str = "must be a lowercase RFC 1035 LDH FQDN with at least two labels; IP addresses and numeric-only labels are not allowed";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public output types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The structured result of parsing a `web+stellar:tx?...` URI.
-///
-/// All fields validated; `xdr_envelope` is decoded and re-encoded to confirm
-/// it is a well-formed `TransactionEnvelope`.
+/// A `tx` request: sign the given `TransactionEnvelope`.
 #[derive(Debug, Clone)]
 pub struct Sep7TxParams {
-    /// Re-encoded canonical XDR (base64, standard) of the validated
-    /// `TransactionEnvelope`.  The wallet MUST NOT sign this without an
-    /// explicit operator approval step.
-    pub xdr_canonical: String,
+    /// Standard base64 of the decoded and re-encoded envelope.
+    pub(super) xdr_canonical: String,
 
-    /// SEP-11 replacement field references with exactly one `;` separating two
-    /// nonempty sections of nonempty comma-separated entries. Each entry contains
-    /// `:`; field references and identifiers are nonempty. Both sections contain
-    /// the same identifier set.
+    /// Fields that the user may replace, in the form
+    /// `field1:id1,field2:id2;id1:hint1,id2:hint2`.
+    ///
+    /// Both sections name the same identifiers. A hint can be empty.
     pub replace: Option<String>,
 
-    /// Callback destination — parsed and surface the `url:` prefix stripped.
-    ///
-    /// `None` if no `callback` param was supplied.
-    /// For SSRF inspection: use [`crate::preview::CallbackInfo`] in the preview output.
-    pub callback_raw: Option<String>,
+    /// The value as supplied, with its `url:` prefix. The scheme and the host of
+    /// the URL are unchecked. See [`crate::preview::inspect_callback`].
+    pub(super) callback_raw: Option<String>,
 
-    /// Signing pubkey hint, if supplied.
-    pub pubkey: Option<String>,
+    pub(super) pubkey: Option<String>,
 
-    /// Nested SEP-7 chain URI (informational only), if supplied.
-    /// Depth-bounded to `MAX_CHAIN_DEPTH` levels.
-    pub chain: Option<String>,
+    /// Informational only. See `parse_sep7_uri_chain` for what is checked.
+    pub(super) chain: Option<String>,
 
-    /// Additional message to display to the user (≤300 Unicode scalar values).
-    pub msg: Option<String>,
+    pub(super) msg: Option<String>,
 
-    /// Network passphrase, if supplied.
-    pub network_passphrase: Option<String>,
+    pub(super) network_passphrase: Option<String>,
 
-    /// The origin domain claiming to have generated this URI.
-    pub origin_domain: Option<String>,
+    /// A claim of the URI until the signature is checked.
+    pub(super) origin_domain: Option<String>,
 
-    /// Raw base64url signature bytes, URL-decoded, if supplied.
-    pub signature_raw: Option<String>,
+    /// Base64 text, not decoded.
+    pub(super) signature_raw: Option<String>,
 }
 
-/// The structured result of parsing a `web+stellar:pay?...` URI.
+/// A `pay` request: pay the given destination.
 #[derive(Debug, Clone)]
 pub struct Sep7PayParams {
-    /// Required payment destination: a G-strkey, an M-strkey with its mux ID,
-    /// or a federated address.
-    pub destination: String,
+    /// A G-strkey, an M-strkey, or a federated address `name*domain`.
+    pub(super) destination: String,
 
-    /// Optional amount.
-    pub amount: Option<String>,
+    pub(super) amount: Option<String>,
 
-    /// Asset code (XLM if absent).
-    pub asset_code: Option<String>,
+    /// `None` means XLM.
+    pub(super) asset_code: Option<String>,
 
-    /// Asset issuer G-strkey (required when `asset_code` is present and not
-    /// `"XLM"`).
-    pub asset_issuer: Option<String>,
+    /// Present exactly when `asset_code` is another code than `XLM`.
+    pub(super) asset_issuer: Option<String>,
 
-    /// Optional memo value.
+    /// The memo, checked against the size and format of its declared type.
     pub memo: Option<String>,
 
-    /// Memo type: `MEMO_TEXT`, `MEMO_ID`, `MEMO_HASH`, `MEMO_RETURN`.
-    pub memo_type: Option<MemoType>,
+    pub(super) memo_type: Option<MemoType>,
 
-    /// Callback destination raw string.
-    pub callback_raw: Option<String>,
+    pub(super) callback_raw: Option<String>,
 
-    /// Additional message to display to the user (≤300 Unicode scalar values).
-    pub msg: Option<String>,
+    pub(super) msg: Option<String>,
 
-    /// Network passphrase, if supplied.
-    pub network_passphrase: Option<String>,
+    pub(super) network_passphrase: Option<String>,
 
-    /// The origin domain claiming to have generated this URI.
-    pub origin_domain: Option<String>,
+    pub(super) origin_domain: Option<String>,
 
-    /// Raw base64url signature bytes, URL-decoded, if supplied.
-    pub signature_raw: Option<String>,
+    pub(super) signature_raw: Option<String>,
 }
 
-/// SEP-7 memo types.
-///
-/// Per `sep-0007.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MemoType {
-    /// Text memo.
+#[allow(
+    clippy::enum_variant_names,
+    reason = "variant names match SEP-7 memo types"
+)]
+pub(super) enum MemoType {
     MemoText,
-    /// Integer ID memo.
     MemoId,
-    /// 32-byte hash memo (base64-encoded value).
     MemoHash,
-    /// 32-byte return hash memo (base64-encoded value).
     MemoReturn,
 }
 
-/// Parsed SEP-7 request.
+/// A parsed and validated SEP-7 request.
 #[derive(Debug, Clone)]
 pub enum Sep7Request {
-    /// `web+stellar:tx?...` — sign a specific `TransactionEnvelope`.
+    /// The `tx` operation.
     Tx(Sep7TxParams),
-    /// `web+stellar:pay?...` — make a payment to a destination.
+    /// The `pay` operation.
     Pay(Sep7PayParams),
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// parse_sep7_uri — public entry point
-// ─────────────────────────────────────────────────────────────────────────────
+impl Sep7Request {
+    pub(crate) fn origin_and_signature(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Self::Tx(tx) => (tx.origin_domain.as_deref(), tx.signature_raw.as_deref()),
+            Self::Pay(pay) => (pay.origin_domain.as_deref(), pay.signature_raw.as_deref()),
+        }
+    }
+}
 
-/// Parses and strictly validates a `web+stellar:` URI.
+/// Parses and validates a `web+stellar:` URI without network access.
 ///
-/// Returns a [`Sep7Request`] on success; any structural or semantic validation
-/// failure yields a typed [`Sep7Error`].
-///
-/// # Untrusted-input hardening
-///
-/// - Duplicate parameters are rejected (not last-value-wins).
-/// - `signature` must be the last parameter, with its name spelled literally.
-///   A trailing empty pair after `signature` is rejected.
-/// - The `xdr` parameter is fully decoded to confirm it is a valid
-///   `TransactionEnvelope` before the preview is assembled.
-/// - `msg` exceeding 300 characters is rejected.
-/// - `callback` is extracted; the wallet NEVER POSTs to it — caller must
-///   surface the `callback_raw` host for operator SSRF inspection.
+/// The origin signature is not checked here. See [`crate::parse_and_verify_uri`].
 ///
 /// # Errors
 ///
-/// Returns [`Sep7Error`] on any parse or validation failure.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep7Error::MalformedUri`] for a wrong scheme or invalid percent-encoding,
+///   also in a nested `chain` URI, or if nothing follows the scheme.
+/// - [`Sep7Error::UnknownOperation`] for an operation other than `tx` or `pay`.
+/// - [`Sep7Error::MissingRequiredParam`] without `xdr` for `tx`, or without
+///   `destination` for `pay`.
+/// - [`Sep7Error::InvalidParamValue`], [`Sep7Error::MsgTooLong`],
+///   [`Sep7Error::TooManyChainLevels`], or [`Sep7Error::InvalidOriginDomain`]
+///   for a parameter that breaks its rule. The first one also covers a repeated
+///   name and a misplaced `signature`.
 ///
 /// # Examples
 ///
@@ -191,7 +148,6 @@ pub enum Sep7Request {
 /// let req = parse_sep7_uri(uri).expect("valid pay URI must parse");
 /// ```
 pub fn parse_sep7_uri(uri: &str) -> Result<Sep7Request, Sep7Error> {
-    // ── 1. Strip the scheme prefix ────────────────────────────────────────────
     let after_scheme = uri
         .strip_prefix("web+stellar:")
         .ok_or_else(|| Sep7Error::MalformedUri {
@@ -204,16 +160,13 @@ pub fn parse_sep7_uri(uri: &str) -> Result<Sep7Request, Sep7Error> {
         });
     }
 
-    // ── 2. Split operation from query string ──────────────────────────────────
     let (operation, query) = match after_scheme.split_once('?') {
         Some((op, q)) => (op, q),
         None => (after_scheme, ""),
     };
 
-    // ── 3. Parse + deduplicate query parameters ───────────────────────────────
     let params = parse_query_params(query)?;
 
-    // ── 4. Dispatch to operation-specific parser ──────────────────────────────
     match operation {
         "tx" => parse_tx_params(params).map(Sep7Request::Tx),
         "pay" => parse_pay_params(params).map(Sep7Request::Pay),
@@ -221,13 +174,11 @@ pub fn parse_sep7_uri(uri: &str) -> Result<Sep7Request, Sep7Error> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Query parameter parsing — deduplication + URL-decode
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses the query string into a key→value map, rejecting duplicate keys.
+/// Splits and percent-decodes a query string.
 ///
-/// URL-decodes both keys and values using percent-decoding.
+/// Refuses a repeated name, because the wallet and another reader could each
+/// use a different one of the two values. Refuses a `signature` that is not
+/// last or whose name is percent-encoded.
 fn parse_query_params(query: &str) -> Result<std::collections::HashMap<String, String>, Sep7Error> {
     let mut map = std::collections::HashMap::new();
     let mut signature_seen = false;
@@ -237,7 +188,7 @@ fn parse_query_params(query: &str) -> Result<std::collections::HashMap<String, S
     }
 
     for pair in query.split('&') {
-        // The signed payload ends where the signature pair begins, so no pair may follow it.
+        // The signed payload ends where the signature pair begins, so a later pair would be unsigned.
         if signature_seen {
             return Err(Sep7Error::InvalidParamValue {
                 param: "signature",
@@ -269,8 +220,7 @@ fn parse_query_params(query: &str) -> Result<std::collections::HashMap<String, S
             detail: "query parameter value contains invalid percent-encoding".to_owned(),
         })?;
 
-        // Reject duplicate parameters — last-value-wins is a parameter injection vector.
-        // The refusal does not name the key, which is text of the refused URI.
+        // The refusal does not repeat the name, which is text of the refused URI.
         if map.contains_key(&key) {
             return Err(Sep7Error::InvalidParamValue {
                 param: "query",
@@ -284,13 +234,12 @@ fn parse_query_params(query: &str) -> Result<std::collections::HashMap<String, S
     Ok(map)
 }
 
-/// Percent-decodes a query string component.
+/// Percent-decodes a query component. A `+` becomes a space, as in form encoding.
+///
+/// A sender must therefore write the `+` of a base64 value as `%2B`, or the
+/// value fails to decode.
 fn percent_decode(s: &str) -> Result<String, ()> {
-    // Replace '+' with space (application/x-www-form-urlencoded convention).
-    // SEP-7 URIs use standard URI percent-encoding, not form encoding, but
-    // both '+' and '%20' should decode to a space for interoperability.
     let replaced = s.replace('+', " ");
-    // Manual percent-decode: iterate bytes.
     let bytes = replaced.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -320,56 +269,43 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// tx operation parser
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn parse_tx_params(
     mut params: std::collections::HashMap<String, String>,
 ) -> Result<Sep7TxParams, Sep7Error> {
-    // xdr — REQUIRED.
     let xdr_raw = params
         .remove("xdr")
         .ok_or(Sep7Error::MissingRequiredParam { param: "xdr" })?;
     let xdr_canonical = validate_transaction_envelope_xdr(&xdr_raw)?;
 
-    // replace — optional; validate identifier balance if present.
     let replace = params
         .remove("replace")
         .map(validate_replace_field)
         .transpose()?;
 
-    // callback — optional; extract and validate scheme.
     let callback_raw = params
         .remove("callback")
         .map(|v| validate_callback(&v))
         .transpose()?;
 
-    // pubkey — optional; validate as G-strkey if present.
     let pubkey = params
         .remove("pubkey")
         .map(|v| validate_g_strkey(v, "pubkey"))
         .transpose()?;
 
-    // chain — optional; depth-bound.
-    let chain = params
-        .remove("chain")
-        .map(|v| validate_chain(v, 1))
-        .transpose()?;
+    let chain = params.remove("chain");
+    if let Some(chain) = &chain {
+        parse_sep7_uri_chain(chain, 1)?;
+    }
 
-    // msg — optional; 300-char limit.
     let msg = params.remove("msg").map(validate_msg).transpose()?;
 
-    // network_passphrase — optional; pass through.
     let network_passphrase = params.remove("network_passphrase");
 
-    // origin_domain — optional; validate FQDN syntax if present.
     let origin_domain = params
         .remove("origin_domain")
-        .map(validate_origin_domain_syntax)
+        .map(validate_origin_domain)
         .transpose()?;
 
-    // signature — optional; extract raw (URL-decoding already done above).
     let signature_raw = params.remove("signature");
 
     Ok(Sep7TxParams {
@@ -385,80 +321,62 @@ fn parse_tx_params(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// pay operation parser
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn parse_pay_params(
     mut params: std::collections::HashMap<String, String>,
 ) -> Result<Sep7PayParams, Sep7Error> {
-    // destination — REQUIRED.
     let destination = params
         .remove("destination")
         .ok_or(Sep7Error::MissingRequiredParam {
             param: "destination",
         })?;
 
-    // Validate destination: G-strkey, M-strkey or federation address
-    // (contains '*'). A payment destination is a MuxedAccount, so an M-strkey
-    // keeps its mux ID.
-    if !destination.contains('*') {
+    if destination.contains('*') {
+        validate_federation_address(&destination)?;
+    } else {
         validate_payment_destination(&destination)?;
     }
 
-    // amount — optional; validate as numeric if present.
     let amount = params
         .remove("amount")
         .as_deref()
         .map(validate_amount)
         .transpose()?;
 
-    // asset_code — optional; 1-12 alphanumeric chars.
     let asset_code = params
         .remove("asset_code")
         .map(validate_asset_code)
         .transpose()?;
 
-    // asset_issuer — optional; G-strkey; required if asset_code present and not XLM.
     let asset_issuer = params
         .remove("asset_issuer")
         .map(validate_plain_issuer)
         .transpose()?;
 
-    // Validate asset_code + asset_issuer coherence.
     validate_asset_coherence(asset_code.as_deref(), asset_issuer.as_deref())?;
 
-    // memo — optional.
     let memo = params.remove("memo");
 
-    // memo_type — optional; validate known enum.
     let memo_type = params
         .remove("memo_type")
         .map(|v| parse_memo_type(&v))
         .transpose()?;
 
-    // Validate memo coherence.
     validate_memo_coherence(memo.as_deref(), memo_type.as_ref())?;
 
-    // callback — optional.
     let callback_raw = params
         .remove("callback")
         .map(|v| validate_callback(&v))
         .transpose()?;
 
-    // msg — optional; 300-char limit.
     let msg = params.remove("msg").map(validate_msg).transpose()?;
 
-    // network_passphrase — optional.
     let network_passphrase = params.remove("network_passphrase");
 
-    // origin_domain — optional; FQDN.
     let origin_domain = params
         .remove("origin_domain")
-        .map(validate_origin_domain_syntax)
+        .map(validate_origin_domain)
         .transpose()?;
 
-    // signature — optional.
     let signature_raw = params.remove("signature");
 
     Ok(Sep7PayParams {
@@ -476,40 +394,27 @@ fn parse_pay_params(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Field validators
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes and validates a base64url `TransactionEnvelope` XDR string.
-///
-/// The function tries both base64url (no-pad) and standard base64 to match
-/// real-world wallets that may use either encoding.  On success, returns the
-/// re-serialised canonical base64 (standard) string.
-///
-/// # Byte-layout citation
-///
-/// `TransactionEnvelope` XDR shape: `TransactionEnvelope` union defined in
-/// `Stellar-transaction.x` (stellar-xdr, Protocol-26).
-fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
+/// Decodes base64url without padding, or else standard base64. SEP-7 says only
+/// "base64", so both forms are accepted.
+pub(crate) fn decode_base64_either(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
     use base64::Engine as _;
 
-    // Try base64url (no-pad) first, then standard base64 with pad.
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(raw)
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(raw))
-        .map_err(|_| Sep7Error::InvalidParamValue {
-            param: "xdr",
-            detail: "failed to decode as base64; must be a base64 or base64url TransactionEnvelope"
-                .to_owned(),
-        })?;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(value))
+}
 
-    // Deserialise: reject if not a valid TransactionEnvelope.
-    // Two independent bounds apply:
-    // - `len: 64 * 1024` — the SEP-7 URI `xdr` param is limited to 64 KiB of
-    //   raw bytes; a larger payload is malformed per the URI length cap.
-    // - `depth: XDR_DECODE_MAX_DEPTH` — caps recursion to prevent a crafted
-    //   deeply-nested `SorobanAuthorizedInvocation.sub_invocations` chain from
-    //   exhausting the stack.
+/// Decodes the `xdr` value and returns its envelope as standard base64.
+fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
+    let bytes = decode_base64_either(raw).map_err(|_| Sep7Error::InvalidParamValue {
+        param: "xdr",
+        detail: "failed to decode as base64; must be a base64 or base64url TransactionEnvelope"
+            .to_owned(),
+    })?;
+
+    // The length bound is a local limit on the untrusted payload. The depth
+    // bound keeps a crafted chain of nested `sub_invocations` from exhausting
+    // the stack.
     let envelope = TransactionEnvelope::from_xdr(
         &bytes,
         stellar_xdr::Limits {
@@ -522,7 +427,6 @@ fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
         detail: format!("XDR is not a valid TransactionEnvelope: {e}"),
     })?;
 
-    // Re-serialise to canonical base64.
     let canonical =
         envelope
             .to_xdr_base64(Limits::none())
@@ -540,9 +444,8 @@ enum ReplaceSection {
     Hints,
 }
 
-/// Parses one comma-separated section of a SEP-11 `replace` value into its
-/// identifier set, rejecting empty sections, empty entries, missing colons, and
-/// empty field-reference or identifier parts.
+/// Returns the identifiers of one `replace` section. A hint can be empty; a
+/// field reference and an identifier cannot.
 fn parse_replace_section(
     section: &str,
     kind: ReplaceSection,
@@ -583,15 +486,7 @@ fn parse_replace_section(
     Ok(ids)
 }
 
-/// Validates the SEP-11 `replace` field: exactly one `;` separates two nonempty
-/// sections of nonempty comma-separated entries. Each entry contains `:`;
-/// field references and identifiers are nonempty. Both sections contain the
-/// same identifier set.
-///
-/// Per `sep-0007.md`.
 fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
-    // Format: `field1:id1,field2:id2;id1:hint1,id2:hint2`
-    // Two sections separated by exactly one `;`.
     let (fields_section, hints_section) = match replace.split_once(';') {
         Some((l, r)) if !r.contains(';') => (l, r),
         _ => {
@@ -619,18 +514,11 @@ fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
     Ok(replace)
 }
 
-/// Validates a `callback` parameter value.
+/// Checks that a `callback` value is `url:` and a parseable URL.
 ///
-/// Accepts `url:<https-url>` (the only supported callback type per the spec).
-/// Non-HTTPS callbacks are NOT rejected at parse time — they are surfaced in
-/// the preview so the operator can inspect them — but the wallet NEVER POSTs
-/// to any callback.
-///
-/// Returns the raw callback string (including the `url:` prefix) if valid.
-///
-/// Per `sep-0007.md`.
+/// Another scheme than HTTPS passes, and so does a private IP literal. The
+/// preview flags both for the operator.
 fn validate_callback(callback: &str) -> Result<String, Sep7Error> {
-    // Must start with `url:` prefix.
     if !callback.starts_with("url:") {
         return Err(Sep7Error::InvalidParamValue {
             param: "callback",
@@ -638,7 +526,6 @@ fn validate_callback(callback: &str) -> Result<String, Sep7Error> {
         });
     }
 
-    // Validate the URL portion is parseable (authority-only error; do not echo URL).
     let url_part = &callback["url:".len()..];
     url::Url::parse(url_part).map_err(|_| Sep7Error::InvalidParamValue {
         param: "callback",
@@ -648,15 +535,19 @@ fn validate_callback(callback: &str) -> Result<String, Sep7Error> {
     Ok(callback.to_owned())
 }
 
-/// Validates a G-strkey string and returns it on success.
 fn validate_g_strkey(value: String, param: &'static str) -> Result<String, Sep7Error> {
-    validate_g_strkey_raw(&value, param)?;
+    stellar_strkey::ed25519::PublicKey::from_string(&value).map_err(|_| {
+        Sep7Error::InvalidParamValue {
+            param,
+            detail: "must be a valid Stellar ed25519 public key G-strkey".to_owned(),
+        }
+    })?;
     Ok(value)
 }
 
-/// Validates a non-federated payment destination as a G-strkey or M-strkey.
+/// Checks a payment destination that is not a federated address.
 ///
-/// The XDR `MuxedAccount` parser verifies the checksum and trailing bits.
+/// A payment goes to a `MuxedAccount`, so an M-strkey keeps its mux ID.
 fn validate_payment_destination(value: &str) -> Result<(), Sep7Error> {
     <stellar_xdr::MuxedAccount as std::str::FromStr>::from_str(value)
         .map(|_| ())
@@ -666,53 +557,50 @@ fn validate_payment_destination(value: &str) -> Result<(), Sep7Error> {
         })
 }
 
-/// Validates `asset_issuer` as a plain G-strkey.
+/// Validates a federated address `name*domain`.
 ///
-/// An asset issuer is an `AccountId`, so a valid M-strkey refuses with that
-/// reason.
+/// `name` holds no control or format character, which could make the preview
+/// show another recipient.
+fn validate_federation_address(value: &str) -> Result<(), Sep7Error> {
+    let is_valid = value.split_once('*').is_some_and(|(name, domain)| {
+        !name.is_empty()
+            && !name.contains(|c: char| {
+                c.is_whitespace()
+                    || is_untrusted_format_character(c)
+                    || matches!(c, ',' | '<' | '>')
+            })
+            && is_public_fqdn(domain)
+    });
+    if is_valid {
+        Ok(())
+    } else {
+        Err(Sep7Error::InvalidParamValue {
+            param: "destination",
+            detail: "a federation address must be name*domain, with a public domain and a name \
+                     without white space, control characters, ',', '<' or '>'"
+                .to_owned(),
+        })
+    }
+}
+
+/// Validates `asset_issuer`. An issuer is an `AccountId`, so an M-strkey has its
+/// own refusal.
 fn validate_plain_issuer(value: String) -> Result<String, Sep7Error> {
     let muxed = <stellar_xdr::MuxedAccount as std::str::FromStr>::from_str(&value);
     if matches!(muxed, Ok(stellar_xdr::MuxedAccount::MuxedEd25519(_))) {
         return Err(Sep7Error::InvalidParamValue {
             param: "asset_issuer",
-            detail: "issuer requires AccountId; a muxed ID cannot be encoded; an issuer is a base \
-                     account"
-                .to_owned(),
+            detail: stellar_agent_network::MUXED_ISSUER_REASON.to_owned(),
         });
     }
     validate_g_strkey(value, "asset_issuer")
 }
 
-fn validate_g_strkey_raw(value: &str, param: &'static str) -> Result<(), Sep7Error> {
-    stellar_strkey::ed25519::PublicKey::from_string(value)
-        .map(|_| ())
-        .map_err(|_| Sep7Error::InvalidParamValue {
-            param,
-            detail: "must be a valid Stellar ed25519 public key G-strkey".to_owned(),
-        })
-}
-
-/// Validates and depth-bounds a nested `chain` URI.
+/// Checks a nested `chain` URI and those inside it. The first one has `depth` 1.
 ///
-/// Recursively parses the chain field's own `chain` parameter, incrementing
-/// the depth counter at each level.  Rejects nesting deeper than
-/// [`MAX_CHAIN_DEPTH`] to prevent parameter-smuggling via deep nesting.
-///
-/// Per `sep-0007.md`.
-fn validate_chain(chain: String, depth: u8) -> Result<String, Sep7Error> {
-    parse_sep7_uri_chain(&chain, depth)?;
-    Ok(chain)
-}
-
-/// Recursively validates a nested chain URI, enforcing the depth bound.
-///
-/// At each level we:
-/// 1. Confirm the URI has the `web+stellar:` scheme.
-/// 2. Parse the query params (duplicate-check included).
-/// 3. If a `chain` param is present, recurse at `depth + 1`.
-///
-/// Depth starts at 1 for the first nested `chain` value.  A depth > 7 at
-/// any recursive call immediately returns [`Sep7Error::TooManyChainLevels`].
+/// SEP-7 limits the levels, so that a hostile URI cannot make the wallet recurse
+/// deeply. Operation-specific validation and signature verification are skipped,
+/// so a nested URI must not be acted on.
 fn parse_sep7_uri_chain(uri: &str, depth: u8) -> Result<(), Sep7Error> {
     if depth > MAX_CHAIN_DEPTH {
         return Err(Sep7Error::TooManyChainLevels { depth });
@@ -729,13 +617,9 @@ fn parse_sep7_uri_chain(uri: &str, depth: u8) -> Result<(), Sep7Error> {
         None => (after_scheme, ""),
     };
 
-    // Parse params to check for a nested chain field.  Duplicate-key check
-    // also applies at nested levels (injection guard).
     let params = parse_query_params(query)?;
 
-    // If a further nested `chain` param exists, recurse.
-    // Note: `parse_query_params` already percent-decoded all param values, so
-    // `nested` is the raw decoded chain URI — no second decode here.
+    // The value is already percent-decoded. A second decode would corrupt it.
     if let Some(nested) = params.get("chain") {
         parse_sep7_uri_chain(nested, depth + 1)?;
     }
@@ -743,9 +627,6 @@ fn parse_sep7_uri_chain(uri: &str, depth: u8) -> Result<(), Sep7Error> {
     Ok(())
 }
 
-/// Validates the `msg` field does not exceed 300 Unicode scalar values.
-///
-/// Per `sep-0007.md`.
 fn validate_msg(msg: String) -> Result<String, Sep7Error> {
     let len = msg.chars().count();
     if len > MSG_MAX_CHARS {
@@ -754,56 +635,10 @@ fn validate_msg(msg: String) -> Result<String, Sep7Error> {
     Ok(msg)
 }
 
-/// Validates the `origin_domain` field as a syntactically valid FQDN.
-///
-/// Requirements:
-/// - Rejects IPv4/IPv6 addresses — IP addresses are not valid FQDNs.
-/// - Rejects single-label hostnames (`localhost`, `consul`, `metadata`,
-///   `intranet`, etc.) — a valid FQDN requires ≥2 non-empty labels (an
-///   interior dot). Single-label names would cause `verify_origin=true` to
-///   fetch `https://localhost/.well-known/stellar.toml` — SSRF to internal
-///   infrastructure.
-/// - Rejects all-numeric dot-separated sequences (numeric-only labels).
-/// - Rejects non-LDH characters, double-dots, leading underscores, etc. via
-///   `is_valid_ldh_home_domain`.
-///
-/// Per `sep-0007.md`, `origin_domain` must be a fully qualified domain name.
-fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
-    use stellar_agent_network::counterparty::validation::is_valid_ldh_home_domain;
-
-    // Reject IPv4 addresses (e.g. "192.168.1.1") — these are not FQDNs.
-    // `is_valid_ldh_home_domain` accepts numeric-only labels (valid LDH) so we
-    // must explicitly check for pure-numeric labels here.
-    if domain.parse::<std::net::IpAddr>().is_ok() {
-        return Err(Sep7Error::InvalidOriginDomain {
-            detail: ORIGIN_DOMAIN_FORM.to_owned(),
-        });
-    }
-
-    // Reject purely numeric dot-separated strings that look like IPv4 but
-    // have the wrong number of octets (e.g. "10.0") — not valid FQDNs.
-    let all_labels_numeric = domain
-        .split('.')
-        .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()));
-    if all_labels_numeric {
-        return Err(Sep7Error::InvalidOriginDomain {
-            detail: ORIGIN_DOMAIN_FORM.to_owned(),
-        });
-    }
-
-    // SSRF guard: require ≥2 labels (an interior dot).
-    // Single-label names (e.g. "localhost", "consul", "metadata") are not FQDNs
-    // and would route `verify_origin` fetches to internal infrastructure.
-    // We check AFTER IP rejection and AFTER the LDH validation so the error
-    // message is as specific as possible.
-    let label_count = domain.split('.').filter(|l| !l.is_empty()).count();
-    if label_count < 2 {
-        return Err(Sep7Error::InvalidOriginDomain {
-            detail: ORIGIN_DOMAIN_FORM.to_owned(),
-        });
-    }
-
-    if !is_valid_ldh_home_domain(&domain) {
+/// Requires a public domain name. The signature check fetches from this domain,
+/// so an IP address or a single label could point it at internal infrastructure.
+fn validate_origin_domain(domain: String) -> Result<String, Sep7Error> {
+    if !is_public_fqdn(&domain) {
         return Err(Sep7Error::InvalidOriginDomain {
             detail: ORIGIN_DOMAIN_FORM.to_owned(),
         });
@@ -811,14 +646,12 @@ fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
     Ok(domain)
 }
 
-/// Validates an `amount` string as a positive decimal number with at most
-/// seven fractional digits and at most `i64::MAX` stroops, returning the
-/// trimmed spelling.
+/// Checks an `amount` in units of the asset: positive, at most seven decimal
+/// places, and at most `i64::MAX` stroops. Returns it without outer whitespace.
 fn validate_amount(amount: &str) -> Result<String, Sep7Error> {
     const MAX_FRACTIONAL_DIGITS: usize = 7;
     const STROOPS_PER_UNIT: i64 = 10_000_000;
 
-    // Must be a valid positive decimal (e.g. "120.1234567", "1", "0.0000001").
     let trimmed = amount.trim();
     if trimmed.is_empty() {
         return Err(Sep7Error::InvalidParamValue {
@@ -826,7 +659,6 @@ fn validate_amount(amount: &str) -> Result<String, Sep7Error> {
             detail: "amount must not be empty".to_owned(),
         });
     }
-    // Allow digits, exactly one optional '.', no sign.
     let mut dot_count = 0u8;
     for ch in trimmed.chars() {
         match ch {
@@ -897,9 +729,6 @@ fn validate_amount(amount: &str) -> Result<String, Sep7Error> {
     Ok(trimmed.to_owned())
 }
 
-/// Validates an `asset_code`: 1–12 alphanumeric ASCII characters.
-///
-/// Per the Stellar asset-code convention (XDR `AssetCode4` / `AssetCode12`).
 fn validate_asset_code(code: String) -> Result<String, Sep7Error> {
     if code.is_empty() || code.len() > 12 {
         return Err(Sep7Error::InvalidParamValue {
@@ -916,27 +745,26 @@ fn validate_asset_code(code: String) -> Result<String, Sep7Error> {
     Ok(code)
 }
 
-/// Validates asset_code + asset_issuer coherence.
-///
-/// If `asset_code` is present and is not `"XLM"`, `asset_issuer` must also
-/// be present.
+/// Checks that the code and the issuer fit together. `XLM`, in any case, and an
+/// absent code both mean the native asset, which has no issuer.
 fn validate_asset_coherence(
     asset_code: Option<&str>,
     asset_issuer: Option<&str>,
 ) -> Result<(), Sep7Error> {
-    if let Some(code) = asset_code
-        && !code.eq_ignore_ascii_case("XLM")
-        && asset_issuer.is_none()
-    {
-        return Err(Sep7Error::InvalidParamValue {
-            param: "asset_issuer",
-            detail: "asset_issuer is required when asset_code is a non-XLM asset".to_owned(),
-        });
-    }
-    Ok(())
+    let is_native = asset_code.is_none_or(|code| code.eq_ignore_ascii_case("XLM"));
+    let detail = match (is_native, asset_issuer) {
+        (false, None) => "asset_issuer is required when asset_code is a non-XLM asset",
+        (true, Some(_)) => {
+            "asset_issuer needs an asset_code other than XLM; the native asset has no issuer"
+        }
+        (false, Some(_)) | (true, None) => return Ok(()),
+    };
+    Err(Sep7Error::InvalidParamValue {
+        param: "asset_issuer",
+        detail: detail.to_owned(),
+    })
 }
 
-/// Parses a `memo_type` string into [`MemoType`].
 fn parse_memo_type(s: &str) -> Result<MemoType, Sep7Error> {
     match s {
         "MEMO_TEXT" => Ok(MemoType::MemoText),
@@ -950,8 +778,7 @@ fn parse_memo_type(s: &str) -> Result<MemoType, Sep7Error> {
     }
 }
 
-/// Validates memo coherence (`memo_type` requires `memo`, and vice versa) and
-/// checks that the memo value matches the declared [`MemoType`].
+/// Requires `memo` and `memo_type` together, and checks the memo against its type.
 fn validate_memo_coherence(
     memo: Option<&str>,
     memo_type: Option<&MemoType>,
@@ -970,9 +797,6 @@ fn validate_memo_coherence(
     }
 }
 
-/// Validates a SEP-7 `memo` value against its declared [`MemoType`].
-///
-/// Diagnostics never include the rejected value per [`Sep7Error::InvalidParamValue`].
 fn validate_memo_value(value: &str, memo_type: &MemoType) -> Result<(), Sep7Error> {
     match memo_type {
         MemoType::MemoText => {
@@ -1007,17 +831,11 @@ fn validate_memo_value(value: &str, memo_type: &MemoType) -> Result<(), Sep7Erro
     }
 }
 
-/// Validates a base64 or base64url `MEMO_HASH` or `MEMO_RETURN` value; `label` names the memo type in the diagnostic.
 fn validate_memo_hash(value: &str, label: &str) -> Result<(), Sep7Error> {
-    use base64::Engine as _;
-
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(value)
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(value))
-        .map_err(|_| Sep7Error::InvalidParamValue {
-            param: "memo",
-            detail: format!("{label} must be valid base64 or base64url"),
-        })?;
+    let bytes = decode_base64_either(value).map_err(|_| Sep7Error::InvalidParamValue {
+        param: "memo",
+        detail: format!("{label} must be valid base64 or base64url"),
+    })?;
     if bytes.len() != MEMO_HASH_BYTES {
         return Err(Sep7Error::InvalidParamValue {
             param: "memo",
@@ -1030,38 +848,31 @@ fn validate_memo_hash(value: &str, label: &str) -> Result<(), Sep7Error> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Re-export: extract the original URI without the `&signature=...` parameter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Strips the `&signature=<urlencoded-value>` suffix from a URI string to
-/// produce the payload URI for signature verification.
+/// Returns `uri` up to the first `&signature=`, or else up to the first
+/// `?signature=`, or whole if it has neither.
 ///
-/// The parser refuses a URI whose `signature` is not the last parameter.
-/// This helper strips from `&signature=` (or `?signature=` when it is the
-/// first parameter) to the end of the string.
+/// The function does not check that the signature is the last parameter. The
+/// signature check does not use it, because text after the signature is unsigned.
 pub fn strip_signature_param(uri: &str) -> &str {
-    // Prefer removing the `&signature=` form (signature is not the first param).
     if let Some(idx) = uri.find("&signature=") {
         return &uri[..idx];
     }
-    // Fallback: `?signature=` (signature is the only/first param).
     if let Some(idx) = uri.find("?signature=") {
         return &uri[..idx];
     }
     uri
 }
 
-/// Returns the signed URI prefix, requiring a literal signature pair to be last.
+/// Returns the part of `uri` that its signature covers.
 ///
-/// The query starts at the first `?`, as in the parser, so a signature pair is
-/// a literal `&signature=` after that `?` or a `signature=` directly at it.
-/// A URI without such a pair returns whole, and its verification fails on the
-/// signature itself.
+/// Refuses text after the signature pair, because the signature does not cover
+/// it. The query starts at the first `?`, as in the parser. A URI without a
+/// signature pair returns whole.
 ///
 /// # Errors
 ///
-/// Returns [`Sep7Error::SignatureVerificationFailed`] if a pair follows the signature.
+/// Returns [`Sep7Error::SignatureVerificationFailed`] if a parameter follows
+/// the signature.
 pub(crate) fn signed_prefix(uri: &str) -> Result<&str, Sep7Error> {
     let Some(query_start) = uri.find('?') else {
         return Ok(uri);
@@ -1283,6 +1094,10 @@ mod tests {
         );
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(matches!(err, Sep7Error::MsgTooLong { len: 301 }));
+        assert_eq!(
+            err.to_string(),
+            "SEP-7 'msg' too long: 301 characters; maximum is 300"
+        );
     }
 
     #[test]
@@ -1363,7 +1178,7 @@ mod tests {
             &replace=sourceAccount%3AX%3BY%3AThe%20account";
         let err = parse_sep7_uri(uri);
         // Either parse fails or replace validation fails.
-        // xdr in example may be invalid — just check we don't panic.
+        // xdr in example may be invalid; just check we don't panic.
         let _ = err;
     }
 
@@ -1407,7 +1222,7 @@ mod tests {
     // parse_sep7_uri: operation with no query string (no `?`)
     #[test]
     fn no_query_string_pay_fails_missing_destination() {
-        // "web+stellar:pay" with no `?` splits to ("pay", "") — empty query map.
+        // "web+stellar:pay" with no `?` splits to ("pay", ""), an empty query map.
         let err = parse_sep7_uri("web+stellar:pay").unwrap_err();
         assert!(
             matches!(
@@ -1438,7 +1253,7 @@ mod tests {
     // parse_query_params: empty pair (trailing `&`) is skipped
     #[test]
     fn trailing_ampersand_is_skipped() {
-        // "destination=G...&" — the trailing empty pair is skipped, not an error.
+        // "destination=G...&": the trailing empty pair is skipped, not an error.
         let uri = "web+stellar:pay?\
             destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO&";
         let req = parse_sep7_uri(uri).unwrap();
@@ -1449,9 +1264,9 @@ mod tests {
     #[test]
     fn pair_without_equals_is_treated_as_key_with_empty_value() {
         // A key with no `=` is stored as key=<whole pair>, value="".
-        // This is a structural branch hit, not a meaningful semantic case —
+        // This is a structural branch hit, not a meaningful semantic case;
         // we just confirm it doesn't panic and produces an error for duplicate/missing param.
-        // "web+stellar:pay?destination=G...&noequalssuffix" — 'noequalssuffix' has no '='.
+        // "web+stellar:pay?destination=G...&noequalssuffix": 'noequalssuffix' has no '='.
         let uri = "web+stellar:pay?\
             destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
             &noequalssuffix";
@@ -1463,7 +1278,7 @@ mod tests {
     // parse_query_params: invalid percent-encoding in key
     #[test]
     fn invalid_percent_encoding_in_key_fails() {
-        // Key contains %GG — non-hex digits after %, which is invalid percent-encoding.
+        // Key contains %GG: non-hex digits after %, which is invalid percent-encoding.
         let uri = "web+stellar:pay?%GGdestination=G";
         let err = parse_sep7_uri(uri).unwrap_err();
         assert!(
@@ -1512,7 +1327,7 @@ mod tests {
             .replace('+', "%2B")
             .replace('/', "%2F")
             .replace('=', "%3D");
-        // replace value has no ';' — must fail
+        // replace value has no ';', so it must fail
         let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace=sourceAccount%3AX");
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(
@@ -1530,7 +1345,7 @@ mod tests {
     // validate_callback: valid URL parse failure (url: prefix present but URL invalid)
     #[test]
     fn callback_url_not_parseable_fails() {
-        // "url:::invalid-url:::" — starts with url: but the URL part is invalid.
+        // "url:::invalid-url:::" starts with url: but the URL part is invalid.
         let uri = "web+stellar:pay?\
             destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
             &callback=url%3A%3A%3Ainvalid";
@@ -1648,7 +1463,7 @@ mod tests {
         // chain = "web+stellar:pay" with no `?` (no query string) is structurally valid.
         let chain_encoded = "web%2Bstellar%3Apay";
         let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&chain={chain_encoded}");
-        // Should succeed — chain with no query is allowed.
+        // Should succeed: chain with no query is allowed.
         let req = parse_sep7_uri(&uri).unwrap();
         assert!(matches!(req, Sep7Request::Tx(_)));
     }
@@ -1892,7 +1707,7 @@ mod tests {
         );
     }
 
-    // validate_origin_domain_syntax: numeric-only labels
+    // validate_origin_domain: numeric-only labels
     #[test]
     fn origin_domain_numeric_only_labels_rejected() {
         // "10.0" is not a valid IPv4 address but has only numeric labels.
@@ -1910,13 +1725,13 @@ mod tests {
     // strip_signature_param: ?signature= (first-param) form
     #[test]
     fn strip_signature_param_first_param_form() {
-        // signature= is the first/only param — uses the ?signature= form.
+        // signature= is the first/only param, so it uses the ?signature= form.
         let uri = "web+stellar:pay?signature=abc123";
         let stripped = strip_signature_param(uri);
         assert_eq!(stripped, "web+stellar:pay");
     }
 
-    // validate_g_strkey_raw: called via destination validation (invalid G-strkey)
+    // validate_payment_destination: an invalid G-strkey destination
     #[test]
     fn invalid_destination_g_strkey_fails() {
         let uri = "web+stellar:pay?destination=NOTVALIDGKEY";
@@ -1974,7 +1789,7 @@ mod tests {
     // percent_decode: truncated % at end of string (line 269)
     #[test]
     fn percent_encoding_truncated_at_end_of_key_fails() {
-        // Key ends with a bare `%` — truncated sequence triggers Err at line 269.
+        // Key ends with a bare `%`: truncated sequence triggers Err at line 269.
         let uri = "web+stellar:pay?destination%=G";
         let err = parse_sep7_uri(uri).unwrap_err();
         assert!(
@@ -1987,7 +1802,7 @@ mod tests {
     // percent_decode: lowercase hex digits in percent-encoding (line 286)
     #[test]
     fn percent_encoding_lowercase_hex_in_value_accepted() {
-        // %2f = '/' in lowercase hex — exercises the b'a'..=b'f' arm of hex_digit.
+        // %2f = '/' in lowercase hex; exercises the b'a'..=b'f' arm of hex_digit.
         // The destination uses a valid G-strkey; the percent-decoded value here is
         // in the msg field (letters are fine in msg values).
         // We URL-encode the letter 'a' as %61 (lowercase hex) in the msg value.
@@ -2051,8 +1866,10 @@ mod tests {
             Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
             TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
         };
+        // A 0xFB source key puts '+' and '/' into the standard base64, which
+        // only the standard-alphabet fallback of the xdr decode accepts.
         let tx = Transaction {
-            source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
+            source_account: MuxedAccount::Ed25519(Uint256([0xFB; 32])),
             fee: 100,
             seq_num: SequenceNumber(1),
             cond: Preconditions::None,
@@ -2065,6 +1882,7 @@ mod tests {
             signatures: vec![].try_into().unwrap(),
         });
         let xdr_b64 = env.to_xdr_base64(Limits::none()).unwrap();
+        assert!(xdr_b64.contains('+') && xdr_b64.contains('/'));
         let xdr_urlenc = xdr_b64
             .replace('+', "%2B")
             .replace('/', "%2F")
@@ -2080,6 +1898,7 @@ mod tests {
                     p.pubkey.as_deref(),
                     Some("GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO")
                 );
+                assert_eq!(p.xdr_canonical, xdr_b64);
             }
             Sep7Request::Pay(_) => panic!("expected Tx"),
         }
@@ -2161,7 +1980,7 @@ mod tests {
             signatures: VecM::default(),
         });
 
-        // ENCODE with Limits::none() — write-side; does not apply the depth
+        // ENCODE with Limits::none() (write side); does not apply the depth
         // bound. Writing 600 levels of nesting fits the default stack.
         let xdr_b64 = envelope
             .to_xdr_base64(Limits::none())
@@ -2183,18 +2002,66 @@ mod tests {
         );
     }
 
-    // federation address destination (contains '*') bypasses G-strkey check (line 376)
     #[test]
-    fn federation_address_destination_accepted() {
-        // A destination containing '*' is treated as a federation address and skips
-        // the G-strkey validation (the `if !destination.contains('*')` block is not entered).
-        let uri = "web+stellar:pay?destination=user*example.com";
-        let req = parse_sep7_uri(uri).unwrap();
-        match req {
-            Sep7Request::Pay(p) => {
-                assert_eq!(p.destination, "user*example.com");
-            }
-            Sep7Request::Tx(_) => panic!("expected Pay"),
+    fn federation_address_destination_is_checked() {
+        // Percent-encoded, as a link carries them.
+        for destination in [
+            "user*example.com",
+            "user%40mail.example*example.com",
+            "j%C3%B6rg*example.com",
+        ] {
+            let uri = format!("web+stellar:pay?destination={destination}");
+            assert!(parse_sep7_uri(&uri).is_ok(), "{destination}");
+        }
+        for destination in [
+            "*example.com",
+            "user*",
+            "user*other*example.com",
+            "user*localhost",
+            "user*10.0.0.7",
+            "user*Example.com",
+            "us%20er*example.com",
+            "us%C2%A0er*example.com",
+            "us%0Aer*example.com",
+            "us%E2%80%AEer*example.com",
+            "us%2Cer*example.com",
+            "us%3Cer*example.com",
+            "us%3Eer*example.com",
+        ] {
+            let uri = format!("web+stellar:pay?destination={destination}");
+            let err = parse_sep7_uri(&uri).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep7Error::InvalidParamValue {
+                        param: "destination",
+                        ..
+                    }
+                ),
+                "{destination}: {err:?}"
+            );
+        }
+    }
+
+    /// An issuer without a code, or with the code of the native asset,
+    /// contradicts itself.
+    #[test]
+    fn an_issuer_for_the_native_asset_is_refused() {
+        const ACCOUNT: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+        for asset in ["", "&asset_code=XLM", "&asset_code=xLm"] {
+            let native = format!("web+stellar:pay?destination={ACCOUNT}{asset}");
+            assert!(parse_sep7_uri(&native).is_ok(), "{asset:?}");
+            let err = parse_sep7_uri(&format!("{native}&asset_issuer={ACCOUNT}")).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep7Error::InvalidParamValue {
+                        param: "asset_issuer",
+                        ..
+                    }
+                ),
+                "{asset:?}: {err:?}"
+            );
         }
     }
 
@@ -2266,8 +2133,7 @@ mod tests {
                 matches!(
                     &issuer,
                     Sep7Error::InvalidParamValue { param: "asset_issuer", detail }
-                        if detail == "issuer requires AccountId; a muxed ID cannot be encoded; \
-                                      an issuer is a base account"
+                        if detail == stellar_agent_network::MUXED_ISSUER_REASON
                 ),
                 "{issuer:?}"
             );
@@ -2326,12 +2192,11 @@ mod tests {
         );
         let signature = base64::engine::general_purpose::STANDARD.encode(
             signer
-                .sign(&crate::verify::build_signature_payload(&unsigned))
+                .sign(&crate::verify::payload_for(&unsigned))
                 .to_bytes(),
         );
         let verify = |uri: &str| {
-            crate::verify::verify_against_toml_body(uri, "example.com", Some(&signature), &toml)
-                .unwrap()
+            crate::verify::verify_against_toml_body(uri, "example.com", &signature, &toml).unwrap()
         };
         assert_eq!(verify(&unsigned), crate::verify::SignatureStatus::Verified);
         let moved = format!(

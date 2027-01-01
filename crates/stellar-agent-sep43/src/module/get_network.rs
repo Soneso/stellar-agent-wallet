@@ -1,53 +1,21 @@
-//! SEP-43 `getNetwork` method dispatch.
-//!
-//! Returns the active network name and passphrase from the loaded profile.
-//!
-//! Reference: SEP-43 v1.2.1 `getNetwork`. Wallets-Kit canonical response shape:
-//! `{ network: string; networkPassphrase: string }`.
+//! The SEP-43 `getNetwork` method.
 
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::Profile;
 
-use crate::error::Sep43Error;
-
-/// Dispatches the SEP-43 `getNetwork` method.
+/// Returns `{ "network": "...", "networkPassphrase": "..." }` from the profile.
 ///
-/// Returns `{ "network": "...", "networkPassphrase": "..." }` from the
-/// active profile configuration. The `network` field is derived from the
-/// `chain_id` CAIP-2 identifier:
-///
-/// - `stellar:testnet` → `"TESTNET"`
-/// - `stellar:mainnet` → `"PUBLIC"`
-/// - other → the full CAIP-2 chain identifier unchanged
-///
-/// This derivation mirrors the Wallets-Kit convention used in
-/// Stellar-Wallets-Kit `freighter.module.ts`.
-///
-/// # Errors
-///
-/// This method does not return errors in the current implementation; the
-/// profile's `network_passphrase` and `chain_id` are validated at profile
-/// load time. The `Result` return type is retained for trait-compliance.
-///
-/// # Panics
-///
-/// Never panics.
-pub fn dispatch(profile: &Profile) -> Result<serde_json::Value, Sep43Error> {
+/// `network` is `TESTNET` or `PUBLIC`, the names that the Freighter wallet uses.
+pub fn dispatch(profile: &Profile) -> serde_json::Value {
     let passphrase = profile.network_passphrase.as_str();
     let network = chain_id_to_network_name(profile.chain_id);
-    Ok(serde_json::json!({
+    serde_json::json!({
         "network": network,
         "networkPassphrase": passphrase,
-    }))
+    })
 }
 
-/// Converts a [`Caip2`] chain identifier to a human-readable network name.
-///
-/// - [`Caip2::Testnet`] → `"TESTNET"`
-/// - [`Caip2::Mainnet`] → `"PUBLIC"`
-///
-/// [`Caip2`] is `#[non_exhaustive]`; any future variant falls back to its CAIP-2
-/// identifier string until a canonical network name is added here.
+/// Returns the network name of `chain_id`, or its CAIP-2 id when it has no name here.
 fn chain_id_to_network_name(chain_id: Caip2) -> &'static str {
     match chain_id {
         Caip2::Testnet => "TESTNET",
@@ -77,7 +45,7 @@ mod tests {
         use stellar_agent_core::profile::schema::Profile;
 
         let profile = Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct").build();
-        let result = dispatch(&profile).unwrap();
+        let result = dispatch(&profile);
         assert_eq!(result["network"], "TESTNET");
         let passphrase = result["networkPassphrase"].as_str().unwrap();
         assert!(
@@ -102,7 +70,7 @@ mod tests {
             "nonce-acct",
         )
         .build();
-        let result = dispatch(&profile).unwrap();
+        let result = dispatch(&profile);
         assert_eq!(result["network"], "PUBLIC");
         let passphrase = result["networkPassphrase"].as_str().unwrap();
         assert!(

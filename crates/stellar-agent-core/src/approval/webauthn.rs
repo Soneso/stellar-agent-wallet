@@ -1,34 +1,11 @@
-//! The WebAuthn assertion primitives every verifier in the workspace shares.
+//! The WebAuthn assertion check that all verifiers of the workspace share.
 //!
-//! [`pre_verify_assertion`] checks the byte-level steps of a WebAuthn
-//! authentication assertion: the `clientDataJSON` type and challenge, the
-//! relying-party ID hash, the user-presence (UP) and user-verification (UV)
-//! flags, the backup-eligibility and backup-state (BE/BS) pair, and the
-//! ES256 signature over `authenticator_data || SHA-256(client_data_json)`.
-//! The protected consent verifier in [`super::presence`] and the smart-account
-//! signing path both call it, so one implementation enforces these steps.
+//! [`pre_verify_assertion`] checks one assertion. [`normalize_der_to_compact_low_s`]
+//! turns the DER signature of a browser into the form that the check consumes.
 //!
-//! The steps are origin-neutral: the smart-account signing path binds its
-//! challenge to an on-chain authorization digest, and the on-chain verifier
-//! does not see an origin. A caller that binds an origin, such as the mainnet
-//! consent verifier, checks it before calling this primitive.
-//!
-//! [`normalize_der_to_compact_low_s`] turns the DER signature a browser
-//! returns into the 64-byte compact low-S form the primitive consumes.
-//!
-//! # Steps
-//!
-//! | Step | Check |
-//! |------|-------|
-//! | 1 | `clientDataJSON.type == "webauthn.get"` |
-//! | 2 | `clientDataJSON.challenge == base64url(challenge)` |
-//! | 3 | `authenticator_data[0..32] == rp_id_hash` |
-//! | 4 | UP (`flags & 0x01`) set |
-//! | 5 | UV (`flags & 0x04`) set, unconditionally |
-//! | 6 | not BE=0 with BS=1 |
-//! | 7 | ES256 over `authenticator_data \|\| SHA-256(client_data_json)` |
-//!
-//! Error values name the failed step and carry no input bytes.
+//! The callers are the protected consent verifier in [`super::presence`], the
+//! smart-account signing path, the remote approval verifier and the WebAuthn
+//! bridge.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,11 +13,10 @@ use p256::ecdsa::Signature;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-/// The step of a WebAuthn assertion that failed.
+/// The step of an assertion check that failed. It carries no input bytes.
 ///
-/// The `Display` form is the stable sub-code each verifier maps to its own
-/// error contract. The set is closed, so every wrapper maps each reason
-/// exhaustively.
+/// The `Display` form is a stable code. The enum is exhaustive, so a caller that
+/// matches each reason does not compile until it handles a new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebAuthnAssertionError {
     /// `clientDataJSON.type` is not `webauthn.get`.
@@ -58,7 +34,7 @@ pub enum WebAuthnAssertionError {
     UvUnset,
     /// The credential is marked backed up but not backup-eligible.
     BeBsInvalid,
-    /// The signature does not verify, or the public key is not a P-256 point.
+    /// The signature is high-S or does not verify, or the public key is not a P-256 point.
     SignatureInvalid,
     /// `clientDataJSON` is not a JSON object with string `type` and
     /// `challenge` members.
@@ -83,6 +59,17 @@ impl std::fmt::Display for WebAuthnAssertionError {
 
 impl std::error::Error for WebAuthnAssertionError {}
 
+/// The length of the SHA-256 relying-party ID hash that starts `authenticatorData`.
+pub const RP_ID_HASH_BYTES: usize = 32;
+/// The offset of the flags byte in `authenticatorData`.
+pub const FLAGS_OFFSET: usize = RP_ID_HASH_BYTES;
+pub(super) const SIGN_COUNT_BYTES: usize = 4;
+/// The position of the big-endian signature counter in `authenticatorData`.
+pub const SIGN_COUNT_RANGE: std::ops::Range<usize> =
+    (FLAGS_OFFSET + 1)..(FLAGS_OFFSET + 1 + SIGN_COUNT_BYTES);
+/// The shortest `authenticatorData`: the RP-ID hash, the flags and the counter.
+pub const AUTH_DATA_MIN_BYTES: usize = RP_ID_HASH_BYTES + 1 + SIGN_COUNT_BYTES;
+
 /// The user-presence flag of the authenticator data.
 pub const FLAG_UP: u8 = 0x01;
 /// The user-verification flag of the authenticator data.
@@ -96,10 +83,11 @@ pub const FLAG_AT: u8 = 0x40;
 /// The extension-data flag of the authenticator data.
 pub const FLAG_ED: u8 = 0x80;
 
-/// The origin security members of bounded `clientDataJSON` supplied by a
-/// caller. Duplicate members refuse; unknown members are ignored.
+/// The members of `clientDataJSON` that say where a ceremony ran.
+///
+/// The caller bounds the JSON before it decodes it. A duplicate member is refused.
 #[derive(Deserialize)]
-pub(super) struct ClientDataOrigin {
+pub struct ClientDataOrigin {
     origin: String,
     #[serde(rename = "crossOrigin", default, deserialize_with = "present")]
     cross_origin: Option<bool>,
@@ -108,15 +96,21 @@ pub(super) struct ClientDataOrigin {
 }
 
 impl ClientDataOrigin {
-    /// Requires the exact origin, no cross-origin ceremony and no top origin.
-    pub(super) fn matches(&self, expected_origin: &str) -> bool {
+    /// Returns whether the ceremony ran on exactly this origin, outside any
+    /// cross-origin frame.
+    ///
+    /// `crossOrigin` must be absent or `false`, and `topOrigin` must be absent. An
+    /// embedded page could otherwise obtain an assertion for a site the operator does
+    /// not see.
+    #[must_use]
+    pub fn matches(&self, expected_origin: &str) -> bool {
         self.origin == expected_origin
             && self.cross_origin != Some(true)
             && self.top_origin.is_none()
     }
 }
 
-/// Keeps explicit `null` distinct from an absent member.
+/// Reads an explicit `null` as present, so that `topOrigin: null` is refused.
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -125,27 +119,33 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// Verifies a WebAuthn assertion with the workspace's ES256 verifier.
+/// Verifies one WebAuthn assertion with ES256.
 ///
-/// Runs the steps the module documents, in order, and returns the first
-/// failure. `pubkey_uncompressed` is the SEC1 uncompressed P-256 point
-/// `0x04 || x || y`; `signature_compact` is `r || s`, each 32 bytes big
-/// endian; `rp_id_hash` is SHA-256 of the relying-party ID the caller
-/// expects.
+/// | Step | Check |
+/// |------|-------|
+/// | 1 | `clientDataJSON.type` is `webauthn.get` |
+/// | 2 | `clientDataJSON.challenge` is the base64url form of `challenge` |
+/// | 3 | `authenticator_data` starts with `rp_id_hash` |
+/// | 4 | the user was present |
+/// | 5 | the user was verified, whatever the page requested |
+/// | 6 | no backup state without backup eligibility |
+/// | 7 | low-S ES256 signature over `authenticator_data \|\| SHA-256(client_data_json)` |
+///
+/// `pubkey_uncompressed` is the SEC1 point `0x04 || x || y`. `signature_compact` is
+/// `r || s`, each 32 bytes big endian.
+///
+/// `rp_id_hash` is the SHA-256 of the relying-party ID that the caller expects. The
+/// caller must take that ID from its own configuration or policy, never from the
+/// assertion.
+///
+/// The origin is not checked, because the smart-account path binds its challenge to
+/// an on-chain digest and the on-chain verifier sees no origin. A caller that binds
+/// an origin must check it, for example with [`ClientDataOrigin`]. A caller that
+/// looks for cloned authenticators must also check the counter.
 ///
 /// # Errors
 ///
 /// The [`WebAuthnAssertionError`] of the first step that fails.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::webauthn::{WebAuthnAssertionError, pre_verify_assertion};
-///
-/// let error = pre_verify_assertion(&[0; 32], &[4; 65], &[0; 37], b"{}", &[1; 64], &[0; 32])
-///     .unwrap_err();
-/// assert_eq!(error, WebAuthnAssertionError::MalformedClientDataJson);
-/// ```
 pub fn pre_verify_assertion(
     challenge: &[u8; 32],
     pubkey_uncompressed: &[u8; 65],
@@ -153,40 +153,6 @@ pub fn pre_verify_assertion(
     client_data_json: &[u8],
     signature_compact: &[u8; 64],
     rp_id_hash: &[u8; 32],
-) -> Result<(), WebAuthnAssertionError> {
-    pre_verify_assertion_with(
-        challenge,
-        pubkey_uncompressed,
-        authenticator_data,
-        client_data_json,
-        signature_compact,
-        rp_id_hash,
-        verify_es256,
-    )
-}
-
-/// [`pre_verify_assertion`] with the ES256 check of step 7 supplied by the
-/// caller.
-///
-/// `verify_signature` receives the public key, the signed data
-/// `authenticator_data || SHA-256(client_data_json)` (unhashed; the verifier
-/// applies SHA-256), and the compact signature, and returns whether the
-/// signature verifies. Steps 1 to 6 run here before it is called, so every
-/// caller enforces them identically.
-///
-/// # Errors
-///
-/// The [`WebAuthnAssertionError`] of the first step that fails, and
-/// [`WebAuthnAssertionError::SignatureInvalid`] when `verify_signature`
-/// returns `false`.
-pub fn pre_verify_assertion_with(
-    challenge: &[u8; 32],
-    pubkey_uncompressed: &[u8; 65],
-    authenticator_data: &[u8],
-    client_data_json: &[u8],
-    signature_compact: &[u8; 64],
-    rp_id_hash: &[u8; 32],
-    verify_signature: impl FnOnce(&[u8; 65], &[u8], &[u8; 64]) -> bool,
 ) -> Result<(), WebAuthnAssertionError> {
     let client_data: ClientDataFields = serde_json::from_slice(client_data_json)
         .map_err(|_| WebAuthnAssertionError::MalformedClientDataJson)?;
@@ -196,13 +162,13 @@ pub fn pre_verify_assertion_with(
     if client_data.challenge != URL_SAFE_NO_PAD.encode(challenge) {
         return Err(WebAuthnAssertionError::ChallengeMismatch);
     }
-    if authenticator_data.len() < 37 {
+    if authenticator_data.len() < AUTH_DATA_MIN_BYTES {
         return Err(WebAuthnAssertionError::AuthDataTooShort);
     }
-    if &authenticator_data[..32] != rp_id_hash {
+    if &authenticator_data[..RP_ID_HASH_BYTES] != rp_id_hash {
         return Err(WebAuthnAssertionError::WrongRpId);
     }
-    let flags = authenticator_data[32];
+    let flags = authenticator_data[FLAGS_OFFSET];
     if flags & FLAG_UP == 0 {
         return Err(WebAuthnAssertionError::UpUnset);
     }
@@ -215,15 +181,13 @@ pub fn pre_verify_assertion_with(
     let mut signed = Vec::with_capacity(authenticator_data.len() + 32);
     signed.extend_from_slice(authenticator_data);
     signed.extend_from_slice(&Sha256::digest(client_data_json));
-    if verify_signature(pubkey_uncompressed, &signed, signature_compact) {
+    if verify_es256(pubkey_uncompressed, &signed, signature_compact) {
         Ok(())
     } else {
         Err(WebAuthnAssertionError::SignatureInvalid)
     }
 }
 
-/// The `type` and `challenge` members of `clientDataJSON`; other members are
-/// ignored by this primitive.
 #[derive(serde::Deserialize)]
 struct ClientDataFields {
     #[serde(rename = "type")]
@@ -231,29 +195,31 @@ struct ClientDataFields {
     challenge: String,
 }
 
-/// ES256 over `signed` with the P-256 key `pubkey`: SHA-256 of `signed`,
-/// then ECDSA verification of the compact `signature`.
 fn verify_es256(pubkey: &[u8; 65], signed: &[u8], signature: &[u8; 64]) -> bool {
     use p256::ecdsa::signature::Verifier as _;
-    let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(pubkey) else {
+    let Ok(signature) = Signature::from_slice(signature) else {
         return false;
     };
-    let Ok(signature) = Signature::from_slice(signature) else {
+    // The Soroban host refuses a high-S secp256r1 signature, so an assertion that
+    // passes here must not fail on chain for that reason.
+    if signature.normalize_s().is_some() {
+        return false;
+    }
+    let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(pubkey) else {
         return false;
     };
     key.verify(signed, &signature).is_ok()
 }
 
-/// A 64-byte compact ECDSA P-256 signature, `r || s` big endian, with `s` in
-/// the lower half of the group order.
+/// A compact low-S ECDSA P-256 signature.
 ///
-/// Only [`normalize_der_to_compact_low_s`] produces one, so holding one means
-/// the low-S form holds. `Debug` shows the length only.
+/// Only [`normalize_der_to_compact_low_s`] produces one, so the low-S form holds
+/// for each value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NormalisedSignature([u8; 64]);
 
 impl NormalisedSignature {
-    /// The compact bytes: `r` in 0..32, `s` in 32..64.
+    /// Returns the 64 bytes `r || s`, each half big endian.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 64] {
         &self.0
@@ -291,19 +257,16 @@ impl std::fmt::Display for WebAuthnSignatureError {
 
 impl std::error::Error for WebAuthnSignatureError {}
 
-/// Parses a strict DER ECDSA P-256 signature and returns its compact low-S
-/// form, with `true` when `s` was in the upper half and was replaced by
-/// `n - s`.
+/// Turns a strict DER ECDSA P-256 signature into its compact low-S form.
 ///
-/// The DER decoder refuses a wrong outer tag, components other than two
-/// INTEGERs, trailing bytes, nonminimal lengths, negative integers, and an
-/// integer wider than the P-256 field. Low-S selects one representative of
-/// the `(r, s)` and `(r, n - s)` pair; it does not make a signature unique
-/// per message.
+/// The second value is `true` when `s` was in the upper half and was replaced by
+/// `n - s`. Low-S selects one of the two signatures that both verify. It does not
+/// make a signature unique per message.
 ///
 /// # Errors
 ///
-/// [`WebAuthnSignatureError::Invalid`] for any input the decoder refuses.
+/// [`WebAuthnSignatureError::Invalid`] for an input that is not the strict DER
+/// encoding of two P-256 scalars.
 pub fn normalize_der_to_compact_low_s(
     der_signature: &[u8],
 ) -> Result<(NormalisedSignature, bool), WebAuthnSignatureError> {
@@ -348,8 +311,8 @@ mod tests {
     const RP_ID_HASH: [u8; 32] = [0u8; 32];
 
     fn make_auth_data(flags: u8) -> Vec<u8> {
-        let mut data = vec![0u8; 37];
-        data[32] = flags;
+        let mut data = vec![0u8; AUTH_DATA_MIN_BYTES];
+        data[FLAGS_OFFSET] = flags;
         data
     }
 
@@ -492,8 +455,69 @@ mod tests {
         );
     }
 
-    /// A signature over other authenticator data fails, and a public key that
-    /// is not a curve point fails the same step.
+    #[test]
+    fn pre_verify_rejects_another_signers_key() {
+        use p256::ecdsa::SigningKey;
+
+        let client_data = valid_client_data("webauthn.get");
+        let auth_data = make_auth_data(AUTH_DATA_FLAGS);
+        let (_, sig) = sign_fixture(&auth_data, &client_data);
+        let other_key = SigningKey::from_slice(&[91; 32]).unwrap();
+        let pubkey: [u8; 65] = other_key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            pre_verify_assertion(
+                &CHALLENGE,
+                &pubkey,
+                &auth_data,
+                &client_data,
+                &sig,
+                &RP_ID_HASH
+            ),
+            Err(WebAuthnAssertionError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn pre_verify_rejects_high_s_twin() {
+        let client_data = valid_client_data("webauthn.get");
+        let auth_data = make_auth_data(AUTH_DATA_FLAGS);
+        let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
+        assert_eq!(
+            pre_verify_assertion(
+                &CHALLENGE,
+                &pubkey,
+                &auth_data,
+                &client_data,
+                &sig,
+                &RP_ID_HASH
+            ),
+            Ok(())
+        );
+        let low = Signature::from_slice(&sig).unwrap();
+        let (r, s) = low.split_scalars();
+        let high = Signature::from_scalars(r, -*s).unwrap();
+        assert_eq!(high.normalize_s(), Some(low));
+        assert_eq!(
+            pre_verify_assertion(
+                &CHALLENGE,
+                &pubkey,
+                &auth_data,
+                &client_data,
+                &high.to_bytes().into(),
+                &RP_ID_HASH,
+            ),
+            Err(WebAuthnAssertionError::SignatureInvalid)
+        );
+    }
+
+    /// A signature over other authenticator data or other `clientDataJSON`
+    /// bytes fails, and a public key that is not a curve point fails the same
+    /// step.
     #[test]
     fn pre_verify_binds_the_signed_bytes_and_the_key() {
         let client_data = valid_client_data("webauthn.get");
@@ -510,7 +534,23 @@ mod tests {
             ),
             Err(WebAuthnAssertionError::SignatureInvalid)
         );
-        let (_, sig) = sign_fixture(&auth_data, &client_data);
+        let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
+        let other_origin = String::from_utf8(client_data.clone())
+            .unwrap()
+            .replace("https://example.com", "https://other.example")
+            .into_bytes();
+        assert_ne!(other_origin, client_data);
+        assert_eq!(
+            pre_verify_assertion(
+                &CHALLENGE,
+                &pubkey,
+                &auth_data,
+                &other_origin,
+                &sig,
+                &RP_ID_HASH
+            ),
+            Err(WebAuthnAssertionError::SignatureInvalid)
+        );
         let mut off_curve = [0u8; 65];
         off_curve[0] = 4;
         off_curve[64] = 1;
@@ -545,32 +585,6 @@ mod tests {
             verify_with(&CHALLENGE, &auth_data, &client_data, &RP_ID_HASH, None),
             Err(WebAuthnAssertionError::MalformedClientDataJson)
         );
-    }
-
-    /// The caller-supplied ES256 check receives the key, the unhashed signed
-    /// data and the signature, and its answer decides step 7.
-    #[test]
-    fn supplied_signature_check_receives_the_signed_data() {
-        let client_data = valid_client_data("webauthn.get");
-        let auth_data = make_auth_data(AUTH_DATA_FLAGS);
-        let (pubkey, sig) = sign_fixture(&auth_data, &client_data);
-        let mut expected = auth_data.clone();
-        expected.extend_from_slice(&Sha256::digest(&client_data));
-        let result = pre_verify_assertion_with(
-            &CHALLENGE,
-            &pubkey,
-            &auth_data,
-            &client_data,
-            &sig,
-            &RP_ID_HASH,
-            |key, signed, signature| {
-                assert_eq!(key, &pubkey);
-                assert_eq!(signed, expected.as_slice());
-                assert_eq!(signature, &sig);
-                false
-            },
-        );
-        assert_eq!(result, Err(WebAuthnAssertionError::SignatureInvalid));
     }
 
     #[test]

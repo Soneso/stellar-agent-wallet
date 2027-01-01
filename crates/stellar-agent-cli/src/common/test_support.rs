@@ -1,4 +1,4 @@
-//! Output capture and filesystem snapshots for CLI tests.
+//! Output capture, audit writers, and filesystem snapshots for CLI tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
@@ -10,6 +10,27 @@ pub(crate) fn assert_listeners_stopped(tasks: &[tokio::task::AbortHandle], expec
     }
 }
 
+/// Holds the persisted profile's log as another process would. Enrollment
+/// can leave a writer in the registry that the command would otherwise reuse.
+pub(crate) fn hold_writer(
+    profile: &stellar_agent_core::profile::schema::Profile,
+    name: &str,
+) -> stellar_agent_core::audit_log::AuditWriter {
+    stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+    stellar_agent_network::audit_acquisition::open_unregistered(
+        profile,
+        name,
+        stellar_agent_core::profile::loader::ProfileOrigin::Persisted,
+    )
+    .expect("hold the audit writer")
+}
+
+/// Removes the closing brace and newline of the last audit entry.
+pub(crate) fn cut_last_audit_row(path: &std::path::Path) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 2).unwrap();
+}
+
 /// Snapshot entry recorded by [`tree`].
 ///
 /// Lock files (`*.lock`) are recorded by metadata length without reading their
@@ -18,6 +39,7 @@ pub(crate) fn assert_listeners_stopped(tasks: &[tokio::task::AbortHandle], expec
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TreeEntry {
     Directory,
+    Link(std::path::PathBuf),
     File(Vec<u8>),
     Lock { len: u64 },
 }
@@ -37,10 +59,14 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
     ) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let value = if path.is_file() {
+            let metadata = path.symlink_metadata().unwrap();
+            let link = stellar_agent_core::profile::schema::is_link(&metadata);
+            let value = if link {
+                TreeEntry::Link(std::fs::read_link(&path).unwrap())
+            } else if metadata.is_file() {
                 if is_lock_file(&path) {
                     TreeEntry::Lock {
-                        len: std::fs::metadata(&path).unwrap().len(),
+                        len: metadata.len(),
                     }
                 } else {
                     TreeEntry::File(std::fs::read(&path).unwrap())
@@ -49,7 +75,7 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
                 TreeEntry::Directory
             };
             out.push((path.strip_prefix(root).unwrap().to_owned(), value));
-            if path.is_dir() {
+            if !link && metadata.is_dir() {
                 walk(root, &path, out);
             }
         }
@@ -60,12 +86,24 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
     result
 }
 
+/// Puts a directory at the place of the lock file of the profile `name` in
+/// `profiles`. The checks before the first write pass, and every write of the
+/// profile file fails.
+pub(crate) fn obstruct_profile_write(profiles: &std::path::Path, name: &str) {
+    let lock = stellar_agent_core::profile::loader::profile_lock_path(profiles, name);
+    // An earlier save leaves its lock file.
+    if lock.is_file() {
+        std::fs::remove_file(&lock).unwrap();
+    }
+    std::fs::create_dir_all(lock).unwrap();
+}
+
 /// Captures the real output streams of one unit-test process.
 pub(crate) fn capture(name: &str) -> Option<(String, String)> {
     capture_with_env(name, &[])
 }
 
-pub(super) const CHILD: &str = "CLI_TEST_CAPTURE_CHILD";
+pub(crate) const CHILD: &str = "CLI_TEST_CAPTURE_CHILD";
 
 /// The child test process that runs only `name`, with `env` overlaid.
 pub(crate) fn child_command(name: &str, env: &[(&str, &str)]) -> std::process::Command {
@@ -79,6 +117,21 @@ pub(crate) fn child_command(name: &str, env: &[(&str, &str)]) -> std::process::C
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
     command
+}
+
+/// Requires that the test `name` passes in a child whose stderr is a pipe
+/// without a reader. Returns `false` in that child, which runs the test body.
+pub(crate) fn passes_with_broken_stderr(name: &str) -> bool {
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = child_command(name, &[]).stderr(writer).output().unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    true
 }
 
 /// Restores an environment variable when a serial test leaves its scope.
@@ -126,6 +179,31 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Stores the profile `name` with the endpoint `https://{name}.example/` and
+/// keyring entries of its own, so several mainnet profiles load side by side.
+pub(crate) fn save_profile(
+    home: &std::path::Path,
+    name: &str,
+    mainnet: bool,
+    protected: bool,
+) -> stellar_agent_core::profile::schema::Profile {
+    use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+    let url = format!("https://{name}.example/");
+    let signer = format!("stellar-agent-signer-{name}");
+    let nonce = format!("stellar-agent-nonce-{name}");
+    let mut builder = if mainnet {
+        Profile::builder_mainnet_named(name, &url, &signer, "default", &nonce, "default")
+    } else {
+        Profile::builder_testnet_named(name, &signer, "default", &nonce, "default").rpc_url(&url)
+    };
+    if protected {
+        builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+    }
+    let profile = builder.with_noop_engine().build();
+    loader::save_to_dir(name, &profile, &home.join("profiles")).unwrap();
+    profile
+}
+
 #[test]
 #[serial_test::serial]
 fn environment_guard_restores_previous_value() {
@@ -155,9 +233,99 @@ pub(crate) fn capture_with_env(name: &str, env: &[(&str, &str)]) -> Option<(Stri
     Some((stdout, stderr))
 }
 
+/// The doubles of the tests that watch the locks while a key loads.
+#[allow(
+    dead_code,
+    reason = "the tests that use it need the mainnet-write or the test-helpers feature"
+)]
+pub(crate) mod key_wait {
+    /// Runs an action at one read of a profile's key, which stands for the time a
+    /// keyring asks the owner for a password.
+    pub(crate) struct KeyWait {
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _store: stellar_agent_test_support::keyring_mock::DefaultStoreGuard,
+    }
+
+    impl KeyWait {
+        /// Hooks the reads of `key` in the installed keyring store. `action` runs
+        /// at the first read after the returned arming closure runs, and once only.
+        pub(crate) fn install(
+            key: &stellar_agent_core::profile::schema::KeyringEntryRef,
+            action: impl Fn() + Send + Sync + 'static,
+        ) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let armed = std::sync::Arc::new(AtomicBool::new(false));
+            let fired = std::sync::Arc::new(AtomicBool::new(false));
+            let (hook_armed, hook_fired) = (armed.clone(), fired.clone());
+            let hook = stellar_agent_test_support::keyring_mock::ReadHook::new(
+                &key.service,
+                &key.account,
+                std::sync::Arc::new(move || {
+                    if hook_armed.swap(false, Ordering::SeqCst) {
+                        action();
+                        hook_fired.store(true, Ordering::SeqCst);
+                    }
+                }),
+            );
+            let store = stellar_agent_test_support::keyring_mock::hook_reads(vec![hook]).unwrap();
+            Self {
+                armed,
+                fired,
+                _store: store,
+            }
+        }
+
+        /// The closure that arms the action for the next read.
+        pub(crate) fn arm(&self) -> impl Fn() + 'static {
+            let armed = self.armed.clone();
+            move || armed.store(true, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Whether the action ran to its end.
+        pub(crate) fn fired(&self) -> bool {
+            self.fired.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Asserts that no command holds the policy guard or the approval store at
+    /// `store_path`: another process can take both.
+    pub(crate) fn assert_locks_free(
+        name: &str,
+        profile: &stellar_agent_core::profile::schema::Profile,
+        store_path: &std::path::Path,
+    ) {
+        drop(
+            stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                &stellar_agent_core::profile::schema::default_policy_window_state_path_for(name),
+                &profile.policy_window_state_key_id,
+            )
+            .expect("the policy guard is free"),
+        );
+        assert_store_free(store_path);
+    }
+
+    /// Asserts that another process can take the approval store at `store_path`.
+    pub(crate) fn assert_store_free(store_path: &std::path::Path) {
+        drop(
+            stellar_agent_core::approval::PendingApprovalStore::open(store_path.to_owned())
+                .expect("the approval store is free"),
+        );
+    }
+
+    /// Shortens the lifetime of the stored entry `nonce` by one millisecond, so its
+    /// terms are no longer the shown ones and the entry stays live.
+    pub(crate) fn change_entry(store_path: &std::path::Path, nonce: &str) {
+        stellar_agent_core::approval::fixtures::edit_inbox_row(store_path, nonce, |row| {
+            let expires = row["expires_at_unix_ms"].as_integer().unwrap();
+            row["expires_at_unix_ms"] = (expires - 1).into();
+        });
+    }
+}
+
 /// A child process that is killed and reaped when the guard drops, so a
 /// panic on any path leaves no child running.
-struct ChildGuard(std::process::Child);
+pub(crate) struct ChildGuard(pub(crate) std::process::Child);
 
 impl ChildGuard {
     /// Kills and reaps the child; a child that already exits is reaped only.

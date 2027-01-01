@@ -31,6 +31,10 @@ use acceptance::{
         self, ConsentSurface, ConsentTarget, ContentionHolder, QueuedRecovery, RunningInboxChild,
         RunningOneShotChild,
     },
+    payment_proof::{
+        ExpectedPayment, ProvenPayment, funded_accounts, parked_payment, prove_payment,
+        read_accounts, settled_payment,
+    },
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{Environment, RealFactory, Refusal},
 };
@@ -66,20 +70,24 @@ use stellar_agent_approval_remote::{
 };
 use stellar_agent_approval_ui::{
     DecisionContext, PageIdentity,
-    operator_enroll::{OperatorEnrollAwaitError, start_mainnet_approval_enroll},
+    operator_enroll::{OperatorEnrollAwaitError, start_presence_approval_enroll},
 };
 use stellar_agent_core::{
     approval::{
-        ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
-        presence::MAINNET_APPROVAL_RP_ID,
+        APPROVED_MESSAGE, ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
+        presence::PRESENCE_RP_ID, subject::SubjectKind,
     },
-    mainnet::verified_policy::VerifiedPolicy,
     profile::{Profile, loader, owner_key::OwnerKeyContext, schema::ProviderRole},
+    protected::verified_policy::VerifiedPolicy,
 };
 use stellar_agent_network::{
     StellarRpcClient,
+    friendbot::default_friendbot_url,
     keyring::live::{LivePlatformKeyring, init_platform_keyring_store_live},
+    policy_state::{FloorSource, PersistedWindowStore},
+    rpc_endpoint::profile_rpc_client,
 };
+use stellar_agent_test_support::testnet_helpers::friendbot_fund;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,6 +99,10 @@ const FOREIGN_RP_HOST: &str = "foreign.example.invalid";
 const DEMO_DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 const DEMO_AMOUNT_STROOPS: i64 = 10_000_000;
 const DEMO_TTL_MS: u64 = 600_000;
+/// What the consent page shows for a canceled ceremony: the authenticator
+/// declined user verification, or the operator canceled. A browser without
+/// WebAuthn gets a different refusal.
+const CEREMONY_CANCELED: &str = "The approval on this page is canceled. An approval that you gave on another page still counts.";
 
 /// Counts every WebAuthn assertion request and POST before any click runs.
 const DRIVER_COUNTER: &str = r"(() => {
@@ -579,8 +591,11 @@ impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableControl 
     fn precheck(
         &self,
         _: &stellar_agent_core::approval::PendingApproval,
-    ) -> Result<(), stellar_agent_core::WalletError> {
-        Ok(())
+    ) -> Result<
+        Option<stellar_agent_core::audit_log::EvidenceReservation>,
+        stellar_agent_core::WalletError,
+    > {
+        Ok(None)
     }
     fn publishes(&self, _: stellar_agent_core::approval::witness::ApprovedKind) -> bool {
         false
@@ -683,7 +698,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
     ) -> Pin<Box<dyn Future<Output = Result<EnrolledCredential, Refusal>> + 'a>> {
         Box::pin(async move {
             self.ensure_local_browser().await?;
-            let mut enrollment = start_mainnet_approval_enroll(
+            let mut enrollment = start_presence_approval_enroll(
                 profile_name.to_owned(),
                 Some("local-control".to_owned()),
                 PageIdentity::neutral(),
@@ -706,10 +721,10 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 }
                 click_selector(page, "#enroll-btn").await?;
                 let staged = enrollment
-                    .await_completion(STEP_TIMEOUT)
+                    .await_completion_until(Instant::now() + STEP_TIMEOUT)
                     .await
                     .map_err(|_| refused("local_enrollment", "registration_failed"))?;
-                wait_text_contains(page, "status", "Awaiting confirmation").await?;
+                wait_text_contains(page, "status", "Type the code").await?;
                 let shown = eval_string(
                     page,
                     "document.getElementById('confirmation-code')?.textContent || ''",
@@ -718,7 +733,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 staged
                     .confirm(&shown, Instant::now())
                     .map_err(|_| refused("local_enrollment", "confirm_failed"))?
-                    .into_mainnet_policy_credential()
+                    .into_presence_policy_credential()
                     .map_err(|_| refused("local_enrollment", "export_failed"))
             }
             .await;
@@ -726,18 +741,12 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("local_enrollment", "shutdown_failed"));
-            let credential = match (result, shutdown) {
-                (Ok(credential), Ok(())) => credential,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let credential = acceptance::platform::finish_cleanup(result, shutdown)?;
             Ok(EnrolledCredential {
                 credential,
                 mode: EnrollmentMode::LocalControl,
                 origin,
-                rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+                rp_id: PRESENCE_RP_ID.to_owned(),
                 entry_surface: ENROLLMENT_SURFACE,
                 authenticator_mode: AUTHENTICATOR_MODE,
             })
@@ -808,7 +817,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .await_completion_until(Instant::now() + STEP_TIMEOUT)
                     .await
                     .map_err(|_| refused("signed_enrollment", "registration_failed"))?;
-                wait_text_contains(page, "status", "Awaiting confirmation").await?;
+                wait_text_contains(page, "status", "Type the code").await?;
                 let shown = eval_string(
                     page,
                     "document.getElementById('confirmation-code')?.textContent || ''",
@@ -817,7 +826,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 staged
                     .confirm(&shown, Instant::now())
                     .map_err(|_| refused("signed_enrollment", "confirm_failed"))?
-                    .into_mainnet_policy_credential()
+                    .into_presence_policy_credential()
                     .map_err(|_| refused("signed_enrollment", "export_failed"))
             }
             .await;
@@ -825,13 +834,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("signed_enrollment", "shutdown_failed"));
-            let credential = match (result, shutdown) {
-                (Ok(credential), Ok(())) => credential,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let credential = acceptance::platform::finish_cleanup(result, shutdown)?;
             Ok(EnrolledCredential {
                 credential,
                 mode: EnrollmentMode::SignedRemote,
@@ -929,13 +932,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("enrollment_failures", "exhaust_shutdown_failed"));
-            let exhausted_code_attempts_refused = match (exhaust_res, exhaust_shutdown) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let exhausted_code_attempts_refused =
+                acceptance::platform::finish_cleanup(exhaust_res, exhaust_shutdown)?;
 
             // 2b. Expired bootstrap code returns exact HTTP 410 {"error":"code_expired"} and times out.
             let expired_captured = Arc::new(StdMutex::new(None::<String>));
@@ -995,13 +993,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .shutdown()
                 .await
                 .map_err(|_| refused("enrollment_failures", "expired_shutdown_failed"));
-            let expired_bootstrap_refused = match (expired_res, expired_shutdown) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let expired_bootstrap_refused =
+                acceptance::platform::finish_cleanup(expired_res, expired_shutdown)?;
 
             // 3. Reused bootstrap code, authenticated single-field-mutated registration payloads,
             //    and wrong confirmation code.
@@ -1150,13 +1143,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     bad_registration_missing_uv_refused,
                 ],
                 wrong_confirmation_refused,
-            ) = match (confirm_res, confirm_shutdown) {
-                (Ok(values), Ok(())) => values,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            ) = acceptance::platform::finish_cleanup(confirm_res, confirm_shutdown)?;
 
             let policy_after =
                 std::fs::read(&policy_path).map_err(|_| refused("policy", "read_failed"))?;
@@ -1252,13 +1239,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .await
                 .map_err(|_| refused("trust", "positive_control_shutdown_failed"));
             let (positive_trusted_loaded, independent_backend_port_preserved) =
-                match (positive_res, controlled_shutdown) {
-                    (Ok(values), Ok(())) => values,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                acceptance::platform::finish_cleanup(positive_res, controlled_shutdown)?;
 
             // 3. Untrusted chain with matching wallet pin refuses browser TLS validation.
             let untrusted_leaf = signed_origin_test_leaf(route.origin.rp_id());
@@ -1459,13 +1440,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .shutdown()
                     .await
                     .map_err(|_| refused("isolated_controls", "foreign_server_shutdown_failed"));
-                let foreign_rp_security_error = match (foreign_rp_res, foreign_shutdown) {
-                    (Ok(ok), Ok(())) => ok,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                let foreign_rp_security_error =
+                    acceptance::platform::finish_cleanup(foreign_rp_res, foreign_shutdown)?;
 
                 // 2. Isolated control listener provisioned inside the worker's existing native
                 //    keyring store and STELLAR_AGENT_HOME (never replacing process native state).
@@ -1529,7 +1505,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         .await_completion_until(Instant::now() + STEP_TIMEOUT)
                         .await
                         .map_err(|_| refused("isolated_controls", "control_enroll_failed"))?;
-                    wait_text_contains(iso_page, "status", "Awaiting confirmation").await?;
+                    wait_text_contains(iso_page, "status", "Type the code").await?;
                     let shown = eval_string(
                         iso_page,
                         "document.getElementById('confirmation-code')?.textContent || ''",
@@ -1538,7 +1514,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     staged
                         .confirm(&shown, Instant::now())
                         .map_err(|_| refused("isolated_controls", "control_confirm_failed"))?
-                        .into_mainnet_policy_credential()
+                        .into_presence_policy_credential()
                         .map_err(|_| refused("isolated_controls", "control_export_failed"))
                 }
                 .await;
@@ -1546,13 +1522,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .shutdown()
                     .await
                     .map_err(|_| refused("isolated_controls", "control_enroll_shutdown_failed"));
-                let control_cred = match (enroll_res, enroll_shutdown) {
-                    (Ok(cred), Ok(())) => cred,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                let control_cred =
+                    acceptance::platform::finish_cleanup(enroll_res, enroll_shutdown)?;
 
                 control_profile.sign_with_credential(
                     &control_cred,
@@ -1561,11 +1532,11 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 )?;
                 let control_policy = control_profile.current_policy()?;
                 let control_credential_enrolled_and_listed =
-                    control_policy.mainnet().is_some_and(|m| {
+                    control_policy.protections().is_some_and(|m| {
                         m.approval_credentials.iter().any(|c| {
                             c.credential_id_b64url() == control_cred.credential_id_b64url()
                         })
-                    }) && live_policy.mainnet().is_some_and(|m| {
+                    }) && live_policy.protections().is_some_and(|m| {
                         m.approval_credentials.iter().all(|c| {
                             c.credential_id_b64url() != control_cred.credential_id_b64url()
                         })
@@ -1599,10 +1570,12 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     control_profile.store_path(),
                     loaded_profile.attestation_key_id.clone(),
                     OwnerKeyContext::for_profile(control_profile.name(), loaded_profile),
-                    Arc::new(StdMutex::new(control_profile.audit_writer()?)),
+                    stellar_agent_approval_ui::decision::shared_writer(Arc::new(StdMutex::new(
+                        control_profile.audit_writer()?,
+                    ))),
                     None,
                 )
-                .with_mainnet_authority(control_profile.authority()?)
+                .with_presence_authority(control_profile.authority()?)
                 .with_consent_recording(Arc::new(NoDurableControl));
                 let serve_config = RemoteServeConfig::from_profile(
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port),
@@ -1637,7 +1610,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     )
                     .await?;
                     click_selector(iso_page, "#presence-approve").await?;
-                    wait_text_contains(iso_page, "presence-result", "Status: attested").await?;
+                    wait_text_contains(iso_page, "presence-result", APPROVED_MESSAGE).await?;
                     let control_same_origin_verified =
                         PendingApprovalStore::open(control_store_path)
                             .map_err(|_| refused("isolated_controls", "store_failed"))?
@@ -1718,13 +1691,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         .await
                         .map_err(|_| refused("isolated_controls", "other_port_shutdown_failed"));
                     let (control_foreign_origin_assertion_produced, control_foreign_origin_error) =
-                        match (other_res, other_shutdown) {
-                            (Ok(values), Ok(())) => values,
-                            (Err(primary), cleanup) => {
-                                return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                            }
-                            (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                        };
+                        acceptance::platform::finish_cleanup(other_res, other_shutdown)?;
                     Ok((
                         control_same_origin_verified,
                         control_foreign_origin_assertion_produced,
@@ -1740,13 +1707,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     control_same_origin_verified,
                     control_foreign_origin_assertion_produced,
                     control_foreign_origin_error,
-                ) = match (serve_res, control_shutdown) {
-                    (Ok(values), Ok(())) => values,
-                    (Err(primary), cleanup) => {
-                        return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                    }
-                    (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-                };
+                ) = acceptance::platform::finish_cleanup(serve_res, control_shutdown)?;
 
                 Ok(IsolatedControlReport {
                     label: "isolated-control",
@@ -1788,13 +1749,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 control_dir.disarm();
                 Ok(())
             };
-            match (body_res, browser_shutdown.and(state_cleanup)) {
-                (Ok(report), Ok(())) => Ok(report),
-                (Err(primary), cleanup) => {
-                    acceptance::platform::finish_cleanup(Err(primary), cleanup)
-                }
-                (Ok(_), Err(teardown)) => Err(teardown.teardown()),
-            }
+            acceptance::platform::finish_cleanup(body_res, browser_shutdown.and(state_cleanup))
         })
     }
 
@@ -1931,12 +1886,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                 .map_err(|_| refused("browser", "uv_toggle_failed"))?;
                                 let click_res = async {
                                     click_selector(page, "#presence-approve").await?;
-                                    wait_text_contains(
-                                        page,
-                                        "presence-result",
-                                        "no approval is recorded.",
-                                    )
-                                    .await?;
+                                    wait_text_contains(page, "presence-result", CEREMONY_CANCELED)
+                                        .await?;
                                     Ok(())
                                 }
                                 .await;
@@ -2213,7 +2164,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .map_err(|_| refused("browser", "uv_toggle_failed"))?;
                 let uv_flow = async {
                     click_selector(page, "#presence-approve").await?;
-                    wait_text_contains(page, "presence-result", "no approval is recorded.").await?;
+                    wait_text_contains(page, "presence-result", CEREMONY_CANCELED).await?;
                     let uv_off_refused_without_consent = consent::verify_no_consent_recorded(
                         profile,
                         profile_name,
@@ -2232,7 +2183,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     let _ =
                         wait_ready_without_ceremony(page, BrowserWaitStep::InboxUvOnReady).await?;
                     click_selector(page, "#presence-approve").await?;
-                    wait_text_contains(page, "presence-result", "Status: attested").await?;
+                    wait_text_contains(page, "presence-result", APPROVED_MESSAGE).await?;
                     let rp_id_observed = eval_string(page, "window.__presenceRpId || ''").await?;
                     let uv_required_get_invoked =
                         eval_string(page, "window.__presenceUv || ''").await? == "required";
@@ -2271,13 +2222,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             .await;
 
             let stop = inbox_child.stop_and_join(CHILD_STOP_TIMEOUT);
-            match (page_res, stop) {
-                (Ok(obs), Ok(())) => Ok(obs),
-                (Err(primary), cleanup) => {
-                    acceptance::platform::finish_cleanup(Err(primary), cleanup)
-                }
-                (Ok(_), Err(teardown)) => Err(teardown.teardown()),
-            }
+            acceptance::platform::finish_cleanup(page_res, stop)
         })
     }
 
@@ -2475,18 +2420,14 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         )
                         .is_ok();
                 click_selector(page, "#presence-reject").await?;
-                wait_text_contains(page, "presence-result", "rejected").await?;
+                // Only an accepted rejection shows this sentence.
+                wait_text_contains(page, "presence-result", "Rejected. The wallet").await?;
                 Ok(cookie_only_reject_refused)
             }
             .await;
             let inbox_stop = inbox.stop_and_join(CHILD_STOP_TIMEOUT);
-            let cookie_only_reject_refused = match (inbox_res, inbox_stop) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let cookie_only_reject_refused =
+                acceptance::platform::finish_cleanup(inbox_res, inbox_stop)?;
             let authenticated_reject_recorded_no_consent =
                 consent::verify_rejected_without_consent(
                     profile,
@@ -2534,12 +2475,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 let _ =
                     wait_ready_without_ceremony(page, BrowserWaitStep::OneshotCancelReady).await?;
                 click_selector(page, "#presence-cancel").await?;
-                wait_text_contains(
-                    page,
-                    "presence-result",
-                    "canceled; no approval is recorded.",
-                )
-                .await?;
+                wait_text_contains(page, "presence-result", CEREMONY_CANCELED).await?;
                 Ok(())
             }
             .await;
@@ -2660,6 +2596,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 let sign_args: Vec<String> = [
                     "profile",
                     "sign-policy",
+                    "--yes",
                     "--profile",
                     profile_name,
                     "--secret-env",
@@ -2770,13 +2707,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 same_pin_resign_refused_stale_listener,
                 changed_pin_returned_redacted_404,
                 profile_drift_invalidated_listener,
-            ) = match (stale_res, inbox_stop) {
-                (Ok(values), Ok(())) => values,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            ) = acceptance::platform::finish_cleanup(stale_res, inbox_stop)?;
 
             // 4. Restarted listener under current restored signed policy starts ONLY after
             //    its own fresh readiness check and succeeds.
@@ -2792,7 +2723,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 true,
             )?;
             let credential_id = fresh_policy
-                .mainnet()
+                .protections()
                 .and_then(|m| m.approval_credentials.first())
                 .map(|c| c.credential_id_b64url().to_owned())
                 .ok_or_else(|| refused("stale_listener", "credential_missing"))?;
@@ -2948,13 +2879,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
             }
             .await;
             let inbox_stop = inbox.stop_and_join(CHILD_STOP_TIMEOUT);
-            let replayed_assertion_refused = match (reuse_res, inbox_stop) {
-                (Ok(ok), Ok(())) => ok,
-                (Err(primary), cleanup) => {
-                    return acceptance::platform::finish_cleanup(Err(primary), cleanup);
-                }
-                (Ok(_), Err(teardown)) => return Err(teardown.teardown()),
-            };
+            let replayed_assertion_refused =
+                acceptance::platform::finish_cleanup(reuse_res, inbox_stop)?;
             let first_rows = consent::count_attested_audit_rows(
                 &profile.audit_log_path,
                 &first.entry.approval_nonce,
@@ -2971,6 +2897,190 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 replayed_assertion_refused,
                 no_duplicate_authority,
             })
+        })
+    }
+
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        profile: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        route: &'a Route,
+        credential_id: &'a str,
+        pending_path: &'a Path,
+        adapter: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>> {
+        Box::pin(async move {
+            let failed = |category| refused("payment", category);
+            let friendbot = default_friendbot_url(profile.chain_id)
+                .ok_or_else(|| failed("funding_unavailable"))?;
+            for account in [payment.source, payment.destination] {
+                friendbot_fund(&format!("{friendbot}?addr={account}"))
+                    .await
+                    .map_err(|_| failed("funding_failed"))?;
+            }
+            let primary = adapter.primary(profile)?;
+            let oracle = profile
+                .oracle_provider_url
+                .as_ref()
+                .and_then(|url| {
+                    profile_rpc_client(profile, ProviderRole::Oracle, url.as_str()).ok()
+                })
+                .ok_or_else(|| failed("oracle_client_failed"))?;
+            let before = funded_accounts([&primary, &oracle], &payment)
+                .await
+                .map_err(failed)?;
+            let surface = ConsentSurface::pay(&payment);
+
+            // The policy's floor accepts only a balance read closed 300 s after
+            // the first write of the window, which the seeded approvals made.
+            let window = PersistedWindowStore::for_profile(profile_name);
+            consent::wait_for_floor(adapter, async || {
+                FloorSource::read(
+                    &primary,
+                    payment.source,
+                    &window,
+                    profile,
+                    stellar_agent_network::operational::readiness_deadline(),
+                    false,
+                )
+                .await
+                .map(drop)
+                .map_err(Into::into)
+            })
+            .await?;
+
+            // Without consent the command ends unsigned.
+            let (_, permit) =
+                acquire_readiness_permit(readiness, context, profile_name, env).await?;
+            let waiting = RunningOneShotChild::start(
+                &self.attempt_paths,
+                permit,
+                consent::consent_command(adapter, context, profile_name, &surface)?,
+                &surface,
+                consent::payment_limit(profile),
+            )?
+            .interrupt_and_wait(CHILD_STOP_TIMEOUT)?;
+            let parked = parked_payment(profile_name, profile, &payment).map_err(failed)?;
+            consent::verify_no_consent_recorded(
+                profile,
+                profile_name,
+                pending_path,
+                &parked.nonce,
+            )?;
+            if waiting.error_code.as_deref() != Some("approval.presence_canceled") {
+                let category = waiting.payment_category();
+                return Err(failed(category.unwrap_or("not_refused_without_consent")));
+            }
+            if waiting.exit_success
+                || waiting.ok
+                || read_accounts(&primary, &payment).await.map_err(failed)? != before
+            {
+                return Err(failed("not_refused_without_consent"));
+            }
+
+            // The expected subject comes from the request, not from the record.
+            let policy = self.check_policy_fresh(profile, profile_name).await?;
+            let intent = consent::payment_intent(
+                profile,
+                &policy,
+                payment.destination,
+                payment.amount_stroops,
+            )?;
+            let pin_hex = route.pin_hex();
+            browser::deliver_consent_for_caller_nonce(
+                &ConsentSurface::SignedOneShot {
+                    nonce: parked.nonce.clone(),
+                },
+                profile_name,
+                profile,
+                pending_path,
+                &ConsentTarget {
+                    approval_nonce: &parked.nonce,
+                    operation_id: parked.operation_id,
+                    expected_subject_kind: SubjectKind::IntentDigest,
+                    expected_subject: *intent.digest().as_bytes(),
+                    expected_origin: route.origin.as_str(),
+                    expected_pin_hex: Some(&pin_hex),
+                    expected_credential_id: credential_id,
+                    expected_intent: Some(&intent),
+                    approval_ttl_ms: parked.rule_ttl_ms,
+                },
+                Some(route.origin.as_str()),
+                route.origin.rp_id(),
+                env,
+                context,
+                adapter,
+                readiness,
+                self,
+            )
+            .await?;
+
+            consent::send_payment(
+                adapter,
+                context,
+                profile_name,
+                &surface,
+                consent::payment_limit(profile),
+            )?;
+            let sent = |category| refused("payment_sent", category);
+            let endpoints = [&primary, &oracle];
+            let (proven, after, max_time) = prove_payment(
+                profile_name,
+                profile,
+                endpoints,
+                &payment,
+                &parked.nonce,
+                before,
+            )
+            .await
+            .map_err(sent)?;
+
+            let now = stellar_agent_core::timefmt::now_unix_ms()
+                .map_err(|_| sent("clock_unavailable"))?;
+            let margin = stellar_agent_network::policy_state::RECOVERY_EXPIRY_MARGIN_SECS;
+            let wait = max_time.saturating_add(margin).saturating_sub(now / 1000);
+            if wait
+                > stellar_agent_network::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
+                    + margin
+            {
+                return Err(sent("deadline_invalid"));
+            }
+            for _ in 0..wait {
+                if adapter.cancelled() {
+                    return Err(sent("cancelled"));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            consent::settle_and_replay(
+                adapter,
+                context,
+                profile_name,
+                payment,
+                &proven,
+                STEP_TIMEOUT,
+                async || {
+                    for endpoint in endpoints {
+                        if read_accounts(endpoint, &payment).await? != after {
+                            return Err("replay_changed_accounts");
+                        }
+                    }
+                    let name = profile_name.to_owned();
+                    let profile = profile.clone();
+                    let id = payment.business_id.to_owned();
+                    let proof = proven.clone();
+                    tokio::task::spawn_blocking(move || {
+                        settled_payment(&name, &profile, &id, &proof)
+                    })
+                    .await
+                    .map_err(|_| "snapshot_failed")?
+                },
+            )
+            .await?;
+            Ok(proven)
         })
     }
 

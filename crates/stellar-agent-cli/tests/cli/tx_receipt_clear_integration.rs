@@ -96,8 +96,10 @@ struct FixedStatusRpc {
     floor: u32,
     /// The latest ledger close time `getLedgers` reports, unix seconds.
     close_time: u64,
-    /// Answers `getLedgers` with HTTP 500.
-    fail_ledgers: bool,
+    /// The method answered with [`Self::failing_status`].
+    failing_method: Option<&'static str>,
+    /// The HTTP error status for [`Self::failing_method`].
+    failing_status: u16,
     /// Reports that the source account has no ledger entry.
     source_absent: bool,
     /// Alternates the initial status with a successful reconciliation answer.
@@ -115,7 +117,8 @@ impl FixedStatusRpc {
             status,
             floor: 1,
             close_time: now_secs(),
-            fail_ledgers: false,
+            failing_method: None,
+            failing_status: 500,
             source_absent: false,
             reconcile_success: false,
             break_audit: None,
@@ -140,13 +143,15 @@ impl Respond for FixedStatusRpc {
         let rpc_method = body["method"].as_str().unwrap_or_default().to_owned();
         self.log.record(&rpc_method);
         let result = match rpc_method.as_str() {
+            failing if self.failing_method == Some(failing) => {
+                return ResponseTemplate::new(self.failing_status);
+            }
             "getHealth" => json!({
                 "status": "healthy",
                 "latestLedger": 2_000,
                 "oldestLedger": self.floor,
                 "ledgerRetentionWindow": 2_000 - self.floor,
             }),
-            "getLedgers" if self.fail_ledgers => return ResponseTemplate::new(500),
             "getLedgers" => json!({
                 "latestLedger": 2_000,
                 "oldestLedger": 1,
@@ -217,25 +222,7 @@ fn run_cli(home: &Path, args: &[&str]) -> (i32, Value) {
 }
 
 fn run_cli_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> (i32, Value) {
-    let mut command = stellar_agent_test_support::cli_child::cli_command(
-        env!("CARGO_BIN_EXE_stellar-agent"),
-        home,
-    )
-    .expect("isolated CLI child");
-    command
-        .args(args)
-        .env("STELLAR_AGENT_HOME", home)
-        .env_remove("STELLAR_AGENT_PROFILE")
-        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
-        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY);
-    for (key, value) in extra_env {
-        command.env(key, value);
-    }
-    let output = command.output().expect("stellar-agent binary must run");
-
-    let code = output.status.code().expect("process must exit with a code");
-    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let (code, stdout, stderr) = run_cli_text(home, args, extra_env);
     let last = stdout
         .lines()
         .rfind(|l| !l.trim().is_empty())
@@ -243,6 +230,42 @@ fn run_cli_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> 
     let json: Value =
         serde_json::from_str(last).unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {last}"));
     (code, json)
+}
+
+/// The binary with `args` and `home` as the wallet home, under the headless
+/// keyring backend.
+pub(super) fn command(home: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
+        env!("CARGO_BIN_EXE_stellar-agent"),
+        home,
+    )
+    .expect("isolated CLI child");
+    command
+        .args(args)
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY);
+    command
+}
+
+/// Runs the binary and returns its exit code, stdout and stderr.
+fn run_cli_text(home: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> (i32, String, String) {
+    let output = command(home, args)
+        .envs(extra_env.iter().copied())
+        .output()
+        .expect("stellar-agent binary must run");
+
+    let code = output.status.code().expect("process must exit with a code");
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (code, stdout, stderr)
+}
+
+/// [`super::output_failure_exit_code::assert_table_refusal`] for `args`.
+fn assert_table_refusal(home: &Path, args: &[&str], code: &str) {
+    super::output_failure_exit_code::assert_table_refusal(
+        |format| command(home, &[args, &["--output", format]].concat()),
+        code,
+    );
 }
 
 /// Writes a persisted profile pointing at `rpc_url`, mints its audit key, and
@@ -464,6 +487,89 @@ fn receipt(home: &Path) -> stellar_agent_core::profile::receipt::SubmissionRecei
         .get(ENVELOPE_HASH)
         .unwrap()
         .unwrap()
+}
+
+/// `tx status --output table` prints one line per field of the result, and a
+/// refusal before the profile loads and one of the endpoint as the error line.
+#[tokio::test]
+async fn tx_status_table_prints_fields_and_refusals() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let server = endpoint(&FixedStatusRpc::new("SUCCESS")).await;
+    fixture(home.path(), &server.uri());
+    let status = ["tx", "status", TX_HASH, "--profile", PROFILE];
+
+    let table_args = [status.as_slice(), &["--output", "table"]].concat();
+    let (code, stdout, stderr) = run_cli_text(home.path(), &table_args, &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "chain_status: SUCCESS\nledger: 1001\noperation: -\n\
+             record.envelope_hash: {ENVELOPE_HASH}\nrecord.ledger: 1001\n\
+             record.reservation_open: false\nrecord.sequence: 7\n\
+             record.settlement_evidence: unavailable\n\
+             record.source_redacted: GAQAA...QSTVY\nrecord.status: success\n\
+             record.submitted: true\ntx_hash: {TX_HASH}\n"
+        )
+    );
+
+    assert_table_refusal(
+        home.path(),
+        &["tx", "status", "malformed", "--profile", PROFILE],
+        "validation.usage_error",
+    );
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let mut rpc = FixedStatusRpc::new("NOT_FOUND");
+    rpc.failing_method = Some("getTransaction");
+    let failing = endpoint(&rpc).await;
+    fixture(home.path(), &failing.uri());
+    assert_table_refusal(home.path(), &status, "network.rpc_unreachable");
+}
+
+/// `tx receipt clear --output table` prints one line per field of the result,
+/// and a refusal before the profile loads and one after the endpoint answers
+/// as the error line.
+#[tokio::test]
+async fn tx_receipt_clear_table_prints_fields_and_refusals() {
+    let clear = [
+        "tx",
+        "receipt",
+        "clear",
+        ENVELOPE_HASH,
+        "--acknowledge",
+        "--profile",
+        PROFILE,
+    ];
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let confirmed = endpoint(&FixedStatusRpc::new("SUCCESS")).await;
+    fixture(home.path(), &confirmed.uri());
+    assert_table_refusal(
+        home.path(),
+        &["tx", "receipt", "clear", "malformed"],
+        "validation.usage_error",
+    );
+    let (code, refusal) = run_cli(home.path(), &["tx", "receipt", "clear", "malformed"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        refusal["error"]["message"],
+        "ENVELOPE_HASH must be 64 lowercase hex characters"
+    );
+    assert_table_refusal(home.path(), &clear, "submission.not_clearable");
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let unknown = endpoint(&FixedStatusRpc::new("NOT_FOUND")).await;
+    fixture(home.path(), &unknown.uri());
+    let table_args = [clear.as_slice(), &["--output", "table"]].concat();
+    let (code, stdout, stderr) = run_cli_text(home.path(), &table_args, &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "cleared_from: pending\nenvelope_hash: {ENVELOPE_HASH}\n\
+             reservation_released: false\ntx_hash_redacted: 22222222...222222bb\n"
+        )
+    );
 }
 
 /// The endpoint says the transaction reached a ledger, so the operator does
@@ -1526,8 +1632,11 @@ async fn a_sent_receipt_whose_time_bound_is_open_is_still_pending() {
 #[tokio::test]
 async fn without_the_acknowledgement_the_next_step_comes_from_the_record() {
     for (max_time, next_step) in [
-        (now_secs() + 86_400, "run 'stellar-agent tx status"),
-        (0, "pass --acknowledge"),
+        (
+            now_secs() + 86_400,
+            format!("run `stellar-agent tx status {TX_HASH} --profile {PROFILE}`"),
+        ),
+        (0, "pass --acknowledge".to_owned()),
     ] {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let rpc = FixedStatusRpc::new("NOT_FOUND");
@@ -1542,7 +1651,10 @@ async fn without_the_acknowledgement_the_next_step_comes_from_the_record() {
             "submission.acknowledgement_required"
         );
         let message = envelope["error"]["message"].as_str().unwrap();
-        assert!(message.contains(next_step), "maxTime {max_time}: {message}");
+        assert!(
+            message.contains(&next_step),
+            "maxTime {max_time}: {message}"
+        );
         assert_eq!(
             rpc.log.count("getHealth") + rpc.log.count("getLedgerEntries"),
             0,
@@ -1593,7 +1705,7 @@ async fn an_audit_refusal_reconciles_nothing_and_changes_nothing() {
 async fn a_reconciliation_endpoint_failure_refuses_the_clear() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let mut rpc = FixedStatusRpc::new("NOT_FOUND");
-    rpc.fail_ledgers = true;
+    rpc.failing_method = Some("getLedgers");
     let server = endpoint(&rpc).await;
     // Without the failure this receipt is the still-pending case.
     fixture_with(home.path(), &server.uri(), 7, now_secs() + 86_400);
@@ -1620,6 +1732,70 @@ async fn a_reconciliation_endpoint_failure_refuses_the_clear() {
     assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
     assert_eq!(cleared_rows(home.path()), 0);
     assert_eq!(rpc.log.sends(), 0, "the verb never sends");
+}
+
+/// An endpoint that refuses the configured credential refuses the clear with the
+/// credential code at the transaction lookup, at the retention floor of an
+/// orphan and at a reconciliation read. HTTP 500 at the first two keeps
+/// `submission.not_clearable`. Nothing is cleared.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_credential_refuses_the_clear() {
+    use super::rpc_credential_cli::{VALUE, carries_credential, enroll};
+    const REFUSED: &str = "network.rpc_credential_refused";
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    for (refused, status, expected) in [
+        ("getTransaction", 401, REFUSED),
+        ("getTransaction", 403, REFUSED),
+        ("getTransaction", 500, "submission.not_clearable"),
+        ("getHealth", 401, REFUSED),
+        ("getHealth", 403, REFUSED),
+        ("getHealth", 500, "submission.not_clearable"),
+        ("getLedgers", 401, REFUSED),
+        ("getLedgers", 403, REFUSED),
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let mut rpc = FixedStatusRpc::new("NOT_FOUND");
+        rpc.failing_method = Some(refused);
+        rpc.failing_status = status;
+        let server = endpoint(&rpc).await;
+        // Only an orphan's clear reads the retention floor.
+        let orphan =
+            (refused == "getHealth").then(|| bounded_orphan_fixture(home.path(), &server.uri()));
+        if orphan.is_none() {
+            fixture_with(home.path(), &server.uri(), 7, now_secs() + 86_400);
+        }
+        let profile_file = home.path().join(format!("profiles/{PROFILE}.toml"));
+        let mut profile = std::fs::read_to_string(&profile_file).unwrap();
+        profile
+            .push_str("\n[providers.primary]\noperator = \"Primary RPC\"\nhost = \"127.0.0.1\"\n");
+        std::fs::write(&profile_file, profile).unwrap();
+        enroll(home.path(), PROFILE);
+
+        let (code, envelope) = clear(home.path(), true);
+
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], expected,
+            "{refused} {status}: {envelope}"
+        );
+        if expected == REFUSED {
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("HTTP {status}")), "{envelope}");
+        }
+        assert!(!envelope.to_string().contains(VALUE), "{envelope}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(carries_credential));
+        assert!(rpc.log.count(refused) > 0);
+        if let Some((window, profile)) = orphan {
+            assert_eq!(window.pending_reservations(&profile).unwrap().len(), 1);
+        } else {
+            assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
+        }
+        assert_eq!(cleared_rows(home.path()), 0);
+    }
 }
 
 /// A clear acknowledgement that cannot be appended leaves the receipt
@@ -1750,7 +1926,7 @@ fn assert_refused_on_the_fee(code: i32, envelope: &Value) {
         "the run refuses on the fee: {envelope}"
     );
     let message = envelope["error"]["message"].as_str().unwrap();
-    assert!(message.contains("--fee"), "{message}");
+    assert!(message.starts_with("fee could not be parsed"), "{message}");
     assert!(
         !message.contains("not-a-fee"),
         "the refusal names the argument, never the rejected value: {message}"
@@ -1863,7 +2039,7 @@ async fn untimed_and_unsent_clears_do_not_need_a_ledger_time() {
     for sent in [true, false] {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let mut rpc = FixedStatusRpc::new("NOT_FOUND");
-        rpc.fail_ledgers = true;
+        rpc.failing_method = Some("getLedgers");
         let server = endpoint(&rpc).await;
         fixture_with(home.path(), &server.uri(), 7, 0);
         if !sent {
@@ -2753,22 +2929,24 @@ async fn tx_status_forged_receipts_create_no_settlement_rows() {
     }
 }
 
-/// Commits the accounting expiry of every due hold in `window` through an
-/// ordinary pass without the receipt store, and returns the one committed
-/// decision identifier. Delivery and projection stay owed.
+/// Commits the accounting expiry of every hold in `window` that is due at
+/// `now_ms` through an ordinary pass, and returns the one committed decision
+/// identifier. Delivery stays owed, and so does the projection without
+/// `receipts`.
 async fn commit_expiry(
     window: &stellar_agent_network::policy_state::PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
     rpc_url: &str,
+    receipts: Option<&ReceiptStore>,
+    now_ms: u64,
 ) -> String {
     let client = stellar_agent_network::StellarRpcClient::new(rpc_url).unwrap();
     let report = window
         .reconcile_due(
             profile,
             &client,
-            None,
-            None,
-            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            receipts,
+            now_ms,
             stellar_agent_network::policy_state::RECONCILE_BUDGET,
         )
         .await
@@ -2777,6 +2955,47 @@ async fn commit_expiry(
         panic!("one committed expiry: {report:?}");
     };
     settled.decision_id.clone()
+}
+
+/// An accounting expiry in the verified window ends the wait for a bound that
+/// is open again because the host clock went back. The refusal without
+/// `--acknowledge` says so, and the clear it names then succeeds.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_verified_expiry_needs_only_the_acknowledgement() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let rpc = FixedStatusRpc::new("NOT_FOUND");
+    let server = endpoint(&rpc).await;
+    let max_time = now_secs() + 3_600;
+    fixture_with(home.path(), &server.uri(), 7, max_time);
+    let (window, profile) = seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
+    let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
+    // Past the bound and the one-day window of the hold.
+    let expired_at_ms = (max_time + 2 * 86_400) * 1_000;
+    let decision_id = commit_expiry(
+        &window,
+        &profile,
+        &server.uri(),
+        Some(&receipts),
+        expired_at_ms,
+    )
+    .await;
+    assert_eq!(
+        receipt(home.path()).settlement_decision_id,
+        Some(decision_id)
+    );
+
+    let (code, envelope) = clear(home.path(), false);
+    assert_eq!(code, 1, "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("pass --acknowledge "), "{message}");
+
+    let (code, envelope) = clear(home.path(), true);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(cleared_rows(home.path()), 1);
 }
 
 /// The `submission_accounting_expired` rows naming `decision_id`.
@@ -2805,7 +3024,8 @@ async fn tx_status_completes_a_projection_without_the_audit_writer() {
     fixture_with(home.path(), &server.uri(), 7, max_time);
     let (window, mut profile) = seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
     profile.audit_log_path = home.path().join("audit").join(format!("{PROFILE}.jsonl"));
-    let decision_id = commit_expiry(&window, &profile, &server.uri()).await;
+    let decision_id =
+        commit_expiry(&window, &profile, &server.uri(), None, now_secs() * 1_000).await;
 
     // The event is delivered and acknowledged without the receipt store, so
     // only the projection stays owed.
@@ -2900,7 +3120,7 @@ async fn a_refused_tx_status_delivers_old_obligations() {
     fixture_with(home.path(), &server.uri(), 7, max_time);
     let (window, profile) =
         seed_window_for(home.path(), OLD_ENVELOPE_HASH, OLD_TX_HASH, 5, max_time);
-    let old = commit_expiry(&window, &profile, &server.uri()).await;
+    let old = commit_expiry(&window, &profile, &server.uri(), None, now_secs() * 1_000).await;
     seed_window(home.path(), ENVELOPE_HASH, 7, max_time);
 
     let lock = stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(

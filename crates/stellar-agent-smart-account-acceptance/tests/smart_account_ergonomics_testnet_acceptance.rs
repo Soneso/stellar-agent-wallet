@@ -120,7 +120,10 @@ use chromiumoxide::cdp::browser_protocol::web_authn::{
     VirtualAuthenticatorOptions,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
-use common::{TESTNET_PASSPHRASE, TESTNET_RPC_URL, fund_via_friendbot};
+use common::{
+    TESTNET_PASSPHRASE, TESTNET_RPC_URL, assert_change_is_address_v2, fresh_signer,
+    fund_via_friendbot,
+};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt as _;
 use rand_core::{OsRng, RngCore};
@@ -156,7 +159,7 @@ use stellar_agent_smart_account::signers::SignerSetView;
 use stellar_agent_smart_account::signers::policy_identification::THRESHOLD_POLICY_WASM;
 use stellar_agent_smart_account::submit::{PinCheck, SubmitInvokeArgs, submit_signed_invoke};
 use stellar_agent_smart_account::test_helpers::{
-    rule_manager_for_tests, signers_manager_for_tests,
+    rule_manager_for_tests, signed_simulation_refusal, signers_manager_for_tests,
 };
 use stellar_agent_smart_account::verifiers::VerifierRegistry;
 use stellar_agent_smart_account::weighted_threshold_policy::{
@@ -195,24 +198,6 @@ const TEST_RP_ID: &str = "localhost";
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh ed25519 keypair and returns `(g_strkey, raw_seed)` so the
@@ -389,10 +374,10 @@ async fn deploy_simple_threshold_policy_wasm(
         let upload_tx_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_tx_sim = rpc_server
-            .simulate_transaction_envelope(&upload_tx_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_tx_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_tx_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_tx_resource_fee = u32::try_from(upload_tx_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -464,10 +449,10 @@ async fn deploy_simple_threshold_policy_wasm(
     let deploy_tx_envelope_pre = deploy_tx
         .to_envelope()
         .expect("deploy to_envelope (pre-sim) must succeed");
-    let deploy_tx_sim = rpc_server
-        .simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
-        .await
-        .expect("deploy simulate_transaction_envelope must succeed");
+    let deploy_tx_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
+    )
+    .expect("deploy simulate_transaction_envelope must succeed");
     let deploy_tx_resource_fee = u32::try_from(deploy_tx_sim.min_resource_fee)
         .expect("deploy min_resource_fee must fit u32");
     let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = deploy_tx_sim
@@ -817,6 +802,7 @@ async fn weighted_threshold_ordering_proof_testnet_acceptance() {
             "weighted-threshold rule install with a mixed Delegated+External \
              signer_weights map must succeed on-chain",
         );
+    assert_change_is_address_v2(&operator_signer_box, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
     assert!(rule_id != 0, "installed rule_id must differ from bootstrap");
 
@@ -986,6 +972,7 @@ async fn weighted_threshold_enforcement_proof_testnet_acceptance() {
         )
         .await
         .expect("two-Delegated-signer weighted-threshold rule install must succeed");
+    assert_change_is_address_v2(&bootstrap_signer, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     let auth_rule_ids = vec![ContextRuleId::new(rule_id)];
@@ -1170,19 +1157,12 @@ async fn weighted_threshold_enforcement_proof_testnet_acceptance() {
     )
     .await
     .expect_err("single-signer auth (weight 1) must fail once threshold is 2");
-    match single_signer_result_2 {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:NotAllowed]")
-                    || redacted_reason.contains("Error(Contract, #3213)"),
-                "expected NotAllowed (3213); got: {redacted_reason}"
-            );
-        }
-        other => panic!("expected DeploymentFailed{{phase:\"simulate\"}}; got {other:?}"),
-    }
+    let redacted_reason = signed_simulation_refusal(&single_signer_result_2);
+    assert!(
+        redacted_reason.contains("[OZ:NotAllowed]")
+            || redacted_reason.contains("Error(Contract, #3213)"),
+        "expected NotAllowed (3213); got: {redacted_reason}"
+    );
 
     // ── dual-signer auth via AuthorizationInfo/plan_quorum_signatures succeeds ──
     let signer_a_pk = stellar_strkey::ed25519::PublicKey::from_string(&signer_a_g)
@@ -1370,6 +1350,7 @@ async fn deploy_c_external_ed25519_genesis_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &fallback_smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `add_signer` requires an established audit-log baseline
@@ -1405,6 +1386,7 @@ async fn deploy_c_external_ed25519_genesis_testnet_acceptance() {
         )
         .await
         .expect("add_signer (Delegated fallback co-signer) must succeed");
+    assert_change_is_address_v2(&admin_signer, &fallback_smart_account_strkey).await;
     assert!(new_signer_id > 0, "new signer id must be assigned");
 
     let final_signers = signers_mgr
@@ -1483,6 +1465,7 @@ async fn batch_add_delegated_signers_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `batch_add_signers` requires an established audit-log baseline, which
@@ -1530,6 +1513,7 @@ async fn batch_add_delegated_signers_testnet_acceptance() {
         )
         .await
         .expect("batch_add_signers (3 Delegated signers) must succeed in one transaction");
+    assert_change_is_address_v2(&admin_signer, &smart_account_strkey).await;
     assert_eq!(
         new_signer_ids.len(),
         3,
@@ -1712,6 +1696,7 @@ async fn weighted_threshold_negatives_testnet_acceptance() {
         )
         .await
         .expect("weighted-only rule install must succeed");
+    assert_change_is_address_v2(&bootstrap_signer, &smart_account_strkey).await;
     let weighted_only_rule_id = install_out.rule_id;
 
     // The weighted policy is not a simple-threshold policy, so the rule
@@ -2228,6 +2213,7 @@ async fn deploy_c_webauthn_genesis_and_batch_add_testnet_acceptance() {
         )
         .await
         .expect("simple-threshold rule install must succeed");
+    assert_change_is_address_v2(&admin_signer, &batch_smart_account_strkey).await;
     let rule_id = install_out.rule_id;
 
     // `batch_add_signers` requires an established audit-log baseline
@@ -2299,6 +2285,7 @@ async fn deploy_c_webauthn_genesis_and_batch_add_testnet_acceptance() {
         )
         .await
         .expect("batch_add_signers (3 signer kinds) must succeed in one transaction");
+    assert_change_is_address_v2(&admin_signer, &batch_smart_account_strkey).await;
     assert_eq!(
         new_signer_ids.len(),
         3,

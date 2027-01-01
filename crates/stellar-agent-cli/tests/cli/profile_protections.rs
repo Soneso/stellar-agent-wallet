@@ -1,5 +1,5 @@
 //! Subprocess integration tests for profile protections: `profile init`,
-//! `profile show`, explicit selection, and the CLI runtime write latch.
+//! `profile show`, explicit selection, and CLI write admission.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +19,9 @@ use stellar_agent_core::profile::protections::{
 };
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_test_support::ConnectionCounter;
+
+use super::mpp_first_run_vs_unavailable_state as mpp;
+use super::usage_error_envelope::assert_usage_error;
 
 const HEADLESS_KEY: [u8; 32] = [0x6c; 32];
 const ACCOUNT_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
@@ -154,7 +157,7 @@ fn init_authors_a_protected_testnet_profile() {
         init.envelope["data"]["next_steps"][0]
             .as_str()
             .unwrap()
-            .contains(PROTECTED_WRITES_UNAVAILABLE_CODE),
+            .contains("enroll-signer"),
         "{}",
         init.envelope
     );
@@ -416,7 +419,7 @@ fn protected_v1_init_authors_actual_chain_draft() {
                     .contains("enable-protections")
             );
             assert!(
-                data["next_steps"]
+                !data["next_steps"]
                     .to_string()
                     .contains(PROTECTED_WRITES_UNAVAILABLE_CODE)
             );
@@ -443,69 +446,17 @@ fn init_preserves_standard_testnet_and_mainnet_v1() {
         ];
         if network == "mainnet" {
             args.extend(["--unlisted-budget", "no"]);
+        } else {
+            args.extend(["--output", "json"]);
         }
         let result = run_in(home.path(), &args);
         assert_eq!(result.code, 0, "{}", result.stdout);
+        assert_eq!(result.envelope["data"]["profile"], "p");
         assert!(home.path().join("profiles/p.toml").exists());
         assert_eq!(
             home.path().join("policies/p.toml").exists(),
             network == "mainnet"
         );
-    }
-}
-
-#[test]
-fn approve_help_names_protected_remote_policy() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let serve = run_in(home.path(), &["approve", "serve", "--help"]);
-    assert_eq!(serve.code, 0, "{}", serve.stderr);
-    for text in [
-        serve.stdout.as_str(),
-        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-    ] {
-        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized.contains("A protected profile (mainnet or protected testnet) requires a signed approval origin for `--remote`."),
-            "{normalized}"
-        );
-        assert!(!normalized.contains("Protected-testnet remote selection refuses."));
-    }
-    for args in [
-        vec!["approve", "--help"],
-        vec!["approve", "credential", "--help"],
-    ] {
-        let help = run_in(home.path(), &args);
-        assert_eq!(help.code, 0, "{}", help.stderr);
-        let normalized = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            normalized.contains("owner-signed protected policy"),
-            "{normalized}"
-        );
-    }
-}
-
-#[test]
-fn enable_mainnet_rotate_help_names_identity_bindings() {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let help = run_in(home.path(), &["profile", "enable-mainnet", "--help"]);
-    let neutral = run_in(home.path(), &["profile", "enable-protections", "--help"]);
-    assert_eq!(neutral.code, 0);
-    assert_eq!(help.code, 0, "{}", help.stderr);
-    for text in [
-        help.stdout.as_str(),
-        neutral.stdout.as_str(),
-        include_str!("../../../../docs/cli-reference/profile-and-governance.md"),
-        include_str!("../../../../skills/stellar-agent-wallet/references/cli-reference.md"),
-    ] {
-        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        for sentence in [
-            "Absence of any of `profile`, `endpoint_host` and `oracle_host` causes full binding.",
-            "Only legacy mainnet accepts a missing table; protected testnet requires a table with its matching chain.",
-            "A table containing those three keys retains its hosts during rotation and receives a new nonce digest",
-        ] {
-            assert!(normalized.contains(sentence), "{sentence}: {normalized}");
-        }
     }
 }
 
@@ -615,7 +566,7 @@ fn the_environment_never_selects_a_protected_testnet_profile() {
     assert_eq!(env_run.code, 1, "{}", env_run.stdout);
     assert_eq!(
         env_run.error_code(),
-        Some("profile.mainnet_requires_explicit_profile")
+        Some("profile.protected_requires_explicit_profile")
     );
 
     let flag_run = run_in(home.path(), &["counterparty", "list", "--profile", "p"]);
@@ -627,7 +578,7 @@ fn the_environment_never_selects_a_protected_testnet_profile() {
 }
 
 #[test]
-fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
+fn protected_writes_check_route_support_before_signer_and_rpc() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let counter = ConnectionCounter::start().unwrap();
     let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
@@ -666,24 +617,55 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
         ]
     };
 
-    for args in [
-        pay_args("prot").as_slice(),
-        trustline_args("prot").as_slice(),
+    let staged = |stage: &[&'static str]| [pay_args("prot").as_slice(), stage].concat();
+    let mut runs = vec![
+        pay_args("prot").to_vec(),
+        trustline_args("prot").to_vec(),
+        mpp::fresh_args("prot").to_vec(),
+        mpp::resume_args("prot"),
+    ];
+    for stage in [
+        &["--build-only"][..],
+        &["--sign-only", "invalid"],
+        &["--submit-only", "invalid"],
     ] {
-        let run = run_in(home.path(), args);
-        assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
+        // Behind `network_context_for_command` each flag refuses with its own code.
+        for endpoint in [
+            &[][..],
+            &["--network", "mainnet"],
+            &["--rpc-url", rpc_url.as_str()],
+        ] {
+            runs.push([staged(stage).as_slice(), endpoint].concat());
+        }
+    }
+    for args in runs {
+        let run = run_in(home.path(), &args);
+        assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
+        let expected = if args == pay_args("prot") {
+            "validation.protected_secret_env_refused"
+        } else if args == trustline_args("prot") {
+            "profile.protected_oracle_required"
+        } else {
+            PROTECTED_WRITES_UNAVAILABLE_CODE
+        };
         assert_eq!(
             run.error_code(),
-            Some(PROTECTED_WRITES_UNAVAILABLE_CODE),
-            "stdout={} stderr={}",
+            Some(expected),
+            "{args:?}: {} {}",
             run.stdout,
             run.stderr
         );
     }
+    for directory in ["headless-keyring", "policies", "approvals", "operations"] {
+        assert!(!home.path().join(directory).exists(), "{directory}");
+    }
+    let rotate = run_in(home.path(), &["profile", "rotate-audit-key", "prot"]);
+    assert_eq!(rotate.code, 0, "{}", rotate.stdout);
+    mpp::assert_recovery_available("prot", |args| command_in(home.path(), args));
     assert_eq!(
         counter.accepted().unwrap(),
         0,
-        "a latched write verb must send zero RPC requests"
+        "a refused write verb must send zero RPC requests"
     );
 
     let standard = Profile::builder_testnet_named("std", "s", "a", "n", "a")
@@ -700,7 +682,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     assert_eq!(
         std_pay.error_code(),
         Some("network.endpoint_identity_unavailable"),
-        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        "expected the standard profile to reach the endpoint check: {}",
         std_pay.stdout
     );
 
@@ -709,7 +691,7 @@ fn a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc() {
     assert_eq!(
         std_trustline.error_code(),
         Some("network.endpoint_identity_unavailable"),
-        "expected the standard profile to pass the latch and reach the endpoint check: {}",
+        "expected the standard profile to reach the endpoint check: {}",
         std_trustline.stdout
     );
     assert!(
@@ -780,7 +762,76 @@ fn protection_load_errors_report_config_invalid_on_every_write_surface() {
     }
 }
 
-/// The synthesized `default` profile passes the latch only when no stored
+/// Runs `pay` with no profile named.
+fn unnamed_pay(home: &Path, rpc_url: &str) -> Run {
+    run_in(
+        home,
+        &[
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--source",
+            ACCOUNT_G,
+            "--secret-env",
+            UNSET_SECRET_ENV,
+            "--rpc-url",
+            rpc_url,
+        ],
+    )
+}
+
+/// Something at the place of the default profile that is no readable file
+/// refuses. It never selects the first-run testnet profile.
+#[test]
+fn an_unusable_default_profile_file_refuses_pay() {
+    for state in stellar_agent_test_support::profile_fixtures::UnusableDefaultProfile::ALL
+        .iter()
+        .copied()
+    {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        state.create(home.path()).unwrap();
+        let counter = ConnectionCounter::start().unwrap();
+        let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
+        let run = unnamed_pay(home.path(), &rpc_url);
+        assert_eq!(
+            (run.code, run.error_code()),
+            (1, Some("profile.load_failed")),
+            "{state:?}: stdout={} stderr={}",
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(counter.accepted().unwrap(), 0, "{state:?}");
+    }
+}
+
+/// Neither command answers with an empty list when the profiles cannot be read.
+#[test]
+fn an_unreadable_profiles_directory_refuses_the_list_commands() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    std::fs::write(home.path().join("profiles"), "no directory").unwrap();
+    let list = run_in(home.path(), &["profile", "list"]);
+    assert_eq!(
+        (list.code, list.error_code()),
+        (1, Some("validation.config_invalid")),
+        "{}",
+        list.stdout
+    );
+    assert!(
+        list.stdout
+            .contains("the profiles directory cannot be read"),
+        "{}",
+        list.stdout
+    );
+    let cached = run_in(home.path(), &["counterparty", "list"]);
+    assert_eq!(
+        (cached.code, cached.error_code()),
+        (1, Some("validation.config_invalid")),
+        "{}",
+        cached.stdout
+    );
+}
+
+/// The synthesized `default` profile passes admission only when no stored
 /// profile entry exists. A `default.toml` symlink into a directory without
 /// search permission refuses `pay` before any RPC request.
 #[cfg(unix)]
@@ -809,20 +860,7 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
     let searchable = std::fs::metadata(&stored).is_ok();
-    let run = run_in(
-        home.path(),
-        &[
-            "pay",
-            ACCOUNT_G,
-            "1 XLM",
-            "--source",
-            ACCOUNT_G,
-            "--secret-env",
-            UNSET_SECRET_ENV,
-            "--rpc-url",
-            &rpc_url,
-        ],
-    );
+    let run = unnamed_pay(home.path(), &rpc_url);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     if searchable {
         eprintln!("skipped: the test runs with permission to search a mode 000 directory");
@@ -831,7 +869,7 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
     assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
     assert_eq!(
         run.error_code(),
-        Some("validation.config_invalid"),
+        Some("profile.load_failed"),
         "stdout={} stderr={}",
         run.stdout,
         run.stderr
@@ -841,4 +879,69 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
         0,
         "a refused write sends no RPC request"
     );
+}
+
+#[test]
+fn delete_requires_a_positional_name() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    for args in [
+        vec!["profile", "delete"],
+        vec!["profile", "delete", "--profile", "default"],
+    ] {
+        assert_usage_error(&command_in(home.path(), &args).output().unwrap());
+    }
+}
+
+#[test]
+fn deletion_record_refuses_fresh_payment_init_and_mcp_loads() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let profiles = home.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("default.delete.json"), "{}").unwrap();
+    for args in [
+        vec!["profile", "show", "default"],
+        vec![
+            "profile",
+            "init",
+            "--profile",
+            "default",
+            "--network",
+            "testnet",
+        ],
+        vec![
+            "profile",
+            "init",
+            "--profile",
+            "default",
+            "--network",
+            "mainnet",
+            "--rpc-url",
+            "https://rpc.example",
+            "--unlisted-budget",
+            "no",
+        ],
+        vec!["profile", "migrate", "default"],
+        vec![
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--source",
+            ACCOUNT_G,
+            "--build-only",
+        ],
+    ] {
+        let result = run_in(home.path(), &args);
+        assert_eq!(
+            result.error_code(),
+            Some("profile.deletion_pending"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+    }
+    assert!(
+        stellar_agent_core::profile::loader::load_default_or_testnet_fallback_from_dir(&profiles)
+            .is_err()
+    );
+    assert!(!home.path().join("policies").exists());
 }

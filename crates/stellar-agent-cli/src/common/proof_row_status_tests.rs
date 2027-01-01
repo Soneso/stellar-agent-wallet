@@ -18,12 +18,15 @@
 use serde_json::{Value, json};
 use stellar_agent_core::audit_log::{AuditWriterRegistry, inspect_outbox};
 
-use crate::commands::accounts::create::tests::mainnet_full as create;
-use crate::commands::claim::tests::mainnet_full as claim;
-use crate::commands::pay::tests::mainnet_full as pay;
-use crate::commands::trustline::tests::mainnet_full as trustline;
-use crate::common::mainnet_presence::driver;
-use crate::common::mainnet_write_fixture::{AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, Spec};
+use crate::commands::accounts::create::tests::protected_full as create;
+use crate::commands::approve::status::tests::dispatch;
+use crate::commands::claim::tests::protected_full as claim;
+use crate::commands::pay::tests::protected_full as pay;
+use crate::commands::trustline::tests::protected_full as trustline;
+use crate::common::presence::driver;
+use crate::common::protected_write_fixture::{
+    AGENT_SEED, DESTINATION, ISSUER, ProtectedWriteFixture, Spec,
+};
 use crate::test_rpc::ClassicRpc;
 
 /// One classic CLI value verb.
@@ -51,33 +54,29 @@ impl Verb {
     /// A profile name unique to this verb and `case`; the audit writer
     /// registry is process-wide.
     fn name(self, case: usize) -> &'static str {
-        const NAMES: [[&str; 5]; 4] = [
+        const NAMES: [[&str; 4]; 4] = [
             [
                 "row-approval-pay",
                 "row-operation-pay",
                 "row-outbox-pay",
-                "row-outcome-pay",
                 "row-valid-pay",
             ],
             [
                 "row-approval-claim",
                 "row-operation-claim",
                 "row-outbox-claim",
-                "row-outcome-claim",
                 "row-valid-claim",
             ],
             [
                 "row-approval-create",
                 "row-operation-create",
                 "row-outbox-create",
-                "row-outcome-create",
                 "row-valid-create",
             ],
             [
                 "row-approval-trustline",
                 "row-operation-trustline",
                 "row-outbox-trustline",
-                "row-outcome-trustline",
                 "row-valid-trustline",
             ],
         ];
@@ -114,29 +113,29 @@ impl Verb {
     }
 
     /// Runs the verb through its command entry under `business_id`.
-    async fn run(self, fixture: &MainnetFixture, business_id: &str) -> (i32, Value) {
+    async fn run(self, fixture: &ProtectedWriteFixture, business_id: &str) -> (i32, Value) {
         let id = Some(business_id.to_owned());
         match self {
             Self::Pay => {
-                let mut args = pay::mainnet_args(fixture);
+                let mut args = pay::protected_args(fixture);
                 args.business_id = id;
                 let r = pay::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Claim => {
-                let mut args = claim::mainnet_args(fixture);
+                let mut args = claim::protected_args(fixture);
                 args.business_id = id;
                 let r = claim::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Create => {
-                let mut args = create::mainnet_args(fixture);
+                let mut args = create::protected_args(fixture);
                 args.business_id = id;
                 let r = create::run(fixture, &args).await;
                 (r.code, r.envelope)
             }
             Self::Trustline => {
-                let mut args = trustline::mainnet_args(fixture);
+                let mut args = trustline::protected_args(fixture);
                 args.business_id = id;
                 let r = trustline::run(fixture, &args).await;
                 (r.code, r.envelope)
@@ -147,30 +146,11 @@ impl Verb {
 
 /// Answers every later presence ceremony with the fixture credential under
 /// `flags`: 5 is a verified assertion, 1 lacks user verification.
-fn present(fixture: &mut MainnetFixture, flags: u8) {
+fn present(fixture: &mut ProtectedWriteFixture, flags: u8) {
     fixture.present_with(driver::credential(
         stellar_agent_test_support::webauthn::fixture_authenticator(),
         flags,
     ));
-}
-
-/// Runs `stellar-agent <words>` through the parsed command's dispatch and
-/// returns its exit code and envelope.
-async fn dispatch(words: &[&str]) -> (i32, Value) {
-    use clap::Parser as _;
-    let parsed =
-        crate::Cli::try_parse_from(std::iter::once("stellar-agent").chain(words.iter().copied()))
-            .unwrap();
-    crate::common::render::take_rendered_for_test();
-    let code = match parsed.command {
-        crate::Commands::Approve(args) => crate::commands::approve::dispatch(args).await,
-        crate::Commands::Tx(args) => crate::commands::tx::run(&args).await,
-        _ => panic!("not a status command: {words:?}"),
-    };
-    let envelope = crate::common::render::take_rendered_for_test()
-        .pop()
-        .unwrap();
-    (code, envelope)
 }
 
 /// Every file of the data root with its bytes (lock files by length).
@@ -220,7 +200,7 @@ impl Checks {
 /// holder's registry name in `held`, and then answers with a verified
 /// assertion.
 fn present_while_another_process_holds_the_writer(
-    fixture: &mut MainnetFixture,
+    fixture: &mut ProtectedWriteFixture,
     name: &'static str,
     held: &std::rc::Rc<std::cell::RefCell<Option<HeldWriter>>>,
 ) {
@@ -284,8 +264,8 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         let nonce = entries[0].approval_nonce.clone();
 
         let before = data_root();
-        let (code, first) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-        let (_, second) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (code, first) = dispatch(name, &["approve", "status", &nonce]).await;
+        let (_, second) = dispatch(name, &["approve", "status", &nonce]).await;
         let data = &first["data"];
         checks.eq(verb, "status exit", &json!(code), &json!(0));
         checks.eq(verb, "state", &data["state"], &json!("pending"));
@@ -300,7 +280,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
             verb,
             "verification",
             &data["verification"],
-            &json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
+            &json!({"supported": true, "valid": false, "reason": "not_attested"}),
         );
         checks.eq(verb, "reusable", &data["reusable"], &json!(false));
         checks.holds(
@@ -317,7 +297,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         present(&mut fixture, 5);
         let (code, sent) = verb.run(&fixture, &business_id).await;
         checks.eq(verb, "consuming run", &json!(code), &json!(0));
-        let (_, after) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (_, after) = dispatch(name, &["approve", "status", &nonce]).await;
         checks.eq(
             verb,
             "state after",
@@ -338,7 +318,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         );
         drop(fixture);
 
-        let name = verb.name(4);
+        let name = verb.name(3);
         let mut fixture = verb.spec(name).build().await;
         let held = std::rc::Rc::new(std::cell::RefCell::new(None));
         present_while_another_process_holds_the_writer(&mut fixture, name, &held);
@@ -354,7 +334,7 @@ async fn every_cli_row_reports_its_approval_without_consuming_it() {
         let entries = fixture.pending_entries();
         assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
         let nonce = entries[0].approval_nonce.clone();
-        let (_, valid) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (_, valid) = dispatch(name, &["approve", "status", &nonce]).await;
         checks.eq(
             verb,
             "attested state",
@@ -408,15 +388,7 @@ async fn every_cli_row_reports_its_operation_and_next_step() {
         );
         let tx_hash = sent["error"]["details"]["tx_hash"].clone();
 
-        let (code, view) = dispatch(&[
-            "tx",
-            "status",
-            "--business-id",
-            &business_id,
-            "--profile",
-            name,
-        ])
-        .await;
+        let (code, view) = dispatch(name, &["tx", "status", "--business-id", &business_id]).await;
         let operation = &view["data"]["operation"];
         checks.eq(verb, "status exit", &json!(code), &json!(0));
         checks.eq(
@@ -545,42 +517,6 @@ async fn every_cli_row_keeps_its_queued_consent_row_until_the_holder_drains() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// audit.outcome_row on mainnet
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// For each verb on mainnet, a consented run that the endpoint reports
-/// applied writes exactly one value audit row: the `value_action_pending`
-/// row the mainnet recorder writes with its anchored facts before the send.
-/// The reported answer writes no further value row.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn every_cli_row_writes_one_value_row_on_mainnet() {
-    let mut failures = Vec::new();
-    for verb in Verb::ALL {
-        let name = verb.name(3);
-        let mut fixture = verb.spec(name).build().await;
-        present(&mut fixture, 5);
-        let business_id = crate::common::business_entry::fresh_business_id();
-        let (code, sent) = verb.run(&fixture, &business_id).await;
-        let counts: Vec<usize> = [
-            "value_action_pending",
-            "value_action_submitted",
-            "value_action_failed",
-        ]
-        .iter()
-        .map(|kind| fixture.audit_rows(kind).len())
-        .collect();
-        if code != 0 || counts != [1, 0, 0] {
-            failures.push(format!(
-                "{}: exit {code}, pending/submitted/failed rows {counts:?}: {sent}",
-                verb.id()
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // sizing.accounting_inputs_mainnet
 // ─────────────────────────────────────────────────────────────────────────────
 //
@@ -662,7 +598,7 @@ impl Verb {
     /// fee stay retained: the balance less one and a half calls at a fee of
     /// 100 stroops.
     fn accounting_rule(self, input: Input) -> String {
-        use crate::common::mainnet_write_fixture::{
+        use crate::common::protected_write_fixture::{
             NEW_ACCOUNT, balance_floor, claim_rule, create_rule, pay_rule, trustline_rule,
         };
         let debit = self.debit();
@@ -717,7 +653,7 @@ impl Verb {
 }
 
 /// The number of records of each bucket of `fixture`'s window.
-fn bucket_rows(fixture: &MainnetFixture) -> std::collections::BTreeMap<String, usize> {
+fn bucket_rows(fixture: &ProtectedWriteFixture) -> std::collections::BTreeMap<String, usize> {
     fixture.window_body()["entries"]
         .as_array()
         .unwrap()
@@ -745,6 +681,7 @@ fn bucket_rows(fixture: &MainnetFixture) -> std::collections::BTreeMap<String, u
 /// obligation, read from the window, crosses it. Every bucket of the window
 /// keeps the one record of the sent call, and the refusal adds none.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_cli_row_sizes_its_second_call_from_persisted_accounting() {
     let mut checks = Checks::default();
@@ -821,11 +758,10 @@ async fn every_cli_row_sizes_its_second_call_from_persisted_accounting() {
 #[test]
 fn the_verb_table_matches_its_matrix_cells() {
     const MODULE: &str = "common::proof_row_status_tests::";
-    const TESTS: [&str; 5] = [
+    const TESTS: [&str; 4] = [
         "every_cli_row_reports_its_approval_without_consuming_it",
         "every_cli_row_reports_its_operation_and_next_step",
         "every_cli_row_keeps_its_queued_consent_row_until_the_holder_drains",
-        "every_cli_row_writes_one_value_row_on_mainnet",
         "every_cli_row_sizes_its_second_call_from_persisted_accounting",
     ];
     let matrix: toml::Table = toml::from_str(include_str!(

@@ -23,29 +23,26 @@ thiserror = { workspace = true }
 rand_core = { workspace = true }
 directories = { workspace = true }
 tracing = { workspace = true }
-# XChaCha20-Poly1305 AEAD for the env-key protection mode. 0.11.0 verified
-# current latest stable at authoring time (2026-07-11); no other AEAD crate
-# is already in the workspace dependency tree (checked Cargo.lock).
 chacha20poly1305 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 stellar-agent-windows-identity = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+stellar-agent-windows-identity = { workspace = true, features = ["test-helpers"] }
 
 [dev-dependencies]
 stellar-agent-headless-keyring = { path = ".", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
-# Dev-only: pins byte-equality between this crate's replicated canonical-root
-# derivation and stellar-agent-core's `canonical_data_root`. Never a
-# production dependency of this crate — see `headless_keyring_path`'s rustdoc
-# for why this crate cannot depend on stellar-agent-core in `[dependencies]`.
-stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 
 [features]
-# STELLAR_AGENT_HOME override on headless_keyring_path, for the CLI/MCP
-# acceptance-test harness, plus scoped Windows DPAPI protect-result injection.
-# Never enabled in a release build.
+# Lets STELLAR_AGENT_HOME move the store file and lets a Windows test inject a
+# DPAPI protect result. Never enable in a release build.
 test-helpers = []
 
 [lints]

@@ -1,133 +1,49 @@
-// Stellar Agent Wallet — remote-approval post-authentication browser glue.
+// Page script of the remote approval server: the inbox and the passkey
+// ceremony of each decision. The server sends it only to a live session.
 //
-// Same-origin, no build step. Served behind the session cookie at
-// GET /static/app.js, and loaded AFTER /static/app-shared.js, which carries the
-// rendering both approval surfaces share; this file holds only what is specific
-// to the remote server: its CSRF header and the per-action passkey ceremony.
-// Loaded on both the inbox shell and the per-approval detail page; detects
-// which page it is on by the presence of the corresponding JSON data island
-// (#pending-data or #approval-data).
+// /static/app-shared.js must load first; it publishes the helpers this file
+// uses. The JSON data island of the page selects the part that runs:
+// #pending-data the inbox, #approval-data the detail page.
 //
-// Inbox: reads #pending-data, renders one row per pending approval (each a
-// link to /approval/<nonce>), then re-fetches /pending.json every two
-// seconds to keep the rows and the document-title badge current.
-//
-// Detail: reads #approval-data (nonce, CSRF value and view digest) and wires
-// the Approve / Reject buttons to the full per-action ceremony: mint a
-// challenge bound to THIS approval (POST /approval/<nonce>/challenge; an
+// Every approve and every reject needs a fresh passkey assertion over a
+// challenge minted for this approval; the login assertion is not enough. An
 // approve sends the view digest the page rendered, so the challenge binds the
-// terms shown here), run navigator.credentials.get over it, then POST the
-// resulting assertion to /approval/<nonce>/decision. A fresh passkey assertion
-// is required for every approve or reject, not just for login.
+// terms shown here.
 //
-// # DOM discipline
-//
-// Every node is built with createElement and filled with textContent. Nothing
-// here assigns innerHTML or inserts markup, so no server-supplied value can
-// become an element regardless of what it contains.
+// Server values reach the page as textContent. Nothing here assigns innerHTML
+// or inserts markup, so no server value can become an element.
 
 (function () {
   "use strict";
 
   var shared = stellarAgentApproval;
   var CSRF_HEADER = "x-stellar-remote-approval-csrf";
-
-  function b64urlToBytes(b64url) {
-    var b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
-    var pad = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    var bin = atob(pad);
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
-  }
-
-  function bytesToB64url(bytes) {
-    var bin = "";
-    var arr = new Uint8Array(bytes);
-    for (var i = 0; i < arr.length; i++) {
-      bin += String.fromCharCode(arr[i]);
-    }
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  }
+  // The WebAuthn ceremony timeout in milliseconds.
+  var WEBAUTHN_TIMEOUT_MS = 60000;
 
   function assertionToWire(assertion) {
     return {
       id: assertion.id,
       response: {
-        authenticator_data: bytesToB64url(assertion.response.authenticatorData),
-        client_data_json: bytesToB64url(assertion.response.clientDataJSON),
-        signature: bytesToB64url(assertion.response.signature),
+        authenticator_data: shared.b64urlEncode(assertion.response.authenticatorData),
+        client_data_json: shared.b64urlEncode(assertion.response.clientDataJSON),
+        signature: shared.b64urlEncode(assertion.response.signature),
       },
     };
   }
 
-  // ── Inbox ──────────────────────────────────────────────────────────────
-
-  function updateBadge(count) {
-    var base = "Stellar Agent Wallet — Remote Approval";
-    document.title = count > 0 ? "(" + count + ") " + base : base;
-  }
-
-  function startInbox(island) {
-    var container = document.getElementById("inbox");
-    var status = document.getElementById("status");
-
-    function apply(data) {
-      var pending = data.pending || [];
-      shared.renderInbox(container, pending);
-      updateBadge(pending.length);
-      if (status) {
-        status.textContent = shared.subtitleText(pending.length, 0);
-      }
-    }
-
-    apply(island);
-
-    function poll() {
-      fetch("/pending.json", { headers: { Accept: "application/json" } })
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (data) {
-            apply(data);
-          }
-        })
-        .catch(function () {
-          /* transient; next tick retries */
-        });
-    }
-
-    setInterval(poll, 2000);
-  }
-
-  // ── Detail / per-action ceremony ──────────────────────────────────────
-
-  function replyOf(resp) {
-    return resp
-      .json()
-      .catch(function () {
-        return {};
-      })
-      .then(function (data) {
-        return { ok: resp.ok, status: resp.status, data: data };
-      });
-  }
-
-  // Mints a challenge bound to THIS approval, signs it with the operator's
-  // passkey, then posts the decision. Both POSTs are status-checked: a refused
-  // mint (the request changed since this page rendered it) or a refused
-  // decision (rejected assertion, stale CSRF value, entry already resolved)
-  // means nothing was signed, and renders in the refusal treatment rather than
-  // as a status line the operator could read as success. A refused mint asks
-  // for no passkey.
+  // Mints a challenge bound to this approval, signs it with the operator's
+  // passkey, then posts the decision. A failed challenge request skips the
+  // passkey prompt. Both HTTP errors render as refusals, so the operator
+  // cannot read them as success. A decision whose answer is lost may be
+  // recorded, and its text says so. Only a final answer ends the page, so the
+  // operator can try again after any other.
   function decide(nonce, csrf, decision, viewDigest, result) {
     result.className = "result";
     result.textContent = "Requesting challenge…";
     shared.setPageState("busy");
     var encodedNonce = encodeURIComponent(nonce);
+    var decisionSent = false;
     var mintHeaders = {};
     mintHeaders[CSRF_HEADER] = csrf;
     var mint = { method: "POST", headers: mintHeaders };
@@ -140,8 +56,9 @@
       shared.setPageState("error");
     }
     return fetch("/approval/" + encodedNonce + "/challenge", mint)
-      .then(replyOf)
+      .then(shared.readReply)
       .then(function (minted) {
+        shared.requireOpen();
         if (!minted.ok) {
           refuse(minted);
           return;
@@ -150,38 +67,50 @@
         return navigator.credentials
           .get({
             publicKey: {
-              challenge: b64urlToBytes(minted.data.challenge),
+              challenge: shared.b64urlDecode(minted.data.challenge),
               userVerification: "required",
-              timeout: 60000,
+              timeout: WEBAUTHN_TIMEOUT_MS,
             },
           })
           .then(function (assertion) {
+            shared.requireOpen();
             result.textContent = "Working…";
             var headers = { "content-type": "application/json" };
             headers[CSRF_HEADER] = csrf;
+            var body = JSON.stringify({
+              decision: decision,
+              assertion: assertionToWire(assertion),
+            });
+            decisionSent = true;
             return fetch("/approval/" + encodedNonce + "/decision", {
               method: "POST",
               headers: headers,
-              body: JSON.stringify({
-                decision: decision,
-                assertion: assertionToWire(assertion),
-              }),
+              body: body,
             });
           })
-          .then(replyOf)
+          .then(shared.readReply)
           .then(function (res) {
+            shared.requireOpen();
             if (res.ok) {
               shared.renderResult(result, res.data);
               shared.setPageState("ok");
+              if (shared.isFinal(res.data)) {
+                shared.finish(res.data.status);
+              }
               return;
             }
             refuse(res);
           });
       })
       .catch(function (e) {
+        if (shared.isFinished()) {
+          return;
+        }
         console.error("stellar-agent approval: decision ceremony failed", e);
         result.className = "result refused";
-        result.textContent = "Not recorded: the request failed. Reload this page and try again.";
+        result.textContent = decisionSent
+          ? shared.NO_ANSWER
+          : "Not recorded: the request failed. Reload this page and try again.";
         shared.setPageState("error");
       });
   }
@@ -193,7 +122,7 @@
     var viewDigest = island.view_digest;
 
     shared.refreshTimestamps();
-    setInterval(shared.refreshTimestamps, 1000);
+    setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
 
     var approveBtn = document.getElementById("approve-btn");
     if (approveBtn) {
@@ -211,7 +140,7 @@
 
   var inboxIsland = shared.readIsland("pending-data");
   if (inboxIsland) {
-    startInbox(inboxIsland);
+    shared.startInbox(inboxIsland, "/pending.json");
   } else {
     var detailIsland = shared.readIsland("approval-data");
     if (detailIsland) {

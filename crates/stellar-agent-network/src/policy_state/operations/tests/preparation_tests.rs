@@ -16,6 +16,7 @@ fn base() -> IntentBaseFacts<'static> {
         profile_fee_cap: None,
         fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
         memo: MemoFact::Id(u64::MAX),
+        contract_fee_cap: None,
     }
 }
 
@@ -256,10 +257,22 @@ fn canonical_business_id_conflicts_on_changed_facts() {
         }
         let changed = preparation(classic_intent(facts, changed).unwrap());
         let before = file_bytes(&fx);
-        assert!(
-            matches!(changed.lookup(&mut fx.recorder(), &id), Err(error) if error.code() == "operation.business_id_conflict"),
-            "lookup {field}"
-        );
+        let error = changed.lookup(&mut fx.recorder(), &id).unwrap_err();
+        if field == "policy" {
+            assert_eq!(error.code(), "operation.policy_resigned");
+            assert!(
+                error
+                    .message()
+                    .contains("prepare it again with another business_id")
+            );
+        } else {
+            assert_eq!(
+                error.code(),
+                "operation.business_id_conflict",
+                "lookup {field}"
+            );
+            assert!(error.message().contains("check the status"));
+        }
         assert_eq!(
             changed
                 .open(
@@ -294,6 +307,111 @@ fn canonical_business_id_conflicts_on_changed_facts() {
         "concurrent open keeps the winner"
     );
     assert_eq!(winner.envelope_xdr(), Some("first"));
+}
+
+/// The opener that finds another process's record resumes it only when both
+/// built one transaction. Equal fees do not hide another footprint, allocation
+/// or restoration.
+#[test]
+#[serial]
+fn competing_contract_openers_must_hold_one_transaction() {
+    use stellar_agent_core::approval::fixtures::{sac_payment_intent, sac_payment_pending};
+    use stellar_xdr::{
+        Limits, Preconditions, ReadXdr as _, SorobanResourcesExtV0, SorobanTransactionDataExt,
+        TimeBounds, TimePoint, Transaction, TransactionEnvelope, TransactionExt, WriteXdr as _,
+    };
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let mut fx = Fx::new();
+    let entry = sac_payment_pending(
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        IntentAsset::Native,
+    );
+    let p = preparation(sac_payment_intent(&entry, [9; 32], 600_000));
+    let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64, ..
+    } = &entry.kind
+    else {
+        panic!("a payment entry")
+    };
+    let edited = |change: &dyn Fn(&mut Transaction)| {
+        let TransactionEnvelope::Tx(mut envelope) =
+            TransactionEnvelope::from_xdr_base64(envelope_xdr_b64, Limits::none()).unwrap()
+        else {
+            panic!("a V1 envelope")
+        };
+        envelope.tx.cond = Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(1_000),
+        });
+        let TransactionExt::V1(data) = &mut envelope.tx.ext else {
+            panic!("Soroban data")
+        };
+        let account = stellar_xdr::LedgerKey::Account(stellar_xdr::LedgerKeyAccount {
+            account_id: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+                stellar_xdr::Uint256([1; 32]),
+            )),
+        });
+        data.resources.footprint.read_write = vec![account].try_into().unwrap();
+        change(&mut envelope.tx);
+        TransactionEnvelope::Tx(envelope)
+            .to_xdr_base64(Limits::none())
+            .unwrap()
+    };
+    let mut open = |envelope: &str| {
+        p.open(
+            &mut fx.recorder(),
+            BusinessId::parse("contract-opener").unwrap(),
+            OperationTool::CliPay,
+            OperationKind::Pay,
+            envelope,
+        )
+    };
+    let first = edited(&|_| {});
+    let OpenedEntry::Resume(winner) = open(&first).unwrap() else {
+        panic!("a new record")
+    };
+    let later = edited(&|tx| {
+        tx.seq_num.0 += 1;
+        tx.cond = Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(2_000),
+        });
+    });
+    let OpenedEntry::Resume(resumed) = open(&later).unwrap() else {
+        panic!("the winner's record")
+    };
+    assert_eq!(resumed.id(), winner.id());
+    assert_eq!(resumed.envelope_xdr(), Some(first.as_str()));
+
+    /// A case name and its change to the Soroban data.
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn(&mut stellar_xdr::SorobanTransactionData),
+    );
+    let cases: [Case<'_>; 3] = [
+        ("footprint", &|data| {
+            data.resources.footprint.read_write = Default::default();
+        }),
+        ("allocation", &|data| data.resources.write_bytes += 1),
+        ("restoration", &|data| {
+            data.ext = SorobanTransactionDataExt::V1(SorobanResourcesExtV0 {
+                archived_soroban_entries: vec![0].try_into().unwrap(),
+            });
+        }),
+    ];
+    for (case, change) in cases {
+        let other = edited(&|tx| {
+            if let TransactionExt::V1(data) = &mut tx.ext {
+                change(data);
+            }
+        });
+        assert_eq!(
+            open(&other).unwrap_err().code(),
+            "simulation.divergence",
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -332,7 +450,7 @@ fn canonical_business_id_replays_without_balance_read() {
     assert_eq!(terminal.state, OperationState::Expired);
     fx.rewrite(|wire| {
         wire.operations.as_mut().unwrap().records[0].result = Some(OperationResult {
-            error_code: Some("operation.expired".into()),
+            error_code: Some("network.mainnet_authorization_refused".into()),
             ..OperationResult::default()
         });
     });
@@ -342,9 +460,9 @@ fn canonical_business_id_replays_without_balance_read() {
         panic!()
     };
     assert_eq!(
-        repeated.result.unwrap().error_code.as_deref(),
-        Some("operation.expired"),
-        "retained claim returns its stored outcome without a balance read"
+        crate::operation_entry::replay_json(&repeated)["operation"]["error_code"],
+        "network.mainnet_authorization_refused",
+        "the replay shows the stored code, also one that the wallet no longer writes"
     );
     fx.clock.set(T0 - 1);
     assert!(
@@ -623,6 +741,7 @@ fn canonical_pending_record_binds_intent_and_signed_interval() {
 }
 
 #[test]
+#[serial(clock)]
 #[serial]
 fn intent_handoff_authenticates_the_link() {
     use crate::operation_entry::{
@@ -630,17 +749,32 @@ fn intent_handoff_authenticates_the_link() {
     };
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    // Keep the consent as after its payload is released.
+    let consent = {
+        let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            FixedWall(T0 + 1),
+        ));
+        let mut approvals = crate::policy_state::approvals::tests::Fx::new(TTL_MS);
+        approvals.open();
+        let mut consent = approvals.consent().record.consent.unwrap();
+        consent.payload = None;
+        consent
+    };
     let mut fx = Fx::new();
+    fx.profile.mcp_signer_default.account = SOURCE.into();
     let (_, _, payload) = payloads().remove(0);
     let intent = classic_intent(base(), payload).unwrap();
-    let envelope = crate::operation_entry::intent_envelope(
-        &intent,
-        "Public Global Stellar Network ; September 2015",
-        1,
-        100,
-        T0 / 1000 + 60,
-    )
-    .unwrap();
+    let build = |intent: &ClassicIntent, sequence| {
+        crate::operation_entry::intent_envelope(
+            intent,
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            sequence,
+            100,
+            T0 / 1000 + 60,
+        )
+        .unwrap()
+    };
+    let envelope = build(&intent, 1);
     let OpenedEntry::Resume(handle) = preparation(intent.clone())
         .open(
             &mut fx.recorder(),
@@ -655,7 +789,7 @@ fn intent_handoff_authenticates_the_link() {
     };
     let mut entry = pending(&intent, &envelope);
     stage_pending(&mut entry, Some(&intent), 300_000).unwrap();
-    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], 120_000);
+    let facts = pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], TTL_MS);
     crate::policy_state::ApprovalRecorder::new(&fx.store, &fx.profile, &mut fx.sink, "pending")
         .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval)
         .unwrap();
@@ -669,29 +803,40 @@ fn intent_handoff_authenticates_the_link() {
         Some(intent.clone())
     );
     let (_, _, claim) = payloads().remove(3);
-    let mut wrong_kind = entry.clone();
-    wrong_kind.kind = pending(&classic_intent(base(), claim).unwrap(), &envelope).kind;
-    assert!(
-        intent_for_consent(&fx.store, &fx.profile, &wrong_kind, &scope).is_err(),
-        "handoff refuses the wrong inbox kind"
-    );
+    let claim = classic_intent(base(), claim).unwrap();
+    let claim_kind = pending(&claim, &build(&claim, 1)).kind;
     let original = fx.wire();
-    let mut codes = Vec::new();
-    for case in [
-        "link",
-        "subject",
-        "slot-digest",
-        "record-digest",
-        "malformed",
-        "unknown",
-        "envelope",
-        "revoked",
-        "clock",
+    let mut consumed = original.clone();
+    consumed.operations.as_mut().unwrap().records[0].envelope_xdr = Some(build(&intent, 2));
+    let used = &mut consumed.approvals.as_mut().unwrap().records[0];
+    used.state = crate::policy_state::ApprovalState::Consumed;
+    used.consumed_at_ms = Some(consent.consent_at_ms);
+    used.consent = Some(consent);
+
+    // A broken link or record digest fails the authenticated load. Other
+    // mismatches reach the handoff's comparisons.
+    for (baseline, case, expected) in [
+        (&consumed, "kind", "approval.wrong_kind"),
+        (&consumed, "subject", "approval.wrong_kind"),
+        (&consumed, "clock", "approval.wrong_kind"),
+        (&original, "kind", "approval.wrong_kind"),
+        (&original, "link", "submission.record_unavailable"),
+        (&original, "subject", "approval.wrong_kind"),
+        (&original, "slot-digest", "approval.wrong_kind"),
+        (&original, "record-digest", "submission.record_unavailable"),
+        (&original, "malformed", "approval.wrong_kind"),
+        (&original, "unknown", "approval.wrong_kind"),
+        (&original, "envelope", "approval.wrong_kind"),
+        (&original, "revoked", "approval.revoked"),
+        (&original, "clock", "approval.wrong_kind"),
     ] {
-        let mut changed = original.clone();
+        let mut candidate = entry.clone();
+        let mut changed = baseline.clone();
         let operation = &mut changed.operations.as_mut().unwrap().records[0];
         let approval = &mut changed.approvals.as_mut().unwrap().records[0];
+        let state = approval.state;
         match case {
+            "kind" => candidate.kind = claim_kind.clone(),
             "link" => operation.approval_record_id = None,
             "subject" => approval.subject[0] ^= 1,
             "slot-digest" => {
@@ -737,35 +882,20 @@ fn intent_handoff_authenticates_the_link() {
             _ => unreachable!(),
         }
         fx.store.seal_unchecked_for_test(&fx.profile, &changed);
-        codes.push((
-            case,
-            intent_for_consent(&fx.store, &fx.profile, &entry, &scope)
+        assert_eq!(
+            intent_for_consent(&fx.store, &fx.profile, &candidate, &scope)
                 .unwrap_err()
                 .code(),
-        ));
-        fx.store.seal_unchecked_for_test(&fx.profile, &original);
+            expected,
+            "{state:?} {case}"
+        );
+        fx.store.seal_unchecked_for_test(&fx.profile, baseline);
         assert_eq!(
             intent_for_consent(&fx.store, &fx.profile, &entry, &scope).unwrap(),
             Some(intent.clone()),
-            "fresh authenticated read after {case}"
+            "fresh authenticated read after {state:?} {case}"
         );
     }
-    // A broken link or record digest fails the authenticated load; every
-    // other row loads and refuses at the handoff's own comparison.
-    assert_eq!(
-        codes,
-        vec![
-            ("link", "submission.record_unavailable"),
-            ("subject", "approval.wrong_kind"),
-            ("slot-digest", "approval.wrong_kind"),
-            ("record-digest", "submission.record_unavailable"),
-            ("malformed", "approval.wrong_kind"),
-            ("unknown", "approval.wrong_kind"),
-            ("envelope", "approval.wrong_kind"),
-            ("revoked", "approval.revoked"),
-            ("clock", "approval.wrong_kind"),
-        ]
-    );
     for changed in [
         CanonicalUse {
             chain_id: "stellar:testnet",
@@ -797,6 +927,136 @@ fn intent_handoff_authenticates_the_link() {
         None,
         "legacy absence stays distinct"
     );
+
+    // A policy-only attempt leaves the waiting approval unused.
+    let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![]);
+    let mut attempt = mint_attempt(&handle, &mint);
+    attempt.envelope = Some(AttemptEnvelope {
+        unsigned_envelope_sha256: crate::operation_entry::unsigned_envelope_sha256(&envelope),
+        xdr: envelope,
+    });
+    fx.recorder().begin_attempt(&handle, &attempt).unwrap();
+    assert_eq!(
+        fx.wire().approvals.unwrap().records[0].state,
+        crate::policy_state::ApprovalState::Pending
+    );
+    fx.profile.mcp_signer_default.account = crate::operation_entry::tests::DESTINATION.into();
+    assert_eq!(
+        intent_for_consent(&fx.store, &fx.profile, &entry, &scope)
+            .unwrap_err()
+            .code(),
+        "approval.consumed"
+    );
+}
+
+/// The one lookup of the CLI consent, the approval page and the completion
+/// gives a contract payment's intent only when the entry's own transaction fits
+/// that intent, the footprint rules and the current policy's total cap.
+#[test]
+#[serial]
+fn contract_consent_checks_the_entry_against_the_current_policy() {
+    use crate::operation_entry::{consent_intent, pending_approval_facts, stage_pending};
+    use stellar_agent_core::approval::{
+        PendingApproval, fixtures,
+        protected_fixtures::{ProtectedConsentFixture, set_fixture_signer, with_contract_payments},
+    };
+    use stellar_agent_core::{profile::caip2::Caip2, sac_payment::SacPaymentContext};
+    use stellar_xdr::{Limits, TransactionEnvelope, TransactionExt, WriteXdr as _};
+    /// The fee of the fixture transfer.
+    const TOTAL: u32 = 500_100;
+    let native = SacPaymentContext::new(Caip2::Mainnet, IntentAsset::Native).unwrap();
+    let issued = IntentAsset::Issued {
+        code: "USD".to_owned(),
+        issuer: SOURCE.to_owned(),
+    };
+    let issued = SacPaymentContext::new(Caip2::Mainnet, issued).unwrap();
+    for (case, context, cap, foreign_key, refusal) in [
+        ("approved", &native, TOTAL, false, None),
+        (
+            "another asset context",
+            &issued,
+            TOTAL,
+            false,
+            Some("approval.entry_inconsistent"),
+        ),
+        (
+            "a lower policy cap",
+            &native,
+            TOTAL - 1,
+            false,
+            Some("validation.contract_transfer_fee_exceeded"),
+        ),
+        (
+            "another footprint",
+            &native,
+            TOTAL,
+            true,
+            Some("validation.contract_payment_footprint"),
+        ),
+    ] {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let consent = ProtectedConsentFixture::with_profile("ops", set_fixture_signer);
+        let body = consent.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        );
+        consent.write_signed(&with_contract_payments(&body, "unlisted", cap));
+        let policy = consent.current_policy();
+        let mut fx = Fx::with_profile(TempDir::new().unwrap(), consent.profile().clone(), None);
+        let approved = fixtures::sac_payment_pending(Caip2::Mainnet, IntentAsset::Native);
+        let intent = fixtures::sac_payment_intent(&approved, policy.digest(), TOTAL);
+        let mut transfer = fixtures::sac_transfer(context);
+        if foreign_key {
+            let TransactionExt::V1(data) = &mut transfer.tx.ext else {
+                panic!("Soroban data")
+            };
+            data.resources.footprint.read_only = vec![stellar_xdr::LedgerKey::Account(
+                stellar_xdr::LedgerKeyAccount {
+                    account_id: stellar_xdr::AccountId(
+                        stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256([9; 32])),
+                    ),
+                },
+            )]
+            .try_into()
+            .unwrap();
+        }
+        let envelope = TransactionEnvelope::Tx(transfer)
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+        let OpenedEntry::Resume(handle) = preparation(intent.clone())
+            .open(
+                &mut fx.recorder(),
+                BusinessId::parse("contract-consent").unwrap(),
+                OperationTool::CliPay,
+                OperationKind::Pay,
+                &envelope,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut entry = PendingApproval::new_sac_payment_pending_until(
+            envelope,
+            context.clone(),
+            "1000".to_owned(),
+            T0,
+            T0 + 120_000,
+            T0,
+        )
+        .unwrap();
+        stage_pending(&mut entry, Some(&intent), 300_000).unwrap();
+        let facts =
+            pending_approval_facts(&entry, &handle, intent.approved_kind(), [0; 32], 120_000);
+        crate::policy_state::ApprovalRecorder::new(&fx.store, &fx.profile, &mut fx.sink, "pending")
+            .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval)
+            .unwrap();
+        let found = consent_intent(&fx.store, &fx.profile, &entry, &policy);
+        match refusal {
+            None => assert_eq!(found.unwrap(), Some(intent), "{case}"),
+            Some(code) => assert_eq!(found.unwrap_err().code(), code, "{case}"),
+        }
+    }
 }
 
 /// Under a canonical preparation, a business id that holds an envelope record

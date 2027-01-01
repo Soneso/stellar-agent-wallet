@@ -1,7 +1,6 @@
 # cargo-deny configuration.
 
 [advisories]
-# Fail on crates with an active security advisory or that have been yanked.
 yanked = "deny"
 # Advisories and yanked crates accepted on purpose, each with its rationale.
 ignore = [
@@ -17,51 +16,32 @@ ignore = [
     # 0.7.6, which elliptic-curve 0.14 uses. soroban-env-host, reached through
     # stellar-accounts and stellar-governance -> soroban-sdk, requires
     # elliptic-curve 0.13, k256 0.13, and p256 0.13 in its newest release,
-    # 30.0.0, so crypto-bigint 0.5.5 stays in the lock. The wallet's only
-    # production use of this graph is webauthn/sig_normalize.rs in the
-    # smart-account crate: it parses an authenticator's P-256 signature and
-    # normalizes its public s value. Passkey private keys never enter the
-    # wallet, every P-256 signing call is test code, and signature verification
-    # runs through webauthn-rs-core. k256 is reached only through
+    # 30.0.0, so crypto-bigint 0.5.5 stays in the lock. Core uses p256 to
+    # normalize signatures and verify assertions in approval/webauthn.rs,
+    # and to validate registration keys in approval/webauthn_registration/mod.rs.
+    # Passkey private keys never enter the wallet, and every P-256 signing
+    # call is test code. k256 is reached only through
     # soroban-env-host, whose host functions the wallet never runs: production
     # code builds no Env and simulates over RPC. Remove this entry once
     # soroban-env-host accepts elliptic-curve 0.14 and the workspace p256 pin
     # moves to 0.14.
     "RUSTSEC-2026-0387", # crypto-bigint: secret-dependent branches
-    # RUSTSEC-2026-0462: the Streamable HTTP clients of rmcp before 3.9.0 read
-    # non-streaming HTTP response bodies into memory without a size limit. That
-    # code compiles only under the rmcp features
-    # transport-streamable-http-client-reqwest and
-    # transport-streamable-http-client-unix-socket. The workspace enables
-    # server, macros, transport-io and schemars, no crate adds a feature, and
-    # no other dependency depends on rmcp. The MCP server speaks over stdio and
-    # test MCP sessions over stdio or in-process duplex streams; the wallet
-    # never runs an rmcp HTTP client. The fix is only in rmcp 3.9.0, two major
-    # versions above the pinned 1.8.0. Remove this entry once the server moves
-    # to rmcp 3.9 or later.
-    "RUSTSEC-2026-0462", # rmcp: unbounded response bodies in the HTTP clients
     # RUSTSEC-2026-0543: chrono is unmaintained, and no release resolves the
-    # advisory. Dependency paths to chrono 0.4.45: rmcp 1.8.0, as a
-    # non-optional dependency; the rmcp schemars feature -> schemars 1.2.1 with
-    # its chrono04 feature; stellar-rpc-client 30.0.0 -> serde-aux 4.7.0 with
-    # its default chrono feature. rmcp uses chrono for the lastModified field of
-    # content annotations (src/model/annotated.rs:21), the RFC 3339 timestamps
-    # of its task manager (src/task_manager.rs:104), and the text of its request
-    # timeout error (src/service.rs:87). schemars uses it only for the JSON
-    # schemas of chrono types (src/json_schema_impls/chrono04.rs, compiled
-    # through src/json_schema_impls/mod.rs:66). serde-aux uses it only in two
-    # timestamp deserializers (src/field_attributes.rs:200 and :235) that
+    # advisory. One dependency path to chrono 0.4.45 is active:
+    # stellar-rpc-client 30.0.0 -> serde-aux 4.7.0 with its default chrono
+    # feature. The lock file also lists chrono under serde_with, whose chrono
+    # feature nothing enables. serde-aux uses chrono only in two timestamp
+    # deserializers (src/field_attributes.rs:200 and :235) that
     # stellar-rpc-client does not import. No workspace crate names or calls
-    # chrono, sets an annotation timestamp, or runs the rmcp task manager. An
-    # unmaintained advisory reports no vulnerability. Remove this entry once
-    # rmcp and schemars release versions without chrono and stellar-rpc-client
-    # stops enabling the serde-aux chrono feature, or chrono gets a maintained
-    # release.
+    # chrono. An unmaintained advisory reports no vulnerability. Remove this
+    # entry once stellar-rpc-client stops enabling the serde-aux chrono feature,
+    # or chrono gets a maintained release.
     "RUSTSEC-2026-0543", # chrono: unmaintained
 ]
 
 [licenses]
-# Only permissive licenses are accepted.
+# The accepted licenses. An entry beyond the common permissive ones names the
+# crate that needs it.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -69,34 +49,28 @@ allow = [
     "CC0-1.0",
     "Unicode-3.0",
     "Zlib",
-    # ISC: ring (TLS crypto provider via reqwest rustls-tls).
+# ISC: ring, the TLS crypto provider of reqwest.
     "ISC",
-    # CDLA-Permissive-2.0: Mozilla CA root bundle (webpki-roots) used by the
-    # rustls-tls webpki-roots default; a permissive data licence for the cert set.
+# CDLA-Permissive-2.0: the Mozilla CA root bundle in webpki-roots.
     "CDLA-Permissive-2.0",
-    # BSD-2-Clause: arrayref (transitive via blake3); fully permissive.
+# BSD-2-Clause: arrayref, through blake3.
     "BSD-2-Clause",
-    # MPL-2.0: option-ext (transitive via directories); file-level weak copyleft
-    # that applies only to its own sources, which we use unmodified.
+# MPL-2.0: option-ext, through directories. The license covers only its own
+# files, which the wallet uses unmodified.
     "MPL-2.0",
-    # Apache-2.0 WITH LLVM-exception: wasmparser + wasm-encoder (transitives of
-    # soroban-spec-tools). The LLVM exception adds a linking exception to the
-    # standard Apache-2.0, making it more permissive, not less.
+# Apache-2.0 WITH LLVM-exception: wasmparser and wasm-encoder, through
+# soroban-spec-tools.
     "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.9
 
-# `nacl` is LGPL-3.0-or-later. It is a wasm32-only transitive dependency of
-# stellar-baselib and is never compiled into the native (macOS/Linux/Windows)
-# binaries this project builds, so the copyleft terms do not reach the shipped
-# artifacts. The allowance is scoped narrowly to this one crate rather than
-# permitting LGPL workspace-wide.
+# LGPL-3.0-or-later. stellar-baselib uses nacl on wasm32 only, so no released
+# binary contains it. The exception covers this crate alone.
 [[licenses.exceptions]]
 name = "nacl"
 allow = ["LGPL-3.0-or-later"]
 
 [bans]
-# Surface, but do not fail on, multiple versions of the same crate.
 multiple-versions = "warn"
 
 [sources]

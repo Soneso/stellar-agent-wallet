@@ -8,6 +8,9 @@ fn w_address(seed: u8, id: u64) -> String {
     )
 }
 
+/// Number of recipient-editable payment rules in the `api-day` fixture.
+const API_DAY_EDITABLE_RULES: usize = 4;
+
 fn recipient_body() -> String {
     policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true))
 }
@@ -48,7 +51,7 @@ fn recipient_lists(body: &str, tools: &[&str], edit: impl Fn(&mut InlineTable)) 
 }
 
 fn all_recipient_lists(body: &str, edit: impl Fn(&mut InlineTable)) -> String {
-    recipient_lists(body, MAINNET_VALUE_OUT_TOOLS, edit)
+    recipient_lists(body, PROTECTED_VALUE_OUT_TOOLS, edit)
 }
 
 fn first_rule(body: &str, tool: &str, chain: &str, decision: &str) -> String {
@@ -135,7 +138,7 @@ fn payment_recipient_updates_every_effective_list() {
     let added = addition(&body, &account(7), &[]);
     for rule in read_rules(&doc(&added.body))
         .iter()
-        .filter(|rule| MAINNET_VALUE_OUT_TOOLS.contains(&rule.tool))
+        .filter(|rule| PROTECTED_VALUE_OUT_TOOLS.contains(&rule.tool))
     {
         for list in rule.of_kind("counterparty_allowlist") {
             assert!(
@@ -283,15 +286,6 @@ fn reserved_kind_list_refuses() {
 fn listed_recipient_changes_nothing() {
     let body = add_recipient(&recipient_body(), &account(7)).unwrap();
     assert_eq!(listed(&body, &account(7)).covered_by, account(7));
-}
-
-#[test]
-fn listed_recipient_reports_unchanged() {
-    let body = add_recipient(&recipient_body(), &account(7)).unwrap();
-    assert!(matches!(
-        recipient_edit(&body, &account(7), &[]),
-        RecipientEdit::Listed(_)
-    ));
 }
 
 #[test]
@@ -457,7 +451,7 @@ fn kinds_are_never_removed() {
             .body
             .matches("kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"]")
             .count(),
-        4
+        API_DAY_EDITABLE_RULES
     );
 }
 
@@ -643,7 +637,10 @@ fn lists_compare_by_listed_sets() {
             Value::from_iter([account(9), account(8), account(9)]),
         );
     });
-    assert_eq!(addition(&body, &account(7), &[]).updated_rules.len(), 4);
+    assert_eq!(
+        addition(&body, &account(7), &[]).updated_rules.len(),
+        API_DAY_EDITABLE_RULES
+    );
 }
 
 #[test]
@@ -652,7 +649,10 @@ fn inert_entries_do_not_make_lists_differ() {
     let body = recipient_lists(&body, &["stellar_pay"], |list| {
         list.insert("allowlist", Value::from_iter([contract(8)]));
     });
-    assert_eq!(addition(&body, &account(7), &[]).updated_rules.len(), 4);
+    assert_eq!(
+        addition(&body, &account(7), &[]).updated_rules.len(),
+        API_DAY_EDITABLE_RULES
+    );
 }
 
 #[test]
@@ -692,7 +692,7 @@ fn explicit_tool_refuses_non_payment_consumer() {
     let text = recipient_refusal(
         &body,
         &account(7),
-        MAINNET_VALUE_OUT_TOOLS,
+        PROTECTED_VALUE_OUT_TOOLS,
         "profile.policy_counterparty_ambiguous",
     );
     assert!(text.contains("non-payment tools"));
@@ -703,10 +703,10 @@ fn explicit_tool_refuses_non_payment_consumer() {
 #[test]
 fn wildcard_scope_refuses_even_when_known_consumers_are_selected() {
     let mut body = first_rule(&recipient_body(), "*", "*", "allow");
-    for tool in MAINNET_READ_ONLY_TOOLS
+    for tool in PROTECTED_READ_ONLY_TOOLS
         .iter()
-        .chain(MAINNET_TRUSTLINE_TOOLS)
-        .chain(MAINNET_CLAIM_TOOLS)
+        .chain(PROTECTED_TRUSTLINE_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
     {
         body = first_rule(&body, tool, "*", "allow");
     }
@@ -717,11 +717,11 @@ fn wildcard_scope_refuses_even_when_known_consumers_are_selected() {
     let wildcard = rules.iter().position(|tool| tool == "*").unwrap();
     let added = addition(&body, &account(7), &[]);
     assert_eq!(added.scope[0].rule, wildcard);
-    assert_eq!(added.scope[0].tools, MAINNET_VALUE_OUT_TOOLS);
+    assert_eq!(added.scope[0].tools, PROTECTED_VALUE_OUT_TOOLS);
     let text = recipient_refusal(
         &body,
         &account(7),
-        MAINNET_VALUE_OUT_TOOLS,
+        PROTECTED_VALUE_OUT_TOOLS,
         "profile.policy_counterparty_ambiguous",
     );
     assert!(text.contains("every tool without an earlier match"));
@@ -734,11 +734,11 @@ fn wildcard_scope_names_non_payment_tools() {
         &account(7),
         &[],
     );
-    let expected: Vec<_> = MAINNET_READ_ONLY_TOOLS
+    let expected: Vec<_> = PROTECTED_READ_ONLY_TOOLS
         .iter()
-        .chain(MAINNET_VALUE_OUT_TOOLS)
-        .chain(MAINNET_TRUSTLINE_TOOLS)
-        .chain(MAINNET_CLAIM_TOOLS)
+        .chain(PROTECTED_VALUE_OUT_TOOLS)
+        .chain(PROTECTED_TRUSTLINE_TOOLS)
+        .chain(PROTECTED_CLAIM_TOOLS)
         .map(|s| (*s).to_owned())
         .collect();
     assert_eq!(
@@ -765,7 +765,10 @@ fn domain_list_without_unlisted_is_split() {
     let added = addition(&domain_body(false), &account(7), &[]);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
     assert_eq!(added.split_rules, [0, 1, 2, 3]);
-    for (_, criteria) in rules_of(&doc(&added.body)).into_iter().take(4) {
+    for (_, criteria) in rules_of(&doc(&added.body))
+        .into_iter()
+        .take(API_DAY_EDITABLE_RULES)
+    {
         let lists = of_kind(&criteria, "counterparty_allowlist");
         assert_eq!(lists.len(), 2);
         assert!(selects(lists[0], "HOME_DOMAIN") && !selects(lists[0], "G_ACCOUNT"));
@@ -806,7 +809,10 @@ fn domain_split_appends_the_missing_contract_kind() {
     assert_eq!(added.kinds_added, [0, 1, 2, 3]);
     assert_eq!(added.split_rules, added.kinds_added);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
-    for (_, criteria) in rules_of(&doc(&added.body)).into_iter().take(4) {
+    for (_, criteria) in rules_of(&doc(&added.body))
+        .into_iter()
+        .take(API_DAY_EDITABLE_RULES)
+    {
         let lists = of_kind(&criteria, "counterparty_allowlist");
         assert!(selects(lists[1], "C_ACCOUNT"));
     }
@@ -939,8 +945,8 @@ fn edited_body_loads_and_meets_minimum() {
     );
     let added = addition(&body, &account(7), &[]);
     validate_unsigned_policy(&added.body, PROFILE, MAINNET_PASSPHRASE).unwrap();
-    let before = mainnet_minimum::evaluate(&doc(&body), &mainnet_profile(), PROFILE);
-    let after = mainnet_minimum::evaluate(&doc(&added.body), &mainnet_profile(), PROFILE);
+    let before = protected_minimum::evaluate(&doc(&body), &mainnet_profile(), PROFILE);
+    let after = protected_minimum::evaluate(&doc(&added.body), &mainnet_profile(), PROFILE);
     for (before, after) in before.iter().zip(after) {
         assert_eq!(before.status, after.status);
     }

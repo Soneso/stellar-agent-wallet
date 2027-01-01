@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
 """Per-crate line-coverage floor gate for the offline test suite.
 
-Reads the ``llvm.coverage.json.export`` document produced by
-``cargo llvm-cov nextest --profile ci --workspace ... --json --summary-only``
-and enforces a minimum line-coverage percentage for each workspace crate. The
-check reads only each file entry's ``filename`` and ``summary.lines``
-``covered`` and ``count``, which the summary and the detailed export hold
-alike. A crate's coverage is aggregated over every instrumented file under
-``crates/<crate>/src/`` (test and build files are excluded).
-
-The floors are a regression ratchet set a few points below the current offline
-line coverage, not the aspirational 90% target. Several crates sit well below
-90% because their remaining lines are live-network or on-chain paths exercised
-only by the ``testnet-acceptance`` / ``testnet-integration`` suites, which do not
-run in this offline gate; those crates carry an explicit lower floor. A crate
-not listed here must clear ``DEFAULT_FLOOR``.
+Reads the JSON export of ``cargo llvm-cov`` and enforces a minimum
+line-coverage percentage for each workspace crate, over its instrumented files
+under ``crates/<crate>/src/``. The live-network suites do not run in this
+offline gate, so a crate with many live-network lines has a lower floor. A
+crate without a floor of its own must clear ``DEFAULT_FLOOR``.
 
 Usage: ``check-coverage.py <cov.json> --configuration feature-off|feature-on``
 """
@@ -82,7 +73,7 @@ CRATE_SRC = re.compile(r"/crates/([^/]+)/src/")
 
 def crate_of(filename: str) -> str | None:
     """Returns the owning crate for a `crates/<crate>/src/...` path, else None."""
-    match = CRATE_SRC.search(filename)
+    match = CRATE_SRC.search(filename.replace("\\", "/"))
     return match.group(1) if match else None
 
 
@@ -92,7 +83,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 def workspace_members(root):
     """Map manifest members to the directory names used in coverage reports."""
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     members = {}
     excluded = manifest["workspace"].get("exclude", [])
     for member in manifest["workspace"]["members"]:
@@ -110,11 +101,11 @@ def workspace_members(root):
 
 
 def comment_only(path):
-    """The exemption lasts only while at least one Rust file contains comments alone."""
+    """Whether src holds at least one Rust file and only blank and ``//`` lines."""
     files = list((path / "src").rglob("*.rs"))
     return bool(files) and all(
         not line.strip() or line.lstrip().startswith("//")
-        for source in files for line in source.read_text().splitlines()
+        for source in files for line in source.read_text(encoding="utf-8").splitlines()
     )
 
 
@@ -126,7 +117,7 @@ def main(path: str, configuration: str, root=ROOT) -> int:
     except (OSError, ValueError, KeyError) as error:
         print(f"error: cannot read workspace sources: {error}", file=sys.stderr)
         return 1
-    document = json.loads(pathlib.Path(path).read_text())
+    document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     # covered, total
     per_crate: dict[str, list[int]] = collections.defaultdict(lambda: [0, 0])
     for export in document["data"]:

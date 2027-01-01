@@ -1,14 +1,14 @@
-//! `stellar-agent smart-account timelock` subcommand group — OZ upgrade timelock.
+//! `stellar-agent smart-account timelock` subcommand group: OZ upgrade timelock.
 //!
 //! Wraps the off-chain production primitives in
 //! `stellar_agent_smart_account::timelock` as CLI verbs for the operator.
 //!
 //! # Subcommands
 //!
-//! - [`schedule`] — schedule a timelock operation (proposer role required).
-//! - [`cancel`] — cancel a pending operation (canceller role required).
-//! - [`execute`] — execute a ready operation (executor role required or open-execution).
-//! - [`list_pending`] — list pending operations from the audit log + dual-RPC state.
+//! - [`schedule`]: schedule a timelock operation (proposer role required).
+//! - [`cancel`]: cancel a pending operation (canceller role required).
+//! - [`execute`]: execute a ready operation (executor role required or open-execution).
+//! - [`list_pending`]: list pending operations from the audit log + dual-RPC state.
 //!
 //! # Dispatch
 //!
@@ -20,26 +20,103 @@
 //!
 //! OZ `stellar-governance v0.7.2` `Timelock` trait.
 
-pub mod cancel;
-pub mod execute;
-pub mod list_pending;
-pub mod schedule;
+mod cancel;
+mod execute;
+mod list_pending;
+mod schedule;
+
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, Subcommand};
+use stellar_agent_core::audit_log::writer::AuditWriter;
+use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::error::WalletError;
+use stellar_agent_network::Signer;
+
+use super::common::{
+    SignerSourceFlags, WriteEntry, emit_sa_error, open_audit_writer, resolve_signer,
+    signing_secondary_rpc_url, write_entry,
+};
+use crate::common::network::EndpointFlags;
+use crate::common::render::render_json;
+use crate::common::signer_ceremony::record_mlock_degradation;
+
+/// The setup of a timelock write verb: its write entry, audit writer,
+/// secondary endpoint, and signer.
+struct SigningEntry {
+    entry: WriteEntry,
+    audit_writer: Arc<Mutex<AuditWriter>>,
+    secondary_rpc_url: String,
+    signer: Box<dyn Signer + Send + Sync>,
+}
+
+/// Runs the setup of a timelock write verb in order: [`write_entry`]
+/// (profile load, write admission and support, network context), the verb's
+/// own input check `validate`, the audit writer, the secondary endpoint
+/// check before signer-key access, the signer, and its `mlock` degradation
+/// row.
+///
+/// # Errors
+///
+/// Returns `Err(1)` with the refusal rendered to stdout.
+async fn signing_entry<T>(
+    profile: Option<&str>,
+    flags: EndpointFlags<'_>,
+    signer_source: &SignerSourceFlags,
+    request_id: &str,
+    validate: impl FnOnce() -> Result<T, WalletError>,
+) -> Result<(SigningEntry, T), i32> {
+    let refuse = |error: WalletError| {
+        render_json(&Envelope::<()>::err(&error));
+        1
+    };
+    let entry = write_entry(profile, flags).map_err(refuse)?;
+    let checked = validate().map_err(refuse)?;
+    let (audit_writer, _audit_log_path) =
+        open_audit_writer(&entry.profile, entry.origin, &entry.resolved.name).map_err(refuse)?;
+    // The signature rests on a second endpoint's ledger observation; a command
+    // without one refuses before signer-key access.
+    let secondary_rpc_url = signing_secondary_rpc_url(&entry.context)
+        .map_err(|e| emit_sa_error(&e))?
+        .to_owned();
+    let (signer, mlock_degradation) = resolve_signer(
+        signer_source,
+        &entry.profile,
+        &entry.resolved.name,
+        "smart-account-write",
+    )
+    .await
+    .map_err(refuse)?;
+    record_mlock_degradation(
+        &audit_writer,
+        mlock_degradation.as_ref(),
+        &entry.resolved.name,
+        request_id,
+    );
+    Ok((
+        SigningEntry {
+            entry,
+            audit_writer,
+            secondary_rpc_url,
+            signer,
+        },
+        checked,
+    ))
+}
 
 /// Arguments for the `smart-account timelock` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct TimelockArgs {
+pub(super) struct TimelockArgs {
     /// The `timelock` subcommand to run.
     #[command(subcommand)]
-    pub subcommand: TimelockSubcommand,
+    subcommand: TimelockSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account timelock`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum TimelockSubcommand {
+enum TimelockSubcommand {
     /// Schedule a timelock operation on the OZ timelock contract.
     ///
     /// Builds and submits a `Timelock::schedule` transaction. The signer must
@@ -97,12 +174,12 @@ pub enum TimelockSubcommand {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &TimelockArgs) -> i32 {
+pub(super) async fn run(args: &TimelockArgs) -> i32 {
     match &args.subcommand {
         TimelockSubcommand::Schedule(a) => schedule::run(a).await,
         TimelockSubcommand::Cancel(a) => cancel::run(a).await,
@@ -117,10 +194,10 @@ impl TimelockArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             TimelockSubcommand::Schedule(a) => a.profile.as_deref(),
             TimelockSubcommand::Cancel(a) => a.profile.as_deref(),

@@ -8,16 +8,16 @@
 //! show`, which is the shortest path from a `--profile` value to
 //! `<profile_dir>/<name>.toml`.
 //!
-//! `approve list` and `approve gc` are the exception the loader cannot cover:
-//! they build the approval path directly and never load a profile, so they
-//! carry their own guard. `gc` WRITES, so an unguarded traversal there creates
-//! a file and a lock outside the data root; both are pinned below.
+//! `approve list` and `approve gc` build the approval store path before any
+//! profile load. `approve list` never loads a profile, and `approve gc` loads
+//! one only later during `add_protected_evidence`. Both validate the profile
+//! name locally before joining the approval path, and the tests below assert
+//! their `validation.config_invalid` refusal.
 //!
-//! The assertion is on the wire code, not merely on the exit code: a traversal
-//! name resolves to a file that does not exist, so a run WITHOUT the loader
-//! guard would still exit 1 — with `validation.profile_not_found` instead of
-//! `validation.config_invalid`. Only the code distinguishes "refused before
-//! the join" from "looked for it and did not find it".
+//! Each test checks the wire code, not just exit code 1. A traversal name does
+//! not match an existing file, so missing-profile lookup returns
+//! `validation.profile_not_found`, whereas the path-component guard returns
+//! `validation.config_invalid`.
 
 #![allow(
     clippy::expect_used,
@@ -88,8 +88,9 @@ fn an_ordinary_missing_name_is_still_reported_as_not_found() {
 
 /// Runs an `approve` subcommand and returns `(exit_code, parsed_stdout_json)`.
 ///
-/// `approve list` and `approve gc` join the approval directory themselves, so
-/// the loader guard never runs for them; these pin their call-site guards.
+/// `approve list` and `approve gc` join the approval directory before any
+/// profile load, so these tests assert the `validation.config_invalid` refusal
+/// from their local name guards.
 fn run_approve(subcommand: &str, profile: &str) -> (i32, Value) {
     let bin_path = env!("CARGO_BIN_EXE_stellar-agent");
     let child_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");

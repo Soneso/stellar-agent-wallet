@@ -23,7 +23,7 @@
         "type": "payment"
       },
       "selected_fee_per_op_stroops": "100",
-      "selected_fee_percentile": "profile_default",
+      "selected_fee_percentile": "built_in_default",
       "source_account_id": "GCM2PJDR4CWV2DVWNLYOCCVZGKJLSQ7LQBO6S6IRMN63JPQMA4XEFLTP",
       "source_native_balance_stroops": "500000000000",
       "source_sequence": "42"

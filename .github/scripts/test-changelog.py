@@ -7,7 +7,6 @@ import io
 import multiprocessing
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -53,6 +52,10 @@ SUBCASES_RUN = 0
 HISTORY_CLEANUP = None
 UNMERGED_REMEDY = "CHANGELOG.md differs from the clean three-way merge; a maintainer resolves and merges it."
 FRAGMENT_REMEDY = "Move entries to new fragments and remove edits from branch history."
+# A fragment name whose second line is a workflow command, its C quoting for Git, and its form in messages.
+FORGED_NAME = "old\n::error::.fixed.md"
+QUOTED_NAME = '"' + FORGED_NAME.replace("\n", "\\n") + '"'
+CLEAN_NAME = FORGED_NAME.replace("\n", " ")
 
 
 def subcase():
@@ -74,7 +77,8 @@ class History:
         scratch.mkdir(parents=True, exist_ok=True)
         self.root = Path(HISTORY_CLEANUP.enter_context(
             tempfile.TemporaryDirectory(prefix="changelog-guard-", dir=scratch)))
-        self.git("init", "--bare", "--initial-branch=main")
+        # Git 2.53.0 aborts on "merge-file --object-id" in a bare repository.
+        self.git("init", "--initial-branch=main")
         self.initial = self.commit(body)
         self.git("update-ref", "refs/remotes/origin/main", self.initial)
 
@@ -141,12 +145,6 @@ def sync_history():
     main = h.commit(MERGE_THEIRS, h.initial)
     h.main(main)
     return h, base, main
-
-
-def document_texts():
-    for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md", "docs/maintainers/releasing.md"):
-        text = (SCRIPT.resolve().parents[2] / path).read_text()
-        yield " ".join(text.split())
 
 
 class MemoryPath:
@@ -262,10 +260,12 @@ def cases(mod):
 
     def c05():
         for name, kind in scenarios(("notes.txt", "file"), (".hidden", "file"), ("README2.md", "file"),
-                           ("nested", "directory"), ("linked.added.md", "symlink")):
+                           ("nested", "directory"), ("linked.added.md", "symlink"),
+                           (FORGED_NAME, "file"), (FORGED_NAME, "directory")):
             fs = Memory({name: "- Entry.\n"})
             fs.kinds[name] = kind
-            invalid(mod, lambda: mod.load_fragments(fs.root))
+            invalid(mod, lambda: mod.load_fragments(fs.root),
+                    f"changelog.d/{CLEAN_NAME if name == FORGED_NAME else name}: ")
 
     def c06():
         fs = Memory({})
@@ -318,11 +318,15 @@ def cases(mod):
             with patch.object(mod, "check", lambda root: operation(Memory({}).root)):
                 rc, _, err = cli(mod, ["check"])
             require(rc == 2 and "changelog.d/:" in err, "directory failure must return 2 with relative path")
-        subcase()
-        with patch.object(MemoryPath, "is_file", side_effect=OSError("inspection refused")):
-            with patch.object(mod, "check", lambda root: operation(Memory({}).root)):
-                rc, _, err = cli(mod, ["check"])
-            require(rc == 2 and "changelog.d/README.md:" in err, "inspection failure must return 2 with relative path")
+        for name, shown, bodies in scenarios(("README.md", "README.md", {}), (FORGED_NAME, CLEAN_NAME, {FORGED_NAME: ""})):
+            def refuse(path):
+                if path.name == name:
+                    raise OSError("inspection refused")
+                return True
+            with patch.object(MemoryPath, "is_file", refuse):
+                with patch.object(mod, "check", lambda root: operation(Memory(bodies).root)):
+                    rc, _, err = cli(mod, ["check"])
+                require(rc == 2 and f"changelog.d/{shown}:" in err, "inspection failure must return 2 with relative path")
 
     def c13():
         fs = Memory({"line.added.md": "- CRLF.\r\n  More.\r- Final."})
@@ -546,7 +550,21 @@ def cases(mod):
 
     def g10():
         h = History()
-        h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        subcase()
+        err = h.assert_guard(mod, h.initial, h.initial, 2, main_ref="refs/remotes/origin/missing")
+        require("git rev-parse fails: fatal: " in err, "a failing Git command must report Git's own error")
+        for code, stderr, detail in scenarios(
+                (128, b"error: a\r\n\x1b[31m::error::b\xff\n", r"error: a [31m::error::b\xff"),
+                (-9, b"", "exit -9"), (128, b" \r\n\t", "exit 128")):
+            failure = subprocess.CompletedProcess([], code, b"", stderr)
+            with patch.dict(os.environ, LC_ALL="de_DE.UTF-8", CHANGELOG_TEST="kept"), \
+                    patch.object(mod.subprocess, "run", return_value=failure) as git_run:
+                err = h.assert_guard(mod, h.initial, h.initial, 2)
+                require(git_run.call_args.kwargs.get("env") == dict(os.environ, LC_ALL="C"),
+                        "Git must inherit the environment with LC_ALL=C")
+            require(err == f"changelog: guard: git rev-parse fails: {detail}; "
+                           "check Git support, restore complete history, and retry\n",
+                    "a failing Git command must report one clean line: " + repr(err))
 
     def g11():
         h = History()
@@ -709,26 +727,26 @@ def cases(mod):
                                      f"a maintainer resolves and merges it. {FRAGMENT_REMEDY}"],
                 "a conflicting merge must keep its refusal text")
 
-    def fragment_history():
+    def fragment_history(name="old.fixed.md"):
         h = History()
-        entries = {"old.fixed.md": b"- Original.\n", "README.md": b"Rules.\n"}
+        entries = {name: b"- Original.\n", "README.md": b"Rules.\n"}
         base = h.fragment_commit(entries, h.initial)
         h.main(base)
         return h, entries, base
 
     def assert_fragment(h, base, head, path, message):
         err = h.assert_guard(mod, base, head, 1)
-        require(f"{head}: changelog.d/{path}: {message}" in err,
+        require(err == f"{head}: changelog.d/{path}: {message}\n",
                 "guard must name the refused fragment and reason: " + err)
 
     def g25():
         for value in scenarios(b"- Edited.\n", None, ("100755", b"- Original.\n"), ("120000", b"target")):
-            h, entries, base = fragment_history()
-            changed = entries | {"old.fixed.md": value}
+            h, entries, base = fragment_history(QUOTED_NAME)
+            changed = entries | {QUOTED_NAME: value}
             if value is None:
-                del changed["old.fixed.md"]
+                del changed[QUOTED_NAME]
             edit = h.fragment_commit(changed, base)
-            assert_fragment(h, base, edit, "old.fixed.md", "protected path changes outside a sync merge")
+            assert_fragment(h, base, edit, CLEAN_NAME, "protected path changes outside a sync merge")
 
     def g26():
         for value in scenarios(b"Edited rules.\n", None, ("100755", b"Rules.\n"), ("120000", b"target")):
@@ -878,18 +896,16 @@ def cases(mod):
         err = h.assert_guard(mod, left, merge, 1)
         require("fragment merge conflicts" in err, "a type change must fail even when text merges cleanly")
         for theirs in scenarios(b"- Conflict.\n", None, ("120000", b"target")):
-            h, entries, base = fragment_history()
-            left_entries = entries | {"old.fixed.md": b"- Next.\n"}
+            h, entries, base = fragment_history(QUOTED_NAME)
+            left_entries = entries | {QUOTED_NAME: b"- Next.\n"}
             left = h.fragment_commit(left_entries, base)
-            right_entries = entries | {"old.fixed.md": theirs}
+            right_entries = entries | {QUOTED_NAME: theirs}
             if theirs is None:
-                del right_entries["old.fixed.md"]
+                del right_entries[QUOTED_NAME]
             right = h.fragment_commit(right_entries, base)
             h.main(right)
             merge = h.fragment_commit(left_entries, left, right)
-            err = h.assert_guard(mod, left, merge, 1)
-            require(f"{merge}: changelog.d/old.fixed.md: fragment merge conflicts" in err,
-                    "conflicting fragment merge must name the decoded path")
+            assert_fragment(h, left, merge, CLEAN_NAME, "fragment merge conflicts")
 
     def g40():
         # A base-only addition does not protect a fragment created on this PR.
@@ -1012,47 +1028,18 @@ def cases(mod):
             err = h.assert_guard(mod, right, merge, 1)
             require("ambiguous merge bases" in err, "base updates need a unique merge base")
 
-    def d01():
-        for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md"):
-            text = (SCRIPT.resolve().parents[2] / path).read_text()
-            require("Lowercase it and replace every character outside `a-z`, `0-9`, and `-` with `-`." in text,
-                    "slug instructions must match the accepted character grammar")
-            require("`fix/Login_v2.1` becomes `fix-login-v2-1`" in text,
-                    "slug instructions must include the normalized mixed-character example")
-        slug = re.sub("[^a-z0-9-]", "-", "fix/Login_v2.1".lower())
-        require(mod.validate_fragment_name(slug + ".fixed.md") == "Fixed", "documented slug must validate")
-
-    def d02():
-        for text in document_texts():
-            require("Never edit an existing fragment. Add a new file for a further entry." in text,
-                    "fragment instructions must forbid edits and require a new file")
-            require("Each fragment file belongs to one pull request and is never reused." in text,
-                    "fragment instructions must prohibit reuse between pull requests")
-
-    def d03():
-        for text in document_texts():
-            require("A sync merge deletes fragments that `main` folds and deletes." in text,
-                    "fragment instructions must explain folded fragment deletion")
-            require("It never deletes a fragment that holds an unreleased entry under this rule." in text,
-                    "fragment instructions must preserve unreleased entries")
-
-    def d04():
-        for text in document_texts():
-            require("exactly two parents" in text and "preserving both sides' lines" in text,
-                    "sync instructions must preserve both sides in a two-parent merge")
-            require("a maintainer resolves and merges them" in text and "never accepts hand-resolved" in text,
-                    "sync instructions must assign conflicts to a maintainer")
-
-    def d05():
-        text = " ".join((SCRIPT.resolve().parents[2] / "docs/maintainers/releasing.md").read_text().split())
-        require("Only release preparation pull requests to `main` change the compiled changelog; reviewers enforce this policy on `main`." in text,
-                "release instructions must state the review policy for main pull requests")
-
-    def d06():
-        text = (SCRIPT.resolve().parents[2] / "CONTRIBUTING.md").read_text()
-        section = text.split("## Changelog entries\n", 1)[1].split("\n## ", 1)[0]
-        require(all(len(line) <= 80 for line in section.splitlines()),
-                "contributor changelog instructions must wrap within 80 columns")
+    def g48():
+        # Git refuses to merge content with a NUL byte.
+        h = History()
+        for commit in scenarios(h.commit, lambda body, *parents: h.fragment_commit({"entry.fixed.md": body}, *parents)):
+            base = commit(b"- Initial.\0\n", h.initial)
+            left = commit(b"- Integration.\0\n", base)
+            right = commit(b"- Main.\0\n", base)
+            h.main(right)
+            merge = commit(b"- Main.\0\n", left, right)
+            err = h.assert_guard(mod, left, merge, 2)
+            require("git merge-file fails: error: Cannot merge binary files" in err and len(err.splitlines()) == 1,
+                    "a failing merge must name merge-file and Git's error on one line")
 
     def a01():
         for mode in ("check", "preview", "release", "guard"):
@@ -1112,8 +1099,8 @@ MUTATIONS = {
     "C09": ('if not seen:', 'if False:'),
     "C10": ('if not line[2:].strip():', 'if False:'),
     "C11": ('def check(root):', 'def check(root):\n    read_changelog(root)'),
-    "C12": ('raise OSError(f"changelog.d/{path.name}: cannot read UTF-8 content")',
-            'raise Invalid(f"changelog.d/{path.name}: cannot read UTF-8 content")'),
+    "C12": ('raise OSError(f"{shown}: cannot read UTF-8 content")',
+            'raise Invalid(f"{shown}: cannot read UTF-8 content")'),
     "C13": ('body = body.replace("\\r\\n", "\\n").replace("\\r", "\\n")', 'body = body'),
     "C14": ('enumerate(text.split("\\n"), 1)', 'enumerate(text.splitlines(), 1)'),
     "P01": ('print(rendered, end="", file=sys.stdout)', 'print(rendered + "".join(lines[end:end + 1]), end="", file=sys.stdout)'),
@@ -1153,6 +1140,7 @@ MUTATIONS = {
 }
 
 CONSTANT_SUBJECTS = {
+    "one_line": ["C05", "C12", "G10", "G25", "G39"],
     "validate_fragment_name": ["C01", "C02", "C07"],
     "validate_fragment_body": ["C03", "C04", "C08", "C09", "C10", "C14"],
     "load_fragments": ["C05", "C06", "C13", "R05"],
@@ -1162,7 +1150,7 @@ CONSTANT_SUBJECTS = {
     "fold_section": ["C13", "C14", "R13"],
     "section_bounds": ["C14", "R13"],
     "main": ["A01", "A02"],
-    "guard": [f"G{i:02}" for i in range(1, 23)] + [f"G{i:02}" for i in range(24, 48)],
+    "guard": [f"G{i:02}" for i in range(1, 23)] + [f"G{i:02}" for i in range(24, 49)],
 }
 
 
@@ -1203,7 +1191,7 @@ def check_mutation(task):
                 "R02": {"R02", "R16"}, "R08": {"R07", "R08"},
                 "R12": {"C14", "R12"},
                 "A01": {"A01", "G13", *(f"G{i:02}" for i in range(1, 10)),
-                        *(f"G{i:02}" for i in range(14, 23)), *(f"G{i:02}" for i in range(24, 48))}}.get(name, {name})
+                        *(f"G{i:02}" for i in range(14, 23)), *(f"G{i:02}" for i in range(24, 49))}}.get(name, {name})
     require(set(actual) == expected, f"{name}: actual failing IDs {actual}")
     require(not run(module(source)), f"{name}: restored control fails")
     count = len(cases(module(source)))
@@ -1211,7 +1199,7 @@ def check_mutation(task):
 
 
 def main(argv):
-    source = SCRIPT.read_text()
+    source = SCRIPT.read_text(encoding="utf-8")
     selected = None
     all_cases = cases(module(source))
     if argv[:1] == ["--case"] and len(argv) == 2 and argv[1] in all_cases:
@@ -1237,7 +1225,7 @@ def main(argv):
                         print(f"{label}: constant {subject}={value!r} fails: {actual[label]}")
                         covered.add(label)
                         count += 1
-        require(covered == {name for name in all_cases if name not in {"G23"} and not name.startswith("D")},
+        require(covered == {name for name in all_cases if name != "G23"},
                 "constant controls must cover every in-process utility case")
         print(f"{count} constant controls fail; {len(covered)} cases covered")
     if argv == ["--mutations"]:

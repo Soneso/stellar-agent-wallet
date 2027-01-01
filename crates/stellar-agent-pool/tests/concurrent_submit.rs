@@ -8,7 +8,7 @@
 //! b) Each submitted tx's `seq_num == channel_account_seq + 1` — proven by
 //!    decoding the `sendTransaction` envelope XDR from the captured request body.
 //! c) The pool is fully free after all K submissions complete.
-//! d) `PoolExhausted` is returned IMMEDIATELY when the pool is full.
+//! d) `PoolExhausted` is returned in the first poll when the pool is full.
 //!
 //! # Mock RPC shape
 //!
@@ -43,6 +43,7 @@
 
 mod common;
 use std::sync::{Arc, Barrier, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::json;
@@ -343,11 +344,12 @@ async fn concurrent_submit_k4_distinct_channels_correct_seq_nums() {
                     // Hold the InFlight lease until all K tasks have acquired.
                     rendezvous_clone.wait();
                     // 1-stroop XLM payment; mock RPC does not validate balances.
-                    let _ = builder.payment(
+                    builder.payment(
                         DEST_KEY,
                         stellar_agent_core::StellarAmount::from_stroops(1),
                         &stellar_agent_network::builder::Asset::Native,
-                    );
+                    )?;
+                    Ok(())
                 },
             )
             .await?;
@@ -385,23 +387,21 @@ async fn concurrent_submit_k4_distinct_channels_correct_seq_nums() {
     }
 
     // ── Assertion (c): pool fully free ───────────────────────────────────────
-    assert_eq!(
-        pool.free_count(),
-        K,
-        "pool must be fully free after all K submissions"
-    );
-    assert_eq!(pool.in_flight_count(), 0);
+    let leases: Vec<_> = (0..K)
+        .map(|_| {
+            pool.acquire()
+                .expect("channel must be free after submission")
+        })
+        .collect();
 
     // ── Assertion (d): cached sequence advanced by 1 on each channel ─────────
     // After Success release, each channel's seq = INITIAL_SEQ + 1 = 101.
-    for snap in pool.channel_snapshot() {
+    for lease in leases {
         assert_eq!(
-            snap.sequence_number,
-            INITIAL_SEQ + 1,
-            "channel[{}] cached seq must be INITIAL_SEQ+1={} after Success release; got {}",
-            snap.index,
-            INITIAL_SEQ + 1,
-            snap.sequence_number
+            lease.sequence_number(),
+            Some(INITIAL_SEQ + 1),
+            "channel[{}] must hold INITIAL_SEQ+1 after a Success release",
+            lease.index()
         );
     }
 
@@ -496,11 +496,12 @@ async fn single_submit_mock_rpc_seq_num_correct() {
         SUBMIT_TIMEOUT,
         &crate::common::RecorderFixture::new().recorder(),
         |builder| {
-            let _ = builder.payment(
+            builder.payment(
                 DEST_KEY,
                 stellar_agent_core::StellarAmount::from_stroops(1),
                 &stellar_agent_network::builder::Asset::Native,
-            );
+            )?;
+            Ok(())
         },
     )
     .await
@@ -508,11 +509,9 @@ async fn single_submit_mock_rpc_seq_num_correct() {
 
     assert_eq!(result.outcome, TerminalOutcome::Success);
     assert!(result.submission.is_some());
-    assert_eq!(
-        pool.free_count(),
-        4,
-        "pool must be fully free after release"
-    );
+    let _leases: Vec<_> = (0..4)
+        .map(|_| pool.acquire().expect("channel must be free after release"))
+        .collect();
 
     // Verify seq_num from the captured sendTransaction envelope.
     let bodies = captured.lock().expect("lock");
@@ -533,10 +532,8 @@ async fn single_submit_mock_rpc_seq_num_correct() {
     );
 }
 
-/// `PoolExhausted` is returned IMMEDIATELY when all K channels are busy.
-///
-/// `submit_pooled` on an exhausted pool must return within a tight
-/// wall-time bound — no blocking, no queuing.
+/// `submit_pooled` returns `PoolExhausted` in its first poll when all K channels
+/// are busy.
 #[tokio::test]
 async fn submit_pooled_pool_exhausted_immediate() {
     let pool = make_pool_k4().await;
@@ -549,31 +546,29 @@ async fn submit_pooled_pool_exhausted_immediate() {
     // Use a loopback URL that would error if any I/O were attempted.
     let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
-    let result = tokio::time::timeout(Duration::from_millis(20), async {
+    let full = Arc::clone(&pool);
+    let first_poll = crate::common::poll_once(async move {
         submit_pooled(
-            &pool,
+            &full,
             &client,
             &seed,
             TESTNET_PASSPHRASE,
             FEE_PER_OP,
             SUBMIT_TIMEOUT,
             &crate::common::RecorderFixture::new().recorder(),
-            |_builder| {}, // no ops — never reaches build_and_sign
+            |_builder| Ok(()), // no ops — never reaches build_and_sign
         )
         .await
-    })
-    .await
-    .expect(
-        "submit_pooled on exhausted pool must return IMMEDIATELY (within 20 ms); \
-             if it times out, the pool is silently queuing",
-    );
-
+    });
     assert!(
-        matches!(result, Err(PoolError::PoolExhausted { .. })),
-        "must return PoolExhausted when all channels are in-flight, got: {result:?}"
+        matches!(
+            first_poll,
+            Poll::Ready(Err(PoolError::PoolExhausted { .. }))
+        ),
+        "the first poll must refuse, got: {first_poll:?}"
     );
 
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
 }

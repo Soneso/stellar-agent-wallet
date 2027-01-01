@@ -1,11 +1,16 @@
 //! The identity record beside an enrolled signer seed.
 //!
-//! The strict v2 JSON form is
-//! `{"v":2,"public_key":"G...","role":"agent","profile":"name","chain":"stellar:mainnet"}`,
-//! with `owner` (a G-strkey) and `owner_sig` (64 bytes, base64url without padding)
-//! once the owner signs the binding. A bound record names exactly one profile,
-//! chain and owner. Its signature also covers the seed coordinate. Version 1
-//! records parse as unbound identities.
+//! The record says which key the entry holds, so a caller can refuse a wrong
+//! signer before it reads the seed. A version 2 record also names the profile and
+//! chain that the key serves. The stored form is JSON:
+//!
+//! ```json
+//! {"v":2,"public_key":"G...","role":"agent","profile":"name","chain":"stellar:mainnet"}
+//! ```
+//!
+//! A profile with mainnet protections also needs `owner`, a G-strkey, and
+//! `owner_sig`, 64 bytes in base64url without padding. The signature covers the
+//! seed coordinate, so a record copied beside another seed does not verify.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -14,50 +19,55 @@ use sha2::{Digest as _, Sha256};
 use super::{Profile, caip2::Caip2, schema::KeyringEntryRef};
 use crate::error::AuthError;
 
-/// The identity record version this build writes.
+/// The record version this build writes. It also reads version 1.
 pub const SIGNER_IDENTITY_VERSION: u32 = 2;
-/// The identity record's supported signing role.
+/// The only role a record can name.
 pub const SIGNER_IDENTITY_ROLE_AGENT: &str = "agent";
 
-/// The profile and optional owner served by the enrolled signer.
+// The fields `v`, `public_key` and `role`.
+const SIGNER_IDENTITY_V1_FIELD_COUNT: usize = 3;
+
+/// The profile that an enrolled signer serves, and the owner who confirmed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerBinding {
-    /// The exact profile name.
+    /// The profile name.
     pub profile: String,
-    /// The profile's chain.
+    /// The chain of the profile.
     pub chain: Caip2,
-    /// The owner public key and its signature of the binding digest.
+    /// The owner public key and its signature of
+    /// [`SignerIdentityRecord::binding_digest`]; `None` until the owner signs.
     pub owner: Option<([u8; 32], [u8; 64])>,
 }
 
-/// The enrolled signer's identity record.
+/// The public identity of an enrolled signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerIdentityRecord {
     public_key: [u8; 32],
-    /// The binding, absent only for a version 1 record.
+    /// The binding; a version 1 record has none.
     pub binding: Option<SignerBinding>,
 }
 
-/// Why a stored identity record is refused.
+/// Why an identity record is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SignerIdentityRecordError {
-    /// The value is not the record object.
+    /// The value is not the record object, or a record without a binding cannot
+    /// be stored or signed.
     #[error("the signer identity record is not a supported record object")]
     Malformed,
     /// The record names a version this build does not read.
     #[error("the signer identity record has unsupported version {0}")]
     UnsupportedVersion(u32),
-    /// A public key is not a G-strkey.
+    /// The signer key or the owner key is not a G-strkey.
     #[error("the signer identity record's public key is not a G-strkey")]
     MalformedKey,
     /// The record names a role other than `agent`.
     #[error("the signer identity record names an unsupported role")]
     UnsupportedRole,
-    /// Only one of the owner and its signature is present.
+    /// The owner or its signature is missing where both are needed.
     #[error("the signer identity record needs both owner and owner_sig")]
     IncompleteOwner,
-    /// The owner signature does not verify.
+    /// The owner signature is not 64 bytes in base64url, or does not verify.
     #[error("the signer identity owner signature is invalid")]
     OwnerSignatureInvalid,
 }
@@ -79,7 +89,7 @@ struct SignerIdentityWire {
 }
 
 impl SignerIdentityRecord {
-    /// An owner-free v2 agent identity for exactly this profile and chain.
+    /// Creates a record for one profile and chain that no owner has signed.
     #[must_use]
     pub fn agent(public_key: [u8; 32], profile: impl Into<String>, chain: Caip2) -> Self {
         Self {
@@ -92,13 +102,13 @@ impl SignerIdentityRecord {
         }
     }
 
-    /// The enrolled public key.
+    /// The public key of the enrolled seed.
     #[must_use]
     pub fn public_key(&self) -> [u8; 32] {
         self.public_key
     }
 
-    /// The enrolled public key as a G-strkey.
+    /// The public key of the enrolled seed, as a G-strkey.
     #[must_use]
     pub fn public_key_strkey(&self) -> String {
         stellar_strkey::ed25519::PublicKey(self.public_key)
@@ -106,25 +116,11 @@ impl SignerIdentityRecord {
             .to_string()
     }
 
-    /// The v2 stored form. Rendering never adopts a profile, so an unbound
-    /// record has no stored form.
+    /// Returns the version 2 stored form.
     ///
     /// # Errors
     /// Returns [`SignerIdentityRecordError::Malformed`] for a record without a
-    /// binding.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::{caip2::Caip2, signer_identity::SignerIdentityRecord};
-    /// let record = SignerIdentityRecord::agent([0; 32], "v", Caip2::Mainnet);
-    /// let rendered = record.render().unwrap();
-    /// assert_eq!(rendered, concat!(
-    ///     "{\"v\":2,\"public_key\":\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-    ///     "\",\"role\":\"agent\",\"profile\":\"v\",\"chain\":\"stellar:mainnet\"}"
-    /// ));
-    /// assert_eq!(SignerIdentityRecord::parse(&rendered), Ok(record));
-    /// ```
+    /// binding: a version 1 record does not gain a profile by being rewritten.
     pub fn render(&self) -> Result<String, SignerIdentityRecordError> {
         let binding = self
             .binding
@@ -148,13 +144,14 @@ impl SignerIdentityRecord {
         serde_json::to_string(&wire).map_err(|_| SignerIdentityRecordError::Malformed)
     }
 
-    /// Binds the record to `owner` and signs its binding digest over
-    /// `seed_ref` with that key.
+    /// Signs the binding with the owner key, for the seed at `seed_ref`.
+    ///
+    /// The caller must refuse an owner key equal to the signer key first. An
+    /// agent could otherwise confirm its own binding.
     ///
     /// # Errors
     /// Returns [`SignerIdentityRecordError::Malformed`] for a record without a
-    /// binding: an owner signs a named profile and chain, never an unbound
-    /// identity.
+    /// binding, because an owner signs a named profile and chain.
     pub fn bind_owner(
         &mut self,
         owner: &ed25519_dalek::SigningKey,
@@ -173,10 +170,16 @@ impl SignerIdentityRecord {
         Ok(())
     }
 
-    /// Parses a strict v1 or v2 record.
+    /// Parses a stored record of version 1 or 2.
+    ///
+    /// The owner signature is not verified. A caller that relies on the owner
+    /// must call [`Self::verify_owner_signature`] and compare the owner with one
+    /// from another source.
     ///
     /// # Errors
-    /// Returns the first malformed or unsupported field.
+    /// Returns the [`SignerIdentityRecordError`] of the first check that fails.
+    /// An unknown field, a `null` value and a version 1 record with version 2
+    /// fields are malformed.
     pub fn parse(raw: &str) -> Result<Self, SignerIdentityRecordError> {
         use SignerIdentityRecordError as Error;
         let wire: SignerIdentityWire =
@@ -186,7 +189,9 @@ impl SignerIdentityRecord {
         }
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(raw.trim()).map_err(|_| Error::Malformed)?;
-        if (wire.v == 1 && object.len() != 3) || object.values().any(serde_json::Value::is_null) {
+        if (wire.v == 1 && object.len() != SIGNER_IDENTITY_V1_FIELD_COUNT)
+            || object.values().any(serde_json::Value::is_null)
+        {
             return Err(Error::Malformed);
         }
         let public_key = stellar_strkey::ed25519::PublicKey::from_string(&wire.public_key)
@@ -224,18 +229,26 @@ impl SignerIdentityRecord {
         })
     }
 
-    /// SHA-256 over the domain and seven length-prefixed UTF-8 fields: key,
-    /// role, profile, chain, owner, seed service, and seed account. Absent
-    /// binding fields use empty strings.
+    /// Returns the digest that the owner signs.
+    ///
+    /// It is SHA-256 over `stellar-agent-signer-binding:v2` and seven UTF-8
+    /// fields: signer key, role, profile, chain, owner, seed service and seed
+    /// account. Each field follows its length as a big-endian `u32`, and an
+    /// absent one is empty.
     #[must_use]
     pub fn binding_digest(&self, seed_ref: &KeyringEntryRef) -> [u8; 32] {
         binding_digest_of(&self.public_key_strkey(), self.binding.as_ref(), seed_ref)
     }
 
-    /// Verifies the owner's signature against this record and seed coordinate.
+    /// Verifies that the owner named in the record signed it for `seed_ref`.
+    ///
+    /// The record can name any owner. The caller must compare that owner with
+    /// the established one.
     ///
     /// # Errors
-    /// Refuses an absent owner or an invalid Ed25519 signature.
+    /// Returns [`SignerIdentityRecordError::IncompleteOwner`] without an owner,
+    /// and [`SignerIdentityRecordError::OwnerSignatureInvalid`] for a signature
+    /// that does not verify.
     pub fn verify_owner_signature(
         &self,
         seed_ref: &KeyringEntryRef,
@@ -283,8 +296,8 @@ impl SignerIdentityRecord {
     }
 }
 
-/// `binding` with `owner` as its owner and the owner's signature of the
-/// binding digest. The digest covers the owner key but not the signature.
+/// The owner key is set before the digest is taken, because the digest covers
+/// it. The zero signature is a placeholder that the digest does not cover.
 fn owner_signed(
     mut binding: SignerBinding,
     public_key: &str,
@@ -333,10 +346,13 @@ fn binding_digest_fields(fields: &[&str; 7]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// The validated enrolled signer pin of a protected profile; `None` on standard testnet.
+/// Returns the G-strkey that a protected profile pins as its signer.
+///
+/// `None` means a standard testnet profile, which has no pin to compare.
 ///
 /// # Errors
-/// Refuses a placeholder or malformed protected signer pin.
+/// Returns [`AuthError::EnrolledSignerUnpinned`] when the account of
+/// `mcp_signer_default` is still the placeholder or is not a G-strkey.
 pub fn enrolled_signer_pin(
     profile_name: &str,
     profile: &Profile,
@@ -361,10 +377,14 @@ pub fn enrolled_signer_pin(
     Ok(Some(account.clone()))
 }
 
-/// Refuses a signer that is not a protected profile's enrolled identity.
+/// Refuses a signer whose key is not the one a protected profile pins.
+///
+/// It stops a signature by a swapped seed or a wrong device. A standard testnet
+/// profile accepts any signer.
 ///
 /// # Errors
-/// Refuses an invalid pin or a derived key that differs from the pin.
+/// Returns [`AuthError::EnrolledSignerMismatch`] when `derived_g` differs from
+/// the pin, and the error of [`enrolled_signer_pin`].
 pub fn check_enrolled_signer(
     profile_name: &str,
     profile: &Profile,
@@ -405,6 +425,15 @@ mod tests {
             record
                 .verify_owner_signature(&profile.mcp_signer_default)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_unsigned_record_renders_its_exact_stored_form() {
+        let record = SignerIdentityRecord::agent([0; 32], "v", Caip2::Mainnet);
+        assert_eq!(
+            record.render().unwrap(),
+            r#"{"v":2,"public_key":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF","role":"agent","profile":"v","chain":"stellar:mainnet"}"#
         );
     }
 
@@ -543,32 +572,68 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_pin_refuses_before_signer_public_key() {
+        use super::super::{ProtectionSetting, caip2::Caip2};
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        for chain in [
-            super::super::caip2::Caip2::Mainnet,
-            super::super::caip2::Caip2::Testnet,
+        for (chain, explicit_protections) in [
+            (Caip2::Mainnet, None),
+            (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
+            (Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent)),
         ] {
             for (account, reason) in [
                 ("default".to_owned(), Some("placeholder")),
                 ("bad".to_owned(), Some("malformed")),
+                ("invalid".to_owned(), Some("malformed")),
                 (key(1), None),
             ] {
-                let mut p = Profile::builder_testnet_named("identity", "s", &account, "n", "a")
-                    .protections(super::super::ProtectionSetting::MainnetEquivalent)
-                    .build();
-                p.chain_id = chain;
+                let p = match explicit_protections {
+                    None => profile(&account),
+                    Some(setting) => {
+                        let mut p =
+                            Profile::builder_testnet_named("identity", "s", &account, "n", "a")
+                                .protections(setting)
+                                .build();
+                        p.chain_id = chain;
+                        p
+                    }
+                };
                 match reason {
-                    Some(reason) => assert!(
-                        matches!(enrolled_signer_pin("identity", &p), Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason)
-                    ),
+                    Some(reason) => {
+                        assert!(
+                            matches!(
+                                enrolled_signer_pin("identity", &p),
+                                Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason
+                            ),
+                            "{chain:?} {explicit_protections:?} {account}"
+                        );
+                        assert!(
+                            matches!(
+                                check_enrolled_signer("identity", &p, &key(1)),
+                                Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason
+                            ),
+                            "{chain:?} {explicit_protections:?} {account}"
+                        );
+                    }
                     None => {
-                        assert_eq!(enrolled_signer_pin("identity", &p).unwrap(), Some(account));
-                        assert!(check_enrolled_signer("identity", &p, &key(1)).is_ok());
-                        assert!(matches!(
-                            check_enrolled_signer("identity", &p, &key(2)),
-                            Err(AuthError::EnrolledSignerMismatch { .. })
-                        ));
+                        assert_eq!(
+                            enrolled_signer_pin("identity", &p).unwrap(),
+                            Some(account.clone())
+                        );
+                        assert!(check_enrolled_signer("identity", &p, &account).is_ok());
+                        let other = key(2);
+                        let result = check_enrolled_signer("identity", &p, &other);
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(AuthError::EnrolledSignerMismatch { enrolled, derived, .. })
+                                    if enrolled == &account && derived == &other
+                            ),
+                            "{chain:?} {explicit_protections:?}: {result:?}"
+                        );
+                        if let Err(error) = result {
+                            assert!(error.to_string().contains(&account));
+                            assert!(error.to_string().contains(&other));
+                        }
                     }
                 }
             }
@@ -584,54 +649,6 @@ mod tests {
         let p = Profile::builder_testnet_named("identity", "s", "default", "n", "a").build();
         assert!(matches!(enrolled_signer_pin("identity", &p), Ok(None)));
         assert!(check_enrolled_signer("identity", &p, "any key").is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_placeholder_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(matches!(
-            check_enrolled_signer("identity", &profile("default"), &key(1)),
-            Err(AuthError::EnrolledSignerUnpinned {
-                reason: "placeholder",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_malformed_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(matches!(
-            check_enrolled_signer("identity", &profile("invalid"), &key(1)),
-            Err(AuthError::EnrolledSignerUnpinned {
-                reason: "malformed",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_differing_key_refuses_with_both_keys() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let a = key(1);
-        let b = key(2);
-        let result = check_enrolled_signer("identity", &profile(&a), &b);
-        assert!(
-            matches!(&result, Err(AuthError::EnrolledSignerMismatch { enrolled, derived, .. }) if enrolled == &a && derived == &b)
-        );
-        if let Err(error) = result {
-            assert!(error.to_string().contains(&a));
-            assert!(error.to_string().contains(&b));
-        }
     }
 
     /// The record round-trips, and each malformed shape refuses with its own
@@ -665,15 +682,5 @@ mod tests {
         ] {
             assert_eq!(SignerIdentityRecord::parse(&raw), Err(expected), "{raw}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_equal_key_passes() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let a = key(1);
-        assert!(check_enrolled_signer("identity", &profile(&a), &a).is_ok());
     }
 }

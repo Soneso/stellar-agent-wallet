@@ -1,89 +1,49 @@
-//! Canonical-form serializer for owner-signature computation.
-//!
-//! Produces a deterministic UTF-8 byte sequence from a policy TOML document
-//! suitable as the pre-image for the owner signature:
-//! `blake3(canonical_bytes(policy_toml))`.
+//! Canonical form of a policy document, whose BLAKE3 digest the owner signs.
 //!
 //! ## Canonical form rules
 //!
-//! 1. The `[signature]` table is **excluded** from the output.
-//! 2. Included keys: `version` (top-level integer), `scope` (top-level string),
-//!    `[[rules]]` array (in original declaration order). Version 2 also signs
-//!    `sequence`, optional `engine`, and the optional protections table before
-//!    the rules. The protections table is accepted under `[protections]` or
-//!    `[mainnet]` (holding both together is refused), is always emitted under
-//!    `[mainnet]`, and signs an optional `chain` key first when present. A
-//!    present `owner_rotation` table is signed in either version.
-//!    Both versions include a present root `contract_transfer_max_fee_stroops`
-//!    after `scope`, without inserting a default when it is absent.
-//! 3. Field order within each rule is fixed: `match`, `criteria`, `decision`,
-//!    then `reason`, `ttl_secs` and `allow_opaque_signing`. The last three are
-//!    emitted only when the rule carries them, so the canonical bytes of a rule
-//!    without them depend on `match`, `criteria` and `decision` alone. A
-//!    present empty `reason` and a present `allow_opaque_signing = false` are
-//!    emitted.
-//! 4. Other rule keys are not emitted. Criterion tables are copied whole,
-//!    unknown members included. The loader refuses every key outside the
-//!    policy schema before it verifies the signature (see
-//!    [`crate::policy::v1::schema::validate_policy_keys`]), so every key the
-//!    loader reads, the `[signature]` table excepted, is in the signed bytes.
-//! 5. The protections table's `approval_credentials` array is validated and
-//!    emitted sorted by raw credential ID, each entry an inline table with
-//!    `credential_id_b64url` then `public_key_sec1_b64url` in canonical
-//!    base64url, so reordering entries or their keys keeps the bytes and
-//!    changing an ID or a key changes them. A body without the array keeps
-//!    its bytes.
-//! 6. All comments stripped.
-//! 7. Whitespace normalised; no trailing whitespace; no BOM.
+//! 1. The `[signature]` table is excluded.
+//! 2. The top-level keys come in a fixed order: `version`, `scope`,
+//!    `contract_transfer_max_fee_stroops`, then in version 2 `sequence`,
+//!    `engine`, and the protections table, then `owner_rotation` and the rules.
+//!    An absent optional key adds nothing, and no default is inserted.
+//! 3. The protections table may be named `[protections]` or `[mainnet]`, but
+//!    not both. It is always emitted as `[mainnet]`, so both names give the
+//!    same bytes.
+//! 4. Rules keep their declaration order, because the first matching rule
+//!    decides. A rule emits `match`, `criteria`, and `decision`, then `reason`,
+//!    `ttl_secs`, and `allow_opaque_signing` when it carries them.
+//! 5. Version 2 sorts the keys inside `match` and the criterion tables. Version
+//!    1 keeps them in document order, so moving such a key changes the bytes.
+//! 6. Approval credentials are sorted by raw credential ID and re-encoded.
+//! 7. Comments and spacing between tokens are dropped. White space at the end
+//!    of a line inside a multi-line string is dropped too.
 //!
-//! ## Determinism guarantee
-//!
-//! `toml_edit::DocumentMut::to_string()` is deterministic for a given parsed
-//! document: keys are emitted in stable parsed-position order. The wallet-side
-//! normalisation pass below adds comment-stripping and whitespace normalisation
-//! on top of that, so two documents with the same logical content but different
-//! formatting always yield the same bytes.
-//!
-//! ## blake3 non-secret-input note
-//!
-//! The `canonical_bytes` output is the canonical form of the policy file — a
-//! non-secret operator-readable document. BLAKE3's compression function is NOT
-//! required to be constant-time for this input (the input is not secret).
-//! **If a future change ever passes secret bytes into a `blake3` call, this
-//! property must be re-evaluated and a constant-time digest path adopted.**
+//! An unknown key inside `match`, a criterion, or the thresholds table is
+//! emitted, but an unknown key elsewhere is not. The loader therefore refuses
+//! every key outside the policy schema
+//! ([`crate::policy::v1::schema::validate_policy_keys`]), so it never reads a
+//! key that the owner did not sign.
 
 use std::str::FromStr;
 
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::policy::PolicyError;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Produces the canonical UTF-8 bytes of a policy TOML document.
-///
-/// The canonical form is the pre-image for the owner signature:
-/// `blake3(canonical_bytes(policy_toml))`.
-///
-/// The `[signature]` table is excluded and a present `[owner_rotation]`
-/// table is included. Version 1 signs `version`, `scope`, and `[[rules]]` in
-/// declaration order. Version 2 also signs `sequence`, optional `engine`, and
-/// the optional protections table (`[protections]` or `[mainnet]`, always
-/// emitted under `[mainnet]`, with optional signed `chain` first), and
-/// sorts keys in match and criterion tables.  Each rule
-/// carries `match`, `criteria` and `decision`, then whichever of `reason`,
-/// `ttl_secs` and `allow_opaque_signing` it holds, in that order.  All
-/// comments are stripped and whitespace is normalised.
-/// Both versions sign a present root `contract_transfer_max_fee_stroops` after
-/// `scope`. An absent cap adds no canonical field.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::PolicyFileParseFailed`] when `toml_text` is not valid
-/// TOML, is missing the required `version` or `scope` keys, or holds both
-/// `[protections]` and `[mainnet]`.
+/// TOML, lacks a required field, or holds a table where a value belongs or a
+/// value where a table belongs. An invalid engine, fee bound, or approval
+/// credential and a version 2 document with both `[protections]` and
+/// `[mainnet]` also fail. Other values keep any TOML type, because the loader
+/// checks the types.
+///
+/// Returns [`PolicyError::ProtectedMinimumUnmet`] for an empty
+/// `approval_credentials` array.
 ///
 /// # Examples
 ///
@@ -99,12 +59,9 @@ use crate::policy::PolicyError;
 /// sig = "deadbeef"
 /// "#;
 ///
-/// let bytes = canonical_bytes(toml).unwrap();
-/// let text = String::from_utf8(bytes).unwrap();
-/// assert!(text.contains("version = 1"));
+/// let text = String::from_utf8(canonical_bytes(toml).unwrap()).unwrap();
 /// assert!(text.contains("scope = \"profile:default\""));
 /// assert!(!text.contains("signature"));
-/// assert!(!text.contains("owner_id"));
 /// ```
 pub fn canonical_bytes(toml_text: &str) -> Result<Vec<u8>, PolicyError> {
     let doc =
@@ -114,13 +71,14 @@ pub fn canonical_bytes(toml_text: &str) -> Result<Vec<u8>, PolicyError> {
     Ok(output.into_bytes())
 }
 
-/// Canonical bytes bound by the previous owner's rotation statement.
+/// Produces the bytes that the previous owner's rotation statement binds.
 ///
-/// Both `[signature]` and `[owner_rotation]` are excluded. Every other
-/// canonical field, including scope, sequence, and rules, remains signed.
+/// The form is that of [`canonical_bytes`] without `[owner_rotation]`, because
+/// the statement cannot cover itself. Every other signed field stays bound, so
+/// the statement authorizes one body only.
 ///
 /// # Errors
-/// Returns the same parsing errors as [`canonical_bytes`].
+/// Returns the errors of [`canonical_bytes`].
 pub fn owner_rotation_bytes(toml_text: &str) -> Result<Vec<u8>, PolicyError> {
     let mut doc =
         DocumentMut::from_str(toml_text).map_err(|e| PolicyError::toml_syntax(toml_text, &e))?;
@@ -129,44 +87,34 @@ pub fn owner_rotation_bytes(toml_text: &str) -> Result<Vec<u8>, PolicyError> {
     Ok(build_canonical_document(&doc)?.into_bytes())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Rule keys every canonical rule carries, in emission order.
 pub(crate) const REQUIRED_RULE_KEYS: [&str; 3] = ["match", "criteria", "decision"];
 
 /// Optional rule keys the canonical form signs, in emission order after
 /// [`REQUIRED_RULE_KEYS`].
 ///
-/// Each is emitted only when the rule carries it, with no default inserted, so
-/// the canonical bytes of a rule without them do not depend on this list.
-pub(crate) const OPTIONAL_RULE_KEYS: [&str; 3] = ["reason", "ttl_secs", "allow_opaque_signing"];
+/// Each is emitted only when the rule carries it, so a new key here leaves the
+/// signatures of rules without it valid.
+pub(super) const OPTIONAL_RULE_KEYS: [&str; 3] = ["reason", "ttl_secs", "allow_opaque_signing"];
 
-/// Builds the canonical TOML string from the parsed document.
-///
-/// Constructs a new `DocumentMut` containing only the canonicalised fields in
-/// their fixed order, then emits via `to_string()`.
 fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
     let mut out = DocumentMut::new();
     super::schema::signed_engine(doc)?;
 
-    // ── version ──────────────────────────────────────────────────────────────
     let version_item = doc
         .get("version")
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: "policy file missing required key `version`".into(),
         })?;
-    let version_val = canonical_scalar(version_item)?;
+    let version_val = canonical_value(version_item)?;
     out.insert("version", Item::Value(version_val));
 
-    // ── scope ─────────────────────────────────────────────────────────────────
     let scope_item = doc
         .get("scope")
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: "policy file missing required key `scope`".into(),
         })?;
-    let scope_val = canonical_scalar(scope_item)?;
+    let scope_val = canonical_value(scope_item)?;
     out.insert("scope", Item::Value(scope_val));
 
     if let Some(cap) = super::schema::contract_transfer_max_fee_stroops(doc)? {
@@ -183,17 +131,16 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
             .ok_or_else(|| PolicyError::PolicyFileParseFailed {
                 detail: "policy v2 requires `sequence`".into(),
             })?;
-        out.insert("sequence", Item::Value(canonical_scalar(sequence)?));
+        out.insert("sequence", Item::Value(canonical_value(sequence)?));
         if let Some(engine) = doc.get("engine") {
-            out.insert("engine", Item::Value(canonical_scalar(engine)?));
+            out.insert("engine", Item::Value(canonical_value(engine)?));
         }
         if let Some(mainnet) = super::schema::protections_item(doc)? {
-            // The canonical form requires the protections table to be a table.
             let mainnet =
                 mainnet
                     .as_table_like()
                     .ok_or_else(|| PolicyError::PolicyFileParseFailed {
-                        detail: "mainnet must be a table".into(),
+                        detail: "[protections] or [mainnet] must be a table".into(),
                     })?;
             let mut table = Table::new();
             for key in super::schema::PROTECTIONS_KEYS {
@@ -201,14 +148,14 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                     if *key == "cross_check_thresholds" {
                         let values = item.as_table_like().ok_or_else(|| {
                             PolicyError::PolicyFileParseFailed {
-                                detail: "mainnet.cross_check_thresholds must be a table".into(),
+                                detail: "cross_check_thresholds must be a table".into(),
                             }
                         })?;
                         let mut thresholds = Table::new();
                         let mut entries: Vec<_> = values.iter().collect();
                         entries.sort_by_key(|(key, _)| *key);
                         for (key, value) in entries {
-                            thresholds.insert(key, Item::Value(canonical_scalar(value)?));
+                            thresholds.insert(key, Item::Value(canonical_value(value)?));
                         }
                         table.insert(key, Item::Table(thresholds));
                     } else if *key == "approval_credentials" {
@@ -219,7 +166,7 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                             ),
                         );
                     } else {
-                        table.insert(key, Item::Value(canonical_scalar(item)?));
+                        table.insert(key, Item::Value(canonical_value(item)?));
                     }
                 }
             }
@@ -237,14 +184,12 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
         let mut table = Table::new();
         for key in super::schema::OWNER_ROTATION_KEYS {
             if let Some(item) = rotation.get(key) {
-                table.insert(key, Item::Value(canonical_scalar(item)?));
+                table.insert(key, Item::Value(canonical_value(item)?));
             }
         }
         out.insert("owner_rotation", Item::Table(table));
     }
 
-    // ── [[rules]] ─────────────────────────────────────────────────────────────
-    // Walk the document's array-of-tables and reconstruct without decor.
     if let Some(rules_item) = doc.get("rules") {
         match rules_item {
             Item::ArrayOfTables(aot) => {
@@ -255,10 +200,8 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                 }
                 out.insert("rules", Item::ArrayOfTables(canonical_aot));
             }
-            // `rules` may also appear as an inline array in edge cases.
-            // Canonical form collapses it to the same `[[rules]]` shape as
-            // array-of-tables so semantically identical policies sign the same
-            // byte pre-image.
+            // An inline array gives the same bytes as `[[rules]]`. The loader
+            // accepts only `[[rules]]`.
             Item::Value(Value::Array(arr)) => {
                 use toml_edit::ArrayOfTables;
                 let mut canonical_aot = ArrayOfTables::new();
@@ -268,14 +211,13 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                             detail: "rules array element is not a table".into(),
                         }
                     })?;
-                    canonical_aot.push(canonical_table_from_inline_rule(inline, v2)?);
+                    canonical_aot.push(canonical_rule_table(inline, v2)?);
                 }
                 out.insert("rules", Item::ArrayOfTables(canonical_aot));
             }
             _ => {
-                // `rules` is present but is neither an array-of-tables nor an
-                // inline array of tables. Fail closed rather than silently
-                // signing a policy with zero rules.
+                // Without this refusal the owner would sign a policy with no
+                // rules.
                 return Err(PolicyError::PolicyFileParseFailed {
                     detail: "`rules` must be an array of tables".into(),
                 });
@@ -283,19 +225,14 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
         }
     }
 
-    // toml_edit::DocumentMut::to_string() is deterministic for a given
-    // document structure (keys emitted in stable parsed-position order).
-    // Normalise the emitted text: strip any residual leading/trailing blank
-    // lines and trailing whitespace from each line.
     let raw = out.to_string();
     Ok(normalise_whitespace(&raw))
 }
 
-/// Returns a canonical (decor-stripped) copy of a scalar [`Item`].
+/// Returns a copy of the value of `item` without comments and spacing.
 ///
-/// Only `Item::Value` scalars (integers, strings, booleans, floats) are
-/// accepted; tables and arrays produce `PolicyFileParseFailed`.
-fn canonical_scalar(item: &Item) -> Result<Value, PolicyError> {
+/// A table or an array of tables is refused.
+fn canonical_value(item: &Item) -> Result<Value, PolicyError> {
     match item {
         Item::Value(v) => Ok(strip_value_decor(v)),
         _ => Err(PolicyError::PolicyFileParseFailed {
@@ -304,21 +241,18 @@ fn canonical_scalar(item: &Item) -> Result<Value, PolicyError> {
     }
 }
 
-/// Strips all decorations (comments, leading/trailing whitespace) from a
-/// [`Value`] recursively.
-fn strip_value_decor(val: &Value) -> Value {
+/// Copies `val` without comments, spacing, and the number or string notation of
+/// the source.
+pub(super) fn strip_value_decor(val: &Value) -> Value {
     match val {
         Value::String(s) => {
             let mut out = toml_edit::Formatted::new(s.value().to_owned());
-            // Ensure the TOML emitter uses basic double-quoted form.
             out.decor_mut().clear();
             Value::String(out)
         }
         Value::Integer(i) => {
-            // Normalise integer representations: parse the underlying i64 and
-            // re-emit as a plain decimal string.  This handles alternative
-            // representations like `1000_0000000` vs `10_000_000_000` —
-            // both produce the same canonical decimal representation.
+            // A new value has plain decimal form, so `1000_0000000` and
+            // `10_000_000_000` give the same bytes.
             let mut out = toml_edit::Formatted::new(*i.value());
             out.decor_mut().clear();
             Value::Integer(out)
@@ -343,7 +277,6 @@ fn strip_value_decor(val: &Value) -> Value {
             for v in arr.iter() {
                 out.push(strip_value_decor(v));
             }
-            // Strip trailing comma and internal decor so the array emits compactly.
             out.set_trailing_comma(false);
             out.set_trailing("");
             Value::Array(out)
@@ -359,13 +292,11 @@ fn strip_value_decor(val: &Value) -> Value {
     }
 }
 
-/// Builds a canonical [`Table`] for a `[[rules]]` entry.
+/// Builds the canonical [`Table`] of one rule and drops every key that is not a
+/// rule key.
 ///
-/// Field order is fixed: `match`, `criteria`, `decision` (each required),
-/// then `reason`, `ttl_secs` and `allow_opaque_signing`, each emitted only
-/// when the rule carries it. Values are emitted without decoration; an
-/// integer is re-emitted as plain decimal. Other rule keys are not emitted.
-fn canonical_rule_table(src: &Table, sorted: bool) -> Result<Table, PolicyError> {
+/// `sorted` selects the version 2 key order inside the values.
+fn canonical_rule_table(src: &dyn TableLike, sorted: bool) -> Result<Table, PolicyError> {
     let mut out = Table::new();
 
     for key in REQUIRED_RULE_KEYS {
@@ -389,54 +320,12 @@ fn canonical_rule_table(src: &Table, sorted: bool) -> Result<Table, PolicyError>
         }
     }
 
-    // Remove all table-level decor (comments, extra whitespace).
     out.decor_mut().clear();
     Ok(out)
 }
 
-/// Builds a canonical [`InlineTable`] for a rule expressed as an inline table.
-///
-/// Copies the required and optional rule keys the rule carries, in canonical
-/// order; other keys are not copied.
-fn canonical_inline_rule(src: &InlineTable) -> Result<InlineTable, PolicyError> {
-    let mut out = InlineTable::new();
-
-    for key in REQUIRED_RULE_KEYS.into_iter().chain(OPTIONAL_RULE_KEYS) {
-        if let Some(v) = src.get(key) {
-            out.insert(key, strip_value_decor(v));
-        }
-    }
-
-    out.decor_mut().clear();
-    Ok(out)
-}
-
-/// Builds a canonical [`Table`] for an inline-array rule.
-///
-/// The same field order as [`canonical_rule_table`]: a missing required key
-/// fails, a missing optional key emits nothing.
-fn canonical_table_from_inline_rule(src: &InlineTable, sorted: bool) -> Result<Table, PolicyError> {
-    let inline = canonical_inline_rule(src)?;
-    let mut out = Table::new();
-    for key in REQUIRED_RULE_KEYS {
-        if let Some(v) = inline.get(key) {
-            out.insert(key, Item::Value(sort_value(strip_value_decor(v), sorted)));
-        } else {
-            return Err(PolicyError::PolicyFileParseFailed {
-                detail: format!("rule missing required `{key}` key"),
-            });
-        }
-    }
-    for key in OPTIONAL_RULE_KEYS {
-        if let Some(v) = inline.get(key) {
-            out.insert(key, Item::Value(sort_value(strip_value_decor(v), sorted)));
-        }
-    }
-    out.decor_mut().clear();
-    Ok(out)
-}
-
-/// Sorts nested tables in the v2 signature preimage.
+/// Sorts the keys of nested tables when `sorted` is set, as version 2 signs
+/// them.
 fn sort_value(value: Value, sorted: bool) -> Value {
     if !sorted {
         return value;
@@ -462,13 +351,12 @@ fn sort_value(value: Value, sorted: bool) -> Value {
     }
 }
 
-/// Extracts a canonical [`Value`] from an [`Item`], converting inline tables
-/// and arrays as needed.
-fn canonical_item_as_value(item: &Item) -> Result<Value, PolicyError> {
+/// Returns the canonical value of a rule field. A standard table becomes an
+/// inline table, so both notations give the same bytes.
+pub(super) fn canonical_item_as_value(item: &Item) -> Result<Value, PolicyError> {
     match item {
         Item::Value(v) => Ok(strip_value_decor(v)),
         Item::Table(t) => {
-            // Convert a standard table sub-key to an inline table.
             let mut out = InlineTable::new();
             for (k, v) in t.iter() {
                 let cv = canonical_item_as_value(v)?;
@@ -486,46 +374,29 @@ fn canonical_item_as_value(item: &Item) -> Result<Value, PolicyError> {
     }
 }
 
-/// Normalises whitespace in the emitted TOML string.
-///
-/// Strips trailing whitespace from each line, removes the leading blank line
-/// that `toml_edit` may emit before the first key, and ensures the output ends
-/// with exactly one newline.
-///
-/// CARGO-MUTANTS: the `==` in the leading-blank-strip predicate below has a
-/// known timeout mutant (`==` -> `!=`) because it produces a non-terminating
-/// loop over a non-blank first line. The timeout is the expected signal for
-/// this non-terminating mutation; no behavioural assertion can observe a
-/// return value from that mutant.
+/// Drops white space at line ends and blank lines at the start and the end, and
+/// ends the text with one newline. This also reaches into multi-line strings and
+/// stays so, because another form would break existing signatures.
 fn normalise_whitespace(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let mut result: Vec<&str> = Vec::with_capacity(lines.len());
 
     for line in &lines {
-        // Trim trailing whitespace; leading whitespace is intentional (TOML
-        // array-of-tables entries use 2-space indentation).
         result.push(line.trim_end());
     }
 
-    // Remove leading blank lines.
     while result.first() == Some(&"") {
         result.remove(0);
     }
 
-    // Remove trailing blank lines.
     while result.last() == Some(&"") {
         result.pop();
     }
 
     let mut out = result.join("\n");
-    // Ensure exactly one trailing newline.
     out.push('\n');
     out
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -629,7 +500,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                PolicyError::PolicyFileParseFailed { detail } if detail == "mainnet must be a table"
+                PolicyError::PolicyFileParseFailed { detail } if detail == "[protections] or [mainnet] must be a table"
             ),
             "a non-table mainnet value must be refused, got {err:?}"
         );
@@ -848,7 +719,7 @@ rules = [
     }
 
     #[test]
-    fn canonical_inline_rule_preserves_rule_keys() {
+    fn inline_rule_keeps_rule_keys() {
         let doc = DocumentMut::from_str(
             r#"
 rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "per_tx_cap", asset = "native", max_stroops = 100 }], decision = "allow" }
@@ -861,7 +732,7 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
             .and_then(Value::as_inline_table)
             .unwrap();
 
-        let canonical = canonical_inline_rule(inline).unwrap();
+        let canonical = canonical_rule_table(inline, false).unwrap();
 
         let keys: Vec<&str> = canonical.iter().map(|(k, _)| k).collect();
         assert_eq!(
@@ -872,7 +743,7 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
     }
 
     #[test]
-    fn canonical_inline_rule_strips_unknown_keys() {
+    fn inline_rule_drops_unknown_keys() {
         let doc = DocumentMut::from_str(
             r#"
 rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "per_tx_cap", asset = "native", max_stroops = 100 }], decision = "allow", decision_override = "deny" }
@@ -885,7 +756,7 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
             .and_then(Value::as_inline_table)
             .unwrap();
 
-        let canonical = canonical_inline_rule(inline).unwrap();
+        let canonical = canonical_rule_table(inline, false).unwrap();
 
         assert!(
             !canonical.contains_key("decision_override"),
@@ -934,12 +805,12 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
     // The same logical policy emitted with different formatting must produce
     // identical canonical bytes.
 
-    // ── canonical_scalar rejects non-scalar version/scope ─────────────────────
+    // ── canonical_value rejects non-value version/scope ───────────────────────
 
     /// When the TOML `version` key is a standard table section rather than an
-    /// integer scalar, `canonical_scalar` must reject it with `PolicyFileParseFailed`.
+    /// integer value, `canonical_value` must reject it with `PolicyFileParseFailed`.
     /// `[version]` parses as `Item::Table`, which does not match the `Item::Value`
-    /// arm in `canonical_scalar`.
+    /// arm in `canonical_value`.
     #[test]
     fn canonical_bytes_version_as_table_section_fails() {
         // `[version]` makes `version` a table (Item::Table), not a scalar.
@@ -952,15 +823,15 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
     }
 
     /// An inline table `version = {{ x = 1 }}` is `Item::Value(Value::InlineTable)`.
-    /// `canonical_scalar` accepts `Item::Value(...)` but `strip_value_decor` on an
+    /// `canonical_value` accepts `Item::Value(...)` and `strip_value_decor` on an
     /// `InlineTable` produces `Value::InlineTable` which is serialised back out.
-    /// The canonical form does not reject inline-table scalars; the test verifies
+    /// The canonical form does not reject inline-table values; the test verifies
     /// it does not panic.
     #[test]
     fn canonical_bytes_version_as_inline_table_does_not_panic() {
         let toml = "version = { x = 1 }\nscope = \"profile:default\"\n";
-        // An inline-table `version` is semantically invalid but the serialiser
-        // does not perform semantic validation — it strips decor only.
+        // An inline-table `version` is semantically invalid, but the serialiser
+        // does not perform semantic validation; it strips decor only.
         // Must not panic; success or parse failure are both acceptable.
         let result = canonical_bytes(toml);
         match result {
@@ -971,16 +842,15 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
 
     // ── strip_value_decor handles Float and Boolean value types ───────────────
 
-    /// A TOML document containing a boolean `scope` value should be normalised
-    /// without error — the `strip_value_decor` Boolean arm must be reachable.
-    /// We use a float version to reach the Float arm.
+    /// A TOML document with a float `version` value exercises the `Value::Float`
+    /// arm of `strip_value_decor`.
     #[test]
     fn canonical_bytes_float_version_normalised() {
         // TOML float; the float arm of strip_value_decor must handle it without panic.
         let toml = "version = 1.5\nscope = \"profile:default\"\n";
         let result = canonical_bytes(toml);
-        // A float version is semantically wrong but the canonical serialiser
-        // does not validate version semantics — it just strips decor.
+        // A float version is semantically wrong, but the canonical serialiser
+        // does not validate version semantics; it just strips decor.
         // The only requirement is that it does NOT panic.
         match result {
             Ok(bytes) => {
@@ -1119,12 +989,9 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
     /// The canonical form must convert it to an inline table transparently.
     #[test]
     fn canonical_bytes_rule_with_standard_table_match_converts_to_inline() {
-        // Use `[rules.match]` style (standard sub-table) rather than inline.
-        // Note: TOML does not allow `[rules.match]` under `[[rules]]`; instead,
-        // the sub-table approach would use `[rules.0.match]` which is not valid.
-        // The `Item::Table` path is reached when the item was a dotted-key table
-        // that toml_edit represents as Table rather than InlineTable.
-        // We use the dotted-key sub-table form to exercise this path.
+        // The rule spells `match` with dotted keys (`match.tool`, `match.chain`)
+        // under `[[rules]]`, which `toml_edit` represents as `Item::Table` and
+        // not as an inline table.
         let toml = "version = 1\nscope = \"profile:default\"\n\n[[rules]]\nmatch.tool = \"stellar_pay\"\nmatch.chain = \"*\"\ncriteria = []\ndecision = \"allow\"\n";
         let result = canonical_bytes(toml);
         // Must succeed and produce output containing the rule fields.
@@ -1139,17 +1006,17 @@ rule = { match = { tool = "stellar_pay", chain = "*" }, criteria = [{ kind = "pe
             }
             Err(PolicyError::PolicyFileParseFailed { .. }) => {
                 // If toml_edit represents dotted keys differently and rejects them,
-                // that is also acceptable — the parse error path is exercised.
+                // that is also acceptable; the parse error path is exercised.
             }
             Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
 
-    // ── canonical_table_from_inline_rule: missing required key ────────────────
+    // ── canonical_rule_table: missing required key ────────────────────────────
 
     /// An inline-array rule element that lacks the `match` key must produce
-    /// `PolicyFileParseFailed`.  This exercises the error branch in
-    /// `canonical_table_from_inline_rule`.
+    /// `PolicyFileParseFailed`. This exercises the error branch in
+    /// `canonical_rule_table`.
     #[test]
     fn canonical_bytes_inline_rule_missing_match_fails() {
         let toml = "version = 1\nscope = \"profile:default\"\nrules = [{ criteria = [], decision = \"allow\" }]\n";

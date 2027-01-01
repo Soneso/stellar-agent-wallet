@@ -1,8 +1,9 @@
-"""Collect next-branch diffs; uncertainty must never skip work.
+"""Collect the changed paths of a pull request or push into next.
 
-The ordinary diff is the docs-only classifier's NUL-separated, no-renames
-collection. The optional deletion filter also exposes rename sources, without
-changing that ordinary diff. An empty deletion list is valid.
+classify-docs-only.py and classify-self-tests.py skip CI work by these paths.
+A None result means that the diff is unproven, and the caller must then run
+everything. The diff lists both sides of a rename. An empty diff is unproven,
+but an empty list of deleted paths is a valid result.
 """
 
 import re

@@ -3,8 +3,8 @@
 //! Built from OZ `stellar-contracts` at SHA `a9c4216` (tag `v0.7.2`) via
 //! `stellar contract build --package multisig-weighted-threshold-policy-example`
 //! (stellar-cli 25.2.0). The resulting cdylib is the `release` profile output
-//! (`target/wasm32v1-none/release/multisig_weighted_threshold_policy_example.wasm`)
-//! — the deployable production contract, not a `contractimport!` artefact.
+//! (`target/wasm32v1-none/release/multisig_weighted_threshold_policy_example.wasm`),
+//! which is the deployable production contract, not a `contractimport!` artefact.
 //!
 //! # What this WASM does
 //!
@@ -18,14 +18,14 @@
 //! - `enforce(...)` sums the stored weight of every authenticated signer and
 //!   panics `NotAllowed` (3213) if the total is below the stored `threshold`
 //!   (`weighted_threshold.rs:293-323`, SHA `a9c4216`).
-//! - `install(...)` places **no restriction** on `context_rule.context_type`
-//!   — unlike the spending-limit policy, ANY context type is accepted
+//! - `install(...)` places **no restriction** on `context_rule.context_type`;
+//!   unlike the spending-limit policy, ANY context type is accepted
 //!   (`weighted_threshold.rs:482-512`, SHA `a9c4216`). Panics
 //!   `InvalidThreshold` (3211) when `threshold == 0` or `threshold` exceeds
 //!   the checked sum of `signer_weights` values, and `MathOverflow` (3212) on
 //!   weight-sum overflow.
 //! - `uninstall`, `get_threshold`, `get_signer_weights`, `set_threshold`,
-//!   `set_signer_weight` — as per the `weighted_threshold` module.
+//!   `set_signer_weight`: as per the `weighted_threshold` module.
 //!
 //! `WeightedThresholdAccountParams` is a `#[contracttype]` struct whose ScMap
 //! encoding sorts keys alphabetically by field name, so the install param
@@ -84,13 +84,13 @@ pub const WEIGHTED_THRESHOLD_POLICY_WASM: &[u8] = include_bytes!(
 /// SHA-256 allowlist for audited weighted-threshold-policy WASM deployments.
 ///
 /// Single-entry allowlist (unlike [`crate::signers::policy_identification::THRESHOLD_POLICY_WASM_HASHES`]'s
-/// two entries — this policy has no legacy version to grandfather). Separate
+/// two entries; this policy has no legacy version to grandfather). Separate
 /// from the simple-threshold allowlist: the signer-set observation's
 /// threshold-policy identification matches ONLY simple-threshold hashes and
 /// `identify_weighted_threshold_policy`
 /// matches ONLY this array, so the two policy kinds cannot cross-identify.
 ///
-/// Each entry is a 32-byte raw SHA-256 digest — the same value pinned in
+/// Each entry is a 32-byte raw SHA-256 digest, matching the value pinned in
 /// [`WEIGHTED_THRESHOLD_POLICY_WASM_SHA256`] (as a hex string) and in
 /// `vendor/oz-weighted-threshold-policy/v0.7.2/PROVENANCE.md`.
 pub const WEIGHTED_THRESHOLD_POLICY_WASM_HASHES: &[[u8; 32]] = &[[
@@ -107,8 +107,8 @@ use crate::managers::signers::{build_delegated_signer_scval, build_external_sign
 ///
 /// Carries the RAW inputs the two canonical signer-key encoders
 /// ([`build_delegated_signer_scval`], [`build_external_signer_scval`]) expect
-/// — a G-strkey `&str` for `Delegated`, an `ScAddress` + raw key bytes for
-/// `External` — rather than a pre-parsed `ScAddress`, so this module never
+/// (a G-strkey `&str` for `Delegated`, an `ScAddress` plus raw key bytes for
+/// `External`) rather than a pre-parsed `ScAddress`, so this module never
 /// reimplements the `Signer` key-encoding shape.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -138,8 +138,8 @@ pub enum WeightedThresholdSignerInput {
 /// `"signer_weights"` precedes `"threshold"` (`'s'` 0x73 < `'t'` 0x74).
 ///
 /// The inner `signer_weights` map keys are `Signer` ScVals built via
-/// [`build_delegated_signer_scval`] / [`build_external_signer_scval`] — the
-/// same canonical encoders the multi-signer auth-payload path uses — sorted
+/// [`build_delegated_signer_scval`] / [`build_external_signer_scval`] (the
+/// same canonical encoders the multi-signer auth-payload path uses), sorted
 /// ascending by the canonical `ScVal` `Ord` (the soroban host's `Compare<ScVal>`
 /// total order for `ScMap` validity), matching the ordering rule established
 /// by `build_multi_signer_auth_payload_scval` (`managers/auth_entry.rs`): a
@@ -157,7 +157,7 @@ pub enum WeightedThresholdSignerInput {
 /// - `threshold` exceeds the checked sum of weights (OZ `install` panics
 ///   `InvalidThreshold`, `weighted_threshold.rs:499-501`, SHA `a9c4216`).
 /// - Two signers encode to the same map key (would violate the on-chain
-///   `ScMap` validity rule — ambiguous weight for one signer).
+///   `ScMap` validity rule, since one signer would have ambiguous weights).
 /// - Any signer G-strkey / verifier address / key data cannot be encoded.
 pub fn build_weighted_threshold_install_param(
     signer_weights: &[(WeightedThresholdSignerInput, u32)],
@@ -219,9 +219,9 @@ pub fn build_weighted_threshold_install_param(
     }
 
     // Canonical ScMap key order: ascending by the key ScVal (element-wise for
-    // ScVal::Vec), matching the soroban host's Compare<ScVal> — the same rule
-    // `build_multi_signer_auth_payload_scval` applies to the AuthPayload
-    // signers map.
+    // ScVal::Vec), matching the soroban host's Compare<ScVal>, which is the
+    // same rule `build_multi_signer_auth_payload_scval` applies to the
+    // AuthPayload signers map.
     keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
 
     for pair in keyed.windows(2) {
@@ -295,7 +295,7 @@ mod tests {
     }
 
     /// `WEIGHTED_THRESHOLD_POLICY_WASM_HASHES[0]` must equal
-    /// `SHA256(WEIGHTED_THRESHOLD_POLICY_WASM)` — the allowlist entry
+    /// `SHA256(WEIGHTED_THRESHOLD_POLICY_WASM)`, the allowlist entry
     /// `identify_weighted_threshold_policy` matches against.
     #[test]
     fn allowlist_entry_matches_embedded_wasm_sha256() {
@@ -570,7 +570,7 @@ mod tests {
         ));
     }
 
-    /// A weight-sum overflow (two `u32::MAX` weights) is refused, not a
+    /// A weight-sum overflow (`u32::MAX` plus `1`) is refused, not a
     /// silent wraparound.
     #[test]
     fn weight_sum_overflow_is_refused() {

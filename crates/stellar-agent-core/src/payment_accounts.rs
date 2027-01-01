@@ -1,20 +1,14 @@
-//! Canonical classic payment destinations.
-//!
-//! A classic `Payment`, `PathPaymentStrictReceive`, or `PathPaymentStrictSend`
-//! operation pays a `MuxedAccount`: a G account, or an M address that names a
-//! G account and a 64-bit ID.
-//! [`PaymentAccount`](crate::payment_accounts::PaymentAccount) accepts exactly
-//! those two forms in their canonical spelling, so equal destinations compare
-//! as equal text.
+//! The destination of a classic payment.
 
 use stellar_strkey::{Strkey, ed25519};
 
 use crate::error::{ValidationError, WalletError};
 
-/// A checksum-valid G account or M address in canonical spelling.
+/// A G account or an M address in its one canonical spelling, so equal
+/// destinations are equal text.
 ///
-/// An M address keeps its complete text and its ID, including ID zero, so it
-/// stays distinct from its base G account.
+/// An M address credits its G account and names a recipient there by a 64-bit
+/// ID. ID zero is an ID: that address differs from its G account.
 ///
 /// # Examples
 ///
@@ -39,14 +33,13 @@ pub struct PaymentAccount {
 }
 
 impl PaymentAccount {
-    /// Parses a canonical, checksum-valid G account or M address.
+    /// Parses a G account or an M address.
     ///
     /// # Errors
     ///
-    /// Returns `validation.address_invalid` for any other text: a C or W
-    /// address, another strkey type, a bad checksum, surrounding whitespace,
-    /// or a spelling that re-encodes differently. The error never contains
-    /// the rejected text.
+    /// Returns `validation.address_invalid` for any other text, such as a contract
+    /// address, a bad checksum, outer whitespace or another spelling of the same
+    /// key. The error does not repeat the text.
     pub fn parse(address: &str) -> Result<Self, WalletError> {
         let invalid =
             || WalletError::from(ValidationError::address_argument("payment destination"));
@@ -62,8 +55,6 @@ impl PaymentAccount {
             | Strkey::ClaimableBalance(_)
             | Strkey::MuxedContract(_) => return Err(invalid()),
         };
-        // This check is defense in depth: the strkey decoder refuses other
-        // spellings, and re-encoding keeps one spelling if a decoder admits more.
         if strkey.to_string().as_str() != address {
             return Err(invalid());
         }
@@ -75,27 +66,25 @@ impl PaymentAccount {
         })
     }
 
-    /// Returns the complete destination: the G account or the M address.
+    /// Returns the complete destination, a G account or an M address.
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
     }
 
-    /// Returns the canonical G account that holds the destination's balance.
+    /// Returns the G account that holds the balance.
     #[must_use]
     pub fn base_account(&self) -> &str {
         &self.base_account
     }
 
-    /// Returns the M address's ID, or `None` for a G account.
-    ///
-    /// An M address with ID zero returns `Some(0)`.
+    /// Returns the ID of an M address, or `None` for a G account.
     #[must_use]
     pub fn muxed_id(&self) -> Option<u64> {
         self.muxed_id
     }
 
-    /// Returns the destination as the XDR `MuxedAccount` a payment carries.
+    /// Returns the destination for a payment operation, ID included.
     #[must_use]
     pub fn to_muxed_account(&self) -> stellar_xdr::MuxedAccount {
         let ed25519 = stellar_xdr::Uint256(self.ed25519);
@@ -110,8 +99,9 @@ impl PaymentAccount {
         }
     }
 
-    /// Returns the base G account as the XDR `AccountId` a plain account
-    /// field carries.
+    /// Returns the G account for an operation field that takes no ID. The ID of
+    /// an M address is lost; [`crate::classic_address::require_account_id`]
+    /// refuses one instead.
     #[must_use]
     pub fn base_account_id(&self) -> stellar_xdr::AccountId {
         stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(

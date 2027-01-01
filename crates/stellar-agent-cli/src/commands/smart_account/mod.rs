@@ -10,40 +10,40 @@
 //!
 //! # Subcommands
 //!
-//! - [`rules`] — context-rule lifecycle
+//! - [`rules`]: context-rule lifecycle
 //!   (`smart-account rules create / get / set-name / set-valid-until / delete /
 //!   add-policy / remove-policy / list`).
 //!   **`smart-account rules list`** is the canonical name for enumerating active
 //!   context rules. `smart-account list-rules` is retained as an alias for it
 //!   (no deprecation warning).
-//! - [`signers`] — signer-set lifecycle
+//! - [`signers`]: signer-set lifecycle
 //!   (`smart-account signers list / refresh / add / remove / set-threshold`).
-//! - [`multicall`] — submit a batched invocation bundle through the deployed
+//! - [`multicall`]: submit a batched invocation bundle through the deployed
 //!   multicall router contract.
-//! - [`deploy_webauthn_verifier`] — `smart-account deploy-webauthn-verifier` —
+//! - [`deploy_webauthn_verifier`] (`smart-account deploy-webauthn-verifier`):
 //!   deploy the vendored OZ WebAuthn-verifier WASM contract and record the
 //!   address in `<canonical_data_root>/networks.toml`.
-//! - [`deploy_ed25519_verifier`] — `smart-account deploy-ed25519-verifier` —
+//! - [`deploy_ed25519_verifier`] (`smart-account deploy-ed25519-verifier`):
 //!   deploy the vendored OZ Ed25519-verifier WASM contract and record the
 //!   address in `<canonical_data_root>/networks.toml`.
-//! - [`deploy_spending_limit_policy`] — `smart-account deploy-spending-limit-policy`
-//!   — deploy the vendored OZ spending-limit-policy WASM contract (per-network
+//! - [`deploy_spending_limit_policy`] (`smart-account deploy-spending-limit-policy`):
+//!   deploy the vendored OZ spending-limit-policy WASM contract (per-network
 //!   singleton) and record the address in `<canonical_data_root>/networks.toml`.
-//! - [`migrate_verifier`] — `smart-account migrate-verifier` — construct a
+//! - [`migrate_verifier`] (`smart-account migrate-verifier`): construct a
 //!   [`MigrationPlan`] for moving all `External` signers from one verifier to
 //!   another. Currently `--dry-run` only.
-//! - [`list_verifiers`] — `smart-account list-verifiers` — enumerate
+//! - [`list_verifiers`] (`smart-account list-verifiers`): enumerate
 //!   [`VERIFIER_ALLOWLIST`] with audit-status taxonomy.
-//! - [`list_rules`] — `smart-account list-rules` — enumerate active context
+//! - [`list_rules`] (`smart-account list-rules`): enumerate active context
 //!   rules on a smart account via on-chain scan (alias for
 //!   `smart-account rules list`).
-//! - [`register_multicall`] — `smart-account register-multicall` — register a
+//! - [`register_multicall`] (`smart-account register-multicall`): register a
 //!   deployed multicall router address in the local registry.
-//! - [`unregister_multicall`] — `smart-account unregister-multicall` — remove
+//! - [`unregister_multicall`] (`smart-account unregister-multicall`): remove
 //!   the multicall router registry entry for a network.
-//! - [`timelock`] — `smart-account timelock` subcommand group: schedule,
+//! - [`timelock`] (`smart-account timelock` subcommand group): schedule,
 //!   cancel, execute, and list-pending OZ upgrade-timelock operations.
-//! - [`execute`] — `smart-account execute` — submit one `CallContract`
+//! - [`execute`] (`smart-account execute`): submit one `CallContract`
 //!   invocation against an external contract, authorized by a named context
 //!   rule and signed by an External-Ed25519 rule signer.
 //!
@@ -57,39 +57,45 @@
 //! [`MigrationPlan`]: stellar_agent_smart_account::managers::migration::MigrationPlan
 //! [`VERIFIER_ALLOWLIST`]: stellar_agent_smart_account::verifier_allowlist::VERIFIER_ALLOWLIST
 
-pub mod common;
-pub mod deploy_ed25519_verifier;
-pub mod deploy_policy;
-pub mod deploy_spending_limit_policy;
-pub mod deploy_webauthn_verifier;
-pub mod execute;
+pub(super) mod common;
+mod deploy;
+mod deploy_ed25519_verifier;
+mod deploy_policy;
+mod deploy_spending_limit_policy;
+mod deploy_webauthn_verifier;
+mod execute;
 /// Read-only intent accounting view.
-pub mod list_intents;
-pub mod list_rules;
-pub mod list_verifiers;
-pub mod migrate_verifier;
-pub mod multicall;
-pub mod register_multicall;
-pub mod rules;
-pub mod signers;
-pub mod timelock;
-pub mod unregister_multicall;
+mod list_intents;
+mod list_rules;
+mod list_verifiers;
+mod migrate_verifier;
+mod multicall;
+mod register_multicall;
+mod rules;
+mod signers;
+mod timelock;
+mod unregister_multicall;
 
 use clap::{Args, Subcommand};
+
+/// The status of smart accounts. The help of `smart-account`, `credentials` and
+/// `accounts deploy-c` ends with it.
+pub(crate) const SMART_ACCOUNT_STATUS: &str =
+    "Smart accounts are experimental, sign on standard testnet only, and will be rebuilt.";
 
 /// Arguments for the `smart-account` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct SmartAccountArgs {
+pub(crate) struct SmartAccountArgs {
     /// The smart-account subcommand to run.
     #[command(subcommand)]
-    pub subcommand: SmartAccountSubcommand,
+    subcommand: SmartAccountSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum SmartAccountSubcommand {
+enum SmartAccountSubcommand {
     /// Submit a batched invocation bundle through a deployed multicall router contract.
     ///
     /// Each `--invocation` argument takes the form `<target>:<fn>:<json-args>` where:
@@ -146,8 +152,9 @@ pub enum SmartAccountSubcommand {
     ///   agree. Emits `SaSignerSetBaselinedV2` with no state row;
     ///   otherwise compares the row and reports `baseline`.
     /// - `smart-account signers refresh`: compares and records
-    ///   `SaSignerSetBaselinedV2`. A changed or incomparable set requires
-    ///   `--accept-divergence`. Reconciles an absent or unused verifier pin.
+    ///   `SaSignerSetBaselinedV2`. A changed or incomparable state requires
+    ///   `--accept-divergence`, after a comparison with the intended state.
+    ///   Reconciles an absent or unused verifier pin.
     /// - `smart-account signers add`: adds one signer and emits
     ///   `SaSignerAddedV2`. Accepts exactly one of `--signer-delegated`,
     ///   `--signer-ed25519`, `--signer-webauthn`, or `--signer-external`.
@@ -159,7 +166,7 @@ pub enum SmartAccountSubcommand {
     /// - `smart-account signers set-weighted-threshold`: changes a weighted threshold.
     /// - `smart-account signers set-signer-weight`: changes one signer's weight.
     ///
-    /// The signing subcommands structurally refuse mainnet and sign only
+    /// Signing subcommands refuse mainnet and protected testnet. They sign only
     /// through `Signer::sign_auth_digest`. `list` and `refresh` load no
     /// signer, sign nothing, and accept mainnet.
     Signers(Box<signers::SignersArgs>),
@@ -172,7 +179,8 @@ pub enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic verifier address without any network access.
     ///
     /// The verifier SHA-256 is re-verified at runtime before any submission.
@@ -190,7 +198,8 @@ pub enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic verifier address without any network access.
     ///
     /// The verifier SHA-256 is re-verified at runtime before any submission.
@@ -212,7 +221,8 @@ pub enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic policy address without any network access.
     ///
     /// The policy SHA-256 is re-verified at runtime before any submission.
@@ -234,7 +244,8 @@ pub enum SmartAccountSubcommand {
     /// - `--deployer-secret-env <VAR>` — read deployer S-strkey from an env var.
     /// - `--sign-with-ledger` — use a connected Ledger hardware wallet.
     ///
-    /// Mainnet is structurally refused. Use `--dry-run` to derive the
+    /// Deployment refuses mainnet and protected testnet, including `--dry-run`.
+    /// On standard testnet, use `--dry-run` to derive the
     /// deterministic policy address without any network access.
     ///
     /// `--kind spending-limit` and `smart-account deploy-spending-limit-policy`
@@ -259,8 +270,7 @@ pub enum SmartAccountSubcommand {
     /// 2. Destination audit status MUST be `Audited`, `Provisional`, or `Unaudited`.
     /// 3. Destination contract MUST be immutable (no admin/owner key).
     ///
-    /// Mainnet submit is structurally refused (`network.mainnet_write_forbidden`);
-    /// mainnet dry-run is allowed (read-only).
+    /// Mainnet and protected testnet allow only the read-only `--dry-run`.
     #[command(name = "migrate-verifier")]
     MigrateVerifier(Box<migrate_verifier::MigrateVerifierArgs>),
 
@@ -339,7 +349,7 @@ pub enum SmartAccountSubcommand {
     /// `--auth-rule-id` has NO default and is required — the delegation use
     /// case always names a non-zero `CallContract` rule.
     ///
-    /// Mainnet is structurally refused. Empty function name, malformed
+    /// Execution refuses mainnet and protected testnet. Empty function name, malformed
     /// `--arg` XDR, and an unresolvable Ed25519 verifier all refuse
     /// client-side before any RPC call or key-material access.
     ///
@@ -359,12 +369,12 @@ pub enum SmartAccountSubcommand {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &SmartAccountArgs) -> i32 {
+pub(crate) async fn run(args: &SmartAccountArgs) -> i32 {
     match &args.subcommand {
         SmartAccountSubcommand::Multicall(multicall_args) => multicall::run(multicall_args).await,
         SmartAccountSubcommand::Rules(rules_args) => rules::run(rules_args).await,
@@ -398,7 +408,7 @@ impl SmartAccountArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
     ///

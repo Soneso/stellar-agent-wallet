@@ -18,14 +18,9 @@ name = "stellar_agent_nonce"
 # `Nonce::tag`, `NonceMint::boot_nonce`). Never enable in production builds.
 test-helpers = []
 
-# Enables the panic-injection hooks (`PANIC_AFTER_LOAD`, `DROP_COUNTER`) for the
-# zeroisation panic-safety integration test. Never enable in production builds.
-test-hooks = []
-
 [dependencies]
 stellar-agent-core = { workspace = true }
 stellar-agent-network = { workspace = true }
-# Direct keyring access for Entry::new / get_password / set_password.
 keyring-core = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
@@ -40,8 +35,9 @@ tracing = { workspace = true }
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 serial_test = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
-stellar-agent-nonce = { path = ".", features = ["test-helpers", "test-hooks"] }
+stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
+tempfile = { workspace = true }
+stellar-agent-nonce = { path = ".", features = ["test-helpers"] }
 
 [lints]
 workspace = true

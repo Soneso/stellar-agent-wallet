@@ -1,78 +1,39 @@
-//! SEP-23 envelope signing helper.
+//! Attaches a transaction signature to an envelope.
 //!
-//! `attach_signature` is the single call site for SEP-23
-//! payload-construction + signature-attachment logic. Both
-//! `ClassicOpBuilder::build_and_sign` and the CLI `pay.rs::sign_envelope`
-//! function delegate here.
-//!
-//! # Signing discipline
-//!
-//! The helper decodes the base64 envelope, builds its SEP-23 payload with
-//! [`TxSigningPayload::for_envelope`], calls `signer.sign_tx_payload` exactly
-//! once, attaches the resulting
-//! `DecoratedSignature`, and re-encodes the signed envelope as base64.
-//! Signing is fully off-chain.
-//!
-//! Retries in the submit layer operate on the already-signed bytes;
-//! this function is never called again after initial signing.
-//!
-//! # Mainnet
-//!
-//! `attach_signature` refuses the mainnet passphrase before any key access.
-//! A mainnet signature is produced only by [`attach_signature_authorized`],
-//! which checks a transaction authorization before it touches the signer and
-//! verifies the signature before it attaches it.
+//! [`attach_signature`] refuses mainnet. [`attach_signature_authorized`] signs only
+//! under a transaction authorization and is the way to a mainnet transaction signature.
 
 use stellar_agent_core::envelope_decode::TRANSACTION_ENVELOPE_XDR_FORM;
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_xdr::{
     DecoratedSignature, Limits, ReadXdr, Signature, SignatureHint, TransactionEnvelope, WriteXdr,
 };
 
-use crate::mainnet::authorization::MainnetTxSignAuthorization;
-use crate::mainnet::digest::approval_subject_classic;
-use crate::mainnet::refusal::{AuthorizedPathError, require};
-use crate::mainnet::{MainnetConsumer, MainnetPrecondition, SignerRole};
+use crate::CheckedChain;
+use crate::checked::authorization::{Authorization, Transaction};
+use crate::checked::digest::approval_subject_classic;
+use crate::checked::refusal::{AuthorizedPathError, require};
+use crate::checked::{CheckedConsumer, CheckedPrecondition, SignerRole};
 use crate::signing::verify_binding::signature_verifies;
 use crate::signing::{Signer, TxSigningPayload};
 use crate::submit::{MAINNET_PASSPHRASE, replay_identity};
 
-/// Decodes a base64 `TransactionEnvelope`, attaches an ed25519 signature
-/// constructed via `signer`, and returns the re-encoded signed envelope.
+/// Signs a `Tx` or `TxFeeBump` envelope and returns it with the signature appended.
 ///
-/// This is the single SEP-23 signing call site. It handles both `Tx` (V1) and
-/// `TxFeeBump` envelopes (the SEP-23 tagged-transaction variants); legacy `TxV0`
-/// envelopes are rejected.
-///
-/// The mainnet passphrase is refused before the envelope is decoded and
-/// before any call on `signer`, for every envelope kind;
-/// [`attach_signature_authorized`] is the mainnet signing path.
+/// The mainnet passphrase is refused before the envelope is decoded and before any
+/// call on `signer`. The signature is not verified here, and the caller makes sure
+/// that `signer` holds the intended account. A retry of the submission sends the signed
+/// text again and does not sign again.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping [`NetworkError::MainnetWriteForbidden`]
-///   if `network_passphrase` is the mainnet passphrase.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, or is a legacy `TxV0`
-///   envelope.
-/// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::signing::SoftwareSigningKey;
-/// use stellar_agent_network::signing::envelope_signing::attach_signature;
-///
-/// # async fn run(unsigned_xdr: &str) -> Result<(), stellar_agent_core::WalletError> {
-/// let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-/// let signed = attach_signature(unsigned_xdr, &key, "Test SDF Network ; September 2015").await?;
-/// # Ok(()) }
-/// ```
+/// - [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase.
+/// - [`ProtocolError::XdrCodecFailed`] when the envelope does not decode or encode,
+///   is a legacy `TxV0`, contains a muxed contract address, or has no room for
+///   another signature. A full envelope is refused before any call on `signer`.
+/// - Any error of `signer`.
 pub async fn attach_signature(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
@@ -83,8 +44,8 @@ pub async fn attach_signature(
     }
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
     let payload = TxSigningPayload::for_envelope(&envelope, network_passphrase)?;
+    check_free_signature_place(&envelope)?;
 
-    // Invoke the signer exactly once, then read the key for the hint.
     #[cfg(feature = "test-hooks")]
     record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
@@ -92,46 +53,43 @@ pub async fn attach_signature(
     append_signature(envelope, &public_key.0, &sig_bytes)
 }
 
-/// Signs a classic `Tx` envelope for mainnet under a transaction
-/// authorization, and returns the re-encoded signed envelope.
+/// Signs a `Tx` envelope under a transaction authorization of chain `C`.
 ///
-/// A fee-bump envelope is refused first, after decoding and before reading the
-/// clock. Before any signer call, checks start with the chain: both the passphrase
-/// and bound chain must name mainnet. The consumer must then match the bound verb.
-/// Next comes expiry on [`crate::clock::now_ms`], followed by the digest of
-/// the unsigned envelope text. Finally, checks compare the transaction hash under
-/// the passphrase, the source account, and the sequence. Only a `Tx` is signed.
-/// The signer's reported public key must be the bound agent signer's; that is the
-/// first call on `signer`. The window store durably claims the authorization
-/// after that key check and before the signing call. A late signature is
-/// discarded; a refusal after the claim keeps its spend counted. After signing,
-/// the signature must verify under the transaction's mainnet payload against
-/// that key before it is attached.
+/// These steps keep an authorization to the one transaction it was given for:
 ///
-/// Compiled in every build; without mainnet writes no authorization value
-/// exists, so the function cannot be called.
+/// - A fee bump is refused after decoding and checking address forms, before reading the
+///   clock.
+/// - The chain, consumer, expiry, unsigned envelope text, transaction hash, source,
+///   and sequence are compared next. A mismatch or a full signature list leaves the
+///   authorization unclaimed.
+/// - The authorization is then claimed durably, before the first call on `signer`.
+///   Without this order, a crash could leave a signature that no spend limit counts.
+/// - The signer has to report the authorized key.
+/// - Expiry is checked again after signing, because a user can take long to confirm
+///   on a device. The signature then has to verify against the authorized key.
+///
+/// A failure after the claim discards any signature and keeps the spend counted, because
+/// the signature may already exist outside the wallet.
+/// A build without mainnet writes has no mainnet authorization, so it can sign here
+/// for protected testnet only.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::MainnetAuthorizationRefused`] if a check fails, the
-///   passphrase is not mainnet's, the envelope is a fee bump, or the
-///   signature does not verify. The broken precondition is logged.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, or is a legacy `TxV0`
-///   envelope.
-/// - `wallet.clock_error` if the clock cannot be read.
-/// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn attach_signature_authorized(
+/// - [`NetworkError::ProtectedAuthorizationRefused`] when a check fails, including
+///   for a fee-bump envelope. The log names the failed check.
+/// - The code of the reason when the store refuses the claim for a policy, a limit, or an
+///   unresolved transaction with the same source and sequence.
+/// - [`ProtocolError::XdrCodecFailed`] when the envelope does not decode or encode,
+///   is a legacy `TxV0`, contains a muxed contract address, or has no room for
+///   another signature.
+/// - `wallet.clock_error` when the clock cannot be read.
+/// - Any error of `signer`.
+pub async fn attach_signature_authorized<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
-    consumer: MainnetConsumer,
-    authorization: &MainnetTxSignAuthorization,
+    consumer: CheckedConsumer,
+    authorization: &Authorization<C, Transaction>,
 ) -> Result<String, WalletError> {
     authorized_signature(
         unsigned_envelope_xdr,
@@ -144,26 +102,24 @@ pub async fn attach_signature_authorized(
     .map_err(|error| error.report("attach_signature_authorized"))
 }
 
-/// [`attach_signature_authorized`] with the broken precondition kept for the
-/// caller.
-pub(crate) async fn authorized_signature(
+/// Does the work of [`attach_signature_authorized`] and returns the failed check to the caller.
+pub(crate) async fn authorized_signature<C: CheckedChain>(
     unsigned_envelope_xdr: &str,
     signer: &dyn Signer,
     network_passphrase: &str,
-    consumer: MainnetConsumer,
-    authorization: &MainnetTxSignAuthorization,
+    consumer: CheckedConsumer,
+    authorization: &Authorization<C, Transaction>,
 ) -> Result<String, AuthorizedPathError> {
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
-    // A transaction authorization covers a transaction envelope; a fee bump
-    // is a domain of its own.
+    // A fee bump pays for another transaction, which this authorization does not cover.
     if matches!(envelope, TransactionEnvelope::TxFeeBump(_)) {
         return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::BindingMismatch,
+            CheckedPrecondition::BindingMismatch,
         ));
     }
 
     let chain = Caip2::from_passphrase(network_passphrase).ok_or(AuthorizedPathError::Refused(
-        MainnetPrecondition::ChainNotMainnet,
+        CheckedPrecondition::ChainMismatch,
     ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -174,16 +130,17 @@ pub(crate) async fn authorized_signature(
     let (source, sequence) = replay_identity(&envelope)?;
     authorization.check_source_sequence(&source, sequence)?;
 
+    check_free_signature_place(&envelope)?;
+    authorization.claim()?;
     let public_key = signer.public_key().await?;
     authorization.check_signer(&public_key.0, SignerRole::AgentSigner)?;
-    authorization.claim()?;
     #[cfg(feature = "test-hooks")]
     record_sign_request_for_test();
     let sig_bytes = signer.sign_tx_payload(&payload).await?;
     authorization.check_not_expired(crate::clock::now_ms()?)?;
     require(
         signature_verifies(&public_key.0, payload.as_bytes(), &sig_bytes),
-        MainnetPrecondition::SignatureInvalid,
+        CheckedPrecondition::SignatureInvalid,
     )?;
     Ok(append_signature(envelope, &public_key.0, &sig_bytes)?)
 }
@@ -220,23 +177,37 @@ fn record_sign_request_for_test() {
     }
 }
 
-/// Refuses a decoded W address before an intake persists or accesses a key.
-/// Malformed XDR remains subject to the caller's existing validation order.
+/// Refuses an envelope that contains a muxed contract address (CAP-84).
+///
+/// An intake calls it before it stores the envelope or reads a key. `Ok` does not
+/// mean that the envelope is valid: text that does not decode passes, so that the
+/// caller's own check reports it.
 ///
 /// # Errors
 ///
-/// Returns `protocol.xdr_codec_failed` for a CAP-84 muxed contract address.
+/// [`ProtocolError::XdrCodecFailed`] when the envelope contains such an address.
 pub fn check_envelope_address_forms(envelope_xdr: &str) -> Result<(), WalletError> {
-    if let Ok(envelope) = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    ) {
-        refuse_muxed_contract(&envelope)?;
-    }
-    Ok(())
+    decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| refuse_muxed_contract(&envelope))
 }
 
-/// Refuses a decoded envelope that carries a muxed contract address.
+/// Refuses an envelope that the wallet cannot sign.
+///
+/// An intake calls it before it uses an approval, a limit, or a key. It refuses what
+/// [`check_envelope_address_forms`] refuses and an envelope without room for another
+/// signature. An envelope that is only sent may be full. Text that does not decode
+/// passes, so that the caller's own check reports it.
+///
+/// # Errors
+///
+/// [`ProtocolError::XdrCodecFailed`] when the envelope contains a muxed contract address
+/// or its signature list is full.
+pub fn check_envelope_to_sign(envelope_xdr: &str) -> Result<(), WalletError> {
+    decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| {
+        refuse_muxed_contract(&envelope)?;
+        check_free_signature_place(&envelope)
+    })
+}
+
 pub(crate) fn refuse_muxed_contract(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
     if stellar_agent_core::sc_address::envelope_has_muxed_contract(envelope) {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -246,15 +217,17 @@ pub(crate) fn refuse_muxed_contract(envelope: &TransactionEnvelope) -> Result<()
     Ok(())
 }
 
-/// Decodes a caller-supplied envelope under the untrusted-input limits.
-fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletError> {
-    // The unsigned envelope is caller-supplied and untrusted; bounded limits
-    // prevent a deeply nested auth-invocation tree from exhausting the stack.
-    let envelope = TransactionEnvelope::from_xdr_base64(
+/// Decodes an untrusted envelope with a depth limit, without which a deeply nested
+/// authorization tree could exhaust the stack.
+fn decode_untrusted(envelope_xdr: &str) -> Result<TransactionEnvelope, stellar_xdr::Error> {
+    TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
     )
-    .map_err(|_| {
+}
+
+fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletError> {
+    let envelope = decode_untrusted(envelope_xdr).map_err(|_| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!(
                 "failed to decode TransactionEnvelope: {TRANSACTION_ENVELOPE_XDR_FORM}"
@@ -265,14 +238,32 @@ fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletErro
     Ok(envelope)
 }
 
-/// Appends the signature by `public_key` to the envelope's signature list and
-/// re-encodes the envelope.
+fn check_free_signature_place(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
+    let signatures = match envelope {
+        TransactionEnvelope::TxV0(v0) => &v0.signatures,
+        TransactionEnvelope::Tx(v1) => &v1.signatures,
+        TransactionEnvelope::TxFeeBump(fb) => &fb.signatures,
+    };
+    if signatures.len() < MAX_TRANSACTION_SIGNATURES as usize {
+        Ok(())
+    } else {
+        Err(too_many_signatures())
+    }
+}
+
+fn too_many_signatures() -> WalletError {
+    WalletError::Protocol(ProtocolError::XdrCodecFailed {
+        detail: format!(
+            "too many signatures: an envelope holds at most {MAX_TRANSACTION_SIGNATURES}"
+        ),
+    })
+}
+
 fn append_signature(
     mut envelope: TransactionEnvelope,
     public_key: &[u8; 32],
     sig_bytes: &[u8; 64],
 ) -> Result<String, WalletError> {
-    // The hint is the last 4 bytes of the 32-byte public key.
     let hint_bytes: [u8; 4] = [
         public_key[28],
         public_key[29],
@@ -282,8 +273,6 @@ fn append_signature(
 
     let decorated = DecoratedSignature {
         hint: SignatureHint(hint_bytes),
-        // sig_bytes is [u8; 64]; BytesM<64> only exposes a fallible TryFrom, so
-        // the conversion is mapped through `?` even though it cannot fail here.
         signature: Signature(sig_bytes.to_vec().try_into().map_err(|_| {
             WalletError::Protocol(ProtocolError::XdrCodecFailed {
                 detail: "signature is not 64 bytes".to_owned(),
@@ -291,22 +280,16 @@ fn append_signature(
         })?),
     };
 
-    // Append the decorated signature to the matching envelope's signature list.
-    let too_many = |_| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: "too many signatures for VecM<DecoratedSignature, 20>".to_owned(),
-        })
-    };
     match &mut envelope {
         TransactionEnvelope::Tx(v1) => {
             let mut sigs: Vec<DecoratedSignature> = v1.signatures.to_vec();
             sigs.push(decorated);
-            v1.signatures = sigs.try_into().map_err(too_many)?;
+            v1.signatures = sigs.try_into().map_err(|_| too_many_signatures())?;
         }
         TransactionEnvelope::TxFeeBump(fb) => {
             let mut sigs: Vec<DecoratedSignature> = fb.signatures.to_vec();
             sigs.push(decorated);
-            fb.signatures = sigs.try_into().map_err(too_many)?;
+            fb.signatures = sigs.try_into().map_err(|_| too_many_signatures())?;
         }
         TransactionEnvelope::TxV0(_) => {
             return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -321,10 +304,6 @@ fn append_signature(
         })
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(
@@ -693,38 +672,46 @@ mod tests {
         }
     }
 
-    /// The 21st call to `attach_signature` on the same envelope triggers a
-    /// `WalletError::Protocol(ProtocolError::XdrCodecFailed)` with a detail
-    /// message containing "too many signatures".
-    ///
-    /// `VecM<DecoratedSignature, 20>` is the Stellar XDR limit.
+    /// A full signature list refuses the 21st signature with the limit in the
+    /// text and before any key access, on a transaction and on a fee bump. The
+    /// check before an intake refuses it alike, and a full envelope stays
+    /// sendable.
     #[tokio::test]
     async fn twenty_first_signature_exceeds_stellar_limit() {
-        let key = SoftwareSigningKey::new_from_bytes([9u8; 32]);
-        let unsigned = unsigned_v1_envelope_b64();
+        for unsigned in [unsigned_v1_envelope_b64(), fee_bump_envelope_b64()] {
+            let signer = CountingSigner::new([9u8; 32]);
+            let mut current = unsigned;
+            // The limit counts signatures, so one key fills the list.
+            for i in 0..MAX_TRANSACTION_SIGNATURES {
+                current = attach_signature(&current, &signer, TESTNET)
+                    .await
+                    .unwrap_or_else(|e| panic!("signature {i} failed: {e:?}"));
+            }
+            let accesses = signer.key_accesses();
 
-        // Attach 20 signatures using the same key (no real uniqueness required;
-        // the limit check fires on the count, not on uniqueness of signers).
-        let mut current = unsigned;
-        for i in 0..20 {
-            current = attach_signature(&current, &key, TESTNET)
+            let err = attach_signature(&current, &signer, TESTNET)
                 .await
-                .unwrap_or_else(|e| panic!("signature {i} failed: {e:?}"));
+                .expect_err("the 21st signature must be refused");
+
+            assert!(
+                matches!(
+                    &err,
+                    WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
+                        if detail == "too many signatures: an envelope holds at most 20"
+                ),
+                "got: {err:?}"
+            );
+            assert_eq!(
+                signer.key_accesses(),
+                accesses,
+                "no key access at the refusal"
+            );
+            assert_eq!(
+                check_envelope_to_sign(&current).unwrap_err().to_string(),
+                err.to_string()
+            );
+            check_envelope_address_forms(&current).unwrap();
         }
-
-        // The 21st call must fail with XdrCodecFailed / too many signatures.
-        let err = attach_signature(&current, &key, TESTNET)
-            .await
-            .expect_err("21st signature must exceed VecM<_, 20> limit");
-
-        assert!(
-            matches!(
-                &err,
-                WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
-                    if detail.contains("too many signatures")
-            ),
-            "expected XdrCodecFailed with 'too many signatures', got: {err:?}"
-        );
     }
 
     // ── Error-path tests ──────────────────────────────────────────────────────
@@ -1047,10 +1034,10 @@ mod tests {
         use tempfile::TempDir;
 
         use super::*;
+        use crate::checked::authorization::{Header, MainnetTxSignAuthorization};
+        use crate::checked::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
+        use crate::checked::{CheckedConsumer, CheckedPrecondition as P};
         use crate::clock::set_now_ms_for_test;
-        use crate::mainnet::authorization::Header;
-        use crate::mainnet::fixtures::{self, SEQUENCE, SIGNER_SEED, TTL_MS};
-        use crate::mainnet::{MainnetConsumer, MainnetPrecondition as P};
         use crate::policy_state::DomainBinding;
         use crate::submission_record::AuditWriterHandle;
 
@@ -1137,7 +1124,7 @@ mod tests {
             xdr: &str,
             signer: &CountingSigner,
             passphrase: &str,
-            consumer: MainnetConsumer,
+            consumer: CheckedConsumer,
             authorization: &MainnetTxSignAuthorization,
         ) -> P {
             let result =
@@ -1163,7 +1150,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_invalidated_classic_authorization_never_reaches_the_signer() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1171,11 +1158,11 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let f = fixtures::LedgerFixture::new("invalidated-classic", NOW);
             let (envelope, auth) = ledger_authorization(&f);
-            crate::mainnet::resolve::invalidate_unconsumed(
+            crate::checked::resolve::invalidate_unconsumed(
                 &f.window,
                 &f.context(),
                 auth.id(),
-                crate::mainnet::resolve::InvalidationStage::SignRefused,
+                crate::checked::resolve::InvalidationStage::SignRefused,
             )
             .unwrap();
             let signer = CountingSigner::new(SIGNER_SEED);
@@ -1184,29 +1171,77 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
                 P::NotOpen
             );
-            assert_eq!(signer.sign_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
             assert!(
                 attach_signature_authorized(
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await
                 .is_err()
             );
-            assert_eq!(signer.sign_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
+
+        /// An envelope without a free signature place is refused before the
+        /// claim, so the authorization stays open and the signer is not asked.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_full_signature_list_leaves_the_authorization_open() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let f = fixtures::LedgerFixture::new("full-signature-list", NOW);
+            let full = (0..MAX_TRANSACTION_SIGNATURES)
+                .fold(
+                    SignedTestEnvelope::builder(SIGNER_SEED)
+                        .network_passphrase(MAINNET)
+                        .sequence(SEQUENCE),
+                    |builder, _| builder.sign(OTHER_SEED, MAINNET),
+                )
+                .build();
+            let auth = f.mint(
+                fixtures::tx_binding(full.envelope_xdr(), full.tx_hash_hex()),
+                &[fixtures::hold(&f.name, f.now, 70)],
+                None,
+                "signing-claim",
+            );
+            let signer = CountingSigner::new(SIGNER_SEED);
+
+            let result = authorized_signature(
+                full.envelope_xdr(),
+                &signer,
+                MAINNET,
+                CheckedConsumer::CliPay,
+                &auth,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(AuthorizedPathError::Wallet(WalletError::Protocol(
+                        ProtocolError::XdrCodecFailed { detail }
+                    ))) if detail.starts_with("too many signatures")
+                ),
+                "got: {result:?}"
+            );
+            assert_eq!(signer.key_accesses(), 0);
+            assert!(f.is_open(auth.id()));
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_classic_claim_that_fails_to_persist_never_reaches_the_signer() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1221,18 +1256,19 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
                 P::StoreUnavailable
             );
             drop(armed);
+            assert_eq!(signer.key_accesses(), 0);
             assert!(f.is_open(auth.id()));
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_changed_policy_pin_at_the_classic_claim_never_reaches_the_signer() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1247,17 +1283,18 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
                 P::PolicyPinMismatch
             );
+            assert_eq!(signer.key_accesses(), 0);
             assert!(f.is_open(auth.id()));
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn muxed_contract_authorized_signature_refuses_without_consuming() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1289,7 +1326,7 @@ mod tests {
                 &encoded,
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -1299,7 +1336,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_classic_authorization_signs_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1312,7 +1349,7 @@ mod tests {
                 envelope.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await
@@ -1322,7 +1359,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1333,7 +1370,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await
@@ -1344,7 +1381,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_late_classic_signature_is_discarded() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1358,7 +1395,7 @@ mod tests {
                     envelope.envelope_xdr(),
                     &signer,
                     MAINNET,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     &auth
                 )
                 .await,
@@ -1370,10 +1407,10 @@ mod tests {
 
         /// The authorization's end reached after the claim and before the key
         /// signs refuses at the signer: the payload carries the authorization's
-        /// interval, the key checks it immediately before signing, and the
-        /// claim keeps its spend counted.
+        /// interval, the signer checks it before it signs, and the claim keeps
+        /// its spend counted.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_classic_authorization_expiring_before_the_signature_signs_nothing() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1391,7 +1428,7 @@ mod tests {
                 envelope.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &auth,
             )
             .await;
@@ -1399,7 +1436,7 @@ mod tests {
                 matches!(
                     &result,
                     Err(AuthorizedPathError::Wallet(error))
-                        if error.code() == "network.mainnet_authorization_refused"
+                        if error.code() == "network.protected_authorization_refused"
                 ),
                 "{result:?}"
             );
@@ -1414,7 +1451,7 @@ mod tests {
         /// The valid case signs once, and the attached signature verifies
         /// under the transaction's mainnet payload.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_authorized_sibling_signs_once_under_the_mainnet_payload() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1428,7 +1465,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.minted_authorization(),
             )
             .await
@@ -1453,7 +1490,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_consumer_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1466,7 +1503,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1475,7 +1512,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_transaction_hash_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1493,7 +1530,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1504,7 +1541,7 @@ mod tests {
         /// A pre-signed copy of the approved envelope carries the same
         /// transaction under another text, so only its digest differs.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_pre_signed_envelope_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1519,7 +1556,7 @@ mod tests {
                 presigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1528,7 +1565,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_source_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1546,7 +1583,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1555,7 +1592,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_sequence_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1573,7 +1610,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1584,7 +1621,7 @@ mod tests {
         /// A signer whose key is not the bound one is refused after its key
         /// is read and before it signs.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_signer_key_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1597,16 +1634,31 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
-                &case.authorization(|_, _| {}),
+                CheckedConsumer::CliPay,
+                &case.minted_authorization(),
             )
             .await;
             assert_eq!(precondition, P::SignerKeyMismatch);
             assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.sign_calls(), 0);
+            let f = fixtures::LedgerFixture::new("mismatched-classic", NOW);
+            let (envelope, auth) = ledger_authorization(&f);
+            assert_eq!(
+                refusal(
+                    envelope.envelope_xdr(),
+                    &signer,
+                    MAINNET,
+                    CheckedConsumer::CliPay,
+                    &auth
+                )
+                .await,
+                P::SignerKeyMismatch
+            );
+            f.assert_claimed_holds(auth.id(), 70);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_expired_authorization_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1619,7 +1671,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1627,33 +1679,39 @@ mod tests {
             assert_eq!(signer.key_accesses(), 0);
         }
 
-        /// An authorization presented with the testnet passphrase is refused.
+        /// An authorization presented with the testnet passphrase, or with the
+        /// passphrase of no known network, is refused.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn an_authorization_on_testnet_is_refused() {
+        async fn an_authorization_on_another_network_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let _clock = set_now_ms_for_test(NOW);
             let case = Case::new();
             let signer = CountingSigner::new(SIGNER_SEED);
-            let precondition = refusal(
-                case.unsigned.envelope_xdr(),
-                &signer,
-                TESTNET,
-                MainnetConsumer::CliPay,
-                &case.authorization(|_, _| {}),
-            )
-            .await;
-            assert_eq!(precondition, P::ChainNotMainnet);
+            let authorization = case.authorization(|_, _| {});
+            for (passphrase, expected) in
+                [(TESTNET, P::ChainNotMainnet), ("unknown", P::ChainMismatch)]
+            {
+                let precondition = refusal(
+                    case.unsigned.envelope_xdr(),
+                    &signer,
+                    passphrase,
+                    CheckedConsumer::CliPay,
+                    &authorization,
+                )
+                .await;
+                assert_eq!(precondition, expected, "{passphrase}");
+            }
             assert_eq!(signer.key_accesses(), 0);
         }
 
         /// The chain check compares the bound chain too: an authorization
         /// bound to testnet is refused under the mainnet passphrase.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_authorization_bound_to_another_chain_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1667,7 +1725,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1678,7 +1736,7 @@ mod tests {
         /// A fee-bump envelope whose every bound fact matches is refused: a
         /// transaction authorization covers a transaction envelope only.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_fee_bump_envelope_is_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1697,7 +1755,7 @@ mod tests {
                 fee_bump.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1707,7 +1765,7 @@ mod tests {
 
         /// A decoded fee bump refuses before chain, consumer, expiry, or key access.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_fee_bump_refuses_before_chain_consumer_and_expiry_checks() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1723,9 +1781,9 @@ mod tests {
                 .build();
             let authorization = case.authorization_over(&fee_bump, |_, _| {});
             for (passphrase, consumer) in [
-                (MAINNET, MainnetConsumer::CliPay),
-                ("unknown", MainnetConsumer::CliPay),
-                (MAINNET, MainnetConsumer::CliClaim),
+                (MAINNET, CheckedConsumer::CliPay),
+                ("unknown", CheckedConsumer::CliPay),
+                (MAINNET, CheckedConsumer::CliClaim),
             ] {
                 assert_eq!(
                     refusal(
@@ -1746,7 +1804,7 @@ mod tests {
         /// after it signed, and nothing is attached. Each path signs under
         /// its own freshly claimed authorization.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_bad_signature_is_refused_after_signing() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1761,7 +1819,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &authorization,
             )
             .await;
@@ -1777,18 +1835,18 @@ mod tests {
                 public.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &public_authorization,
             )
             .await
             .expect_err("a bad signature is refused");
-            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(err.code(), "network.protected_authorization_refused");
             assert_eq!(signer.sign_calls(), 2);
         }
 
         #[cfg(feature = "test-hooks")]
         #[tokio::test(flavor = "current_thread")]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_signature_increments_sign_requests_on_this_thread() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1804,7 +1862,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 &case.authorization(|_, _| {}),
             )
             .await;
@@ -1815,7 +1873,7 @@ mod tests {
                 case.unsigned.envelope_xdr(),
                 &signer,
                 MAINNET,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 &case.minted_authorization(),
             )
             .await

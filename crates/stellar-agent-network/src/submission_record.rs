@@ -1,105 +1,31 @@
-//! Durable record of a submission, written before the transaction is sent.
+//! The durable record of a submission, written before the transaction is sent.
 //!
-//! See [submission recording](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/architecture.md#submission-recording)
-//! for the shared coordinator, independent commits, best-effort cleanup and lock order.
+//! [`WalletSubmissionRecorder`] coordinates the receipt, the audit row and the
+//! window charge. Each commits on its own, so a refusal between them stops the
+//! send and is followed by cleanup.
 //!
 //! # Why the record comes first
 //!
-//! `sendTransaction` returning an error, or the confirmation poll running out
-//! of time, says nothing about whether the signed bytes reached the network.
-//! The submit layer cannot tell a refused connection from a lost response, and
-//! a transaction that landed after the poll gave up still moved value. A
-//! record written only on the confirmed path therefore leaves the wallet with
-//! no memory of a submission that may have applied: the spend is uncounted,
-//! the audit log is silent, and the next attempt at the same intent has
-//! nothing to refuse against.
+//! A failed send or a poll that runs out of time does not show whether the
+//! network got the transaction. The wallet cannot tell a refused connection
+//! from a lost answer. If only confirmed submissions were recorded, a
+//! transaction that lands later would be missing from the spending window and
+//! the audit log, and nothing would stop a second payment. A submission that
+//! cannot be recorded is therefore not sent.
 //!
-//! So the record is written first. [`SubmissionRecorder::pre_send`] runs after
-//! the endpoint identity probe and the signature-binding check, immediately
-//! before the send, and refuses the send when it cannot write.
-//! [`SubmissionRecorder::outcome`] runs at every exit after the send. On
-//! standard testnet, a reported success is recorded on the receipt and in the
-//! reservation, which keeps counting through its accounting horizon. On
-//! mainnet, a reported primary success updates the local accounting
-//! observation only: the receipt stays `Pending` without a final ledger and
-//! the operation stays `SentOutcomeUnknown` until checked paired recovery
-//! establishes the outcome. A reported failure, a refused send, a transport
-//! failure and a poll timeout leave the receipt, the pending row and the
-//! reservation standing. Every sent outcome consumes the
-//! approval nonce, with canonical-operation consumption deferred for a live retry.
-//! Unlinked window entries end through checked recovery, their accounting horizon,
-//! or an acknowledged untimed clear. Classified bound signed-intent window legs keep
-//! their ledger-witness horizon after clear; intents without an authenticated
-//! purpose or execution bound count indefinitely. Total-budget debits need their
-//! own release proof.
+//! # What a record consists of
 //!
-//! # The audit tip anchor
+//! - A receipt, keyed by the envelope hash. It also holds the source and
+//!   sequence, which the network lets only one transaction use. A rebuilt
+//!   envelope for the same payment has another hash but can have the same pair.
+//! - A pending audit row, which the audit log's tip anchor must cover before
+//!   the send. Otherwise a cut-off log could hide the submission.
+//! - The spending-window records, either a reservation or the holds of a
+//!   consumed authorization. [`crate::policy_state`] defines when they stop
+//!   counting.
 //!
-//! Where the wallet's recorder writes through a keyed audit writer, a
-//! submission is sent only while the audit log's tip anchor covers its pending
-//! row. The recorder checks the anchor before and after appending the row.
-//! For an unexposed submission, the first check precedes the receipt and
-//! reservation. A later refusal attempts reservation release, a
-//! `value_action_failed` row and receipt removal, each best-effort and logged.
-//! For an exposed intent, receipt claiming precedes the first anchor check.
-//! A refusal retains recorded state and attempts approval consumption.
-//! The second check holds the writer guard that appends the pending row,
-//! covering that row and any outbox rows drained ahead of it.
-//!
-//! A failed row settles every pending row that carries the same envelope hash.
-//! After an unexposed anchor refusal, the recorder attempts to close the row once its
-//! checks pass. With window entries, the reservation's duplicate check under
-//! the window lock must find no pending or confirmed record for the hash.
-//! Without window entries, the receipt gate must record a new receipt, so no
-//! other receipt carries the hash. A resend that the duplicate check refuses
-//! keeps its row open, and the original submission's settlement closes both.
-//! For an unexposed reservation error other than a duplicate refusal, the
-//! recorder also attempts to close the row. The duplicate check may not run before that
-//! error, so ownership can remain unproven.
-//!
-//! On the unauthorized path, after receipt loss a closing row can also settle
-//! the original submission.
-//! Without current window entries, a reservation from an earlier stateful
-//! policy can remain and let reconciliation recover its identity. Without
-//! that reservation, reconciliation has no record left to reconcile it by.
-//! An outcome row the original process writes later wins the lookup.
-//!
-//! # A checked-chain grant
-//!
-//! [`SubmissionRecorder::pre_send_authorized`] is the branch a submission
-//! under a checked-chain grant takes in place of `pre_send`. The wallet's recorder
-//! claims a receipt and checks window reservations. Under one writer guard it
-//! checks retained audit ownership, appends a pending row, and reads fresh audit
-//! facts. An owed settlement refuses before the row even
-//! when the original policy had no holds. It then consumes the grant's
-//! authorization in the ledger instead of recording a
-//! reservation: the authorization's holds become this submission's pending
-//! window records and the authorization is used. The audit facts the
-//! consumption compares are read under the guard that appended the pending
-//! row, and a tip the anchor does not cover refuses before the consumption. A
-//! refusal of the consumption unwinds as a reservation refusal does, and a
-//! submission-mark failure after it attempts release of the converted records.
-//! Its local unsent proof also releases total-budget debits when present.
-//! That proof releases grant-derived rows even when the recorder has no entries.
-//! The authorization stays used.
-//! The proof it returns is what the send depends on.
-//!
-//! # Identity
-//!
-//! Two identities address a submission:
-//!
-//! - The envelope hash, `SHA-256` over the bytes of the submitted base64
-//!   envelope string ([`crate::submit::envelope_hash_hex`]), keys the receipt
-//!   and the window reservation. It is the identity of that exact string.
-//! - `(source account, sequence)` is the identity the network enforces: at
-//!   most one transaction per pair can ever apply. A rebuilt envelope for the
-//!   same intent picks a fresh fee from live fee stats and hashes differently,
-//!   so the pair, not the hash, is what makes a duplicate submission
-//!   recognizable.
-//!
-//! The transaction hash, `SHA-256(network_id ‖ tagged transaction)`, is
-//! computed locally from the decoded envelope before the send and is what the
-//! agent reconciles with afterwards.
+//! The recorder removes these records again only for a submission that was
+//! neither sent nor exposed.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -113,9 +39,9 @@ use stellar_agent_core::profile::receipt::{
 };
 use stellar_agent_core::profile::schema::Profile;
 
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::refusal::AuthorizedPathError;
-use crate::mainnet::{AuditFacts, AuthorizationDomain, MainnetPrecondition, RecomputedFacts};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::refusal::AuthorizedPathError;
+use crate::checked::{AuditFacts, AuthorizationDomain, CheckedPrecondition, RecomputedFacts};
 use crate::policy_state::{
     CommittedBatch, ConsumptionBinding, ConsumptionExposure, ExposureIdentity, OperationId,
     OperationRecorder, OperationResult, OperationState, PersistedWindowStore, SubmissionBinding,
@@ -157,70 +83,57 @@ pub fn observe_pending_writer_for_test(hook: PendingWriterHook) -> PendingWriter
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionIntent
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What the submit layer knows about a transaction it is about to send.
 ///
-/// Every field is derived from the decoded envelope and the reads that precede
-/// the send, so the submit layer can build it without knowing anything about
-/// the verb that produced the envelope. What the verb knows, which tool, which
-/// chain, which value legs, belongs to the recorder implementation the verb
-/// constructs.
+/// The facts of the calling verb, such as the tool and the value legs, belong
+/// to the recorder.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionIntent {
-    /// The network for envelope hashing and validation.
+    /// The network the transaction is signed for.
     pub chain_scope: crate::policy_state::ChainScope,
-    /// `SHA-256` over the bytes of the submitted base64 envelope string, 64
-    /// lowercase hex characters. Keys the receipt and the window reservation.
+    /// SHA-256 of the base64 envelope text, 64 lowercase hex characters. It
+    /// keys the receipt and the window reservation.
     pub envelope_hash: String,
 
-    /// `SHA-256(network_id ‖ tagged transaction)`, 64 lowercase hex
-    /// characters, computed locally before the send.
+    /// The transaction hash, computed locally before the send, 64 lowercase hex
+    /// characters. The caller reconciles with it.
     pub tx_hash: String,
 
-    /// The account whose sequence the transaction consumes, a `G...` strkey.
-    /// For a fee-bump this is the INNER transaction's source.
+    /// The G account whose sequence the transaction consumes; for a fee bump,
+    /// that of the inner transaction.
     pub source: String,
 
-    /// The sequence number the transaction consumes. For a fee-bump this is
-    /// the INNER transaction's sequence.
+    /// The sequence the transaction consumes; for a fee bump, that of the inner
+    /// transaction.
     pub sequence: i64,
 
-    /// `TimeBounds.maxTime` in absolute unix seconds; `0` means no time bound,
-    /// matching the XDR.
+    /// `TimeBounds.maxTime` in Unix seconds; zero for no bound.
     pub max_time: u64,
 
-    /// The endpoint's latest ledger immediately before the send, read from the
-    /// `getLedgerEntries` response the signature-binding check already makes.
+    /// The endpoint's latest ledger just before the send. Reconciliation
+    /// compares it with the endpoint's retention.
+    ///
+    /// For an exposed intent whose reads before the send were refused, it is the
+    /// lower bound of its ledger witness, or zero without a witness.
     pub submission_ledger: u32,
-    /// Independent provenance bound to this submission.
+    /// The ledger evidence of the authorization's witness, when it has one.
     pub submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
 
-    /// The instant after which no `sendTransaction` attempt of this
-    /// submission starts, in Unix milliseconds on the clock of
-    /// [`crate::clock::now_ms`]; `None` when the attempt has no
-    /// send-by instant.
-    ///
-    /// A mainnet submission derives it from the envelope's `maxTime` less the
-    /// send margin. Another submission carries the send-by instant its caller
-    /// passed, converted at the moment the intent is built.
+    /// The last moment for a send attempt, in Unix milliseconds on the clock of
+    /// [`crate::clock::now_ms`]; `None` for no such bound.
     pub send_by_ms: Option<u64>,
 
-    /// Complete payment provenance decoded from the submitted envelope.
+    /// The payment destinations the receipt shows, decoded from the envelope.
     pub destinations: PaymentDestinations,
 }
 
 impl SubmissionIntent {
-    /// Binds verified single-SAC provenance to this exact submission.
-    /// The existing recorder and recovery retain it through reservations and receipts.
-    /// No unverified contract-call shape supplies a C destination.
+    /// Replaces the destinations with those of a verified contract payment.
     ///
-    /// # Errors
-    /// Returns the closed invalid-payment refusal for a different network,
-    /// source, sequence, or transaction hash, or an envelope hashing failure.
+    /// An unverified contract call never supplies a C destination. The network,
+    /// source, sequence and transaction hash of `payment` must therefore equal
+    /// this submission's.
     fn with_sac_payment(
         mut self,
         payment: &stellar_agent_core::sac_payment::VerifiedSacPayment,
@@ -245,96 +158,82 @@ impl SubmissionIntent {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionOutcome
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What became of a submission after the send.
+/// How a submission ended.
 ///
-/// Matched exhaustively at every consumer: the record disposition differs per
-/// variant, so a new way for a submission to end has to make every recorder
-/// fail to compile rather than fall into a catch-all that settles it by
-/// accident. The enum carries no `#[non_exhaustive]` for that reason.
+/// The enum is not `#[non_exhaustive]`. A new variant must fail to compile in
+/// each recorder instead of falling into an arm that settles it by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmissionOutcome {
-    /// The endpoint reports inclusion in ledger `ledger`.
+    /// The endpoint reported the transaction as applied.
     Success {
-        /// The ledger sequence the transaction confirmed in.
-        ledger: u32,
-        /// Close time of the applying ledger, in unix seconds.
+        /// The ledger the endpoint reported, when it reported one.
+        ledger: Option<u32>,
+        /// The close time of that ledger in Unix seconds.
         created_at: Option<i64>,
     },
 
-    /// An endpoint reports failure. Possible spending remains reserved.
+    /// The transaction was reported as failed on chain. The records stay.
     OnChainFailed {
-        /// Stable wire code for the failure, from the same XDR mapping the
-        /// returned error uses.
+        /// The wire code of the error the caller receives.
         code: String,
     },
 
-    /// The endpoint refuses exposed bytes. The observation authorizes no refund.
+    /// A refusal after the signatures left the wallet's control: the endpoint
+    /// refused the send, the consumption proof did not match, or an exposed
+    /// intent was not sent. The records stay.
     Rejected {
-        /// Stable wire code for the refusal.
+        /// The wire code of the error the caller receives.
         code: String,
-        /// Non-secret diagnostic detail, carrying the result code the endpoint
-        /// reported.
+        /// The condition, without secrets.
         error: String,
+        /// Whether the refusal shows that the transaction's sequence is unused.
+        /// `false` when nothing is known about it.
+        sequence_unused: bool,
     },
 
-    /// The transaction was accepted for inclusion and was not confirmed within
-    /// the submission timeout. It may still apply.
+    /// The endpoint accepted the transaction and did not confirm it in time. It
+    /// may still apply.
     Timeout {
-        /// The locally computed transaction hash to reconcile against.
+        /// The local transaction hash to reconcile.
         tx_hash: String,
     },
 
-    /// The send left the outcome unknown after the bytes may have been
-    /// transmitted.
+    /// The transaction may have been sent and its outcome is unknown.
     ///
-    /// Covers every post-send condition that settles nothing: a transport
-    /// failure the layer cannot classify as transmitted or not, an endpoint
-    /// that stops answering the confirmation poll, an endpoint whose
-    /// reported transaction hash does not describe the transaction that was
-    /// sent, and on a protected chain a negative answer no independent witness
-    /// confirms: a send refusal, and a `FAILED` confirmation the oracle at the
-    /// authorization's signed oracle host does not confirm with a `FAILED`
-    /// answer for the same hash and a failure result. Mainnet and protected
-    /// Testnet follow the same rule.
+    /// This includes a negative answer that no independent oracle confirms, for
+    /// a submission under a checked grant.
     TransportAfterSend {
-        /// Non-secret diagnostic detail naming the condition.
+        /// The condition, without secrets.
         error: String,
     },
 
-    /// No `sendTransaction` attempt started: the send-by instant passed after
-    /// the pre-send record and before the first attempt.
+    /// No send attempt started, because the send-by instant passed after the
+    /// pre-send record.
     ///
-    /// This says nothing about signatures usable outside this send. The submit
-    /// wrapper converts this to `Rejected` for any `ExposedIntent`. The wallet
-    /// recorder also retains a direct report when it marks the envelope exposed.
+    /// A recorder may release its record only when no signature of the
+    /// submission can be used elsewhere. The submit layer reports an
+    /// [`crate::ExposedIntent`] as [`Self::Rejected`] instead.
     NotSent {
-        /// Stable wire code of the refusal the caller receives.
+        /// The wire code of the error the caller receives.
         code: String,
-        /// Non-secret diagnostic detail naming the condition.
+        /// The condition, without secrets.
         error: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionRecorder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The seam through which the submit layer records a submission.
+/// Records a submission for the submit layer.
 ///
-/// Object-safe. A smart-account signing flow admits its intent through
-/// [`Self::admit_signed_intent`] before its first signature and binds its final
-/// envelope through [`Self::pre_send_bound`]. Another call site with nothing
-/// to record passes `None`.
+/// A smart-account signing flow admits its intent through
+/// [`Self::admit_signed_intent`] before the first signature and binds the final
+/// envelope through [`Self::pre_send_bound`].
 #[async_trait::async_trait]
 pub trait SubmissionRecorder: Send + Sync {
-    /// Admits all authority before its first signature.
+    /// Charges the policy limits for a signing plan. Call it before the first
+    /// signature of the plan.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent admission.
+    ///
+    /// The default refuses, because the recorder does not support intents.
     async fn admit_signed_intent(
         &self,
         _plan: &crate::SignedIntentPlan,
@@ -342,18 +241,22 @@ pub trait SubmissionRecorder: Send + Sync {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Cancels an admission whose proof remains unconsumed.
+    /// Takes back an admission whose proof was not exposed.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent cancellation.
+    ///
+    /// The default refuses, because the recorder does not support intents.
     async fn cancel_unexposed(&self, _proof: crate::IntentProof) -> Result<(), WalletError> {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Binds the final envelope before recording its submission.
+    /// Binds the final envelope to its admitted intent and records the
+    /// submission.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent binding.
+    ///
+    /// An error refuses the send. The default refuses, because the recorder
+    /// does not support intents.
     async fn pre_send_bound(
         &self,
         _intent: &SubmissionIntent,
@@ -362,31 +265,29 @@ pub trait SubmissionRecorder: Send + Sync {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Records the submission as sent with an unknown outcome, immediately
-    /// before `sendTransaction`.
+    /// Records the submission as sent with an unknown outcome, just before the
+    /// send.
     ///
     /// # Errors
     ///
-    /// Returning an error refuses the send. Implementations return one when
-    /// the record cannot be written or the audit log's tip anchor does not
-    /// cover it, when a pending record already holds this transaction's
-    /// `(source, sequence)`, and when the spending window already holds these
-    /// signed bytes.
+    /// An error refuses the send. An implementation returns one when:
+    ///
+    /// - it cannot write the record, or the audit log's tip anchor does not
+    ///   cover it
+    /// - another pending record holds the same source and sequence
+    /// - the spending window already holds these signed bytes
     async fn pre_send(&self, intent: &SubmissionIntent) -> Result<(), WalletError>;
 
-    /// Records the submission and consumes the grant's checked-chain authorization,
-    /// immediately before `sendTransaction`, in place of
-    /// [`Self::pre_send`].
+    /// Records the submission and consumes its grant, just before the send.
     ///
-    /// The returned proof is what the send depends on, and only this crate
-    /// can construct one: an implementation that consumes nothing keeps the
-    /// default, which refuses.
+    /// The send depends on the returned proof, which only this crate can build.
     ///
     /// # Errors
     ///
-    /// Returning an error refuses the send. The default returns
-    /// `network.mainnet_authorization_refused`; the wallet's recorder also
-    /// returns the refusals of [`Self::pre_send`] and of the consumption.
+    /// An error refuses the send. The default returns
+    /// `network.protected_authorization_refused`, because an implementation
+    /// that consumes nothing must not send. Another implementation adds the
+    /// errors of [`Self::pre_send`] and of the consumption.
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
@@ -394,86 +295,68 @@ pub trait SubmissionRecorder: Send + Sync {
     ) -> Result<AuthorizationConsumed, WalletError> {
         let _ = (intent, grant);
         Err(WalletError::Network(
-            NetworkError::MainnetAuthorizationRefused,
+            NetworkError::ProtectedAuthorizationRefused,
         ))
     }
 
-    /// Settles the record against what the network said.
+    /// Records how the submission ended.
     ///
-    /// Reports send outcomes and refusals after recording. Send expiry before
-    /// the first send reports [`SubmissionOutcome::NotSent`], converted to
-    /// [`SubmissionOutcome::Rejected`] by the exposed-intent wrapper.
-    /// An authorized consumption-proof mismatch also reports `Rejected`.
-    /// It cannot fail the caller. Recording failures are logged.
+    /// It cannot fail the caller, because the transaction can no longer be
+    /// recalled. An implementation logs what it cannot record.
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wallet implementation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The audit writer a recorder writes its rows through.
+/// The audit writer a recorder shares with other writers of the process.
 pub type AuditWriterHandle = Arc<Mutex<AuditWriter>>;
 
-/// The approval entry a commit spends, and where to find it.
+/// The approval a commit spends.
 #[derive(Debug, Clone)]
 pub struct ApprovalTombstone {
-    /// Directory holding the profile's pending-approval store.
+    /// The directory of the pending-approval store.
     pub store_dir: std::path::PathBuf,
-    /// Profile name, which names the store file inside that directory.
+    /// The profile, whose name is also the name of the store file.
     pub profile_name: String,
-    /// The approval nonce the commit presented.
+    /// The nonce of the approval.
     pub approval_nonce: String,
 }
 
-/// The operation attempt a submission advances: the record and the attempt
-/// that `begin_attempt` opened before the signature.
+/// The attempt of an operation record that a submission advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationAttempt {
-    /// The operation the submission serves.
+    /// The operation.
     pub operation_id: OperationId,
-    /// The attempt the submission sends, starting at 1.
+    /// The attempt, counted from one.
     pub attempt_index: u32,
 }
 
-/// How an operation attempt ends at the submitter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttemptEnd {
-    /// No send of the attempt's payload started; `code` names the refusal.
+enum AttemptEnd {
+    /// Nothing of the attempt was sent or exposed.
     NotSent {
-        /// The wire code of the refusal that stopped the attempt.
+        /// The wire code of the refusal.
         code: String,
     },
-    /// The payload was exposed and may have reached the network.
+    /// The attempt was exposed and may have reached the network.
     SentOutcomeUnknown {
-        /// The network transaction hash, when the payload is a transaction.
+        code: Option<String>,
+        /// The transaction hash, when the payload is a transaction.
         tx_hash: Option<[u8; 32]>,
     },
 }
 
-/// Records the end of `attempt` in the operation store of `profile`.
+/// Records the end of `attempt` in the operation store.
 ///
-/// An unclaimed `NotSent` end before any signing claim proves that no send
-/// started, so the attempt's authorization gets its `Always` release row of
-/// class `proved_unspent` in the same commit. Once claimed, `NotSent` neither
-/// classifies the authorization unused nor releases its pair. A
-/// `SentOutcomeUnknown` end needs the attempt's committed exposure. A repeated
-/// end in the same state writes nothing.
-///
-/// The writer lock is taken before the window lock.
-///
-/// # Errors
-///
-/// The operation store's refusals, rendered as
-/// [`crate::operation_entry::operation_refusal`] renders them, and
-/// `submission.record_unavailable` for a poisoned writer.
-pub fn end_operation_attempt(
+/// [`AttemptEnd::NotSent`] also releases the attempt's authorization, but only
+/// while nothing has claimed it for signing. [`AttemptEnd::SentOutcomeUnknown`]
+/// needs the attempt's committed exposure. A repeated end changes nothing. The
+/// writer lock is taken before the window lock.
+fn end_operation_attempt(
     window: &PersistedWindowStore,
     profile: &Profile,
     writer: &AuditWriterHandle,
     request_id: &str,
     attempt: OperationAttempt,
-    end: &AttemptEnd,
+    end: AttemptEnd,
 ) -> Result<(), WalletError> {
     end_operation_attempt_committed(
         window,
@@ -486,44 +369,32 @@ pub fn end_operation_attempt(
     )
 }
 
-/// [`end_operation_attempt`], appending the transitions it commits to
-/// `committed`, the sweep's adoptions and expiries included. An error adds
-/// no entries; it does not establish rollback.
+/// [`end_operation_attempt`] that adds the committed transitions to
+/// `committed`.
 ///
-/// # Errors
-///
-/// The errors of [`end_operation_attempt`].
+/// An error adds none, which does not prove that nothing was written.
 fn end_operation_attempt_committed(
     window: &PersistedWindowStore,
     profile: &Profile,
     writer: &AuditWriterHandle,
     request_id: &str,
     attempt: OperationAttempt,
-    end: &AttemptEnd,
+    end: AttemptEnd,
     committed: &mut CommittedBatch,
 ) -> Result<(), WalletError> {
-    let (to, evidence) = match end {
-        AttemptEnd::NotSent { code } => (
-            OperationState::NotSent,
-            TransitionEvidence {
-                result: Some(OperationResult {
-                    error_code: Some(code.clone()),
-                    ..OperationResult::default()
-                }),
-                send_never_started: true,
-                ..TransitionEvidence::default()
-            },
-        ),
-        AttemptEnd::SentOutcomeUnknown { tx_hash } => (
-            OperationState::SentOutcomeUnknown,
-            TransitionEvidence {
-                result: Some(OperationResult {
-                    tx_hash: *tx_hash,
-                    ..OperationResult::default()
-                }),
-                ..TransitionEvidence::default()
-            },
-        ),
+    let (to, tx_hash, error_code) = match end {
+        AttemptEnd::NotSent { code } => (OperationState::NotSent, None, Some(code)),
+        AttemptEnd::SentOutcomeUnknown { tx_hash, code } => {
+            (OperationState::SentOutcomeUnknown, tx_hash, code)
+        }
+    };
+    let evidence = TransitionEvidence {
+        result: Some(OperationResult {
+            tx_hash,
+            error_code,
+            ..OperationResult::default()
+        }),
+        ..TransitionEvidence::default()
     };
     let mut guard = lock_audit(writer)?;
     let mut recorder = OperationRecorder::new(window, profile, &mut *guard, request_id);
@@ -539,36 +410,45 @@ fn end_operation_attempt_committed(
         .map_err(crate::operation_entry::operation_refusal)
 }
 
-/// Everything the wallet's recorder needs that the submit layer does not know.
+/// The wallet's recorder for one submission.
 ///
-/// Built by the verb that is about to submit. The optional halves are the
-/// parts only one binary has: the sequence floor is process-local state the
-/// MCP server owns, and the approval entry exists only on a commit path that
-/// presented one.
+/// Each outcome after a send keeps the receipt, the pending audit row and the
+/// window records, because one endpoint's report proves no failure. It also
+/// consumes the approval, and a canonical operation keeps its approval for a
+/// retry. A reported success finalizes the receipt only on standard testnet. On
+/// a protected profile the receipt stays pending until the checked recovery
+/// settles it.
+///
+/// The failure of a step after the send is logged, and recovery repairs it
+/// later.
 pub struct WalletSubmissionRecorder<'a> {
     sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
     signing_sizing: Option<stellar_agent_core::policy::v1::CheckedSizing>,
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
-    profile: &'a Profile,
-    profile_name: String,
+    /// The one authorization whose grant this recorder accepts. Without one it
+    /// accepts a grant that matches its other facts.
+    pub(crate) authorization: Option<crate::checked::AuthorizationId>,
+    pub(crate) profile: &'a Profile,
+    pub(crate) profile_name: String,
     tool: &'static str,
     chain_id: Option<String>,
     policy_decision: PolicyDecision,
     legs: Vec<ValueLegRecord>,
     window_entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
     receipts: ReceiptStore,
-    window: PersistedWindowStore,
+    pub(crate) window: PersistedWindowStore,
     audit: Option<AuditWriterHandle>,
     nonce_id: Option<String>,
     request_id: String,
     now_ms: u64,
     sequence_floor: Option<&'a dyn SequenceFloorHook>,
     approval: Option<ApprovalTombstone>,
-    /// The envelope hash whose approval consumption a restricted submission
-    /// owes, recorded by its outcome; `None` when consumption is not deferred.
+    /// The envelope whose approval consumption waits for
+    /// [`Self::complete_owed_approval`]. The outer `None` means that nothing is
+    /// deferred.
     owed_approval: Option<std::sync::Mutex<Option<String>>>,
-    provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
-    operation: Option<OperationAttempt>,
+    provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
+    pub(crate) operation: Option<OperationAttempt>,
     pre_exposure_ledger: Option<u32>,
     observation: Option<crate::policy_state::WindowObservation>,
     exposed: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -592,7 +472,9 @@ impl std::fmt::Debug for WalletSubmissionRecorder<'_> {
 }
 
 impl<'a> WalletSubmissionRecorder<'a> {
-    /// Attaches the policy engine's checked sizing for signing admission.
+    /// Attaches the policy engine's sizing, which
+    /// [`SubmissionRecorder::admit_signed_intent`] needs. It must hold the same
+    /// entries as this recorder.
     #[must_use]
     pub fn with_signing_sizing(
         mut self,
@@ -602,19 +484,19 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Carries a completed oracle comparison into the pending audit row.
+    /// Adds a completed oracle comparison to the pending audit row.
     #[must_use]
     pub fn with_witness(mut self, witness: Option<&crate::cross_check::CrossCheckWitness>) -> Self {
         self.witness = witness.map(crate::cross_check::CrossCheckWitness::record);
         self
     }
 
-    /// Carries the mainnet policy provenance into the pending audit row: the
-    /// policy digest and the deciding rule's index.
+    /// Adds the digest of the signed policy and the deciding rule to the
+    /// pending audit row.
     #[must_use]
     pub fn with_provenance(
         mut self,
-        provenance: stellar_agent_core::mainnet::decision::MainnetProvenance,
+        provenance: stellar_agent_core::protected::decision::ProtectedProvenance,
     ) -> Self {
         self.provenance = Some(provenance);
         self
@@ -622,14 +504,14 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Builds a recorder for one submission.
     ///
-    /// `window_entries` are the window entries the policy engine sized for this
-    /// action: the SAME derivation the gate evaluated and the audit rows carry.
-    /// Each carries the limit its governing criterion compared the call
-    /// against. `legs` is that same sizing in its audit-row form.
+    /// `window_entries` and `legs` are the same policy sizing, once for the
+    /// spending window and once for the audit row. They must be those the
+    /// policy gate evaluated, or the window charges something other than what
+    /// was allowed.
     ///
-    /// `audit` is `None` only where the profile has no audit log to write to,
-    /// which is the synthesized zero-configuration origin; every persisted
-    /// profile supplies a writer and the pending row fails closed against it.
+    /// `audit` is `None` only for a profile without an audit log, which is a
+    /// synthesized one. Without a writer no pending row is required, and a
+    /// protected profile is refused.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -653,6 +535,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
         Self {
             sac_payment: None,
             signing_sizing: None,
+            authorization: None,
             profile,
             profile_name: profile_name.into(),
             tool,
@@ -679,10 +562,12 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Supplies verified C provenance for submission callbacks.
-    /// Each callback receiving a transaction binds these facts before projection,
-    /// including the authorized pre-send callback.
-    /// A pre-send mismatch ends an attached attempt as `NotSent` with the refusal code.
+    /// Attaches a verified contract payment, which gives the receipt its C
+    /// destination.
+    ///
+    /// Each callback compares it with the transaction. A difference before the
+    /// send refuses the send; after it, nothing is recorded and the records
+    /// stay.
     #[must_use]
     pub fn with_sac_payment(
         mut self,
@@ -705,19 +590,23 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Builds a recorder whose settlement entries are the authorization's minted holds.
+    /// Builds a recorder that settles the holds of `authorization` and advances
+    /// the operation attempt the authorization is linked to.
     #[allow(
         clippy::too_many_arguments,
         reason = "the recorder binds the complete submission context"
     )]
-    pub fn new_authorized(
+    pub fn new_authorized<C: crate::CheckedChain>(
         profile: &'a Profile,
         profile_name: impl Into<String>,
         tool: &'static str,
         chain_id: Option<String>,
         policy_decision: PolicyDecision,
         legs: Vec<ValueLegRecord>,
-        authorization: &crate::mainnet::authorization::MainnetTxSignAuthorization,
+        authorization: &crate::checked::authorization::Authorization<
+            C,
+            crate::checked::authorization::Transaction,
+        >,
         receipts: ReceiptStore,
         window: PersistedWindowStore,
         audit: Option<AuditWriterHandle>,
@@ -725,53 +614,59 @@ impl<'a> WalletSubmissionRecorder<'a> {
         request_id: impl Into<String>,
         now_ms: u64,
     ) -> Self {
-        Self::new(
-            profile,
-            profile_name,
-            tool,
-            chain_id,
-            policy_decision,
-            legs,
-            authorization.entries().to_vec(),
-            receipts,
-            window,
-            audit,
-            nonce_id,
-            request_id,
-            now_ms,
-        )
+        Self {
+            authorization: Some(authorization.id()),
+            operation: authorization.header.operation.map(|link| OperationAttempt {
+                operation_id: link.operation_id,
+                attempt_index: link.attempt_index,
+            }),
+            ..Self::new(
+                profile,
+                profile_name,
+                tool,
+                chain_id,
+                policy_decision,
+                legs,
+                authorization.entries().to_vec(),
+                receipts,
+                window,
+                audit,
+                nonce_id,
+                request_id,
+                now_ms,
+            )
+        }
     }
 
-    /// Attaches the process-local confirmed-sequence floor, which only the
-    /// long-lived MCP server holds.
+    /// Attaches the sequence floor of the running MCP server.
     #[must_use]
     pub fn with_sequence_floor(mut self, hook: Option<&'a dyn SequenceFloorHook>) -> Self {
         self.sequence_floor = hook;
         self
     }
 
-    /// Attaches the approval entry this commit spends, which only a commit
-    /// path that presented one has.
+    /// Attaches the approval this submission spends.
     #[must_use]
     pub fn with_approval(mut self, approval: Option<ApprovalTombstone>) -> Self {
         self.approval = approval;
         self
     }
 
-    /// Defers the approval consumption of a restricted submission: its
-    /// outcome leaves the consumption owed in the receipt, and
-    /// [`Self::complete_owed_approval`] completes it after the grant lease
-    /// drops.
+    /// Leaves the approval consumption owed, because the submission holds a
+    /// toolset grant lease. The caller drops the lease and then calls
+    /// [`Self::complete_owed_approval`].
     #[must_use]
     pub fn with_deferred_approval(mut self, deferred: bool) -> Self {
         self.owed_approval = deferred.then(std::sync::Mutex::default);
         self
     }
 
-    /// Completes the approval consumption a deferred outcome left owed.
+    /// Completes the approval consumption that an outcome left owed.
     ///
-    /// A failure keeps the receipt obligation and any in-process exposure
-    /// retry. Status repair requires a submitted mark or durable exposure.
+    /// A failure is logged and the consumption stays owed. A later status call
+    /// repairs it when the receipt names the approval. An exposure whose receipt
+    /// cannot be used is kept only in this process, and the next call of this
+    /// method tries it again.
     pub fn complete_owed_approval(&self) {
         let mut owed = Vec::new();
         if let Some(slot) = &self.owed_approval
@@ -788,7 +683,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
         for envelope_hash in owed {
             if self.is_exposed(&envelope_hash) {
-                let _ = self.mark_submitted(&envelope_hash);
+                let _ = self
+                    .mark_submitted(&envelope_hash, ReceiptStore::mark_submitted_after_exposure);
             }
             self.repair_owed_approval(&envelope_hash);
         }
@@ -797,23 +693,23 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// Attaches the operation attempt this submission sends.
     ///
     /// The consumption of the grant then commits the attempt's exposure in its
-    /// own commit. A refusal before any send and without an exposed intent
-    /// ends as `NotSent`. A send or an envelope marked exposed ends as
-    /// `SentOutcomeUnknown`, including a refusal before its first send.
-    #[must_use]
-    pub fn with_operation(mut self, operation: Option<OperationAttempt>) -> Self {
+    /// own commit. Refusals before exposure end as `NotSent`. Later
+    /// refusals end as `SentOutcomeUnknown`, even before the first send.
+    #[cfg(test)]
+    pub(crate) fn with_operation(mut self, operation: Option<OperationAttempt>) -> Self {
         self.operation = operation;
         self
     }
 
-    /// Attaches the independent lower bound committed with exposure.
+    /// Attaches the lowest ledger an exposed transaction can be in.
     #[must_use]
     pub fn with_pre_exposure_ledger(mut self, ledger: Option<u32>) -> Self {
         self.pre_exposure_ledger = ledger;
         self
     }
 
-    /// Attaches the primary observation persisted under the audit writer guard.
+    /// Attaches the endpoint's latest ledger observation, which a protected
+    /// profile stores when it claims the receipt.
     #[must_use]
     pub fn with_observation(
         mut self,
@@ -823,19 +719,17 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Ends the operation attempt as `NotSent` for a refusal before sending,
-    /// including a contract-fact mismatch in a pre-send callback. Without an operation
-    /// attempt or an audit writer it does nothing.
+    /// Ends the operation attempt as not sent. Call it only for a refusal
+    /// before the exposure.
     pub(crate) fn end_unsent_attempt(&self, code: &str) {
-        self.end_attempt(&AttemptEnd::NotSent {
+        self.end_attempt(AttemptEnd::NotSent {
             code: code.to_owned(),
         });
     }
 
-    /// Records `end` for the recorder's operation attempt. The submission's
-    /// own result stands either way, so a failure is logged; the attempt
-    /// then stays `Sending` until recovery reads it.
-    fn end_attempt(&self, end: &AttemptEnd) {
+    /// The submission's own result stands when this fails. The attempt then
+    /// stays `Sending` until recovery reads it.
+    fn end_attempt(&self, end: AttemptEnd) {
         let (Some(attempt), Some(writer)) = (self.operation, self.audit.as_ref()) else {
             return;
         };
@@ -873,16 +767,11 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Checks that the audit log's tip anchor is current, refusing if the
-    /// anchor is behind and cannot be repaired.
+    /// Refuses while the audit log's tip anchor is behind and cannot be
+    /// repaired.
     ///
-    /// Call order relative to the receipt claim is owned by `pre_send_inner`.
-    /// Takes the writer guard only for the check and drops it on return. No
-    /// writer, no check: the pending row is skipped there too.
-    ///
-    /// # Errors
-    ///
-    /// The refusal [`Self::audit_refusal`] maps the writer's error to.
+    /// It takes the writer guard only for the check. The caller must not hold
+    /// it.
     fn require_anchor_before_row(&self) -> Result<(), WalletError> {
         let Some(writer) = self.audit.as_ref() else {
             return Ok(());
@@ -894,21 +783,10 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Writes the pending audit row and checks that the tip anchor covers it.
     ///
-    /// Fails closed where a writer exists: an unrecorded submission is one the
-    /// value audit cannot account for. Where the profile has no audit log at
-    /// all there is nothing to fail against, and the submission proceeds.
-    ///
-    /// The anchor check runs under the guard that appended the row, so no
-    /// other append through this writer lands between the two. The guard is
-    /// dropped on return, before any closing row is written. A row the anchor
-    /// does not cover is durable, so it comes back as
-    /// [`AnchorAfterRow::Behind`] rather than as an error: `pre_send` closes
-    /// it only after the reservation step has decided whether this submission
-    /// owns its envelope hash.
-    ///
-    /// # Errors
-    ///
-    /// The refusal for a row that could not be appended; no row exists then.
+    /// The guard that appended the row also makes the check, so no other append
+    /// comes between. An uncovered row is durable and is therefore no error
+    /// here. The caller first learns from the reservation whether the envelope
+    /// hash is its own, and only then may close the row.
     fn write_pending_row(&self, intent: &SubmissionIntent) -> Result<AnchorAfterRow, WalletError> {
         let Some(writer) = self.audit.as_ref() else {
             return Ok(AnchorAfterRow::Current);
@@ -923,8 +801,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
         })
     }
 
-    /// The pending value-action row of a submission, with the recorder's
-    /// policy provenance when it carries one.
     fn pending_entry(&self, intent: &SubmissionIntent) -> AuditEntry {
         let entry = AuditEntry::new_value_action_pending(
             self.tool,
@@ -948,15 +824,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Maps an audit-writer failure on the pending-row path to the refusal the
-    /// caller reports.
-    ///
-    /// A tip-anchor mismatch and a missing anchor the log shows was written
-    /// keep their own codes, because only `audit reanchor` addresses them.
-    /// Every other failure is `submission.record_unavailable`:
-    /// `context` names the step, and the writer error's text follows it with
-    /// its `audit.*` sub-code where it has one, `audit.tip_anchor_unavailable`
-    /// for an anchor that cannot be written.
+    /// Keeps the codes of the two anchor states that only `audit reanchor`
+    /// addresses. Any other failure is a record the wallet could not write.
     fn audit_refusal(&self, error: WriterError, context: &str) -> WalletError {
         match error {
             WriterError::TipAnchorMismatch { reason, .. } => {
@@ -975,8 +844,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Writes a settling audit row. The transaction is already beyond recall,
-    /// so a failure is logged and does not disturb the caller.
+    /// Writes a closing row. The failure is only logged, because the caller's
+    /// refusal or result already stands.
     fn write_outcome_row(&self, entry: AuditEntry) {
         let Some(writer) = self.audit.as_ref() else {
             return;
@@ -1002,22 +871,16 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Advances the process-local sequence floor for this source account.
-    ///
-    /// Recorded on every outcome where the transaction may have applied, not
-    /// only on a confirmed one: a transaction whose outcome is unknown may
-    /// have consumed the sequence, and a build that assumes otherwise picks
-    /// one the network will reject.
+    /// Raises the floor to a sequence that the network may have consumed. A build
+    /// on that sequence or an older one would be refused.
     async fn record_floor(&self, intent: &SubmissionIntent) {
         if let Some(hook) = self.sequence_floor {
             hook.record_confirmed(&intent.source, intent.sequence).await;
         }
     }
 
-    /// Completes the receipt's durable approval-consumption obligation.
-    ///
-    /// A restricted submission holds the grant lease here, so it records the
-    /// obligation as owed and leaves the approval store unopened.
+    /// Consumes the approval, or leaves it owed while the submission holds a
+    /// grant lease.
     fn tombstone_approval(&self, intent: &SubmissionIntent) {
         if let Some(owed) = &self.owed_approval {
             if let Ok(mut owed) = owed.lock() {
@@ -1028,7 +891,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self.repair_owed_approval(&intent.envelope_hash);
     }
 
-    /// Repairs the receipt's owed approval consumption, logging a refusal.
     fn repair_owed_approval(&self, envelope_hash: &str) {
         let Some(approval) = self.approval.as_ref() else {
             return;
@@ -1060,30 +922,25 @@ impl<'a> WalletSubmissionRecorder<'a> {
     }
 }
 
-/// Completes an eligible receipt's approval tombstone and acknowledgement.
+/// Consumes the approval of a submitted or exposed receipt, when it is still
+/// owed.
 ///
-/// A submitted mark or durable exposure permits repair. A bound signed intent
-/// or matching attempt outcome other than `NotSent` supplies durable exposure.
-/// A reservation alone supplies none. Matching attempts all ending `NotSent`,
-/// without a bound intent, prevent consumption and acknowledgement even for
-/// a submitted receipt. Ambiguous matching attempts preserve the submitted
-/// mark's eligibility. The same exclusion applies to sibling receipts.
+/// An approval belongs to one operation, and one transaction of that operation
+/// uses it. The consumption is skipped in these cases:
 ///
-/// The receipt holds the nonce durably, and every sent outcome consumes it,
-/// a refused send included. A receipt of a canonical operation's attempt
-/// keeps the nonce for a successor attempt while `window` names that
-/// operation neither terminal nor past its execution expiry; its tombstone
-/// stays owed and a later call completes it. Every receipt of one nonce
-/// belongs to one operation, so the first tombstone's transaction names one
-/// of them. A failed approval write or acknowledgement leaves a retryable
-/// consumption repair for the next status call, and the commit gate
-/// continues to refuse reuse.
+/// - The receipt is neither submitted nor exposed. A window reservation alone
+///   does not count as exposure.
+/// - The window shows that each attempt with this envelope ended unsent.
+/// - A canonical operation can still retry with this approval. A later call
+///   completes the consumption.
+///
+/// A failed write leaves the consumption owed. The next status call repeats it,
+/// and the commit gate refuses the approval until then.
 ///
 /// # Errors
 ///
-/// Returns `submission.record_unavailable` if a store cannot be read or
-/// written, or the approval names a transaction no receipt of its nonce
-/// holds.
+/// `submission.record_unavailable` when a store cannot be read or written, or
+/// when the approval names a transaction that no receipt with its nonce holds.
 pub fn repair_approval_consumption(
     receipts: &ReceiptStore,
     envelope_hash: &str,
@@ -1101,7 +958,9 @@ pub fn repair_approval_consumption(
     )
 }
 
-/// Repairs consumption from receipt and window evidence, with an optional exposed-envelope fallback.
+/// [`repair_approval_consumption`] with the exposure this process knows, given
+/// as the approval nonce and transaction hash. It works without a readable
+/// receipt.
 fn repair_approval_consumption_inner(
     receipts: &ReceiptStore,
     envelope_hash: &str,
@@ -1166,7 +1025,7 @@ fn repair_approval_consumption_inner(
         return Ok(());
     }
     if !receipt.submitted && window_exposed {
-        let _ = receipts.mark_submitted(envelope_hash);
+        let _ = receipts.mark_submitted_after_exposure(envelope_hash);
     }
     let holders: Vec<_> = receipts
         .all()
@@ -1318,15 +1177,12 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         intent: &SubmissionIntent,
         grant: crate::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
-        let projected = self
-            .sac_intent(intent)
-            .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
         match grant {
             crate::RecorderSubmitGrant::Mainnet(grant) => {
-                self.consume_for_submission(projected.as_ref(), grant)
+                self.consume_for_submission(intent, grant)
             }
             crate::RecorderSubmitGrant::Testnet(grant) => {
-                self.consume_for_submission(projected.as_ref(), grant)
+                self.consume_for_submission(intent, grant)
             }
         }
         .map_err(|error| error.report("pre_send_authorized"))
@@ -1347,11 +1203,11 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         }
         match outcome {
             SubmissionOutcome::Success { ledger, created_at } => {
-                self.end_sent_attempt(intent);
-                // A primary observation retains the mainnet receipt and any
-                // checked evidence already projected by recovery.
-                if !self.profile.chain_id.is_mainnet() {
-                    self.finalize_receipt(intent, ReceiptStatus::Success, Some(*ledger));
+                self.end_sent_attempt(intent, None);
+                // On a protected profile one endpoint's success finalizes
+                // nothing.
+                if !self.profile.protection_requirements().is_protected() {
+                    self.finalize_receipt(intent, ReceiptStatus::Success, *ledger);
                 }
                 self.settle_window(intent, WindowSettlement::Confirm(*created_at), None);
                 self.record_floor(intent).await;
@@ -1361,20 +1217,24 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
             | SubmissionOutcome::Rejected { .. }
             | SubmissionOutcome::Timeout { .. }
             | SubmissionOutcome::TransportAfterSend { .. } => {
-                // The transaction may still apply. Existing receipts, pending
-                // audit rows and reservations stand. Unlinked window entries
-                // end at their horizon, checked recovery, or an untimed clear.
-                // Classified bound signed-intent window legs keep their
-                // ledger-witness horizon; an intent without an authenticated
-                // purpose or execution bound counts indefinitely.
-                // Total debits require their own checked release proof.
-                self.end_sent_attempt(intent);
-                self.record_floor(intent).await;
+                // The transaction may still apply, so its records stay.
+                self.end_sent_attempt(intent, None);
+                // A next build waits for the floor, so a number the refusal
+                // shows as free does not raise it.
+                if !matches!(
+                    outcome,
+                    SubmissionOutcome::Rejected {
+                        sequence_unused: true,
+                        ..
+                    }
+                ) {
+                    self.record_floor(intent).await;
+                }
                 self.tombstone_approval(intent);
             }
             SubmissionOutcome::NotSent { code, .. } => {
                 if self.is_exposed(&intent.envelope_hash) {
-                    self.end_sent_attempt(intent);
+                    self.end_sent_attempt(intent, Some(code));
                     self.record_floor(intent).await;
                     self.tombstone_approval(intent);
                 } else {
@@ -1386,28 +1246,32 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// The public report that no attempt carried `intent`'s bytes, under the
-    /// refusal `code`. It releases windowed records only.
+    /// After a consumption the attempt was committed as exposed, so its records
+    /// stay for recovery or an operator's receipt clear. Without an attempt
+    /// they are released.
     fn report_not_sent(&self, intent: &SubmissionIntent, code: &str) {
-        self.end_unsent_attempt(code);
+        if self.operation.is_some() {
+            return self.end_sent_attempt(intent, Some(code));
+        }
         self.close_unsent_records(intent, UnwoundAfter::Reservation, code, None);
         self.remove_receipt(intent, ReceiptStore::abandon_unsent);
     }
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Ends a sent or exposed submission's attached operation attempt as
-    /// `SentOutcomeUnknown` with its transaction hash: only the recovery
-    /// passes settle what the network did with the bytes.
-    fn end_sent_attempt(&self, intent: &SubmissionIntent) {
-        self.end_attempt(&AttemptEnd::SentOutcomeUnknown {
+    /// Ends the attempt with an unknown outcome. Only recovery decides what the
+    /// network did.
+    fn end_sent_attempt(&self, intent: &SubmissionIntent, code: Option<&str>) {
+        self.end_attempt(AttemptEnd::SentOutcomeUnknown {
+            code: code.map(str::to_owned),
             tx_hash: stellar_agent_core::hex::decode_hex32(&intent.tx_hash).ok(),
         });
     }
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Records local exposure and its transaction hash for later refusal handling.
+    /// Remembers the exposure in memory, so that a later refusal keeps the
+    /// records even when a store cannot be read.
     fn mark_exposed(&self, envelope_hash: &str, tx_hash: &str) {
         self.exposed
             .lock()
@@ -1415,7 +1279,6 @@ impl WalletSubmissionRecorder<'_> {
             .insert(envelope_hash.to_owned(), tx_hash.to_owned());
     }
 
-    /// Reports whether this recorder has marked the envelope exposed.
     fn is_exposed(&self, envelope_hash: &str) -> bool {
         self.exposed
             .lock()
@@ -1423,7 +1286,6 @@ impl WalletSubmissionRecorder<'_> {
             .contains_key(envelope_hash)
     }
 
-    /// Returns the transaction hash recorded for a locally exposed envelope.
     fn exposed_tx_hash(&self, envelope_hash: &str) -> Option<String> {
         self.exposed
             .lock()
@@ -1432,7 +1294,8 @@ impl WalletSubmissionRecorder<'_> {
             .cloned()
     }
 
-    /// Attempts reservation recording for an exposed intent and logs nonduplicate failures.
+    /// Reserves the window for an exposed intent whose recording has already
+    /// failed. The refusal stands, so a failure here is only logged.
     fn record_exposed_reservation(&self, intent: &SubmissionIntent, linked: Option<&str>) {
         if self.window_entries.is_empty() {
             return;
@@ -1462,21 +1325,21 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Attempts the submitted mark, unknown operation outcome and approval consumption after exposure.
-    fn retain_exposed_refusal(&self, intent: &SubmissionIntent) {
-        if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
-            tracing::warn!(
-                profile = %self.profile_name,
-                tool = %self.tool,
-                error = %error,
-                "submission record: exposed receipt could not be marked submitted"
-            );
-        }
-        self.end_sent_attempt(intent);
+    /// Keeps the records of a refused submission that is already exposed, and
+    /// spends its approval.
+    ///
+    /// It writes no receipt mark itself. A successful claim already marked the
+    /// receipt as submitted; a refusal before the claim, or a failed claim,
+    /// leaves the receipt as it was. After a consumption whose mark failed, the
+    /// approval repair tries the mark again. An approval that a canonical retry
+    /// still needs stays. `code` is what the operation attempt records.
+    fn retain_exposed_refusal(&self, intent: &SubmissionIntent, code: Option<&str>) {
+        self.end_sent_attempt(intent, code);
         self.tombstone_approval(intent);
     }
 
-    /// Retains an exposed refusal or unwinds the records reached before exposure.
+    /// Keeps the records of an exposed submission, and removes those of any
+    /// other.
     fn settle_pre_send_refusal(
         &self,
         intent: &SubmissionIntent,
@@ -1487,13 +1350,24 @@ impl WalletSubmissionRecorder<'_> {
     ) {
         if exposed {
             drop(unsent);
-            self.retain_exposed_refusal(intent);
+            self.retain_exposed_refusal(intent, None);
         } else {
+            self.end_unsent_attempt(code);
             self.unwind_releasing(intent, reached, code, unsent);
         }
     }
 
-    /// Coordinates persistence and refusal ownership before submission can send.
+    /// Writes the records of one submission in order; an error refuses the
+    /// send.
+    ///
+    /// For an unexposed submission the tip anchor is checked first, so a broken
+    /// anchor leaves nothing behind. For an exposed one the receipt comes
+    /// first, because its signatures can already be used. The spending-window
+    /// step decides whether the envelope hash is this submission's own.
+    ///
+    /// The submitted mark comes last. It refuses a receipt that was withdrawn or
+    /// settled meanwhile. Once an unexposed submission has it, the unwind before
+    /// the send no longer applies.
     fn pre_send_inner(
         &self,
         intent: &SubmissionIntent,
@@ -1513,8 +1387,7 @@ impl WalletSubmissionRecorder<'_> {
         if let Err(error) = scope {
             let refusal = reservation_refusal(error, intent);
             if exposed {
-                self.end_sent_attempt(intent);
-                self.tombstone_approval(intent);
+                self.retain_exposed_refusal(intent, Some(refusal.code()));
             } else {
                 self.end_unsent_attempt(refusal.code());
             }
@@ -1527,7 +1400,7 @@ impl WalletSubmissionRecorder<'_> {
             self.end_unsent_attempt(error.code());
             return Err(error.into());
         }
-        if let Err(error) = self.claim_receipt(intent) {
+        if let Err(error) = self.claim_receipt(intent, exposed) {
             if exposed {
                 self.record_exposed_reservation(intent, linked);
                 if !matches!(
@@ -1537,8 +1410,7 @@ impl WalletSubmissionRecorder<'_> {
                 {
                     let _ = self.write_pending_row(intent);
                 }
-                self.end_sent_attempt(intent);
-                self.tombstone_approval(intent);
+                self.retain_exposed_refusal(intent, None);
             } else {
                 self.end_unsent_attempt(error.code());
             }
@@ -1553,7 +1425,7 @@ impl WalletSubmissionRecorder<'_> {
         }
         if exposed && let Err(error) = self.require_anchor_before_row() {
             self.record_exposed_reservation(intent, linked);
-            self.retain_exposed_refusal(intent);
+            self.retain_exposed_refusal(intent, None);
             return Err(error.into());
         }
         let accounted = match action {
@@ -1582,7 +1454,7 @@ impl WalletSubmissionRecorder<'_> {
                     &expect(audit),
                 ),
                 Ok(None) => Err((
-                    AuthorizedPathError::Refused(MainnetPrecondition::AuditNotAnchored),
+                    AuthorizedPathError::Refused(CheckedPrecondition::AuditNotAnchored),
                     UnwoundAfter::PendingRow,
                     None,
                 )),
@@ -1604,24 +1476,29 @@ impl WalletSubmissionRecorder<'_> {
         };
         #[cfg(test)]
         destination_record_cut(if consuming { 3 } else { 2 })?;
-        if let Err(error) = self.mark_submitted(&intent.envelope_hash) {
+        if let Err(error) = self.mark_submitted(&intent.envelope_hash, ReceiptStore::mark_submitted)
+        {
             let refusal = receipt_store_refusal(&error);
-            if exposed {
-                self.end_sent_attempt(intent);
-                self.tombstone_approval(intent);
+            // The consumption already recorded the exposure of an attached attempt.
+            if exposed || (consuming && self.operation.is_some()) {
+                self.retain_exposed_refusal(intent, Some(refusal.code()));
             } else {
+                self.end_unsent_attempt(refusal.code());
                 self.unwind_releasing(intent, UnwoundAfter::Reservation, refusal.code(), unsent);
             }
             return Err(refusal.into());
         }
-        // The bytes may leave from here on, so the proof ends here.
+        // From here on the bytes may leave, so nothing may release the
+        // reservation as unsent.
         drop(unsent);
         #[cfg(feature = "test-hooks")]
         after_receipt_mark(self, intent);
         Ok(())
     }
 
-    /// Reserves ordinary bytes and checks ownership before an anchor refusal.
+    /// Reserves the spending window before it returns an anchor refusal. The
+    /// reservation shows whether this submission owns its envelope hash and may
+    /// close its row.
     fn reserve_submission(
         &self,
         intent: &SubmissionIntent,
@@ -1629,13 +1506,11 @@ impl WalletSubmissionRecorder<'_> {
         exposed: bool,
         anchor: AnchorAfterRow,
     ) -> Result<Option<crate::policy_state::UnsentReservation>, AccountingRefusal> {
-        // The proof that this call's reservation has not been sent. It is a
-        // local of this call: only the coordinator's unwind can use it.
         let mut unsent = None;
         if self.window_entries.is_empty() {
-            // The receipt gate recorded a new receipt, so no other receipt
-            // carries this hash. An older stateful policy can still have a
-            // reservation for it. Unexposed cleanup attempts to close the row.
+            // Only the new receipt shows here that no other submission holds
+            // this hash. A reservation from an earlier policy with window
+            // entries is not consulted.
             if let AnchorAfterRow::Behind(refusal) = anchor {
                 return Err((refusal.into(), UnwoundAfter::PendingRow, None));
             }
@@ -1665,12 +1540,9 @@ impl WalletSubmissionRecorder<'_> {
                     }),
             };
             if let Err(e) = recorded {
-                // A duplicate found under the lock is a resend of bytes another
-                // process reserved between the check above and this write. The
-                // pending row just written names the same envelope hash as that
-                // submission's and stays open with it. Other unexposed refusals
-                // attempt to close the row even when the duplicate check has
-                // not run. Exposed refusals retain the row.
+                // A duplicate means that another process reserved these bytes
+                // after the check above. The pending row then stays open and is
+                // settled with that submission.
                 let reached = match e {
                     WindowStoreError::DuplicateReservation => UnwoundAfter::Receipt,
                     _ => UnwoundAfter::PendingRow,
@@ -1678,10 +1550,8 @@ impl WalletSubmissionRecorder<'_> {
                 let refusal = signing_reservation_refusal(e, intent, linked.is_some());
                 return Err((refusal.into(), reached, None));
             }
-            // The reservation's duplicate check under the window lock found
-            // no record carrying this hash, so the reservation and the row are
-            // this submission's. An unexposed refusal attempts their cleanup;
-            // an exposed refusal retains them.
+            // The duplicate check found no other record of this hash, so the
+            // row and the reservation are this submission's own.
             if let AnchorAfterRow::Behind(refusal) = anchor {
                 return Err((refusal.into(), UnwoundAfter::Reservation, unsent));
             }
@@ -1690,7 +1560,9 @@ impl WalletSubmissionRecorder<'_> {
         Ok(unsent)
     }
 
-    /// Consumes checked ledger inputs with writer before window for operation exposure.
+    /// Consumes the authorization into window records and commits the attempt's
+    /// exposure in the same step. The writer lock is taken before the window
+    /// lock.
     #[allow(
         clippy::too_many_arguments,
         reason = "checked submission identity and accounting facts"
@@ -1699,7 +1571,7 @@ impl WalletSubmissionRecorder<'_> {
         &self,
         intent: &SubmissionIntent,
         writer: &AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &crate::policy_state::ConsumeExpect,
@@ -1760,17 +1632,13 @@ impl WalletSubmissionRecorder<'_> {
                 None,
             ),
         };
-        // The proof that the consumed reservation has not been sent is a
-        // local of this call: only the coordinator's unwind can use it.
         let unsent = match consumed {
             Ok((_, unsent)) => unsent,
             Err(e) => {
-                // A duplicate found under the lock is a resend of bytes
-                // another submission reserved: its pending row names the
-                // same envelope hash and stays open for that submission's
-                // settlement. A prior consumption without a reservation
-                // closes this resend's own row: the guarded lookup found no
-                // retained original row still owed.
+                // A reservation of another submission owns these bytes, and
+                // their pending row is settled with it. A consumption without a
+                // reservation closes the new row: the lookup under the writer
+                // guard found no older row still owed.
                 let reached = match e {
                     WindowStoreError::DuplicateReservation => UnwoundAfter::Receipt,
                     _ => UnwoundAfter::PendingRow,
@@ -1793,8 +1661,6 @@ impl WalletSubmissionRecorder<'_> {
     }
 }
 
-/// Reports a refused signed intent write through the intent error,
-/// keeping a duplicate reservation as a resubmission.
 fn signing_reservation_refusal(
     error: WindowStoreError,
     intent: &SubmissionIntent,
@@ -1807,19 +1673,11 @@ fn signing_reservation_refusal(
     }
 }
 
-/// Turns a refused reservation write into the error the caller reports.
-///
-/// A bucket that cannot admit the spend is a policy denial, reported
-/// under the wire code the gate reports for the same reason and carrying the
-/// same typed reason. A window that already holds these bytes is a
-/// resubmission, reported as `submission.tx_already_submitted` with the
-/// transaction to reconcile. A total-budget epoch refusal keeps its
-/// `policy.total_epoch_*` code. Every other refusal is a record the wallet
-/// could not write, which is what `submission.record_unavailable` names. All
-/// of them refuse the send.
+/// Maps a refused reservation to the error the policy gate would give for the
+/// same reason, or to the transaction that already holds these bytes.
 fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> WalletError {
     if let Some(error) = error.chain_validation_error().or_else(|| {
-        crate::mainnet::TotalEpochRefusal::from_store(&error)
+        crate::checked::TotalEpochRefusal::from_store(&error)
             .map(|refusal| refusal.validation_error())
     }) {
         return WalletError::Validation(error);
@@ -1833,15 +1691,11 @@ fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Wa
     }
 }
 
-/// A refused consumption, as the authorized branch reports it.
 #[derive(Debug)]
 enum ConsumptionRefusal {
-    /// The ledger refused a precondition; reported as the generic mainnet
-    /// refusal, with the precondition logged.
-    Precondition(MainnetPrecondition),
-    /// Audit append and exposure state refusals keep their operation codes,
-    /// duplicate consumptions report already submitted, and other errors are
-    /// reported as `pre_send` reports a reservation refusal.
+    /// Reported as `network.protected_authorization_refused`; only the log
+    /// names the precondition.
+    Precondition(CheckedPrecondition),
     Error(WalletError),
 }
 
@@ -1856,10 +1710,6 @@ impl ConsumptionRefusal {
     }
 }
 
-/// Turns a refused consumption into the refusal the caller reports.
-/// Reports audit append and exposure state failures with their operation codes,
-/// ledger preconditions as `Precondition`, duplicate consumptions as already
-/// submitted, and other failures as reservation refusals.
 fn consumption_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> ConsumptionRefusal {
     if matches!(
         error,
@@ -1879,11 +1729,8 @@ fn consumption_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Co
     }
 }
 
-/// The audit facts a consumption compares, from a verified tip.
-///
-/// A tip the anchor does not cover after the writer's repair and drain has no
-/// anchored count to compare, so it yields none and the consumption is
-/// refused before it is entered.
+/// The audit facts of a verified tip, or `None` when the tip anchor does not
+/// cover it. The caller then refuses before the consumption.
 fn covered_audit_facts(facts: VerifiedTipFacts) -> Option<AuditFacts> {
     if !facts.anchor_covers_tip {
         return None;
@@ -1895,13 +1742,10 @@ fn covered_audit_facts(facts: VerifiedTipFacts) -> Option<AuditFacts> {
     })
 }
 
-/// The wire code of a mainnet authorization refusal, which the closing row of
-/// an unwound authorized submission carries.
 fn authorization_refused_code() -> &'static str {
-    WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
+    WalletError::Network(NetworkError::ProtectedAuthorizationRefused).code()
 }
 
-/// Decodes a 64-character hex hash of a submission intent.
 fn decode_intent_hash(hex: &str) -> Result<[u8; 32], WalletError> {
     stellar_agent_core::hex::decode_hex32(hex).map_err(|e| {
         record_unavailable(format!(
@@ -1910,16 +1754,14 @@ fn decode_intent_hash(hex: &str) -> Result<[u8; 32], WalletError> {
     })
 }
 
-/// The refusal of a resend of bytes the wallet has already recorded: the
-/// caller reconciles the transaction it names rather than sending again.
+/// The caller must reconcile the named transaction and not send again.
 fn already_submitted(intent: &SubmissionIntent) -> WalletError {
     WalletError::Submission(SubmissionError::TxAlreadySubmitted {
         hash: intent.tx_hash.clone(),
     })
 }
 
-/// The accounting inputs of one pre-send transaction. Only the grant adapter
-/// creates a submission capability after the common completion boundary.
+/// How one submission enters the spending window.
 #[derive(Clone, Copy)]
 enum AccountingAction<'a> {
     Reserve {
@@ -1928,14 +1770,15 @@ enum AccountingAction<'a> {
     },
     Consume {
         writer: &'a AuditWriterHandle,
-        authorization_id: crate::mainnet::AuthorizationId,
+        authorization_id: crate::checked::AuthorizationId,
         envelope_hash: [u8; 32],
         tx_hash: [u8; 32],
         expect: &'a dyn Fn(AuditFacts) -> crate::policy_state::ConsumeExpect,
     },
 }
 
-/// A failed accounting stage and the call-local proof available to its unwind.
+/// A failed window step, the stage it reached, and the proof that its
+/// reservation was not sent.
 type AccountingRefusal = (
     AuthorizedPathError,
     UnwoundAfter,
@@ -1949,74 +1792,54 @@ fn presend_refusal_code(error: &AuthorizedPathError) -> &'static str {
     }
 }
 
-/// Which way a reservation is settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowSettlement {
-    /// Records the primary endpoint's success report; the records stay and
-    /// keep counting; the report's timestamp is not accounting authority.
+    /// Notes the endpoint's success report. The records keep counting.
     Confirm(Option<i64>),
-    /// The spend did not happen; the records go.
     Release,
 }
 
-/// What the tip-anchor check right after the pending row found.
 #[derive(Debug)]
 enum AnchorAfterRow {
-    /// The anchor covers the pending row, or there is no audit writer.
+    /// Also when the profile has no audit writer.
     Current,
-    /// The anchor does not cover the pending row. The refusal is returned
-    /// once the reservation step determines cleanup or exposed retention.
+    /// The refusal to return once the reservation step has decided who owns the
+    /// hash.
     Behind(WalletError),
 }
 
-/// The stage reached before refusal, used for cleanup only without exposure.
+/// The records an unexposed refusal has to undo.
 ///
-/// A refusal at the tip-anchor check before the receipt gate, or at the
-/// receipt gate itself, has nothing of this attempt to undo and uses none of
-/// these.
-///
-/// A failed row settles every pending row that carries its envelope hash.
-/// On the unauthorized path, after an anchor refusal with window entries,
-/// the recorder attempts to close the row only after `record_pending` succeeds.
-/// Without window entries, the receipt gate records a new receipt and is the
-/// only duplicate check. It does not consult a reservation from an earlier
-/// stateful policy. For a `record_pending` error other than the duplicate refusal,
-/// the recorder also attempts to close the row. That error can precede the
-/// duplicate decision, so it does not prove exclusive ownership of the hash.
+/// A closing row settles each pending row with the same envelope hash. The
+/// recorder therefore closes its row only when a check shows that the hash is
+/// its own. A failure of the reservation other than a duplicate also closes it,
+/// although the duplicate check may not have run then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnwoundAfter {
-    /// The receipt must be removed. A failed pending-row append leaves no
-    /// row. On a duplicate reservation refusal the pending row exists and
-    /// stays open for the original submission's settlement.
+    /// The receipt. A pending row, if any, belongs to another submission of the
+    /// same bytes and stays open.
     Receipt,
-    /// The receipt and the pending audit row exist. The recorder attempts to
-    /// close the row after a prior consumption, a nonduplicate reservation or
-    /// consumption error, an authorized tip error or uncovered tip, or an
-    /// unauthorized anchor refusal without window entries.
+    /// The receipt and the pending row.
     PendingRow,
-    /// The receipt, the pending row, and the reservation exist: a pending row
-    /// the tip anchor does not cover after the reservation was admitted, or a
-    /// receipt that could not be marked submitted.
+    /// The receipt, the pending row and the window records.
     Reservation,
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Claims the submission's receipt: the replay identity and the
-    /// envelope-hash gate.
+    /// Claims the receipt, which refuses a second submission of the same bytes,
+    /// the same source and sequence, or the same approval.
     ///
-    /// # Errors
-    ///
-    /// `submission.tx_already_submitted` for a pair, an approval, or bytes
-    /// another receipt holds, and `submission.record_unavailable` when the
-    /// receipt store fails. Exposure and its admitted charge can already exist.
-    fn claim_receipt(&self, intent: &SubmissionIntent) -> Result<(), WalletError> {
-        // The destination is decoded from the envelope about to be sent, so
-        // the receipt carries it whatever value legs the policy produced.
+    /// A protected profile frees a sequence only on checked release evidence,
+    /// which is read under the audit writer's guard. An `exposed` submission has
+    /// signed material out already, so its receipt is submitted from its first
+    /// write.
+    fn claim_receipt(&self, intent: &SubmissionIntent, exposed: bool) -> Result<(), WalletError> {
         let destinations = &intent.destinations;
+        let protected = self.profile.protection_requirements().is_protected();
         let claim =
             |releases: Option<&dyn stellar_agent_core::profile::receipt::SequenceReleases>| {
                 self.receipts.begin_submission_to(
-                    if self.profile.chain_id.is_mainnet() {
+                    if protected {
                         stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
                     } else {
                         stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
@@ -2030,9 +1853,10 @@ impl WalletSubmissionRecorder<'_> {
                     self.approval.as_ref().map(|a| a.approval_nonce.as_str()),
                     releases,
                     destinations,
+                    exposed,
                 )
             };
-        let outcome = if self.profile.chain_id.is_mainnet() {
+        let outcome = if protected {
             let writer = self
                 .audit
                 .as_ref()
@@ -2069,12 +1893,10 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Requires the envelope's network to agree with this submission's accounting.
+    /// Refuses a transaction of another network than the profile's accounting.
     ///
-    /// Without window entries, checks `intent.chain_scope` against the profile
-    /// alone and leaves the window file unread. With window entries, reads and
-    /// compares the authenticated window store's chain scope. Refuses with
-    /// `ChainMismatch`, `ChainUnverifiable`, or the window store's read error.
+    /// Without window entries the window file is not read, so a profile without
+    /// limits does not depend on it.
     fn require_submission_scope(&self, intent: &SubmissionIntent) -> Result<(), WindowStoreError> {
         #[cfg(test)]
         if self.is_exposed(&intent.envelope_hash) && TEST_FAIL_RECHECK_SCOPE.replace(false) {
@@ -2087,18 +1909,8 @@ impl WalletSubmissionRecorder<'_> {
             .require_chain_scope(self.profile, &intent.chain_scope)
     }
 
-    /// Asks the window whether it already holds these signed bytes, after the
-    /// receipt claim and before the pending row. An unexposed refusal undoes
-    /// the receipt; an exposed refusal retains it. Neither closes the old row.
-    ///
-    /// The authorized path always checks, even when the recorder sizes no
-    /// entries: an earlier submission can hold a reservation for these bytes.
-    /// The unauthorized path checks only when its recorder sizes entries.
-    ///
-    /// # Errors
-    ///
-    /// `submission.tx_already_submitted` for held bytes, and the refusal of
-    /// an unreadable window.
+    /// Refuses bytes the spending window already holds, before a pending row
+    /// for them exists. The older submission's row stays open.
     fn window_precheck(
         &self,
         intent: &SubmissionIntent,
@@ -2120,14 +1932,12 @@ impl WalletSubmissionRecorder<'_> {
         Err(refusal)
     }
 
-    /// Refuses bytes whose original pending row still owes settlement.
+    /// Refuses bytes whose earlier pending row still owes its settlement.
     ///
-    /// The receipt can be lost even when the original policy had no window
-    /// entries. The audit row preserves ownership in that case. The lookup
-    /// reads through `writer`, the guard the caller holds through this lookup,
-    /// the append, and the fresh tip read, so it sees only rows up to the
-    /// writer's verified tip. A read error fails closed; neither refusal
-    /// writes a closing row.
+    /// The receipt can be lost, and a policy without window entries leaves no
+    /// reservation. The audit row is then the only trace of the earlier
+    /// submission. The caller holds `writer` through the lookup and its own
+    /// append, so no row comes between.
     fn settlement_precheck(
         &self,
         writer: &AuditWriter,
@@ -2147,19 +1957,25 @@ impl WalletSubmissionRecorder<'_> {
         Err(refusal)
     }
 
-    /// Adapts a checked grant into ledger accounting and returns its completion proof.
+    /// Consumes a grant for this submission.
     ///
-    /// The grant supplies the entries digest. Fresh anchored facts are read under
-    /// the pending append guard, before the ledger compares the expectation.
+    /// A grant of another authorization, attempt, window store, profile or
+    /// protection is refused first and ends no attempt, because it is not this
+    /// recorder's to end.
     fn consume_for_submission<C: crate::CheckedChain>(
         &self,
         intent: &SubmissionIntent,
         grant: crate::SubmitGrant<C>,
     ) -> Result<AuthorizationConsumed, AuthorizedPathError> {
         let crate::SubmitGrant::Tx(authorization) = grant;
+        authorization.check_recorder(self)?;
+        let projected = self
+            .sac_intent(intent)
+            .inspect_err(|error| self.end_unsent_attempt(error.code()))?;
+        let intent = projected.as_ref();
         let checked = (|| {
             let writer = self.audit.as_ref().ok_or(AuthorizedPathError::Refused(
-                MainnetPrecondition::AuditNotAnchored,
+                CheckedPrecondition::AuditNotAnchored,
             ))?;
             Ok::<_, AuthorizedPathError>((
                 writer,
@@ -2170,12 +1986,12 @@ impl WalletSubmissionRecorder<'_> {
         .inspect_err(|error| self.end_unsent_attempt(presend_refusal_code(error)))?;
         let (writer, envelope_hash, tx_hash) = checked;
         let content_digest =
-            crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
+            crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
         let authorization_id = authorization.id();
         let expect = |audit| {
             authorization.consume_expect(&RecomputedFacts {
                 content_digest,
-                entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                 audit,
             })
         };
@@ -2196,17 +2012,12 @@ impl WalletSubmissionRecorder<'_> {
         ))
     }
 
-    /// Checks retained settlement, appends the pending row, and reads fresh
-    /// audit facts under one writer guard.
+    /// Checks for an earlier unsettled row, appends the pending row and reads
+    /// the audit facts under one writer guard. The consumption compares facts
+    /// that include this row.
     ///
-    /// `Ok(None)` is a row the anchor does not cover after the writer's own
-    /// repair and drain: the row is durable and is closed by the caller's
-    /// unwind.
-    ///
-    /// # Errors
-    ///
-    /// A refusal with the stage reached: receipt for a writer lock, settlement
-    /// lookup, or append refusal; pending row for a failure to verify the tip.
+    /// `Ok(None)` means that the row is durable and the tip anchor does not
+    /// cover it.
     fn write_pending_row_with_facts(
         &self,
         writer: &AuditWriterHandle,
@@ -2236,7 +2047,6 @@ impl WalletSubmissionRecorder<'_> {
         Ok(covered_audit_facts(facts))
     }
 
-    /// Observes the pending-writer boundary with no storage guard held.
     fn observe_pending_writer(&self) {
         #[cfg(feature = "test-hooks")]
         {
@@ -2250,12 +2060,6 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Appends the pending row of a submission.
-    ///
-    /// Under `test-hooks` a toggle fails the append with an I/O error before
-    /// it is attempted, which stands in for a write or sync failure after
-    /// which the writer still accepts the next row; the refusal it produces
-    /// and the unwind above it are the production ones.
     fn append_pending_row(
         &self,
         writer: &mut AuditWriter,
@@ -2270,13 +2074,13 @@ impl WalletSubmissionRecorder<'_> {
         writer.write_entry(self.pending_entry(intent))
     }
 
-    /// Marks the receipt submitted.
-    ///
-    /// A failure here is an I/O or lock condition inside the receipt store,
-    /// which no test can provoke between two calls the recorder makes back to
-    /// back. Under `test-hooks` a toggle stands in for that condition; the
-    /// refusal it produces and the unwind above it are the production ones.
-    fn mark_submitted(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
+    /// `mark` decides which receipt states it accepts. Before a send it must refuse
+    /// a receipt that another process withdrew or settled.
+    fn mark_submitted(
+        &self,
+        envelope_hash: &str,
+        mark: fn(&ReceiptStore, &str) -> Result<(), ReceiptStoreError>,
+    ) -> Result<(), ReceiptStoreError> {
         #[cfg(feature = "test-hooks")]
         if FAIL_MARK_SUBMITTED.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ReceiptStoreError::WriterLocked);
@@ -2285,27 +2089,17 @@ impl WalletSubmissionRecorder<'_> {
         if TEST_FAIL_MARK_SUBMITTED.get() {
             return Err(ReceiptStoreError::WriterLocked);
         }
-        self.receipts.mark_submitted(envelope_hash)
+        mark(&self.receipts, envelope_hash)
     }
 
-    /// Undoes what `pre_send` wrote for a submission that was never sent.
+    /// Undoes the records of a submission that was neither sent nor exposed.
     ///
-    /// The refusal tells the caller nothing left the wallet and invites a
-    /// retry. That retry rebuilds at the same sequence, so the records this
-    /// attempt wrote have to go: a receipt left behind would refuse the retry
-    /// as a duplicate, and a reservation left behind would count a spend that
-    /// never happened against the operator's caps.
-    ///
-    /// Every step is best-effort and logged: the release, the closing row,
-    /// and the receipt removal are each attempted whether or not the one
-    /// before it succeeded. The receipt is removed last, because it is the
-    /// record the other two are keyed to. `code` is the wire code of the
-    /// refusal that stopped the submission; the row that closes out the
-    /// pending row carries it, so the audit log names a cap refusal as the
-    /// policy denial it is and an uncovered row as
-    /// `submission.record_unavailable`. The closing row takes the writer guard
-    /// again, so no caller holds it here, and it is a plain append: it lands
-    /// during an anchor outage too.
+    /// A receipt left behind would refuse a retry at the same sequence, and a
+    /// reservation would count a spend that never happened. Each step runs even
+    /// when an earlier one failed, and a failure is logged. The receipt goes
+    /// last, because the others are keyed to it. The caller must not hold the
+    /// writer guard. The closing row carries `code` and needs no current tip
+    /// anchor.
     fn unwind_releasing(
         &self,
         intent: &SubmissionIntent,
@@ -2313,13 +2107,10 @@ impl WalletSubmissionRecorder<'_> {
         code: &str,
         unsent: Option<crate::policy_state::UnsentReservation>,
     ) {
-        self.end_unsent_attempt(code);
         self.close_unsent_records(intent, reached, code, unsent);
         self.remove_receipt(intent, ReceiptStore::abandon_pre_submit);
     }
 
-    /// The release and the closing row of [`Self::unwind_releasing`], for the stages
-    /// `reached` names.
     fn close_unsent_records(
         &self,
         intent: &SubmissionIntent,
@@ -2334,14 +2125,11 @@ impl WalletSubmissionRecorder<'_> {
             reached,
             UnwoundAfter::PendingRow | UnwoundAfter::Reservation
         ) {
-            // The pending row is in an append-only log and cannot be taken
-            // back, so it is closed out instead.
+            // The log only grows, so the pending row is closed and not removed.
             self.write_failed_row(intent, code);
         }
     }
 
-    /// Removes the receipt of an unsent submission through `abandon`, which
-    /// decides which receipt states it removes.
     fn remove_receipt(
         &self,
         intent: &SubmissionIntent,
@@ -2394,10 +2182,11 @@ impl WalletSubmissionRecorder<'_> {
         ));
     }
 
-    /// Settles the window records of `intent`. A release with `unsent`, the
-    /// proof of the call that reserved them, also releases their
-    /// total-budget debits; every other release keeps those debits.
-    /// A matching proof takes precedence over empty recorder entries.
+    /// Settles the window records.
+    ///
+    /// Only the call that reserved them has the `unsent` proof, which also
+    /// releases debits of the total budget. Without it those debits stay. The
+    /// proof counts even when the recorder has no window entries.
     fn settle_window(
         &self,
         intent: &SubmissionIntent,
@@ -2520,24 +2309,18 @@ fn window_precheck_enabled() -> bool {
     !SKIP_WINDOW_PRECHECK.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Whether the recorder checks for held bytes before writing its pending row.
 #[cfg(not(feature = "test-hooks"))]
 fn window_precheck_enabled() -> bool {
     true
 }
 
-/// The refusal context for a tip anchor that cannot be repaired before the
-/// pending row.
 const BEFORE_ROW_CONTEXT: &str = "the audit log is not ready for the pending value-action row";
 
-/// The refusal context for a pending row that could not be appended.
 const APPEND_CONTEXT: &str = "the pending value-action row could not be appended";
 
-/// The refusal context for a pending row the tip anchor does not cover.
 const AFTER_ROW_CONTEXT: &str =
     "the pending value-action row is not covered by the audit tip anchor";
 
-/// Takes the audit writer's guard, refusing on a poisoned mutex.
 fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>, WalletError> {
     writer.lock().map_err(|_| {
         record_unavailable(
@@ -2546,13 +2329,13 @@ fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>,
     })
 }
 
-fn record_unavailable(detail: impl Into<String>) -> WalletError {
+/// The refusal for a submission that cannot be recorded.
+pub fn record_unavailable(detail: impl Into<String>) -> WalletError {
     WalletError::Submission(SubmissionError::RecordUnavailable {
         detail: detail.into(),
     })
 }
 
-/// Maps a receipt-store failure to the refusal it causes.
 fn receipt_store_refusal(e: &ReceiptStoreError) -> WalletError {
     record_unavailable(format!("the submission receipt could not be written: {e}"))
 }
@@ -2586,6 +2369,54 @@ mod tests {
     use super::*;
 
     include!("submission_destination_tests.rs");
+
+    /// An operator clears the receipt after the claim and before the mark.
+    /// Both paths refuse, so nothing is sent, and the receipt stays cleared.
+    /// Only the exposed receipt reads as submitted, because its claim wrote it so.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_receipt_cleared_before_the_mark_refuses_the_send() {
+        use stellar_agent_core::policy::state_lock::lock_requests;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for exposed in [false, true] {
+            let fixture = DestinationRecorderFixture::new();
+            let recorder = fixture.recorder();
+            let (intent, exposure, envelope) = DestinationRecorderFixture::exposed_intent();
+            // The window is locked between the claim and the mark. A request
+            // before the claim finds no receipt to clear.
+            let (receipts, envelope_hash) =
+                (fixture.receipts.clone(), intent.envelope_hash.clone());
+            let cleared = lock_requests::observe(move |_| {
+                let _ = receipts.clear_by_operator(&envelope_hash);
+            });
+            let refusal = if exposed {
+                recorder
+                    .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
+                    .await
+            } else {
+                recorder.pre_send(&intent).await
+            }
+            .unwrap_err();
+            drop(cleared);
+
+            assert_eq!(refusal.code(), "submission.record_unavailable");
+            let message = refusal.message();
+            assert!(
+                message.contains("from 'cleared_by_operator' to 'submitted'"),
+                "{message}"
+            );
+            let receipt = fixture
+                .receipts
+                .get(&intent.envelope_hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
+            assert_eq!(receipt.submitted, exposed);
+        }
+    }
 
     #[test]
     fn receipt_store_refusal_keeps_code_without_paths() {
@@ -2639,18 +2470,16 @@ mod tests {
         let fixture = DestinationRecorderFixture::new();
         let recorder = fixture.recorder();
         let intent = DestinationRecorderFixture::intent(PaymentDestinations::None);
-        recorder.claim_receipt(&intent).unwrap();
+        recorder.claim_receipt(&intent, false).unwrap();
         let path = fixture.receipts.file_path().unwrap();
         std::fs::write(&path, b"{ invalid receipt contents").unwrap();
 
         let (capture, _guard) = WarningCapture::capture(None);
-        recorder.retain_exposed_refusal(&intent);
         recorder.remove_receipt(&intent, ReceiptStore::abandon_pre_submit);
         recorder.finalize_receipt(&intent, ReceiptStatus::Success, Some(1001));
 
         let warnings = capture.seen();
         for message in [
-            "submission record: exposed receipt could not be marked submitted",
             "submission record: the receipt for an unsent submission could not be removed; its sequence stays held until an operator clears it",
             "submission record: receipt finalize failed; the receipt still reports pending",
         ] {
@@ -2957,129 +2786,142 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_ledger_accounting_uses_shared_stages_on_both_chains() {
         checked_ledger_accounting_case("checked-storage");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_source() {
         checked_ledger_accounting_case("binding_source");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_envelope() {
         checked_ledger_accounting_case("binding_envelope");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_transaction() {
         checked_ledger_accounting_case("binding_transaction");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_chain() {
         checked_ledger_accounting_case("binding_chain");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_destinations() {
         checked_ledger_accounting_case("binding_destinations");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_max_time() {
         checked_ledger_accounting_case("binding_max_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_recorded_time() {
         checked_ledger_accounting_case("binding_recorded_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_binding_ledger() {
         checked_ledger_accounting_case("binding_ledger");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_identity() {
         checked_ledger_accounting_case("operation_identity");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_metadata() {
         checked_ledger_accounting_case("operation_metadata");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_request() {
         checked_ledger_accounting_case("operation_request");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_envelope() {
         checked_ledger_accounting_case("operation_envelope");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_transaction() {
         checked_ledger_accounting_case("operation_transaction");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_max_time() {
         checked_ledger_accounting_case("operation_max_time");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_receipt() {
         checked_ledger_accounting_case("operation_receipt");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_source() {
         checked_ledger_accounting_case("operation_source");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn checked_presend_operation_ledger() {
         checked_ledger_accounting_case("operation_ledger");
+    }
+
+    struct RecordingFloor(Mutex<Option<(String, i64)>>);
+
+    #[async_trait::async_trait]
+    impl SequenceFloorHook for RecordingFloor {
+        async fn floor(&self, _account_id: &str) -> Option<i64> {
+            None
+        }
+
+        async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
+            *self.0.lock().unwrap() = Some((account_id.to_owned(), consumed_sequence));
+        }
     }
 
     struct CheckedRecorderFixture {
@@ -3102,6 +2944,7 @@ mod tests {
         #[allow(clippy::panic, reason = "checked fixture assertions")]
         fn new(
             chain: stellar_agent_core::profile::caip2::Caip2,
+            protected: bool,
             request_id: &str,
             with_entries: bool,
             with_operation: bool,
@@ -3116,7 +2959,7 @@ mod tests {
             };
 
             let anchors = Arc::new(InMemoryTipAnchorStore::new());
-            let ledger = Ledger::on_chain(chain, false);
+            let ledger = Ledger::on_chain(chain, protected);
             let writer = Arc::new(Mutex::new(
                 AuditWriter::open(
                     ledger.profile.audit_log_path.clone(),
@@ -3262,6 +3105,23 @@ mod tests {
             }
         }
 
+        /// Runs `recorder`'s authorized accounting for the minted authorization.
+        fn consume(
+            &self,
+            recorder: &WalletSubmissionRecorder<'_>,
+        ) -> Result<(), AuthorizedPathError> {
+            recorder.pre_send_inner(
+                &self.intent,
+                AccountingAction::Consume {
+                    writer: &self.writer,
+                    authorization_id: self.minted.id,
+                    envelope_hash: self.envelope_hash,
+                    tx_hash: self.tx_hash,
+                    expect: &|audit| self.consume_expect(None, None, audit),
+                },
+            )
+        }
+
         fn consume_expect(
             &self,
             chain_override: Option<stellar_agent_core::profile::caip2::Caip2>,
@@ -3280,20 +3140,275 @@ mod tests {
                 self.minted.bindings_digest,
                 self.recorded,
                 &RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &digest_override.unwrap_or(self.tx_hash),
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(&self.request.holds),
+                    entries_digest: crate::checked::digest::entries_digest(&self.request.holds),
                     audit,
                 },
             )
         }
     }
 
+    /// A success only the primary reported leaves a protected testnet receipt
+    /// pending without a ledger, and finalizes a standard testnet one.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn primary_success_keeps_a_protected_testnet_receipt_pending() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for (protected, status, ledger) in [
+            (true, ReceiptStatus::Pending, None),
+            (false, ReceiptStatus::Success, Some(1005)),
+        ] {
+            let fx = CheckedRecorderFixture::new(
+                Caip2::Testnet,
+                protected,
+                "primary-success",
+                false,
+                true,
+            );
+            let recorder = fx.recorder(false);
+            fx.consume(&recorder).unwrap();
+            recorder
+                .outcome(
+                    &fx.intent,
+                    &SubmissionOutcome::Success {
+                        ledger: Some(1005),
+                        created_at: None,
+                    },
+                )
+                .await;
+            let receipt = fx.receipts.get(&fx.intent.envelope_hash).unwrap().unwrap();
+            assert_eq!(receipt.status, status, "protected={protected}");
+            assert_eq!(receipt.ledger, ledger, "protected={protected}");
+            assert!(receipt.submitted);
+        }
+    }
+
+    /// A protected testnet receipt holds its source and sequence after it
+    /// leaves `Pending`, until the window releases the sequence.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_protected_testnet_pair_is_held_until_its_sequence_is_released() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fx = CheckedRecorderFixture::new(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            true,
+            "protected-pair",
+            false,
+            true,
+        );
+        let recorder = fx.recorder(false);
+        fx.consume(&recorder).unwrap();
+        recorder
+            .outcome(
+                &fx.intent,
+                &SubmissionOutcome::Timeout {
+                    tx_hash: fx.intent.tx_hash.clone(),
+                },
+            )
+            .await;
+        fx.receipts
+            .finalize(&fx.intent.envelope_hash, ReceiptStatus::Success, Some(9))
+            .unwrap();
+
+        let second = SubmissionIntent {
+            envelope_hash: "7a".repeat(32),
+            tx_hash: "8b".repeat(32),
+            ..fx.intent.clone()
+        };
+        let claimant = fx.recorder(false).with_operation(None);
+        let refused = claimant.claim_receipt(&second, false).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                WalletError::Submission(SubmissionError::TxAlreadySubmitted { hash })
+                    if *hash == fx.intent.tx_hash
+            ),
+            "{refused:?}"
+        );
+        assert!(fx.receipts.get(&second.envelope_hash).unwrap().is_none());
+
+        let attempt = fx.attempt.unwrap();
+        OperationRecorder::new(
+            &fx.ledger.store,
+            &fx.ledger.profile,
+            &mut *fx.writer.lock().unwrap(),
+            "protected-pair-release",
+        )
+        .record_evidence(
+            attempt.operation_id,
+            attempt.attempt_index,
+            &crate::policy_state::operations::EvidenceInput {
+                sequence_released: Some(crate::policy_state::operations::SequenceReleaseInput {
+                    primary_ledger: 300,
+                    witness_ledger: 300,
+                    min_close_time_ms: 1_800_000_000_000,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        claimant.claim_receipt(&second, false).unwrap();
+        assert!(fx.receipts.get(&second.envelope_hash).unwrap().is_some());
+    }
+
+    /// A protected testnet claim refuses without an audit writer and, with
+    /// one, stores the recorder's ledger observation in the window.
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn a_protected_testnet_claim_needs_its_writer_and_stores_the_observation() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fx = CheckedRecorderFixture::new(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            true,
+            "protected-claim",
+            false,
+            false,
+        );
+        let observation = crate::policy_state::WindowObservation {
+            ledger: 700,
+            close_time_floor_ms: 1_800_000_000_000,
+            observed_at_ms: 1_800_000_000_001,
+        };
+        let mut recorder = fx.recorder(false).with_observation(Some(observation));
+        let writer = recorder.audit.take();
+        assert_eq!(
+            recorder
+                .claim_receipt(&fx.intent, false)
+                .unwrap_err()
+                .code(),
+            "submission.record_unavailable"
+        );
+        assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_none());
+
+        recorder.audit = writer;
+        recorder.claim_receipt(&fx.intent, false).unwrap();
+        assert!(fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some());
+        let window: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fx.ledger.store.path()).unwrap()[32..]).unwrap();
+        assert_eq!(
+            window["last_observation"],
+            serde_json::to_value(observation).unwrap()
+        );
+    }
+
+    /// Binding a prepared recorder keeps every prepared fact and attaches the
+    /// authorization's minted entries, its attempt and the observation.
+    #[test]
+    #[serial_test::serial(keyring, clock)]
+    #[serial_test::serial]
+    fn binding_a_prepared_recorder_carries_every_fact() {
+        use crate::checked::authorization::tests::typed_header::{
+            inputs, transaction_authorization,
+        };
+        use crate::policy_state::{SubmissionObservation, WindowObservation};
+
+        let mut bound = 0;
+        inputs(|context, store, request, minted, audit, present| {
+            if !present {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let witness = test_witness();
+            let floor = RecordingFloor(Mutex::new(None));
+            let writer = Arc::clone(audit.writer());
+            let legs = vec![ValueLegRecord {
+                action: stellar_agent_core::audit_log::schema::ValueActionKind::Payment,
+                amount: Some(78),
+                asset: Some("native".to_owned()),
+                destination_redacted: None,
+                destination_sha256: None,
+            }];
+            let receipts = ReceiptStore::open_at(dir.path(), "bound-profile").unwrap();
+            let receipts_path = receipts.file_path().unwrap();
+            let prepared = crate::submission_flow::PreparedRecorder {
+                profile: context.profile(),
+                profile_name: "bound-profile".to_owned(),
+                tool: "stellar_pay_commit",
+                chain_id: "stellar:testnet".to_owned(),
+                policy_decision: PolicyDecision::RequireApproval,
+                legs: legs.clone(),
+                provenance: Some(test_provenance()),
+                nonce_id: Some("bound-nonce".to_owned()),
+                now_ms: 71,
+                receipts,
+                window: store.clone(),
+                audit: Arc::clone(&writer),
+                request_id: "bound-request".to_owned(),
+                witness: Some(&witness),
+                tombstone: Some(ApprovalTombstone {
+                    store_dir: dir.path().to_owned(),
+                    profile_name: "bound-profile".to_owned(),
+                    approval_nonce: "bound-approval".to_owned(),
+                }),
+                sequence_floor: Some(&floor),
+                deferred_approval: true,
+                sac_payment: None,
+            };
+            let authorization =
+                transaction_authorization(context, store, request, minted, audit, present);
+            let link = authorization.header.operation.unwrap();
+            let operation = OperationAttempt {
+                operation_id: link.operation_id,
+                attempt_index: link.attempt_index,
+            };
+            let observation = WindowObservation {
+                ledger: 74,
+                close_time_floor_ms: 75,
+                observed_at_ms: 76,
+            };
+            let recorder = prepared
+                .bind_authorized(
+                    &authorization,
+                    SubmissionObservation {
+                        pre_exposure_ledger: Some(77),
+                        observation: Some(observation),
+                    },
+                )
+                .inner;
+            assert!(std::ptr::eq(recorder.profile, context.profile()));
+            assert_eq!(recorder.profile_name, "bound-profile");
+            assert_eq!(recorder.tool, "stellar_pay_commit");
+            assert_eq!(recorder.chain_id.as_deref(), Some("stellar:testnet"));
+            assert_eq!(recorder.policy_decision, PolicyDecision::RequireApproval);
+            assert_eq!(recorder.legs, legs);
+            assert_eq!(recorder.receipts.file_path().unwrap(), receipts_path);
+            assert_eq!(recorder.window.path(), store.path());
+            assert_eq!(recorder.request_id, "bound-request");
+            assert_eq!(recorder.nonce_id.as_deref(), Some("bound-nonce"));
+            assert_eq!(recorder.now_ms, 71);
+            assert!(!recorder.window_entries.is_empty());
+            assert_eq!(recorder.window_entries, authorization.entries());
+            assert!(Arc::ptr_eq(recorder.audit.as_ref().unwrap(), &writer));
+            assert_eq!(recorder.witness, Some(witness.record()));
+            assert_eq!(
+                recorder.approval.as_ref().unwrap().approval_nonce,
+                "bound-approval"
+            );
+            assert!(std::ptr::addr_eq(recorder.sequence_floor.unwrap(), &floor));
+            assert!(recorder.owed_approval.is_some());
+            assert_eq!(recorder.provenance, Some(test_provenance()));
+            assert_eq!(recorder.operation, Some(operation));
+            assert_eq!(recorder.pre_exposure_ledger, Some(77));
+            assert_eq!(recorder.observation, Some(observation));
+            bound += 1;
+        });
+        assert_eq!(bound, 1);
+    }
+
     #[allow(clippy::panic, reason = "checked fixture variant assertions")]
     fn checked_ledger_accounting_case(request_id: &str) {
         use crate::policy_state::ledger::AuthorizationState;
+        use stellar_agent_core::audit_log::schema::EventKind;
         use stellar_agent_core::profile::caip2::Caip2;
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -3302,9 +3417,9 @@ mod tests {
                 for (failed_mark, operation) in
                     [(false, false), (true, false), (false, true), (true, true)]
                 {
-                    let fx = CheckedRecorderFixture::new(chain, request_id, entries, operation);
+                    let fx =
+                        CheckedRecorderFixture::new(chain, false, request_id, entries, operation);
                     let recorder = fx.recorder(false);
-                    let expect = |audit| fx.consume_expect(None, None, audit);
                     struct Reset;
                     impl Drop for Reset {
                         fn drop(&mut self) {
@@ -3313,21 +3428,14 @@ mod tests {
                     }
                     let _reset = Reset;
                     TEST_FAIL_MARK_SUBMITTED.set(failed_mark);
-                    let result = recorder.pre_send_inner(
-                        &fx.intent,
-                        AccountingAction::Consume {
-                            writer: &fx.writer,
-                            authorization_id: fx.minted.id,
-                            envelope_hash: fx.envelope_hash,
-                            tx_hash: fx.tx_hash,
-                            expect: &expect,
-                        },
-                    );
-                    assert_eq!(
-                        result.is_err(),
-                        failed_mark,
-                        "{chain:?} entries={entries}: {result:?}"
-                    );
+                    let result = fx.consume(&recorder);
+                    let refusal = "submission.record_unavailable";
+                    if failed_mark {
+                        assert_eq!(result.unwrap_err().report("checked-mark").code(), refusal);
+                    } else {
+                        result.unwrap();
+                    }
+                    let retained = operation || !failed_mark;
                     let (state, consumption) = fx.ledger.consumed_record(fx.minted.id);
                     assert_eq!(state, AuthorizationState::Used);
                     let ConsumptionBinding::Transaction(bound) = consumption.unwrap() else {
@@ -3347,16 +3455,30 @@ mod tests {
                     let rows = stellar_agent_core::audit_log::test_helpers::verified_audit_entries(
                         &fx.writer,
                     );
-                    assert!(
-                        rows.iter()
-                            .filter(|row| matches!(
-                                row.event_kind,
-                                stellar_agent_core::audit_log::schema::EventKind::OperationTransition { .. }
-                                    | stellar_agent_core::audit_log::schema::EventKind::ValueActionPending { .. }
-                            ))
-                            .all(|row| row.request_id == request_id),
-                        "one request identity across the stages"
-                    );
+                    let mut steps = Vec::new();
+                    for row in &rows {
+                        let step = match &row.event_kind {
+                            EventKind::OperationTransition { step, .. } => step.as_str(),
+                            EventKind::ValueActionPending { .. } => "pending",
+                            EventKind::ValueActionFailed { code, .. } => code.as_str(),
+                            _ => continue,
+                        };
+                        assert_eq!(row.request_id, request_id, "{step}");
+                        steps.push(step);
+                    }
+                    let mut expected = if operation {
+                        vec!["prepared", "authorized", "sending", "pending", "expose"]
+                    } else {
+                        vec!["pending"]
+                    };
+                    if failed_mark {
+                        expected.push(if operation {
+                            "sent_outcome_unknown"
+                        } else {
+                            refusal
+                        });
+                    }
+                    assert_eq!(steps, expected);
                     if let Some(attempt) = fx.attempt {
                         let bytes = std::fs::read(fx.ledger.store.path()).unwrap();
                         let wire: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
@@ -3367,10 +3489,20 @@ mod tests {
                             .iter()
                             .find(|r| r["id"] == id)
                             .unwrap();
-                        assert_eq!(
-                            record["state"],
-                            if failed_mark { "not_sent" } else { "sending" }
-                        );
+                        if failed_mark {
+                            assert_eq!(record["state"], "sent_outcome_unknown");
+                            assert_eq!(record["attempts"][0]["outcome"], "sent_outcome_unknown");
+                            assert_eq!(
+                                record["result"],
+                                serde_json::json!({
+                                    "tx_hash": fx.intent.tx_hash, "error_code": refusal,
+                                })
+                            );
+                        } else {
+                            assert_eq!(record["state"], "sending");
+                            assert!(record["attempts"][0]["outcome"].is_null());
+                            assert!(record["result"].is_null());
+                        }
                         let exposure = &record["attempts"][0]["exposure"];
                         assert_eq!(
                             exposure["identity"],
@@ -3388,24 +3520,40 @@ mod tests {
                         assert_eq!(record["attempts"][0]["pre_exposure_ledger"], 999);
                         assert_eq!(record["attempts"][0]["request_id"], request_id);
                     }
-                    assert_eq!(
-                        fx.receipts.get(&fx.intent.envelope_hash).unwrap().is_some(),
-                        !failed_mark
-                    );
-                    assert_eq!(
-                        fx.ledger
-                            .store
-                            .pending_reservations(&fx.ledger.profile)
-                            .unwrap()
-                            .len(),
-                        usize::from(entries && !failed_mark)
-                    );
+                    let receipt = fx.receipts.get(&fx.intent.envelope_hash).unwrap();
+                    if retained {
+                        let receipt = receipt.unwrap();
+                        assert_eq!(receipt.status, ReceiptStatus::Pending);
+                        assert_eq!(receipt.submitted, !failed_mark);
+                        assert_eq!(receipt.tx_hash, fx.intent.tx_hash);
+                        assert_eq!(receipt.envelope_hash, fx.intent.envelope_hash);
+                    } else {
+                        assert!(receipt.is_none());
+                    }
+                    let holds = fx
+                        .ledger
+                        .store
+                        .pending_reservations(&fx.ledger.profile)
+                        .unwrap();
+                    if entries && retained {
+                        assert_eq!(holds, [recorder.reservation(&fx.intent)]);
+                    } else {
+                        assert!(holds.is_empty());
+                    }
                     assert!(fx.writer.try_lock().is_ok(), "completion releases writer");
                     if failed_mark && entries {
-                        fx.ledger
+                        let retry = fx
+                            .ledger
                             .store
-                            .record_authorized(&fx.ledger.profile, &fx.request.holds)
-                            .expect("the failed mark releases the converted total debit even with empty recorder entries");
+                            .record_authorized(&fx.ledger.profile, &fx.request.holds);
+                        if operation {
+                            assert!(
+                                matches!(retry, Err(WindowStoreError::PolicyDenied { .. })),
+                                "{retry:?}"
+                            );
+                        } else {
+                            retry.expect("without exposure the converted total debit is released");
+                        }
                     }
                 }
             }
@@ -3421,7 +3569,7 @@ mod tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            let mut fx = CheckedRecorderFixture::new(chain, request_id, true, true);
+            let mut fx = CheckedRecorderFixture::new(chain, false, request_id, true, true);
             if case == "pin" {
                 fx.ledger.pin(8, [8; 32]);
             }
@@ -3495,7 +3643,7 @@ mod tests {
                         fx.anchors.fail_next_writes(3);
                         fx.writer.lock().unwrap().write_entry(pending).unwrap();
                     }
-                    "early-claim" => fx.recorder(true).claim_receipt(&fx.intent).unwrap(),
+                    "early-claim" => fx.recorder(true).claim_receipt(&fx.intent, false).unwrap(),
                     _ => unreachable!(),
                 }
                 let recorder = fx.recorder(true);
@@ -3703,11 +3851,11 @@ mod tests {
             } else {
                 let refusal = result.unwrap_err();
                 let expected = match case {
-                    "chain" => Some(MainnetPrecondition::ChainMismatch),
-                    "pin" => Some(MainnetPrecondition::PolicyPinMismatch),
-                    "digest" => Some(MainnetPrecondition::ContentDigest),
-                    "binding" => Some(MainnetPrecondition::BindingMismatch),
-                    "tip" => Some(MainnetPrecondition::AuditNotAnchored),
+                    "chain" => Some(CheckedPrecondition::ChainMismatch),
+                    "pin" => Some(CheckedPrecondition::PolicyPinMismatch),
+                    "digest" => Some(CheckedPrecondition::ContentDigest),
+                    "binding" => Some(CheckedPrecondition::BindingMismatch),
+                    "tip" => Some(CheckedPrecondition::AuditNotAnchored),
                     _ => None,
                 };
                 if let Some(expected) = expected {
@@ -3792,56 +3940,56 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_operation_consumption_lock_order() {
         checked_refusal_case("locks").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_operation_consumption_writer_poison() {
         checked_refusal_case("poison").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_chain() {
         checked_refusal_case("chain").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_pin() {
         checked_refusal_case("pin").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_digest() {
         checked_refusal_case("digest").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_rejects_mismatched_binding() {
         checked_refusal_case("binding").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn checked_consumption_ledger_refusal_preserves_holds() {
         checked_refusal_case("ledger").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[cfg(feature = "test-hooks")]
     async fn checked_consumption_uncovered_tip_closes_row() {
@@ -3849,14 +3997,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn exposed_scope_refusal_ends_operation_unknown() {
         checked_refusal_case("exposed").await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn plain_early_refusals_end_the_attached_attempt() {
         for case in ["early-scope", "early-anchor", "early-claim"] {
@@ -3865,7 +4013,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn mismatched_unsent_proof_releases_neither_reservation() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -4072,7 +4220,7 @@ mod tests {
 
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_presend_lock_order_and_guard_release() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4171,7 +4319,7 @@ mod tests {
                 "receipt is not claimed before the window"
             );
         });
-        recorder.claim_receipt(&intent).unwrap();
+        recorder.claim_receipt(&intent, false).unwrap();
         drop(observer);
         assert!(
             observed.load(Ordering::SeqCst) > 0,
@@ -4337,11 +4485,11 @@ mod tests {
         assert!(matches!(
             consumption_refusal(
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::NotOpen,
+                    precondition: CheckedPrecondition::NotOpen,
                 },
                 &intent
             ),
-            ConsumptionRefusal::Precondition(MainnetPrecondition::NotOpen)
+            ConsumptionRefusal::Precondition(CheckedPrecondition::NotOpen)
         ));
     }
 
@@ -4710,7 +4858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn bound_mismatch_refuses_at_gate_and_bind() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4821,7 +4969,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn entryless_admission_commits_progress() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4927,7 +5075,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn final_submission_links_and_charges_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5074,7 +5222,7 @@ mod tests {
             .outcome(
                 &intent_c,
                 &SubmissionOutcome::Success {
-                    ledger: 2,
+                    ledger: Some(2),
                     created_at: None,
                 },
             )
@@ -5110,7 +5258,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 2,
+                    ledger: Some(2),
                     created_at: None,
                 },
             )
@@ -5341,6 +5489,7 @@ mod tests {
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
         use stellar_xdr::*;
         let cases = [
+            "address_form",
             "credential",
             "nonce",
             "expiration",
@@ -5483,7 +5632,7 @@ mod tests {
             }
             if case == "added" {
                 let mut added = auth[0].clone();
-                if let SorobanCredentials::Address(credentials) = &mut added.credentials {
+                if let SorobanCredentials::AddressV2(credentials) = &mut added.credentials {
                     credentials.nonce += 1;
                 }
                 auth.push(added);
@@ -5496,7 +5645,7 @@ mod tests {
                     entry.root_invocation.sub_invocations =
                         vec![entry.root_invocation.clone()].try_into().unwrap();
                 }
-                let SorobanCredentials::Address(credentials) = &mut entry.credentials else {
+                let SorobanCredentials::AddressV2(credentials) = &mut entry.credentials else {
                     unreachable!()
                 };
                 match case {
@@ -5551,6 +5700,9 @@ mod tests {
                 }
             }
             op.auth = auth.try_into().unwrap();
+            if case == "address_form" {
+                *op = crate::signed_intent::test_helpers::address_form_invocation();
+            }
             tx.tx.operations = operations.try_into().unwrap();
             if case == "legs" {
                 let entry = &recorder.window_entries[0];
@@ -5589,7 +5741,9 @@ mod tests {
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await;
             let expected = match case {
-                "credential" | "duplicate" | "added" | "removed" => "auth_subjects",
+                "address_form" | "credential" | "duplicate" | "added" | "removed" => {
+                    "auth_subjects"
+                }
                 "external_verifier" | "external_key" | "delegated" => "signers",
                 "operation_source" => "envelope_source",
                 "envelope_bound_missing"
@@ -5643,7 +5797,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn scope_refusals_preserve_submission_state_and_warn_for_outcomes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5723,12 +5877,13 @@ mod tests {
         );
         for outcome in [
             SubmissionOutcome::Success {
-                ledger: 124,
+                ledger: Some(124),
                 created_at: Some(1),
             },
             SubmissionOutcome::Rejected {
                 code: "tx.failed".to_owned(),
                 error: "synthetic refusal".to_owned(),
+                sequence_unused: true,
             },
         ] {
             capture.clear();
@@ -5863,7 +6018,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 124,
+                    ledger: Some(124),
                     created_at: Some(1),
                 },
             )
@@ -5876,13 +6031,22 @@ mod tests {
     }
 
     /// The provenance the recorder tests attach, and its pending-row form.
-    fn test_provenance() -> stellar_agent_core::mainnet::decision::MainnetProvenance {
-        stellar_agent_core::mainnet::decision::MainnetProvenance {
+    fn test_provenance() -> stellar_agent_core::protected::decision::ProtectedProvenance {
+        stellar_agent_core::protected::decision::ProtectedProvenance {
             policy_digest: [3; 32],
             policy_sequence: 4,
             rule_index: 2,
             evaluated_at_ms: 1_000,
         }
+    }
+
+    pub(crate) fn test_witness() -> crate::cross_check::CrossCheckWitness {
+        crate::cross_check::CrossCheckWitness::for_crate_tests(
+            "https://oracle.example",
+            123,
+            [9; 32],
+            vec![stellar_agent_core::cross_check::WitnessEntry::SourceAccount],
+        )
     }
 
     /// Asserts that `row` carries [`test_provenance`]: the policy digest as
@@ -5907,12 +6071,7 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        let witness = crate::cross_check::CrossCheckWitness::for_crate_tests(
-            "https://oracle.example",
-            123,
-            [9; 32],
-            vec![stellar_agent_core::cross_check::WitnessEntry::SourceAccount],
-        );
+        let witness = test_witness();
         for assembled in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut profile =
@@ -5933,11 +6092,12 @@ mod tests {
                         legs: vec![],
                         audit: Some(audit),
                         nonce_id: None,
+                        request_id: "request".to_owned(),
                         now_ms: 1_000,
                         provenance: Some(test_provenance()),
-                        operation: None,
                         pre_exposure_ledger: None,
                         observation: None,
+                        sac_payment: None,
                     },
                     receipts,
                     None,
@@ -5982,7 +6142,7 @@ mod tests {
                 .outcome(
                     &intent,
                     &SubmissionOutcome::Success {
-                        ledger: 124,
+                        ledger: Some(124),
                         created_at: Some(1),
                     },
                 )
@@ -6115,7 +6275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn contract_submission_recovery_retains_exact_provenance() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -6181,12 +6341,13 @@ mod tests {
             SubmissionOutcome::Rejected {
                 code: "network.refused".into(),
                 error: "refused".into(),
+                sequence_unused: true,
             },
             SubmissionOutcome::Timeout {
                 tx_hash: intent.tx_hash.clone(),
             },
             SubmissionOutcome::Success {
-                ledger: 124,
+                ledger: Some(124),
                 created_at: Some(1),
             },
             SubmissionOutcome::NotSent {
@@ -6257,7 +6418,7 @@ mod tests {
                 .outcome(
                     &wrong,
                     &SubmissionOutcome::Success {
-                        ledger: 999,
+                        ledger: Some(999),
                         created_at: None,
                     },
                 )
@@ -6386,7 +6547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn contract_bound_submission_projects_an_admitted_intent() {
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
@@ -6498,19 +6659,6 @@ mod tests {
         };
         use stellar_agent_core::profile::caip2::Caip2;
         use stellar_xdr::TransactionEnvelope;
-
-        struct RecordingFloor(Mutex<Option<(String, i64)>>);
-
-        #[async_trait::async_trait]
-        impl SequenceFloorHook for RecordingFloor {
-            async fn floor(&self, _account_id: &str) -> Option<i64> {
-                None
-            }
-
-            async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
-                *self.0.lock().unwrap() = Some((account_id.to_owned(), consumed_sequence));
-            }
-        }
 
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -7108,12 +7256,6 @@ mod tests {
 
         #[cfg(feature = "test-hooks")]
         {
-            struct ResetMark;
-            impl Drop for ResetMark {
-                fn drop(&mut self) {
-                    FAIL_MARK_SUBMITTED.store(false, std::sync::atomic::Ordering::Release);
-                }
-            }
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut profile = Profile::builder_testnet("exposed-mark-fail", "s", "n", "a").build();
@@ -7192,8 +7334,7 @@ mod tests {
                 send_by_ms: None,
                 destinations: PaymentDestinations::None,
             };
-            let _reset = ResetMark;
-            FAIL_MARK_SUBMITTED.store(true, std::sync::atomic::Ordering::Release);
+            let _reset = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
             let err = recorder
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await
@@ -7238,7 +7379,8 @@ mod tests {
             }
         }
 
-        // 1. retain_exposed_refusal still consumes approval when mark_submitted fails.
+        // 1. A refused reservation after an exposure keeps the submitted receipt
+        // and consumes the approval.
         {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let dir = tempfile::tempdir().unwrap();
@@ -7320,8 +7462,6 @@ mod tests {
                 send_by_ms: None,
                 destinations: PaymentDestinations::None,
             };
-            let _reset = ResetMark;
-            TEST_FAIL_MARK_SUBMITTED.set(true);
             let err = recorder
                 .pre_send_bound(&intent, &crate::IntentBinding::new(&exposure, &envelope))
                 .await
@@ -7329,7 +7469,7 @@ mod tests {
             assert!(matches!(err, WalletError::PolicyDenied { .. }), "{err:?}");
             let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
             assert_eq!(receipt.status, ReceiptStatus::Pending);
-            assert!(!receipt.submitted);
+            assert!(receipt.submitted);
             assert!(receipt.approval_consumed);
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
@@ -7447,9 +7587,11 @@ mod tests {
             if !still_failing {
                 drop(reset);
             }
+            receipts.clear_by_operator(&intent.envelope_hash).unwrap();
             recorder.complete_owed_approval();
             let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
-            assert_eq!(receipt.submitted, !still_failing);
+            assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
+            assert!(receipt.submitted);
             assert!(receipt.approval_consumed);
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
@@ -7594,7 +7736,7 @@ mod tests {
             drop(_reset);
             {
                 let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();
-                assert!(!receipt.submitted, "{label}");
+                assert!(receipt.submitted, "{label}");
                 assert!(!receipt.approval_consumed, "{label}");
                 let inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
                 assert!(
@@ -7916,7 +8058,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn identityless_unmarked_receipt_guard_refuses_second_commit_after_repair() {
+    async fn identityless_exposed_receipt_guard_refuses_second_commit_after_repair() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -8030,14 +8172,14 @@ mod tests {
         .unwrap();
 
         let retained = receipts.get(&first_intent.envelope_hash).unwrap().unwrap();
-        assert!(!retained.submitted);
-        assert!(!retained.approval_consumed);
+        assert!(retained.submitted);
+        assert!(retained.approval_consumed);
         assert_eq!(retained.approval_nonce.as_deref(), Some(nonce.as_str()));
         {
             let inbox = PendingApprovalStore::open(approval_path).unwrap();
             assert!(matches!(
-                inbox.get(&nonce).unwrap().kind,
-                ApprovalKind::PaymentSimulated { .. }
+                &inbox.get(&nonce).unwrap().kind,
+                ApprovalKind::Consumed { tx_hash, .. } if tx_hash == &first_intent.tx_hash
             ));
         }
 
@@ -8834,9 +8976,9 @@ mod tests {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 
         use super::*;
-        use crate::mainnet::AuthorizationId;
-        use crate::mainnet::authorization::MainnetTxSignAuthorization;
-        use crate::mainnet::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
+        use crate::checked::AuthorizationId;
+        use crate::checked::authorization::MainnetTxSignAuthorization;
+        use crate::checked::fixtures::{self, LedgerFixture, keyed_writer, tip_facts};
         use crate::policy_state::DomainBinding;
 
         const NOW: u64 = 1_800_000_000_000;
@@ -8868,7 +9010,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submission_fixture_uses_explicit_deadline_without_ambient_clock() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8908,7 +9050,11 @@ mod tests {
                     },
                 )
                 .await;
-            assert_not_sent(&fx, attempt, id, "submission.tx_rejected");
+            assert_eq!(
+                fx.operation_record(attempt)["state"],
+                "sent_outcome_unknown"
+            );
+            assert!(fx.authorization_record(id).get("native_release").is_none());
         }
 
         /// A rebuilt envelope with the same source and sequence and a different amount.
@@ -8980,7 +9126,7 @@ mod tests {
                 matches!(err, WindowStoreError::DuplicateSequence { tx_hash } if tx_hash == expected),
                 "expected DuplicateSequence({blocking_tx_hash}), got {err:?}"
             );
-            let mapped: WalletError = crate::mainnet::MainnetAuthorizationError::from_store(&err)
+            let mapped: WalletError = crate::checked::CheckedAuthorizationError::from_store(&err)
                 .unwrap()
                 .into();
             assert_eq!(mapped.code(), "submission.tx_already_submitted");
@@ -9003,9 +9149,31 @@ mod tests {
             (authorization.id(), authorization)
         }
 
+        /// The recorder built from `authorization` over the fixture's stores.
+        fn authorized_recorder<'a>(
+            fx: &'a LedgerFixture,
+            authorization: &MainnetTxSignAuthorization,
+        ) -> WalletSubmissionRecorder<'a> {
+            WalletSubmissionRecorder::new_authorized(
+                &fx.profile,
+                fx.name.clone(),
+                "stellar_pay_commit",
+                Some("stellar:mainnet".into()),
+                PolicyDecision::Allow,
+                vec![],
+                authorization,
+                fx.receipts.clone(),
+                fx.window.clone(),
+                Some(Arc::clone(&fx.writer)),
+                None,
+                "request",
+                NOW,
+            )
+        }
+
         fn refused(
             result: Result<AuthorizationConsumed, AuthorizedPathError>,
-        ) -> MainnetPrecondition {
+        ) -> CheckedPrecondition {
             match result {
                 Err(AuthorizedPathError::Refused(precondition)) => precondition,
                 other => panic!("expected a refusal, got {other:?}"),
@@ -9033,7 +9201,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn primary_success_observation_retains_pending_receipt() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9055,7 +9223,7 @@ mod tests {
                     .outcome(
                         &sub.intent,
                         &SubmissionOutcome::Success {
-                            ledger,
+                            ledger: Some(ledger),
                             created_at: None,
                         },
                     )
@@ -9098,7 +9266,7 @@ mod tests {
                     .outcome(
                         &sub.intent,
                         &SubmissionOutcome::Success {
-                            ledger: 9999,
+                            ledger: Some(9999),
                             created_at: None,
                         },
                     )
@@ -9114,7 +9282,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn unsupported_recorder_refuses_without_consuming_the_grant() {
             struct Unsupported;
@@ -9135,34 +9303,15 @@ mod tests {
                 .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap_err();
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
             assert_eq!(reservations(&fx), 0);
             assert!(fx.audit_kinds().is_empty());
         }
 
-        /// Holds the `test-hooks` toggle `flag` set while it lives.
-        #[cfg(feature = "test-hooks")]
-        struct Toggle(&'static std::sync::atomic::AtomicBool);
-
-        #[cfg(feature = "test-hooks")]
-        impl Toggle {
-            fn set(flag: &'static std::sync::atomic::AtomicBool) -> Self {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-                Self(flag)
-            }
-        }
-
-        #[cfg(feature = "test-hooks")]
-        impl Drop for Toggle {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_contract_submission_binds_before_projection() {
             use stellar_agent_core::profile::caip2::Caip2;
@@ -9224,7 +9373,7 @@ mod tests {
         /// written, the receipt is claimed and marked submitted, and the proof
         /// names the envelope, its content, and the authorization.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_is_consumed_with_the_submission() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9247,7 +9396,7 @@ mod tests {
             assert_eq!(*proof.envelope_hash(), envelope_hash);
             assert_eq!(
                 *proof.content_digest(),
-                crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
+                crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash)
             );
             assert_eq!(proof.authorization_id(), id);
             assert!(!fx.is_open(id), "the record is used");
@@ -9267,7 +9416,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_mainnet_consumption_carries_destinations() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9308,14 +9457,7 @@ mod tests {
                 let expired_at = NOW + 1_000_000_000;
                 fx.clock.set(expired_at);
                 fx.window
-                    .reconcile_due(
-                        &fx.profile,
-                        &client,
-                        None,
-                        Some(&fx.receipts),
-                        expired_at,
-                        1,
-                    )
+                    .reconcile_due(&fx.profile, &client, Some(&fx.receipts), expired_at, 1)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -9399,21 +9541,21 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Plain).await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_bound_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Bound).await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn contract_mismatch_in_pre_send_authorized_ends_attempt() {
             assert_contract_mismatch_ends_attempt(ContractPreSendEntry::Authorized).await;
@@ -9424,7 +9566,7 @@ mod tests {
         /// `Always` release row in the same commit. Once the pre-send hook
         /// was entered the stage-marked recorder leaves the end to the hook.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn sign_failure_records_not_sent_with_an_always_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9466,11 +9608,211 @@ mod tests {
             assert_eq!(before["state"], "sending");
         }
 
+        /// Passes an envelope no decoder reads to the authorized submission,
+        /// which signs and sends nothing. Returns the refusal's code and the
+        /// preconditions it logged.
+        async fn submit_undecodable(
+            context: &crate::MainnetWriteContext,
+            recorder: WalletSubmissionRecorder<'_>,
+            authorization: MainnetTxSignAuthorization,
+        ) -> (&'static str, Vec<String>) {
+            use crate::signing::test_doubles::{CountingSigner, refused_preconditions};
+            let server = wiremock::MockServer::start().await;
+            let signer = CountingSigner::new(fixtures::SIGNER_SEED);
+            let (capture, _subscriber) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
+            let request: crate::submission_flow::AuthorizedSubmissionRequest<'_, '_> =
+                crate::submission_flow::AuthorizedSubmissionRequest {
+                    context,
+                    client: &crate::StellarRpcClient::new(&server.uri()).unwrap(),
+                    oracle: None,
+                    consumer: crate::checked::CheckedConsumer::CliPay,
+                    timeout: std::time::Duration::from_secs(1),
+                    unsigned_xdr: "not an envelope",
+                    signer: &signer,
+                    signer_kind: crate::SubmissionSignerKind::Keyring,
+                    recorder: &crate::submission_flow::StageMarkedRecorder::new(recorder),
+                    reconcile_with: "tx status",
+                };
+            let failure =
+                crate::submission_flow::sign_and_submit_authorized(request, authorization, |_| {
+                    crate::checked::resolve::InvalidationStage::SignRefused
+                })
+                .await
+                .unwrap_err();
+            assert!(!failure.signed);
+            assert_eq!(signer.key_accesses(), 0);
+            assert!(server.received_requests().await.unwrap().is_empty());
+            (failure.error.code(), refused_preconditions(&capture))
+        }
+
+        /// The authorized submission refuses a recorder or a context with one
+        /// fact of another submission before it decodes the envelope, and
+        /// leaves the authorization open and its attempt sending. The honest
+        /// facts reach the decoder.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn one_foreign_fact_refuses_before_signing_and_cleanup() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let sub = submission();
+            // The last recorder names no authorization; its other facts fit.
+            for (linked, named) in [(true, true), (false, true), (true, false)] {
+                let fx = LedgerFixture::new("honest-facts", NOW);
+                let (attempt, authorization) = if linked {
+                    let (attempt, authorization) =
+                        fx.linked_attempt(sub.binding.clone(), &holds(&fx, 100), "order-1");
+                    (Some(attempt), authorization)
+                } else {
+                    (None, grant(&fx, &sub, &holds(&fx, 100), "order-1").1)
+                };
+                let id = authorization.id();
+                let mut recorder = authorized_recorder(&fx, &authorization);
+                if !named {
+                    recorder.authorization = None;
+                }
+                assert_eq!(
+                    submit_undecodable(&fx.context(), recorder, authorization).await,
+                    ("protocol.xdr_codec_failed", vec![]),
+                    "linked: {linked}, named: {named}"
+                );
+                assert_eq!(fx.authorization_record(id)["state"], "invalidated");
+                if let Some(attempt) = attempt {
+                    assert_not_sent(&fx, attempt, id, "protocol.xdr_codec_failed");
+                }
+            }
+
+            for (fact, precondition) in [
+                ("id", "binding_mismatch"),
+                ("operation", "binding_mismatch"),
+                ("operation without an id", "binding_mismatch"),
+                ("attempt index", "binding_mismatch"),
+                ("no attempt", "binding_mismatch"),
+                ("unlinked authorization", "binding_mismatch"),
+                ("store", "store_mismatch"),
+                ("recorder profile name", "profile_mismatch"),
+                ("context profile name", "profile_mismatch"),
+                ("recorder protections", "profile_mismatch"),
+                ("context protections", "profile_mismatch"),
+            ] {
+                // Each fixture installs a fresh keyring: the last one is live.
+                let other = LedgerFixture::new("foreign-fact-other", NOW);
+                let (other_attempt, other_authorization) =
+                    other.linked_attempt(sub.binding.clone(), &[], "order-other");
+                let fx = LedgerFixture::new("foreign-fact", NOW);
+                let (attempt, mut authorization) =
+                    fx.linked_attempt(sub.binding.clone(), &holds(&fx, 100), "order-1");
+                let id = authorization.id();
+                let mut testnet = fx.profile.clone();
+                testnet.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                let mut context = fx.context();
+                let mut recorder = authorized_recorder(&fx, &authorization);
+                match fact {
+                    "id" => recorder.authorization = Some(other_authorization.id()),
+                    "operation" => recorder.operation = Some(other_attempt),
+                    "operation without an id" => {
+                        recorder.authorization = None;
+                        recorder.operation = Some(other_attempt);
+                    }
+                    "attempt index" => {
+                        recorder.operation.as_mut().unwrap().attempt_index += 1;
+                    }
+                    "no attempt" => recorder.operation = None,
+                    "unlinked authorization" => authorization.header.operation = None,
+                    "store" => recorder.window = other.window.clone(),
+                    "recorder profile name" => recorder.profile_name = other.name.clone(),
+                    "context profile name" => context = other.context(),
+                    "recorder protections" => recorder.profile = &testnet,
+                    // A mainnet context always carries mainnet protections, so
+                    // the claim profile and the recorder's move instead.
+                    "context protections" => {
+                        authorization.header.claim.profile = testnet.clone();
+                        recorder.profile = &testnet;
+                    }
+                    _ => panic!("unknown fact {fact}"),
+                }
+                assert_eq!(
+                    submit_undecodable(&context, recorder, authorization).await,
+                    (
+                        "network.protected_authorization_refused",
+                        vec![precondition.to_owned()]
+                    ),
+                    "{fact}"
+                );
+                assert_eq!(fx.authorization_record(id)["state"], "open", "{fact}");
+                assert_eq!(fx.operation_record(attempt)["state"], "sending", "{fact}");
+            }
+        }
+
+        /// An authorization passed with the recorder of another operation,
+        /// whose transaction is under way, neither ends that operation's
+        /// attempt nor frees its spend.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_foreign_recorder_keeps_its_exposed_attempt_and_spend() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let sub = submission();
+            // The signing entry, then the recorder's own hook.
+            for signs in [true, false] {
+                let fx_a = LedgerFixture::new("foreign-recorder-a", NOW);
+                let (_, authorization_a) =
+                    fx_a.linked_attempt(sub.binding.clone(), &holds(&fx_a, 100), "order-a");
+                let context_a = fx_a.context();
+                // The keyring of the last fixture is live: B's store is read below.
+                let fx_b = LedgerFixture::new("foreign-recorder-b", NOW);
+                let (attempt_b, authorization_b) =
+                    fx_b.linked_attempt(sub.binding.clone(), &holds(&fx_b, 100), "order-b");
+                let id_b = authorization_b.id();
+                let [first, second] =
+                    [(), ()].map(|()| authorized_recorder(&fx_b, &authorization_b));
+                first
+                    .pre_send_authorized(
+                        &sub.intent,
+                        MainnetSubmitGrant::Tx(authorization_b).into(),
+                    )
+                    .await
+                    .unwrap();
+                let exposed = fx_b.operation_record(attempt_b);
+                assert_eq!(exposed["state"], "sending");
+                assert!(!exposed["attempts"][0]["exposure"].is_null(), "{exposed}");
+
+                let code = if signs {
+                    submit_undecodable(&context_a, second, authorization_a)
+                        .await
+                        .0
+                } else {
+                    // A payment that does not fit the intent refuses after the grant.
+                    second
+                        .with_sac_payment(
+                            contract_submission(stellar_agent_core::profile::caip2::Caip2::Mainnet)
+                                .0,
+                        )
+                        .pre_send_authorized(
+                            &sub.intent,
+                            MainnetSubmitGrant::Tx(authorization_a).into(),
+                        )
+                        .await
+                        .unwrap_err()
+                        .code()
+                };
+
+                assert_eq!(fx_b.operation_record(attempt_b), exposed);
+                assert_eq!(reservations(&fx_b), 1);
+                assert!(fx_b.authorization_record(id_b)["native_release"].is_null());
+                assert_eq!(code, "network.protected_authorization_refused");
+            }
+        }
+
         /// The recorder ends a refused attempt as `NotSent` through the
         /// stage-marked wrapper and ends a transport failure after send as
         /// `SentOutcomeUnknown` through the outcome callback.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submission_recorder_drain_includes_unsent_cleanup() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9520,12 +9862,9 @@ mod tests {
             assert_eq!(unknown.attempts, attempt.attempt_index);
         }
 
-        /// The recorder's outcome ends the attempt, after the exposure the
-        /// consumption committed. The `NotSent` arm ends it as `NotSent` with
-        /// an `Always` release row. Every other arm ends it as
-        /// `SentOutcomeUnknown` with the transaction hash.
+        /// Consumption commits exposure even when the first send misses its deadline.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn outcome_maps_not_sent_and_every_other_arm() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9544,7 +9883,7 @@ mod tests {
                 (
                     "operation-outcome-success",
                     SubmissionOutcome::Success {
-                        ledger: 1005,
+                        ledger: Some(1005),
                         created_at: None,
                     },
                 ),
@@ -9559,6 +9898,7 @@ mod tests {
                     SubmissionOutcome::Rejected {
                         code: "submission.tx_rejected".to_owned(),
                         error: "rejected".to_owned(),
+                        sequence_unused: true,
                     },
                 ),
                 (
@@ -9594,17 +9934,23 @@ mod tests {
 
                 recorder.outcome(&sub.intent, &outcome).await;
 
+                let record = fx.operation_record(attempt);
+                assert_eq!(record["state"], "sent_outcome_unknown", "{label}: {record}");
+                assert_eq!(record["result"]["tx_hash"], tx_hash.as_str(), "{label}");
                 if let SubmissionOutcome::NotSent { code, .. } = &outcome {
-                    assert_not_sent(&fx, attempt, id, code);
-                } else {
-                    let record = fx.operation_record(attempt);
-                    assert_eq!(record["state"], "sent_outcome_unknown", "{label}: {record}");
-                    assert_eq!(record["result"]["tx_hash"], tx_hash.as_str(), "{label}");
                     assert!(
-                        fx.authorization_record(id).get("native_release").is_none(),
-                        "{label}: the spend stays counted"
+                        fx.receipts
+                            .get(&sub.intent.envelope_hash)
+                            .unwrap()
+                            .is_some()
                     );
+                    assert_eq!(record["result"]["error_code"], code.as_str());
+                    assert_mint_duplicate_sequence(&fx, &sub, &[], &tx_hash);
                 }
+                assert!(
+                    fx.authorization_record(id).get("native_release").is_none(),
+                    "{label}: the spend stays counted"
+                );
             }
         }
 
@@ -9613,7 +9959,7 @@ mod tests {
         /// the exposure with the attempt still `Sending`, and the outcome then
         /// records `SentOutcomeUnknown`.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn zero_entry_path_records_both_stages() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9643,7 +9989,7 @@ mod tests {
                 .outcome(
                     &sub.intent,
                     &SubmissionOutcome::Success {
-                        ledger: 1005,
+                        ledger: Some(1005),
                         created_at: None,
                     },
                 )
@@ -9656,7 +10002,7 @@ mod tests {
         /// An authorization minted without holds is consumed by a recorder
         /// that sizes no window entries, and nothing is reserved.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_entries_grant_still_consumes() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9681,7 +10027,7 @@ mod tests {
         /// authenticated legacy v21 snapshot carrying an already-minted Open
         /// grant is still refused at the window check before consumption.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_second_grant_after_a_lost_receipt_refuses_at_the_window_check() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9704,7 +10050,8 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
             let second = authorization.id();
             #[cfg(feature = "test-hooks")]
-            let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
+            let _settlement =
+                stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
             let error = wallet_refusal(
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization)),
@@ -9736,7 +10083,7 @@ mod tests {
         /// duplicate at the receipt stage, while current v22 mint refuses earlier.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_duplicate_at_the_consumption_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9755,8 +10102,9 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
             let second = authorization.id();
             let result = {
-                let _skip = Toggle::set(&SKIP_WINDOW_PRECHECK);
-                let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
+                let _skip = stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_WINDOW_PRECHECK);
+                let _settlement =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -9799,8 +10147,11 @@ mod tests {
                 fx.seed_legacy_v21_grant(sub.binding.clone(), &second_entries, None, None);
             let second = authorization.id();
             let result = {
-                let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
-                let _skip = skip_precheck.then(|| Toggle::set(&SKIP_WINDOW_PRECHECK));
+                let _settlement =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_SETTLEMENT_PRECHECK);
+                let _skip = skip_precheck.then(|| {
+                    stellar_agent_test_support::AtomicBoolGuard::set(&SKIP_WINDOW_PRECHECK)
+                });
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -9836,7 +10187,7 @@ mod tests {
         /// A recorder with no entries still checks the original reservation.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_recorder_preserves_a_lost_receipts_open_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9848,7 +10199,7 @@ mod tests {
         /// A duplicate refuses before a mismatched entries digest can close a row.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn duplicate_reservation_precedes_the_entries_comparison() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9860,7 +10211,7 @@ mod tests {
         /// A grant without holds still refuses bytes with an existing reservation.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn duplicate_reservation_refuses_an_authorization_without_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9872,7 +10223,7 @@ mod tests {
         /// Different bytes at the same unresolved pair refuse at mint even without
         /// holds or a receipt; a fresh distinct pair still consumes cleanly.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_empty_recorder_consumes_unheld_bytes_after_a_lost_receipt() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9929,7 +10280,9 @@ mod tests {
             let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &[], None, None);
             let second = authorization.id();
             let result = {
-                let _uncovered = uncovered_tip.then(|| Toggle::set(&UNCOVERED_AUTHORIZED_TIP));
+                let _uncovered = uncovered_tip.then(|| {
+                    stellar_agent_test_support::AtomicBoolGuard::set(&UNCOVERED_AUTHORIZED_TIP)
+                });
                 if tip_error {
                     fx.anchors.fail_next_writes(64);
                 }
@@ -9971,7 +10324,7 @@ mod tests {
         /// Retained audit ownership protects a consumed envelope without holds.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_a_new_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9983,7 +10336,7 @@ mod tests {
         /// An uncovered later tip cannot close the original stateless submission.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_an_uncovered_tip() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9995,7 +10348,7 @@ mod tests {
         /// A later tip read error cannot close the original stateless submission.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_duplicate_refuses_before_a_tip_error() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10007,7 +10360,7 @@ mod tests {
         /// An endpoint report with a lost receipt refuses resend and preserves
         /// the original pending audit row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn endpoint_outcomes_keep_stateless_consumption_open() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10019,6 +10372,7 @@ mod tests {
                     SubmissionOutcome::Rejected {
                         code: "transaction.failed".to_owned(),
                         error: "definitive refusal".to_owned(),
+                        sequence_unused: true,
                     },
                 ),
                 (
@@ -10030,7 +10384,7 @@ mod tests {
                 (
                     "succeeded",
                     SubmissionOutcome::Success {
-                        ledger: 512,
+                        ledger: Some(512),
                         created_at: Some(1_800_000_001),
                     },
                 ),
@@ -10092,7 +10446,7 @@ mod tests {
         /// A settlement read error removes only the receipt and preserves the
         /// open grant without appending a pending or closing row.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_settlement_lookup_error_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10126,7 +10480,7 @@ mod tests {
         /// appended past the writer's verified tip does not settle the owed
         /// pending row, so the precheck refuses the bytes as submitted.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_precheck_reads_through_the_held_guard() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10169,7 +10523,7 @@ mod tests {
         /// it: the precheck refuses the bytes as submitted, as it does without
         /// the planted row.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_quarantined_forged_quarantine_row_leaves_the_precheck_refusing() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10228,7 +10582,7 @@ mod tests {
         /// The row-writing step acquires the writer guard before looking up an
         /// owed row, so a lock refusal wins over that row's duplicate refusal.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_settlement_lookup_requires_the_writer_guard() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10282,7 +10636,7 @@ mod tests {
         /// Different bytes at the same unresolved pair refuse at mint even without
         /// holds or a receipt; a fresh distinct pair consumes after a stateless receipt loss.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn stateless_fresh_bytes_consume_after_a_lost_receipt() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10331,7 +10685,7 @@ mod tests {
         /// An uncovered tip for fresh bytes closes only that submission's row.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_uncovered_tip_closes_a_fresh_submissions_row() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10341,11 +10695,12 @@ mod tests {
             let sub = submission();
             let (id, authorization) = grant(&fx, &sub, &[], "approval-1");
             let result = {
-                let _uncovered = Toggle::set(&UNCOVERED_AUTHORIZED_TIP);
+                let _uncovered =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&UNCOVERED_AUTHORIZED_TIP);
                 fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
-            assert_eq!(refused(result), MainnetPrecondition::AuditNotAnchored);
+            assert_eq!(refused(result), CheckedPrecondition::AuditNotAnchored);
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
             assert_eq!(
@@ -10359,7 +10714,7 @@ mod tests {
         /// used.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_mark_submitted_releases_the_converted_holds() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10371,7 +10726,7 @@ mod tests {
             let (id, authorization) = grant(&fx, &sub, &holds, "approval-1");
 
             let result = {
-                let _fail = Toggle::set(&FAIL_MARK_SUBMITTED);
+                let _fail = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -10417,7 +10772,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn empty_recorder_failed_mark_releases_only_its_grant_holds() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10473,7 +10828,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn operation_consumption_writer_poison_returns_no_proof() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10527,7 +10882,7 @@ mod tests {
 
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_shared_observers_see_released_guards_and_committed_identity() {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10622,7 +10977,7 @@ mod tests {
         /// Nothing is released, and a second admission of 10 refuses.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_public_not_sent_report_after_the_receipt_mark_releases_nothing() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10668,7 +11023,7 @@ mod tests {
         /// byte, so its unwind releases the total debit of that attempt.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_mark_submitted_releases_the_total_debit() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10687,7 +11042,7 @@ mod tests {
             let (id, authorization) = grant(&fx, &sub, &holds, "approval-1");
 
             let result = {
-                let _fail = Toggle::set(&FAIL_MARK_SUBMITTED);
+                let _fail = stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_MARK_SUBMITTED);
                 fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
             };
@@ -10708,7 +11063,7 @@ mod tests {
         /// A consumed grant whose submission is reported unsent after
         /// `pre_send_authorized` returned keeps its total debit.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reported_non_send_keeps_the_authorized_total_debit() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10745,7 +11100,7 @@ mod tests {
         /// A receipt for the same source and sequence refuses the claim,
         /// before anything of this submission is written or consumed.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_duplicate_sequence_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10782,7 +11137,7 @@ mod tests {
         /// Without an audit writer the grant is refused before the receipt,
         /// the row, or the consumption.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_missing_audit_writer_refuses_before_anything_is_recorded() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10798,7 +11153,7 @@ mod tests {
                     fx.recorder(holds, None)
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditNotAnchored
+                CheckedPrecondition::AuditNotAnchored
             );
             assert!(fx.is_open(id));
             assert!(receipt(&fx, &sub.intent).is_none());
@@ -10810,7 +11165,7 @@ mod tests {
         /// consumption and closes the row; every hold stays with the open
         /// record.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_anchor_that_does_not_cover_the_row_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10846,7 +11201,7 @@ mod tests {
         /// capability. Once `pre_send` returns, a not-sent report keeps the
         /// total charged.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_unsent_capability_releases_the_total_only_before_the_send() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10910,7 +11265,7 @@ mod tests {
         /// refuses the send under `policy.total_epoch_stale`, and a retired
         /// or unreadable epoch keeps its own code through the same adapter.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reservation_epoch_refusal_keeps_its_code() {
             let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10968,7 +11323,7 @@ mod tests {
         /// total-budget denial, reserves nothing, and the rendered envelope
         /// keeps that code.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_total_overflow_refuses_as_budget_exhausted() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11020,7 +11375,7 @@ mod tests {
         /// does not parse, refuses before the consumption: no row exists, and
         /// the record stays open.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_pending_row_that_cannot_be_appended_refuses_before_the_consumption() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11057,7 +11412,7 @@ mod tests {
         /// itself still appends.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_pending_row_append_failure_takes_the_receipt_stage() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11070,7 +11425,8 @@ mod tests {
             let recorder = fx.recorder(holds, Some(Arc::clone(&fx.writer)));
 
             let error = {
-                let _fail = Toggle::set(&FAIL_PENDING_ROW_APPEND);
+                let _fail =
+                    stellar_agent_test_support::AtomicBoolGuard::set(&FAIL_PENDING_ROW_APPEND);
                 wallet_refusal(
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization)),
@@ -11095,7 +11451,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_branch_hashes_grant_entries() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11104,28 +11460,14 @@ mod tests {
             let fx = LedgerFixture::new("consume-grant-entries", NOW);
             let sub = submission();
             let (id, mut authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-            let recorder = WalletSubmissionRecorder::new_authorized(
-                &fx.profile,
-                fx.name.clone(),
-                "stellar_pay_commit",
-                Some("stellar:mainnet".into()),
-                PolicyDecision::Allow,
-                vec![],
-                &authorization,
-                fx.receipts.clone(),
-                fx.window.clone(),
-                Some(Arc::clone(&fx.writer)),
-                None,
-                "request",
-                NOW,
-            );
+            let recorder = authorized_recorder(&fx, &authorization);
             authorization.payload.entries = holds(&fx, 101);
             assert_eq!(
                 refused(
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::EntriesDigest
+                CheckedPrecondition::EntriesDigest
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11135,7 +11477,7 @@ mod tests {
         /// A recorder built from an authorization writes the policy
         /// provenance it carries into the pending row its consume appends.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_pending_row_carries_the_provenance() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11144,22 +11486,8 @@ mod tests {
             let fx = LedgerFixture::new("authorized-provenance", NOW);
             let sub = submission();
             let (_, authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-            let recorder = WalletSubmissionRecorder::new_authorized(
-                &fx.profile,
-                fx.name.clone(),
-                "stellar_pay_commit",
-                Some("stellar:mainnet".into()),
-                PolicyDecision::Allow,
-                vec![],
-                &authorization,
-                fx.receipts.clone(),
-                fx.window.clone(),
-                Some(Arc::clone(&fx.writer)),
-                None,
-                "request",
-                NOW,
-            )
-            .with_provenance(test_provenance());
+            let recorder =
+                authorized_recorder(&fx, &authorization).with_provenance(test_provenance());
             recorder
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
@@ -11175,7 +11503,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_recorder_retains_minted_exposure() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11185,21 +11513,7 @@ mod tests {
                 let fx = LedgerFixture::new("authorized-settle", NOW);
                 let sub = submission();
                 let (_, authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
-                let recorder = WalletSubmissionRecorder::new_authorized(
-                    &fx.profile,
-                    fx.name.clone(),
-                    "stellar_pay_commit",
-                    Some("stellar:mainnet".into()),
-                    PolicyDecision::Allow,
-                    vec![],
-                    &authorization,
-                    fx.receipts.clone(),
-                    fx.window.clone(),
-                    Some(Arc::clone(&fx.writer)),
-                    None,
-                    "request",
-                    NOW,
-                );
+                let recorder = authorized_recorder(&fx, &authorization);
                 assert!(!recorder.window_entries.is_empty());
                 assert_eq!(recorder.window_entries, authorization.entries());
                 recorder
@@ -11207,13 +11521,14 @@ mod tests {
                     .unwrap();
                 let outcome = if success {
                     SubmissionOutcome::Success {
-                        ledger: 100,
+                        ledger: Some(100),
                         created_at: Some(i64::try_from(NOW / 1000).unwrap()),
                     }
                 } else {
                     SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     }
                 };
                 recorder.outcome(&sub.intent, &outcome).await;
@@ -11227,7 +11542,7 @@ mod tests {
         /// A reported refusal retains converted exposure, leaves the authorization
         /// used and the audit row pending, and tombstones the consumed approval.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_reported_rejection_retains_the_converted_rows() {
             use stellar_agent_core::approval::{
@@ -11281,6 +11596,7 @@ mod tests {
                     &SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     },
                 )
                 .await;
@@ -11319,7 +11635,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn used_authorization_is_not_consumed_twice() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11333,11 +11649,11 @@ mod tests {
                 let id = authorization.id();
                 let tx_hash = decode_intent_hash(&sub.intent.tx_hash).unwrap();
                 let expect = authorization.consume_expect(&RecomputedFacts {
-                    content_digest: crate::mainnet::digest::content_digest(
+                    content_digest: crate::checked::digest::content_digest(
                         AuthorizationDomain::Transaction,
                         &tx_hash,
                     ),
-                    entries_digest: crate::mainnet::digest::entries_digest(authorization.entries()),
+                    entries_digest: crate::checked::digest::entries_digest(authorization.entries()),
                     audit: covered_audit_facts(tip_facts(&fx.writer)).unwrap(),
                 });
                 let mut binding = SubmissionBinding {
@@ -11355,21 +11671,7 @@ mod tests {
                     submission_ledger: sub.intent.submission_ledger,
                     submission_anchor: None,
                 };
-                let recorder = WalletSubmissionRecorder::new_authorized(
-                    &fx.profile,
-                    fx.name.clone(),
-                    "stellar_pay_commit",
-                    Some("stellar:mainnet".into()),
-                    PolicyDecision::Allow,
-                    vec![],
-                    &authorization,
-                    fx.receipts.clone(),
-                    fx.window.clone(),
-                    Some(Arc::clone(&fx.writer)),
-                    None,
-                    "request",
-                    NOW,
-                );
+                let recorder = authorized_recorder(&fx, &authorization);
                 recorder
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
@@ -11400,7 +11702,7 @@ mod tests {
                         &ConsumptionBinding::Transaction(binding)
                     ),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::NotOpen
+                        precondition: CheckedPrecondition::NotOpen
                     })
                 ));
                 assert_eq!(
@@ -11413,7 +11715,7 @@ mod tests {
 
         /// The audit facts of a writer over another log are refused.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn audit_facts_of_another_log_are_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11430,7 +11732,7 @@ mod tests {
                     fx.recorder(holds, Some(other))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditLogPath
+                CheckedPrecondition::AuditLogPath
             );
             assert!(fx.is_open(id));
             assert_eq!(reservations(&fx), 0);
@@ -11439,7 +11741,7 @@ mod tests {
         /// An authorization whose audit proof names another segment of the
         /// log than the recorder's writer is refused.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn audit_facts_of_another_segment_are_refused() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11459,13 +11761,13 @@ mod tests {
                     fx.recorder(holds, Some(Arc::clone(&fx.writer)))
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 ),
-                MainnetPrecondition::AuditSegment
+                CheckedPrecondition::AuditSegment
             );
             assert!(fx.is_open(id));
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn exposed_outcome_and_refusal_end_operation_as_sent_outcome_unknown() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11514,7 +11816,7 @@ mod tests {
                 recorder
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
-                recorder.retain_exposed_refusal(&sub.intent);
+                recorder.retain_exposed_refusal(&sub.intent, None);
                 assert_eq!(
                     fx.operation_record(attempt)["state"],
                     "sent_outcome_unknown"
@@ -11607,32 +11909,51 @@ mod tests {
                     fx.operation_record(attempt)["state"],
                     "sent_outcome_unknown"
                 );
-                // Cross-process repair recognizes operation exposure when no
-                // reservation or signed intent holds the envelope.
+                // Cross-process repair of an unmarked receipt recognizes operation
+                // exposure when no reservation or signed intent holds the envelope.
                 assert!(
                     !fx.window
                         .holds_reservation(&fx.profile, &sub.intent.envelope_hash)
                         .unwrap()
                 );
                 assert!(
-                    !fresh_receipts
+                    fresh_receipts
                         .get(&sub.intent.envelope_hash)
                         .unwrap()
                         .unwrap()
                         .submitted
                 );
+                let unmarked_receipts =
+                    ReceiptStore::open_at(&fx.dir.path().join("r3"), &fx.name).unwrap();
+                unmarked_receipts
+                    .begin_submission_with_approval(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                        &sub.intent.envelope_hash,
+                        &sub.intent.tx_hash,
+                        &sub.intent.source,
+                        sub.intent.sequence,
+                        sub.intent.max_time,
+                        sub.intent.submission_ledger,
+                        Some(&nonce),
+                    )
+                    .unwrap();
+                // An operator's clear leaves the exposure to be recorded.
+                unmarked_receipts
+                    .clear_by_operator(&sub.intent.envelope_hash)
+                    .unwrap();
                 repair_approval_consumption(
-                    &fresh_receipts,
+                    &unmarked_receipts,
                     &sub.intent.envelope_hash,
                     &approvals_dir,
                     &fx.name,
                     Some((&fx.window, &fx.profile)),
                 )
                 .unwrap();
-                let receipt = fresh_receipts
+                let receipt = unmarked_receipts
                     .get(&sub.intent.envelope_hash)
                     .unwrap()
                     .unwrap();
+                assert_eq!(receipt.status, ReceiptStatus::ClearedByOperator);
                 assert!(receipt.submitted);
                 assert!(receipt.approval_consumed);
                 let inbox = stellar_agent_core::approval::PendingApprovalStore::open(approval_path)
@@ -11694,7 +12015,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn unexposed_operation_attempt_repair_leaves_receipt_abandonable() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11714,7 +12035,7 @@ mod tests {
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
                 if end_not_sent {
-                    first.end_unsent_attempt("network.rpc_timeout");
+                    seed_legacy_not_sent(&fx, attempt, &first, &sub.intent);
                     assert_eq!(fx.operation_record(attempt)["state"], "not_sent", "{label}");
                 } else {
                     assert_eq!(fx.operation_record(attempt)["state"], "sending", "{label}");
@@ -11776,32 +12097,27 @@ mod tests {
             }
         }
 
-        async fn interrupt_not_sent_before_receipt_removal(
+        fn seed_legacy_not_sent(
             fx: &LedgerFixture,
+            attempt: OperationAttempt,
             recorder: &WalletSubmissionRecorder<'_>,
             intent: &SubmissionIntent,
         ) {
-            let held_lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(fx.receipts.lock_file_path().unwrap())
+            let mut guard = fx.writer.lock().unwrap();
+            OperationRecorder::new(&fx.window, &fx.profile, &mut *guard, "request")
+                .seed_legacy_not_sent(attempt.operation_id, attempt.attempt_index)
                 .unwrap();
-            held_lock.try_lock().unwrap();
-            recorder
-                .outcome(
-                    intent,
-                    &SubmissionOutcome::NotSent {
-                        code: "network.rpc_timeout".to_owned(),
-                        error: "send-by deadline passed before sendTransaction".to_owned(),
-                    },
-                )
-                .await;
-            drop(held_lock);
+            drop(guard);
+            recorder.close_unsent_records(
+                intent,
+                UnwoundAfter::Reservation,
+                "network.rpc_timeout",
+                None,
+            );
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_not_sent_attempt_repair_leaves_approval_unconsumed_and_abandonable() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11833,7 +12149,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            interrupt_not_sent_before_receipt_removal(&fx, &recorder, &sub.intent).await;
+            seed_legacy_not_sent(&fx, attempt, &recorder, &sub.intent);
 
             assert_eq!(fx.operation_record(attempt)["state"], "not_sent");
             assert_eq!(
@@ -12021,18 +12337,9 @@ mod tests {
                 )
                 .unwrap();
                 if sibling_not_sent {
-                    ops.transition(
+                    ops.seed_legacy_not_sent(
                         sibling_attempt.operation_id,
-                        Some(sibling_attempt.attempt_index),
-                        OperationState::NotSent,
-                        &crate::policy_state::TransitionEvidence {
-                            result: Some(crate::policy_state::OperationResult {
-                                error_code: Some("network.rpc_timeout".to_owned()),
-                                ..crate::policy_state::OperationResult::default()
-                            }),
-                            send_never_started: true,
-                            ..crate::policy_state::TransitionEvidence::default()
-                        },
+                        sibling_attempt.attempt_index,
                     )
                     .unwrap();
                 } else {
@@ -12054,7 +12361,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_ambiguous_sending_outcome() {
             let setup = SubmittedRepairFixture::new(
@@ -12100,7 +12407,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_mixed_not_sent_and_sending_outcomes() {
             let setup = SubmittedRepairFixture::new(
@@ -12117,7 +12424,7 @@ mod tests {
                 .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(first_auth).into())
                 .await
                 .unwrap();
-            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &sub.intent).await;
+            seed_legacy_not_sent(&setup.fx, first_attempt, &recorder, &sub.intent);
             assert_mint_duplicate_sequence(&setup.fx, &sub, &[], &sub.intent.tx_hash);
 
             // Load an authenticated legacy v21 snapshot carrying a second open grant
@@ -12208,7 +12515,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_bound_signed_intent_over_not_sent() {
             use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -12342,7 +12649,7 @@ mod tests {
                 .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
                 .await
                 .unwrap();
-            interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &intent).await;
+            seed_legacy_not_sent(&setup.fx, attempt, &recorder, &intent);
             assert_eq!(
                 setup.fx.operation_record(attempt)["attempts"][0]["outcome"],
                 "not_sent"
@@ -12396,7 +12703,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_leaves_not_sent_sibling_unacknowledged_and_abandonable() {
             let setup = SubmittedRepairFixture::new("sibling-not-sent", b"sibling-holder-envelope");
@@ -12439,7 +12746,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_acknowledges_sent_sibling_and_retains_it() {
             let setup = SubmittedRepairFixture::new("sibling-sent", b"sibling-holder-envelope");
@@ -12482,7 +12789,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_when_window_file_is_absent() {
             let setup = SubmittedRepairFixture::new(
@@ -12526,7 +12833,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn submitted_repair_retains_when_window_has_no_matching_operation() {
             let setup = SubmittedRepairFixture::new(
@@ -12560,9 +12867,9 @@ mod tests {
         /// checked release evidence blocks a distinct operation at the same
         /// pair through both pre-sign mint and atomic recorder claim routes.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+        async fn checked_pair_gate_covers_every_unresolved_receipt() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let sub_a = submission();
@@ -12648,9 +12955,9 @@ mod tests {
         /// independent operation while preserving exact-envelope replay refusal
         /// and keeping A's outcome unresolved on sequence-only release.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+        async fn checked_pair_gate_preserves_replay_and_distinct_pairs() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("pair-replay-and-distinct", NOW);
@@ -12757,9 +13064,9 @@ mod tests {
         /// checks for corrupt receipts and held window locks live in
         /// `stellar_agent_mcp::tools::canonical_commit_tests::mcp_unresolved_pair_refuses_before_signing`.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
-        async fn mainnet_pair_gate_storage_refusal_precedes_signature() {
+        async fn checked_pair_gate_storage_refusal_precedes_signature() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
             let fx = LedgerFixture::new("storage-fault-pair-gate", NOW);

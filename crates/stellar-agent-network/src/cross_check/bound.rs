@@ -1,37 +1,23 @@
-//! The envelope-bound witness producers.
+//! The witness producers that take the transaction the decision is for.
 //!
-//! The unbound producers compare the observations a decision read with the
-//! oracle; they do not know which transaction the decision is for. The bound
-//! producers take that transaction too, and before any requirement decision
-//! they check that it is the transaction the observations describe:
-//!
-//! - classic: the envelope's source is the input's source (or the pool's
-//!   funder), its sequence is the observed sequence plus one, and its
-//!   operations are the ones the input kind builds, naming the observed
-//!   accounts and assets; a payment's memo observation is `NotRead` exactly
-//!   when the envelope carries a memo or pays a muxed destination; and the
-//!   value of a payment or an account creation is a
-//!   [`CrossCheckValue::Amount`] equal to the payment's asset and amount, or
-//!   to the starting balance in native stroops;
-//! - Soroban: the primary simulation authorizes exactly the payer, for
-//!   exactly the expected root invocation, and the envelope invokes that
-//!   root's contract function.
-//!
-//! A mismatch refuses with `network.witness_unavailable` before any oracle
-//! request, whatever the requirement rule would decide. A passed witness
-//! carries the subject: the network transaction hash of a classic envelope,
-//! which signatures do not change, or the Soroban intent digest of a payment.
+//! The unbound producers compare observations and cannot tell which transaction
+//! those belong to. A bound producer first checks that the transaction matches
+//! the observations, whatever the requirement rule would decide. Its witness
+//! carries that transaction as [`super::CrossCheckWitness::subject`], so it
+//! cannot authorize another one.
 
+use stellar_agent_core::approval::IntentPayload;
+use stellar_agent_core::asset_id::CanonicalAsset;
 use stellar_agent_core::cross_check::{
     CrossCheckRequirement, CrossCheckValue, ThresholdSet, cross_check_requirement_for_requirements,
 };
+use stellar_agent_core::envelope_decode::strict_asset_code;
 use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_xdr::{
-    AccountId, Asset as XdrAsset, ChangeTrustAsset, ClaimableBalanceId, HostFunction, Memo,
-    MuxedAccount, Operation, OperationBody, PublicKey, ReadXdr as _, ScAddress,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, Transaction,
-    TransactionEnvelope, Uint256,
+    AccountId, Asset as XdrAsset, ClaimableBalanceId, HostFunction, Memo, MuxedAccount, Operation,
+    OperationBody, PublicKey, ReadXdr as _, ScAddress, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, Transaction, TransactionEnvelope, Uint256,
 };
 
 use super::{
@@ -39,6 +25,7 @@ use super::{
     WITNESS_ATTEMPT_BUDGET, WITNESS_RETRY_BACKOFF, WitnessTiming, classic_witness, soroban,
     warn_skipped,
 };
+use crate::checked::canonical::exact_trustline;
 use crate::context::NetworkContext;
 
 fn mismatch(part: &'static str) -> WalletError {
@@ -70,43 +57,28 @@ fn muxed_of(account: &MuxedAccount) -> String {
     }
 }
 
-/// Whether `op` carries no source of its own or carries `source`.
 fn op_source_is(op: &Operation, source: &str) -> bool {
     op.source_account
         .as_ref()
         .is_none_or(|account| muxed_of(account) == source)
 }
 
-fn code_text(code: &[u8]) -> String {
-    String::from_utf8_lossy(code)
-        .trim_end_matches('\0')
-        .to_owned()
-}
-
-/// The canonical identity of a classic XDR asset; `None` for native.
-fn canonical_asset(
-    asset: &XdrAsset,
-) -> Result<Option<stellar_agent_core::asset_id::CanonicalAsset>, WalletError> {
+/// The canonical identity of a classic XDR asset; `None` for native. An asset
+/// code that [`strict_asset_code`] refuses is an operation mismatch.
+fn canonical_asset(asset: &XdrAsset) -> Result<Option<CanonicalAsset>, WalletError> {
     let (code, issuer) = match asset {
         XdrAsset::Native => return Ok(None),
-        XdrAsset::CreditAlphanum4(a) => (code_text(&a.asset_code.0), account_of(&a.issuer)),
-        XdrAsset::CreditAlphanum12(a) => (code_text(&a.asset_code.0), account_of(&a.issuer)),
+        XdrAsset::CreditAlphanum4(a) => (strict_asset_code(&a.asset_code.0), account_of(&a.issuer)),
+        XdrAsset::CreditAlphanum12(a) => {
+            (strict_asset_code(&a.asset_code.0), account_of(&a.issuer))
+        }
     };
-    stellar_agent_core::asset_id::CanonicalAsset::classic(&code, &issuer)
+    let code = code.map_err(|_| mismatch("operation"))?;
+    CanonicalAsset::classic(&code, &issuer)
         .map(Some)
         .map_err(|_| mismatch("operation"))
 }
 
-/// The issuer a `ChangeTrust` line names; `None` for a native or pool line.
-fn change_trust_issuer(line: &ChangeTrustAsset) -> Option<String> {
-    match line {
-        ChangeTrustAsset::CreditAlphanum4(a) => Some(account_of(&a.issuer)),
-        ChangeTrustAsset::CreditAlphanum12(a) => Some(account_of(&a.issuer)),
-        ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => None,
-    }
-}
-
-/// Checks the envelope's operations against the input kind.
 fn check_operations(
     inputs: &ClassicInputs,
     ops: &[Operation],
@@ -135,6 +107,18 @@ fn check_operations(
                 _ => Err(mismatch("operation")),
             }
         }
+        ClassicInputs::ContractPay(v) => {
+            let payment = &v.payment.payment;
+            let asset = crate::operation_entry::builder_asset(payment.context().asset());
+            let line = crate::payment::payer_line(&asset, source)
+                .map(crate::Asset::to_canonical)
+                .transpose()?;
+            ensure(
+                v.trustline.as_ref().map(|t| &t.asset) == line.as_ref()
+                    && v.trustline.as_ref().is_none_or(|t| t.account_id == source),
+                "operation",
+            )
+        }
         ClassicInputs::CreateAccount(_) => {
             let [op] = ops else {
                 return Err(mismatch("operation"));
@@ -153,8 +137,14 @@ fn check_operations(
             };
             ensure(
                 op_source_is(op, source)
-                    && change_trust_issuer(&change.line).as_deref()
-                        == Some(v.issuer.account_id.as_str()),
+                    && matches!(
+                        exact_trustline(change),
+                        Some(IntentPayload::Trustline { code, issuer, .. })
+                            if issuer == v.issuer.account_id
+                                && CanonicalAsset::classic(&code, &issuer)
+                                    .is_ok_and(|asset| asset == v.trustline.asset)
+                    )
+                    && v.trustline.account_id == source,
                 "operation",
             )
         }
@@ -168,6 +158,20 @@ fn check_operations(
             let ClaimableBalanceId::ClaimableBalanceIdTypeV0(id) = &claim.balance_id;
             ensure(
                 op_source_is(op, source) && v.balance.as_ref().is_none_or(|b| b.balance_id == id.0),
+                "operation",
+            )?;
+            // A claim of XLM, of an asset the source issues, or without a
+            // record observes no line. A line that is there must be the
+            // source's line for the asset of the record.
+            let Some(trustline) = &v.trustline else {
+                return Ok(());
+            };
+            let asset = match v.balance.as_ref().and_then(|b| b.entry.as_ref()) {
+                Some(record) => canonical_asset(&record.asset)?,
+                None => None,
+            };
+            ensure(
+                trustline.account_id == source && asset.as_ref() == Some(&trustline.asset),
                 "operation",
             )
         }
@@ -199,8 +203,6 @@ fn check_operations(
     }
 }
 
-/// Decodes the unsigned classic envelope once; the subject, memo, and value
-/// checks read the decoded value.
 fn decode_classic_envelope(envelope_b64: &str) -> Result<TransactionEnvelope, WalletError> {
     TransactionEnvelope::from_xdr_base64(
         envelope_b64,
@@ -209,7 +211,6 @@ fn decode_classic_envelope(envelope_b64: &str) -> Result<TransactionEnvelope, Wa
     .map_err(|_| mismatch("envelope"))
 }
 
-/// The transaction of a classic `Tx` envelope; any other envelope refuses.
 fn classic_transaction(envelope: &TransactionEnvelope) -> Result<&Transaction, WalletError> {
     match envelope {
         TransactionEnvelope::Tx(v1) => Ok(&v1.tx),
@@ -217,27 +218,24 @@ fn classic_transaction(envelope: &TransactionEnvelope) -> Result<&Transaction, W
     }
 }
 
-/// Checks the envelope against the inputs, including a payment's memo
-/// observation, and returns its network transaction hash.
+/// Checks the envelope against the inputs and returns its network transaction
+/// hash.
 fn classic_subject(
     inputs: &ClassicInputs,
     envelope: &TransactionEnvelope,
     network_passphrase: &str,
 ) -> Result<[u8; 32], WalletError> {
     let tx = classic_transaction(envelope)?;
-    let source = match inputs {
-        ClassicInputs::Pay(v) => &v.source,
-        ClassicInputs::CreateAccount(v) => &v.source,
-        ClassicInputs::Trustline(v) => &v.source,
-        ClassicInputs::Claim(v) => &v.source,
-        ClassicInputs::PoolInit(v) => &v.funder,
-    };
+    let source = inputs.source();
     ensure(muxed_of(&tx.source_account) == source.account_id, "source")?;
     ensure(
         source.sequence.checked_add(1) == Some(tx.seq_num.0),
         "sequence",
     )?;
     check_operations(inputs, &tx.operations, &source.account_id)?;
+    if let ClassicInputs::ContractPay(v) = inputs {
+        ensure(tx == v.payment.payment.transaction(), "envelope")?;
+    }
     if let ClassicInputs::Pay(payment) = inputs {
         let muxed_destination = tx.operations.iter().any(|op| {
             matches!(
@@ -255,9 +253,9 @@ fn classic_subject(
     stellar_agent_core::hex::decode_hex32(&hash).map_err(|_| mismatch("envelope"))
 }
 
-/// Compares the threshold value with the envelope's economic value: a
-/// payment's or an account creation's value must be a
-/// [`CrossCheckValue::Amount`] of the operation's asset and amount.
+/// Checks that a threshold value is the envelope's own amount, so a caller
+/// cannot stay below the threshold by naming a smaller one. A trustline, a
+/// claim, and a pool initialization have no such amount and accept any value.
 fn check_classic_value(
     inputs: &ClassicInputs,
     value: CrossCheckValue<'_>,
@@ -266,14 +264,19 @@ fn check_classic_value(
     let tx = classic_transaction(envelope)?;
     let expected = match (inputs, tx.operations.first().map(|op| &op.body)) {
         (ClassicInputs::Pay(_), Some(OperationBody::Payment(op))) => Some((
-            canonical_asset(&op.asset)?
-                .unwrap_or(stellar_agent_core::asset_id::CanonicalAsset::Native),
+            canonical_asset(&op.asset)?.unwrap_or(CanonicalAsset::Native),
             i128::from(op.amount),
         )),
-        (ClassicInputs::CreateAccount(_), Some(OperationBody::CreateAccount(op))) => Some((
-            stellar_agent_core::asset_id::CanonicalAsset::Native,
-            i128::from(op.starting_balance),
-        )),
+        (ClassicInputs::ContractPay(v), _) => {
+            let payment = &v.payment.payment;
+            Some((
+                payment.context().canonical_asset(),
+                i128::from(payment.amount_stroops()),
+            ))
+        }
+        (ClassicInputs::CreateAccount(_), Some(OperationBody::CreateAccount(op))) => {
+            Some((CanonicalAsset::Native, i128::from(op.starting_balance)))
+        }
         _ => None,
     };
     if let Some((expected_asset, expected_amount)) = expected {
@@ -286,24 +289,35 @@ fn check_classic_value(
     Ok(())
 }
 
-/// Applies the requirement rule under `thresholds` and compares the
-/// observations with the oracle, as [`super::obtain_classic_witness`] does,
-/// after checking that `unsigned_envelope_b64` is the transaction they
-/// describe and that `value` is its economic value. A passed witness carries
-/// the envelope's network transaction hash.
+/// Obtains a classic witness bound to the transaction in
+/// `unsigned_envelope_b64`, under `thresholds`.
 ///
-/// The envelope check covers the source, the sequence, the operations, a
-/// payment's memo observation, and the value: a payment or an account
-/// creation requires a [`CrossCheckValue::Amount`] equal to the payment's
-/// asset and amount, or to the starting balance in native stroops. The check
-/// runs first, so a mismatch refuses even where no comparison is required. A
-/// signed envelope of the same transaction yields the same hash.
+/// It first checks that the envelope is the transaction the inputs describe:
+///
+/// - its source is the observed source or funder, and its sequence is the
+///   observed sequence plus one;
+/// - its operations are those of the input kind and name the observed
+///   accounts, assets, and trustline. A contract payment is the exact
+///   transaction the inputs hold;
+/// - a classic payment's memo observation is `NotRead` exactly when the
+///   envelope carries a memo or pays a muxed destination;
+/// - `value` is a [`CrossCheckValue::Amount`] of the payment's asset and
+///   amount, or of the starting balance in stroops for an account creation.
+///   The other kinds accept any value.
+///
+/// A mismatch refuses before any oracle request, even where no comparison is
+/// required. A claim's trustline observation must be the source's line for the
+/// asset of the observed record; without a record it refuses.
+///
+/// A passed witness carries the network transaction hash. Signatures do not
+/// change that hash, so a signed envelope gives the same subject.
 ///
 /// # Errors
 ///
 /// `network.witness_unavailable` naming the part that does not match
 /// (`envelope`, `source`, `sequence`, `operation`, `memo`, or `value`), and
-/// every refusal of [`super::obtain_classic_witness`].
+/// the refusals of [`super::obtain_classic_witness`], except that an oracle
+/// that serves mainnet is accepted for a mainnet profile.
 pub async fn obtain_classic_witness_bound(
     profile: &Profile,
     context: &NetworkContext,
@@ -329,7 +343,6 @@ pub async fn obtain_classic_witness_bound(
     .await
 }
 
-/// [`obtain_classic_witness_bound`] under the given timing.
 #[allow(
     clippy::too_many_arguments,
     reason = "the bound producer's inputs and the attempt timing"
@@ -358,8 +371,18 @@ async fn obtain_classic_witness_bound_with_timing(
         timing,
     )
     .await?;
-    if let (CrossCheckOutcome::Passed(witness), ClassicInputs::Claim(claim)) =
-        (&mut outcome, &inputs)
+    let CrossCheckOutcome::Passed(witness) = &mut outcome else {
+        return Ok(outcome);
+    };
+    // No balance limit judges a pool's funder, so its witness keeps no source.
+    if !matches!(inputs, ClassicInputs::PoolInit(_)) {
+        witness.source = Some(Box::new(super::WitnessedSource {
+            account: inputs.source().clone(),
+            trustline: inputs.trustline().cloned(),
+            ledger: witness.oracle_ledger,
+        }));
+    }
+    if let ClassicInputs::Claim(claim) = &inputs
         && let Some(balance) = &claim.balance
         && let Some(entry) = &balance.entry
     {
@@ -425,31 +448,47 @@ fn soroban_subject(
     ensure(invokes_root, "operation")?;
     let network_id: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(network_passphrase.as_bytes()).into();
-    crate::mainnet::digest::soroban_intent_digest(&network_id, bound.expected_root)
+    crate::checked::digest::soroban_intent_digest(&network_id, bound.expected_root)
 }
 
-/// Applies the requirement rule under `thresholds` and has the oracle
-/// simulate the payment, as [`SorobanCrossCheck`] does, after checking that
-/// the simulation authorizes exactly the payer for exactly `expected_root`.
-/// A passed witness carries the payment's Soroban intent digest.
+/// A bound Soroban witness outcome with the ledger the oracle reported.
+#[derive(Debug, Clone)]
+pub struct BoundSorobanOutcome {
+    /// The cross-check outcome for audit and operator views.
+    pub outcome: CrossCheckOutcome,
+    /// The oracle's ledger when the outcome passed, or when a protected profile
+    /// below its threshold read the oracle's latest ledger. Otherwise `None`.
+    pub oracle_ledger: Option<u32>,
+}
+
+/// Obtains a witness for one Soroban payment under `thresholds`, bound to the
+/// payment's Soroban intent digest.
 ///
-/// The check runs first, so a mismatch refuses even where no comparison is
-/// required.
+/// It first checks that the primary's simulation authorizes only the payer, for
+/// exactly `expected_root`, and that the envelope calls that root's contract
+/// function. A mismatch refuses before any oracle request, even where no
+/// comparison is required.
+///
+/// `value` is not compared with the payment, unlike in
+/// [`obtain_classic_witness_bound`]. The caller derives it from the invocation it
+/// signs, and passes the thresholds that apply to the decision: a smaller value
+/// or a higher threshold can skip the comparison.
 ///
 /// On protected profiles (mainnet and protected testnet) the oracle bounds the
 /// ledger of every payment. A payment whose value requires the witness gets it
 /// from the oracle's simulation. A payment below its threshold gets it from the
 /// oracle's latest ledger: the oracle answers its strict actual-chain identity,
-/// then `getLatestLedger`, and its ledger must trail the primary's simulation
-/// ledger by at most two ledgers and lie before the signature expiration
+/// then `getLatestLedger`. Its ledger must not trail the primary's simulation
+/// ledger by more than two ledgers, and must lie before the signature expiration
 /// ledger. The outcome stays [`CrossCheckOutcome::NotRequired`]. A protected
 /// profile without `oracle_provider_url` refuses every payment. On standard
 /// testnet a payment below its threshold sends no oracle request.
 ///
 /// # Errors
 ///
-/// `network.witness_unavailable` naming the part that does not match, and
-/// every refusal of [`SorobanCrossCheck::prepare`] and
+/// `network.witness_unavailable` naming the part that does not match,
+/// `protocol.xdr_codec_failed` when the primary's simulation does not decode to
+/// one result, and every refusal of [`SorobanCrossCheck::prepare`] and
 /// [`SorobanCrossCheck::witness`]. On protected profiles below threshold:
 /// `network.witness_unavailable` with `OracleNotConfigured` when no oracle is
 /// configured, `simulation.divergence` with `LedgerSkew` or `Expiration` when
@@ -462,6 +501,24 @@ pub async fn obtain_soroban_witness_bound(
     bound: &BoundSorobanInputs<'_>,
     tool: &'static str,
 ) -> Result<CrossCheckOutcome, WalletError> {
+    obtain_soroban_witness_bound_with_ledger(profile, context, value, thresholds, bound, tool)
+        .await
+        .map(|result| result.outcome)
+}
+
+/// [`obtain_soroban_witness_bound`] that also returns the ledger the oracle
+/// reported.
+///
+/// # Errors
+/// Same as [`obtain_soroban_witness_bound`].
+pub async fn obtain_soroban_witness_bound_with_ledger(
+    profile: &Profile,
+    context: &NetworkContext,
+    value: CrossCheckValue<'_>,
+    thresholds: &ThresholdSet<'_>,
+    bound: &BoundSorobanInputs<'_>,
+    tool: &'static str,
+) -> Result<BoundSorobanOutcome, WalletError> {
     obtain_soroban_witness_bound_with_timing(
         profile,
         context,
@@ -477,7 +534,6 @@ pub async fn obtain_soroban_witness_bound(
     .await
 }
 
-/// [`obtain_soroban_witness_bound`] under the given timing.
 async fn obtain_soroban_witness_bound_with_timing(
     profile: &Profile,
     context: &NetworkContext,
@@ -486,7 +542,7 @@ async fn obtain_soroban_witness_bound_with_timing(
     bound: &BoundSorobanInputs<'_>,
     tool: &'static str,
     timing: WitnessTiming,
-) -> Result<CrossCheckOutcome, WalletError> {
+) -> Result<BoundSorobanOutcome, WalletError> {
     let subject = soroban_subject(bound, context.network_passphrase())?;
     let requirements = profile.protection_requirements();
     super::guard_mainnet_write_evidence(requirements)?;
@@ -499,15 +555,26 @@ async fn obtain_soroban_witness_bound_with_timing(
         false,
     )? {
         CrossCheckRequirement::NotRequired => {
-            if requirements.is_protected() {
+            let oracle_ledger = if requirements.is_protected() {
                 let oracle = super::required_oracle(profile, context, tool)?;
-                super::oracle_ledger_bound(&oracle, context, bound.inputs, timing, tool).await?;
-            }
-            return Ok(CrossCheckOutcome::NotRequired);
+                Some(
+                    super::oracle_ledger_bound(&oracle, context, bound.inputs, timing, tool)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            return Ok(BoundSorobanOutcome {
+                outcome: CrossCheckOutcome::NotRequired,
+                oracle_ledger,
+            });
         }
         CrossCheckRequirement::Skipped(reason) => {
             warn_skipped(tool, reason);
-            return Ok(CrossCheckOutcome::Skipped(reason));
+            return Ok(BoundSorobanOutcome {
+                outcome: CrossCheckOutcome::Skipped(reason),
+                oracle_ledger: None,
+            });
         }
         CrossCheckRequirement::Required => SorobanCrossCheck::Required {
             oracle: super::required_oracle(profile, context, tool)?,
@@ -515,13 +582,20 @@ async fn obtain_soroban_witness_bound_with_timing(
             tool,
         },
     };
-    prepared
+    let outcome = prepared
         .witness_with_subject(*bound.inputs, timing, Some(subject))
-        .await
+        .await?;
+    let oracle_ledger = outcome
+        .witness()
+        .map(super::CrossCheckWitness::oracle_ledger);
+    Ok(BoundSorobanOutcome {
+        outcome,
+        oracle_ledger,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -529,20 +603,20 @@ mod tests {
         reason = "test assertions"
     )]
 
-    use std::time::Duration;
-
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
     use stellar_agent_core::asset_id::CanonicalAsset;
+    use stellar_agent_core::cross_check::{CrossCheckSkip, CrossCheckThresholds};
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
     use stellar_agent_test_support::EchoIdResponder;
     use stellar_xdr::{
-        AccountEntry, AccountEntryExt, AlphaNum4, AssetCode4, BeginSponsoringFutureReservesOp,
-        ChangeTrustOp, ClaimClaimableBalanceOp, ContractId, CreateAccountOp, DecoratedSignature,
-        Hash, InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey,
-        LedgerKeyAccount, Limits, Memo, PaymentOp, Preconditions, ScSymbol, ScVal, SequenceNumber,
-        Signature, SignatureHint, SorobanAddressCredentials, SorobanAuthorizationEntry, Thresholds,
-        Transaction, TransactionExt, TransactionV1Envelope, VecM, WriteXdr,
+        AccountEntry, AccountEntryExt, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12,
+        BeginSponsoringFutureReservesOp, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
+        ContractId, CreateAccountOp, DecoratedSignature, Hash, InvokeContractArgs,
+        InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo,
+        PaymentOp, Preconditions, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
+        SorobanAddressCredentials, SorobanAuthorizationEntry, Thresholds, Transaction,
+        TransactionExt, TransactionV1Envelope, VecM, WriteXdr,
     };
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer};
@@ -550,8 +624,10 @@ mod tests {
     use super::super::inputs::{
         AccountObservation, ClaimWitnessInputs, ClaimableBalanceObservation,
         CreateAccountWitnessInputs, DestinationObservation, IssuerObservation, MemoObservation,
-        PayWitnessInputs, PoolInitWitnessInputs, TrustlineObservation, TrustlineWitnessInputs,
+        PayWitnessInputs, PoolInitWitnessInputs, SacPayWitnessInputs, TrustlineObservation,
+        TrustlineWitnessInputs,
     };
+    use super::super::timing_without_backoff;
     use super::*;
 
     fn address(n: u8) -> String {
@@ -614,6 +690,14 @@ mod tests {
         })
     }
 
+    /// The asset of [`usdc_xdr`] in the 12-byte form, which the network refuses.
+    fn wide_usdc() -> AlphaNum12 {
+        AlphaNum12 {
+            asset_code: AssetCode12(*b"USDC\0\0\0\0\0\0\0\0"),
+            issuer: account_id(9),
+        }
+    }
+
     fn create_account(destination: u8) -> Operation {
         create_account_with(destination, 10_000_000)
     }
@@ -626,11 +710,15 @@ mod tests {
     }
 
     fn change_trust(issuer: u8) -> Operation {
+        change_trust_on(ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(*b"USDC"),
+            issuer: account_id(issuer),
+        }))
+    }
+
+    fn change_trust_on(line: ChangeTrustAsset) -> Operation {
         op(OperationBody::ChangeTrust(ChangeTrustOp {
-            line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                asset_code: AssetCode4(*b"USDC"),
-                issuer: account_id(issuer),
-            }),
+            line,
             limit: i64::MAX,
         }))
     }
@@ -679,7 +767,7 @@ mod tests {
         }
     }
 
-    fn envelope_of(tx: &Transaction, signed: bool) -> String {
+    pub(crate) fn envelope_of(tx: &Transaction, signed: bool) -> String {
         let signatures: Vec<DecoratedSignature> = if signed {
             vec![DecoratedSignature {
                 hint: SignatureHint([1, 2, 3, 4]),
@@ -711,19 +799,25 @@ mod tests {
             source: source(7),
             destination: DestinationObservation::from_view(&address(8), None),
             memo: MemoObservation::Read(false),
-            trustline: trustline.then(|| TrustlineObservation {
-                account_id: address(7),
-                asset: usdc(),
-                state: None,
-            }),
+            trustline: trustline.then(|| line(address(7), usdc())),
         }
         .into()
+    }
+
+    /// The absent trustline of `account_id` for `asset`.
+    fn line(account_id: String, asset: CanonicalAsset) -> TrustlineObservation {
+        TrustlineObservation {
+            account_id,
+            asset,
+            state: None,
+        }
     }
 
     fn trustline_inputs() -> ClassicInputs {
         TrustlineWitnessInputs {
             source: source(7),
             issuer: IssuerObservation::from_view(&address(9), None),
+            trustline: line(address(7), usdc()),
         }
         .into()
     }
@@ -848,7 +942,38 @@ mod tests {
         let mut wrong_end: Vec<Operation> = sponsored_channel(7, 11).into_iter().collect();
         wrong_end.extend(sponsored_channel(7, 12));
         wrong_end[5].source_account = Some(muxed(7));
+        let with_line = |trustline| {
+            let ClassicInputs::Trustline(inputs) = trustline_inputs() else {
+                unreachable!()
+            };
+            TrustlineWitnessInputs {
+                trustline,
+                ..inputs
+            }
+            .into()
+        };
         let cases: Vec<(&str, ClassicInputs, Vec<Operation>)> = vec![
+            (
+                "trustline of another owner",
+                with_line(line(address(8), usdc())),
+                vec![change_trust(9)],
+            ),
+            (
+                "trustline of another code",
+                with_line(line(
+                    address(7),
+                    CanonicalAsset::classic("USD", &address(9)).unwrap(),
+                )),
+                vec![change_trust(9)],
+            ),
+            (
+                "trustline of another issuer",
+                with_line(line(
+                    address(7),
+                    CanonicalAsset::classic("USDC", &address(10)).unwrap(),
+                )),
+                vec![change_trust(9)],
+            ),
             (
                 "pay destination",
                 pay_inputs(false),
@@ -859,6 +984,11 @@ mod tests {
                 "pay native for an issued asset",
                 pay_inputs(true),
                 vec![payment(8, XdrAsset::Native)],
+            ),
+            (
+                "pay asset in the form of another width",
+                pay_inputs(true),
+                vec![payment(8, XdrAsset::CreditAlphanum12(wide_usdc()))],
             ),
             ("pay operation", pay_inputs(false), vec![create_account(8)]),
             (
@@ -876,6 +1006,13 @@ mod tests {
                 "trustline issuer",
                 trustline_inputs(),
                 vec![change_trust(10)],
+            ),
+            (
+                "trustline asset in the form of another width",
+                trustline_inputs(),
+                vec![change_trust_on(ChangeTrustAsset::CreditAlphanum12(
+                    wide_usdc(),
+                ))],
             ),
             ("trustline operation", trustline_inputs(), vec![claim(5)]),
             ("claim balance", claim_inputs(), vec![claim(6)]),
@@ -905,7 +1042,7 @@ mod tests {
         }
     }
 
-    fn testnet_profile(oracle: Option<&MockServer>) -> Profile {
+    pub(crate) fn testnet_profile(oracle: Option<&MockServer>) -> Profile {
         let builder = Profile::builder_testnet("signer", "witness", "nonce", "witness")
             .rpc_url("https://primary.example/rpc");
         match oracle {
@@ -913,13 +1050,6 @@ mod tests {
                 .oracle_provider_url(url::Url::parse(&format!("{}/oracle", server.uri())).unwrap())
                 .build(),
             None => builder.build(),
-        }
-    }
-
-    fn timing() -> WitnessTiming {
-        WitnessTiming {
-            attempt_budget: Duration::from_millis(300),
-            retry_backoff: Duration::from_millis(1),
         }
     }
 
@@ -950,7 +1080,7 @@ mod tests {
             &good,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -963,7 +1093,7 @@ mod tests {
             &bad,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap_err();
@@ -971,7 +1101,8 @@ mod tests {
         assert!(error.to_string().contains("sequence"), "{error}");
     }
 
-    async fn classic_oracle() -> MockServer {
+    /// An oracle on testnet that answers for the account `n` at `ledger`.
+    async fn account_oracle(n: u8, ledger: u32) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "getNetwork"})))
@@ -981,27 +1112,27 @@ mod tests {
             .mount(&server)
             .await;
         let key = LedgerKey::Account(LedgerKeyAccount {
-            account_id: account_id(7),
+            account_id: account_id(n),
         });
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "getLedgerEntries"})))
             .respond_with(EchoIdResponder::new(json!({
                 "entries": [{
                     "key": key.to_xdr_base64(Limits::none()).unwrap(),
-                    "xdr": LedgerEntryData::Account(account(7))
+                    "xdr": LedgerEntryData::Account(account(n))
                         .to_xdr_base64(Limits::none())
                         .unwrap(),
-                    "lastModifiedLedgerSeq": 100,
+                    "lastModifiedLedgerSeq": 97,
                 }],
-                "latestLedger": 100,
+                "latestLedger": ledger,
             })))
             .mount(&server)
             .await;
         server
     }
 
-    /// A passed bound witness carries the envelope's transaction hash; the
-    /// unbound producer's carries none.
+    /// A passed bound witness carries the envelope's transaction hash and the
+    /// compared source; the unbound producer's carries neither.
     ///
     /// The account creation funds exactly the effective native threshold, the
     /// profile value raised to the floor, so the comparison is required.
@@ -1011,7 +1142,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let server = classic_oracle().await;
+        let server = account_oracle(7, 100).await;
         let profile = testnet_profile(Some(&server));
         let context = NetworkContext::from_profile(&profile);
         let thresholds = ThresholdSet::from_profile(&profile);
@@ -1034,7 +1165,7 @@ mod tests {
             &envelope_of(&tx, false),
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1042,6 +1173,14 @@ mod tests {
             panic!("expected a passed witness, got {bound:?}");
         };
         assert_eq!(witness.subject(), Some(expected_hash(&tx)));
+        assert_eq!(
+            witness.source(),
+            Some(&super::super::WitnessedSource {
+                account: source(7),
+                trustline: None,
+                ledger: 100,
+            })
+        );
 
         let unbound = super::super::obtain_classic_witness_with_timing(
             &profile,
@@ -1049,7 +1188,7 @@ mod tests {
             value,
             inputs,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1057,6 +1196,368 @@ mod tests {
             panic!("expected a passed witness, got {unbound:?}");
         };
         assert_eq!(witness.subject(), None);
+        assert_eq!(witness.source(), None);
+
+        let trustline = obtain_classic_witness_bound_with_timing(
+            &profile,
+            &context,
+            CrossCheckValue::Unvalued,
+            trustline_inputs(),
+            &envelope_of(&transaction(7, 43, vec![change_trust(9)]), false),
+            &thresholds,
+            "test",
+            timing_without_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            trustline.witness().unwrap().source().unwrap().trustline,
+            Some(line(address(7), usdc())),
+            "a confirmed absence is kept"
+        );
+
+        let ClassicInputs::PoolInit(funder) = pool_inputs() else {
+            unreachable!()
+        };
+        let pool = obtain_classic_witness_bound_with_timing(
+            &profile,
+            &context,
+            CrossCheckValue::Unvalued,
+            PoolInitWitnessInputs {
+                absent_channels: vec![address(11)],
+                ..funder
+            }
+            .into(),
+            &envelope_of(&transaction(7, 43, sponsored_channel(7, 11).into()), false),
+            &thresholds,
+            "test",
+            timing_without_backoff(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pool.witness().unwrap().source(), None);
+    }
+
+    /// A contract payment of one stroop of `asset` from account 1 at sequence
+    /// 43, with a total of 500100 stroops under a cap of 1000000.
+    pub(crate) fn contract_payment(
+        asset: stellar_agent_core::approval::IntentAsset,
+    ) -> crate::sac_payment::PreparedSacPayment {
+        use stellar_agent_core::{approval, profile, sac_payment};
+        let chain = profile::caip2::Caip2::Testnet;
+        let context = sac_payment::SacPaymentContext::new(chain, asset).unwrap();
+        let mut transfer = approval::fixtures::sac_transfer(&context);
+        transfer.tx.seq_num = SequenceNumber(43);
+        let envelope = envelope_of(&transfer.tx, false);
+        let payment = sac_payment::verify_sac_payment(&envelope, &context).unwrap();
+        let requirements = profile::ProtectionRequirements::derive(chain, None).unwrap();
+        let cap = crate::contract_transfer_fee_cap(chain, None).unwrap();
+        let base = crate::operation_entry::contract_pay_base(
+            chain,
+            &address(1),
+            [0; 32],
+            approval::MemoFact::None,
+            cap,
+        )
+        .unwrap();
+        let intent = approval::ClassicIntent::new(base, payment.intent_payload(None)).unwrap();
+        crate::sac_payment::check_sac_payment(&envelope, &intent, requirements, None).unwrap()
+    }
+
+    /// The witness inputs of `payment` at the primary's ledger 100.
+    pub(crate) fn contract_inputs(
+        payment: &crate::sac_payment::PreparedSacPayment,
+        trustline: Option<TrustlineObservation>,
+    ) -> ClassicInputs {
+        SacPayWitnessInputs {
+            source: source(1),
+            trustline,
+            payment: payment.clone(),
+            primary_ledger: 100,
+        }
+        .into()
+    }
+
+    /// The bound subject of a contract payment is the hash of exactly the
+    /// checked transaction, from the observed payer at its next sequence, with
+    /// the one trustline the payer needs.
+    #[test]
+    fn a_contract_payment_binds_its_transaction_and_trustline() {
+        use stellar_agent_core::approval::IntentAsset;
+        let line = |account: u8, asset| {
+            Some(TrustlineObservation {
+                account_id: address(account),
+                asset,
+                state: None,
+            })
+        };
+        let issued = |issuer: u8| IntentAsset::Issued {
+            code: "USDC".to_owned(),
+            issuer: address(issuer),
+        };
+        for (asset, trustline, holds) in [
+            (IntentAsset::Native, None, true),
+            (IntentAsset::Native, line(1, usdc()), false),
+            (issued(9), line(1, usdc()), true),
+            (issued(9), line(6, usdc()), false),
+            (issued(9), None, false),
+            (issued(8), line(1, usdc()), false),
+            (issued(1), None, true),
+        ] {
+            let payment = contract_payment(asset);
+            let inputs = contract_inputs(&payment, trustline);
+            let subject = subject_of(&inputs, &payment.envelope_xdr, TESTNET_PASSPHRASE);
+            if holds {
+                assert_eq!(
+                    subject.unwrap(),
+                    expected_hash(payment.payment.transaction())
+                );
+            } else {
+                assert_eq!(part(subject), "operation");
+            }
+        }
+        let payment = contract_payment(IntentAsset::Native);
+        let inputs = contract_inputs(&payment, None);
+        for (change, expected) in [
+            ((|tx| tx.fee += 1) as fn(&mut Transaction), "envelope"),
+            (|tx| tx.seq_num.0 += 1, "sequence"),
+        ] {
+            let mut tx = payment.payment.transaction().clone();
+            change(&mut tx);
+            assert_eq!(
+                part(subject_of(
+                    &inputs,
+                    &envelope_of(&tx, false),
+                    TESTNET_PASSPHRASE
+                )),
+                expected
+            );
+        }
+    }
+
+    /// At the threshold a contract payment needs both the payer's entry and
+    /// the simulation of the second endpoint. The simulation must give the
+    /// approved footprint and restoration, the payment's own authorization and
+    /// a resource fee inside the cap less the bid. Both answers must be at most
+    /// two ledgers behind the primary. The resource limits may differ. The
+    /// second endpoint simulates the payment at its bid, without transaction
+    /// data or authorization. The witness names the older ledger, and its digest
+    /// follows the documented layout. Below the threshold no endpoint is asked.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_contract_payment_needs_the_entry_and_the_simulation() {
+        use super::super::soroban::tests::framed;
+        use stellar_agent_core::cross_check::{WitnessEntry, WitnessField as F};
+        use stellar_agent_test_support::rpc_requests;
+        use stellar_xdr::{
+            SorobanResourcesExtV0, SorobanTransactionData, SorobanTransactionDataExt,
+            TransactionExt,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let payment = contract_payment(stellar_agent_core::approval::IntentAsset::Native);
+        let tx = payment.payment.transaction();
+        let TransactionExt::V1(data) = &tx.ext else {
+            panic!("Soroban data")
+        };
+        let OperationBody::InvokeHostFunction(host) = &tx.operations[0].body else {
+            panic!("a contract call")
+        };
+        let recording = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                fee: 100,
+                operations: vec![op(OperationBody::InvokeHostFunction(
+                    InvokeHostFunctionOp {
+                        auth: VecM::default(),
+                        ..host.clone()
+                    },
+                ))]
+                .try_into()
+                .unwrap(),
+                ext: TransactionExt::V0,
+                ..tx.clone()
+            },
+            signatures: VecM::default(),
+        });
+        type Edit = fn(&mut SorobanTransactionData, &mut SorobanAuthorizationEntry, &mut u64);
+        /// A case name, the change to the second endpoint's simulation, the two
+        /// ledgers, the threshold and the refused field.
+        type Case = (&'static str, Edit, [u32; 2], u64, Option<F>);
+        let limit = u64::from(payment.cap_stroops - payment.fee.inclusion_bid_stroops);
+        assert_eq!(limit, 999_900);
+        let same: Edit = |_, _, _| {};
+        let cases: [Case; 13] = [
+            ("equal", same, [100, 100], 1, None),
+            ("an entry two ledgers behind", same, [98, 99], 1, None),
+            ("a simulation two ledgers behind", same, [99, 98], 1, None),
+            ("a lagging entry", same, [97, 100], 1, Some(F::LedgerSkew)),
+            (
+                "a lagging simulation",
+                same,
+                [100, 97],
+                1,
+                Some(F::LedgerSkew),
+            ),
+            (
+                "other resource limits",
+                |data, _, _| data.resources.instructions += 1,
+                [100, 100],
+                1,
+                None,
+            ),
+            (
+                "another footprint",
+                |data, _, _| {
+                    let payer = LedgerKey::Account(LedgerKeyAccount {
+                        account_id: account_id(1),
+                    });
+                    data.resources.footprint.read_only = vec![payer].try_into().unwrap();
+                },
+                [100, 100],
+                1,
+                Some(F::SimulationResult),
+            ),
+            (
+                "another restoration",
+                |data, _, _| {
+                    data.ext = SorobanTransactionDataExt::V1(SorobanResourcesExtV0 {
+                        archived_soroban_entries: vec![0].try_into().unwrap(),
+                    });
+                },
+                [100, 100],
+                1,
+                Some(F::SimulationResult),
+            ),
+            (
+                "another authorization",
+                |_, auth, _| *auth = auth_entry(1, 1),
+                [100, 100],
+                1,
+                Some(F::SimulationResult),
+            ),
+            (
+                "a fee at the limit",
+                |_, _, fee| *fee = 999_900,
+                [100, 100],
+                1,
+                None,
+            ),
+            (
+                "a fee above the limit",
+                |_, _, fee| *fee = 999_901,
+                [100, 100],
+                1,
+                Some(F::ResourceFee),
+            ),
+            ("above the threshold", same, [100, 100], 0, None),
+            ("below the threshold", same, [97, 97], 2, None),
+        ];
+        for (case, edit, [entry_ledger, simulation_ledger], threshold, expected) in cases {
+            let server = account_oracle(1, entry_ledger).await;
+            let (mut data, mut auth, mut fee) = (data.clone(), host.auth[0].clone(), 1_000);
+            edit(&mut data, &mut auth, &mut fee);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
+                    "minResourceFee": fee.to_string(),
+                    "results": [{
+                        "auth": [auth.to_xdr_base64(Limits::none()).unwrap()],
+                        "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                    }],
+                    "latestLedger": simulation_ledger,
+                })))
+                .mount(&server)
+                .await;
+            let profile = testnet_profile(Some(&server));
+            let mut thresholds = ThresholdSet::from_profile(&profile);
+            thresholds.native_stroops = threshold;
+            let outcome = obtain_classic_witness_bound_with_timing(
+                &profile,
+                &NetworkContext::from_profile(&profile),
+                CrossCheckValue::Amount {
+                    asset: &CanonicalAsset::Native,
+                    base_units: 1,
+                },
+                contract_inputs(&payment, None),
+                &payment.envelope_xdr,
+                &thresholds,
+                "test",
+                timing_without_backoff(),
+            )
+            .await;
+            let requests = rpc_requests(&server).await;
+            if threshold == 2 {
+                assert!(
+                    matches!(outcome, Ok(CrossCheckOutcome::NotRequired)),
+                    "{case}"
+                );
+                assert!(requests.is_empty(), "{case}: {requests:?}");
+                continue;
+            }
+            let [network, entries, simulated] = &requests[..] else {
+                panic!("{case}: {requests:?}");
+            };
+            assert_eq!(
+                [network, entries, simulated].map(|request| &request["method"]),
+                ["getNetwork", "getLedgerEntries", "simulateTransaction"],
+                "{case}"
+            );
+            assert_eq!(
+                simulated["params"]["transaction"],
+                recording.to_xdr_base64(Limits::none()).unwrap(),
+                "{case}: the recording envelope"
+            );
+            match (outcome, expected) {
+                (Ok(CrossCheckOutcome::Passed(witness)), None) => {
+                    let mut layout = b"stellar-agent/cross-check/v2\0".to_vec();
+                    let payer = LedgerKey::Account(LedgerKeyAccount {
+                        account_id: account_id(1),
+                    });
+                    layout.push(1);
+                    framed(&mut layout, &payer.to_xdr(Limits::none()).unwrap());
+                    layout.push(1);
+                    layout.extend_from_slice(&42_i64.to_be_bytes());
+                    layout.extend_from_slice(&100_000_000_000_i64.to_be_bytes());
+                    layout.extend_from_slice(&2_u32.to_be_bytes());
+                    // No sponsorship and no selling liabilities.
+                    layout.extend_from_slice(&0_i64.to_be_bytes());
+                    layout.extend_from_slice(&0_i64.to_be_bytes());
+                    layout.extend_from_slice(&[1, 0, 0, 0, 0]);
+                    layout.extend_from_slice(&entry_ledger.to_be_bytes());
+                    layout.push(9);
+                    let simulated = recording.to_xdr(Limits::none()).unwrap();
+                    framed(&mut layout, &Sha256::digest(simulated));
+                    // The greater of the encoded and the reported resource fee.
+                    data.resource_fee = data.resource_fee.max(fee.try_into().unwrap());
+                    framed(&mut layout, &data.to_xdr(Limits::none()).unwrap());
+                    layout.extend_from_slice(&simulation_ledger.to_be_bytes());
+                    let record = witness.record();
+                    assert_eq!(
+                        record.inputs_digest,
+                        crate::submit::bytes_to_hex(&Sha256::digest(layout)),
+                        "{case}: the digest"
+                    );
+                    assert_eq!(
+                        record.ledger,
+                        entry_ledger.min(simulation_ledger),
+                        "{case}: the older ledger"
+                    );
+                    assert_eq!(witness.subject(), Some(expected_hash(tx)), "{case}");
+                    assert_eq!(
+                        witness.kinds(),
+                        [WitnessEntry::SourceAccount, WitnessEntry::SorobanSimulation],
+                        "{case}"
+                    );
+                }
+                (
+                    Err(WalletError::Network(NetworkError::WitnessDivergence { field, .. })),
+                    Some(expected),
+                ) => assert_eq!(field, expected, "{case}"),
+                (other, _) => panic!("{case}: {other:?}"),
+            }
+        }
     }
 
     // ── Soroban ─────────────────────────────────────────────────────────
@@ -1254,11 +1755,11 @@ mod tests {
                 payer: &payer,
             },
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
-        let CrossCheckOutcome::Passed(witness) = outcome else {
+        let CrossCheckOutcome::Passed(witness) = outcome.outcome else {
             panic!("expected a passed witness, got {outcome:?}");
         };
         assert_eq!(witness.subject(), Some(expected_intent(&expected_root)));
@@ -1281,7 +1782,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn canonical_claim_requires_present_witness_entry() {
-        use crate::mainnet::canonical::witnessed_claim_payload;
+        use crate::checked::canonical::witnessed_claim_payload;
         use stellar_xdr::{
             ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant, ClaimantV0,
             LedgerKeyClaimableBalance,
@@ -1317,7 +1818,7 @@ mod tests {
         // `entry: None` and `balance: None` pass the comparison but attach no
         // canonical claim evidence, so `witnessed_claim_payload` refuses with
         // `network.witness_unavailable`.
-        let absent_server = classic_oracle().await;
+        let absent_server = account_oracle(7, 100).await;
         let profile = testnet_profile(Some(&absent_server));
         let context = NetworkContext::from_profile(&profile);
         let thresholds = ThresholdSet::from_profile(&profile);
@@ -1336,7 +1837,7 @@ mod tests {
                 &envelope,
                 &thresholds,
                 "test",
-                timing(),
+                timing_without_backoff(),
             )
             .await
             .unwrap();
@@ -1411,7 +1912,7 @@ mod tests {
             &envelope,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1430,9 +1931,7 @@ mod tests {
 
     #[test]
     fn claim_trustline_observation_projects_canonical_assets() {
-        use stellar_xdr::{
-            AlphaNum12, AssetCode12, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
-        };
+        use stellar_xdr::{TrustLineAsset, TrustLineEntry, TrustLineEntryExt};
         assert!(
             super::super::claim_trustline_observation(&address(7), &XdrAsset::Native, None)
                 .unwrap()
@@ -1464,16 +1963,20 @@ mod tests {
         assert_eq!(absent.account_id, expected_absent.account_id);
         assert_eq!(absent.asset, expected_absent.asset);
         assert_eq!(absent.state, expected_absent.state);
-        let mut wide_code = [0u8; 12];
-        wide_code[..4].copy_from_slice(b"USDC");
-        let wide = XdrAsset::CreditAlphanum12(AlphaNum12 {
-            asset_code: AssetCode12(wide_code),
-            issuer: account_id(9),
-        });
+        assert!(
+            super::super::claim_trustline_observation(&address(9), &usdc_xdr(), None)
+                .unwrap()
+                .is_none(),
+            "the issuer holds no trustline"
+        );
         assert_eq!(
-            super::super::claim_trustline_observation(&address(7), &wide, None)
-                .unwrap_err()
-                .code(),
+            super::super::claim_trustline_observation(
+                &address(7),
+                &XdrAsset::CreditAlphanum12(wide_usdc()),
+                None
+            )
+            .unwrap_err()
+            .code(),
             "protocol.xdr_codec_failed"
         );
         let mut bad_entry = entry;
@@ -1533,6 +2036,56 @@ mod tests {
         );
     }
 
+    /// A threshold under the contract key of a token decides a classic payment
+    /// of that token: at the threshold the payment needs the comparison, below
+    /// it none. The envelope carries a memo, so no memo check asks for one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_contract_key_decides_a_classic_payment() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut profile = testnet_profile(None);
+        let context = NetworkContext::from_profile(&profile);
+        let contract =
+            CanonicalAsset::contract(&usdc().sac_contract_id(TESTNET_PASSPHRASE).unwrap()).unwrap();
+        let mut tx = transaction(7, 43, vec![payment(8, usdc_xdr())]);
+        tx.memo = Memo::Id(1);
+        let envelope = envelope_of(&tx, false);
+        let mut inputs = pay_inputs(true);
+        let ClassicInputs::Pay(v) = &mut inputs else {
+            unreachable!()
+        };
+        v.memo = MemoObservation::NotRead;
+        for (threshold, compared) in [(10, true), (11, false)] {
+            profile.cross_check_thresholds =
+                CrossCheckThresholds::new([(contract.clone(), threshold)].into()).unwrap();
+            let outcome = obtain_classic_witness_bound(
+                &profile,
+                &context,
+                CrossCheckValue::Amount {
+                    asset: &usdc(),
+                    base_units: 10,
+                },
+                inputs.clone(),
+                &envelope,
+                &ThresholdSet::from_profile(&profile),
+                "test",
+            )
+            .await
+            .unwrap();
+            let expected = if compared {
+                matches!(
+                    outcome,
+                    CrossCheckOutcome::Skipped(CrossCheckSkip::OracleNotConfigured)
+                )
+            } else {
+                matches!(outcome, CrossCheckOutcome::NotRequired)
+            };
+            assert!(expected, "{threshold}: {outcome:?}");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn the_bound_producer_compares_payment_and_creation_values() {
@@ -1542,15 +2095,25 @@ mod tests {
         let profile = testnet_profile(None);
         let context = NetworkContext::from_profile(&profile);
         let thresholds = ThresholdSet::from_profile(&profile);
-        for (inputs, op, amount) in [
-            (pay_inputs(false), payment(8, XdrAsset::Native), 10),
+        let envelope = |op| envelope_of(&transaction(7, 43, vec![op]), false);
+        let contract = contract_payment(stellar_agent_core::approval::IntentAsset::Native);
+        for (inputs, envelope, amount) in [
+            (
+                pay_inputs(false),
+                envelope(payment(8, XdrAsset::Native)),
+                10,
+            ),
             (
                 CreateAccountWitnessInputs { source: source(7) }.into(),
-                create_account(8),
+                envelope(create_account(8)),
                 10_000_000,
             ),
+            (
+                contract_inputs(&contract, None),
+                contract.envelope_xdr.clone(),
+                1,
+            ),
         ] {
-            let envelope = envelope_of(&transaction(7, 43, vec![op]), false);
             for (asset, base_units) in [
                 (&CanonicalAsset::Native, amount - 1),
                 (&CanonicalAsset::Native, amount + 1),
@@ -1619,6 +2182,88 @@ mod tests {
             ops[index].source_account = Some(muxed(6));
             assert!(check_operations(&inputs, &ops, &address(7)).is_err());
         }
+    }
+
+    /// A claim may observe no trustline. One that is there must be the source's
+    /// line for the asset of the observed record.
+    #[test]
+    fn a_claim_binds_the_trustline_to_the_source_and_the_record() {
+        let record = |asset| stellar_xdr::ClaimableBalanceEntry {
+            balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([5; 32])),
+            claimants: vec![].try_into().unwrap(),
+            asset,
+            amount: 1,
+            ext: stellar_xdr::ClaimableBalanceEntryExt::V0,
+        };
+        let other_asset = CanonicalAsset::classic("USDC", &address(8)).unwrap();
+        for (case, entry, trustline, accepted) in [
+            (
+                "match",
+                Some(record(usdc_xdr())),
+                Some(line(address(7), usdc())),
+                true,
+            ),
+            ("absent line", Some(record(usdc_xdr())), None, true),
+            (
+                "absent line, XLM",
+                Some(record(XdrAsset::Native)),
+                None,
+                true,
+            ),
+            ("absent line and record", None, None, true),
+            (
+                "account",
+                Some(record(usdc_xdr())),
+                Some(line(address(8), usdc())),
+                false,
+            ),
+            (
+                "asset",
+                Some(record(usdc_xdr())),
+                Some(line(address(7), other_asset)),
+                false,
+            ),
+            (
+                "XLM",
+                Some(record(XdrAsset::Native)),
+                Some(line(address(7), usdc())),
+                false,
+            ),
+            ("no record", None, Some(line(address(7), usdc())), false),
+        ] {
+            let inputs = ClaimWitnessInputs {
+                source: source(7),
+                trustline,
+                balance: Some(ClaimableBalanceObservation {
+                    balance_id: [5; 32],
+                    entry,
+                }),
+            }
+            .into();
+            let checked = check_operations(&inputs, &[claim(5)], &address(7));
+            if accepted {
+                checked.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            } else {
+                assert!(
+                    matches!(
+                        checked,
+                        Err(WalletError::Network(NetworkError::WitnessUnavailable {
+                            reason: WitnessUnavailableReason::EnvelopeMismatch {
+                                part: "operation"
+                            }
+                        }))
+                    ),
+                    "{case}: {checked:?}"
+                );
+            }
+        }
+        let inputs = ClaimWitnessInputs {
+            source: source(7),
+            trustline: Some(line(address(7), usdc())),
+            balance: None,
+        }
+        .into();
+        assert!(check_operations(&inputs, &[claim(5)], &address(7)).is_err());
     }
 
     #[test]
@@ -1765,7 +2410,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_witness_entries_do_not_skip() {
-        use stellar_agent_core::cross_check::CrossCheckSkip;
         use stellar_agent_core::profile::caip2::Caip2;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -2554,6 +3198,72 @@ mod tests {
                 assert_eq!(below.unwrap_err().code(), "simulation.divergence");
                 assert_eq!(above.unwrap_err().code(), "simulation.divergence");
             }
+        }
+
+        // `obtain_soroban_witness_bound_with_ledger` surfaces the oracle's ledger
+        // both for a required simulation and for a below-threshold protected read.
+        {
+            let srv = MockServer::start().await;
+            let oracle_seq = 1007u32;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(TESTNET_PASSPHRASE, 29)))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": oracle_seq,
+                })))
+                .mount(&srv)
+                .await;
+            let mut sim_val = simulation(&[auth_entry(5, 10)]);
+            sim_val["latestLedger"] = json!(oracle_seq);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(sim_val))
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let soroban_in = SorobanWitnessInputs {
+                envelope: &soroban_env,
+                primary: &soroban_pri,
+                expiration_ledger: 1012,
+                resource_fee_ceiling: 10_000_000,
+            };
+            let bound = BoundSorobanInputs {
+                inputs: &soroban_in,
+                expected_root: &expected_root,
+                payer: &payer,
+            };
+            let below = obtain_soroban_witness_bound_with_ledger(
+                &profile,
+                &ctx,
+                below_xlm,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(below.outcome, CrossCheckOutcome::NotRequired));
+            assert_eq!(below.oracle_ledger, Some(oracle_seq));
+
+            let above = obtain_soroban_witness_bound_with_ledger(
+                &profile,
+                &ctx,
+                CrossCheckValue::Unvalued,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(above.outcome, CrossCheckOutcome::Passed(_)));
+            assert_eq!(above.oracle_ledger, Some(oracle_seq));
         }
     }
 

@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use stellar_agent_core::{
-    approval::mainnet_fixtures::MainnetConsentFixture,
+    approval::protected_fixtures::ProtectedConsentFixture,
     error::{NetworkError, WalletError},
     profile::{
         caip2::Caip2,
@@ -175,7 +175,8 @@ impl Respond for RpcReply {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let result = match body["method"].as_str().unwrap() {
+        let method = body["method"].as_str().unwrap();
+        let result = match method {
             "getNetwork" => {
                 json!({"passphrase":if self.failure=="chain" {Caip2::Mainnet.network_passphrase()}else{Caip2::Testnet.network_passphrase()},"protocolVersion":if self.failure=="protocol" {28}else{29},"friendbotUrl":""})
             }
@@ -189,7 +190,9 @@ impl Respond for RpcReply {
         };
         let response = ResponseTemplate::new(200)
             .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}));
-        if self.failure == "timeout" {
+        if self.failure == "timeout"
+            || (self.failure == "ledgers_timeout" && method == "getLedgers")
+        {
             response.set_delay(std::time::Duration::from_secs(30))
         } else {
             response
@@ -222,7 +225,21 @@ fn manifest() -> String {
 }
 fn configuration() -> String {
     let authenticator = fixture_authenticator();
-    let export = json!({"profile":"informational-other-profile", "rp_id":"untrusted-export.invalid", "credential_id_b64url":authenticator.credential_id_b64url(), "public_key_sec1_b64url":authenticator.public_key_sec1_b64url()});
+    let credential = stellar_agent_core::approval::PresenceApprovalCredential::from_encoded(
+        &authenticator.credential_id_b64url(),
+        &authenticator.public_key_sec1_b64url(),
+    )
+    .unwrap();
+    let export = json!({"ok": true, "request_id": "offline", "data": {
+        "profile": "informational-other-profile", "rp_id": "untrusted-export.invalid",
+        "credential_id_b64url": credential.credential_id_b64url(),
+        "public_key_sec1_b64url": credential.public_key_sec1_b64url(),
+        "credential_fingerprint": credential.fingerprint(),
+        "policy_entry_toml": credential.policy_entry_toml(),
+        "policy_path": "policies/main.toml", "credential_count": 1,
+        "classic_max_fee_per_op_stroops": 10000, "signature_voided": false,
+        "next_steps": ["Run profile sign-policy."]
+    }});
     format!(
         "schema = 2\nenvironment = 'offline-maintained'\nconfiguration = 'offline-revision-1'\nsetup = '{}'\nno_unlock_secret = true\nprefix = 'acceptance-offline'\napproval_export = '{}'\nrp_id = 'localhost'\norigin_mode = 'local'\npreset = 'api-day'\nasset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'\nunlisted_budget = true\ntotal_budget = true\nclassic_max_fee_per_op_stroops = 1000\ncontract_transfer_max_fee_stroops = 1000000\n",
         platform::SETUP,
@@ -854,7 +871,7 @@ fn platform_provisions_and_verifies_signed_installation() {
     let _store = DefaultStoreGuard::cleared();
     let env = Env::new();
     let inputs = env.inputs().unwrap();
-    let fixture = MainnetConsentFixture::with_profile("acceptance-signed", |profile| {
+    let fixture = ProtectedConsentFixture::with_profile("acceptance-signed", |profile| {
         use stellar_agent_core::profile::{
             ProtectionSetting,
             schema::{PrimaryProviderRecord, ProviderRecord, Providers},
@@ -890,7 +907,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         profile.providers = Some(providers);
     });
     let body = fixture.policy_body(2, &[&fixture_authenticator()]).replace(
-        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
         &inputs.providers.primary.host,
     );
     let mut body: toml_edit::DocumentMut = body.parse().unwrap();
@@ -961,12 +978,20 @@ fn platform_provisions_and_verifies_signed_installation() {
             assert_eq!(
                 seed,
                 match stage {
-                    "owner" | "binding" | "initial_sign" | "bound_sign" =>
+                    "owner" | "binding" | "enable" =>
                         Some((platform::OWNER_SEED, identities.owner.as_str())),
                     "signer" => Some((platform::SIGNER_SEED, identities.signer.as_str())),
                     _ => None,
                 }
             );
+            if stage == "enable" {
+                assert_eq!(args[1], "enable-protections");
+                assert!(args.iter().any(|arg| arg == "--yes"));
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--secret-env", platform::OWNER_SEED])
+                );
+            }
             if let Some((slot, value)) = seed {
                 assert!(args.iter().any(|arg| arg == slot));
                 assert!(
@@ -1017,9 +1042,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "nonce_key",
         "attestation_key",
         "window_key",
-        "initial_sign",
         "enable",
-        "bound_sign",
         "check",
         "check",
     ];
@@ -1136,8 +1159,8 @@ fn platform_provisions_and_verifies_signed_installation() {
         "check"
     );
     assert_eq!(
-        invalid.stages.borrow().len(),
-        11,
+        invalid.stages.borrow().as_slice(),
+        expected.strip_suffix(&["check"]).unwrap(),
         "failed full verification stops the second check"
     );
     let original = std::fs::read_to_string(fixture.policy_path()).unwrap();
@@ -1166,7 +1189,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "stale sequence refuses"
     );
     std::fs::write(fixture.policy_path(), &original).unwrap();
-    let entry = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+    let entry = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
         &fixture.profile().policy_window_state_key_id,
     );
     keyring_core::Entry::new(&entry.service, &entry.account)
@@ -1191,7 +1214,7 @@ fn platform_provisions_and_verifies_signed_installation() {
     );
     assert_eq!(
         adapter.stages.borrow().as_slice(),
-        &expected[..10],
+        expected.strip_suffix(&["check", "check"]).unwrap(),
         "production verified load must run before checks"
     );
     let items = [
@@ -1207,6 +1230,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ];
     let rows: Vec<_> = items
         .iter()
@@ -1243,6 +1267,7 @@ fn passed_check() -> serde_json::Value {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ]
     .map(|item| json!({"item":item,"status":"passed"}))
     .into();
@@ -1259,37 +1284,39 @@ fn initialized(
 ) {
     let home = StateSandbox::temporary().unwrap();
     let guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let output = stellar_agent_test_support::cli_child::cli_command(binary(), home.path())
-        .unwrap()
-        .args([
-            "profile",
-            "init",
-            "--profile",
-            name,
-            "--network",
-            "testnet",
-            "--protections",
-            "mainnet-equivalent",
-            "--engine",
-            "v1",
-            "--rpc-url",
-            &inputs.providers.primary.url,
-            "--preset",
-            "api-day",
-            "--asset",
-            "XLM",
-            "--tolerated-loss",
-            "2",
-            "--typical-payment",
-            "0.01",
-            "--unlisted-budget",
-            "yes",
-            "--total-budget",
-            "yes",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "real init refused");
+    let args = [
+        "profile",
+        "init",
+        "--profile",
+        name,
+        "--network",
+        "testnet",
+        "--protections",
+        "mainnet-equivalent",
+        "--engine",
+        "v1",
+        "--rpc-url",
+        &inputs.providers.primary.url,
+        "--preset",
+        "api-day",
+        "--asset",
+        "XLM",
+        "--tolerated-loss",
+        "2",
+        "--typical-payment",
+        "0.01",
+        "--unlisted-budget",
+        "yes",
+        "--total-budget",
+        "yes",
+    ]
+    .map(str::to_owned);
+    let context = ChildContext {
+        binary: &binary(),
+        home: home.path(),
+        session: "offline-bus",
+    };
+    platform::execute_offline_stage(&context, "init", &args, None).unwrap();
     let path = home.path().join("profiles").join(format!("{name}.toml"));
     let mut bytes = std::fs::read_to_string(&path).unwrap();
     bytes.insert_str(
@@ -1441,6 +1468,7 @@ fn signed_env() -> Env {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut pins: Vec<(Option<OsString>, &str)> = vec![
         (None, "missing"),
         (Some("BAD-PIN".into()), "invalid"),
@@ -1703,7 +1731,7 @@ fn platform_worker_sends_sigterm_once_and_waits() {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_readiness_requires_audit_and_live_operational_checks() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-readiness", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-readiness", Caip2::Testnet);
     let client = NetworkContext::new(Caip2::Testnet, fixture.profile().rpc_url.clone())
         .with_test_transport_routes(&[(
             provider_host(&fixture.profile().rpc_url).unwrap().as_str(),
@@ -1735,7 +1763,7 @@ async fn platform_readiness_requires_audit_and_live_operational_checks() {
         &coordinate.account,
     )
     .unwrap();
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(
         fixture.profile(),
         fixture.name(),
     )
@@ -1935,11 +1963,11 @@ async fn platform_readiness_refuses_injected_anchor_and_wrong_path() {
         tip_anchor::InMemoryTipAnchorStore,
     };
     for wrong_path in [false, true] {
-        let fixture = MainnetConsentFixture::on_chain("acceptance-provenance", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("acceptance-provenance", Caip2::Testnet);
         let key = &fixture.profile().audit_log_hash_chain_key_id;
         stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
             .unwrap();
-        let proof = stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+        let proof = stellar_agent_network::checked::audit_readiness::audit_readiness(
             fixture.profile(),
             fixture.name(),
         )
@@ -2015,10 +2043,10 @@ async fn platform_readiness_refuses_injected_anchor_and_wrong_path() {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_readiness_checks_tls_and_one_deadline() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-deadline", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-deadline", Caip2::Testnet);
     let key = &fixture.profile().audit_log_hash_chain_key_id;
     stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
-    stellar_agent_network::mainnet::audit_readiness::audit_readiness(
+    stellar_agent_network::checked::audit_readiness::audit_readiness(
         fixture.profile(),
         fixture.name(),
     )
@@ -2040,10 +2068,8 @@ async fn platform_readiness_checks_tls_and_one_deadline() {
     );
     server.reset().await;
     Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(|request: &Request| {
-            RpcReply { failure: "" }
-                .respond(request)
-                .set_delay(std::time::Duration::from_millis(100))
+        .respond_with(RpcReply {
+            failure: "ledgers_timeout",
         })
         .mount(&server)
         .await;
@@ -2055,7 +2081,7 @@ async fn platform_readiness_checks_tls_and_one_deadline() {
         .primary_client()
         .unwrap();
     let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-        std::time::Duration::from_millis(250),
+        std::time::Duration::from_millis(1_500),
     );
     assert_eq!(
         platform::readiness(fixture.profile(), fixture.name(), &client)
@@ -2611,27 +2637,17 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
                 if stage == "init" {
                     self.names.borrow_mut().push(args[3].clone());
                 }
-                let mut command =
-                    stellar_agent_test_support::cli_child::cli_command(binary(), context.home)
-                        .unwrap();
-                command.args(args);
-                platform::execute_owned(
-                    &mut command,
-                    stage,
-                    || false,
-                    std::time::Duration::from_secs(30),
-                    input,
-                )?;
+                platform::execute_offline_stage(context, stage, args, input)?;
             }
             if stage == "audit_key" {
                 let name = self.names.borrow().last().unwrap().clone();
                 let profile = loader::load(&name, None).unwrap();
                 let fixture =
-                    MainnetConsentFixture::with_profile(&name, |value| *value = profile.clone());
+                    ProtectedConsentFixture::with_profile(&name, |value| *value = profile.clone());
                 let mut body: toml_edit::DocumentMut = fixture
                     .policy_body(2, &[&fixture_authenticator()])
                     .replace(
-                        stellar_agent_core::approval::mainnet_fixtures::ENDPOINT_HOST,
+                        stellar_agent_core::approval::protected_fixtures::ENDPOINT_HOST,
                         "primary.example.invalid",
                     )
                     .parse()
@@ -2857,7 +2873,6 @@ fn platform_concurrent_workers_keep_distinct_ownership() {
                             "platform_worker_composes_cleanup_and_offline_evidence",
                             "--exact",
                         ])
-                        .env_remove("TMPDIR")
                         .env("OFFLINE_WORKER_NAMES", &path);
                     let output = platform::execute_owned(
                         &mut command,
@@ -2890,7 +2905,7 @@ fn platform_concurrent_workers_keep_distinct_ownership() {
 #[test]
 #[serial_test::serial]
 fn platform_check_snapshot_covers_files_and_coordinates() {
-    let fixture = MainnetConsentFixture::on_chain("acceptance-snapshot", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("acceptance-snapshot", Caip2::Testnet);
     let snapshot = || {
         platform::installation_state(
             fixture.home(),

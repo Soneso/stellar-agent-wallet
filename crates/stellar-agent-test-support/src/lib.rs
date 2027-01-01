@@ -1,83 +1,52 @@
-//! Test harness for log-capture, secret-leakage assertions, and Stellar test
-//! fixtures.
+//! Helpers for the tests of the wallet crates: log and secret checks, an
+//! in-memory keyring, isolated storage, mocked RPC endpoints, and live testnet
+//! setup.
 //!
-//! ## What this crate provides
+//! The crate is published because `stellar-agent-core`,
+//! `stellar-agent-network`, and `stellar-agent-defi` have it as an optional
+//! dependency behind their `test-helpers` feature. Never enable that feature
+//! in a production binary. The API has no stability promise.
 //!
-//! - [`log_capture`] + [`secret_patterns`] — capture the bytes a `tracing`
-//!   fmt layer writes during a test and assert that no secret material
-//!   (Stellar S-strkeys, BIP-39 mnemonic words, sensitive field values) appears
-//!   in them.
-//! - [`WarningCapture`] records the fields of each warning a test emits.
-//! - [`keyring_mock`] — redirect `keyring_core` calls to an in-memory store
-//!   during unit tests, so no OS keychain dialog appears in `cargo test`.
-//! - [`xdr_fixtures`], [`testnet_strkeys`], `verifier_registry`,
-//!   [`echo_id_responder`] — Stellar XDR / strkey fixtures and HTTP/contract
-//!   test doubles for consumer crates' tests.
-//! - [`rpc_request_count`] counts a mock server's requests for one RPC method.
-//! - [`second_loopback_host`] names a loopback mock server under a second
-//!   host, reached through a forwarder on both loopback families, for the
-//!   secondary endpoint of a smart-account signing path.
-//! - [`signed_envelope`] — envelopes whose signatures are real and whose
-//!   source accounts are answerable by a mocked `getLedgerEntries`, for tests
-//!   that exercise a submit path.
-//! - [`auth_tree_rpc`]: a mocked RPC endpoint whose simulation hands an
-//!   authorizing address an invocation tree the test chooses, for tests that
-//!   drive a whole adapter submit flow.
-//! - `testnet_helpers`: live-network helpers (Friendbot funding, RPC) for
-//!   consumer crates' testnet-acceptance tests; behind the `testnet-helpers`
-//!   feature and exercised only by those live tests.
-//! - [`env_guard::StellarAgentHomeGuard`] — RAII guard overriding
-//!   `STELLAR_AGENT_HOME` for tests that exercise the wallet's
-//!   home-directory resolution; callers serialise with `#[serial]`.
-//! - [`profile_fixtures`] — profile-TOML bytes shared by both binaries'
-//!   process-level tests, so a parity assertion compares one file rather than
-//!   two hand-copied literals. Its
-//!   [`unique_profile_name`](profile_fixtures::unique_profile_name) gives each
-//!   test a profile name no other test shares.
-//! - [`env_guard::ProfileEnvVarGuard`] — RAII guard clearing
-//!   `STELLAR_AGENT_PROFILE` for in-process tests that exercise the
-//!   "no profile was named" branch; callers serialise with `#[serial]`.
-//! - [`connection_counter::ConnectionCounter`] counts the connections a
-//!   loopback TCP listener accepts, for tests that assert no contact with an
-//!   `https://` endpoint.
-//! - [`webauthn::TestAuthenticator`] signs real ES256 WebAuthn assertions
-//!   with a fixed P-256 key, for tests of the assertion verifiers.
-//! - [`source_order`] asserts that one call sits between two others inside a
-//!   production function, for tests that pin the order of a read, an
-//!   acquisition, and a signer load.
-//! - [`rejected_value`] asserts that an error and its source chain never
-//!   repeat a value the wallet rejected.
-//! - [`rule_install_fixture`]: independent `add_context_rule` install-argument
-//!   oracle shared by CLI and MCP production-builder parity tests.
+//! # Process-global state
 //!
-//! This crate is consumed only as a `[dev-dependencies]` entry
-//! (`publish = false`); it is never a runtime dependency, so its `pub` helpers
-//! carry no production reachability.
+//! The guards of [`env_guard`] and the stores of [`keyring_mock`] change the
+//! whole process. A test that uses one holds the same `serial_test` key
+//! (`#[serial]`) as every test of its binary that reads or changes that state.
 //!
-//! ## Cargo features
+//! # Cargo features
 //!
-//! - `test-helpers` — XDR fixtures + wiremock doubles (heavier deps).
-//! - `testnet-helpers` — live-network helpers (network-only).
-//! - `verifier-registry` — WebAuthn-verifier WASM registry.
-//! - `wiremock-helpers` — HTTP test doubles.
+//! - `wiremock-helpers`: `echo_id_responder` and `rpc_credential`.
+//! - `test-helpers`: all of `wiremock-helpers`, and `auth_tree_rpc`, `fifo` (on
+//!   Unix), `rule_install_fixture`, `signed_auth`, `signed_envelope`, `timing`,
+//!   `webauthn`, `window_file`, `xdr_fixtures`, and `second_loopback_host`.
+//! - `testnet-helpers`: `testnet_helpers`, which uses the live network, and
+//!   `signed_auth` and `timing`.
+//! - `verifier-registry`: `verifier_registry`.
 
 #[cfg(feature = "test-helpers")]
 pub mod auth_tree_rpc;
 pub mod cli_child;
+pub mod command_text;
 pub mod connection_counter;
 #[cfg(feature = "wiremock-helpers")]
 pub mod echo_id_responder;
 pub mod env_guard;
+#[cfg(all(unix, feature = "test-helpers"))]
+pub mod fifo;
 pub mod keyring_mock;
 pub mod log_capture;
 #[cfg(feature = "test-helpers")]
 mod loopback_forwarder;
 pub mod profile_fixtures;
 pub mod rejected_value;
+#[cfg(feature = "wiremock-helpers")]
+pub mod rpc_credential;
 #[cfg(feature = "test-helpers")]
 pub mod rule_install_fixture;
 pub mod sandbox;
 pub mod secret_patterns;
+#[cfg(any(feature = "test-helpers", feature = "testnet-helpers"))]
+pub mod signed_auth;
 #[cfg(feature = "test-helpers")]
 pub mod signed_envelope;
 pub mod source_order;
@@ -91,6 +60,8 @@ pub mod verifier_registry;
 #[cfg(feature = "test-helpers")]
 pub mod webauthn;
 #[cfg(feature = "test-helpers")]
+pub mod window_file;
+#[cfg(feature = "test-helpers")]
 pub mod xdr_fixtures;
 
 mod bip39_english;
@@ -99,22 +70,46 @@ pub use connection_counter::ConnectionCounter;
 #[cfg(feature = "test-helpers")]
 pub use echo_id_responder::SubmissionEchoResponder;
 #[cfg(feature = "wiremock-helpers")]
-pub use echo_id_responder::{EchoIdResponder, KeyedLedgerEntriesResponder, rpc_request_count};
+pub use echo_id_responder::{
+    EchoIdResponder, KeyedLedgerEntriesResponder, rpc_request_count, rpc_requests, sent_envelopes,
+};
 pub use env_guard::{ProfileEnvVarGuard, StellarAgentHomeGuard};
 pub use log_capture::{
     CaptureWriter, RAW_TRANSPORT_LOG_TARGET, RedactionStrictSubscriber, WarningCapture,
     inert_dispatcher, with_captured_logs,
 };
+
+/// Holds a process-global test flag at `true` until it drops, also in a panic.
+///
+/// The drop stores `false` whatever the flag held before, so guards of one flag
+/// do not nest. Tests that share the flag run under `#[serial]`.
+#[must_use]
+pub struct AtomicBoolGuard(&'static std::sync::atomic::AtomicBool);
+
+impl AtomicBoolGuard {
+    /// Sets `flag` to `true` until the returned guard drops.
+    pub fn set(flag: &'static std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for AtomicBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 pub use secret_patterns::assert_no_secret_bytes;
 #[cfg(feature = "test-helpers")]
 pub use signed_envelope::{
     SignedTestEnvelope, SignedTestEnvelopeBuilder, send_transaction_hash_hex, transaction_hash_hex,
 };
 
-/// Returns the hexadecimal SHA-256 digest of a fixture file.
+/// Returns the SHA-256 digest of a file in lowercase hex.
 ///
 /// # Panics
-/// Panics if the fixture file cannot be read.
+///
+/// Panics if the file cannot be read.
 #[cfg(feature = "test-helpers")]
 #[must_use]
 #[allow(
@@ -122,10 +117,30 @@ pub use signed_envelope::{
     reason = "an unreadable fixture fails the calling test"
 )]
 pub fn file_sha256(path: &std::path::Path) -> String {
-    use sha2::{Digest as _, Sha256};
-    signed_envelope::hex(&Sha256::digest(
-        std::fs::read(path).expect("fixture file is readable"),
-    ))
+    signed_envelope::sha256_hex(&std::fs::read(path).expect("fixture file is readable"))
+}
+
+/// Returns the text of a file that the code under test creates on its first
+/// write, such as an audit log. A missing file is empty.
+///
+/// A wrong path is a missing file too, so a test that asserts the absence of a
+/// row also has to show that the path is right.
+///
+/// # Panics
+///
+/// Panics on every other read error, so that such a test cannot pass on a log
+/// it did not read.
+#[must_use]
+#[allow(
+    clippy::panic,
+    reason = "a file that cannot be read fails the calling test"
+)]
+pub fn read_or_empty(path: &std::path::Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("{} cannot be read: {error}", path.display()),
+    }
 }
 
 const ACCEPTANCE_PROVIDERS_ENV: &str = "STELLAR_AGENT_ACCEPTANCE_PROVIDERS";
@@ -162,18 +177,23 @@ fn secondary_url_from_manifest(text: &str) -> Result<String, &'static str> {
 }
 
 /// The second testnet RPC endpoint of a live suite that signs a smart-account
-/// authorization, from `secondary.url` in the inline TOML manifest supplied by
-/// `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`.
+/// authorization.
 ///
-/// This extraction checks only `schema` and `secondary.url`. The secondary must
-/// sit on a host other than the primary's. Provider preflight validates the full
-/// manifest, authentication, distinct hosts and the independence attestation.
+/// It is `secondary.url` of the TOML text in
+/// `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`. The first valid value holds for the
+/// rest of the process.
+///
+/// Only `schema` and `secondary.url` are checked. The operator has to name a
+/// host other than the primary's. The target
+/// `provider_preflight_testnet_acceptance` of `stellar-agent-cli` checks the
+/// whole manifest.
 ///
 /// # Panics
 ///
-/// Panics with a fixed reason when the variable is unset or not Unicode, the
-/// manifest is empty or invalid, or its secondary URL is empty or lacks an
-/// `http://` or `https://` prefix. Schema version 1 is required.
+/// Panics when the variable is unset or not Unicode, when the manifest is not
+/// TOML of schema 1, or when the URL is missing or not `http` or `https`. The
+/// message is a fixed reason and never quotes the manifest, which can hold
+/// credentials.
 #[must_use]
 #[allow(
     clippy::panic,
@@ -192,27 +212,28 @@ pub fn testnet_secondary_rpc_url() -> &'static str {
     })
 }
 
-/// The URL of a loopback mock server under a second host name.
+/// Returns a URL that reaches the loopback mock server at `uri` under the host
+/// name `localhost`.
 ///
 /// A smart-account signing path refuses a secondary endpoint on the primary's
-/// host, so a test whose endpoints may report the same answers keeps one mock
-/// server and passes this URL as the secondary. The URL keeps the scheme and
-/// path of `uri` and names `localhost` at the port of a forwarder that copies
-/// every connection to the mock.
+/// host. A test whose two endpoints may give the same answers passes this URL as
+/// the secondary and needs only one mock server.
 ///
-/// The mock listens on `127.0.0.1` alone and `localhost` may resolve to `::1`
-/// first, so `localhost` at the mock's own port can reach another process's
-/// listener on `[::1]`. The forwarder listens on one port of both loopback
-/// families, or on `127.0.0.1` alone on a host without an IPv6 loopback. It
-/// runs on a runtime of its own, so a test that blocks its thread while a
-/// subprocess uses the URL is served. One forwarder serves each mock port for
-/// the rest of the process.
+/// The URL keeps the scheme and path of `uri` and names the port of a forwarder.
+/// The mock's own port would be unsafe: the mock listens on `127.0.0.1` alone,
+/// and `localhost` can resolve to `::1`, where another process may listen. The
+/// forwarder listens on both addresses, or on `127.0.0.1` alone on a host
+/// without an IPv6 loopback.
+///
+/// The forwarder has its own runtime, so it also serves a subprocess while the
+/// test blocks its thread. Keep the mock server alive while the URL is in use. The
+/// forwarder runs until the process ends, so without the mock it leads to any
+/// server that takes the mock's port.
 ///
 /// # Panics
 ///
-/// Panics when `uri` is not an `http` or `https` URL on `127.0.0.1` with a
-/// port, the form a `wiremock` server reports, or when the forwarder cannot
-/// be set up.
+/// Panics when `uri` is not an `http` or `https` URL on `127.0.0.1` with a port,
+/// or when the forwarder cannot be set up.
 #[cfg(feature = "test-helpers")]
 #[must_use]
 pub fn second_loopback_host(uri: &str) -> String {
@@ -229,7 +250,6 @@ pub fn second_loopback_host(uri: &str) -> String {
     format!("{scheme}://localhost:{port}{path}")
 }
 
-/// Fails the calling test on a URL [`second_loopback_host`] cannot take.
 #[cfg(feature = "test-helpers")]
 #[allow(
     clippy::panic,
@@ -248,6 +268,15 @@ mod tests {
     )]
 
     use super::ACCEPTANCE_PROVIDERS_ENV;
+
+    /// Returns the panic message of `failing`. A literal message is a `&str` and fails
+    /// here.
+    pub(crate) fn panic_message(failing: impl FnOnce()) -> String {
+        *std::panic::catch_unwind(std::panic::AssertUnwindSafe(failing))
+            .unwrap_err()
+            .downcast::<String>()
+            .unwrap()
+    }
 
     const CHILD: &str = "STELLAR_AGENT_SECONDARY_URL_CHILD";
     const SENTINEL: &str = "manifest-private-sentinel";

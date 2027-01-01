@@ -1,15 +1,29 @@
-//! Independent oracle witnesses for classic transaction decisions and for
-//! Soroban simulations.
+//! Cross-check witnesses: a second endpoint, the oracle, confirms what the
+//! primary reported before the wallet acts on it.
+//!
+//! A primary that reports a false balance, sequence, or simulation could
+//! otherwise steer the decision alone. A required comparison that disagrees or
+//! cannot run refuses the action. [`stellar_agent_core::cross_check`] decides
+//! when a comparison is required. The oracle's answer is only compared; it
+//! never replaces the primary's.
 
 mod bound;
 mod classic;
 mod digest;
 pub mod inputs;
 mod soroban;
-pub use bound::{BoundSorobanInputs, obtain_classic_witness_bound, obtain_soroban_witness_bound};
+#[cfg(test)]
+pub(crate) use bound::tests::{contract_inputs, contract_payment, envelope_of, testnet_profile};
+pub use bound::{
+    BoundSorobanInputs, BoundSorobanOutcome, obtain_classic_witness_bound,
+    obtain_soroban_witness_bound, obtain_soroban_witness_bound_with_ledger,
+};
 pub use inputs::*;
+#[cfg(test)]
+pub(crate) use soroban::tests::entry_with;
 
 use crate::{
+    account::{AccountView, AssetType},
     client::StellarRpcClient,
     context::NetworkContext,
     redact_url_authority,
@@ -19,6 +33,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{future::Future, time::Duration};
 use stellar_agent_core::{
+    StellarAmount,
     audit_log::CrossCheckRecord,
     cross_check::{
         CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet, WitnessEntry,
@@ -39,20 +54,25 @@ use stellar_rpc_client::SimulateTransactionResponse;
 use stellar_xdr::TransactionEnvelope;
 use tokio::time::{Instant, sleep, timeout_at};
 
+/// The time for one read attempt. The first attempt's budget also covers the
+/// identity check.
 const WITNESS_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
 const WITNESS_READ_ATTEMPTS: u32 = 3;
+/// The wait between two attempts. With three attempts of 15 seconds, one
+/// witness takes at most 59 seconds.
 const WITNESS_RETRY_BACKOFF: Duration = Duration::from_secs(7);
 
-/// Evidence of a completed comparison against an identified oracle.
+/// Evidence that an identified oracle's answer passed the comparison with the
+/// primary's observations.
 ///
-/// Only this module's producers build one, and its fields are private:
+/// Outside this crate's tests only this module's producers build one:
 ///
 /// ```compile_fail,E0451
 /// use stellar_agent_network::cross_check::CrossCheckWitness;
 /// fn forge(p: CrossCheckWitness) -> CrossCheckWitness { CrossCheckWitness { ..p } }
 /// ```
 ///
-/// No test constructor exists:
+/// No public test constructor exists:
 ///
 /// ```compile_fail,E0599
 /// use stellar_agent_network::cross_check::CrossCheckWitness;
@@ -88,33 +108,84 @@ const WITNESS_RETRY_BACKOFF: Duration = Duration::from_secs(7);
 /// fn need<T: Default>() {}
 /// need::<CrossCheckWitness>();
 /// ```
-/// The `subject` field cannot be projected outside this crate.
+///
+/// The `subject` field cannot be projected outside this crate:
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::cross_check::CrossCheckWitness;
 /// fn inspect(p: &CrossCheckWitness) { let _ = &p.subject; }
 /// ```
-///
-/// ```
-/// use stellar_agent_network::cross_check::CrossCheckWitness;
-/// fn need(_: Option<CrossCheckWitness>) {}
-/// need(None);
-/// ```
-///
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossCheckWitness {
     authority: String,
     oracle_ledger: u32,
     inputs_digest: [u8; 32],
     kinds: Vec<WitnessEntry>,
-    /// The transaction the comparison is bound to: the network transaction
-    /// hash of a classic envelope, or the Soroban intent digest of a payment.
-    /// `None` from the producers that take no envelope.
     subject: Option<[u8; 32]>,
+    source: Option<Box<WitnessedSource>>,
     claim: Option<Box<WitnessedClaim>>,
 }
 
-/// Immutable balance evidence owned by a successful envelope-bound comparison.
+/// The source account of a compared classic operation as both endpoints
+/// reported it.
+///
+/// A balance limit reads the account again on the primary after the
+/// comparison. `careful_account` bounds that later read by this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessedSource {
+    account: AccountObservation,
+    /// `None` when the inputs hold none; `careful_account` then keeps no issued
+    /// line.
+    trustline: Option<TrustlineObservation>,
+    /// The witness's [`CrossCheckWitness::oracle_ledger`].
+    ledger: u32,
+}
+
+impl WitnessedSource {
+    pub(crate) fn ledger(&self) -> u32 {
+        self.ledger
+    }
+
+    /// The more careful of the confirmed account and the primary's `later`
+    /// read of it: the lower native balance, the higher of each part of the
+    /// reserve and of the selling liabilities, and a trustline only where both
+    /// show it. The amounts of that trustline are those of `later`.
+    ///
+    /// The maximum holds for each part alone, so a later read cannot hide a
+    /// rise of one part behind a fall of another.
+    ///
+    /// # Errors
+    /// The refusals of [`AccountObservation::from_view`] for `later`.
+    pub(crate) fn careful_account(&self, later: &AccountView) -> Result<AccountView, WalletError> {
+        let read = AccountObservation::from_view(later)?;
+        let balance = read.native_balance.min(self.account.native_balance);
+        let selling = read
+            .selling_liabilities
+            .max(self.account.selling_liabilities);
+        let confirmed = self
+            .trustline
+            .as_ref()
+            .filter(|line| line.state.is_some())
+            .map(|line| line.asset.to_string());
+        let mut account = later.clone();
+        account.subentry_count = read.subentry_count.max(self.account.subentry_count);
+        account.net_sponsoring = read.net_sponsoring.max(self.account.net_sponsoring);
+        account.balances.retain_mut(|entry| {
+            if entry.asset.asset_type == AssetType::Native {
+                entry.balance = StellarAmount::from_stroops(balance).as_xlm_decimal_string();
+                entry.selling_liabilities =
+                    StellarAmount::from_stroops(selling).as_xlm_decimal_string();
+                return true;
+            }
+            let line = entry.asset.code.as_ref().zip(entry.asset.issuer.as_ref());
+            line.is_some_and(|(code, issuer)| confirmed == Some(format!("{code}:{issuer}")))
+        });
+        Ok(account)
+    }
+}
+
+/// The present claimable balance both endpoints reported, kept by a passed
+/// envelope-bound claim witness. Its balance ID and source are the envelope's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WitnessedClaim {
     balance_id: stellar_xdr::ClaimableBalanceId,
@@ -123,7 +194,8 @@ pub(crate) struct WitnessedClaim {
 }
 
 /// Builds the issued-asset trustline observation of a claim witness from the
-/// balance's ledger asset and fetched trustline entry; native assets need none.
+/// balance's ledger asset and fetched trustline entry. XLM and an asset that
+/// `source` issues need none.
 ///
 /// # Errors
 ///
@@ -134,29 +206,26 @@ pub fn claim_trustline_observation(
     asset: &stellar_xdr::Asset,
     entry: Option<&stellar_xdr::TrustLineEntry>,
 ) -> Result<Option<TrustlineObservation>, WalletError> {
-    match crate::mainnet::canonical::require_exact_claim_asset(asset)? {
+    match crate::checked::canonical::require_exact_claim_asset(asset)? {
         stellar_agent_core::approval::IntentAsset::Issued { code, issuer } => {
-            let asset = crate::Asset::Credit { code, issuer }.to_canonical()?;
-            Ok(Some(TrustlineObservation::from_entry(
-                source, asset, entry,
-            )?))
+            let asset = crate::Asset::Credit { code, issuer };
+            crate::payment::payer_line(&asset, source)
+                .map(|line| TrustlineObservation::from_entry(source, line.to_canonical()?, entry))
+                .transpose()
         }
         stellar_agent_core::approval::IntentAsset::Native => Ok(None),
     }
 }
 
 impl WitnessedClaim {
-    /// The balance ID bound to the compared envelope.
     #[must_use]
     pub(crate) fn balance_id(&self) -> &stellar_xdr::ClaimableBalanceId {
         &self.balance_id
     }
-    /// The source bound to the compared envelope and account observation.
     #[must_use]
     pub(crate) fn source(&self) -> &str {
         &self.source
     }
-    /// The complete record compared with the second endpoint.
     #[must_use]
     pub(crate) fn entry(&self) -> &stellar_xdr::ClaimableBalanceEntry {
         &self.entry
@@ -199,8 +268,25 @@ impl CrossCheckWitness {
             inputs_digest,
             kinds,
             subject: None,
+            source: None,
             claim: None,
         }
+    }
+
+    /// Attaches the source both endpoints reported to a test witness.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    pub(crate) fn source_for_crate_tests(
+        mut self,
+        account: &AccountView,
+        trustline: Option<TrustlineObservation>,
+    ) -> Self {
+        self.source = Some(Box::new(WitnessedSource {
+            account: AccountObservation::from_view(account).unwrap(),
+            trustline,
+            ledger: self.oracle_ledger,
+        }));
+        self
     }
 
     /// Attaches a checked envelope subject to a test witness.
@@ -210,15 +296,29 @@ impl CrossCheckWitness {
         self
     }
 
-    /// The transaction the comparison is bound to, when its producer took
-    /// one: the network transaction hash of a classic envelope, or the
-    /// Soroban intent digest of a payment.
+    /// The transaction the comparison is bound to: the network transaction hash
+    /// of a classic envelope, or the Soroban intent digest of a payment.
+    ///
+    /// `None` from the producers that take no such binding. That witness does not
+    /// show which transaction it is for, and authorization refuses it.
     #[must_use]
     pub fn subject(&self) -> Option<[u8; 32]> {
         self.subject
     }
 
-    /// The present balance record compared by this envelope-bound witness.
+    /// The source both endpoints reported, from a comparison bound to a classic
+    /// envelope, a contract payment included.
+    ///
+    /// `None` for a pool initialization, a Soroban witness, and an unbound one.
+    /// Such a witness bounds no later account read, and the checked resolver of
+    /// classic operations refuses it.
+    #[must_use]
+    pub(crate) fn source(&self) -> Option<&WitnessedSource> {
+        self.source.as_deref()
+    }
+
+    /// The balance record of a bound claim witness; `None` for every other
+    /// witness and for a claim whose inputs hold no present record.
     #[must_use]
     pub(crate) fn claim(&self) -> Option<&WitnessedClaim> {
         self.claim.as_deref()
@@ -231,7 +331,7 @@ impl CrossCheckWitness {
     /// in ascending order, and the optional 32-byte subject.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_WITNESS, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_WITNESS, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_WITNESS);
         digest
             .bytes(self.authority.as_bytes())
@@ -245,30 +345,27 @@ impl CrossCheckWitness {
         digest.finish()
     }
 
-    /// Oracle endpoint authority.
+    /// The oracle's scheme, host, and port.
     #[must_use]
     pub fn authority(&self) -> &str {
         &self.authority
     }
-    /// Ledger reported by the checked answer.
+    /// The ledger the oracle reported. A contract payment has two oracle answers;
+    /// this is the older ledger.
     #[must_use]
     pub fn oracle_ledger(&self) -> u32 {
         self.oracle_ledger
     }
-    /// Lowercase hexadecimal SHA-256 inputs digest.
     #[must_use]
     fn inputs_digest_hex(&self) -> String {
         crate::submit::bytes_to_hex(&self.inputs_digest)
     }
-    /// Distinct entry kinds covered by the comparison.
-    ///
-    /// Available under `test` or the `test-helpers` feature only.
-    #[cfg(any(test, feature = "test-helpers"))]
+    /// The distinct entry kinds the comparison covers, in ascending tag order.
     #[must_use]
     pub fn kinds(&self) -> &[WitnessEntry] {
         &self.kinds
     }
-    /// Bounded audit representation of this witness.
+    /// The form the audit log stores, with a bounded provider text.
     #[must_use]
     pub fn record(&self) -> CrossCheckRecord {
         CrossCheckRecord {
@@ -287,7 +384,9 @@ impl CrossCheckWitness {
 /// The result of applying the requirement rule and obtaining any required witness.
 #[derive(Debug, Clone)]
 pub enum CrossCheckOutcome {
-    /// The oracle agrees with all supplied observations.
+    /// The oracle's answer passed the comparison rules for the supplied
+    /// observations. Some rules bound a value and do not require equality, such as
+    /// those for fees and ledgers.
     Passed(CrossCheckWitness),
     /// Standard testnet continues without a comparison for this reason.
     Skipped(CrossCheckSkip),
@@ -375,7 +474,8 @@ impl CrossCheckView {
     }
 }
 
-/// One oracle client, its safe endpoint authority, and its retained profile requirements.
+/// An oracle client with the protection requirements and the primary URL of
+/// the profile it was built from.
 pub struct OracleEndpoint {
     client: StellarRpcClient,
     authority: String,
@@ -384,15 +484,18 @@ pub struct OracleEndpoint {
 }
 
 impl OracleEndpoint {
-    /// Builds a credential-bound oracle client without sending a request.
+    /// Builds the oracle client of `profile` without sending a request.
     ///
-    /// Protected profiles validate primary and oracle URLs and provider records
-    /// before reading credentials or building the client. Actual mainnet refuses
-    /// before any effect when the `mainnet-write` feature is disabled.
+    /// Returns `Ok(None)` when the profile names no oracle. A protected profile's
+    /// URLs and provider records are checked before the credential is read.
     ///
     /// # Errors
-    /// Refuses feature-off mainnet, invalid profile context, protected URL or
-    /// provider attestation failures, credential failures, and client construction failures.
+    /// - `network.mainnet_write_forbidden` for a mainnet profile in a build
+    ///   without `mainnet-write`, before any other check.
+    /// - `validation.config_invalid` when the passphrase is not the chain's.
+    /// - The URL and provider refusals of a protected profile.
+    /// - The credential errors of [`profile_rpc_client`], and
+    ///   `network.witness_unavailable` when the client cannot be built.
     pub fn from_profile(profile: &Profile) -> Result<Option<Self>, WalletError> {
         let requirements = profile.protection_requirements();
         guard_mainnet_write_evidence(requirements)?;
@@ -431,8 +534,12 @@ impl OracleEndpoint {
         })
     }
 
-    /// Builds the oracle of `profile` as `context` builds its clients for
-    /// read-only outcome recovery without applying write-evidence build guards.
+    /// Builds the oracle of `profile` for read-only outcome recovery, over the
+    /// test transport routes of `context`.
+    ///
+    /// It applies none of the checks of [`Self::from_context_for_write`]: the
+    /// build guard, the context agreement, and the provider rules. A caller that
+    /// settles a protected operation verifies the profile's enablement first.
     ///
     /// # Errors
     /// Credential refusals and client construction failures.
@@ -495,6 +602,9 @@ fn invalid_context(reason: &'static str) -> WalletError {
     .into()
 }
 
+/// Checks that `context` names the profile's chain and, for a protected
+/// profile, its primary URL. The provider rules compare the oracle with the
+/// profile's primary, so another primary in the context would escape them.
 fn check_context_binding(
     requirements: ProtectionRequirements,
     primary_rpc_url: &str,
@@ -548,10 +658,25 @@ struct WitnessTiming {
     retry_backoff: Duration,
 }
 
+/// The production attempt budget of 15 seconds without a pause between
+/// attempts. A test that does not hold the clock has these 15 seconds of real
+/// time for each attempt.
+#[cfg(test)]
+fn timing_without_backoff() -> WitnessTiming {
+    WitnessTiming {
+        attempt_budget: WITNESS_ATTEMPT_BUDGET,
+        retry_backoff: Duration::ZERO,
+    }
+}
+
 fn unavailable(reason: Reason) -> WalletError {
     NetworkError::WitnessUnavailable { reason }.into()
 }
 
+/// Turns an identity refusal into a witness refusal that names the oracle.
+///
+/// On testnet `MainnetWriteForbidden` means that the oracle serves mainnet. On
+/// mainnet it is the wallet's own refusal and passes through unchanged.
 pub(crate) fn identity_error(error: WalletError, authority: &str, chain: Caip2) -> WalletError {
     let authority = authority.to_owned();
     match error {
@@ -577,12 +702,13 @@ enum ReadFailure {
     /// HTTP 401 or 403: the oracle refused the credential, and the same
     /// request gets the same answer.
     Credential(u16),
-    /// A connection failure, timeout, HTTP 429 or 5xx, or full simulation queue permits another attempt.
+    /// A connection failure, timeout, HTTP 429 or 5xx, or full simulation queue
+    /// permits another attempt.
     Transport,
-    /// The oracle returns an unusable answer. Examples include a body that
-    /// is not JSON or exceeds the size limit, a JSON-RPC error other than a busy answer, a
-    /// mismatched response id, or any other status. Repeating the request
-    /// only spends the deadline on the same answer.
+    /// The oracle returns an unusable answer. Examples include a body that is not
+    /// JSON or exceeds the size limit, a JSON-RPC error other than a busy answer,
+    /// a mismatched response id, or any other status. Repeating the request only
+    /// spends the deadline on the same answer.
     InvalidAnswer,
 }
 
@@ -608,12 +734,19 @@ fn classify_read(error: &stellar_rpc_client::Error) -> ReadFailure {
     }
     match error {
         error if crate::retry::is_preflight_busy(error) => ReadFailure::Transport,
-        // The HTTP transport reads the whole body before the JSON-RPC layer
-        // sees it. It reports a body that is not JSON as `Malformed` and an
-        // oversized body as `TooLarge`. Both indicate unusable answers.
+        // The HTTP transport reads the body before the JSON-RPC layer sees it. It
+        // reports `Malformed` unless the first non-whitespace byte is `{` or `[`
+        // and lies within 128 bytes of the first data frame. An oversized body is
+        // `TooLarge` when its declared length fits a `u32`, and a stream error
+        // when it passes the limit while it streams. All are unusable answers.
         stellar_rpc_client::Error::JsonRpc(ClientError::Transport(source)) => {
             match source.downcast_ref::<HttpTransportError>() {
                 Some(HttpTransportError::Http(HttpError::Malformed | HttpError::TooLarge)) => {
+                    ReadFailure::InvalidAnswer
+                }
+                Some(HttpTransportError::Http(HttpError::Stream(error)))
+                    if crate::retry::stream_is_length_limit(error.as_ref()) =>
+                {
                     ReadFailure::InvalidAnswer
                 }
                 _ => ReadFailure::Transport,
@@ -625,10 +758,24 @@ fn classify_read(error: &stellar_rpc_client::Error) -> ReadFailure {
     }
 }
 
-/// Applies the requirement rule and compares the primary observations with the oracle.
+/// Applies the requirement rule and, when it requires a comparison, compares
+/// the observations in `inputs` with the oracle.
+///
+/// The witness has no [`CrossCheckWitness::subject`]. On mainnet a required
+/// comparison refuses here, because this entry's identity probe refuses an
+/// oracle that serves mainnet; use [`obtain_classic_witness_bound`] there.
 ///
 /// # Errors
-/// Refuses unavailable witnesses, credential failures, and any field disagreement before signing.
+/// - `simulation.divergence` when a compared field differs, and
+///   `network.rpc_divergence` when the SEP-29 memo flag differs.
+/// - `network.witness_unavailable` when a protected profile lacks the oracle or
+///   the asset's threshold, or when the oracle gives no usable answer.
+/// - `network.rpc_credential_refused` when the oracle answers HTTP 401 or 403.
+/// - `validation.config_invalid` when `context` does not match the profile.
+/// - `protocol.xdr_codec_failed` when an observed address is not valid.
+/// - `network.mainnet_write_forbidden` as described above, and for a mainnet
+///   profile in a build without `mainnet-write`.
+/// - The provider and credential errors of building the oracle client.
 pub async fn obtain_classic_witness(
     profile: &Profile,
     context: &NetworkContext,
@@ -710,25 +857,64 @@ async fn classic_witness(
     let keys = classic::keys(&observations);
     let client = &oracle.client;
     let keys = keys.as_slice();
-    let answer = read_with_identity(&oracle, context, timing, tool, subject.is_some(), || {
-        client.witness_ledger_entries(keys)
-    })
+    let contract = match inputs {
+        ClassicInputs::ContractPay(v) => {
+            Some((v, crate::sac_payment::recording_envelope(&v.payment)?))
+        }
+        _ => None,
+    };
+    let recording = contract.as_ref().map(|(_, envelope)| envelope);
+    let (answer, simulation) = read_with_identity(
+        &oracle,
+        context,
+        timing,
+        tool,
+        subject.is_some(),
+        || async {
+            let answer = client.witness_ledger_entries(keys).await?;
+            let simulation = match recording {
+                Some(envelope) => Some(client.witness_simulate(envelope).await?),
+                None => None,
+            };
+            Ok((answer, simulation))
+        },
+    )
     .await?;
-    let ledger = classic::compare_answer(&observations, keys, answer, &oracle.authority)?;
+    let mut ledger = classic::compare_answer(&observations, keys, answer, &oracle.authority)?;
     let mut kinds: Vec<_> = observations.iter().map(|o| o.kind).collect();
     kinds.dedup();
-    let inputs_digest = digest::inputs_digest(&observations)?;
+    let inputs_digest = if let (Some((v, envelope)), Some(simulation)) = (&contract, &simulation) {
+        let data = soroban::compare_source_simulation(&v.payment, simulation)?;
+        for oracle_ledger in [ledger, simulation.latest_ledger] {
+            soroban::check_ledger_lag(v.primary_ledger, oracle_ledger)?;
+        }
+        let digest = digest::inputs_digest(
+            &observations,
+            Some(&digest::SacAnswer {
+                envelope,
+                data: data.transaction_data(),
+                entries_ledger: ledger,
+                simulation_ledger: simulation.latest_ledger,
+            }),
+        )?;
+        kinds.push(WitnessEntry::SorobanSimulation);
+        // The older of the two reads bounds the submission's oracle ledger.
+        ledger = ledger.min(simulation.latest_ledger);
+        digest
+    } else {
+        digest::inputs_digest(&observations, None)?
+    };
     Ok(CrossCheckOutcome::Passed(CrossCheckWitness {
         authority: oracle.authority,
         oracle_ledger: ledger,
         inputs_digest,
         kinds,
         subject,
+        source: None,
         claim: None,
     }))
 }
 
-/// Logs a skipped witness on the `policy.cross_check` target.
 fn warn_skipped(tool: &'static str, reason: CrossCheckSkip) {
     tracing::warn!(target: "policy.cross_check", tool, ?reason,
         "cross-check skipped; configure the oracle and asset threshold in the profile");
@@ -771,13 +957,13 @@ fn required_oracle(
     Ok(oracle)
 }
 
-/// Identifies the oracle using its retained protection requirements, then runs
-/// `read` under the witness attempt policy.
+/// Checks the oracle's identity once, then runs `read` until it succeeds,
+/// fails for good, or the attempts run out.
 ///
-/// The identity check runs once before the first read inside the first attempt's
-/// budget. Protected testnet (bound or unbound) and admitted bound mainnet use
-/// the strict requirements-aware probe. Feature-on unbound mainnet retains its
-/// ordinary probe and refuses a mainnet answer with no data read.
+/// The identity check runs before the first read and shares its budget. A
+/// protected testnet oracle, and a mainnet oracle for a bound witness, must
+/// also run a supported protocol. An unbound mainnet witness keeps the ordinary
+/// probe, which refuses an oracle that serves mainnet before any data read.
 async fn read_with_identity<T, F, Fut>(
     oracle: &OracleEndpoint,
     context: &NetworkContext,
@@ -867,7 +1053,7 @@ async fn oracle_ledger_bound(
     inputs: &SorobanWitnessInputs<'_>,
     timing: WitnessTiming,
     tool: &'static str,
-) -> Result<(), WalletError> {
+) -> Result<u32, WalletError> {
     let client = &oracle.client;
     let answer = read_with_identity(oracle, context, timing, tool, true, move || {
         client.witness_latest_ledger()
@@ -877,7 +1063,8 @@ async fn oracle_ledger_bound(
         inputs.primary.latest_ledger,
         answer.sequence,
         inputs.expiration_ledger,
-    )
+    )?;
+    Ok(answer.sequence)
 }
 
 /// The witness requirement of one Soroban payment, prepared before the
@@ -973,6 +1160,10 @@ impl SorobanCrossCheck {
     /// `NotRequired` and `Skipped` return their outcome without a request.
     /// The oracle's answer is never signed and never replaces the primary's.
     ///
+    /// The witness has no [`CrossCheckWitness::subject`], and a required
+    /// comparison refuses on mainnet as [`obtain_classic_witness`] does. Use
+    /// [`obtain_soroban_witness_bound`] there.
+    ///
     /// # Errors
     /// `simulation.divergence` when the answers disagree;
     /// `network.witness_unavailable` and `network.rpc_credential_refused` as
@@ -1041,6 +1232,7 @@ impl SorobanCrossCheck {
             )?,
             kinds: vec![WitnessEntry::SorobanSimulation],
             subject,
+            source: None,
             claim: None,
         }))
     }
@@ -1088,6 +1280,84 @@ pub(super) mod log_capture {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
+
+    /// The judged account takes each part from the read that allows less.
+    #[test]
+    fn the_careful_account_takes_the_stricter_part_of_each_read() {
+        use crate::account::{AssetView, BalanceView, ThresholdsView};
+        let issuer = stellar_strkey::ed25519::PublicKey([9; 32])
+            .to_string()
+            .to_string();
+        let usd = stellar_agent_core::asset_id::CanonicalAsset::classic("USD", &issuer).unwrap();
+        // The balance, the subentries, the net sponsoring, the selling
+        // liabilities, and whether the trustline exists.
+        type Parts = (i64, u32, i64, i64, bool);
+        let view = |(balance, subentries, sponsoring, selling, line): Parts| {
+            let amount = |stroops| StellarAmount::from_stroops(stroops).as_xlm_decimal_string();
+            let entry = |asset, balance, selling| {
+                BalanceView::new(asset, balance, None, amount(0), selling)
+            };
+            let mut balances = vec![entry(AssetView::native(), amount(balance), amount(selling))];
+            if line {
+                balances.push(entry(
+                    AssetView::credit("USD", issuer.clone()),
+                    amount(1),
+                    amount(0),
+                ));
+            }
+            let mut view = AccountView::new(
+                "GACCOUNT".into(),
+                1,
+                subentries,
+                balances,
+                ThresholdsView::new(1, 0, 0, 0),
+                vec![],
+                None,
+                None,
+            );
+            view.net_sponsoring = sponsoring;
+            view
+        };
+        let careful = |confirmed: Parts, later: Parts| {
+            let line = confirmed.4.then_some((1, 10, 1));
+            let account = WitnessedSource {
+                account: AccountObservation::from_view(&view(confirmed)).unwrap(),
+                trustline: Some(TrustlineObservation {
+                    account_id: "GACCOUNT".into(),
+                    asset: usd.clone(),
+                    state: line,
+                }),
+                ledger: 100,
+            }
+            .careful_account(&view(later))
+            .unwrap();
+            let read = AccountObservation::from_view(&account).unwrap();
+            (
+                read.native_balance,
+                read.subentry_count,
+                read.net_sponsoring,
+                read.selling_liabilities,
+                account.balances.len() == 2,
+            )
+        };
+        let base = (1_000, 3, 2, 50, true);
+        assert_eq!(careful(base, base), base);
+        for (changed, expected) in [
+            ((900, 3, 2, 50, true), (900, 3, 2, 50, true)),
+            ((1_000, 4, 2, 50, true), (1_000, 4, 2, 50, true)),
+            ((1_000, 3, 3, 50, true), (1_000, 3, 3, 50, true)),
+            ((1_000, 3, 2, 60, true), (1_000, 3, 2, 60, true)),
+            ((1_000, 3, 2, 50, false), (1_000, 3, 2, 50, false)),
+        ] {
+            assert_eq!(careful(base, changed), expected, "only the later read");
+            assert_eq!(careful(changed, base), expected, "only the confirmed read");
+        }
+        assert_eq!(
+            careful((900, 4, 1, 60, true), (1_000, 3, 2, 50, true)),
+            (900, 4, 2, 60, true),
+            "a fall of one part hides no rise of another"
+        );
+    }
 
     async fn busy_witness(
         busy: u64,
@@ -1218,10 +1488,7 @@ mod tests {
                     expiration_ledger: 110,
                     resource_fee_ceiling: 1000,
                 },
-                WitnessTiming {
-                    attempt_budget: WITNESS_ATTEMPT_BUDGET,
-                    retry_backoff: Duration::ZERO,
-                },
+                timing_without_backoff(),
             )
             .await;
         (
@@ -1329,6 +1596,7 @@ mod tests {
             inputs_digest: [0; 32],
             kinds: vec![WitnessEntry::SourceAccount],
             subject: None,
+            source: None,
             claim: None,
         });
         let cases = [
@@ -1380,6 +1648,8 @@ mod tests {
             sequence: 42,
             native_balance: 100_000_000_000,
             subentry_count: 0,
+            net_sponsoring: 0,
+            selling_liabilities: 0,
             flags: None,
         };
         let (outcome, logs) = log_capture::capture_logs(
@@ -1534,6 +1804,7 @@ mod tests {
             inputs_digest: [3; 32],
             kinds: vec![],
             subject: Some([4; 32]),
+            source: None,
             claim: None,
         };
         assert_eq!(

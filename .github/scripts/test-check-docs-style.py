@@ -32,6 +32,7 @@ if sys.version_info < (3, 11):
 
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -89,7 +90,7 @@ def load_check(path: pathlib.Path | None = None):
 def write(tree: pathlib.Path, path: str | pathlib.Path, text: str, tracked: bool = True) -> None:
     target = tree / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    target.write_text(text, encoding="utf-8", newline="\n")
     if tracked:
         subprocess.run(["git", "add", "--", str(path)], cwd=tree, check=True, capture_output=True)
 
@@ -266,24 +267,24 @@ def cases() -> list[Case]:
     result.append(Case("explicit clean file", lambda tree: write(tree, PROBE, "Read.\n", tracked=False), args=(PROBE,)))
     result.append(Case("missing explicit file", lambda tree: None, 2, args=(PROBE,), error="check-docs-style:"))
     result.append(Case(
-        "explicit file outside root", lambda tree: (tree.parent / "outside.md").write_text("Read.\n", encoding="utf-8"),
+        "explicit file outside root", lambda tree: (tree.parent / "outside.md").write_text("Read.\n", encoding="utf-8", newline="\n"),
         args=("../outside.md",),
     ))
     result.append(Case(
         "explicit file outside root with a violation",
-        lambda tree: (tree.parent / "outside-poison.md").write_text(poison, encoding="utf-8"),
+        lambda tree: (tree.parent / "outside-poison.md").write_text(poison, encoding="utf-8", newline="\n"),
         1, rules=POISON_RULES, path="../outside-poison.md", line=1, args=("../outside-poison.md",),
     ))
     result.append(Case(
         "explicit absolute file outside root with a violation",
-        lambda tree: (tree.parent / "outside-absolute.md").write_text("Read\u2014write.\n", encoding="utf-8"),
+        lambda tree: (tree.parent / "outside-absolute.md").write_text("Read\u2014write.\n", encoding="utf-8", newline="\n"),
         1, "em-dash", path=f"{SCRATCH}/outside-absolute.md", line=1, args=(f"{SCRATCH}/outside-absolute.md",),
     ))
 
     def linked_outside(tree: pathlib.Path):
         outside = tree.parent / f"{tree.name}-linked"
         outside.mkdir()
-        (outside / "draft.md").write_text("Read\u2014write.\n", encoding="utf-8")
+        (outside / "draft.md").write_text("Read\u2014write.\n", encoding="utf-8", newline="\n")
         (tree / "docs").mkdir(exist_ok=True)
         (tree / "docs" / "linked").symlink_to(outside, target_is_directory=True)
         allowance(tree, "docs/linked/draft.md", {"em-dash": 1})
@@ -379,7 +380,8 @@ def execute_case(check_path: pathlib.Path, tree: pathlib.Path, case: Case, scrat
         args = [argument.replace(SCRATCH, scratch) for argument in case.args]
         result = subprocess.run(
             [sys.executable, str(check_path), "--root", str(tree), *args],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False,
         )
         assert result.returncode == case.code, f"exit {result.returncode}, expected {case.code}"
         rules = case.rules or ((case.rule,) if case.rule else ())
@@ -614,7 +616,7 @@ def run_control(name: str, pristine: pathlib.Path, scratch: str):
     try:
         source = CHECK.read_text(encoding="utf-8")
         mutant_path = pathlib.Path(scratch) / f"check-{name}.py"
-        mutant_path.write_text(mutant_source(source, name), encoding="utf-8")
+        mutant_path.write_text(mutant_source(source, name), encoding="utf-8", newline="\n")
     except (OSError, ValueError) as error:
         return False, [f"FAIL  control {name}: {error}"]
     tree = pathlib.Path(scratch) / f"control-{name}-mutant"

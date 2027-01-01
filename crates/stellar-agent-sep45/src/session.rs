@@ -17,26 +17,18 @@
 //!
 //! The `sub` claim ALWAYS identifies a contract account using a C-prefix
 //! strkey (per the SEP-45 JWT session schema). Unlike SEP-10, there is no
-//! G-key / M-key / memo variant — SEP-45 is exclusively for contract accounts.
+//! G-key / M-key / memo variant; SEP-45 is exclusively for contract accounts.
 //! A `sub` value that fails `stellar_strkey::Contract::from_string` validation
 //! is rejected at parse time, which ensures the value is a correctly-encoded
 //! 56-character C-strkey (not merely a string starting with the letter "C").
 //!
-use base64::{
-    Engine as _, alphabet,
-    engine::{GeneralPurpose, general_purpose::NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 
 use crate::error::Sep45Error;
 
 // stellar_strkey is used to validate the `sub` claim is a well-formed C-strkey.
 use stellar_strkey::Contract as ContractStrkey;
-
-/// Base64 URL-safe no-padding engine for JWT segment decoding.
-///
-/// JWT uses URL-safe base64 without padding per RFC 7519 §2.
-static BASE64_URL_NO_PAD: GeneralPurpose = GeneralPurpose::new(&alphabet::URL_SAFE, NO_PAD);
 
 /// A parsed and decoded SEP-45 JWT session.
 ///
@@ -50,23 +42,21 @@ pub struct Sep45Session {
     /// that require bearer-token authentication.
     pub jwt: String,
 
-    /// The `sub` (subject) claim — always a C-prefix contract strkey
+    /// The `sub` (subject) claim: always a C-prefix contract strkey
     /// per the SEP-45 JWT session schema.
-    ///
-    /// Use [`Sep45Session::contract_id`] to access this value.
     pub sub: String,
 
-    /// The `iss` (issuer) claim — URI identifying the SEP-45 server.
+    /// The `iss` (issuer) claim: URI identifying the SEP-45 server.
     pub iss: String,
 
-    /// The `iat` (issued-at) claim — Unix timestamp of JWT issuance.
+    /// The `iat` (issued-at) claim: Unix timestamp of JWT issuance.
     pub iat: u64,
 
-    /// The `exp` (expiration) claim — Unix timestamp after which the JWT
+    /// The `exp` (expiration) claim: Unix timestamp after which the JWT
     /// must not be accepted.
     pub exp: u64,
 
-    /// The `client_domain` claim — present if the challenge included a
+    /// The `client_domain` claim: present if the challenge included a
     /// `client_domain` entry (per the SEP-45 JWT session schema).
     pub client_domain: Option<String>,
 }
@@ -124,7 +114,7 @@ impl Sep45Session {
     /// segment, and extracts `sub`, `iss`, `iat`, `exp`, and optional
     /// `client_domain` claims via `serde_json`.
     ///
-    /// Does NOT verify the JWT signature — see module-level documentation for
+    /// Does NOT verify the JWT signature; see module-level documentation for
     /// the rationale and the `# Security` section below.
     ///
     /// # Errors
@@ -140,7 +130,7 @@ impl Sep45Session {
     ///   values (serde rejects them since `iat`/`exp` are typed as `u64`).
     /// - [`Sep45Error::JwtParseError`] if the `sub` claim is not a
     ///   well-formed C-strkey contract account per `stellar_strkey::Contract`
-    ///   validation — SEP-45 requires a contract account C-strkey
+    ///   validation; SEP-45 requires a contract account C-strkey
     ///   (per the SEP-45 JWT session schema).
     ///
     /// # Security
@@ -149,11 +139,9 @@ impl Sep45Session {
     /// the JWT was received over a TLS-authenticated connection from the SEP-45
     /// server: the server's TLS certificate authenticates the channel, and the
     /// JWT content is trusted because the channel is trusted. Future operators
-    /// MUST NOT rely on JWT integrity beyond TLS-channel integrity — in
+    /// MUST NOT rely on JWT integrity beyond TLS-channel integrity; in
     /// particular, this method must not be called with JWTs obtained from any
     /// source that is not a direct TLS-authenticated SEP-45 server response.
-    /// Callers MUST NOT use JWTs obtained from any source other than a direct
-    /// TLS-authenticated SEP-45 server response.
     ///
     /// # Panics
     ///
@@ -197,7 +185,7 @@ impl Sep45Session {
 
         // Base64-url decode the payload segment.
         let payload_bytes =
-            BASE64_URL_NO_PAD
+            URL_SAFE_NO_PAD
                 .decode(payload_b64)
                 .map_err(|e| Sep45Error::JwtParseError {
                     detail: format!("JWT payload base64-url decode failed: {e}"),
@@ -205,7 +193,7 @@ impl Sep45Session {
 
         // Parse the JSON payload into JwtClaims.
         // serde_json will reject float exp/iat values because the target types
-        // are u64 — fractional timestamps are rejected by design.
+        // are u64; fractional timestamps are rejected by design.
         let claims: JwtClaims =
             serde_json::from_slice(&payload_bytes).map_err(|e| Sep45Error::JwtParseError {
                 detail: format!("JWT payload JSON parse failed: {e}"),
@@ -264,38 +252,6 @@ impl Sep45Session {
     pub fn is_expired(&self, now_unix: u64) -> bool {
         now_unix >= self.exp
     }
-
-    /// Returns the contract account identifier from the `sub` claim.
-    ///
-    /// Per the SEP-45 JWT session schema the `sub` of a SEP-45 JWT is always a
-    /// C-prefix contract account strkey. There are no memo variants or muxed
-    /// account variants — the full `sub` value IS the contract ID.
-    ///
-    /// The returned value is guaranteed to start with `"C"` because
-    /// [`Sep45Session::parse`] rejects any other `sub` format at construction
-    /// time.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep45::Sep45Session;
-    /// use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    ///
-    /// const CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-    /// let p = format!(r#"{{"sub":"{CONTRACT}","iss":"https://x.com","iat":0,"exp":9999}}"#);
-    /// let b64 = URL_SAFE_NO_PAD.encode(p.as_bytes());
-    /// let jwt = format!("{}.{}.sig", URL_SAFE_NO_PAD.encode("{}"), b64);
-    /// let s = Sep45Session::parse(&jwt).unwrap();
-    /// assert_eq!(s.contract_id(), CONTRACT);
-    /// ```
-    #[must_use]
-    pub fn contract_id(&self) -> &str {
-        &self.sub
-    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -307,8 +263,6 @@ mod tests {
         clippy::expect_used,
         reason = "test-only; panics acceptable in unit tests"
     )]
-
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::*;
 
@@ -341,29 +295,16 @@ mod tests {
 
     // Valid C-strkeys used throughout the test suite.
     const CONTRACT_A: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-    const CONTRACT_B: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
-    // ── C-strkey sub — happy path ─────────────────────────────────────────────
+    // ── C-strkey sub: happy path ──────────────────────────────────────────────
 
     #[test]
     fn parse_c_strkey_sub() {
         let jwt = build_jwt(CONTRACT_A, 9_999_999_999);
         let session = Sep45Session::parse(&jwt).unwrap();
         assert_eq!(session.sub, CONTRACT_A);
-        assert_eq!(session.contract_id(), CONTRACT_A);
         assert_eq!(session.iss, "https://testanchor.stellar.org");
         assert!(!session.is_expired(1_700_000_001));
-    }
-
-    // ── contract_id accessor ──────────────────────────────────────────────────
-
-    #[test]
-    fn contract_id_returns_full_sub() {
-        let jwt = build_jwt(CONTRACT_B, 9_999_999_999);
-        let session = Sep45Session::parse(&jwt).unwrap();
-        assert_eq!(session.contract_id(), CONTRACT_B);
-        // contract_id() must equal sub (no suffix stripping as in SEP-10 G:memo)
-        assert_eq!(session.contract_id(), session.sub.as_str());
     }
 
     // ── Expiry detection ──────────────────────────────────────────────────────

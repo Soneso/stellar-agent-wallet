@@ -1,4 +1,13 @@
-//! Bounded two-endpoint outcome recovery, sequence release, detached subjects, and native obligation release.
+//! Recovery of submissions whose outcome is unknown, from two independent
+//! endpoints.
+//!
+//! One bounded call reads the primary endpoint and the oracle. It decides only what
+//! both prove: an outcome, a non-inclusion, or the release of a source sequence or a
+//! native obligation. An answer of one endpoint decides nothing. Leases, stops and the
+//! promotion of an attempt that a crash left in `Sending` need no such proof.
+//!
+//! An attempt reserves a lease before its transaction is read, so concurrent calls do
+//! not repeat its work.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -33,42 +42,79 @@ use super::recovery_run::{
 use super::recovery_scan::{self, RecoveryScan};
 use super::{PersistedWindowStore, WindowStoreError};
 use crate::operational::OperationalReport;
-use crate::{MainnetOracle, StellarRpcClient};
+use crate::{ReadOracle, StellarRpcClient};
+use stellar_agent_core::profile::ProtectionRequirements;
 
 mod report;
 pub use report::{
     RecoveryAction, RecoveryInclusion, RecoveryRefusal, RecoveryResult, RecoverySubjectResult,
 };
 
+/// The attempt requests of one call: four timed attempts at
+/// [`TIMED_ATTEMPT_REQUESTS`] each.
 const ATTEMPT_REQUESTS: usize = 24;
-/// Per-attempt RPC request budget for a timed classic exposure (hash, ledger, and account reads).
+/// The requests of a timed attempt: two transaction, two ledger and two account
+/// reads. A history scan may go on to the whole call's allowance.
 const TIMED_ATTEMPT_REQUESTS: usize = 6;
-/// Per-attempt RPC request budget for an untimed classic exposure (two hash reads).
+/// The requests of an untimed attempt: two transaction reads.
 const UNTIMED_ATTEMPT_REQUESTS: usize = 2;
+/// One identity and one health request for each endpoint.
 const SHARED_REQUESTS: usize = 4;
 const PASS_DURATION: Duration =
     Duration::from_millis(super::recovery_run::RECOVERY_LEASE_DURATION_MS);
+/// The longest age of an endpoint's health observation when an attempt or a release
+/// starts.
 pub(crate) const OBSERVATION_AGE: Duration = Duration::from_secs(5);
+/// Ledgers one `getLedgers` request asks for: recovery decides on one exact
+/// ledger, and a larger page only grows the response toward its size limit.
 const PAGE_SIZE: usize = 1;
 /// HTTP 429 Too Many Requests (RFC 6585 section 4).
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 /// HTTP 503 Service Unavailable (RFC 9110 section 15.6.4).
 const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
-/// Stellar RPC provider rate-limit error code in the JSON-RPC server error range.
+/// The JSON-RPC server error code providers use for a rate limit.
 const RPC_RATE_LIMIT_CODE: i32 = -32001;
 
-/// The evidence a bounded recovery read cannot obtain.
+/// The code of a pass that lacks an answer it needs to decide. The refusal of
+/// [`RecoveryError::NeedsEvidence`] and the one inside a report share it, so
+/// callers match one code.
+const NEEDS_EVIDENCE_CODE: &str = "recovery.needs_evidence";
+
+/// The caller that runs a recovery pass, as the audit row of a checked
+/// subject names it. A closed set, so no request text reaches that row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySurface {
+    /// The CLI `tx status` verb.
+    CliStatus,
+    /// The MCP `stellar_transaction_status` tool.
+    McpStatus,
+    /// The reconciliation pass before a value call.
+    Dispatch,
+}
+
+impl RecoverySurface {
+    #[must_use]
+    pub(super) fn audit_name(self) -> &'static str {
+        match self {
+            Self::CliStatus => "tx status",
+            Self::McpStatus => "stellar_transaction_status",
+            Self::Dispatch => "reconcile_dispatch",
+        }
+    }
+}
+
+/// Why recovery lacks evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RecoveryReason {
     /// No recovery run has supplied evidence.
     RecoveryRequired,
     /// A live lease owns the work.
     Running,
-    /// All sixteen reservations are spent.
+    /// Every automatic reservation is spent.
     RetriesExhausted,
     /// The envelope has not expired.
     AwaitingExpiry,
-    /// No finite envelope bound exists.
+    /// The envelope has no time bound, so only its inclusion can settle it.
     Untimed,
     /// The clock precedes the stored run.
     ClockRegression,
@@ -76,7 +122,8 @@ pub enum RecoveryReason {
     RecordUnusable,
     /// A previous lease expired unfinished.
     Interrupted,
-    /// Independent endpoint configuration is required.
+    /// Recovery needs an oracle endpoint, or an endpoint serves another network or an
+    /// unsupported protocol.
     ConfigurationRequired,
     /// A response exceeds the 10 MiB transport limit.
     ResponseTooLarge,
@@ -94,7 +141,7 @@ pub enum RecoveryReason {
     RequestBudget,
     /// The account response cannot support recovery.
     AccountUnavailable,
-    /// The paired interval proof is unavailable.
+    /// Only a complete history of the validity interval can decide the attempt.
     CoverageRequired,
     /// An unread ledger is no longer retained.
     HistoryLost,
@@ -113,7 +160,7 @@ pub enum RecoveryEndpoint {
     Oracle,
 }
 
-/// A recovery RPC method, without endpoint URLs or server text.
+/// A recovery RPC method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RecoveryMethod {
     /// Network and protocol identity.
@@ -128,10 +175,11 @@ pub enum RecoveryMethod {
     GetLedgerEntries,
 }
 
-/// Bounded context for a missing recovery observation.
+/// The first observation a call could not obtain. It carries no endpoint URL or
+/// provider text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RecoveryFailure {
-    /// The typed cause, without raw provider error text.
+    /// The typed cause.
     pub reason: RecoveryReason,
     /// The configured endpoint role.
     pub(crate) endpoint: RecoveryEndpoint,
@@ -139,10 +187,6 @@ pub struct RecoveryFailure {
     pub(crate) method: RecoveryMethod,
     /// The requested ledger when the method names one.
     pub(crate) ledger: Option<u32>,
-}
-
-fn stream_is_length_limit(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    error.is::<http_body_util::LengthLimitError>()
 }
 
 fn rpc_failure(error: &stellar_rpc_client::Error) -> RecoveryReason {
@@ -155,7 +199,7 @@ fn rpc_failure(error: &stellar_rpc_client::Error) -> RecoveryReason {
                     RecoveryReason::ResponseTooLarge
                 }
                 Some(HttpTransportError::Http(HttpError::Stream(error)))
-                    if stream_is_length_limit(error.as_ref()) =>
+                    if crate::retry::stream_is_length_limit(error.as_ref()) =>
                 {
                     RecoveryReason::ResponseTooLarge
                 }
@@ -191,11 +235,11 @@ fn read_failure(error: &crate::client::RecoveryReadError) -> RecoveryReason {
     }
 }
 
-/// The primary endpoint and independent recovery oracle.
+/// The primary endpoint and the independent recovery oracle.
 ///
-/// The pair checks network and protocol identity, not hosts. On mainnet the
-/// caller passes clients whose hosts `verify_enablement` verified for the
-/// selected profile in the same process.
+/// The pair checks the network and protocol of both, not their hosts. The caller
+/// passes clients whose hosts `verify_enablement` verified for the protected
+/// profile in the same process.
 pub struct EndpointPair<'a> {
     primary: &'a StellarRpcClient,
     oracle: Option<&'a StellarRpcClient>,
@@ -210,9 +254,8 @@ impl std::fmt::Debug for EndpointPair<'_> {
 }
 
 impl<'a> EndpointPair<'a> {
-    /// Pairs the primary client with the oracle the caller builds through
-    /// [`crate::NetworkContext::oracle_client`] from the profile's oracle provider.
-    /// Both stages receive the caller's clients, so construction sends no request.
+    /// Pairs the primary client with the oracle client the caller builds through
+    /// [`crate::NetworkContext::oracle_client`]. It sends no request.
     #[must_use]
     pub fn from_clients(
         primary: &'a StellarRpcClient,
@@ -221,23 +264,34 @@ impl<'a> EndpointPair<'a> {
         Self { primary, oracle }
     }
 
-    async fn verify(&self, budget: &mut Budget) -> Result<&'a StellarRpcClient, IdentityFailure> {
+    async fn verify(
+        &self,
+        requirements: ProtectionRequirements,
+        budget: &mut Budget,
+    ) -> Result<&'a StellarRpcClient, IdentityFailure> {
         let oracle = self.oracle.ok_or_else(|| {
             budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
-            budget.failed(RecoveryReason::MissingField);
+            budget.failed(RecoveryReason::ConfigurationRequired);
             IdentityFailure::Read
         })?;
         budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetNetwork, None);
-        budget.identity(self.primary.recovery_identity()).await?;
+        budget
+            .identity(self.primary.recovery_identity_for(requirements))
+            .await?;
         budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
         budget
-            .identity(MainnetOracle::verify_once(oracle, budget.deadline))
+            .identity(ReadOracle::verify_once(
+                oracle,
+                requirements,
+                budget.deadline,
+            ))
             .await?;
         Ok(oracle)
     }
 }
 
-/// Why recovery cannot supply all requested evidence, including durable partial progress.
+/// Why recovery ended without all requested evidence. Progress committed before it
+/// stands.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RecoveryError {
@@ -253,19 +307,16 @@ pub enum RecoveryError {
     /// A bounded read cannot obtain required evidence.
     #[error("recovery needs evidence: {0:?}")]
     NeedsEvidence(RecoveryFailure),
-    /// A refusal with diagnostic context from the remaining recovery work.
+    /// A refusal with what the call knew when it ended.
     #[error("{source}{}", context_suffix(.detail))]
     Context {
         /// The refusal whose stable code remains authoritative.
         #[source]
         source: Box<RecoveryError>,
-        /// Verified progress or a bounded receipt repair report.
-        /// Repair counts include every decision. Entries name the first
-        /// `REPAIR_DECISION_DETAIL_LIMIT` (16) decisions in stored order,
-        /// followed by one item stating how many more decisions exist.
-        /// Empty when the context only attaches `report`.
+        /// Verified progress, or a report of receipt repairs. Empty when the context
+        /// only attaches `report`.
         detail: String,
-        /// Readable authenticated results after the refusal.
+        /// The authenticated results read after the refusal.
         report: Option<Box<RecoveryReport>>,
     },
 }
@@ -277,7 +328,7 @@ impl RecoveryError {
         match self {
             Self::Store(error) => error.submission_code(),
             Self::EndpointIdentity(error) | Self::Writer(error) => error.code(),
-            Self::NeedsEvidence(_) => "recovery.needs_evidence",
+            Self::NeedsEvidence(_) => NEEDS_EVIDENCE_CODE,
             Self::Context { source, .. } => source.code(),
         }
     }
@@ -290,7 +341,7 @@ impl RecoveryError {
         }
     }
 
-    /// The verified results carried with a refusal, when state remains readable.
+    /// The results carried with a refusal, when the state remained readable.
     #[must_use]
     pub(crate) fn report(&self) -> Option<&RecoveryReport> {
         match self {
@@ -330,14 +381,15 @@ enum IdentityFailure {
     Refused(WalletError),
 }
 
-/// Whether an identity answer names another network or an unsupported protocol.
-/// Transport failures stay retryable in a later pass.
+/// Whether an identity answer names another network or an unsupported protocol. Any
+/// other failure can clear, so a later pass tries again.
 fn identity_refusal(error: &WalletError) -> bool {
     use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason};
     matches!(
         error,
         WalletError::Network(
             NetworkError::EndpointNetworkMismatch { .. }
+                | NetworkError::MainnetWriteForbidden
                 | NetworkError::UnsupportedProtocolVersion { .. }
                 | NetworkError::WitnessUnavailable {
                     reason: WitnessUnavailableReason::IdentityNetworkMismatch { .. }
@@ -347,7 +399,7 @@ fn identity_refusal(error: &WalletError) -> bool {
     )
 }
 
-/// Request counts for the independent recovery allowances.
+/// The requests one call issued.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryRequests {
     /// Requests for attempt history, accounts and outcomes.
@@ -397,7 +449,8 @@ impl Budget {
         });
     }
 
-    /// Charges one request before its await.
+    /// Charges one request before it is sent, so a failed or timed-out request counts
+    /// too.
     fn charge(&mut self, shared: bool) -> Result<(), ReadFailure> {
         if Instant::now() >= self.deadline {
             self.failed(RecoveryReason::Deadline);
@@ -464,7 +517,7 @@ impl Budget {
     }
 }
 
-/// A canonical ledger answer, including explicit missing values.
+/// One endpoint's ledger answer. An absent value is `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 struct LedgerAnswer {
     /// The ledger that supplies the expiry observation.
@@ -509,15 +562,12 @@ const MISSING_FIELD: &str = "missing_field";
 /// The detail of a creation time that is negative or does not parse.
 const INVALID_TIME: &str = "invalid_time";
 
-/// Encodes a raw `createdAt` value as canonical Unix seconds.
-///
-/// An absent value is `None`. A non-negative JSON integer, or a string of
-/// decimal digits that fits a `u64`, is valid. Every other value, a
-/// negative or fractional number included, is [`INVALID_TIME`].
+/// Reads a raw `createdAt` value as Unix seconds. An absent value is `None`.
 ///
 /// # Errors
 ///
-/// [`INVALID_TIME`] for a present value that is not a valid time.
+/// [`INVALID_TIME`] for a present value that is neither a non-negative JSON
+/// integer nor a string of decimal digits that fits a `u64`.
 fn canonical_time(raw: Option<&serde_json::Value>) -> Result<Option<u64>, &'static str> {
     match raw {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -531,11 +581,11 @@ fn canonical_time(raw: Option<&serde_json::Value>) -> Result<Option<u64>, &'stat
     }
 }
 
-/// A canonical transaction answer, in its fixed field order.
+/// One endpoint's transaction answer. The evidence digest covers its serialized
+/// form, so the field order is fixed.
 ///
-/// Missing values serialize as `null` and integers as JSON numbers. String
-/// fields keep the endpoint's text byte for byte. A creation time that is
-/// not valid serializes as `null` and sets [`Self::time_defect`].
+/// Text fields keep the endpoint's text byte for byte. An invalid creation time
+/// serializes as `null` and sets [`Self::time_defect`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(super) struct OutcomeAnswer {
     /// The status text.
@@ -560,7 +610,6 @@ pub(super) struct OutcomeAnswer {
 }
 
 impl OutcomeAnswer {
-    /// The canonical answer of one observed `getTransaction` read.
     #[must_use]
     fn from_observed(observed: &crate::ObservedTransaction) -> Self {
         let (created_at, time_defect) = match canonical_time(observed.created_at.as_ref()) {
@@ -580,9 +629,7 @@ impl OutcomeAnswer {
         }
     }
 
-    /// The first defect that keeps the answer from deciding: an invalid
-    /// time, then a missing field. An inclusion needs every field; an
-    /// absence needs its status and both coverage ledgers.
+    /// The first defect that keeps the answer from deciding.
     #[must_use]
     fn defect(&self) -> Option<&'static str> {
         if let Some(defect) = self.time_defect {
@@ -604,9 +651,9 @@ impl OutcomeAnswer {
         (!complete).then_some(MISSING_FIELD)
     }
 
-    /// The persisted evidence row: XDR texts become their SHA-256 digests.
-    /// The observed ledger is the answer's latest ledger, otherwise
-    /// `fallback`, the endpoint's shared observation; with neither, no row.
+    /// The stored evidence row, with XDR texts replaced by their SHA-256 digests. It is
+    /// observed at the answer's latest ledger, otherwise at `fallback`, the endpoint's
+    /// health observation. Without either there is no row.
     #[must_use]
     pub(super) fn row(
         &self,
@@ -634,7 +681,8 @@ impl OutcomeAnswer {
     }
 }
 
-/// A canonical account answer, in its fixed field order.
+/// One endpoint's account answer. The evidence digest covers its serialized form,
+/// so the field order is fixed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub(super) struct AccountAnswer {
     /// The account's sequence.
@@ -644,8 +692,7 @@ pub(super) struct AccountAnswer {
 }
 
 impl AccountAnswer {
-    /// The persisted evidence row, observed at the answer's latest ledger,
-    /// otherwise at `fallback`; with neither, no row.
+    /// The stored evidence row, observed like [`OutcomeAnswer::row`].
     #[must_use]
     pub(super) fn row(
         self,
@@ -665,20 +712,10 @@ impl AccountAnswer {
     }
 }
 
-/// The digest of ordered `[primary, oracle]` outcome answers.
-///
-/// # Errors
-///
-/// [`WindowStoreError::Invalid`] when the answers cannot be serialized.
 fn outcome_digest(answers: &[OutcomeAnswer; 2]) -> Result<[u8; 32], WindowStoreError> {
     ordered_digest(answers)
 }
 
-/// The digest of ordered `[primary, oracle]` account answers.
-///
-/// # Errors
-///
-/// [`WindowStoreError::Invalid`] when the answers cannot be serialized.
 fn account_digest(answers: &[AccountAnswer; 2]) -> Result<[u8; 32], WindowStoreError> {
     ordered_digest(answers)
 }
@@ -704,8 +741,8 @@ impl SharedObservation {
         }
     }
 
-    /// The observation both endpoints prove: the smaller latest ledger and
-    /// the smaller close time.
+    /// What both endpoints prove: the smaller latest ledger and the smaller close
+    /// time.
     fn paired(&self, other: &Self, now_ms: u64) -> WindowObservation {
         WindowObservation {
             ledger: self.report.latest_ledger.min(other.report.latest_ledger),
@@ -791,8 +828,8 @@ async fn history_for_bound(
         RecoveryMethod::GetLedgers,
         Some(target),
     );
-    // Retention shorter than the tip gap is a lagging answer; a saved upper
-    // bound neither selects nor vetoes the target.
+    // The target lies near the tip, so an endpoint that no longer retains it cannot
+    // serve the pair.
     let retention = RecoveryReason::Lagging;
     if target < shared.oldest {
         budget.failed(retention);
@@ -871,9 +908,11 @@ async fn scan_history(
             let Ok(page) = budget
                 .read(
                     false,
-                    client
-                        .inner
-                        .get_ledgers(LedgerStart::Ledger(scan.next_unread), Some(1), None),
+                    client.inner.get_ledgers(
+                        LedgerStart::Ledger(scan.next_unread),
+                        Some(PAGE_SIZE),
+                        None,
+                    ),
                 )
                 .await
             else {
@@ -934,14 +973,7 @@ fn evaluate(
         oracle.map_or_default(|scan| scan.answer),
     ];
     if let (Some(primary), Some(oracle)) = (primary, oracle) {
-        let mismatch = primary.entries.iter().find_map(|&(ledger, close)| {
-            oracle
-                .entries
-                .iter()
-                .find(|entry| entry.0 == ledger && entry.1 != close)
-                .map(|entry| (ledger, close, entry.1))
-        });
-        if let Some((ledger, left, right)) = mismatch {
+        if let Some((ledger, left, right)) = close_time_mismatch(primary, oracle) {
             answers[0].expiry_ledger = Some(ledger);
             answers[0].close_time = Some(left);
             answers[1].expiry_ledger = Some(ledger);
@@ -968,7 +1000,20 @@ fn evaluate(
     Ok(input)
 }
 
-/// A pair of independently decoded post-expiry ledgers releases only the sequence.
+/// The first ledger both scans read with different close times, as
+/// `(ledger, primary close, oracle close)` in Unix seconds.
+fn close_time_mismatch(primary: &Scan, oracle: &Scan) -> Option<(u32, u64, u64)> {
+    primary.entries.iter().find_map(|&(ledger, close)| {
+        oracle
+            .entries
+            .iter()
+            .find(|entry| entry.0 == ledger && entry.1 != close)
+            .map(|entry| (ledger, close, entry.1))
+    })
+}
+
+/// The sequence release when both endpoints report the same ledger with the same
+/// close time after `max_time`. It confirms no outcome.
 fn sequence_from_scans(primary: &Scan, oracle: &Scan) -> Option<SequenceReleaseInput> {
     let (Some(left), Some(right), Some(left_close), Some(right_close)) = (
         primary.upper,
@@ -994,20 +1039,19 @@ pub(crate) enum DecidedTransition {
     Failed {
         /// The agreed outcome.
         outcome: AgreedOutcome,
-        /// The fee the chain charged, between zero and the envelope's cap.
+        /// The fee the chain charged, from zero to the envelope's cap.
         fee_charged: i64,
     },
-    /// Both endpoints prove the envelope can never apply.
+    /// Both endpoints prove that the envelope can never apply.
     NotIncluded(NotIncludedProof),
 }
 
-/// A recovery transition decided from one pass's two-endpoint evidence.
+/// A transition decided from one pass's two-endpoint evidence.
 ///
-/// Only this module constructs one, from a verified recovery snapshot. It
-/// binds the operation, the attempt, the exposed envelope digest, the
-/// snapshot generation and the evidence digest. The operation facade
-/// rechecks the generation and identity before any accounting, so a
-/// decision from a stale snapshot or for another attempt commits nothing.
+/// It binds the operation, the attempt, the exposed envelope digest, the snapshot
+/// generation and the evidence digest. The recorder checks the generation and the
+/// identity again before any accounting, so a decision from a stale snapshot or for
+/// another attempt commits nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckedRecoveryDecision {
     operation_id: OperationId,
@@ -1020,7 +1064,8 @@ pub(crate) struct CheckedRecoveryDecision {
     recovery: RecoveryUpdate,
 }
 
-/// A checked decision bound to an authenticated claim or legacy exposure.
+/// What a pass proved about a recovery subject without an operation attempt, bound
+/// to the subject and the snapshot generation.
 pub(super) struct CheckedSubjectDecision {
     pub(super) subject: [u8; 32],
     pub(super) generation: u64,
@@ -1031,6 +1076,8 @@ pub(super) struct CheckedSubjectDecision {
 }
 
 impl CheckedRecoveryDecision {
+    /// The decision for the attempt `link` that the subject's claim belongs to. `None`
+    /// when the subject has no decided outcome.
     pub(super) fn from_claim(
         subject: &CheckedSubjectDecision,
         link: super::operations::OperationLink,
@@ -1047,9 +1094,9 @@ impl CheckedRecoveryDecision {
             recovery: RecoveryUpdate::default(),
         })
     }
-    /// A decision about `attempt`'s classic exposure, from evidence whose
-    /// ordered answers hash to `evidence_digest` and whose deciding primary
-    /// and oracle ledgers are `ledgers`.
+    /// The decision about `attempt`'s classic exposure. `evidence_digest` covers the
+    /// ordered answers, and `ledgers` holds the deciding primary and oracle ledgers.
+    /// `None` for an x402 exposure.
     pub(super) fn new(
         attempt: &RecoveryAttempt,
         evidence_digest: [u8; 32],
@@ -1132,7 +1179,7 @@ const RESULT_MISMATCH: &str = "result_mismatch";
 enum OutcomeClass {
     /// Both endpoints report the same valid inclusion of the exposed envelope.
     Decided(DecidedTransition),
-    /// Both endpoints report the transaction missing, with coverage.
+    /// Both endpoints report the transaction missing and name their retained range.
     Absent,
     /// The answers differ or are invalid; the detail names why.
     Disagreement(&'static str),
@@ -1140,14 +1187,14 @@ enum OutcomeClass {
     Pending(&'static str),
 }
 
-/// Classifies the ordered `[primary, oracle]` transaction answers against
-/// `attempt`'s exposure.
+/// Classifies the `[primary, oracle]` transaction answers against `attempt`'s
+/// exposure.
 ///
-/// An inclusion decides only when both endpoints report the same status,
-/// ledger, close time and the exposed transaction hash, and byte-equal
-/// envelope and result texts. The envelope text must hash to the exposed
-/// digest, and both XDRs must decode. The result code must agree with the
-/// status, and the charged fee must lie between zero and the envelope's cap.
+/// An inclusion decides only when both endpoints report the same status, ledger,
+/// close time and envelope and result texts, and the exposed transaction hash. The
+/// envelope text must hash to the exposed digest, and both XDR texts must decode.
+/// The result code must agree with the status, and the charged fee must lie from
+/// zero to the envelope's cap.
 #[must_use]
 fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> OutcomeClass {
     let ExposureIdentity::Classic {
@@ -1161,11 +1208,17 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
     classify_outcome_identity(*tx_hash, Some(*envelope_sha256), None, answers)
 }
 
-/// The shared inclusion classifier also accepts an authenticated unsigned claim.
+/// [`classify_outcome`] for a transaction hash. `signed` is the digest of the
+/// exposed envelope. A claim that never bound its signed envelope passes `claimed`
+/// instead, and the included transaction must then match the claimed unsigned
+/// identity.
 fn classify_outcome_identity(
     tx_hash: [u8; 32],
     signed: Option<[u8; 32]>,
-    claimed: Option<&super::ledger::DomainBinding>,
+    claimed: Option<(
+        stellar_agent_core::profile::caip2::Caip2,
+        &super::ledger::DomainBinding,
+    )>,
     answers: &[OutcomeAnswer; 2],
 ) -> OutcomeClass {
     use OutcomeClass as C;
@@ -1252,13 +1305,16 @@ fn classify_outcome_identity(
     ) else {
         return C::Disagreement(XDR_MALFORMED);
     };
-    if let Some(super::ledger::DomainBinding::Transaction {
-        unsigned_envelope_sha256,
-        source,
-        sequence,
-        max_time,
-        tx_hash: bound_hash,
-    }) = claimed
+    if let Some((
+        chain,
+        super::ledger::DomainBinding::Transaction {
+            unsigned_envelope_sha256,
+            source,
+            sequence,
+            max_time,
+            tx_hash: bound_hash,
+        },
+    )) = claimed
     {
         let Some((digest, included_source, included_sequence, included_bound)) =
             crate::operation_entry::recovered_unsigned_identity(&decoded)
@@ -1270,12 +1326,9 @@ fn classify_outcome_identity(
             || included_sequence != *sequence
             || max_time.is_none_or(|bound| bound != included_bound)
             || bound_hash != &tx_hash
-            || crate::submit::compute_local_tx_hash_hex(
-                &decoded,
-                stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
-            )
-            .ok()
-            .as_deref()
+            || crate::submit::compute_local_tx_hash_hex(&decoded, chain.network_passphrase())
+                .ok()
+                .as_deref()
                 != Some(local.as_str())
         {
             return C::Disagreement(ENVELOPE_MISMATCH);
@@ -1283,11 +1336,7 @@ fn classify_outcome_identity(
     } else if signed.is_none() {
         return C::Pending(MISSING_FIELD);
     }
-    let success = matches!(
-        decoded_result.result,
-        stellar_xdr::TransactionResultResult::TxSuccess(_)
-            | stellar_xdr::TransactionResultResult::TxFeeBumpInnerSuccess(_)
-    );
+    let success = crate::submit::is_success_result(&decoded_result.result);
     if success != (status == "SUCCESS") {
         return C::Disagreement(STATUS_RESULT_MISMATCH);
     }
@@ -1317,23 +1366,26 @@ fn classify_outcome_identity(
     })
 }
 
-/// The account answers of one pass: both endpoints', or the defect that
-/// keeps them from deciding.
+/// The account answers of both endpoints, or the defect that keeps them from
+/// deciding.
 type AccountRead = Result<[AccountAnswer; 2], &'static str>;
 
 /// The detail of an account answer below its endpoint's readiness ledger.
 const ACCOUNT_LEDGER_REGRESSED: &str = "account.ledger_regressed";
 
-/// A typed missing account, eligible for history only when both peers agree.
+/// The detail of an account the endpoint reports missing. Only when both report it,
+/// as after an account merge, may the history decide instead.
 const ACCOUNT_NOT_FOUND: &str = "account.not_found";
 
+/// The recorded sequence release, when both endpoints named the same ledger.
 fn matched_sequence_release(attempt: &RecoveryAttempt) -> Option<SequenceReleaseInput> {
     attempt
         .sequence_release
         .filter(|release| release.primary_ledger == release.witness_ledger)
 }
 
-/// Only a scan already durable before this run's hash reads can decide history.
+/// The end of a scan that was complete before this run read the transaction hash.
+/// Only such a scan can decide: the later absences then cover its whole interval.
 fn complete_history_end(
     run: &WireRecoveryRun,
     attempt: &RecoveryAttempt,
@@ -1345,22 +1397,22 @@ fn complete_history_end(
         .and_then(|scan| scan.end.map(|(ledger, _)| ledger))
 }
 
-/// Proves `attempt` not included, from a recorded sequence release and a
-/// positive finite `max_time`, by one of two branches.
+/// Proves that `attempt` was not included, after a recorded sequence release and
+/// for a finite positive `max_time`. The caller passes two absent outcomes.
 ///
-/// The account branch needs both account sequences strictly below the
-/// attempt's and each account ledger at or past that endpoint's expiry
-/// ledger. The complete-history branch needs two covered absences whose
-/// oldest ledgers reach back to the pre-exposure ledger and whose latest
-/// ledgers reach the stored scan end, with intact history. A regressed or
-/// failed account read decides nothing and falls back to nothing. A read
-/// that succeeds without both sequences below the attempt's, such as one
-/// that shows the sequence used, proves nothing by sequence and falls back
-/// to the complete-history branch.
+/// 1. By account: both account sequences lie strictly below the attempt's, in
+///    ledgers at or past the release. The transaction then neither ran nor can
+///    run.
+/// 2. By complete history: both endpoints retain the ledgers from the
+///    pre-exposure ledger to the end of the scan and report the transaction
+///    absent, and no earlier read lost history.
+///
+/// An account read that fails or regresses proves nothing and stops here. An
+/// account whose sequence reached the attempt's leaves the decision to the history.
 ///
 /// # Errors
 ///
-/// The pending detail when neither branch proves non-inclusion.
+/// The pending detail when neither way proves the non-inclusion.
 fn classify_non_inclusion(
     attempt: &RecoveryAttempt,
     outcome: &[OutcomeAnswer; 2],
@@ -1442,23 +1494,23 @@ fn classify_non_inclusion(
     }
 }
 
-/// The one transition a pass's evidence yields for an attempt, by priority.
+/// What a pass's evidence yields for an attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Observed {
     /// An outcome or a non-inclusion decides the attempt.
     Decided(DecidedTransition),
     /// The first sequence release, from the ledger scans.
     SequenceReleased(SequenceReleaseInput),
-    /// An outcome disagreement, which blocks every lower transition.
+    /// The outcomes disagree. Nothing below an outcome is then decided.
     Disagreement(&'static str),
     /// Nothing decides yet.
     Pending(&'static str),
 }
 
-/// Selects at most one transition for `attempt`: an outcome first, then the
-/// first sequence release from `sequence`, then non-inclusion. An outcome
-/// disagreement blocks the sequence release and non-inclusion. An already
-/// recorded matched sequence release is skipped and its proof kept.
+/// Selects at most one transition for `attempt`: an outcome, then the first
+/// sequence release from `sequence`, then a non-inclusion. An outcome disagreement
+/// blocks both of the latter, because one endpoint may have seen the inclusion. A
+/// recorded matched release is kept and not replaced.
 #[must_use]
 fn observe(
     attempt: &RecoveryAttempt,
@@ -1494,52 +1546,52 @@ fn observe(
     }
 }
 
-/// Results of a bounded recovery pass, separate from legacy reconciliation counts.
+/// The results of a bounded recovery call.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Requests issued under each allowance.
     pub requests: RecoveryRequests,
-    /// Completed evaluations; a refused later write may also have committed.
+    /// The attempts whose evaluation was committed. After a refused commit, one more may
+    /// have become durable.
     pub evaluated: usize,
     /// The first evidence this pass could not obtain or use.
     pub missing: Option<RecoveryFailure>,
-    /// Verified chain results and scheduling advice for retained classic attempts.
+    /// The verified results and scheduling advice of the retained classic attempts.
     pub attempts: Vec<RecoveryAttemptResult>,
-    /// The typed refusal, including whether state was unreadable.
+    /// The typed refusal. It says whether the state was unreadable.
     pub refusal: Option<RecoveryRefusal>,
-    /// Verified chain result or missing-evidence advice for a wallet-owned
-    /// mainnet subject without a retained operation attempt.
+    /// The verified result of a recovery subject without a retained operation
+    /// attempt.
     pub(crate) subject: Option<RecoverySubjectResult>,
 }
 
-/// An attempt's verified state or an ephemeral refusal before reservation.
+/// One attempt's verified state.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryAttemptResult {
     /// The authenticated transaction hash.
     pub tx_hash: [u8; 32],
-    /// The chain result or evidence collection advice.
+    /// The chain result, or advice on the missing evidence.
     pub(crate) result: RecoveryResult,
-    /// The existing authenticated decision and projection acknowledgement.
+    /// The committed decision, with the state of its receipt projection.
     pub(crate) settlement: Option<super::operations::CommittedDecision>,
-    /// Spent reservations, when interpreted authenticated metadata supplies them.
+    /// The spent reservations, when the stored run could be interpreted.
     pub(crate) reservations: Option<u8>,
-    /// The next unread ledger, when an authenticated scan supplies it.
+    /// The next ledger of the stored history scan.
     next_unread: Option<u32>,
     /// The owning operation.
     operation_id: OperationId,
     /// The attempt index.
     attempt_index: u32,
-    /// The authenticated lower bound needed by a future complete-history proof.
+    /// The ledger a complete history must start at.
     history_start: Option<u32>,
-    /// Normalized scheduling state, including resolved decisions.
+    /// The scheduling state.
     pub(crate) view: RecoveryRunView,
-    /// The contextual stop; prefix stops are advice and are not persisted.
+    /// The last stop. A stop before the reservation is advice and is not stored.
     pub stop: Option<RecoveryStop>,
-    // Whether the driver can select the attempt: an undecided classic exposure
-    // in `Sending`, `SentOutcomeUnknown`, or `Cancelled`. Otherwise no status
-    // call makes progress.
+    // Whether recovery can select the attempt. When it cannot, no status call makes
+    // progress.
     selectable: bool,
 }
 
@@ -1569,8 +1621,8 @@ pub async fn recover_sequences(
     recover_outcomes(store, profile, pair, writer, tx_hash).await
 }
 
-/// A failed commit can select either durable image. One verified read
-/// after the refusal describes all selected sequences.
+/// Describes the selected sequences after a refused commit, from one verified read.
+/// A failed commit can leave either the old or the new image.
 fn sequence_failure_detail(status: &OperationStatus<'_>, attempts: &[RecoveryAttempt]) -> String {
     let (states, refusal) = match status.sequence_release_states(attempts) {
         Ok(states) => (states, String::new()),
@@ -1587,11 +1639,9 @@ fn sequence_failure_detail(status: &OperationStatus<'_>, attempts: &[RecoveryAtt
     )
 }
 
-/// Wraps a store refusal of the reservation, the release or stop, the
-/// decision write or a native release in the verified progress of
-/// `selected`, with `; decided: N` when N of them hold a committed
-/// decision, and `; native releases: N of M` when N of the M `candidates`
-/// no longer owe a release. Every other refusal returns unchanged.
+/// Adds the verified progress of `selected` to a store refusal: its released and held
+/// sequences, the released native `candidates`, and the attempts with a committed
+/// decision. Any other refusal returns unchanged.
 fn progress_context(
     status: &OperationStatus<'_>,
     selected: &[RecoveryAttempt],
@@ -1631,8 +1681,8 @@ fn progress_context(
     error.with_context(detail)
 }
 
-/// One attempt's evaluated pass: its evidence commit and, when the evidence
-/// decides it, the decided transition with its digest and deciding ledgers.
+/// One evaluated attempt: the evidence to commit and, when it decides, the
+/// transition with its digest and deciding ledgers.
 struct Evaluated {
     attempt: RecoveryAttempt,
     input: EvidenceInput,
@@ -1640,9 +1690,8 @@ struct Evaluated {
     stop: Option<RecoveryStop>,
 }
 
-/// Reads one account through the attempt allowance. The inner error is
-/// the pending detail, with the regression code apart from every other
-/// failure; the outer error is the pass deadline.
+/// Reads one account through the attempt allowance. The inner error is the pending
+/// detail. The outer error is the call deadline.
 async fn account_read(
     client: &StellarRpcClient,
     account: &str,
@@ -1692,10 +1741,9 @@ async fn account_read(
     }
 }
 
-/// The evidence rows of the answers that `read` marks as read when the
-/// other endpoint's read failed. The missing side hashes as an all-null
-/// answer, so the digest names the pair as read. No decision follows from
-/// these rows.
+/// The evidence rows of the endpoints marked in `read`, when the other endpoint's
+/// read failed. The missing side hashes as an all-null answer. No decision follows
+/// from these rows.
 fn partial_rows(
     answers: &[OutcomeAnswer; 2],
     read: [bool; 2],
@@ -1722,9 +1770,9 @@ fn partial_rows(
     .collect())
 }
 
-/// The evidence row of the one account answer read when the other endpoint's
-/// account read failed. The failed side hashes as an all-null answer. A
-/// complete or empty pair yields no rows, and no decision follows from them.
+/// The evidence row of the one account answer, when the other endpoint's account read
+/// failed. The failed side hashes as an all-null answer. No decision follows from
+/// this row.
 fn partial_account_rows(
     reads: [Result<AccountAnswer, &'static str>; 2],
     shared_ledgers: (Option<u32>, Option<u32>),
@@ -1747,8 +1795,8 @@ fn partial_account_rows(
     .collect())
 }
 
-/// Evaluates one attempt from its transaction answers, the sequence scans
-/// and, after a recorded release, the account answers.
+/// Evaluates one attempt from its transaction answers, its ledger reads and, after a
+/// recorded release, the account answers.
 #[allow(
     clippy::too_many_arguments,
     reason = "the observations and the durable history gate"
@@ -1763,10 +1811,9 @@ fn evaluate_outcome(
     detail: &str,
     history_end: Option<u32>,
 ) -> Result<Evaluated, WindowStoreError> {
-    // A transaction answer whose retention starts after the pre-exposure
-    // ledger proves history loss. The sticky flag is set before
-    // classification and persists with the pass state, also for an attempt
-    // whose sequence release is already recorded.
+    // An endpoint whose retention starts after the pre-exposure ledger could have
+    // dropped the inclusion. The flag is set before the classification, and it is
+    // stored, so no later pass takes the history for complete.
     let mut seen = attempt.clone();
     if let Some(answers) = &outcome
         && answers.iter().any(|answer| {
@@ -1855,8 +1902,8 @@ fn evaluate_outcome(
             } else {
                 update.disagreements = attempt.recovery.disagreements;
                 update.last_outcome = Some("evidence_pending".to_owned());
-                // Without an answer pair, the pass's own detail, such as an
-                // unreachable endpoint, names why nothing decides.
+                // Without both answers, the caller's detail names why nothing decides, such as
+                // an unreachable endpoint.
                 update.diagnostic = Some(if outcome_read {
                     observed.to_owned()
                 } else {
@@ -1887,6 +1934,9 @@ fn run_view(attempt: &RecoveryAttempt, now: u64) -> RecoveryRunView {
     )
 }
 
+/// The stored stop of a pass: from `failure` when a read failed, otherwise from
+/// `reason` and `stage`. An automatic stop gets its next retry time, which for an
+/// unexpired envelope is not before its expiry.
 fn contextual_stop(
     failure: Option<RecoveryFailure>,
     reason: RecoveryStopReason,
@@ -1992,16 +2042,23 @@ fn contextual_stop(
 }
 
 struct Driver<'a> {
+    requirements: ProtectionRequirements,
+    surface: RecoverySurface,
     store: &'a PersistedWindowStore,
     profile: &'a Profile,
     writer: &'a Arc<Mutex<AuditWriter>>,
-    /// An explicit request may reserve an eligible stopped attempt early.
+    /// Whether an explicit request may run a stopped attempt before its retry time.
     retry: bool,
-    /// The release obligations this call may release once proved due.
+    /// The obligations this call may release once both endpoints prove them due.
     candidates: &'a [ReleaseObligation],
 }
 
 impl Driver<'_> {
+    /// Reads `attempt` again and checks that this run still owns it.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid` when the exposure or the stored run changed.
     fn fresh(
         &self,
         attempt: &RecoveryAttempt,
@@ -2026,7 +2083,8 @@ impl Driver<'_> {
             })
     }
 
-    /// Commits one run write and appends its transitions to `committed`.
+    /// Commits one run write. The transitions it committed go to `committed`, even when
+    /// a later part of the write refuses.
     fn write(
         &self,
         committed: &mut CommittedBatch,
@@ -2046,16 +2104,16 @@ impl Driver<'_> {
             &mut *writer,
             uuid::Uuid::new_v4().to_string(),
         );
-        let written = recorder.write_recovery_run(attempt, input, run, decision);
+        let written = recorder.write_recovery_run(self.surface, attempt, input, run, decision);
         committed.append(recorder.take_committed());
         written
     }
 
-    /// Releases each candidate that the verified pair proves due at its
-    /// paired observation, through the window's own recheck and atomic
-    /// release, without the operator's clear. Each release starts only
-    /// before the call deadline and while both observations are fresh; a
-    /// committed release stands when a later one stops or refuses.
+    /// Releases each candidate that both endpoints prove due, without an operator's
+    /// clear. The window checks each one again under its lock.
+    ///
+    /// A release starts only before the call deadline and while both observations are
+    /// fresh. A committed release stands when a later one stops or refuses.
     fn release_due(
         &self,
         committed: &mut CommittedBatch,
@@ -2119,7 +2177,7 @@ impl Driver<'_> {
     }
 }
 
-/// What one driver call returns besides its durable writes.
+/// What one call returns besides its durable writes.
 struct Collected {
     /// The reached attempts, each reserved and then stopped or decided.
     evaluated: Vec<Evaluated>,
@@ -2127,15 +2185,14 @@ struct Collected {
     requests: RecoveryRequests,
     /// The first evidence the call could not obtain or use.
     missing: Option<RecoveryFailure>,
-    /// The ephemeral cause that left the remaining attempts unreached.
+    /// The cause that left the remaining attempts unread. It is not stored.
     unreached: Option<RecoveryFailure>,
 }
 
-/// Runs the shared prefix, releases the due `driver.candidates`, then
-/// reserves, stops or decides each reached attempt of `attempts`, at most
-/// four, within the attempt and shared allowances and the call deadline.
-/// With `driver.retry`, an eligible stopped attempt reserves a fresh
-/// explicit run even before its retry time.
+/// Checks both endpoints, releases the due candidates of `driver`, then reserves and
+/// stops or decides each of `attempts` that is due, within the request allowances
+/// and the call deadline. With `driver.retry`, an eligible stopped attempt runs
+/// before its retry time.
 async fn collect_outcomes(
     driver: &Driver<'_>,
     pair: &EndpointPair<'_>,
@@ -2153,7 +2210,7 @@ async fn collect_outcomes(
         missing: budget.failure,
         unreached: budget.failure,
     };
-    let oracle_client = match pair.verify(budget).await {
+    let oracle_client = match pair.verify(driver.requirements, budget).await {
         Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => return Err(RecoveryError::EndpointIdentity(error)),
         Err(IdentityFailure::Read) => return Ok(prefix(budget)),
@@ -2228,8 +2285,7 @@ async fn collect_outcomes(
             .and_then(|r| r.record())
             .and_then(|r| r.scan.clone())
             .filter(|_| !explicit || explicit_retry_keeps_scan(&view));
-        // An explicit run takes reservation slot one; this reservation write
-        // replaces the previous usage, so no separate counter write exists.
+        // An explicit run starts the count of automatic runs again.
         let spent = if explicit {
             0
         } else {
@@ -2263,6 +2319,8 @@ async fn collect_outcomes(
             stop: None,
             scan: saved_scan,
         };
+        // Refuses before the reservation when the stop of this run could not name its
+        // retry time.
         recovery_retry_time(run.run_deadline_ms, run.consecutive_stops)?;
         driver.write(
             committed,
@@ -2439,7 +2497,6 @@ async fn collect_outcomes(
                 ),
             )?;
             accounts = if absent_accounts {
-                // Both failures came from typed absence in this account pair.
                 budget.failure = None;
                 None
             } else {
@@ -2491,6 +2548,7 @@ async fn collect_outcomes(
             && budget.failure.is_none()
             && let Some(release) = matched_sequence_release(&owned)
         {
+            // The scan may use the whole call's allowance, so later attempts may stay unread.
             budget.attempt_limit = ATTEMPT_REQUESTS;
             let tips = [scans.0.as_ref(), scans.1.as_ref()]
                 .map(|scan| scan.and_then(|s| s.answer.latest_ledger).unwrap_or(0));
@@ -2540,7 +2598,7 @@ async fn collect_outcomes(
                 recovery.last_outcome = Some("evidence_pending".to_owned());
                 recovery.diagnostic = Some("coverage_required".to_owned());
             }
-            // A legacy release does not change an untimed run's hash-only stop.
+            // An untimed attempt keeps its own stop, since no coverage can expire it.
             if timed {
                 budget.context(
                     RecoveryEndpoint::Primary,
@@ -2671,8 +2729,7 @@ async fn collect_outcomes(
     })
 }
 
-/// Whether a `NOT_FOUND` answer has positive ordered oldest and latest
-/// ledgers and close times, with the latest ledger at or above `target`.
+/// Whether a `NOT_FOUND` answer names a valid retained range that reaches `target`.
 fn not_found_covers(observed: &crate::ObservedTransaction, target: Option<u32>) -> bool {
     let closes = (
         canonical_time(observed.oldest_ledger_close_time.as_ref()),
@@ -2689,7 +2746,8 @@ fn not_found_covers(observed: &crate::ObservedTransaction, target: Option<u32>) 
     )
 }
 
-/// Runs `recover_outcomes_committed` with `retry = false` and a fresh committed batch.
+/// Runs `recover_outcomes_committed` as [`RecoverySurface::Dispatch`] with
+/// `retry = false` and a fresh committed batch.
 ///
 /// # Errors
 /// Returns the errors of `recover_outcomes_committed`.
@@ -2708,44 +2766,42 @@ pub async fn recover_outcomes(
         writer,
         tx_hash,
         false,
+        RecoverySurface::Dispatch,
         &mut CommittedBatch::default(),
     )
     .await
 }
 
-/// Runs bounded recovery over the four oldest runnable classic attempts.
-/// A hash selects one attempt, including its non-runnable scheduling result.
-/// Each reached attempt reserves a lease and can release and decide in this call.
-/// Reports also include retained classic attempts with no runnable work.
+/// Runs one bounded recovery call over the oldest runnable classic attempts.
 ///
-/// The same pass releases native obligations: x402 entries and terminal
-/// timed classic attempts that both endpoints prove due, at the smaller
-/// paired ledger and close time, before any classic attempt runs. A store
-/// with such candidates and no classic work still reads the shared
-/// prefix; untimed releases stay with the operator's clear. A hash selects
-/// only its own attempt's obligation. Obligations take no classic slot.
+/// A hash narrows the call to its attempt or, without one, to its subject without an
+/// operation attempt. The call reads a selected attempt only when it is due, when a
+/// changed configuration reopens it, or when `retry` starts an explicit run. An attempt
+/// that `retry` may not reserve keeps every selected attempt from being read.
 ///
-/// The shared prefix writes nothing. Production dispatch and targeted status
-/// recovery each call this driver once. Receipt replacement and
-/// acknowledgement remain separate.
+/// First, an exposed attempt that a crash left in `Sending` moves to
+/// `SentOutcomeUnknown`. Then the call checks both endpoints and releases the native
+/// obligations that both prove due, at the smaller of their ledgers and close times.
+/// Last, each due attempt reserves a lease and is stopped or decided. An untimed
+/// obligation needs the operator's clear and is not released here.
 ///
-/// Appends every transition its writes commit to `committed`. Transitions
-/// committed before a later refusal stay there. With `retry`, the
-/// hash-selected attempt may start an explicit run; the untargeted
-/// selection reads only runnable attempts and ignores it.
+/// The caller replaces the receipts and acknowledges the decisions afterwards. Every
+/// committed transition is appended to `committed` and stays there after a later
+/// refusal. `surface` names the caller in the audit rows of checked subjects.
 ///
-/// The driver binds no host. On mainnet the caller passes a `pair` whose
-/// hosts the enablement verified in the same process.
+/// The call verifies no host. Protected recovery requires a `pair` whose hosts the
+/// enablement verified in the same process.
 ///
 /// # Errors
-/// Returns snapshot, audit and commit errors. An endpoint on another network
-/// or protocol refuses the pass before any commit. A store refusal of the
-/// reservation, the release or stop, the decision write or a native release
-/// returns [`RecoveryError::Context`] around the store root, with the
-/// verified progress of the selected attempts, `; decided: N` when N of
-/// them hold a committed decision, and `; native releases: N of M` when
-/// the pass had M release candidates. Releases committed before a refusal
-/// stand.
+///
+/// Returns snapshot, audit and commit errors. An endpoint on another network or
+/// protocol refuses before any attempt is reserved, released or decided. A store
+/// refusal of a later write returns [`RecoveryError::Context`] with the verified
+/// progress. What was committed before a refusal stands.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass arguments plus the audited surface and the caller's batch"
+)]
 pub(crate) async fn recover_outcomes_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2753,14 +2809,20 @@ pub(crate) async fn recover_outcomes_committed(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
     committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
-    match recover_reported(store, profile, pair, writer, tx_hash, retry, committed).await {
+    match recover_reported(
+        store, profile, pair, writer, tx_hash, retry, surface, committed,
+    )
+    .await
+    {
         Err(error) if error.report().is_none() => {
             let report = RecoveryReport::refused(
                 &OperationStatus::new(store, profile),
                 tx_hash,
                 error.code(),
+                None,
             );
             Err(error.with_report(report))
         }
@@ -2768,6 +2830,10 @@ pub(crate) async fn recover_outcomes_committed(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of recover_outcomes_committed"
+)]
 async fn recover_reported(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2775,11 +2841,15 @@ async fn recover_reported(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
     committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
     let status = OperationStatus::new(store, profile);
     let now_ms = super::store::now_ms()?;
-    if profile.chain_id.is_mainnet() && status.has_exposed_sending(tx_hash)? {
+    let Some(requirements) = status.recovery_requirements(None)? else {
+        return Ok(RecoveryReport::default());
+    };
+    if status.has_exposed_sending(tx_hash)? {
         let mut guard = writer.lock().map_err(|_| WindowStoreError::Invalid {
             detail: "audit writer mutex is poisoned".to_owned(),
         })?;
@@ -2789,36 +2859,38 @@ async fn recover_reported(
             &mut *guard,
             uuid::Uuid::new_v4().to_string(),
         );
-        let promoted = recorder.promote_exposed_sending(tx_hash)?;
+        recorder.promote_exposed_sending(tx_hash)?;
         committed.append(recorder.take_committed());
-        let _ = promoted;
     }
     let attempts = status.runnable_snapshot(tx_hash, now_ms)?;
-    if attempts.is_empty() && tx_hash.is_some() && profile.chain_id.is_mainnet() {
+    if attempts.is_empty() && tx_hash.is_some() {
         let (_, subjects) = status.detached_snapshot(tx_hash)?;
         if !subjects.is_empty() {
-            return recover_detached(store, profile, &pair, writer, tx_hash, retry).await;
+            return recover_detached(
+                store,
+                profile,
+                &pair,
+                writer,
+                tx_hash,
+                retry,
+                surface,
+                requirements,
+                committed,
+            )
+            .await;
         }
     }
     // An untimed release needs the operator's clear, so it starts no pass.
-    let candidates: Vec<_> = if profile.chain_id.is_mainnet() {
-        status
-            .release_candidates(tx_hash)?
-            .into_iter()
-            .filter(|candidate| candidate.kind != ObligationKind::TerminalUntimed)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if !profile.chain_id.is_mainnet() || (attempts.is_empty() && candidates.is_empty()) {
-        return if profile.chain_id.is_mainnet() {
-            RecoveryReport::read(&status, tx_hash, now_ms).map_err(RecoveryError::from)
-        } else {
-            Ok(RecoveryReport::default())
-        };
+    let candidates: Vec<_> = status
+        .release_candidates(tx_hash)?
+        .into_iter()
+        .filter(|candidate| candidate.kind != ObligationKind::TerminalUntimed)
+        .collect();
+    if attempts.is_empty() && candidates.is_empty() {
+        return RecoveryReport::read(&status, tx_hash, now_ms).map_err(RecoveryError::from);
     }
-    // A refused explicit request selects no attempt, so neither the due
-    // advice nor a configuration reopening reaches a hash read or a write.
+    // A refused explicit request selects no attempt, so it neither reads nor
+    // writes for one that is due anyway.
     let refused = retry
         && attempts
             .iter()
@@ -2840,6 +2912,8 @@ async fn recover_reported(
         Vec::new()
     } else {
         let driver = Driver {
+            requirements,
+            surface,
             store,
             profile,
             writer,
@@ -2850,7 +2924,7 @@ async fn recover_reported(
         let collected = collect_outcomes(&driver, &pair, &runnable, now_ms, committed, &mut budget)
             .await
             .map_err(|error| {
-                let mut report = RecoveryReport::refused(&status, tx_hash, error.code());
+                let mut report = RecoveryReport::refused(&status, tx_hash, error.code(), None);
                 report.requests = budget.used;
                 report.evaluated = budget.completed;
                 report.missing = budget.failure;
@@ -2885,13 +2959,15 @@ async fn recover_reported(
     report.attempts = RecoveryReport::read(&status, tx_hash, now_ms)?.attempts;
     if report.missing.is_some() {
         report.refusal = Some(RecoveryRefusal {
-            code: "recovery.needs_evidence",
+            code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
+            message: None,
         });
     } else if refused {
         report.refusal = Some(RecoveryRefusal {
             code: SubmissionError::RecoveryRetryRefused.code(),
             state_unavailable: false,
+            message: None,
         });
     }
     for attempt in &attempts {
@@ -2950,10 +3026,16 @@ async fn recover_reported(
     Ok(report)
 }
 
-/// Uses the common classifiers and run bounds for authenticated claims and orphan exposures.
+/// Runs one bounded pass over a recovery subject without an operation attempt: a
+/// signed claim, or an exposure no operation owns. It decides from an inclusion and
+/// can release the sequence, but proves no non-inclusion.
+///
+/// Every transition its writes commit is appended to `committed`, also when a later
+/// step refuses.
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "shared bounded pass over detached recovery subjects"
+    reason = "shared bounded pass over detached recovery subjects with the caller's batch"
 )]
 async fn recover_detached(
     store: &PersistedWindowStore,
@@ -2962,6 +3044,9 @@ async fn recover_detached(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
+    requirements: ProtectionRequirements,
+    committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
     use super::recovery_run::RecoveryRunSnapshot;
     let status = OperationStatus::new(store, profile);
@@ -3019,6 +3104,7 @@ async fn recover_detached(
             report.refusal = Some(RecoveryRefusal {
                 code: SubmissionError::RecoveryRetryRefused.code(),
                 state_unavailable: false,
+                message: None,
             });
         }
         return Ok(report);
@@ -3031,8 +3117,9 @@ async fn recover_detached(
         report.missing = budget.failure;
         if budget.failure.is_some() {
             report.refusal = Some(RecoveryRefusal {
-                code: "recovery.needs_evidence",
+                code: NEEDS_EVIDENCE_CODE,
                 state_unavailable: false,
+                message: None,
             });
         }
         if let Some(reason) = reason {
@@ -3051,10 +3138,14 @@ async fn recover_detached(
                     RecoveryAction::TargetedStatus
                 },
             };
+            if reason == RecoveryReason::ConfigurationRequired {
+                entry.class = Some(RecoveryClass::Explicit);
+                entry.earliest_retry_ms = None;
+            }
         }
         Ok(report)
     };
-    let oracle_client = match pair.verify(&mut budget).await {
+    let oracle_client = match pair.verify(requirements, &mut budget).await {
         Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => {
             let mut report =
@@ -3062,6 +3153,7 @@ async fn recover_detached(
             report.refusal = Some(RecoveryRefusal {
                 code: error.code(),
                 state_unavailable: false,
+                message: None,
             });
             return Err(RecoveryError::EndpointIdentity(error).with_report(report));
         }
@@ -3095,20 +3187,22 @@ async fn recover_detached(
         stop: None,
         scan: None,
     };
-    let write = |generation,
-                 expected: &super::operations::DetachedRecovery,
-                 run: &WireRecoveryRun,
-                 proof: Option<&CheckedSubjectDecision>| {
+    let mut write = |generation,
+                     expected: &super::operations::DetachedRecovery,
+                     run: &WireRecoveryRun,
+                     proof: Option<&CheckedSubjectDecision>| {
         let mut writer = writer.lock().map_err(|_| WindowStoreError::Invalid {
             detail: "audit writer mutex is poisoned".to_owned(),
         })?;
-        OperationRecorder::new(
+        let mut recorder = OperationRecorder::new(
             store,
             profile,
             &mut *writer,
             uuid::Uuid::new_v4().to_string(),
-        )
-        .write_detached_recovery(generation, expected, run, proof)
+        );
+        let written = recorder.write_detached_recovery(surface, generation, expected, run, proof);
+        committed.append(recorder.take_committed());
+        written
     };
     write(generation, &subject, &run, None)?;
     let (generation, fresh) = status.detached_snapshot(tx_hash)?;
@@ -3154,7 +3248,10 @@ async fn recover_detached(
         owned.tx_hash,
         owned.signed,
         if owned.signed.is_none() {
-            owned.binding.as_ref()
+            owned
+                .binding
+                .as_ref()
+                .map(|binding| (requirements.chain(), binding))
         } else {
             None
         },
@@ -3171,38 +3268,37 @@ async fn recover_detached(
             answers[1].latest_ledger.unwrap_or(0),
         ),
     };
-    let mut scan_disagreement = false;
+    // An untimed subject has no expiry bound, so its stops name no target.
+    let target = timed.then(|| {
+        primary
+            .report
+            .latest_ledger
+            .min(oracle.report.latest_ledger)
+    });
+    let mut close_times_disagree = false;
     if let OutcomeClass::Decided(transition) = &class {
         proof.transition = Some(transition.clone());
     } else if class == OutcomeClass::Absent
-        && timed
+        && let Some(target) = target
         && owned.sequence_release.is_none()
         && budget.failure.is_none()
         && !primary.stale()
         && !oracle.stale()
-    {
-        let target = primary
-            .report
-            .latest_ledger
-            .min(oracle.report.latest_ledger);
-        if answers
+        && answers
             .iter()
             .all(|answer| answer.latest_ledger.is_some_and(|latest| latest >= target))
-        {
-            let left =
-                history_for_bound(pair.primary, &primary, &mut budget, max_time, true, target)
-                    .await;
-            let right =
-                history_for_bound(oracle_client, &oracle, &mut budget, max_time, false, target)
-                    .await;
-            if let (Ok(Some(left)), Ok(Some(right))) = (left, right) {
-                if let Some(seq) = sequence_from_scans(&left, &right) {
-                    proof.sequence = Some(seq);
-                    proof.digest = answer_digest(&[left.answer, right.answer])?;
-                    proof.ledgers = (seq.primary_ledger, seq.witness_ledger);
-                } else if left.upper.is_some() && right.upper.is_some() {
-                    scan_disagreement = true;
-                }
+    {
+        let left =
+            history_for_bound(pair.primary, &primary, &mut budget, max_time, true, target).await;
+        let right =
+            history_for_bound(oracle_client, &oracle, &mut budget, max_time, false, target).await;
+        if let (Ok(Some(left)), Ok(Some(right))) = (left, right) {
+            if close_time_mismatch(&left, &right).is_some() {
+                close_times_disagree = true;
+            } else if let Some(seq) = sequence_from_scans(&left, &right) {
+                proof.sequence = Some(seq);
+                proof.digest = answer_digest(&[left.answer, right.answer])?;
+                proof.ledgers = (seq.primary_ledger, seq.witness_ledger);
             }
         }
     }
@@ -3211,15 +3307,16 @@ async fn recover_detached(
         run.phase = RecoveryRunPhase::Resolved;
         run.consecutive_stops = 0;
     } else {
-        let (reason, stage) = if matches!(class, OutcomeClass::Disagreement(_)) || scan_disagreement
-        {
+        let (reason, stage) = if matches!(class, OutcomeClass::Disagreement(_)) {
             (RecoveryStopReason::Disagreement, RecoveryStage::Hash)
+        } else if close_times_disagree {
+            (RecoveryStopReason::Disagreement, RecoveryStage::Target)
         } else if budget.failure.is_some() {
             (RecoveryStopReason::MissingField, RecoveryStage::Hash)
         } else if class == OutcomeClass::Absent && !timed {
             (RecoveryStopReason::Untimed, RecoveryStage::Hash)
         } else if class == OutcomeClass::Absent && seq_released_now {
-            (RecoveryStopReason::CoverageRequired, RecoveryStage::Target)
+            (RecoveryStopReason::CoverageRequired, RecoveryStage::Account)
         } else if class == OutcomeClass::Absent && timed {
             (RecoveryStopReason::AwaitingExpiry, RecoveryStage::Target)
         } else {
@@ -3230,7 +3327,7 @@ async fn recover_detached(
             budget.failure,
             reason,
             stage,
-            None,
+            target,
             super::store::now_ms()?,
             run.consecutive_stops,
             max_time,
@@ -3244,18 +3341,20 @@ async fn recover_detached(
     report.missing = budget.failure;
     if report.missing.is_some() {
         report.refusal = Some(RecoveryRefusal {
-            code: "recovery.needs_evidence",
+            code: NEEDS_EVIDENCE_CODE,
             state_unavailable: false,
+            message: None,
         });
     }
     Ok(report)
 }
 
-/// Runs `claim` under the window lock with the committed sequence releases
-/// and the approval carriers of `operation`, the operation the claim
-/// continues. The `_writer` borrow proves the caller holds the audit writer
-/// guard, so the order stays writer, window, then the receipt lock `claim`
-/// takes.
+/// Runs `claim` under the window lock with the committed sequence releases and the
+/// approval carriers of `operation`, the operation the claim continues.
+///
+/// The window is verified first, so an unverifiable one refuses before `claim`. The
+/// `_writer` borrow proves that the caller holds the audit writer, which keeps the
+/// lock order: writer, window, then the receipt lock that `claim` takes.
 pub(crate) fn with_sequence_releases<T>(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -3272,23 +3371,23 @@ pub(crate) fn with_sequence_releases<T>(
     )))
 }
 
-/// Independent submission provenance and the primary accounting observation.
+/// What a submission observed before it exposed its transaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SubmissionObservation {
-    /// The minimum latest ledger, absent when either endpoint read fails.
+    /// The smaller latest ledger of both endpoints, where a complete history must start.
+    /// `None` without an oracle answer.
     pub pre_exposure_ledger: Option<u32>,
-    /// The valid primary observation, independent of oracle availability.
+    /// The primary's observation, which does not depend on the oracle. `None` when the
+    /// clock could not be read.
     pub observation: Option<WindowObservation>,
 }
 
-/// Records optional recovery provenance from a mandatory primary readiness
-/// `report` and one bounded oracle ledger read under `deadline`.
+/// Observes the ledger bounds before a submission, from the primary's readiness
+/// `report` and at most two oracle requests under `deadline`.
 ///
-/// The caller must establish primary readiness before calling this helper; no
-/// primary RPC request is issued here. The oracle ledger read starts at the
-/// oracle's own latest ledger, so an oracle behind the primary still yields
-/// its bound. An unavailable oracle read leaves `pre_exposure_ledger` absent
-/// without weakening the primary readiness gate.
+/// The caller must have passed the primary readiness check, since no primary request is
+/// sent here. A failed oracle read does not stop the submission: it leaves
+/// `pre_exposure_ledger` absent, and recovery can then prove no complete history.
 pub async fn submission_observation(
     oracle: Option<&StellarRpcClient>,
     report: &OperationalReport,
@@ -3311,32 +3410,26 @@ pub async fn submission_observation(
     }
 }
 
-/// The deadline of the submission's oracle bound read.
+/// The deadline of the oracle read before a submission.
 ///
-/// The read takes at most half of `authorization`'s remaining lifetime and at
-/// most the one-ledger read timeout, so a slow oracle leaves the
-/// authorization the rest of its lifetime for signing and the send.
-/// Without mainnet writes no mainnet authorization exists, so the read gets no time.
+/// It is at most half of `authorization`'s remaining lifetime and at most the
+/// one-ledger read timeout, so a slow oracle leaves time to sign and send.
 #[must_use]
-pub fn bound_read_deadline(
-    authorization: &crate::mainnet::authorization::MainnetTxSignAuthorization,
+pub fn bound_read_deadline<C: crate::CheckedChain>(
+    authorization: &crate::checked::authorization::Authorization<
+        C,
+        crate::checked::authorization::Transaction,
+    >,
 ) -> Instant {
-    #[cfg(feature = "mainnet-write")]
-    {
-        let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
-            authorization.header.expires_at_ms.saturating_sub(now_ms)
-        });
-        let share = Duration::from_millis(remaining_ms / 2);
-        Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = authorization;
-        Instant::now()
-    }
+    let remaining_ms = crate::clock::now_ms().map_or(0, |now_ms| {
+        authorization.header.expires_at_ms.saturating_sub(now_ms)
+    });
+    let share = Duration::from_millis(remaining_ms / 2);
+    Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)
 }
 
-/// Reads the oracle's latest ledger, then one ledger from it.
+/// The oracle's latest ledger, from an answer that also names a valid retained
+/// range.
 async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> Option<u32> {
     let latest =
         crate::operational::await_before_deadline(deadline, client.inner.get_latest_ledger())
@@ -3346,7 +3439,7 @@ async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> O
         deadline,
         client
             .inner
-            .get_ledgers(LedgerStart::Ledger(latest.sequence), Some(1), None),
+            .get_ledgers(LedgerStart::Ledger(latest.sequence), Some(PAGE_SIZE), None),
     )
     .await?
     .ok()?;
@@ -3368,7 +3461,7 @@ async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> O
 /// # Errors
 /// Returns the store's refusal of any step, and a receipt-store failure or a
 /// receipt claim that records no new receipt as [`WindowStoreError::Invalid`].
-#[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
+#[cfg(feature = "test-helpers")]
 #[doc(hidden)]
 pub fn canonical_retry_fixture(
     store: &PersistedWindowStore,
@@ -3439,7 +3532,7 @@ pub fn canonical_retry_fixture(
         rule_index: 0,
         evaluated_at_ms: now,
         governing_until_ms: now + 600_000,
-        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+        scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
     });
     let mint = MintRequest {
         pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
@@ -3451,14 +3544,14 @@ pub fn canonical_retry_fixture(
             sequence,
             max_time: None,
         },
-        consumer: crate::mainnet::MainnetConsumer::CliPay,
+        consumer: crate::checked::CheckedConsumer::CliPay,
         policy_sequence: pinned.sequence(),
         policy_digest: pinned.digest(),
         authority,
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
-        bindings: crate::mainnet::digest::BindingFacts {
+        bindings: crate::checked::digest::BindingFacts {
             endpoint: None,
             signer: [1; 32],
             policy: [2; 32],
@@ -3801,7 +3894,7 @@ mod tests {
     /// close time and zeroes the other amount. Both write a settled row at
     /// the inclusion ledger and keep the stored observation's clock out.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_success_keeps_debit_and_failure_keeps_only_fee_and_counts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3887,7 +3980,7 @@ mod tests {
     /// native amount counted and name the evidenced release code on the
     /// audit row.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_non_inclusion_releases_all_holds_and_native_amounts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4024,97 +4117,148 @@ mod tests {
         }
     }
 
+    /// A pending submission whose envelope carries an `Address` entry, the form
+    /// a new plan refuses, settles from matching endpoint evidence.
+    #[test]
+    fn recovery_settles_a_pending_envelope_with_an_address_entry() {
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
+        let signed = SignedTestEnvelope::builder([1; 32])
+            .sequence(7)
+            .time_bounds(0, 10)
+            .invoke_host_function(crate::signed_intent::test_helpers::address_form_invocation())
+            .build();
+        let envelope =
+            TransactionEnvelope::from_xdr_base64(signed.envelope_xdr(), Limits::none()).unwrap();
+        assert_eq!(
+            crate::BindFacts::from_envelope(
+                &envelope,
+                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE
+            )
+            .unwrap_err(),
+            "auth_subjects"
+        );
+        let envelope_sha256 = Sha256::digest(signed.envelope_xdr()).into();
+        let mut attempt = exposed(false);
+        attempt.exposure = ExposureIdentity::Classic {
+            envelope_sha256,
+            tx_hash: stellar_agent_core::hex::decode_lower_hex32(signed.tx_hash_hex()).unwrap(),
+            sequence: 7,
+            max_time: 10,
+            receipt: stellar_agent_core::hex::encode(&envelope_sha256),
+        };
+        let answer = OutcomeAnswer {
+            tx_hash: Some(signed.tx_hash_hex().to_owned()),
+            envelope_xdr: Some(signed.envelope_xdr().to_owned()),
+            ..included("SUCCESS", result_text(true, 50))
+        };
+        assert!(matches!(
+            classify_outcome(&attempt, &[answer.clone(), answer]),
+            OutcomeClass::Decided(DecidedTransition::Succeeded(_))
+        ));
+    }
+
     #[test]
     fn claimed_pair_inclusion_requires_unsigned_identity() {
+        use stellar_agent_core::profile::caip2::Caip2;
         use stellar_xdr::{ReadXdr, WriteXdr};
-        let unsigned = envelope_text(CAP);
-        let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
-            &unsigned,
-            stellar_xdr::Limits::none(),
-        )
-        .unwrap();
-        let (digest, source, sequence, max_time) =
-            crate::operation_entry::recovered_unsigned_identity(&envelope).unwrap();
-        let hash = crate::submit::compute_local_tx_hash_hex(
-            &envelope,
-            stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
-        )
-        .unwrap();
-        let tx_hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
-        if let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope {
-            tx.signatures = vec![stellar_xdr::DecoratedSignature {
-                hint: stellar_xdr::SignatureHint([1; 4]),
-                signature: stellar_xdr::Signature(vec![2; 64].try_into().unwrap()),
-            }]
-            .try_into()
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let unsigned = envelope_text(CAP);
+            let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+                &unsigned,
+                stellar_xdr::Limits::none(),
+            )
             .unwrap();
-        }
-        let signed = envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap();
-        let binding = super::super::ledger::DomainBinding::Transaction {
-            unsigned_envelope_sha256: digest,
-            tx_hash,
-            source,
-            sequence,
-            max_time: Some(max_time),
-        };
-        for success in [true, false] {
-            let mut answer = included(
-                if success { "SUCCESS" } else { "FAILED" },
-                result_text(success, 70),
-            );
-            answer.tx_hash = Some(hash.clone());
-            answer.envelope_xdr = Some(signed.clone());
-            let answers = [answer.clone(), answer];
-            assert!(matches!(
-                classify_outcome_identity(tx_hash, None, Some(&binding), &answers),
-                OutcomeClass::Decided(_)
-            ));
-            assert!(matches!(
-                classify_outcome_identity(tx_hash, None, None, &answers),
-                OutcomeClass::Pending(_)
-            ));
-            for coordinate in 0..6 {
-                let mut wrong = binding.clone();
-                let super::super::ledger::DomainBinding::Transaction {
-                    unsigned_envelope_sha256,
-                    tx_hash,
-                    source,
-                    sequence,
-                    max_time,
-                } = &mut wrong
-                else {
-                    unreachable!()
-                };
-                match coordinate {
-                    0 => *unsigned_envelope_sha256 = [9; 32],
-                    1 => *tx_hash = [9; 32],
-                    2 => *source = "another account".to_owned(),
-                    3 => *sequence += 1,
-                    4 => *max_time = Some(1),
-                    _ => *max_time = None,
-                }
-                assert!(
-                    matches!(
-                        classify_outcome_identity(
-                            stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
-                            None,
-                            Some(&wrong),
-                            &answers
-                        ),
-                        OutcomeClass::Disagreement(_)
-                    ),
-                    "coordinate {coordinate}"
-                );
+            let (digest, source, sequence, max_time) =
+                crate::operation_entry::recovered_unsigned_identity(&envelope).unwrap();
+            let hash =
+                crate::submit::compute_local_tx_hash_hex(&envelope, chain.network_passphrase())
+                    .unwrap();
+            let tx_hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
+            if let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope {
+                tx.signatures = vec![stellar_xdr::DecoratedSignature {
+                    hint: stellar_xdr::SignatureHint([1; 4]),
+                    signature: stellar_xdr::Signature(vec![2; 64].try_into().unwrap()),
+                }]
+                .try_into()
+                .unwrap();
             }
-            assert!(!matches!(
-                classify_outcome_identity(
-                    tx_hash,
-                    None,
-                    Some(&binding),
-                    &[answers[0].clone(), absent(1, 60)]
-                ),
-                OutcomeClass::Decided(_)
-            ));
+            let signed = envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap();
+            let binding = super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: digest,
+                tx_hash,
+                source,
+                sequence,
+                max_time: Some(max_time),
+            };
+            for success in [true, false] {
+                let mut answer = included(
+                    if success { "SUCCESS" } else { "FAILED" },
+                    result_text(success, 70),
+                );
+                answer.tx_hash = Some(hash.clone());
+                answer.envelope_xdr = Some(signed.clone());
+                let answers = [answer.clone(), answer];
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, Some((chain, &binding)), &answers),
+                    OutcomeClass::Decided(_)
+                ));
+                let other = if chain.is_mainnet() {
+                    Caip2::Testnet
+                } else {
+                    Caip2::Mainnet
+                };
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, Some((other, &binding)), &answers),
+                    OutcomeClass::Disagreement(_)
+                ));
+                assert!(matches!(
+                    classify_outcome_identity(tx_hash, None, None, &answers),
+                    OutcomeClass::Pending(_)
+                ));
+                for coordinate in 0..6 {
+                    let mut wrong = binding.clone();
+                    let super::super::ledger::DomainBinding::Transaction {
+                        unsigned_envelope_sha256,
+                        tx_hash,
+                        source,
+                        sequence,
+                        max_time,
+                    } = &mut wrong
+                    else {
+                        unreachable!()
+                    };
+                    match coordinate {
+                        0 => *unsigned_envelope_sha256 = [9; 32],
+                        1 => *tx_hash = [9; 32],
+                        2 => *source = "another account".to_owned(),
+                        3 => *sequence += 1,
+                        4 => *max_time = Some(1),
+                        _ => *max_time = None,
+                    }
+                    assert!(
+                        matches!(
+                            classify_outcome_identity(
+                                stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
+                                None,
+                                Some((chain, &wrong)),
+                                &answers
+                            ),
+                            OutcomeClass::Disagreement(_)
+                        ),
+                        "coordinate {coordinate}"
+                    );
+                }
+                assert!(!matches!(
+                    classify_outcome_identity(
+                        tx_hash,
+                        None,
+                        Some((chain, &binding)),
+                        &[answers[0].clone(), absent(1, 60)]
+                    ),
+                    OutcomeClass::Decided(_)
+                ));
+            }
         }
     }
 
@@ -4212,6 +4356,176 @@ mod tests {
             classify_outcome(&attempt, &[other.clone(), other]),
             OutcomeClass::Disagreement(ENVELOPE_MISMATCH)
         );
+    }
+
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn zero_inclusion_ledger_keeps_recovery_pending() {
+        use super::super::ledger::{DomainBinding, NativeReservation};
+        use super::super::operations::{
+            AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, IntentSlot,
+            OpenRequest, OperationKind, OperationTool, ReleaseBound, ReleaseClass,
+            TransitionEvidence,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let max_time = NOW / 1_000 + 60;
+        let (source, unsigned, unsigned_sha, signed_sha, tx_hash, signed) =
+            build_classic_pair([0x68; 32], 7, max_time, CAP);
+        for (status, success, state) in [
+            ("SUCCESS", true, OperationState::Succeeded),
+            ("FAILED", false, OperationState::Failed),
+        ] {
+            for ledger in [0, 120, 121] {
+                let mut fx = Fx::new();
+                let handle = fx.open_new(&OpenRequest {
+                    business_id: Some(BusinessId::parse("zero-inclusion-ledger").unwrap()),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Envelope {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        intent_digest: unsigned_sha,
+                        max_time,
+                    },
+                    envelope_xdr: Some(unsigned.clone()),
+                    prepared_decision: Some(json!({"decision": "allow"})),
+                    rule_ttl_ms: None,
+                });
+                let mut mint = fx.operation_mint_request(
+                    &handle,
+                    DomainBinding::Transaction {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        tx_hash,
+                        source: source.clone(),
+                        sequence: 7,
+                        max_time: Some(max_time),
+                    },
+                    fx.policy(),
+                    vec![],
+                );
+                mint.native_reservation = Some(NativeReservation {
+                    debit_stroops: 25,
+                    fee_stroops: 100,
+                });
+                let started = fx
+                    .recorder()
+                    .begin_attempt(
+                        &handle,
+                        &AttemptRequest {
+                            envelope: Some(AttemptEnvelope {
+                                xdr: unsigned.clone(),
+                                unsigned_envelope_sha256: unsigned_sha,
+                            }),
+                            authorization: AttemptAuthorization::Mint(Box::new(mint.clone())),
+                            send_by_ms: max_time * 1_000,
+                        },
+                    )
+                    .unwrap();
+                fx.claim(&mint, started.minted.as_ref().unwrap());
+                fx.recorder()
+                    .expose(
+                        handle.id(),
+                        1,
+                        &ExposureIdentity::Classic {
+                            envelope_sha256: signed_sha,
+                            tx_hash,
+                            sequence: 7,
+                            max_time,
+                            receipt: stellar_agent_core::hex::encode(&signed_sha),
+                        },
+                        Some(10),
+                    )
+                    .unwrap();
+                fx.recorder()
+                    .transition(
+                        handle.id(),
+                        Some(1),
+                        OperationState::SentOutcomeUnknown,
+                        &TransitionEvidence::default(),
+                    )
+                    .unwrap();
+                let attempt = OperationStatus::new(&fx.store, &fx.profile)
+                    .outcome_snapshot(None)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let body = json!({
+                    "status": status,
+                    "ledger": ledger,
+                    "createdAt": NOW / 1_000,
+                    "txHash": stellar_agent_core::hex::encode(&tx_hash),
+                    "envelopeXdr": signed,
+                    "resultXdr": result_text(success, 50),
+                    "latestLedger": 130,
+                    "oldestLedger": 1,
+                });
+                let answers =
+                    std::array::from_fn(|_| OutcomeAnswer::from_observed(&observed(body.clone())));
+                if ledger == 0 {
+                    assert_eq!(
+                        classify_outcome(&attempt, &answers),
+                        OutcomeClass::Pending("missing_field"),
+                        "{status}"
+                    );
+                }
+                let evaluated = evaluate_outcome(
+                    &attempt,
+                    Some(answers),
+                    (None, None),
+                    None,
+                    (Some(130), Some(130)),
+                    NOW,
+                    "pending",
+                    None,
+                )
+                .unwrap();
+                if ledger == 0 {
+                    fx.recorder()
+                        .record_evidence(handle.id(), 1, &evaluated.input)
+                        .unwrap();
+                    assert!(evaluated.decision.is_none(), "{status}");
+                    assert!(evaluated.input.sequence_released.is_none(), "{status}");
+                    assert_eq!(
+                        evaluated.input.recovery.unwrap().diagnostic.as_deref(),
+                        Some("missing_field"),
+                        "{status}"
+                    );
+                } else {
+                    let (transition, digest, ledgers) = evaluated.decision.unwrap();
+                    let decision = CheckedRecoveryDecision::new(
+                        &attempt,
+                        digest,
+                        ledgers,
+                        transition,
+                        evaluated.input.recovery.unwrap(),
+                    )
+                    .unwrap();
+                    fx.recorder().commit_decision(&decision).unwrap();
+                }
+                let record = fx.record(handle.id());
+                let release = fx
+                    .wire()
+                    .authorizations
+                    .into_iter()
+                    .find(|auth| auth.id == started.authorization_id)
+                    .unwrap()
+                    .native_release;
+                if ledger == 0 {
+                    assert_eq!(record.state, OperationState::SentOutcomeUnknown);
+                    assert!(record.attempts[0].decision.is_none());
+                    assert_eq!(record.result.and_then(|result| result.ledger), None);
+                    assert!(release.is_none());
+                } else {
+                    assert_eq!(record.state, state);
+                    assert_eq!(record.result.unwrap().ledger, Some(ledger));
+                    let release = release.unwrap();
+                    assert_eq!(release.class, ReleaseClass::Settled);
+                    assert_eq!(release.bound, ReleaseBound::Ledger(ledger));
+                }
+            }
+        }
     }
 
     /// Malformed XDR, a status its result contradicts, and fees outside
@@ -4482,7 +4796,7 @@ mod tests {
     /// Recorded history loss disables complete history across restart and
     /// eviction, and account non-inclusion still decides.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_history_loss_disables_only_complete_history() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4623,7 +4937,7 @@ mod tests {
     /// answers leave it. The committed state survives restart, and an
     /// evaluation that is never committed changes nothing.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_counter_and_pass_state_follow_evidence_classification() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4732,7 +5046,7 @@ mod tests {
     /// across restart for an attempt whose sequence release is already
     /// recorded, and complete-history non-inclusion stays undecided.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_transaction_pruning_sets_sticky_history_loss() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4793,7 +5107,7 @@ mod tests {
     /// A pruned transaction answer read from one endpoint persists the
     /// sticky history loss when the other endpoint's read fails.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_partial_pruned_answer_sets_sticky_history_loss() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4983,7 +5297,7 @@ mod tests {
 
     /// A success after accounting expiry commits and resurrects no charge.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_success_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4999,7 +5313,7 @@ mod tests {
 
     /// A failure after accounting expiry commits and charges no fee again.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_failure_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5019,7 +5333,7 @@ mod tests {
     /// An account non-inclusion after accounting expiry commits and
     /// releases no expired row twice.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_account_non_inclusion_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5036,7 +5350,7 @@ mod tests {
     /// A complete-history non-inclusion after accounting expiry commits and
     /// releases no expired row twice.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_history_non_inclusion_after_accounting_expiry_commits() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5063,7 +5377,7 @@ mod tests {
     /// outcome stays unknown, the attempt stays selected for recovery, and
     /// its native reservation keeps counting without a release row.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_bucket_horizon_keeps_classic_outcome_and_native_obligation_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5336,7 +5650,13 @@ mod tests {
                     stop: None,
                     scan: None,
                 };
-                recorder.write_recovery_run(attempt, &release_input(attempt), &run, None)
+                recorder.write_recovery_run(
+                    RecoverySurface::Dispatch,
+                    attempt,
+                    &release_input(attempt),
+                    &run,
+                    None,
+                )
             })
             .map_err(|error| progress_context(status, attempts, &[], NOW, error.into()))
     }
@@ -5352,7 +5672,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_partial_sequence_failure_reports_verified_progress() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5453,7 +5773,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_failure_keeps_unavailable_state_unknown() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5497,7 +5817,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_failure_reads_the_commit_point() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5562,7 +5882,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_entry_reports_progress_after_counter_commit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5631,7 +5951,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_dispatch_store_context_precedes_repair_refusal() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5685,7 +6005,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_progress_counts_only_matched_stored_releases() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5726,7 +6046,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_stale_snapshot_cannot_replace_a_newer_commit() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5795,7 +6115,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_interrupted_batch_keeps_the_latest_observation() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5853,14 +6173,14 @@ mod tests {
             ..EvidenceInput::default()
         };
         fx.recorder()
-            .write_recovery_run(&attempt, &w1, &run, None)
+            .write_recovery_run(RecoverySurface::Dispatch, &attempt, &w1, &run, None)
             .unwrap();
         assert_eq!(fx.wire().last_observation, Some(latest));
         assert!(fx.sink.entries.is_empty());
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_sequence_release_audited_without_new_rows() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5931,7 +6251,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_state_only_update_appends_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5972,7 +6292,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_release_append_failure_commits_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5991,7 +6311,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn recovery_outcome_classes_and_pass_time_survive_restart() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6089,11 +6409,11 @@ mod tests {
     pub(super) async fn exposed_fixture(
         label: &str,
     ) -> (
-        crate::mainnet::fixtures::LedgerFixture,
+        crate::checked::fixtures::LedgerFixture,
         crate::OperationAttempt,
         crate::SubmissionIntent,
     ) {
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         use crate::{MainnetSubmitGrant, SubmissionRecorder};
         let fx = LedgerFixture::new(label, NOW);
         let unsigned = fixtures::unsigned_envelope();
@@ -6132,14 +6452,14 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_submission_readiness_persists_last_observation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::SubmissionRecorder;
-        use crate::mainnet::fixtures;
+        use crate::checked::fixtures;
         let (fx, attempt, intent) = exposed_fixture("recovery-observation").await;
         let read = || {
             let bytes = std::fs::read(fx.window.path()).unwrap();
@@ -6187,7 +6507,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_sequence_reuse_keeps_replay_approval_and_hold_guards() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6218,7 +6538,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let unsigned = crate::mainnet::fixtures::unsigned_envelope();
+        let unsigned = crate::checked::fixtures::unsigned_envelope();
         let xdr = unsigned.envelope_xdr();
         let mut request = OpenRequest {
             business_id: Some(BusinessId::parse("order-1").unwrap()),
@@ -6307,7 +6627,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_claim_takes_window_then_receipt_and_one_claim_wins() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6392,7 +6712,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_pass_persists_last_observation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6403,7 +6723,7 @@ mod tests {
         let oracle = endpoint(8, NOW / 1_000).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         macro_rules! pass {
             ($fx:expr) => {
                 recover_sequences(
@@ -6451,13 +6771,13 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_legacy_stage_runs_unchanged_before_recovery() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let fx = LedgerFixture::new("recovery-nonempty-stages", NOW);
         let primary = endpoint(7, NOW / 1_000).await;
         let oracle = endpoint(8, NOW / 1_000).await;
@@ -6508,7 +6828,6 @@ mod tests {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                Some(&oracle_client),
                 Some(&fx.receipts),
                 NOW,
                 super::super::RECONCILE_BUDGET,
@@ -6566,14 +6885,14 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_idle_stage_sends_no_request() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         // No operation record exists, so the recovery snapshot is empty.
-        let fx = crate::mainnet::fixtures::LedgerFixture::new("recovery-idle", NOW);
+        let fx = crate::checked::fixtures::LedgerFixture::new("recovery-idle", NOW);
         assert!(
             OperationStatus::new(&fx.window, &fx.profile)
                 .outcome_snapshot(None)
@@ -6588,7 +6907,6 @@ mod tests {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                Some(&oracle_client),
                 Some(&fx.receipts),
                 NOW,
                 super::super::RECONCILE_BUDGET,
@@ -6625,7 +6943,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_refused_stage_keeps_the_legacy_report() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6642,7 +6960,7 @@ mod tests {
             chain_scope: super::super::ChainScope::for_chain(fx.profile.chain_id),
             id: "c6".repeat(32),
             tx_hash: "c7".repeat(32),
-            source: crate::mainnet::fixtures::account([3; 32]),
+            source: crate::checked::fixtures::account([3; 32]),
             sequence: 9,
             max_time: NOW / 1_000 - 120,
             pending_since_ms: NOW,
@@ -6748,20 +7066,19 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_empty_pass_acquires_one_writer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let fx = crate::mainnet::fixtures::LedgerFixture::new("recovery-stages", NOW);
+        let fx = crate::checked::fixtures::LedgerFixture::new("recovery-stages", NOW);
         let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
         let expected = fx
             .window
             .reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 None,
                 NOW,
                 super::super::RECONCILE_BUDGET,
@@ -6803,7 +7120,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_targeted_status_evaluates_only_the_requested_attempt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6833,7 +7150,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -6847,6 +7164,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -6887,7 +7205,7 @@ mod tests {
     /// reads or a release sweep. Its recovery state stays unchanged.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn unsettled_status_runs_no_recovery_stage() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6909,7 +7227,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -6923,6 +7241,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -6952,7 +7271,7 @@ mod tests {
             chain_scope: super::super::ChainScope::for_chain(fx.profile.chain_id),
             id: "e1".repeat(32),
             tx_hash: "e2".repeat(32),
-            source: crate::mainnet::fixtures::account([1; 32]),
+            source: crate::checked::fixtures::account([1; 32]),
             sequence: 9,
             max_time: NOW / 1_000 - 120,
             pending_since_ms: NOW - 200_000,
@@ -6994,7 +7313,7 @@ mod tests {
     /// result stays durable.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_shares_one_writer_and_keeps_committed_recovery() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7035,7 +7354,7 @@ mod tests {
         serve_absence(&primary, 7).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7050,6 +7369,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || {
@@ -7107,7 +7427,7 @@ mod tests {
     /// to the caller's batch.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn flow_batches_keep_dispatch_decisions() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7125,7 +7445,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let mut committed = CommittedBatch::default();
         let pass = crate::submission_flow::reconcile_pass_committed(
             &fx.profile,
@@ -7157,7 +7477,7 @@ mod tests {
     /// verified progress, and the status lookup still answers.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_logs_a_driver_refusal_and_answers() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7179,7 +7499,7 @@ mod tests {
         serve_absence(&oracle, 8).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let receipt_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let home = receipt_sandbox.path();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home);
@@ -7195,6 +7515,7 @@ mod tests {
                     client: &primary_client,
                     oracle: Some(&oracle_client),
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -7237,7 +7558,7 @@ mod tests {
     /// again, recovery sends nothing, and the status lookup still answers.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_caches_a_writer_refusal() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7275,6 +7596,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || {
@@ -7311,7 +7633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_labels_missing_sequence_evidence() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7376,6 +7698,7 @@ mod tests {
                 client: &client,
                 oracle: None,
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.path().join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -7466,7 +7789,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_interrupted_attempt_keeps_its_state() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7510,7 +7833,7 @@ mod tests {
             .await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let report = recover_sequences(
             &fx.store,
             &fx.profile,
@@ -7589,7 +7912,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn run_records_preserve_driver_requests_and_evidence_bytes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7748,7 +8071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_pair_construction_sends_nothing_and_verifies_each_identity_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7780,7 +8103,9 @@ mod tests {
         assert!(primary.received_requests().await.unwrap().is_empty());
         assert!(oracle.received_requests().await.unwrap().is_empty());
         let mut budget = Budget::new();
-        pair.verify(&mut budget).await.unwrap();
+        pair.verify(crate::endpoint_identity::MAINNET_REQUIREMENTS, &mut budget)
+            .await
+            .unwrap();
         assert_eq!(budget.used.shared, 2);
         assert_eq!(rpc_request_count(&primary, "getNetwork").await, 1);
         assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
@@ -7791,7 +8116,14 @@ mod tests {
         ] {
             oracle.reset().await;
             mount(&oracle, "getNetwork", identity).await;
-            assert!(pair.verify(&mut Budget::new()).await.is_err());
+            assert!(
+                pair.verify(
+                    crate::endpoint_identity::MAINNET_REQUIREMENTS,
+                    &mut Budget::new()
+                )
+                .await
+                .is_err()
+            );
             assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
         }
         oracle.reset().await;
@@ -7826,6 +8158,63 @@ mod tests {
         // A failed identity read reserves and releases nothing.
         assert!(evaluations.is_empty());
         assert_eq!(rpc_request_count(&oracle, "getNetwork").await, 1);
+
+        use stellar_agent_core::profile::{ProtectionSetting, caip2::TESTNET_PASSPHRASE};
+        let dir = tempfile::TempDir::new().unwrap();
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let build = |setting| {
+            Profile::builder_testnet_named("retained-pair", "s", "a", "n", "a")
+                .protections(setting)
+                .build()
+        };
+        let mut fx = Fx::with_profile(dir, build(ProtectionSetting::MainnetEquivalent), None);
+        unknown_named(&mut fx, 1);
+        fx.profile = build(ProtectionSetting::Standard);
+        let retained = OperationStatus::new(&fx.store, &fx.profile)
+            .recovery_requirements(None)
+            .unwrap()
+            .unwrap();
+        assert!(retained.is_protected());
+        assert!(!fx.profile.protection_requirements().is_protected());
+        for bad_primary in [false, true] {
+            for identity in [
+                json!({"passphrase":TESTNET_PASSPHRASE, "protocolVersion":1}),
+                json!({"passphrase":stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE, "protocolVersion":30}),
+            ] {
+                primary.reset().await;
+                oracle.reset().await;
+                let good = stellar_agent_test_support::signed_envelope::get_network_result(
+                    TESTNET_PASSPHRASE,
+                );
+                mount(
+                    &primary,
+                    "getNetwork",
+                    if bad_primary {
+                        identity.clone()
+                    } else {
+                        good.clone()
+                    },
+                )
+                .await;
+                mount(
+                    &oracle,
+                    "getNetwork",
+                    if bad_primary { good } else { identity },
+                )
+                .await;
+                let mut budget = Budget::new();
+                assert!(matches!(
+                    pair.verify(retained, &mut budget).await,
+                    Err(IdentityFailure::Refused(_))
+                ));
+                assert_eq!(budget.used.shared, if bad_primary { 1 } else { 2 });
+                assert_eq!(rpc_request_count(&primary, "getNetwork").await, 1);
+                assert_eq!(
+                    rpc_request_count(&oracle, "getNetwork").await,
+                    usize::from(!bad_primary)
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -7872,7 +8261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn singleton_history_cannot_grant_complete_history_proof() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7959,7 +8348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unadmissible_health_reports_lagging() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8059,7 +8448,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unmatched_stored_release_keeps_debit_when_target_unreadable() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8143,7 +8532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_unmatched_stored_release_reads_target_once_then_decides() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8251,7 +8640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_not_found_without_latest_records_missing_field() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8349,7 +8738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_account_read_below_its_health_tip_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8388,7 +8777,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_missing_and_undecodable_accounts_keep_their_reasons() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8516,7 +8905,10 @@ mod tests {
             close_lag_seconds: 0,
         };
         let errors = [
-            client.recovery_identity().await.unwrap_err(),
+            client
+                .recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
+                .await
+                .unwrap_err(),
             client.recovery_health().await.unwrap_err(),
             client.recovery_transaction(&hash).await.unwrap_err(),
             crate::account::fetch_account_recovery(&client, &account, &report)
@@ -8530,7 +8922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_reads_one_measured_ledger() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8600,7 +8992,7 @@ mod tests {
         assert!(
             matches!(error.downcast_ref::<jsonrpsee_http_client::transport::Error>(),
             Some(jsonrpsee_http_client::transport::Error::Http(jsonrpsee_core::http_helpers::HttpError::Stream(error)))
-                if stream_is_length_limit(error.as_ref()))
+                if crate::retry::stream_is_length_limit(error.as_ref()))
         );
     }
 
@@ -8714,7 +9106,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_released_attempts_free_their_slots() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8796,7 +9188,7 @@ mod tests {
             serve_absence(&oracle, 8).await;
             let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
             let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-            let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+            let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
             let pass = || {
                 recover_sequences(
                     &fx.store,
@@ -8840,7 +9232,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_endpoint_identity_refusal_refuses_the_pass() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8848,7 +9240,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
         let id = unknown_with(&mut fx, 1, NOW / 1_000 - 10, vec![]).id();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         for refuse_primary in [true, false] {
             for identity in [
                 json!({"passphrase":"wrong", "protocolVersion":23}),
@@ -8885,7 +9277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_oracle_behind_the_primary_keeps_its_bound() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8959,14 +9351,14 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_release_admits_a_second_envelope_through_the_recorder() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::SubmissionRecorder;
-        use crate::mainnet::fixtures;
+        use crate::checked::fixtures;
         let (fx, attempt, first) = exposed_fixture("recovery-reuse").await;
         let later = NOW + 200_000;
         fx.clock.set(later);
@@ -9062,7 +9454,7 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn recovery_status_keeps_its_answer_when_recovery_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9100,7 +9492,7 @@ mod tests {
             .await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
         let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
-        let (writer, _) = crate::mainnet::fixtures::keyed_writer(&fx.profile.audit_log_path);
+        let (writer, _) = crate::checked::fixtures::keyed_writer(&fx.profile.audit_log_path);
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             home.path()
@@ -9115,7 +9507,7 @@ mod tests {
             .try_begin(
                 &stellar_agent_core::hex::encode(&envelope_sha256),
                 &stellar_agent_core::hex::encode(&tx_hash),
-                &crate::mainnet::fixtures::account([1; 32]),
+                &crate::checked::fixtures::account([1; 32]),
                 sequence,
                 max_time,
                 1,
@@ -9135,6 +9527,7 @@ mod tests {
                     client: &primary_client,
                     oracle: Some(&oracle_client),
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.path().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -9198,7 +9591,7 @@ mod tests {
     /// receipt store, the receipt of the first call's attempt.
     #[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn retry_fixture_refuses_a_claim_that_records_no_receipt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9372,7 +9765,28 @@ mod tests {
         }
     }
 
-    fn build_classic_pair(
+    /// A `getTransaction` answer that includes `envelope_xdr` in `ledger`.
+    pub(super) fn ok_tx_json(
+        tx_hash: &[u8; 32],
+        envelope_xdr: &str,
+        result_xdr: &str,
+        ledger: u32,
+        close: u64,
+        success: bool,
+    ) -> serde_json::Value {
+        json!({
+            "status": if success { "SUCCESS" } else { "FAILED" },
+            "ledger": ledger,
+            "createdAt": close.to_string(),
+            "txHash": stellar_agent_core::hex::encode(tx_hash),
+            "envelopeXdr": envelope_xdr,
+            "resultXdr": result_xdr,
+            "latestLedger": ledger + 2,
+            "oldestLedger": 1,
+        })
+    }
+
+    pub(super) fn build_classic_pair(
         source_seed: [u8; 32],
         sequence: i64,
         max_time: u64,
@@ -9465,42 +9879,19 @@ mod tests {
     /// the pair without an outcome or spending refund. Detached receipt repair
     /// survives reopen and is idempotent.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::too_many_lines,
         reason = "claimed-owner recovery exercises all positive and negative cells"
     )]
-    async fn mainnet_pair_admission_survives_restart_and_handoff() {
+    async fn checked_pair_admission_survives_restart_and_handoff() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };
         use stellar_agent_core::profile::receipt::{
             EnvelopeIdentity, ReceiptStatus, SequenceReleases as _,
         };
-        use stellar_agent_network_test_helpers_local::*;
-
-        mod stellar_agent_network_test_helpers_local {
-            pub(super) fn ok_tx_json(
-                tx_hash: &[u8; 32],
-                envelope_xdr: &str,
-                result_xdr: &str,
-                ledger: u32,
-                close: u64,
-                success: bool,
-            ) -> serde_json::Value {
-                serde_json::json!({
-                    "status": if success { "SUCCESS" } else { "FAILED" },
-                    "ledger": ledger,
-                    "createdAt": close.to_string(),
-                    "txHash": stellar_agent_core::hex::encode(tx_hash),
-                    "envelopeXdr": envelope_xdr,
-                    "resultXdr": result_xdr,
-                    "latestLedger": ledger + 2,
-                    "oldestLedger": 1,
-                })
-            }
-        }
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -9687,6 +10078,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -9779,6 +10171,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -9814,6 +10207,26 @@ mod tests {
                     .holds
                     .is_empty(),
                 "{label}: no stranded holds"
+            );
+
+            let hash = stellar_agent_core::hex::encode(&tx_hash);
+            let servers = [primary, oracle];
+            let locked_status = || {
+                crate::submission_flow::tests::selection_status(
+                    &fx, "ops", &hash, &servers, false, false, None,
+                )
+            };
+            let pending = locked_status().await;
+            assert_eq!(pending.chain_status, "SUCCESS", "{label}");
+            assert!(
+                pending
+                    .recovery
+                    .refusal
+                    .unwrap()
+                    .message
+                    .unwrap()
+                    .contains("audit.writer_locked"),
+                "{label}"
             );
 
             // Crash-safe non-operation projection & acknowledgement after reopen.
@@ -9855,6 +10268,9 @@ mod tests {
                     .projected,
                 "{label}: projection must be acknowledged once"
             );
+            let settled = locked_status().await;
+            assert_eq!(settled.chain_status, "SUCCESS", "{label}");
+            assert!(settled.recovery.refusal.is_none(), "{label}: {settled:?}");
             let gen_after_ack = after_repair.generation;
             // Repeating repair after reopen is idempotent (no new window generation).
             crate::submission_flow::recovery::repair_committed_receipts(
@@ -9911,6 +10327,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10041,6 +10458,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10074,7 +10492,7 @@ mod tests {
     /// leaves the outcome unknown. A `LegacySigned` release does not match an
     /// unsigned-bearing record.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::too_many_lines,
@@ -10233,6 +10651,7 @@ mod tests {
                     client: &p_client,
                     oracle: Some(&o_client),
                     retry_recovery: true,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(fx.store.path().parent().unwrap().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -10286,6 +10705,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10359,6 +10779,7 @@ mod tests {
                     &writer,
                     Some(&tx_hash),
                     true,
+                    RecoverySurface::Dispatch,
                     &mut crate::policy_state::CommittedBatch::default(),
                 )
                 .await
@@ -10434,9 +10855,9 @@ mod tests {
     /// Under that policy, operator clear alone leaves
     /// ownership intact across reopen.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
-    fn mainnet_pair_gate_checks_every_claimant_and_release() {
+    fn checked_pair_gate_checks_every_claimant_and_release() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };
@@ -10670,7 +11091,13 @@ mod tests {
                     ledgers: (301, 301),
                 };
                 fx.recorder()
-                    .write_detached_recovery(generation, &subj, &run, Some(&proof))
+                    .write_detached_recovery(
+                        RecoverySurface::Dispatch,
+                        generation,
+                        &subj,
+                        &run,
+                        Some(&proof),
+                    )
                     .unwrap();
             };
 
@@ -10771,7 +11198,7 @@ mod tests {
     /// to `SentOutcomeUnknown` on crash recovery without releasing pair
     /// ownership or budget holds, and settles once paired finality is proved.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn exposed_sending_crash_recovers_to_unknown_and_settles() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -10909,6 +11336,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             false,
+            RecoverySurface::Dispatch,
             &mut committed,
         )
         .await
@@ -10968,6 +11396,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             false,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11158,7 +11587,7 @@ mod tests {
     /// authenticated identities. The release retains both `Unsigned` and
     /// `LegacySigned` tags, and the pair admits a successor.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_consumed_orphan_recovery_upgrades_row_and_unblocks_successor() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11310,6 +11739,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11341,7 +11771,7 @@ mod tests {
     /// bound from consumption and `WireRecord` so timed sequence-only recovery
     /// releases both tags and unblocks B, while conflicting bounds fail closed.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_consumed_orphan_timed_sequence_only_recovery_keeps_bound() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11469,6 +11899,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11579,7 +12010,7 @@ mod tests {
     /// emits a `LegacySigned` release tag so its legacy receipt on disk releases
     /// and unblocks a successor on the same `(source, sequence)`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn legacy_stateless_consumed_orphan_releases_legacy_signed_receipt() {
         use stellar_agent_core::profile::receipt::{
@@ -11708,6 +12139,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11732,7 +12164,7 @@ mod tests {
     /// Conflicting authorization/consumption/row bounds must never fall through
     /// to row-only detached recovery, record a pair release, or release holds.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn conflicting_authorization_bounds_yield_no_row_only_release() {
         use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -11886,6 +12318,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await

@@ -10,17 +10,14 @@ reaches the script only through the step environment. Every other case runs
 the step's `run:` block under bash with the five step variables and a stub
 `gh` first on PATH.
 
-The stub serves a simulated repository from a JSON state file. It answers the
-issue read, the paginated assignee listing, the assignment, the removal, and
-the comment calls. It applies their effects to the state and records each call
-with its method, endpoint, and fields. A case can make a call fail, return a
-malformed body, or drop the assignment. A hook can change the state or run a
-second claim before a call. Each case asserts the exact call list, the final
-assignees, the comments, the exit code, and a fragment of the output. Needs
-PyYAML, bash, and jq.
+The stub serves a simulated repository from a JSON state file and records each
+call. A hook can change the state or run a second claim before a call. Each
+case asserts the exact calls, the comments, and the exit code, and where it
+names them the final assignees and a fragment of the output. Needs PyYAML,
+bash, and jq.
+
 With --mutations, revert each guard in a scratch copy and require its selected
-cases to fail, then restore identical bytes and require the cases to pass.
-The workflow on disk remains unchanged.
+cases to fail. The workflow on disk remains unchanged.
 """
 
 import json
@@ -67,7 +64,7 @@ def load():
 
 
 def save(state):
-    with open(state_path, "w", encoding="utf-8") as handle:
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(state, handle)
 
 
@@ -119,7 +116,7 @@ for hook in state["hooks"]:
             env = dict(os.environ)
             env.update(hook["env"])
             result = subprocess.run(["bash", "-c", os.environ["TAKE_SCRIPT"]], env=env,
-                                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                                    capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
             state = load()
             state["nested"].append({"run": hook["env"]["TAKE_RUN"], "rc": result.returncode,
                                     "stdout": result.stdout, "stderr": result.stderr})
@@ -496,7 +493,7 @@ def run_case(case, script, bindir, ignore_pagination_flag=False):
             "calls": [], "comments": {}, "nested": [],
         }
         state_path = tmp / "state.json"
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         env = {
             "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
             "TAKE_STATE": str(state_path), "TAKE_SCRIPT": script, "TAKE_RUN": "R",
@@ -505,7 +502,7 @@ def run_case(case, script, bindir, ignore_pagination_flag=False):
         }
         for _ in range(case.repeats):
             result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                    text=True, stdin=subprocess.DEVNULL, timeout=60)
+                                    text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
             if result.returncode:
                 break
         final = json.loads(state_path.read_text(encoding="utf-8"))
@@ -597,17 +594,17 @@ def run_mutations(script, bindir):
             continue
         mutant = script.replace(old, new, 1)
         scratch = pathlib.Path(bindir) / 'take.sh'
-        scratch.write_text(mutant)
+        scratch.write_text(mutant, encoding="utf-8", newline="\n")
         for case_name in selected:
-            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
+            problems = run_case(cases[case_name], scratch.read_text(encoding="utf-8"), bindir, 'pagination' in name)
             if not problems:
                 print(f"FAIL  mutation {name}: {case_name} stayed green")
                 failures += 1
             else:
                 print(f"ok    mutation {name}: {case_name} turns red")
-        scratch.write_text(script)
+        scratch.write_text(script, encoding="utf-8", newline="\n")
         for case_name in selected:
-            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
+            problems = run_case(cases[case_name], scratch.read_text(encoding="utf-8"), bindir, 'pagination' in name)
             if problems:
                 print(f"FAIL  restored {name}: {case_name}: {problems}")
                 failures += 1
@@ -630,7 +627,7 @@ def main():
         print("ok    workflow structure")
     with tempfile.TemporaryDirectory() as bindir:
         stub = pathlib.Path(bindir) / "gh"
-        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8")
+        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         for case in CASES:
             problems = run_case(case, script, bindir)

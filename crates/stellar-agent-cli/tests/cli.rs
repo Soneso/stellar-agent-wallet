@@ -1,5 +1,12 @@
 //! Offline integration tests for the Stellar agent CLI.
 
+#[allow(
+    dead_code,
+    reason = "Process capture also serves unit tests in the CLI binary."
+)]
+#[path = "../src/common/test_support.rs"]
+mod support;
+
 #[path = "../src/common/approval_fixture.rs"]
 mod approval_fixture;
 #[cfg(all(unix, feature = "test-helpers"))]
@@ -27,6 +34,8 @@ mod audit_verify_codes;
 mod balances_validation;
 #[path = "cli/classic_ledger.rs"]
 mod classic_ledger;
+#[path = "../src/common/classic_rows.rs"]
+mod classic_rows;
 #[path = "cli/consent_drain_source_order.rs"]
 mod consent_drain_source_order;
 #[path = "cli/cross_check_witness.rs"]
@@ -50,10 +59,6 @@ mod friendbot_existing_account;
 mod halt_check_discipline;
 #[path = "cli/keyring_classification_discipline.rs"]
 mod keyring_classification_discipline;
-#[path = "cli/mainnet_oracle_required.rs"]
-mod mainnet_oracle_required;
-#[path = "cli/mainnet_presence.rs"]
-mod mainnet_presence;
 #[path = "cli/mpp_authorize_preview_parity.rs"]
 mod mpp_authorize_preview_parity;
 #[path = "cli/mpp_first_run_vs_unavailable_state.rs"]
@@ -66,6 +71,8 @@ mod output_failure_exit_code;
 mod owner_key_older_form_cli;
 #[path = "cli/pool_init_lifecycle.rs"]
 mod pool_init_lifecycle;
+#[path = "cli/presence.rs"]
+mod presence;
 #[cfg(target_os = "linux")]
 #[path = "cli/process_hardening.rs"]
 mod process_hardening;
@@ -93,6 +100,8 @@ mod profile_reconciliation_discipline;
 mod profile_show_load_failure_codes;
 #[path = "cli/profile_show_profile_flag_equivalence.rs"]
 mod profile_show_profile_flag_equivalence;
+#[path = "cli/protected_oracle_required.rs"]
+mod protected_oracle_required;
 #[path = "cli/reconcile_pass_discipline.rs"]
 mod reconcile_pass_discipline;
 #[path = "cli/rejected_input.rs"]
@@ -105,6 +114,8 @@ mod rpc_credential_cli;
 mod rpc_error_text_redaction;
 #[path = "cli/smart_account_signer_free.rs"]
 mod smart_account_signer_free;
+#[path = "cli/source_scan.rs"]
+mod source_scan;
 #[path = "cli/staged_submit_probe_ordering.rs"]
 mod staged_submit_probe_ordering;
 #[path = "cli/toolset_resolution_discipline.rs"]

@@ -6,6 +6,7 @@ use super::{
         self, ConsentSurface, ConsentTarget, QueuedRecovery, VerifiedConsent,
         credential_fingerprint,
     },
+    payment_proof::{ExpectedPayment, ProvenPayment},
     platform::{self, Adapter, AttemptFailure, ChildContext, EntryFailure, Inputs, OwnedEntries},
     providers::{self, ClientFactory, Environment, Manifest, Refusal},
 };
@@ -30,12 +31,12 @@ use stellar_agent_approval_remote::test_helpers::{
 use stellar_agent_core::{
     approval::{
         ClassicIntent, PendingApproval,
-        presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+        presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
         subject::SubjectKind,
     },
-    mainnet::verified_policy::VerifiedPolicy,
     policy::v1::approval_origin::ApprovalOrigin,
     profile::{Profile, caip2::Caip2, loader},
+    protected::verified_policy::VerifiedPolicy,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -58,6 +59,14 @@ pub(crate) const ENROLL_SESSION_PROOF_KEY: &str =
     "stellar-agent-mainnet-approval-enroll-session-proof";
 // Certificates and a private key fit comfortably below this worker file bound.
 const MAX_BUNDLE_BYTES: usize = 262_144;
+// Maximum byte length of a sanitized acceptance diagnostic code field.
+pub(crate) const MAX_DIAGNOSTIC_CODE_BYTES: usize = 96;
+/// Mask isolating Unix user/group/other permission bits (`rwxrwxrwx`),
+/// excluding file type and special mode bits.
+pub(crate) const PERMISSION_BITS_MASK: u32 = 0o777;
+/// Mask isolating Unix permission bits including setuid, setgid, and sticky
+/// bits, excluding file type bits.
+pub(crate) const MODE_BITS_MASK: u32 = 0o7777;
 
 pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
     Refusal::new("browser", field, category)
@@ -319,6 +328,7 @@ impl TlsFiles {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(refused("tls_directory", "parent_invalid"));
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -531,6 +541,7 @@ impl Drop for OwnedAttemptDir {
 }
 
 fn create_private_dir_exact(path: &Path) -> Result<(), Refusal> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -2128,7 +2139,7 @@ pub(crate) enum EnrollmentMode {
 /// Public output of a browser enrollment ceremony, reported as library enrollment.
 #[derive(Debug, Clone)]
 pub(crate) struct EnrolledCredential {
-    pub(crate) credential: MainnetApprovalCredential,
+    pub(crate) credential: PresenceApprovalCredential,
     pub(crate) mode: EnrollmentMode,
     pub(crate) origin: String,
     pub(crate) rp_id: String,
@@ -2151,7 +2162,7 @@ pub(crate) fn validate_signed_enrollment_result(
     {
         return Err(refused("enrollment", "surface_or_mode_invalid"));
     }
-    if enrolled.rp_id == MAINNET_APPROVAL_RP_ID
+    if enrolled.rp_id == PRESENCE_RP_ID
         || enrolled.rp_id != route.origin.rp_id()
         || enrolled.origin != route.origin.as_str()
     {
@@ -2173,11 +2184,11 @@ pub(crate) fn validate_signed_enrollment_result(
 /// Reads back verified policy and requires exact enrolled credential, signed origin, and pin.
 pub(crate) fn verify_installed_policy_bindings(
     verified: &VerifiedPolicy,
-    expected_credential: &MainnetApprovalCredential,
+    expected_credential: &PresenceApprovalCredential,
     expected_route: Option<&Route>,
 ) -> Result<(), Refusal> {
     let mainnet = verified
-        .mainnet()
+        .protections()
         .ok_or_else(|| refused("verification", "protections_missing"))?;
     let credential_installed = mainnet.approval_credentials.iter().any(|item| {
         item.credential_id_b64url() == expected_credential.credential_id_b64url()
@@ -2390,7 +2401,7 @@ impl IsolatedControlProfile {
         control_pin: &[u8; 32],
     ) -> Result<Self, Refusal> {
         use stellar_agent_core::{
-            approval::mainnet_fixtures::{
+            approval::protected_fixtures::{
                 ATTESTATION_KEY, ENABLEMENT_NONCE, ENDPOINT_HOST, policy_body_with_origin,
                 set_fixture_oracle, signed_policy_text,
             },
@@ -2402,7 +2413,7 @@ impl IsolatedControlProfile {
                 protections::ProtectionSetting,
                 schema::{
                     KeyringEntryRef, default_policy_window_state_path_for, generation_account,
-                    mainnet_enablement_entry_ref, policy_pin_entry_ref,
+                    policy_pin_entry_ref, protections_enablement_entry_ref,
                 },
             },
         };
@@ -2441,7 +2452,7 @@ impl IsolatedControlProfile {
             window_ref.clone(),
             KeyringEntryRef::new(&window_ref.service, generation_account(&window_ref.account)),
             policy_pin_entry_ref(window_ref),
-            mainnet_enablement_entry_ref(window_ref),
+            protections_enablement_entry_ref(window_ref),
         ] {
             owned.register(coordinate)?;
         }
@@ -2505,7 +2516,10 @@ impl IsolatedControlProfile {
             PinMode::Advance,
         )
         .map_err(|_| refused("isolated_controls", "policy_pin_failed"))?;
-        put(&mainnet_enablement_entry_ref(window_ref), ENABLEMENT_NONCE)?;
+        put(
+            &protections_enablement_entry_ref(window_ref),
+            ENABLEMENT_NONCE,
+        )?;
 
         Ok(Self {
             name,
@@ -2546,8 +2560,8 @@ impl IsolatedControlProfile {
 
     pub(crate) fn authority(
         &self,
-    ) -> Result<stellar_agent_core::approval::MainnetApprovalAuthority, Refusal> {
-        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(&self.name)
+    ) -> Result<stellar_agent_core::approval::PresenceApprovalAuthority, Refusal> {
+        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(&self.name)
             .map_err(|_| refused("isolated_controls", "authority_failed"))
     }
 
@@ -2560,11 +2574,11 @@ impl IsolatedControlProfile {
 
     pub(crate) fn sign_with_credential(
         &mut self,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
         control_origin_str: &str,
         control_pin: &[u8; 32],
     ) -> Result<(), Refusal> {
-        use stellar_agent_core::approval::mainnet_fixtures::{
+        use stellar_agent_core::approval::protected_fixtures::{
             ENDPOINT_HOST, policy_body_with_origin, signed_policy_text,
         };
         self.sequence += 1;
@@ -2595,7 +2609,7 @@ impl IsolatedControlProfile {
             .map_err(|_| refused("isolated_controls", "uid_failed"))?;
         Ok(stellar_agent_core::approval::fixtures::payment_pending(
             &source,
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             "XLM",
             10,
             Some("approved"),
@@ -2651,7 +2665,7 @@ pub(crate) struct IsolatedControlReport {
 
 impl IsolatedControlReport {
     pub(crate) fn validate(&self, live_policy: &VerifiedPolicy) -> Result<(), Refusal> {
-        let excluded_from_live = live_policy.mainnet().is_some_and(|mainnet| {
+        let excluded_from_live = live_policy.protections().is_some_and(|mainnet| {
             mainnet
                 .approval_credentials
                 .iter()
@@ -2701,7 +2715,7 @@ pub(crate) fn resolve_consent_handoff_origin(
             }
         }
         None => {
-            if parsed.scheme() != "http" || host != MAINNET_APPROVAL_RP_ID {
+            if parsed.scheme() != "http" || host != PRESENCE_RP_ID {
                 return Err(refused("consent", "local_handoff_origin_invalid"));
             }
         }
@@ -3226,6 +3240,23 @@ pub(crate) trait BrowserSessionDriver {
         env: &'a dyn Environment,
     ) -> Pin<Box<dyn Future<Output = Result<AssertionReuseReport, Refusal>> + 'a>>;
 
+    /// Makes the one real payment: refused without consent, then signed once
+    /// after a delivered consent and proven from the stores and both endpoints.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        profile: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        route: &'a Route,
+        credential_id: &'a str,
+        pending_path: &'a Path,
+        adapter: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>>;
+
     /// Seeds a pending Payment subject for this attempt (caller-nonce driver never calls this).
     fn seed_payment<'a>(
         &'a self,
@@ -3246,7 +3277,7 @@ pub(crate) trait BrowserSessionDriver {
         Box::pin(async move {
             let verified = platform::verified_installation_policy(profile, profile_name)?;
             let current =
-                stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(profile_name)
+                stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(profile_name)
                     .map_err(|_| refused("policy", "unavailable"))?
                     .load_current_compare_only()
                     .map_err(|_| refused("policy", "unavailable"))?;
@@ -3294,8 +3325,8 @@ impl SeededSubject {
 }
 
 /// Composition entry 1: enrolls a passkey through the browser supplier, rejects any
-/// local or preexisting substitution, writes it into the unsigned policy before initial
-/// owner signing, completes the signed provisioning cycle, and reads back verified policy.
+/// local or preexisting substitution, writes it into the unsigned policy, enables
+/// protections with one owner signature, and reads back the verified policy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn supply_browser_credential(
     inputs: &mut Inputs,
@@ -3327,6 +3358,7 @@ pub(crate) async fn supply_browser_credential(
         .parse()
         .map_err(|_| refused("policy", "parse_failed"))?;
     inputs.configure_policy(&mut body)?;
+    let body = inputs.configure_payment(&body, secrets.owner_public())?;
     stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
         .map_err(|_| refused("policy", "provisioning_invalid"))?;
     std::fs::write(&policy_path, body.to_string())
@@ -3421,6 +3453,7 @@ pub(crate) struct BrowserEvidence {
     pub(crate) credential_fingerprint: String,
     pub(crate) audit_path_digest: String,
     pub(crate) audit_anchored_count: u64,
+    pub(crate) payment: ProvenPayment,
     pub(crate) stages: serde_json::Value,
     pub(crate) cleanup: String,
 }
@@ -3445,6 +3478,7 @@ impl BrowserEvidence {
             "queued_delivery_recovery",
             "reject_and_cancel",
             "assertion_reuse",
+            "payment",
             "stale_listener",
             "post_change_readiness",
         ];
@@ -3461,6 +3495,8 @@ impl BrowserEvidence {
             || self.cleanup != "passed"
             || self.credential_fingerprint.len() != 64
             || self.audit_path_digest.len() != 64
+            || !stellar_agent_core::hex::is_lower_hex(&self.payment.tx_hash, 64)
+            || self.payment.ledger == 0
         {
             return Err(refused("evidence", "incomplete_or_invalid"));
         }
@@ -3579,13 +3615,14 @@ pub(crate) async fn run_attempt(
         // Stage 1: separate local-control enrollment, provisioning, readiness, and consent.
         let local_enrolled = driver.enroll_local_control(&local_name).await?;
         if local_enrolled.mode != EnrollmentMode::LocalControl
-            || local_enrolled.rp_id != MAINNET_APPROVAL_RP_ID
+            || local_enrolled.rp_id != PRESENCE_RP_ID
             || local_enrolled.entry_surface != ENROLLMENT_SURFACE
             || local_enrolled.authenticator_mode != AUTHENTICATOR_MODE
         {
             return Err(refused("local_enrollment", "invalid"));
         }
         let local_inputs = inputs.local_control_copy(local_enrolled.credential.clone())?;
+        owned.register_before_init(&local_name, secrets.signer_public())?;
         call(
             "local_init",
             local_inputs.init_args(&local_name),
@@ -3608,11 +3645,7 @@ pub(crate) async fn run_attempt(
             &local_name,
             &local_inputs,
         )?;
-        for coordinate in
-            platform::coordinates(&local_profile, &local_name, secrets.signer_public())
-        {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&local_profile, &local_name, secrets.signer_public())?;
         let policy_dir =
             loader::default_policy_dir().map_err(|_| refused("policy", "directory"))?;
         let local_policy_path = policy_dir.join(format!("{local_name}.toml"));
@@ -3651,7 +3684,7 @@ pub(crate) async fn run_attempt(
             &local_pending_path,
             &local_inbox_target,
             None,
-            MAINNET_APPROVAL_RP_ID,
+            PRESENCE_RP_ID,
             env,
             &context,
             adapter,
@@ -3686,7 +3719,7 @@ pub(crate) async fn run_attempt(
             &local_pending_path,
             &local_target,
             None,
-            MAINNET_APPROVAL_RP_ID,
+            PRESENCE_RP_ID,
             env,
             &context,
             adapter,
@@ -3702,6 +3735,7 @@ pub(crate) async fn run_attempt(
         }
 
         // Stage 2: signed-origin profile initialization + runner-local TLS configuration.
+        owned.register_before_init(&signed_name, secrets.signer_public())?;
         call("init", inputs.init_args(&signed_name), None, None)?;
         let signed_fragment = inputs.oracle_fragment();
         call(
@@ -3721,11 +3755,7 @@ pub(crate) async fn run_attempt(
         std::fs::write(&signed_profile_path, signed_raw)
             .map_err(|_| refused("profile", "write_failed"))?;
         let signed_profile = platform::load_configured(&signed_name, &inputs, false)?;
-        for coordinate in
-            platform::coordinates(&signed_profile, &signed_name, secrets.signer_public())
-        {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&signed_profile, &signed_name, secrets.signer_public())?;
 
         // Stage 3: trust/admission controls & enrollment failures before signing.
         let trust_report = driver
@@ -3928,6 +3958,27 @@ pub(crate) async fn run_attempt(
             .await?;
         reuse_report.validate()?;
 
+        // Stage 9: one real payment, before the stale-listener stage signs the policy again.
+        let payment = driver
+            .verify_payment(
+                &signed_name,
+                &signed_profile,
+                ExpectedPayment {
+                    business_id: "acceptance-payment",
+                    source: secrets.signer_public(),
+                    destination: secrets.owner_public(),
+                    amount_stroops: inputs.payment_stroops()?,
+                },
+                route,
+                &signed_cred_id,
+                &signed_pending_path,
+                adapter,
+                &context,
+                readiness,
+                env,
+            )
+            .await?;
+
         let stale_report = driver
             .verify_stale_listener(
                 &signed_name,
@@ -3972,6 +4023,7 @@ pub(crate) async fn run_attempt(
             credential_fingerprint: credential_fingerprint(&signed_cred_id),
             audit_path_digest: final_ready.audit_path_digest,
             audit_anchored_count: final_ready.audit_anchored_count,
+            payment,
             stages: serde_json::json!({
                 "prerequisites": "passed",
                 "local_control": "passed",
@@ -3989,6 +4041,7 @@ pub(crate) async fn run_attempt(
                 "queued_delivery_recovery": "passed",
                 "reject_and_cancel": "passed",
                 "assertion_reuse": "passed",
+                "payment": "passed",
                 "stale_listener": "passed",
                 "post_change_readiness": final_ready.readiness,
             }),
@@ -4184,17 +4237,7 @@ where
             let mut failure = std::fs::read(attempt_root.paths().home().join("failure.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<EntryFailure>(&bytes).ok())
-                .filter(|failure| {
-                    [&failure.role, &failure.field, &failure.category]
-                        .into_iter()
-                        .all(|value| {
-                            !value.is_empty()
-                                && value.len() <= 96
-                                && value
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                        })
-                })
+                .filter(EntryFailure::valid)
                 .unwrap_or_else(|| error.into());
             failure.cleanup_failed |= cleanup_failed;
             failure

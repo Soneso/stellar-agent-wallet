@@ -4,8 +4,8 @@
 Usage: test-check-run-evidence.py [--case LABEL] [--mutations]
 
 Each case builds a world of workflow runs and jobs, serves it from an HTTP
-server bound to 127.0.0.1, and runs the check against that server with
---poll-seconds 0. The server answers only the requests the check is meant to
+server bound to 127.0.0.1, and runs the check against that server, by default
+with --poll-seconds 0. The server answers only the requests the check is meant to
 make, with the exact query and token; any other request gets HTTP 400, 401
 or 404. An accepting case requires exit 0 and exactly the accepted run lines;
 a refusing case requires exit 1 and a failure line that starts with the
@@ -971,17 +971,17 @@ def run_case(script, case, url):
     options.update(world.args)
     command = [sys.executable, "-B", str(script)] + [part for item in options.items() for part in item]
     env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower() and key != "GH_TOKEN"}
-    env.update(world.env, NO_PROXY="127.0.0.1")
+    env.update(world.env, NO_PROXY="127.0.0.1", PYTHONIOENCODING="utf-8")
     with tempfile.TemporaryDirectory() as scratch:
         output = pathlib.Path(scratch) / "outputs"
         if world.env.get("GITHUB_OUTPUT") != "unset":
             env["GITHUB_OUTPUT"] = world.env.get("GITHUB_OUTPUT", str(output))
         else:
             env.pop("GITHUB_OUTPUT", None)
-        result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=300)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, timeout=300)
         if expected is None and workflows == ("release.yml",):
             run_id, attempt, _ = world.expect["release.yml"]
-            if not output.exists() or output.read_text() != f"run_id={run_id}\nrun_attempt={attempt}\n":
+            if not output.exists() or output.read_text(encoding="utf-8") != f"run_id={run_id}\nrun_attempt={attempt}\n":
                 return "Release step outputs differ"
     if expected is None:
         wanted = "".join(f"check-run-evidence: {workflow}: accepted run {world.expect[workflow][0]} attempt "
@@ -1009,7 +1009,7 @@ def run_cases(script, cases, url, quiet=False):
 
 
 def mutations(url):
-    source = SCRIPT.read_text()
+    source = SCRIPT.read_text(encoding="utf-8")
     by_label = {case[0]: case for case in CASES}
     problems = 0
     with tempfile.TemporaryDirectory(prefix="check-run-evidence-") as scratch:
@@ -1021,9 +1021,9 @@ def mutations(url):
                       file=sys.stderr)
                 problems += 1
                 continue
-            copy.write_text(source.replace(old, new, 1))
+            copy.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
             survived = set(labels) - set(run_cases(copy, cases, url, quiet=True))
-            copy.write_text(source)
+            copy.write_text(source, encoding="utf-8", newline="\n")
             if hashlib.md5(copy.read_bytes()).digest() != hashlib.md5(source.encode()).digest():
                 raise SystemExit(f"FAIL mutation {name}: the restored copy differs")
             restored = run_cases(copy, cases, url, quiet=True)

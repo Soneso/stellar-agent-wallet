@@ -26,12 +26,14 @@ use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::test_doubles::CountingSigner;
 use stellar_agent_test_support::auth_tree_rpc::{AuthTreeEndpoint, AuthTreeRpc};
 use stellar_agent_test_support::second_loopback_host;
-use stellar_agent_test_support::signed_envelope::{TESTNET_PASSPHRASE, account_id_for_seed};
+use stellar_agent_test_support::signed_auth::verified_smart_account_entry;
+use stellar_agent_test_support::signed_envelope::{
+    TESTNET_PASSPHRASE, account_id_for_seed, public_key_for_seed,
+};
 use stellar_xdr::{
     ContractExecutable, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs,
     OperationBody, ScAddress, ScContractInstance, ScSymbol, ScVal, ScVec,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-    TransactionEnvelope,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, TransactionEnvelope,
 };
 
 const SEED: [u8; 32] = [0x61; 32];
@@ -129,7 +131,8 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// The router call and the wallet's signed tree in the one sent envelope.
+    /// The router call and the wallet's signed tree in the one sent envelope,
+    /// whose signatures bind the wallet as the authorizing account.
     fn sent_call_and_tree(&self) -> (InvokeContractArgs, SorobanAuthorizedInvocation) {
         let sent = self.endpoint.sent();
         assert_eq!(sent.len(), 1, "one envelope is sent");
@@ -142,14 +145,12 @@ impl Outcome {
         let HostFunction::InvokeContract(invoke) = &op.host_function else {
             panic!("contract function")
         };
-        let entry = op
-            .auth
-            .iter()
-            .find(|entry| {
-                matches!(&entry.credentials,
-                    SorobanCredentials::Address(creds) if creds.address == wallet())
-            })
-            .expect("the wallet's entry is in the envelope");
+        let entry = verified_smart_account_entry(
+            &sent[0],
+            &wallet(),
+            TESTNET_PASSPHRASE,
+            &[public_key_for_seed(SEED)],
+        );
         (invoke.clone(), entry.root_invocation.clone())
     }
 }
@@ -158,6 +159,14 @@ impl Outcome {
 /// simulation of the router call carries `transfer` under it.
 async fn swap(
     transfer: impl Fn() -> SorobanAuthorizedInvocation + Send + Sync + 'static,
+) -> Outcome {
+    swap_with(transfer, |_, _| {}).await
+}
+
+/// [`swap`] with `edit` applied to each simulation answer, given its position.
+async fn swap_with(
+    transfer: impl Fn() -> SorobanAuthorizedInvocation + Send + Sync + 'static,
+    edit: impl Fn(usize, &mut serde_json::Value) + Send + Sync + 'static,
 ) -> Outcome {
     static KEYRING: std::sync::Once = std::sync::Once::new();
     KEYRING.call_once(|| stellar_agent_test_support::keyring_mock::install().unwrap());
@@ -182,6 +191,7 @@ async fn swap(
                 ScVal::Void
             }
         })
+        .simulation_response(edit)
         .start()
         .await;
 
@@ -198,7 +208,6 @@ async fn swap(
     );
     let signer = CountingSigner::new(SEED);
     let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &pin,
         &rpc,
         Some(&signer),
@@ -271,5 +280,59 @@ async fn a_transfer_above_amount_in_is_refused_before_signing() {
             assert!(reason.contains("exceed the declared bound"), "{reason}");
         }
         other => panic!("expected the signed-tree refusal, got {other:?}"),
+    }
+}
+
+/// An endpoint that gives no usable answer to the quote or to the authorization
+/// check is a network failure, not a fault of the arguments.
+#[tokio::test]
+async fn an_endpoint_without_an_answer_is_a_network_failure() {
+    use stellar_xdr::{Limits, WriteXdr as _};
+
+    let one_amount = ScVal::Vec(Some(ScVec(vec![i128_val(1)].try_into().unwrap())));
+    let quote = "slippage re-verify failed: router_get_amounts_out";
+    let guard = "multi-auth-entry guard failed: multi-auth guard";
+    // The quote is the first simulation and the authorization check the second. A
+    // case without a return value leaves the answer empty.
+    for (simulation, returned, text) in [
+        (1, None, format!("{quote} simulate failed")),
+        (
+            1,
+            Some(ScVal::Void),
+            format!("{quote} simulate returned no result"),
+        ),
+        (
+            1,
+            Some(ScVal::Bool(true)),
+            format!("{quote} return value decode failed"),
+        ),
+        (
+            1,
+            Some(one_amount),
+            format!("{quote} returned 1 amounts for path of length 2"),
+        ),
+        (2, None, format!("{guard}: simulate failed")),
+    ] {
+        let outcome = swap_with(
+            || transfer(token_in(), pair(), AMOUNT_IN),
+            move |position, answer| {
+                if position != simulation {
+                    return;
+                }
+                match &returned {
+                    Some(value) => {
+                        answer["results"][0]["xdr"] =
+                            value.to_xdr_base64(Limits::none()).unwrap().into();
+                    }
+                    None => *answer = serde_json::Value::Null,
+                }
+            },
+        )
+        .await;
+        let Err(DefiAdapterError::Network { reason }) = &outcome.result else {
+            panic!("{text}: {:?}", outcome.result)
+        };
+        assert!(reason.starts_with(&text), "{reason}");
+        assert_eq!(outcome.signs, 0, "nothing is signed: {text}");
     }
 }

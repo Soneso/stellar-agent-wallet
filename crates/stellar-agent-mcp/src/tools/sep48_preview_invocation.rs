@@ -1,18 +1,9 @@
-//! `stellar_sep48_preview_invocation` MCP tool — SEP-48 typed-arg preview.
-//!
-//! Given a base64 `TransactionEnvelope` or a direct `(contract_id, function)`
-//! pair, fetches the on-chain SEP-48 spec for the target contract and renders
-//! typed argument names and JSON values.
-//!
-//! # SEP-48 reference
-//!
-//! `sep-0048.md`: "Contract Interface Specification" — the `contractspecv0`
-//! WASM custom section carries `SCSpecEntry` XDR entries describing each
-//! exported function's parameter names and types.
+//! `stellar_sep48_preview_invocation` MCP tool: renders the arguments of a
+//! contract call with the names and types of the on-chain spec (SEP-48).
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -20,88 +11,42 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep48::{decode_invoke_host_function, fetch_contract_spec, render_typed_args};
 
+use super::help;
 use crate::server::WalletServer;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Arguments for the `stellar_sep48_preview_invocation` MCP tool.
 ///
-/// # Input shape
-///
-/// Two modes:
-///
-/// **Mode A** — supply a base64 `transaction_xdr` containing an
-/// `InvokeHostFunction`/`InvokeContract` operation.  The tool decodes the XDR
-/// to extract `(contract_id, function_name, args)` automatically.
-///
-/// **Mode B** — supply `contract_id` + `function` directly.  Useful when the
-/// caller knows the invocation parameters but does not have an encoded
-/// `TransactionEnvelope`.
-///
-/// At least one of `transaction_xdr` or `contract_id` + `function` MUST be
-/// provided.  If both are provided, `transaction_xdr` takes precedence.
+/// A call supplies `transaction_xdr`, or `contract_id` with `function`. When it
+/// supplies both, `transaction_xdr` wins.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep48PreviewInvocationArgs {
-    /// Base64-encoded `TransactionEnvelope` XDR containing an
-    /// `InvokeHostFunction`/`InvokeContract` operation.
-    ///
-    /// When present, the contract address, function name, and arguments are
-    /// decoded automatically from the XDR.
+    #[doc = "Transaction envelope with the contract call, as base64 XDR. It wins over the two \
+        other fields."]
     #[serde(default)]
     pub transaction_xdr: Option<String>,
 
-    /// The C-strkey of the contract to preview (Mode B, used when
-    /// `transaction_xdr` is absent).
+    /// C address of the contract. Needed only without `transaction_xdr`.
     #[serde(default)]
     pub contract_id: Option<String>,
 
-    /// The name of the contract function to preview (Mode B).
+    /// Name of the function. Needed only without `transaction_xdr`.
     #[serde(default)]
     pub function: Option<String>,
 
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Must match the loaded profile's `chain_id`. The endpoint comes from the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns a typed JSON preview of a contract function invocation by fetching
-/// the on-chain SEP-48 spec and mapping each positional `ScVal` argument to its
-/// declared parameter name and type.
+/// Router of the `stellar_sep48_preview_invocation` tool.
 ///
-/// # Tool annotations
+/// The preview reads the spec that the contract itself publishes. A call by
+/// `contract_id` and `function` has no argument values, so its preview shows
+/// none.
 ///
-/// - `readOnlyHint = true` — fetches spec from chain; does NOT sign or submit.
-/// - `destructiveHint = false` — safe to call without user confirmation.
-///
-/// # SEP-48 reference
-///
-/// `sep-0048.md` — "Contract Interface Specification".
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - Neither `transaction_xdr` nor (`contract_id` + `function`) are supplied.
-/// - XDR decoding fails.
-/// - The RPC is unreachable.
-/// - The contract has no SEP-48 spec section.
-/// - The requested function is absent from the spec.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "transaction_xdr": "AAAAAgAAAAA...",
-///   "chain_id": "stellar:testnet"
-/// }
-/// ```
+/// An RPC credential that is missing, unusable or refused by the endpoint keeps
+/// its own code, because only the owner can correct it. Other failed reads
+/// answer `sep48.spec_fetch_failed`.
 #[mcp_tool_router]
 #[tool_router(router = sep48_preview_invocation_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -113,19 +58,19 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep48_preview_invocation",
-        description = "Returns a typed JSON preview of a Soroban contract function invocation \
-                       by fetching the on-chain SEP-48 spec. Supply either transaction_xdr \
-                       (base64 TransactionEnvelope) or (contract_id + function). \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Show a contract call in readable form before anyone signs it: contract, \
+            function, args by name and doc, the author's description. Nothing is signed or sent. \
+            doc and the names come from the author of the contract and prove nothing. With \
+            contract_id and function alone it works only for a function without parameters; for \
+            any other give transaction_xdr.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep48_preview_invocation(
         &self,
         Parameters(args): Parameters<Sep48PreviewInvocationArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Validate chain_id via dispatch_gate.
         let args_value = json!({ "chain_id": args.chain_id });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate(
                 "stellar_sep48_preview_invocation",
@@ -137,10 +82,6 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Resolve the RPC URL from the active profile.
-        let rpc_url = self.context.rpc_url.as_str();
-
-        // ── Decode invocation (Mode A: from XDR; Mode B: from explicit fields) ──
         let (contract_strkey, function_name, arg_vals) = if let Some(xdr) = &args.transaction_xdr {
             match decode_invoke_host_function(xdr) {
                 Ok(decoded) => (decoded.contract_strkey, decoded.function_name, decoded.args),
@@ -163,25 +104,28 @@ impl WalletServer {
             }
         };
 
-        // ── Fetch spec ─────────────────────────────────────────────────────────
-        let entries = match fetch_contract_spec(rpc_url, &contract_strkey).await {
+        let client = match self.context.primary_client() {
+            Ok(client) => client,
+            Err(error) => return crate::tools::common::rpc_client_failure(&error),
+        };
+        let entries = match fetch_contract_spec(&client, &contract_strkey).await {
             Ok(e) => e,
             Err(e) => {
                 return Ok(crate::tools::common::business_error_result(
-                    "sep48.spec_fetch_failed",
+                    e.refused_credential_code()
+                        .unwrap_or("sep48.spec_fetch_failed"),
                     e.to_string(),
                 ));
             }
         };
 
-        // ── Render typed args ──────────────────────────────────────────────────
         match render_typed_args(&entries, &contract_strkey, &function_name, &arg_vals) {
             Ok(preview) => {
                 let envelope = stellar_agent_core::envelope::Envelope::ok(preview);
                 let json_str = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
             }
             Err(e) => Ok(crate::tools::common::business_error_result(
                 "sep48.render_failed",
@@ -215,19 +159,10 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_sep48_preview_invocation` by value, bypassing the rmcp transport.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_sep48_preview_invocation`].
-    pub(crate) async fn invoke_stellar_sep48_preview_invocation(
+    /// Runs `stellar_sep48_preview_invocation` for the dispatch of
+    /// `stellar_toolset_invoke`.
+    pub(super) async fn invoke_stellar_sep48_preview_invocation(
         &self,
         args: Sep48PreviewInvocationArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -235,10 +170,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

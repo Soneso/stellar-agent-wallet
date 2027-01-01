@@ -96,6 +96,9 @@
     reason = "test-only; panics are acceptable in testnet acceptance tests"
 )]
 
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -106,7 +109,7 @@ use rand_core::OsRng;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{ContractKind, EventKind, WasmHashPin};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{testnet_rule_account, verified_audit_entries};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
@@ -153,7 +156,6 @@ use zeroize::Zeroizing;
 const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-const CHAIN_ID: &str = "stellar:testnet";
 const FEE_STROOPS: u32 = 1_000_000;
 const TIMEOUT_SECS: u64 = 120;
 
@@ -161,23 +163,6 @@ const TIMEOUT_SECS: u64 = 120;
 
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 fn fresh_deployer() -> (String, DeployerKeypair) {
@@ -383,10 +368,10 @@ async fn deploy_threshold_policy_wasm(
         let upload_tx_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_tx_sim = rpc_server
-            .simulate_transaction_envelope(&upload_tx_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_tx_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_tx_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_tx_resource_fee = u32::try_from(upload_tx_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -459,10 +444,10 @@ async fn deploy_threshold_policy_wasm(
     let deploy_tx_envelope_pre = deploy_tx
         .to_envelope()
         .expect("deploy to_envelope (pre-sim) must succeed");
-    let deploy_tx_sim = rpc_server
-        .simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
-        .await
-        .expect("deploy simulate_transaction_envelope must succeed");
+    let deploy_tx_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
+    )
+    .expect("deploy simulate_transaction_envelope must succeed");
     let deploy_tx_resource_fee = u32::try_from(deploy_tx_sim.min_resource_fee)
         .expect("deploy min_resource_fee must fit u32");
     let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = deploy_tx_sim
@@ -603,6 +588,7 @@ async fn pin_and_install_with_canonical_oz_threshold_policy_no_drift() {
         )
         .await
         .expect("install_rule with canonical OZ threshold-policy must succeed");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p1_out.rule_id;
     assert!(
         !p1_out.pin_result.mutable_override,
@@ -851,6 +837,7 @@ async fn p3_policy_hash_drift_detection_at_signing_time() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p3_out.rule_id;
     assert!(
         !p3_out.pin_result.mutable_override,
@@ -881,20 +868,18 @@ async fn p3_policy_hash_drift_detection_at_signing_time() {
     //
     // `find_latest_context_rule_pinned_hashes` picks the most-recent matching
     // row, so this fabricated row shadows the real install-time pin row.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     {
         let mut writer = audit_writer.lock().expect("audit writer lock for inject");
         // Construct a fake SaContextRuleCreatedV2 with zero-sentinel pinned hash.
         // `write_entry` sets `previous_entry_hash` automatically from the writer's
         // current chain-tip; the manually-constructed zero value is overwritten.
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],                             // no verifier hashes (Delegated signer only)
             vec![WasmHashPin::new([0x00; 32])], // wrong policy hash (zero sentinel)
@@ -1107,6 +1092,7 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p4_out.rule_id;
     assert!(
         !p4_out.pin_result.mutable_override,
@@ -1123,7 +1109,6 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
     // The install-time `SaContextRuleCreatedV2` row carries the real pinned hash
     // (already allowlist-checked by `pin_referenced_contracts`).  This is what
     // The real hash is read from the install-time pin row here.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     let install_entries = verified_audit_entries(&audit_writer);
     let install_pin_row = install_entries
         .iter()
@@ -1175,13 +1160,12 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
             .lock()
             .expect("audit writer lock for real-hash inject");
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],          // no verifier hashes (Delegated signer only)
             vec![real_hash], // REAL hash (not a zero sentinel)
@@ -1248,13 +1232,12 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
             .lock()
             .expect("audit writer lock for zero-sentinel inject");
         let bug_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![],
             vec![WasmHashPin::new([0x00; 32])], // zero sentinel (bug scenario)
@@ -1348,7 +1331,7 @@ async fn p4_unknown_verifier_override_real_hash_stored_drift_regression() {
 /// 3. Refresh the signer-set baseline (so `verify_signer_set_against_chain`
 ///    passes in the signing pre-flight).
 /// 4. Inject a `SaContextRuleCreatedV2` row into the audit log with **two** distinct
-///    policy hash entries for the same `(rule_id, smart_account_redacted)`.  This
+///    policy hash entries for the same rule.  This
 ///    simulates a multi-hash rule beyond the single-hash scope.
 /// 5. Call `sign_with_passkey_rule` with the rule_id.  The signing pre-flight
 ///    calls `verify_pinned_policy_against_chain`, which reads the two hashes from
@@ -1417,6 +1400,7 @@ async fn p5_drift_check_infra_failure_routes_to_drift_check_unavailable_not_drif
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &sa_strkey).await;
     let rule_id = p5_out.rule_id;
     assert!(
         !p5_out.pin_result.mutable_override,
@@ -1450,19 +1434,17 @@ async fn p5_drift_check_infra_failure_routes_to_drift_check_unavailable_not_drif
     // `MultiplePinnedHashesUnsupported` guard, returning
     // `SaError::MultiplePinnedHashesUnsupported` (an infra failure, not drift).
     // `drift_err_route()` maps it to `CredentialsError::DriftCheckUnavailable`.
-    let smart_account_redacted = redact_strkey_first5_last5(&sa_strkey);
     {
         let mut writer = audit_writer
             .lock()
             .expect("audit writer lock for multi-hash inject");
         let fake_entry = AuditEntry::new_sa_context_rule_created_v2(
-            &smart_account_redacted,
+            &testnet_rule_account(&sa_strkey),
             rule_id,
             "default",
             1, // signers_count
             1, // policies_count
             None,
-            CHAIN_ID,
             rid(),
             vec![], // no verifier hashes (Delegated signer only)
             vec![

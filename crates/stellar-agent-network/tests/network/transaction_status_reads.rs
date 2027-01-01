@@ -131,8 +131,9 @@ async fn get_transaction_requests(server: &MockServer) -> usize {
         .count()
 }
 
-fn assert_undecodable_result_op_failed(err: &WalletError) {
-    match err {
+fn assert_undecodable_result_op_failed(err: &WalletError, envelope: &SignedTestEnvelope) {
+    super::assert_sent(err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
+    match err.inner() {
         WalletError::Ledger(LedgerError::OpFailed { op, result_code }) => {
             assert_eq!(op, "unknown");
             assert_eq!(
@@ -203,7 +204,7 @@ async fn submit_and_wait_failed_with_undecodable_result_is_op_failed() {
     .await
     .expect_err("a FAILED answer is a failure");
 
-    assert_undecodable_result_op_failed(&err);
+    assert_undecodable_result_op_failed(&err, &envelope);
     assert_eq!(
         get_transaction_requests(&server).await,
         1,
@@ -235,9 +236,10 @@ async fn submit_and_wait_failed_with_valid_result_keeps_typed_mapping() {
     .await
     .expect_err("a FAILED answer is a failure");
 
+    super::assert_sent(&err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "txBadSeq must map to SequenceNumberStale, got {err:?}"
@@ -286,6 +288,48 @@ async fn idempotent_receipt_confirms_with_undecodable_meta() {
     assert_eq!(receipt.ledger, Some(LEDGER));
 }
 
+/// The idempotent receipt path stores no ledger for a success that reports
+/// none or reports 0.
+#[tokio::test]
+async fn idempotent_receipt_stores_no_ledger_when_none_is_reported() {
+    for (sequence, ledger) in [(504, json!(null)), (505, json!(0))] {
+        let envelope = envelope(0x26, sequence);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ReceiptStore::open_at(dir.path(), "status-reads").unwrap();
+        let server = MockServer::start().await;
+        mount_send(&server, &envelope).await;
+        let mut answer = success_with_undecodable_meta(envelope.tx_hash_hex());
+        answer["ledger"] = ledger;
+        mount_get_transaction(&server, answer).await;
+
+        let result = submit_transaction_idempotent(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            &store,
+            100,
+        )
+        .await
+        .expect("a success confirms without a ledger");
+
+        assert_eq!(result.ledger, 0);
+        let receipt = store
+            .get(&stellar_agent_network::envelope_hash_hex(
+                envelope.envelope_xdr(),
+            ))
+            .unwrap()
+            .expect("receipt");
+        assert_eq!(receipt.status, ReceiptStatus::Success);
+        assert_eq!(receipt.ledger, None);
+        // A read turns a stored 0 into `None`, so the file itself is checked.
+        let stored = std::fs::read_to_string(store.file_path().unwrap()).unwrap();
+        let stored = stored.split_whitespace().collect::<String>();
+        assert!(stored.contains(r#""state":"success""#), "{stored}");
+        assert!(!stored.contains(r#""ledger":"#), "{stored}");
+    }
+}
+
 /// The idempotent receipt path finalizes `Failed` with `ledger.op_failed` for
 /// a FAILED answer whose result does not decode.
 #[tokio::test]
@@ -313,7 +357,7 @@ async fn idempotent_receipt_failed_with_undecodable_result_finalizes_failed() {
     .await
     .expect_err("a FAILED answer is a failure");
 
-    assert_undecodable_result_op_failed(&err);
+    assert_undecodable_result_op_failed(&err, &envelope);
     assert_eq!(get_transaction_requests(&server).await, 1);
     let receipt = store
         .get(&stellar_agent_network::envelope_hash_hex(

@@ -75,8 +75,8 @@ use std::time::Duration;
 
 use common::{
     TESTNET_FRIENDBOT_URL, TESTNET_PASSPHRASE, TESTNET_RPC_URL, XLM_SAC_TESTNET,
-    build_sac_transfer_invoke, fetch_testnet_sequence, fund_via_friendbot,
-    invoke_as_source_account, sign_testnet_envelope, submit_testnet_signed_xdr,
+    assert_change_is_address_v2, build_sac_transfer_invoke, fetch_testnet_sequence, fresh_signer,
+    fund_via_friendbot, invoke_as_source_account, sign_testnet_envelope, submit_testnet_signed_xdr,
     transfer_host_function, upload_and_create_contract, xlm_stroops_balance,
 };
 use ed25519_dalek::SigningKey;
@@ -620,9 +620,8 @@ async fn install_pins_the_reference_and_signing_detects_the_repoint() {
     assert_proxy_resolves_to(&fixture, &fixture.ed25519_hash).await;
 
     // ── Smart account, threshold policy, managers ───────────────────────────
-    let (bootstrap_g, bootstrap_seed) = fresh_keypair();
+    let (bootstrap_g, bootstrap_signer) = fresh_signer();
     fund_via_friendbot(&bootstrap_g).await;
-    let bootstrap_signer = boxed_signer(&bootstrap_seed);
     let deployed = deploy_smart_account(
         DeploymentArgs {
             deployer: funded_deployer("smart-account").await,
@@ -751,6 +750,7 @@ async fn install_pins_the_reference_and_signing_detects_the_repoint() {
         )
         .await
         .expect("install with accept_mutable_verifier must succeed on testnet");
+    assert_change_is_address_v2(&bootstrap_signer, &smart_account).await;
     let rule_id = installed.rule_id;
     record(TEST, "rule-id", &rule_id.to_string());
     record(TEST, "install-tx", &installed.tx_hash);
@@ -1205,12 +1205,12 @@ async fn assert_defi_gates_refuse(fixture: &Cap85Fixture, resolved: &[u8; 32]) {
     }
 
     match verify_defindex_vault_wasm(&fixture.proxy, &rpc, None).await {
-        Err(DefindexPinError::ExternalRef {
-            owner_redacted,
-            tag,
-        }) => {
-            assert_eq!(owner_redacted, beacon_redacted);
-            assert_eq!(tag, TAG);
+        Err(err @ DefindexPinError::ExternalRef) => {
+            assert_eq!(
+                err.to_string(),
+                "vault_address must identify a DeFindex vault with immutable supported code; \
+                 choose a vault without an external executable reference."
+            );
         }
         other => panic!("expected DefindexPinError::ExternalRef; got {other:?}"),
     }
@@ -1228,8 +1228,10 @@ async fn spec_follows_the_repoint_and_defi_gates_refuse_the_reference() {
     let ed25519_offline = offline_spec(ED25519_VERIFIER_WASM);
     let webauthn_offline = offline_spec(WEBAUTHN_VERIFIER_WASM);
 
+    let client = StellarRpcClient::new(TESTNET_RPC_URL).expect("testnet RPC URL must be valid");
+
     // ── Before the repoint ──────────────────────────────────────────────────
-    let before = fetch_contract_spec(TESTNET_RPC_URL, &fixture.proxy)
+    let before = fetch_contract_spec(&client, &fixture.proxy)
         .await
         .expect("SEP-48 spec fetch through the reference must succeed");
     assert_eq!(
@@ -1259,7 +1261,7 @@ async fn spec_follows_the_repoint_and_defi_gates_refuse_the_reference() {
         "get_ref must return the hash the repoint published"
     );
 
-    let after = fetch_contract_spec(TESTNET_RPC_URL, &fixture.proxy)
+    let after = fetch_contract_spec(&client, &fixture.proxy)
         .await
         .expect("SEP-48 spec fetch after the repoint must succeed");
     assert_eq!(

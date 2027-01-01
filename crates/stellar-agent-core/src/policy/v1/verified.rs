@@ -1,13 +1,13 @@
-//! Verifies a signed policy and compares its pin under the window-state lock.
+//! Loads signed policies, compares them with the policy pin, and publishes
+//! re-signed ones.
 
 use super::{
     PolicyDocument, PolicyEngineV1, PolicyStateStore,
     canonical::canonical_bytes,
     loader::{load_signed_policy_text, read_policy_file},
-    mainnet_minimum,
+    protected_minimum,
 };
 use crate::{
-    mainnet::verified_policy::{MainnetBody, VerifiedPolicy},
     policy::{
         PolicyError,
         pin::{self, Pin, PinScope, PinState},
@@ -18,6 +18,7 @@ use crate::{
         loader::{ThresholdIdentityConflict, threshold_identity_conflict},
         schema::{MINIMUM_FLOOR, Profile},
     },
+    protected::verified_policy::{ProtectionsBody, VerifiedPolicy},
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -25,24 +26,20 @@ use toml_edit::{DocumentMut, Item, TableLike};
 /// Whether a verified load may advance the installation's policy pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinMode {
-    /// Persist a first or newer v2 policy after all body checks pass.
+    /// Stores the pin of a first or newer version 2 policy after all checks
+    /// pass.
     ///
-    /// The load creates the store's lock file when it is absent, in a
-    /// directory that must exist, and compares the pin under the shared lock.
-    /// A policy that advances the pin then takes the exclusive lock, reads
-    /// and compares the pin again, and writes it under that lock, so a pin
-    /// another writer changed in between is compared before anything is
-    /// written. A load that leaves the pin unchanged never takes the
-    /// exclusive lock.
+    /// The load creates a missing lock file; its directory must exist. It
+    /// compares the pin under the shared lock and takes the exclusive lock only
+    /// when that comparison asks for an advance. It reads and compares the pin
+    /// again there, because another writer can change or advance it between the
+    /// two locks.
     Advance,
-    /// Compare freshness without changing the pin or creating any file.
+    /// Compares the pin and changes no file or keyring entry.
     ///
-    /// An existing lock is held shared across the pin read and the
-    /// comparison. Without the lock file or the window-state directory, a pin
-    /// entry in the keyring refuses the load with [`PolicyError::PinAbsent`],
-    /// so a removed lock file cannot hide the pin; without an entry the pin
-    /// is absent. A load in [`PinMode::Advance`] recreates a missing lock
-    /// file in an existing directory.
+    /// A missing lock file cannot hide a pin: when the keyring still holds one,
+    /// the load fails with [`PolicyError::PinAbsent`]. A load in
+    /// [`PinMode::Advance`] recreates the lock file.
     CompareOnly,
 }
 
@@ -51,8 +48,8 @@ pub enum PinMode {
 pub enum OwnerKeySource {
     /// The profile's owner entry in the keyring.
     Keyring,
-    /// The test-only owner public-key file of a test build. A load refuses
-    /// this source whenever the protected-policy minimum applies, in both builds.
+    /// The owner public-key file of a test build. A load refuses it where the
+    /// protected-policy minimum applies.
     TestFile,
 }
 
@@ -75,13 +72,14 @@ pub struct PolicyLoad<'a> {
 
 /// What a compare-only inspection of a policy file found.
 pub struct PolicyInspection {
-    /// The signed body, parsed from the bytes whose signature verified, or
-    /// `None` when the file could not be read or verified.
+    /// The signed body, or `None` when the file could not be read or its
+    /// signature did not verify.
     pub document: Option<DocumentMut>,
-    /// The pin the freshness comparison read, or `None` when the load stopped
-    /// before it. An absent lock file reads as [`PinState::Absent`]; with a
-    /// pin entry in the keyring, `verified` then refuses with
-    /// [`PolicyError::PinAbsent`].
+    /// The pin that was compared, or `None` when the load failed before the
+    /// comparison or could not read the pin.
+    ///
+    /// It is [`PinState::Absent`] also when the keyring holds a pin whose lock
+    /// file is missing. `verified` then holds [`PolicyError::PinAbsent`].
     pub pin: Option<PinState>,
     /// The outcome of the compare-only verified load.
     pub verified: Result<VerifiedPolicy, PolicyError>,
@@ -104,7 +102,7 @@ pub fn sequence(doc: &DocumentMut) -> Result<i64, PolicyError> {
         .ok_or_else(|| parse_error("v2 sequence must be an integer in 1..=i64::MAX"))
 }
 
-pub(crate) fn parse_thresholds(
+pub(super) fn parse_thresholds(
     item: Option<&Item>,
     passphrase: &str,
 ) -> Result<Option<BTreeMap<String, i128>>, PolicyError> {
@@ -113,7 +111,7 @@ pub(crate) fn parse_thresholds(
     };
     let table = item
         .as_table_like()
-        .ok_or_else(|| parse_error("mainnet.cross_check_thresholds must be a table"))?;
+        .ok_or_else(|| parse_error("cross_check_thresholds must be a table"))?;
     let mut result = BTreeMap::new();
     let mut identities = Vec::new();
     for (key, value) in table.iter() {
@@ -134,11 +132,11 @@ pub(crate) fn parse_thresholds(
     if let Some(conflict) = threshold_identity_conflict(&identities, passphrase) {
         return Err(parse_error(match conflict {
             ThresholdIdentityConflict::NativeContract { .. } => {
-                "mainnet.cross_check_thresholds: an entry names the native asset's contract; \
+                "cross_check_thresholds: an entry names the native asset's contract; \
                  set the native key instead"
             }
             ThresholdIdentityConflict::SameAsset { .. } => {
-                "mainnet.cross_check_thresholds: multiple entries name the same asset; \
+                "cross_check_thresholds: multiple entries name the same asset; \
                  configure one threshold per asset"
             }
         }));
@@ -146,9 +144,10 @@ pub(crate) fn parse_thresholds(
     Ok(Some(result))
 }
 
-/// Checks a protection table's declared chain against the selected requirements.
-/// Mainnet permits an absent legacy chain; protected testnet requires its chain.
-/// This checks scope only and establishes no signature or runtime authority.
+/// Checks that a protections table names the chain of `requirements`.
+///
+/// A mainnet table may omit the chain, because older signed tables lack it. A
+/// testnet table must name it. This checks no signature.
 ///
 /// # Errors
 /// Refuses a non-string, absent required, or mismatched chain.
@@ -161,7 +160,7 @@ pub fn check_signed_chain(
         Some(item) => {
             let chain = item
                 .as_str()
-                .ok_or_else(|| parse_error("mainnet.chain must be a string"))?;
+                .ok_or_else(|| parse_error("chain must be a string"))?;
             if chain == expected {
                 Ok(())
             } else {
@@ -173,15 +172,26 @@ pub fn check_signed_chain(
     }
 }
 
-fn parse_mainnet(doc: &DocumentMut, profile: &Profile) -> Result<Option<MainnetBody>, PolicyError> {
-    parse_mainnet_fields(doc, profile, false)
+fn parse_protections(
+    doc: &DocumentMut,
+    profile: &Profile,
+) -> Result<Option<ProtectionsBody>, PolicyError> {
+    parse_protections_fields(doc, profile, false)
 }
 
-fn parse_mainnet_fields(
+/// Only provisioning accepts a table with none of the installation bindings.
+pub(crate) const INSTALLATION_BINDINGS: &[&str] = &[
+    "profile",
+    "endpoint_host",
+    "oracle_host",
+    "installation_nonce_sha256",
+];
+
+fn parse_protections_fields(
     doc: &DocumentMut,
     profile: &Profile,
     allow_unbound: bool,
-) -> Result<Option<MainnetBody>, PolicyError> {
+) -> Result<Option<ProtectionsBody>, PolicyError> {
     let requirements = profile.protection_requirements();
     let expected = requirements.chain().caip2_str();
     let Some(item) = super::schema::protections_item(doc)? else {
@@ -191,11 +201,11 @@ fn parse_mainnet_fields(
         return Ok(None);
     };
     if !requirements.is_protected() {
-        return Err(PolicyError::MainnetTableOnTestnet);
+        return Err(PolicyError::ProtectionsTableOnStandard);
     }
     let table = item
         .as_table_like()
-        .ok_or_else(|| parse_error("mainnet must be a table"))?;
+        .ok_or_else(|| parse_error("[protections] or [mainnet] must be a table"))?;
     check_signed_chain(table, requirements)?;
     let (approval_origin, approval_cert_spki_sha256) = super::approval_origin::parse_fields(table)?;
     let text = |key| {
@@ -203,39 +213,28 @@ fn parse_mainnet_fields(
             .get(key)
             .and_then(Item::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| parse_error(format!("mainnet.{key} must be a string")))
+            .ok_or_else(|| parse_error(format!("{key} must be a string")))
     };
     let integer = |key| {
         table
             .get(key)
             .and_then(Item::as_integer)
             .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| parse_error(format!("mainnet.{key} must be a u32")))
+            .ok_or_else(|| parse_error(format!("{key} must be a u32")))
     };
-    let unbound = allow_unbound
-        && [
-            "profile",
-            "endpoint_host",
-            "oracle_host",
-            "installation_nonce_sha256",
-        ]
+    let unbound = INSTALLATION_BINDINGS
         .iter()
         .all(|key| table.get(key).is_none());
     let bindings = if unbound {
+        if !allow_unbound {
+            return Err(PolicyError::ProtectionsUnbound);
+        }
         None
     } else {
         let nonce = text("installation_nonce_sha256")?;
-        if nonce.len() != 64
-            || !nonce
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(parse_error(
-                "installation_nonce_sha256 must be 64 lowercase hex characters",
-            ));
-        }
-        let digest =
-            crate::hex::decode_hex32(&nonce).map_err(|_| parse_error("invalid nonce digest"))?;
+        let digest = crate::hex::decode_lower_hex32(&nonce).map_err(|_| {
+            parse_error("installation_nonce_sha256 must be 64 lowercase hex characters")
+        })?;
         Some((
             text("profile")?,
             text("endpoint_host")?,
@@ -255,7 +254,7 @@ fn parse_mainnet_fields(
     let approval_credentials =
         super::approval_credentials::parse_approval_credentials(table.get("approval_credentials"))?;
     Ok(bindings.map(
-        |(profile, endpoint_host, oracle_host, installation_nonce_sha256)| MainnetBody {
+        |(profile, endpoint_host, oracle_host, installation_nonce_sha256)| ProtectionsBody {
             approval_origin,
             approval_cert_spki_sha256,
             profile,
@@ -270,64 +269,53 @@ fn parse_mainnet_fields(
     ))
 }
 
-/// Validates profile-dependent fields before a policy is signed.
+/// Validates the protections table of a policy before it is signed.
 ///
-/// A present `[protections]` or `[mainnet]` table requires
-/// `approval_credentials` with at least one credential in every build and must
-/// satisfy the profile's signed `chain` rule. A protected non-mainnet profile
-/// requires the table with its chain.
+/// A present table needs its installation bindings and an approval credential.
+/// Mainnet may omit the chain. Otherwise it must match the profile. A protected
+/// testnet profile must have the table. An absent table passes on every other
+/// profile.
 ///
 /// # Errors
-/// Refuses malformed protections-table fields, a protections table without
-/// approval credentials, a protections table on a standard testnet profile,
-/// duplicate `[protections]` and `[mainnet]` tables, or a chain mismatch.
+/// Refuses a malformed table, a missing binding or credential, a table on a
+/// standard profile, two tables, and a chain mismatch.
 pub fn validate_profile_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
-    parse_mainnet(doc, profile).map(|_| ())
+    parse_protections(doc, profile).map(|_| ())
 }
 
-/// Validates protections-table content for signing before installation
-/// enablement. All binding fields may be absent together. Partial bindings
-/// remain invalid. This validation grants no runtime authority.
+/// Validates the protections table of a policy that is signed before the
+/// installation is enabled.
+///
+/// It works as [`validate_profile_body`], but the four installation bindings
+/// may be absent together. A policy that passes only here cannot be loaded.
 ///
 /// # Errors
-/// Refuses malformed content, partial bindings, duplicate `[protections]` and
-/// `[mainnet]` tables, a protections table on a standard testnet profile, or a
-/// chain mismatch.
+/// Refuses the cases of [`validate_profile_body`], and a table with only some
+/// of the bindings.
 pub fn validate_provisioning_body(doc: &DocumentMut, profile: &Profile) -> Result<(), PolicyError> {
-    parse_mainnet_fields(doc, profile, true).map(|_| ())
+    parse_protections_fields(doc, profile, true).map(|_| ())
 }
 
-/// Verifies and establishes an absent pin before installation enablement.
-/// A concurrent pin stays unchanged. The nonce check and write hold the state lock.
-/// This operation constructs no runtime policy or proof.
-/// The supplied body comes through `read_signed`, whose provisioning path refuses
-/// non-v2 bodies and whose loader refuses nonpositive sequences.
-/// In both builds, a protected v2 body with either protections-table spelling
-/// refuses `TestFile` before minimum validation and before any pin access.
+/// Writes the first pin of an installation, before it is enabled.
+///
+/// An existing pin stays and is not compared with `body`. Only a verified load
+/// does that. The check for an enablement nonce and the write happen under one
+/// exclusive lock.
 ///
 /// # Errors
-/// Refuses invalid signatures, scopes, sequences, content, owner sources, locks,
-/// or nonce state. Binding fields may be absent together.
+/// Refuses an invalid signature or body, a version 1 body, a test owner key
+/// where the minimum applies, a failed lock, and an enabled installation
+/// without a pin.
 pub fn pin_provisioning_policy(
     load: &PolicyLoad<'_>,
     body: &DocumentMut,
 ) -> Result<(), PolicyError> {
     let signed = read_signed(load, Some(body))?;
-    // The loader validates the v2 sequence before this extraction.
-    let sequence = signed
-        .doc
-        .get("sequence")
-        .and_then(Item::as_integer)
-        .unwrap_or_default();
-    if mainnet_minimum::required(&signed.doc, load.profile) {
-        if load.owner_source == OwnerKeySource::TestFile {
-            return Err(PolicyError::TestOwnerKeyRefused);
-        }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
-    }
+    let sequence = sequence(&signed.doc)?;
+    check_protected_minimum(load, &signed.doc)?;
     validate_provisioning_body(&signed.doc, load.profile)?;
     let canonical = canonical_bytes(&signed.raw)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical);
     let lock = acquire_state_lock(load.window_path, load.profile)?;
     let scope = PinScope::for_profile(load.window_path, load.profile);
     let state = pin::read(&lock, &scope).map_err(PolicyError::from)?;
@@ -348,23 +336,23 @@ pub fn pin_provisioning_policy(
     Ok(())
 }
 
-/// Advances the pin `state`, read under the exclusive `lock`, to `signed`,
-/// a policy text that `load.owner_pubkey` signed, before the caller replaces
-/// the policy file with it under the same lock. A re-sign thereby refuses
-/// every load of the earlier file and every authorization minted under it.
+/// Advances the pin to `signed` before the caller replaces the policy file.
 ///
-/// Returns whether the pin advanced. An absent pin stays absent: a verified
-/// load or provisioning establishes the first pin. A v1 text carries no
-/// sequence, so over a present pin it refuses as a rollback: it could not
-/// advance the pin past the earlier file. A present pin advances by the
-/// rules of a verified load: a lower sequence refuses as a rollback, the
-/// pinned sequence with another digest or owner
-/// as a fork, and a new owner needs the pinned owner's rotation statement.
-/// The body checks of a load are not repeated.
+/// `state` must be the pin read under the exclusive `lock`, and the caller must
+/// hold that lock until the file is replaced. After the advance, a
+/// lower-sequence policy and the authorizations made under it are refused.
+///
+/// Returns whether the pin advanced. An absent pin stays absent, because only a
+/// verified load or provisioning writes the first pin. A present pin follows
+/// the rules of a verified load, so a version 1 text is a rollback.
+///
+/// The caller must first validate the protections that depend on the profile and
+/// the engine selection. They are not checked here, and a pin on a policy that
+/// no load accepts leaves the installation without a usable policy.
 ///
 /// # Errors
 /// The signature, sequence, rollback, fork, and rotation errors of
-/// [`load_verified_policy`], and an unwritable pin.
+/// [`load_verified_policy`], and an error when the pin cannot be written.
 pub fn advance_pin_to_signed(
     lock: &WindowStoreLock,
     load: &PolicyLoad<'_>,
@@ -387,7 +375,7 @@ pub fn advance_pin_to_signed(
         .parse::<DocumentMut>()
         .map_err(|e| PolicyError::toml_syntax(signed, &e))?;
     let sequence = sequence(&doc)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical_bytes(signed)?);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical_bytes(signed)?);
     if !advances(
         state,
         sequence,
@@ -411,33 +399,30 @@ pub fn advance_pin_to_signed(
 /// Why [`publish_signed_policy`] did not complete.
 #[derive(Debug)]
 pub enum PublishError {
-    /// The state lock, the pin read, or the pin advance refused. Nothing was
-    /// written.
+    /// The lock, the pin read, or the pin advance failed. The policy file is
+    /// unchanged.
     Policy(PolicyError),
-    /// The policy file could not be replaced. `pin_advanced` tells whether
-    /// the pin already names the signed text, so that every load refuses the
-    /// earlier file.
+    /// The policy file could not be replaced.
     Write {
         /// The replacement's error.
         error: std::io::Error,
-        /// Whether the pin advanced before the replacement.
+        /// Whether this publication advanced the pin. Every load then refuses
+        /// a lower-sequence policy. `false` also covers a pin that named the
+        /// new text before.
         pin_advanced: bool,
     },
 }
 
-/// Takes the exclusive policy-state lock that a publication of a signed
-/// policy holds across its pin read, pin advance, and file replacement.
+/// Takes the exclusive lock for the publication of a signed policy.
 ///
-/// The keyring entry decides whether a pin exists, not the window-state
-/// directory. With a pin entry, the directory and the lock file are created
-/// when absent, so a directory moved away cannot hide the pin. Without one,
-/// the lock is taken when the directory exists, and `None` is returned
-/// otherwise: no pin exists, and no directory is created.
+/// The caller must hold it across the pin read, the pin advance, and the file
+/// replacement. When the keyring holds a pin, a missing directory and lock file
+/// are created, so moving the directory away cannot hide the pin. `None` means
+/// that neither a pin nor the directory exists.
 ///
 /// # Errors
-/// [`PolicyError::PinUnusable`] for an unreadable pin entry, and the lock
-/// errors of [`acquire_state_lock`], including a directory that cannot be
-/// created.
+/// [`PolicyError::PinUnusable`] for an unreadable pin entry, the errors of
+/// [`acquire_state_lock`], and an error when the directory cannot be created.
 pub fn acquire_publication_lock(
     window_path: &Path,
     profile: &Profile,
@@ -456,12 +441,10 @@ pub fn acquire_publication_lock(
     acquire_state_lock(window_path, profile).map(Some)
 }
 
-/// Reads the pin a publication of a signed policy will advance, before the
-/// owner signs. A present lock file is read under the shared lock and
-/// nothing is created. Without the lock file, a pin entry in the keyring is
-/// read under [`acquire_publication_lock`], which recreates the directory
-/// and the lock file. Without either, the pin is absent and nothing is
-/// created.
+/// Reads the pin that a publication will advance, before the owner signs.
+///
+/// It creates nothing, except when the keyring holds a pin and the lock file is
+/// missing. Then it reads the pin under [`acquire_publication_lock`].
 ///
 /// # Errors
 /// The errors of [`read_pin_without_creating`] and
@@ -483,22 +466,20 @@ pub fn read_pin_for_publication(
     }
 }
 
-/// Publishes `signed`, a policy text that `load.owner_pubkey` signed, at
-/// `load.path`: under the exclusive policy-state lock it advances the pin
-/// with [`advance_pin_to_signed`], then calls `replace` to write the file.
-/// Every pin writer takes that lock, so no load compares the pin between
-/// the advance and the replacement. The pin advances first, so a failed
-/// replacement leaves a pin that refuses the earlier file.
+/// Publishes `signed` at `load.path` and returns whether the pin advanced.
 ///
-/// [`acquire_publication_lock`] takes the lock: a pin entry in the keyring
-/// recreates a missing window-state directory and lock file. Without a pin
-/// entry or a directory, the replacement runs without the lock.
+/// Under one exclusive lock it advances the pin with [`advance_pin_to_signed`]
+/// and then calls `replace` to write the file. The caller has the obligations
+/// of that function. The pin comes first, so after an advance a failed
+/// replacement leaves a pin that refuses a lower-sequence policy. No load can
+/// compare the pin between the two steps.
 ///
-/// Returns whether the pin advanced.
+/// When [`acquire_publication_lock`] finds neither a pin nor a directory,
+/// `replace` runs without the lock.
 ///
 /// # Errors
-/// [`PublishError::Policy`] for the lock, pin, and advance errors, with no
-/// file written; [`PublishError::Write`] when `replace` fails.
+/// [`PublishError::Policy`] when a step before the replacement fails, and
+/// [`PublishError::Write`] when `replace` fails.
 pub fn publish_signed_policy(
     load: &PolicyLoad<'_>,
     signed: &str,
@@ -522,12 +503,14 @@ pub fn publish_signed_policy(
     Ok(pin_advanced)
 }
 
-/// Acquires the policy-state lock, retrying contention as
-/// [`WindowStoreLock::acquire_for_with_retry`] does. The lock file is created
-/// when absent; its directory must exist.
+/// Acquires the exclusive policy-state lock with the retries of
+/// [`WindowStoreLock::acquire_for_with_retry`].
+///
+/// A missing lock file is created; its directory must exist.
 ///
 /// # Errors
-/// Distinguishes contention from the classified lock-file I/O error.
+/// [`PolicyError::StateLockBusy`] for a held lock, and
+/// [`PolicyError::StateLockIo`] for an I/O error.
 pub fn acquire_state_lock(
     window_path: &Path,
     profile: &Profile,
@@ -543,12 +526,15 @@ fn state_lock_error(error: StateLockError) -> PolicyError {
     }
 }
 
-/// Acquires an existing policy-state lock without creating the lock file or
-/// its directory, retrying contention as [`acquire_state_lock`] does.
-/// `None` when the lock file is absent.
+/// Acquires the lock of [`acquire_state_lock`] only when its file exists, and
+/// creates nothing.
+///
+/// `None` does not mean that no pin exists: the keyring can hold one whose lock
+/// file was removed.
 ///
 /// # Errors
-/// Distinguishes contention from lock-file I/O other than absence.
+/// The errors of [`acquire_state_lock`], except for a missing file or
+/// directory.
 pub fn acquire_existing_state_lock(
     window_path: &Path,
     profile: &Profile,
@@ -560,37 +546,33 @@ pub fn acquire_existing_state_lock(
     .map_err(state_lock_error)
 }
 
-/// Reads the pin without creating the lock file or its directory. It runs
-/// `compare` on the pin while the shared lock it was read under is still
-/// held, so no writer can change the pin between the read and the
-/// comparison, while other readers compare at the same time. An absent lock
-/// file passes an absent pin and holds no lock.
+/// Runs `compare` on the pin while the shared lock is held, and creates
+/// nothing.
+///
+/// When the lock file exists, no writer can change the pin before `compare`
+/// returns. When it is missing, `compare` runs without a lock and gets
+/// [`PinState::Absent`] without a look at the keyring.
+/// A caller that decides on absence must also check [`pin::entry_present`].
 ///
 /// # Errors
-/// Refuses a held exclusive lock, lock-file I/O other than absence, and an
+/// Refuses a lock that a writer holds, an I/O error of the lock file, and an
 /// unreadable or malformed pin.
 pub fn with_pin_without_creating<T>(
     window_path: &Path,
     profile: &Profile,
     compare: impl FnOnce(PinState) -> T,
 ) -> Result<T, PolicyError> {
-    match WindowStoreReadLock::acquire_existing_for_with_retry(
-        window_path,
-        &profile.policy_window_state_key_id,
-    )
-    .map_err(state_lock_error)?
-    {
+    match acquire_inspection_lock(window_path, profile)? {
         Some(lock) => compare_under(&lock, window_path, profile, compare),
         None => Ok(compare(PinState::Absent)),
     }
 }
 
-/// Runs `compare` on the pin a compare-only load decides from, creating no
-/// file. An existing lock file is held shared across the read and the
-/// comparison. Without the lock file or its directory, the keyring pin entry
-/// decides, as it decides for a publication: with an entry the load refuses,
-/// because the pin it cannot read under the lock may refuse the file; without
-/// one the pin is absent.
+/// Runs `compare` as [`with_pin_without_creating`] does, but refuses a pin
+/// whose lock file is missing.
+///
+/// That pin could refuse the policy file, and it cannot be read safely without
+/// the lock.
 ///
 /// # Errors
 /// [`PolicyError::PinAbsent`] for a pin entry without its lock file, and the
@@ -600,24 +582,49 @@ fn with_pin_for_comparison<T>(
     profile: &Profile,
     compare: impl FnOnce(PinState) -> T,
 ) -> Result<T, PolicyError> {
-    match WindowStoreReadLock::acquire_existing_for_with_retry(
+    let lock = acquire_inspection_lock(window_path, profile)?;
+    Ok(compare(inspection_pin(
+        lock.as_ref(),
+        window_path,
+        profile,
+    )?))
+}
+
+/// Keeps a non-creating shared read open across an asynchronous policy gate.
+///
+/// # Errors
+/// Returns the lock errors of [`with_pin_without_creating`].
+pub fn acquire_inspection_lock(
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<Option<WindowStoreReadLock>, PolicyError> {
+    WindowStoreReadLock::acquire_existing_for_with_retry(
         window_path,
         &profile.policy_window_state_key_id,
     )
-    .map_err(state_lock_error)?
-    {
-        Some(lock) => compare_under(&lock, window_path, profile, compare),
+    .map_err(state_lock_error)
+}
+
+/// Reads the pin under the lock from [`acquire_inspection_lock`].
+///
+/// # Errors
+/// Refuses an unreadable pin or a pin whose lock file is missing.
+pub fn inspection_pin(
+    lock: Option<&WindowStoreReadLock>,
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<PinState, PolicyError> {
+    match lock {
+        Some(lock) => compare_under(lock, window_path, profile, |pin| pin),
         None if pin::entry_present(&profile.policy_window_state_key_id)
             .map_err(PolicyError::from)? =>
         {
             Err(PolicyError::PinAbsent)
         }
-        None => Ok(compare(PinState::Absent)),
+        None => Ok(PinState::Absent),
     }
 }
 
-/// Runs `compare` on the pin read under the shared `lock`, before the lock
-/// is released.
 fn compare_under<T>(
     lock: &WindowStoreReadLock,
     window_path: &Path,
@@ -629,8 +636,8 @@ fn compare_under<T>(
     Ok(compare(state))
 }
 
-/// Reads the pin without creating the lock file or its directory: an absent
-/// lock file reads as an absent pin.
+/// Reads the pin and creates nothing. [`PinState::Absent`] has the limits that
+/// [`with_pin_without_creating`] states.
 ///
 /// # Errors
 /// The errors of [`with_pin_without_creating`].
@@ -641,15 +648,32 @@ pub fn read_pin_without_creating(
     with_pin_without_creating(window_path, profile, |state| state)
 }
 
-/// Applies the pin transition rules to a policy at `sequence` with `digest`,
-/// signed by `owner`, and reports whether it advances the pin.
+/// Checks that a missing pin is consistent with first use.
 ///
-/// An absent pin advances for a v2 policy and stays absent for v1, and
-/// refuses once an enablement nonce exists: no load establishes the pin of an
-/// enabled installation. An unreadable nonce entry refuses. A present pin
-/// refuses v1 and every lower sequence as a rollback, and an equal sequence
-/// with another digest or owner as a fork. A new owner at a higher sequence
-/// requires the pinned owner's rotation statement in `raw`.
+/// # Errors
+/// Refuses a lost pin or an unreadable enablement entry.
+pub fn check_unpinned_profile(profile: &Profile) -> Result<(), PolicyError> {
+    if crate::protected::enablement::has_enablement_nonce(profile).map_err(|_| {
+        PolicyError::PinUnusable {
+            detail: "enablement unreadable".into(),
+        }
+    })? {
+        return Err(PolicyError::PinAbsent);
+    }
+    Ok(())
+}
+
+/// Decides whether a verified policy advances the pin, keeps it, or is refused.
+///
+/// - Absent pin: version 2 advances and version 1 changes nothing. An
+///   installation with an enablement nonce is refused, so removing its pin
+///   cannot reset the sequence.
+/// - Present pin: version 1 and a lower sequence are a rollback. The same
+///   sequence with another digest or owner is a fork.
+/// - A new owner needs a higher sequence and the pinned owner's rotation
+///   statement in `raw`.
+///
+/// Version 1 has `sequence` 0.
 fn advances(
     state: &PinState,
     sequence: i64,
@@ -660,13 +684,7 @@ fn advances(
 ) -> Result<bool, PolicyError> {
     match state {
         PinState::Absent => {
-            if crate::mainnet::enablement::has_enablement_nonce(profile).map_err(|_| {
-                PolicyError::PinUnusable {
-                    detail: "mainnet enablement unreadable".into(),
-                }
-            })? {
-                return Err(PolicyError::PinAbsent);
-            }
+            check_unpinned_profile(profile)?;
             Ok(sequence > 0)
         }
         PinState::Present(pin) => {
@@ -684,23 +702,18 @@ fn advances(
     }
 }
 
-/// Checks that `load.owner_pubkey` may be written to the owner entry of an
-/// installation whose pin is `pin`. The caller holds the lock `pin` was read
-/// under across this check and the owner write.
+/// Checks that `load.owner_pubkey` may replace the owner key of an installation
+/// pinned by `pin`.
 ///
-/// The pinned owner needs no policy: the pin already names it. Any other key
-/// needs the policy at `load.path` to pass every check of a verified load
-/// under that key and to advance the pin, which takes the pinned owner's
-/// rotation statement. Nothing is written.
-/// For a different owner, protected v2 bodies with either protections-table
-/// spelling refuse `TestFile` before minimum validation in both builds and on
-/// both protected chains. The pinned-owner fast path does not read a policy.
+/// The caller must hold the lock under which it read `pin` until the owner key
+/// is written. The pinned owner passes without a policy. Any other key needs a
+/// policy at `load.path` that passes the checks of a verified load under that
+/// key, with a rotation statement by the pinned owner. An engine selection that
+/// differs from the profile is not checked. Nothing is written.
 ///
 /// # Errors
-/// The errors of [`load_verified_policy`] in [`PinMode::CompareOnly`] against
-/// `pin`: `OwnerRotationRequired` and `OwnerRotationInvalid` for the
-/// statement, `OwnerSignatureInvalid` for a policy the key does not sign, and
-/// the read, body, rollback, and fork errors.
+/// The errors of [`load_verified_policy`] in [`PinMode::CompareOnly`], except
+/// for lock errors and that engine check.
 pub fn check_owner_enrollment(load: &PolicyLoad<'_>, pin: &Pin) -> Result<(), PolicyError> {
     if *load.owner_pubkey == pin.owner() {
         return Ok(());
@@ -718,24 +731,25 @@ pub fn check_owner_enrollment(load: &PolicyLoad<'_>, pin: &Pin) -> Result<(), Po
     .map(|_| ())
 }
 
-/// A policy file whose signature verified, before its body checks.
 struct SignedPolicy {
     raw: String,
     document: PolicyDocument,
     doc: DocumentMut,
 }
 
-/// The body facts the freshness comparison and the proof consume.
 struct CheckedBody {
     sequence: i64,
     canonical: Vec<u8>,
     digest: [u8; 32],
-    mainnet: Option<MainnetBody>,
+    protections: Option<ProtectionsBody>,
     contract_transfer_max_fee_stroops: Option<u32>,
 }
 
-/// Verifies a supplied provisioning body or reads a runtime policy file once.
-/// Provisioning requires v2 after signature verification; runtime loading also accepts v1.
+/// Verifies the signature of `provisioning_body`, or of the policy file, which
+/// is read once.
+///
+/// A provisioning body must be version 2, because only version 2 has a sequence
+/// to pin.
 fn read_signed(
     load: &PolicyLoad<'_>,
     provisioning_body: Option<&DocumentMut>,
@@ -762,37 +776,45 @@ fn read_signed(
     Ok(SignedPolicy { raw, document, doc })
 }
 
-/// Applies the owner-source refusal and the minimum restrictions under the
-/// shared protected-policy predicate in both builds, then parses the
-/// protections table and the sequence.
-fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
-    if mainnet_minimum::required(&signed.doc, load.profile) {
+/// Refuses a test owner key and applies the minimum, both only where
+/// [`protected_minimum::required`] holds.
+///
+/// The predicate does not depend on build features, so a test build cannot load
+/// a weaker protected policy.
+fn check_protected_minimum(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(), PolicyError> {
+    if protected_minimum::required(doc, load.profile) {
         if load.owner_source == OwnerKeySource::TestFile {
             return Err(PolicyError::TestOwnerKeyRefused);
         }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
+        protected_minimum::validate(doc, load.profile, load.profile_name)?;
     }
-    let mainnet = parse_mainnet(&signed.doc, load.profile)?;
+    Ok(())
+}
+
+/// Runs the checks of a load that do not need the pin.
+fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
+    check_protected_minimum(load, &signed.doc)?;
+    let protections = parse_protections(&signed.doc, load.profile)?;
     let sequence = if signed.document.version == 2 {
         sequence(&signed.doc)?
     } else {
         0
     };
     let canonical = canonical_bytes(&signed.raw)?;
-    let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
+    let digest = crate::protected::verified_policy::policy_digest(&canonical);
     Ok(CheckedBody {
         sequence,
         canonical,
         digest,
-        mainnet,
+        protections,
         contract_transfer_max_fee_stroops: super::schema::contract_transfer_max_fee_stroops(
             &signed.doc,
         )?,
     })
 }
 
-/// Builds the engine and the proof once every check has passed and the pin
-/// lock is released.
+/// Builds the engine and the proof. The caller must have passed every check,
+/// the pin comparison included.
 fn into_verified(
     load: &PolicyLoad<'_>,
     document: PolicyDocument,
@@ -810,26 +832,26 @@ fn into_verified(
         &body.canonical,
         *load.owner_pubkey,
         engine,
-        body.mainnet,
+        body.protections,
         body.contract_transfer_max_fee_stroops,
         Some(load.profile.protection_requirements()),
     )
 }
 
-/// Verifies a policy, checks protected minimums in both builds, and guards
-/// its pin. The hydrated store moves into the engine after the pin lock is
-/// released.
+/// Verifies the policy file and compares it with the pin.
 ///
-/// The file is read once; the signature, the owner-source refusal, the
-/// minimum restrictions, and the pin comparison all apply to those bytes.
+/// The file is read once, so every check applies to the same bytes.
+/// `window_state` becomes the store of the engine.
 ///
 /// # Errors
-/// Refuses invalid signatures or bodies, a test owner-key source for a
-/// protected v2 policy with a protections table, rollback, forks, lock failures, and an unusable
-/// pin. Owner changes require a valid rotation statement; an enabled
-/// installation also requires a present pin. [`PolicyError::PinAbsent`]
-/// also refuses a [`PinMode::CompareOnly`] load when the keyring holds a pin
-/// entry and the policy-state lock file is missing; that load creates no file.
+/// Refuses an invalid signature or body, and a policy below the protected
+/// minimum. Refuses a rollback, a fork, and an owner change without a valid
+/// rotation statement. Refuses an engine selection that differs from the
+/// profile.
+///
+/// A failed lock and an unusable pin also refuse. [`PolicyError::PinAbsent`]
+/// means an enabled installation without a pin, or in [`PinMode::CompareOnly`]
+/// a pin whose lock file is missing.
 pub fn load_verified_policy(
     load: &PolicyLoad<'_>,
     window_state: PolicyStateStore,
@@ -884,11 +906,9 @@ pub fn load_verified_policy(
     Ok(into_verified(load, signed.document, body, window_state))
 }
 
-/// Runs the checks [`load_verified_policy`] runs before it takes the lock:
-/// the policy file's signature, the owner source, the minimum restrictions,
-/// and the body. Reads no pin and takes no lock.
-/// In both builds and on both protected chains, a v2 body with either
-/// protections-table spelling refuses `TestFile` before minimum validation.
+/// Runs the checks of [`load_verified_policy`] that need no pin and no lock.
+///
+/// Success does not mean that a load accepts the policy.
 ///
 /// # Errors
 /// The read, signature and body errors of [`load_verified_policy`].
@@ -897,12 +917,10 @@ pub fn check_signed_policy(load: &PolicyLoad<'_>) -> Result<(), PolicyError> {
     check_body(load, &signed).map(|_| ())
 }
 
-/// Verifies a policy as [`load_verified_policy`] does in
-/// [`PinMode::CompareOnly`], against `pin`. The caller read `pin` under a
-/// policy-state guard it still holds, so this load takes no lock.
-/// Both protected chains enforce the owner-source refusal and minimum for v2
-/// bodies with either protections-table spelling in both builds, before the
-/// pin comparison. `TestFile` refuses before minimum validation.
+/// Verifies the policy file against `pin` and takes no lock.
+///
+/// The caller must have read `pin` under a policy-state guard that it still
+/// holds.
 ///
 /// # Errors
 /// The errors of [`load_verified_policy`] in [`PinMode::CompareOnly`],
@@ -956,7 +974,9 @@ pub mod advance_gap_hook {
     }
 }
 
-/// Checks selection after freshness and before any pin advancement.
+/// Refuses a profile whose engine setting differs from the signed one, so a
+/// profile edit cannot switch the policy engine off. It runs before the pin
+/// advances.
 fn check_engine_selection(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(), PolicyError> {
     use crate::profile::schema::PolicyEngineKind;
     if super::schema::signed_engine(doc)? != load.profile.policy.engine {
@@ -970,14 +990,10 @@ fn check_engine_selection(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<()
     Ok(())
 }
 
-/// Runs a compare-only verified load and reports what it read: the verified
-/// document for a minimum report, the pin it compared against, and the
-/// outcome.
-/// For protected v2 bodies with either protections-table spelling, both builds
-/// refuse `TestFile` before minimum validation and before reading the pin, on
-/// mainnet and protected testnet alike.
+/// Runs a compare-only verified load for a report, and keeps what it read when
+/// the load fails.
 ///
-/// Writes nothing: neither the pin nor the lock file nor its directory.
+/// It writes nothing.
 #[must_use]
 pub fn inspect_verified_policy(
     load: &PolicyLoad<'_>,
@@ -1006,8 +1022,8 @@ pub fn inspect_verified_policy(
             );
             (state, checked)
         });
-        // Only a pin entry without its lock file refuses as absent here; the
-        // comparison's own refusals are inside the pair.
+        // This refusal means a pin whose lock file is missing. The refusals of
+        // `advances` are in `checked`.
         let (state, checked) = match compared {
             Err(PolicyError::PinAbsent) => (PinState::Absent, Err(PolicyError::PinAbsent)),
             compared => compared?,
@@ -1160,12 +1176,7 @@ mod tests {
             key: &SigningKey,
             mode: PinMode,
         ) -> Result<VerifiedPolicy, PolicyError> {
-            let canonical = canonical_bytes(raw).unwrap();
-            let signed = format!(
-                "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                crate::hex::encode(&sign(&digest(&canonical), key))
-            );
+            let signed = signed_policy_text(raw, key);
             let path = self.dir.path().join("policy.toml");
             std::fs::write(&path, signed).unwrap();
             load_verified_policy(
@@ -1190,6 +1201,15 @@ mod tests {
         }
     }
 
+    fn signed_policy_text(raw: &str, key: &SigningKey) -> String {
+        let canonical = canonical_bytes(raw).unwrap();
+        format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
+            crate::hex::encode(&sign(&digest(&canonical), key))
+        )
+    }
+
     /// A version 1 text carries no sequence, so its publication over a
     /// present pin refuses as a rollback before the file is replaced, and the
     /// pin keeps its sequence.
@@ -1205,12 +1225,7 @@ mod tests {
             .body(2)
             .replace("version = 2", "version = 1")
             .replace("sequence = 2\n", "");
-        let canonical = canonical_bytes(&raw).unwrap();
-        let signed = format!(
-            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-            stellar_strkey::ed25519::PublicKey(fixture.old.verifying_key().to_bytes()),
-            crate::hex::encode(&sign(&digest(&canonical), &fixture.old))
-        );
+        let signed = signed_policy_text(&raw, &fixture.old);
         let path = fixture.dir.path().join("policy.toml");
         let result = publish_signed_policy(
             &PolicyLoad {
@@ -1455,13 +1470,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn pin_absent_refuses_a_verified_enablement_in_both_modes() {
+    fn pin_absent_refuses_enablement_and_mainnet_hex_fields_refuse_malformed_values() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use crate::{
-            mainnet::enablement::{read_enablement_nonce, verify_enablement},
-            profile::{loader, name::ProfileNameSource, schema::mainnet_enablement_entry_ref},
+            profile::{loader, name::ProfileNameSource, schema::protections_enablement_entry_ref},
+            protected::enablement::{read_enablement_nonce, verify_enablement},
         };
         use sha2::Digest as _;
         let mut f = Fixture::new();
@@ -1492,7 +1507,7 @@ mod tests {
             &crate::hex::encode(&sha2::Sha256::digest(nonce.as_bytes())),
         );
         let verified = f.load(&raw, &f.old, PinMode::Advance).unwrap();
-        let coordinate = mainnet_enablement_entry_ref(&f.profile.policy_window_state_key_id);
+        let coordinate = protections_enablement_entry_ref(&f.profile.policy_window_state_key_id);
         keyring_core::Entry::new(&coordinate.service, &coordinate.account)
             .unwrap()
             .set_password(nonce)
@@ -1518,6 +1533,31 @@ mod tests {
                 "policy.pin_absent"
             );
             assert_eq!(f.pin(), PinState::Absent);
+        }
+        for bad in ["AB".repeat(32), "a".repeat(63), "g".repeat(64)] {
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["installation_nonce_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    validate_profile_body(&doc, &f.profile),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail == "installation_nonce_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["approval_cert_spki_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    super::super::approval_origin::parse_fields(
+                        doc["mainnet"].as_table_like().unwrap()
+                    ),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail
+                            == "approval_cert_spki_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
         }
     }
 
@@ -1574,7 +1614,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let f = Fixture::new();
-        let coordinate = crate::profile::schema::mainnet_enablement_entry_ref(
+        let coordinate = crate::profile::schema::protections_enablement_entry_ref(
             &f.profile.policy_window_state_key_id,
         );
         for mode in [PinMode::Advance, PinMode::CompareOnly] {

@@ -1,7 +1,8 @@
-//! Durable consent of protected value approvals decided in the inbox.
+//! Commits the consent of a protected value approval to the window when the inbox decides it.
 
 use stellar_agent_approval_ui::decision::{ConsentRecording, ConsentRowSource, VerifiedConsent};
 use stellar_agent_core::approval::witness::ApprovedKind;
+use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::Profile;
 use stellar_agent_network::operation_entry::{
@@ -9,7 +10,6 @@ use stellar_agent_network::operation_entry::{
 };
 use stellar_agent_network::policy_state::{ConsentPayload, ConsentRow, PersistedWindowStore};
 
-/// The consent recording of the profile's durable approval records.
 pub(super) struct DurableConsents {
     store: PersistedWindowStore,
     profile: Profile,
@@ -27,54 +27,57 @@ impl DurableConsents {
 }
 
 impl DurableConsents {
-    /// The precheck of `entry`. With `skip_committed`, a record that already
-    /// holds consent ends it before the reacquisition, as the CLI recovery
-    /// does.
+    /// Reacquires the evidence slot of `entry` when its kind is published.
+    ///
+    /// `skip_committed` ends the check for a record that already holds consent.
     fn check(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
         skip_committed: bool,
-    ) -> Result<(), WalletError> {
+    ) -> Result<Option<EvidenceReservation>, WalletError> {
         let record =
             stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
                 .find_by_nonce(&entry.approval_nonce)
                 .map_err(stellar_agent_network::operation_entry::operation_refusal)?
                 .ok_or_else(|| {
                     WalletError::Approval(stellar_agent_core::ApprovalFailure::NotFound {
-                        detail: "no durable approval record for that nonce".to_owned(),
+                        detail: "no durable approval record for that approval ID".to_owned(),
                     })
                 })?
                 .record;
-        if skip_committed && record.consent.is_some() {
-            return Ok(());
+        if (skip_committed && record.consent.is_some()) || !self.publishes(record.kind) {
+            return Ok(None);
         }
-        if self.publishes(record.kind) {
-            ConsentAdmission::reacquire(
-                &self.store,
-                &self.profile,
-                record.operation_id,
-                &record.facts(),
-                &crate::common::consent::consent_outbox(&self.profile, &self.name)?,
-            )?;
-        }
-        Ok(())
+        ConsentAdmission::reacquire(
+            &self.store,
+            &self.profile,
+            record.operation_id,
+            &record.facts(),
+            &crate::common::consent::consent_outbox(&self.profile, &self.name)?,
+        )
+        .map(Some)
     }
 }
 
 impl ConsentRecording for DurableConsents {
+    fn mark_inbox(
+        &self,
+        views: &mut [stellar_agent_core::approval::PendingApprovalView],
+    ) -> Result<(), WalletError> {
+        stellar_agent_network::policy_state::ApprovalStatus::new(&self.store, &self.profile)
+            .inbox_states(views)
+            .map(drop)
+            .map_err(stellar_agent_network::operation_entry::operation_refusal)
+    }
+
     fn check_revocation(&self, nonce: &str) -> Result<(), WalletError> {
-        use stellar_agent_network::mainnet::MainnetPrecondition;
-        use stellar_agent_network::policy_state::{
-            ApprovalState, ApprovalStatus, WindowStoreError,
-        };
+        use stellar_agent_network::policy_state::{ApprovalState, ApprovalStatus};
         let view = ApprovalStatus::new(&self.store, &self.profile)
             .find_by_nonce(nonce)
             .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
         if view.is_some_and(|view| view.record.state == ApprovalState::Revoked) {
-            return Err(stellar_agent_network::operation_entry::operation_refusal(
-                WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalRevoked,
-                },
+            return Err(WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::revoked(),
             ));
         }
         Ok(())
@@ -87,36 +90,32 @@ impl ConsentRecording for DurableConsents {
             .map_err(stellar_agent_network::operation_entry::operation_refusal)
     }
 
-    /// For a published kind, the record's evidence slot is reacquired with
-    /// its authenticated facts through the keyed outbox, which takes no
-    /// window lock and no audit writer.
+    /// Takes no window lock and no audit writer: the slot goes through the keyed outbox.
     fn precheck(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
-    ) -> Result<(), WalletError> {
+    ) -> Result<Option<EvidenceReservation>, WalletError> {
         self.check(entry, false)
     }
 
-    /// A record that already holds consent needs no reservation: the
-    /// completion finds the commit and answers as the CLI recovery does.
+    /// A record that already holds consent needs no slot: [`Self::complete`] finds the commit.
     fn precheck_completion(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
     ) -> Result<(), WalletError> {
-        self.check(entry, true)
+        self.check(entry, true).map(drop)
     }
 
-    /// Publication follows the profile's effective protection requirements.
     fn publishes(&self, kind: ApprovedKind) -> bool {
         self.profile.protection_requirements().is_protected()
             && stellar_agent_network::policy_state::approvals::delivery_enforced(&self.name, kind)
     }
 
-    /// Reads the record that names the consent's nonce, then commits the
-    /// consent under the window lock alone; the commit checks the witness
-    /// against the record. A verified publication handoff supplies the
-    /// delivery and the queued reference, and requires a durable record.
-    /// Compatibility consent without a record succeeds without writing.
+    /// Commits the consent under the window lock alone. The commit checks the witness against the
+    /// record.
+    ///
+    /// A verified publication needs a durable record. A consent without a record and without a
+    /// publication succeeds and writes nothing.
     fn complete(&self, consent: VerifiedConsent, row: ConsentRowSource) -> Result<(), WalletError> {
         let payload = ConsentPayload::new(
             consent.attestation,
@@ -157,16 +156,18 @@ mod tests {
 
     use serde_json::{Value, json};
     use stellar_agent_approval_ui::decision::{
-        Decision, Outcome, RequestIdentity, RevocationAccess, apply_decision,
+        Decision, Outcome, RequestIdentity, RevocationAccess, apply_decision, presence_approve,
     };
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_core::approval::{
-        ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore, Surface,
-        approval_view_digest, attest::attest_and_persist_with_row, attest_and_persist,
-        mainnet_fixtures::ATTESTATION_KEY, verify_consent_publication,
+        APPROVED_MESSAGE, ConsentAudit, ConsentAuthorization, PendingApproval,
+        PendingApprovalStore, Surface, approval_view_digest, attest::attest_and_persist_with_row,
+        attest_and_persist, protected_fixtures::ATTESTATION_KEY,
     };
-    use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
-    use stellar_agent_network::mainnet::MainnetPrecondition;
+    use stellar_agent_core::policy::state_lock::{
+        WindowStoreReadLock, lock_requests, window_lock_path,
+    };
+    use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_agent_network::policy_state::approvals::{
         ConsentDeliveryV1, ConsentEvidenceEnforcementGuard, UnreadableSiblingProfile,
     };
@@ -177,7 +178,8 @@ mod tests {
     use stellar_agent_network::policy_state::{RowProvenance, WindowStoreError};
 
     use super::super::revoke::tests::{
-        Browser, Fixture, island, mint_audit_key, signed_fixture, signed_fixture_of,
+        Browser, Fixture, assert_blocked_page, island, mint_audit_key, signed_fixture,
+        signed_fixture_of,
     };
     use super::{ConsentRecording as _, DurableConsents};
     use crate::common::unenforced_fixture::listed_kinds;
@@ -274,7 +276,7 @@ mod tests {
             &f.core.binding(),
             Surface::Serve,
             ConsentAudit::Writer(&mut f.core.audit_writer()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.core.presence(&f.entry, &policy),
                 policy: &policy,
             },
@@ -302,7 +304,7 @@ mod tests {
             &f.core.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: f.presence(),
                 policy: &policy,
             },
@@ -314,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn durable_consents_uses_shared_completion_refusal() {
         use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
@@ -337,13 +339,42 @@ mod tests {
         }
     }
 
+    /// An approve beside a draining holder queues its row with the evidence
+    /// reservation of its record, so the drain proves the exact delivery that
+    /// the committed consent names.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn an_approve_beside_a_draining_holder_reserves_its_delivery() {
+        let mut f = Fixture::new();
+        let _published = publish(&mut f, true).await;
+        let mut holder = f.keyed_writer();
+        let outcome = presence_approve(&f.serving_context(), &f.core, &f.entry);
+        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+        assert_eq!(attested_rows(&f), 0, "the row waits for the holder");
+        let record = f.view().record;
+        let consent = record.consent.unwrap();
+        assert_eq!(consent.delivery, Some(ConsentDeliveryV1::queued(record.id)));
+        let reference = consent.payload.unwrap().outbox_row.unwrap();
+        crate::common::approval_fixture::assert_last_queued_row(&f.core.audit_path(), &reference);
+        assert_eq!(holder.drain_outbox().unwrap(), 1);
+        assert_eq!(attested_rows(&f), 1);
+        assert!(
+            holder
+                .outbox_evidence()
+                .unwrap()
+                .unwrap()
+                .contains_delivered(&record.id, &reference)
+        );
+    }
+
     /// The window file's bytes.
     fn window(f: &Fixture) -> Vec<u8> {
         std::fs::read(f.store.path()).unwrap()
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_precheck_requires_a_real_record_in_both_listeners() {
         for signed in [false, true] {
@@ -389,17 +420,7 @@ mod tests {
     /// Approves `entry` through the context `serve` installs, under a fresh
     /// verified presence, as the loopback inbox's assertion route does.
     fn approve(f: &Fixture, entry: &PendingApproval) -> Outcome {
-        let context = f.context();
-        apply_decision(
-            &context,
-            Decision::Approve {
-                nonce: entry.approval_nonce.clone(),
-                shown_view_digest: Some(
-                    approval_view_digest(entry, &context.context.binding()).unwrap(),
-                ),
-            },
-            RequestIdentity::Mainnet(f.core.presence(entry, &f.core.current_policy())),
-        )
+        presence_approve(&f.context(), &f.core, entry)
     }
 
     /// The approval rows naming `f`'s entry in its audit log.
@@ -412,16 +433,16 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_testnet_origin_refuses_public_ordinary_consent() {
         use stellar_agent_core::approval::{
-            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+            ApprovalContext, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         for attested in [false, true] {
             let f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("retained-local", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("retained-local", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             if attested {
@@ -466,7 +487,9 @@ mod tests {
                             },
                             RequestIdentity::Local
                         ),
-                        Outcome::AlreadyResolved { attestation: None }
+                        Outcome::AlreadyResolved {
+                            consent: stellar_agent_approval_ui::ConsentState::NotSettled
+                        }
                     ));
                 }
             }
@@ -490,10 +513,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_decision_publishes_all_durable_kinds() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for kind in [
             ApprovedKind::Payment,
@@ -502,7 +525,7 @@ mod tests {
             ApprovedKind::X402Payment,
         ] {
             let mut f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("testnet-record", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("testnet-record", Caip2::Testnet),
                 kind,
             );
             let _published = publish(&mut f, true).await;
@@ -526,10 +549,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_consent_completes_once_before_response() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for kind in [
             ApprovedKind::Payment,
@@ -537,7 +560,7 @@ mod tests {
             ApprovedKind::Trustline,
             ApprovedKind::X402Payment,
         ] {
-            let core = MainnetConsentFixture::on_chain("local-completion", Caip2::Testnet);
+            let core = ProtectedConsentFixture::on_chain("local-completion", Caip2::Testnet);
             let mut f = Fixture::from_core_of(core, kind);
             let _published = publish(&mut f, true).await;
             let (listener, browser) = Browser::start(&f, false).await;
@@ -567,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn durable_revocation_probe_refuses_corrupt_state() {
         let f = Fixture::new();
@@ -585,10 +608,10 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revoked_consent_refuses_before_attestation_audit() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             for kind in [
@@ -598,7 +621,7 @@ mod tests {
                 ApprovedKind::X402Payment,
             ] {
                 let f = Fixture::from_core_of(
-                    MainnetConsentFixture::on_chain("revoked-consent", chain),
+                    ProtectedConsentFixture::on_chain("revoked-consent", chain),
                     kind,
                 );
                 let context = f.context();
@@ -606,7 +629,7 @@ mod tests {
                 let access = super::super::revoke::DurableRevocations::new(
                     f.core.name(),
                     f.core.profile(),
-                    context.audit_writer.clone(),
+                    context.row_sink.clone(),
                 );
                 assert_eq!(attested_rows(&f), 0);
                 let revoked =
@@ -632,9 +655,9 @@ mod tests {
                             approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                         ),
                     },
-                    RequestIdentity::Mainnet(presence),
+                    RequestIdentity::Presence(presence),
                 );
-                assert_eq!(outcome, Outcome::Unavailable);
+                assert_eq!(outcome, Outcome::Revoked);
                 assert_eq!(attested_rows(&f), 0);
                 assert_eq!(std::fs::read(f.core.audit_path()).unwrap(), audit);
                 assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
@@ -644,19 +667,58 @@ mod tests {
         }
     }
 
+    /// The owner blocks an approved request before its durable consent is complete. The page
+    /// tries the completion, which refuses, and then shows the page of a blocked request. An
+    /// approve that tries it answers that the request is blocked.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn an_approved_entry_with_a_revoked_record_shows_the_blocked_page() {
+        let f = Fixture::new();
+        attested_without_consent(&f);
+        let nonce = &f.entry.approval_nonce;
+        let revoked = RevocationAccess::revoke(&f.access(), nonce, Surface::Cli, None).unwrap();
+        assert_eq!(revoked.state, "revoked");
+        let (listener, browser) = Browser::start(&f, false).await;
+        assert_blocked_page(&browser.page(nonce).await, nonce);
+        let poll: serde_json::Value = browser
+            .request("GET", "/pending.json")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll["settled"][0]["approval_nonce"], *nonce);
+        assert_eq!(poll["settled"][0]["revoked"], true);
+        listener.shutdown().await;
+
+        let policy = f.core.current_policy();
+        let repeated = apply_decision(
+            &f.context(),
+            Decision::Approve {
+                nonce: nonce.clone(),
+                shown_view_digest: Some(approval_view_digest(&f.entry, &f.core.binding()).unwrap()),
+            },
+            RequestIdentity::Presence(f.core.presence(&f.entry, &policy)),
+        );
+        assert_eq!(repeated, Outcome::Revoked);
+        assert!(f.view().record.consent.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_local_revocation_survives_switch_and_race() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for disabled in [false, true] {
             let f = Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("local-revoke", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("local-revoke", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             let context = f.context();
-            let audit_writer = context.audit_writer.clone();
+            let row_sink = context.row_sink.clone();
             let (listener, browser) = Browser::start_with_context(&f, false, context).await;
             let (options, csrf) = challenge(&browser, &f.entry.approval_nonce).await;
             let mut profile = f.core.profile().clone();
@@ -672,11 +734,8 @@ mod tests {
                 )
                 .unwrap();
             }
-            let access = super::super::revoke::DurableRevocations::new(
-                f.core.name(),
-                &profile,
-                audit_writer,
-            );
+            let access =
+                super::super::revoke::DurableRevocations::new(f.core.name(), &profile, row_sink);
             let before = f.view().record;
             let revoked =
                 RevocationAccess::revoke(&access, &f.entry.approval_nonce, Surface::Cli, None)
@@ -684,7 +743,14 @@ mod tests {
             assert_eq!(revoked.state, "revoked");
             let (status, body, _) =
                 assert_once(&browser, &f.entry.approval_nonce, &options, &csrf).await;
-            assert_ne!(status, 200, "{body}");
+            // The check of the policy comes before the check of the record, and a standard profile
+            // does not match the signed policy.
+            if disabled {
+                assert_eq!(status, 503, "{body}");
+                assert_eq!(body["error"], "approval.presence_policy_unavailable");
+            } else {
+                assert_eq!((status, &body["status"]), (200, &json!("revoked")));
+            }
             assert!(f.view().record.consent.is_none());
             assert_eq!(f.view().record.provenance, before.provenance);
             assert_eq!(
@@ -697,13 +763,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn operator_status_of_local_protected_consent_is_read_only() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         let f = Fixture::from_core_of(
-            MainnetConsentFixture::on_chain("local-status", Caip2::Testnet),
+            ProtectedConsentFixture::on_chain("local-status", Caip2::Testnet),
             ApprovedKind::Payment,
         );
         let (listener, browser) = Browser::start(&f, false).await;
@@ -744,14 +810,63 @@ mod tests {
         }
     }
 
+    /// The tool and the command read a request that the owner rejected on a
+    /// protected profile as rejected.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_rejected_protected_request_reads_rejected_on_both_surfaces() {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let f = Fixture::from_core_of(
+            ProtectedConsentFixture::on_chain(
+                "status-rejected",
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            ),
+            ApprovedKind::Payment,
+        );
+        let mut server =
+            stellar_agent_mcp::server::WalletServer::new(f.core.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        for expected in ["pending", "rejected"] {
+            if expected == "rejected" {
+                assert!(
+                    PendingApprovalStore::open(f.core.store_path())
+                        .unwrap()
+                        .reject(
+                            &f.entry.approval_nonce,
+                            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                            stellar_agent_core::approval::DEFAULT_TTL_MS,
+                        )
+                        .unwrap()
+                );
+            }
+            crate::common::render::take_rendered_for_test();
+            let code = super::super::status::run(super::super::status::StatusArgs {
+                approval_id: f.entry.approval_nonce.clone(),
+                profile: Some(f.core.name().into()),
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(output[0]["data"]["state"], expected, "{output:?}");
+            let result = server
+                .approval_status_for_test(f.entry.approval_nonce.clone())
+                .await
+                .unwrap();
+            let tool: Value =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(tool["data"], output[0]["data"]);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn local_decision_status_is_read_only_on_both_surfaces() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         let f = Fixture::from_core_of(
-            MainnetConsentFixture::on_chain("status-local-decision", Caip2::Testnet),
+            ProtectedConsentFixture::on_chain("status-local-decision", Caip2::Testnet),
             ApprovedKind::Payment,
         );
         assert!(matches!(approve(&f, &f.entry), Outcome::Attested { .. }));
@@ -925,7 +1040,7 @@ mod tests {
     /// also commits its verified direct delivery; a compatibility consent
     /// commits none.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn serve_installs_the_consent_adapter_for_both_listeners() {
         for (signed, published) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -986,39 +1101,10 @@ mod tests {
         }
     }
 
-    /// Under the fixture's test opt-out of payment, a value entry that no
-    /// durable record names keeps the inbox path: it attests and the window
-    /// file keeps its bytes. Every kind is listed, so production never runs
-    /// this path; the test covers the opt-out path.
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn opt_out_inbox_consent_without_a_record_keeps_the_inbox_path() {
-        let f = Fixture::new();
-        let entry = f.core.payment(300_000);
-        PendingApprovalStore::open(f.core.store_path())
-            .unwrap()
-            .insert(entry.clone(), entry.created_at_unix_ms)
-            .unwrap();
-        let window = std::fs::read(f.store.path()).unwrap();
-        let outcome = approve(&f, &entry);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Attested {
-                    attestation: Some(_),
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(std::fs::read(f.store.path()).unwrap(), window);
-    }
-
     /// The consent commit runs after the inbox store is released: inside the
     /// window commit, another handle opens the inbox store.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consent_paths_hold_no_inbox_lock_across_the_window_commit() {
         let f = Fixture::new();
@@ -1043,7 +1129,7 @@ mod tests {
     /// approve completes the consent from the stored receipt as `recovered`,
     /// writes no second row, and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crashed_consent_commit_recovers_without_a_second_row() {
         let f = Fixture::new();
@@ -1089,7 +1175,7 @@ mod tests {
     /// the lock itself at that moment, so the completion's commit finds both
     /// released.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn consent_requests_no_window_lock_while_the_inbox_is_held() {
         for published in [true, false] {
@@ -1185,7 +1271,7 @@ mod tests {
     /// attests and commits one consent; the two rows name the same nonce.
     /// A published consent behaves the same and commits its direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_row_approves_again_with_one_consent() {
         for published in [false, true] {
@@ -1209,7 +1295,7 @@ mod tests {
                 matches!(
                     outcome,
                     Outcome::Attested {
-                        attestation: Some(_),
+                        attestation: None,
                         ..
                     }
                 ),
@@ -1234,15 +1320,19 @@ mod tests {
     /// attested entry. The stored page recovers the consent from the stored
     /// receipt once; a second page writes nothing and no route writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_crash_after_the_attestation_recovers_once() {
         let f = Fixture::new();
         let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.clone().unwrap();
         assert!(f.view().record.consent.is_none());
         let (listener, browser) = Browser::start(&f, false).await;
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+        assert!(
+            browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
+        );
         let consent = f.view().record.consent.expect("recovered consent");
         assert_eq!(
             consent.consent_at_ms,
@@ -1253,84 +1343,84 @@ mod tests {
             Some(RowProvenance::Recovered)
         );
         let bytes = window(&f);
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
-        assert_eq!(window(&f), bytes);
-        assert_eq!(attested_rows(&f), 1);
-        listener.shutdown().await;
-    }
-
-    /// Under the fixture's test opt-out of payment, the inbox's own consent
-    /// is a compatibility consent and stores no publication handoff, while
-    /// its recording commits consent without delivery facts. Every kind is
-    /// listed, so the test covers the opt-out path, not a production state.
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn opt_out_inbox_consent_stores_no_publication_handoff() {
-        let f = Fixture::new();
-        let outcome = approve(&f, &f.entry);
-        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
-        let stored = PendingApprovalStore::open(f.core.store_path())
-            .unwrap()
-            .get(&f.entry.approval_nonce)
-            .unwrap()
-            .clone();
-        assert!(stored.mainnet_presence.is_some());
-        assert!(stored.consent_publication.is_none());
-        assert!(f.view().record.consent.unwrap().delivery.is_none());
-    }
-
-    /// Under the fixture's test opt-out of payment, a strict consent attested
-    /// without its durable commit keeps the publication handoff it stored
-    /// beside the blob and receipt. A repeated approve and the stored page
-    /// complete the consent as `recovered` without delivery facts, and leave
-    /// the inbox file's bytes unchanged. Every kind is listed, so the test
-    /// covers the opt-out path, not a production state.
-    #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    async fn opt_out_inbox_recovery_keeps_a_stored_publication_handoff() {
-        let f = Fixture::new();
-        let stored = strictly_attested_without_consent(&f);
-        assert!(stored.consent_publication.is_some());
-        let verified =
-            verify_consent_publication(&stored, &ATTESTATION_KEY, &f.core.binding()).unwrap();
-        assert!(verified.is_direct_anchored());
-        assert!(f.view().record.consent.is_none());
-        let inbox = std::fs::read(f.core.store_path()).unwrap();
-        let outcome = approve(&f, &f.entry);
         assert!(
-            matches!(
-                outcome,
-                Outcome::PresenceRefused {
-                    code: "approval.presence_consumed",
-                    ..
-                }
-            ),
-            "{outcome:?}"
+            browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
         );
-        let consent = f.view().record.consent.expect("recovered consent");
-        assert_eq!(
-            consent.payload.as_ref().unwrap().row_provenance,
-            Some(RowProvenance::Recovered)
-        );
-        assert!(consent.delivery.is_none());
-        assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
-        let bytes = window(&f);
-        let (listener, browser) = Browser::start(&f, false).await;
-        let blob = stored.attestation_blob_b64.clone().unwrap();
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
-        listener.shutdown().await;
         assert_eq!(window(&f), bytes);
-        assert_eq!(std::fs::read(f.core.store_path()).unwrap(), inbox);
         assert_eq!(attested_rows(&f), 1);
+        listener.shutdown().await;
+    }
+
+    /// While another process shares the window lock, the stored page of an
+    /// attested entry and a fresh assertion answer the busy status, because
+    /// neither can commit the durable consent. The same requests commit it
+    /// after the release; the repeated assertion finds its challenge used.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_held_window_lock_answers_busy_until_the_consent_commits() {
+        let hold = |f: &Fixture| {
+            WindowStoreReadLock::acquire_for_with_retry(
+                f.store.path(),
+                &f.core.profile().policy_window_state_key_id,
+            )
+            .unwrap()
+        };
+        {
+            let f = Fixture::new();
+            attested_without_consent(&f);
+            let (listener, browser) = Browser::start(&f, false).await;
+            let held = hold(&f);
+            let response = browser
+                .request("GET", &format!("/approval/{}", f.entry.approval_nonce))
+                .send()
+                .await
+                .unwrap();
+            let (status, headers) = (response.status(), response.headers().clone());
+            stellar_agent_approval_ui::presence::test_support::assert_busy_page(
+                status,
+                &headers,
+                &response.text().await.unwrap(),
+                stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK,
+                &f.entry.approval_nonce,
+            );
+            assert!(f.view().record.consent.is_none());
+            drop(held);
+            assert!(
+                browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE)
+            );
+            assert!(f.view().record.consent.is_some());
+            listener.shutdown().await;
+        }
+        let f = Fixture::new();
+        let nonce = &f.entry.approval_nonce;
+        let (listener, browser) = Browser::start(&f, false).await;
+        let (options, csrf) = challenge(&browser, nonce).await;
+        let held = hold(&f);
+        let (status, body, assertion) = assert_once(&browser, nonce, &options, &csrf).await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"], "store_busy", "{body}");
+        assert!(f.view().record.consent.is_none());
+        drop(held);
+        let (status, body) = answer(&browser, nonce, &csrf, &assertion).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+        assert!(f.view().record.consent.is_some());
+        assert_eq!(attested_rows(&f), 1);
+        listener.shutdown().await;
     }
 
     /// A crash after the generation commit leaves the consent durable, and
     /// the approve reports no attestation. A repeated approve changes nothing
     /// and keeps its refusal.
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_crash_after_the_commit_keeps_one_consent() {
         let f = Fixture::new();
@@ -1361,13 +1451,12 @@ mod tests {
     /// under the later one the record reads expired and no mint admits it.
     /// Neither writes a row.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_restart_clock_neither_revives_nor_releases_early() {
         for later in [false, true] {
             let f = Fixture::new();
             let stored = attested_without_consent(&f);
-            let blob = stored.attestation_blob_b64.clone().unwrap();
             let verified_at = stored.mainnet_presence.unwrap().verified_at_unix_ms();
             f.clock.set(if later {
                 verified_at + 900_001
@@ -1375,7 +1464,12 @@ mod tests {
                 f.entry.created_at_unix_ms - 1
             });
             let (listener, browser) = Browser::start(&f, false).await;
-            assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+            assert!(
+                browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE)
+            );
             let view = f.view();
             assert_eq!(view.expired, later, "{later}");
             let consent = view.record.consent.expect("recovered consent");
@@ -1385,7 +1479,7 @@ mod tests {
                 matches!(
                     refused,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalExpired
+                        precondition: CheckedPrecondition::ApprovalExpired
                     })
                 ),
                 "{later}: {refused:?}"
@@ -1396,20 +1490,19 @@ mod tests {
     }
 
     /// Two stored pages served at once both recover the same consent: one
-    /// consent, both pages show the blob, and no row is written.
+    /// consent, both pages say `Approved`, and no row is written.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn competing_recoveries_record_one_consent() {
         let f = Fixture::new();
         let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.clone().unwrap();
         let (listener, browser) = Browser::start(&f, false).await;
         let (first, second) = tokio::join!(
             browser.page(&f.entry.approval_nonce),
             browser.page(&f.entry.approval_nonce)
         );
-        assert!(first.contains(&blob) && second.contains(&blob));
+        assert!(first.contains(APPROVED_MESSAGE) && second.contains(APPROVED_MESSAGE));
         let consent = f.view().record.consent.expect("one consent");
         assert_eq!(
             consent.consent_at_ms,
@@ -1420,20 +1513,24 @@ mod tests {
     }
 
     /// A record that can no longer take consent (revoked after the
-    /// attestation) refuses the recovery: the stored page shows no blob and
+    /// attestation) refuses the recovery: the stored page does not say `Approved` and
     /// the record keeps every lifecycle path, a revocation lookup and a no-op
     /// repeat, while its mint refuses as revoked.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn an_unusable_record_hides_the_blob_and_keeps_its_lifecycle() {
+    async fn an_unusable_record_does_not_say_approved_and_keeps_its_lifecycle() {
         let f = Fixture::new();
-        let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.unwrap();
+        attested_without_consent(&f);
         RevocationAccess::revoke(&f.access(), &f.entry.approval_nonce, Surface::Cli, None).unwrap();
         let bytes = window(&f);
         let (listener, browser) = Browser::start(&f, false).await;
-        assert!(!browser.page(&f.entry.approval_nonce).await.contains(&blob));
+        assert!(
+            !browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
+        );
         assert_eq!(window(&f), bytes);
         assert!(f.view().record.consent.is_none());
         listener.shutdown().await;
@@ -1448,7 +1545,7 @@ mod tests {
         assert!(matches!(
             f.store.mint_authorization(f.core.profile(), &f.mint()),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
@@ -1463,7 +1560,7 @@ mod tests {
     /// `routed_admission_refuses_pins_and_orphans` pins. The missing record
     /// is `inbox_precheck_requires_a_real_record_in_both_listeners`.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_challenge_requires_reservation_in_both_listeners() {
         for kind in listed_kinds() {
@@ -1529,7 +1626,7 @@ mod tests {
     /// a ready scope issues it, the consent answers `attested`, and its
     /// record holds direct delivery.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn activation_matrix_listener_rows() {
         use stellar_agent_network::policy_state::approvals::delivery_enforced;
@@ -1582,13 +1679,13 @@ mod tests {
 
     /// A fresh published consent in either listener attests strictly and
     /// answers `attested` only after its direct delivery commits. A failed
-    /// publication answers without the blob and commits no consent, while
+    /// publication answers without the next step and commits no consent, while
     /// the entry keeps its attestation and verified handoff. A scope that
     /// becomes unready after the challenge refuses before the row and the
     /// attestation.
     #[tokio::test]
     #[serial_test::serial]
-    async fn inbox_fresh_publication_precedes_blob() {
+    async fn inbox_fresh_publication_precedes_the_answer() {
         for kind in listed_kinds() {
             inbox_fresh_publication_for(kind).await;
         }
@@ -1627,7 +1724,6 @@ mod tests {
                     assert_eq!(attested_rows(&f), 0);
                     continue;
                 }
-                let blob = stored.attestation_blob_b64.clone().unwrap();
                 assert!(
                     stored.consent_publication.is_some(),
                     "{signed} {fail}: strict attestation"
@@ -1635,7 +1731,7 @@ mod tests {
                 let consent = f.view().record.consent;
                 if fail {
                     assert_ne!(body["status"], "attested", "{signed}: {body}");
-                    assert!(!body.to_string().contains(&blob), "{signed}: {body}");
+                    assert!(body.get("message").is_none(), "{signed}: {body}");
                     assert!(consent.is_none(), "{signed}");
                 } else {
                     assert_eq!(
@@ -1752,14 +1848,14 @@ mod tests {
         }
     }
 
-    /// The stored page of a published, attested entry shows its blob in
+    /// The stored page of a published, attested entry says `Approved` in
     /// either listener only after the verified handoff publishes. A missing
-    /// or edited handoff and a failed commit hide the blob and commit
+    /// or edited handoff and a failed commit hide that and commit
     /// nothing; a later page with the authentic handoff publishes without a
     /// second row. A scope that becomes unready after the attestation fails
-    /// the reacquisition, so the page hides the blob until it is ready again.
+    /// the reacquisition, so the page does not say so until it is ready again.
     /// A scope that becomes unready after the commit leaves a committed
-    /// consent shown: a later page shows the blob and a repeated approve
+    /// consent shown: a later page says `Approved` and a repeated approve
     /// answers `approval.presence_consumed`, as the CLI recovery does.
     #[tokio::test]
     #[serial_test::serial]
@@ -1788,7 +1884,6 @@ mod tests {
                 };
                 let _published = publish(&mut f, true).await;
                 let authentic = strictly_attested_without_consent(&f);
-                let blob = authentic.attestation_blob_b64.clone().unwrap();
                 let replace = |entry: PendingApproval| {
                     let mut store = PendingApprovalStore::open(f.core.store_path()).unwrap();
                     store.remove(&entry.approval_nonce).unwrap();
@@ -1810,7 +1905,10 @@ mod tests {
                 let (listener, browser) = Browser::start(&f, signed).await;
                 let fault =
                     (mode == "fault").then(|| arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED));
-                let shown = browser.page(&f.entry.approval_nonce).await.contains(&blob);
+                let shown = browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE);
                 drop(fault);
                 assert_eq!(shown, commits, "{signed} {mode}");
                 assert_eq!(
@@ -1821,13 +1919,21 @@ mod tests {
                 if mode == "committed" {
                     unready = Some(UnreadableSiblingProfile::plant());
                     assert!(
-                        browser.page(&f.entry.approval_nonce).await.contains(&blob),
+                        browser
+                            .page(&f.entry.approval_nonce)
+                            .await
+                            .contains(APPROVED_MESSAGE),
                         "{signed}: a committed consent shows in an unready scope"
                     );
                 } else if !commits {
                     drop(unready.take());
                     replace(authentic.clone());
-                    assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+                    assert!(
+                        browser
+                            .page(&f.entry.approval_nonce)
+                            .await
+                            .contains(APPROVED_MESSAGE)
+                    );
                 }
                 listener.shutdown().await;
                 if mode == "committed" {
@@ -1841,7 +1947,7 @@ mod tests {
                                 approval_view_digest(&f.entry, &context.context.binding()).unwrap(),
                             ),
                         },
-                        RequestIdentity::Mainnet(f.presence()),
+                        RequestIdentity::Presence(f.presence()),
                     );
                     assert!(
                         matches!(

@@ -21,21 +21,22 @@ use stellar_agent_test_support::webauthn::{
 use super::*;
 use crate::approval::attest::{ConsentAudit, ConsentAuthorization, Surface, attest_and_persist};
 use crate::approval::attestation::{
-    AttestationScope, AttestedApprover, compute_attestation_v4, compute_attestation_v5,
-    verify_attestation,
+    AttestationScope, AttestedApprover, PENDING_ATTESTATION_VERSION, PROTECTED_ATTESTATION_VERSION,
+    compute_attestation_v4, compute_attestation_v5, verify_attestation,
 };
-use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
+use crate::approval::fixtures::error_code as code;
+use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
 use crate::approval::store::{DEFAULT_TTL_MS, PendingApprovalStore};
 use crate::approval::{fixtures, process_uid_for_attestation};
-use crate::mainnet::verified_policy::MainnetBody;
 use crate::policy::v1::{PolicyDocument, PolicyEngineV1, ScopeId};
+use crate::protected::verified_policy::ProtectionsBody;
 
 /// A change to one consent fact of the challenge preimage.
-type FactEdit = Box<dyn Fn(&mut Facts)>;
+type FactEdit = fn(&mut Facts);
 /// The `clientDataJSON` text of a refused assertion for a challenge.
 type ClientData = fn(&str) -> String;
 /// A change to the wire form of an assertion.
-type WireEdit = fn(&mut MainnetAssertionWire);
+type WireEdit = fn(&mut PresenceAssertionWire);
 /// A change to a stored pending entry's TOML table.
 type TableEdit = fn(&mut toml_edit::Table);
 
@@ -49,7 +50,7 @@ fn protected_presence_policy_scope_matches_actual_chain() {
     use crate::profile::caip2::Caip2;
     use crate::profile::protections::ProtectionSetting;
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
-        let fixture = MainnetConsentFixture::on_chain("scope-presence", chain);
+        let fixture = ProtectedConsentFixture::on_chain("scope-presence", chain);
         let authority = fixture.authority();
         let policy = authority.load_current().unwrap().into_policy();
         assert_eq!(
@@ -99,17 +100,10 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             },
         );
         let pending = fixture.challenge(&entry, &policy);
-        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        let presence = verify_mainnet_presence(
-            pending,
-            MainnetConsentFixture::input(&assertion),
-            now_ms(),
-            Instant::now(),
-        )
-        .unwrap();
+        let presence = verify_issued(pending).unwrap();
         let receipt = presence.into_parts().receipt;
-        assert!(mainnet_consent_view_digest(&entry, &binding, &policy).is_ok());
-        assert!(mainnet_intent_consent_view_digest(&entry, &binding, &policy, None).is_ok());
+        assert!(presence_consent_view_digest(&entry, &binding, &policy).is_ok());
+        assert!(presence_intent_consent_view_digest(&entry, &binding, &policy, None).is_ok());
         let other_chain = if chain.is_mainnet() {
             Caip2::Testnet
         } else {
@@ -149,7 +143,7 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             ),
         ] {
             assert_eq!(
-                issue_mainnet_presence(&entry, &binding, policy, ORIGIN, now_ms(), Instant::now())
+                issue_presence(&entry, &binding, policy, ORIGIN, now_ms(), Instant::now())
                     .unwrap_err()
                     .code(),
                 expected
@@ -157,7 +151,7 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             let mut malformed_entry = entry.clone();
             malformed_entry.subject_kind = crate::approval::subject::SubjectKind::IntentDigest;
             assert_eq!(
-                issue_mainnet_intent_presence(
+                issue_intent_presence(
                     &malformed_entry,
                     &binding,
                     policy,
@@ -172,13 +166,13 @@ fn protected_presence_policy_scope_matches_actual_chain() {
                 "scope precedes an entry without its required intent",
             );
             assert_eq!(
-                mainnet_consent_view_digest(&entry, &binding, policy)
+                presence_consent_view_digest(&entry, &binding, policy)
                     .unwrap_err()
                     .code(),
                 expected
             );
             assert_eq!(
-                mainnet_intent_consent_view_digest(&entry, &binding, policy, None)
+                presence_intent_consent_view_digest(&entry, &binding, policy, None)
                     .unwrap_err()
                     .code(),
                 expected
@@ -216,17 +210,17 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             standard.version = standard.protection_requirements().schema_version();
             let dir = fixture.home().join("profiles");
             crate::profile::loader::save_to_dir(fixture.name(), &standard, &dir).unwrap();
-            let error = crate::mainnet::enablement::verify_enablement_bindings(
+            let error = crate::protected::enablement::verify_enablement_bindings(
                 &policy,
                 fixture.name(),
                 fixture.profile(),
                 &dir,
-                &crate::mainnet::enablement::read_enablement_nonce,
+                &crate::protected::enablement::read_enablement_nonce,
             )
             .unwrap_err();
             assert!(matches!(
                 error,
-                crate::error::ValidationError::MainnetEnablementInvalid {
+                crate::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "chain_id"
                 }
             ));
@@ -237,17 +231,17 @@ fn protected_presence_policy_scope_matches_actual_chain() {
             let path = dir.join(format!("{}.toml", fixture.name()));
             let bytes = std::fs::read_to_string(&path).unwrap();
             std::fs::write(&path, bytes.replace("\"standard\"", "\"unsupported\"")).unwrap();
-            let error = crate::mainnet::enablement::verify_enablement_bindings(
+            let error = crate::protected::enablement::verify_enablement_bindings(
                 &policy,
                 fixture.name(),
                 fixture.profile(),
                 &dir,
-                &crate::mainnet::enablement::read_enablement_nonce,
+                &crate::protected::enablement::read_enablement_nonce,
             )
             .unwrap_err();
             assert!(matches!(
                 error,
-                crate::error::ValidationError::MainnetEnablementInvalid {
+                crate::error::ValidationError::ProtectionsEnablementInvalid {
                     binding: "chain_id"
                 }
             ));
@@ -260,26 +254,38 @@ fn protected_presence_policy_scope_matches_actual_chain() {
 fn enablement_checks_consumed_oracle_records_before_nonce() {
     use crate::profile::caip2::Caip2;
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
-        let fixture = MainnetConsentFixture::on_chain("oracle-bindings", chain);
+        let fixture = ProtectedConsentFixture::on_chain("oracle-bindings", chain);
         let policy = fixture.authority().load_current().unwrap().into_policy();
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OracleDefect {
+            MissingRecord,
+            SuppliedMissingRecord,
+            SuppliedPrimaryScheme,
+            SuppliedInvalidOperator,
+            PrimaryOperator,
+            Operator,
+            UrlPath,
+        }
         for defect in [
-            "missing_record",
-            "supplied_missing_record",
-            "supplied_primary_scheme",
-            "supplied_invalid_operator",
-            "primary_operator",
-            "operator",
-            "url_path",
+            OracleDefect::MissingRecord,
+            OracleDefect::SuppliedMissingRecord,
+            OracleDefect::SuppliedPrimaryScheme,
+            OracleDefect::SuppliedInvalidOperator,
+            OracleDefect::PrimaryOperator,
+            OracleDefect::Operator,
+            OracleDefect::UrlPath,
         ] {
             let mut stored = fixture.profile().clone();
             let mut supplied = fixture.profile().clone();
             match defect {
-                "missing_record" => stored.providers.as_mut().unwrap().oracle = None,
-                "supplied_missing_record" => supplied.providers.as_mut().unwrap().oracle = None,
-                "supplied_primary_scheme" => {
+                OracleDefect::MissingRecord => stored.providers.as_mut().unwrap().oracle = None,
+                OracleDefect::SuppliedMissingRecord => {
+                    supplied.providers.as_mut().unwrap().oracle = None;
+                }
+                OracleDefect::SuppliedPrimaryScheme => {
                     supplied.rpc_url = supplied.rpc_url.replacen("https://", "http://", 1);
                 }
-                "supplied_invalid_operator" => {
+                OracleDefect::SuppliedInvalidOperator => {
                     supplied
                         .providers
                         .as_mut()
@@ -297,7 +303,7 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
                         .operator
                         .clone();
                 }
-                "primary_operator" => {
+                OracleDefect::PrimaryOperator => {
                     stored
                         .providers
                         .as_mut()
@@ -307,7 +313,7 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
                         .unwrap()
                         .operator = "different primary operator".into();
                 }
-                "operator" => {
+                OracleDefect::Operator => {
                     stored.providers.as_mut().unwrap().oracle =
                         Some(crate::profile::schema::ProviderRecord::new(
                             "another operator",
@@ -315,7 +321,7 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
                             true,
                         ));
                 }
-                _ => stored
+                OracleDefect::UrlPath => stored
                     .oracle_provider_url
                     .as_mut()
                     .unwrap()
@@ -324,7 +330,7 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
             let directory = fixture.home().join("profiles");
             crate::profile::loader::save_to_dir(fixture.name(), &stored, &directory).unwrap();
             let nonce_reads = std::cell::Cell::new(0);
-            let result = crate::mainnet::enablement::verify_enablement_bindings(
+            let result = crate::protected::enablement::verify_enablement_bindings(
                 &policy,
                 fixture.name(),
                 &supplied,
@@ -337,28 +343,28 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
             assert_eq!(
                 nonce_reads.get(),
                 0,
-                "{defect}: oracle configuration must precede nonce lookup"
+                "{defect:?}: oracle configuration must precede nonce lookup"
             );
-            assert!(result.is_err(), "{defect}: invalid oracle must refuse");
+            assert!(result.is_err(), "{defect:?}: invalid oracle must refuse");
             let error = result.unwrap_err();
-            if defect == "supplied_missing_record" {
-                assert_eq!(error.code(), "profile.mainnet_oracle_required");
+            if defect == OracleDefect::SuppliedMissingRecord {
+                assert_eq!(error.code(), "profile.protected_oracle_required");
                 assert!(matches!(
                     error,
-                    crate::error::ValidationError::MainnetOracleRequired {
-                        gap: crate::error::MainnetOracleGap::RecordMissing
+                    crate::error::ValidationError::ProtectedOracleRequired {
+                        gap: crate::error::ProtectedOracleGap::RecordMissing
                     }
                 ));
             } else {
-                assert_eq!(error.code(), "profile.mainnet_enablement_invalid");
-                let expected = if defect == "missing_record" {
+                assert_eq!(error.code(), "profile.protections_enablement_invalid");
+                let expected = if defect == OracleDefect::MissingRecord {
                     "on_disk"
                 } else {
                     "oracle_provider"
                 };
                 assert!(
-                    matches!(error, crate::error::ValidationError::MainnetEnablementInvalid { binding } if binding == expected),
-                    "{defect}: {error}"
+                    matches!(error, crate::error::ValidationError::ProtectionsEnablementInvalid { binding } if binding == expected),
+                    "{defect:?}: {error}"
                 );
             }
         }
@@ -370,17 +376,37 @@ fn enablement_checks_consumed_oracle_records_before_nonce() {
 fn protected_presence_rejects_substitution_and_replay() {
     use crate::profile::caip2::Caip2;
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
-        let mut fixture = MainnetConsentFixture::on_chain("actual-presence", chain);
+        let mut fixture = ProtectedConsentFixture::on_chain("actual-presence", chain);
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
-        let first = fixture.challenge(&entry, &policy);
-        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &first);
-        let second = fixture.challenge(&entry, &policy);
+        let issued_ms = now_ms();
+        let issued = Instant::now();
+        let origin = ProtectedConsentFixture::origin();
+        let first = issue_presence(
+            &entry,
+            &fixture.binding(),
+            &policy,
+            &origin,
+            issued_ms,
+            issued,
+        )
+        .unwrap();
+        let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &first);
+        let second = issue_presence(
+            &entry,
+            &fixture.binding(),
+            &policy,
+            &origin,
+            issued_ms,
+            issued,
+        )
+        .unwrap();
+        assert_ne!(first.random, second.random);
         assert_ne!(first.options().challenge, second.options().challenge);
         assert_eq!(
-            verify_mainnet_presence(
+            verify_presence(
                 second,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 now_ms(),
                 Instant::now()
             )
@@ -389,9 +415,9 @@ fn protected_presence_rejects_substitution_and_replay() {
             "approval.presence_invalid"
         );
         assert!(
-            verify_mainnet_presence(
+            verify_presence(
                 first,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 now_ms(),
                 Instant::now()
             )
@@ -400,16 +426,16 @@ fn protected_presence_rejects_substitution_and_replay() {
         for origin in ["https://wrong.example.invalid", "http://localhost:4101"] {
             let pending = fixture.challenge(&entry, &policy);
             let assertion = fixture_authenticator().assert(
-                MainnetConsentFixture::challenge_bytes(&pending),
+                ProtectedConsentFixture::challenge_bytes(&pending),
                 origin,
-                MAINNET_APPROVAL_RP_ID,
+                PRESENCE_RP_ID,
                 FLAG_UP | FLAG_UV,
                 1,
             );
             assert_eq!(
-                verify_mainnet_presence(
+                verify_presence(
                     pending,
-                    MainnetConsentFixture::input(&assertion),
+                    ProtectedConsentFixture::input(&assertion),
                     now_ms(),
                     Instant::now()
                 )
@@ -420,84 +446,150 @@ fn protected_presence_rejects_substitution_and_replay() {
         }
         for (rp, flags) in [
             ("wrong.example.invalid", FLAG_UP | FLAG_UV),
-            (MAINNET_APPROVAL_RP_ID, FLAG_UP),
-            (MAINNET_APPROVAL_RP_ID, FLAG_UV),
-            (MAINNET_APPROVAL_RP_ID, FLAG_UP | FLAG_UV | FLAG_AT),
+            (PRESENCE_RP_ID, FLAG_UP),
+            (PRESENCE_RP_ID, FLAG_UV),
+            (PRESENCE_RP_ID, FLAG_UP | FLAG_UV | FLAG_AT),
         ] {
             let pending = fixture.challenge(&entry, &policy);
             let assertion = fixture_authenticator().assert(
-                MainnetConsentFixture::challenge_bytes(&pending),
-                &MainnetConsentFixture::origin(),
+                ProtectedConsentFixture::challenge_bytes(&pending),
+                &ProtectedConsentFixture::origin(),
                 rp,
                 flags,
                 1,
             );
             assert_eq!(
-                code(verify_mainnet_presence(
+                code(verify_presence(
                     pending,
-                    MainnetConsentFixture::input(&assertion),
+                    ProtectedConsentFixture::input(&assertion),
                     now_ms(),
                     Instant::now()
                 )),
                 "approval.presence_invalid"
             );
         }
-        for which in ["credential", "signature", "json"] {
+        #[derive(Clone, Copy, Debug)]
+        enum AssertionTamper {
+            Credential,
+            Signature,
+            Json,
+        }
+        for which in [
+            AssertionTamper::Credential,
+            AssertionTamper::Signature,
+            AssertionTamper::Json,
+        ] {
             let pending = fixture.challenge(&entry, &policy);
             let mut assertion =
-                MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+                ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
             match which {
-                "credential" => assertion.credential_id[0] ^= 1,
-                "signature" => assertion.signature_compact[0] ^= 1,
-                _ => assertion.client_data_json.push(b' '),
+                AssertionTamper::Credential => assertion.credential_id[0] ^= 1,
+                AssertionTamper::Signature => assertion.signature_compact[0] ^= 1,
+                AssertionTamper::Json => assertion.client_data_json.push(b' '),
             }
             assert_eq!(
-                code(verify_mainnet_presence(
+                code(verify_presence(
                     pending,
-                    MainnetConsentFixture::input(&assertion),
+                    ProtectedConsentFixture::input(&assertion),
                     now_ms(),
                     Instant::now()
                 )),
                 "approval.presence_invalid",
-                "{which}"
+                "{which:?}"
             );
         }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ChallengeClock {
+            WallBefore,
+            WallAt,
+            WallAfter,
+            MonoAt,
+            MonoAfter,
+            Live,
+        }
         for clock in [
-            "wall-before",
-            "wall-at",
-            "wall-after",
-            "mono-at",
-            "mono-after",
-            "live",
+            ChallengeClock::WallBefore,
+            ChallengeClock::WallAt,
+            ChallengeClock::WallAfter,
+            ChallengeClock::MonoAt,
+            ChallengeClock::MonoAfter,
+            ChallengeClock::Live,
         ] {
             let pending = fixture.challenge(&entry, &policy);
-            let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+            let assertion =
+                ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
             let wall = match clock {
-                "wall-before" => pending.issued_at_unix_ms - 1,
-                "wall-at" => pending.expires_at_unix_ms,
-                "wall-after" => pending.expires_at_unix_ms + 1,
-                _ => pending.expires_at_unix_ms - 1,
+                ChallengeClock::WallBefore => pending.issued_at_unix_ms - 1,
+                ChallengeClock::WallAt => pending.expires_at_unix_ms,
+                ChallengeClock::WallAfter => pending.expires_at_unix_ms + 1,
+                ChallengeClock::MonoAt | ChallengeClock::MonoAfter | ChallengeClock::Live => {
+                    pending.expires_at_unix_ms - 1
+                }
             };
             let mono = match clock {
-                "mono-at" => pending.deadline,
-                "mono-after" => pending.deadline + std::time::Duration::from_nanos(1),
-                _ => pending.deadline - std::time::Duration::from_nanos(1),
+                ChallengeClock::MonoAt => pending.deadline,
+                ChallengeClock::MonoAfter => pending.deadline + std::time::Duration::from_nanos(1),
+                ChallengeClock::WallBefore
+                | ChallengeClock::WallAt
+                | ChallengeClock::WallAfter
+                | ChallengeClock::Live => pending.deadline - std::time::Duration::from_nanos(1),
             };
-            let result = verify_mainnet_presence(
+            let result = verify_presence(
                 pending,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 wall,
                 mono,
             );
-            if clock == "live" {
+            if clock == ChallengeClock::Live {
                 assert!(result.is_ok());
             } else {
-                assert_eq!(code(result), "approval.presence_expired", "{clock}");
+                assert_eq!(code(result), "approval.presence_expired", "{clock:?}");
+            }
+        }
+        let issued_ms = now_ms();
+        let issued = Instant::now();
+        let ttl = PRESENCE_CHALLENGE_TTL_MS;
+        let attempt_at = |verify_ms: u64, verify_mono: Instant| {
+            let pending = issue_presence(
+                &entry,
+                &fixture.binding(),
+                &policy,
+                &ProtectedConsentFixture::origin(),
+                issued_ms,
+                issued,
+            )
+            .unwrap();
+            let assertion =
+                ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+            verify_presence(
+                pending,
+                ProtectedConsentFixture::input(&assertion),
+                verify_ms,
+                verify_mono,
+            )
+        };
+        for (label, verify_ms, verify_mono, accepted) in [
+            ("at issue", issued_ms, issued, true),
+            ("before wall expiry", issued_ms + ttl - 1, issued, true),
+            ("wall expiry", issued_ms + ttl, issued, false),
+            ("wall before issue", issued_ms - 1, issued, false),
+            (
+                "monotonic expiry",
+                issued_ms,
+                issued + Duration::from_millis(ttl),
+                false,
+            ),
+        ] {
+            let result = attempt_at(verify_ms, verify_mono);
+            if accepted {
+                assert!(result.is_ok(), "{chain} {label}: {result:?}");
+            } else {
+                assert_eq!(code(result), "approval.presence_expired", "{chain} {label}");
             }
         }
         fixture.sign_signed_origin_policy(
             &[&fixture_authenticator()],
-            &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+            &crate::approval::protected_fixtures::SIGNED_CERT_SPKI_SHA256,
         );
         let policy = fixture.current_policy();
         let identity = ListenerIdentity::capture(&policy).unwrap();
@@ -511,7 +603,7 @@ fn protected_presence_rejects_substitution_and_replay() {
             let intent = canonical.then_some(&intent);
             let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
             store.insert(entry.clone(), now_ms()).unwrap();
-            let pending = issue_mainnet_intent_presence(
+            let pending = issue_intent_presence(
                 &entry,
                 &fixture.binding(),
                 &policy,
@@ -521,14 +613,7 @@ fn protected_presence_rejects_substitution_and_replay() {
                 Instant::now(),
             )
             .unwrap();
-            let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-            let mut presence = verify_mainnet_presence(
-                pending,
-                MainnetConsentFixture::input(&assertion),
-                now_ms(),
-                Instant::now(),
-            )
-            .unwrap();
+            let mut presence = verify_issued(pending).unwrap();
             assert!(
                 presence
                     .revalidate_rejection(&store, &fixture.binding(), &policy)
@@ -593,7 +678,7 @@ fn protected_presence_rejects_substitution_and_replay() {
             ] {
                 fixture.sign_signed_origin_policy(
                     &credentials.iter().collect::<Vec<_>>(),
-                    &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+                    &crate::approval::protected_fixtures::SIGNED_CERT_SPKI_SHA256,
                 );
                 let changed = fixture.current_policy();
                 assert_eq!(
@@ -611,10 +696,10 @@ fn protected_presence_rejects_substitution_and_replay() {
 fn checked_policy_scope_is_required_independently_of_signed_body() {
     use crate::profile::caip2::Caip2;
     use crate::profile::protections::{ProtectionRequirements, ProtectionSetting};
-    let mut fixture = MainnetConsentFixture::on_chain("scope-body", Caip2::Testnet);
+    let mut fixture = ProtectedConsentFixture::on_chain("scope-body", Caip2::Testnet);
     fixture.sign_signed_origin_policy(
         &[&fixture_authenticator()],
-        &crate::approval::mainnet_fixtures::SIGNED_CERT_SPKI_SHA256,
+        &crate::approval::protected_fixtures::SIGNED_CERT_SPKI_SHA256,
     );
     let policy = fixture.current_policy();
     let canonical = crate::policy::v1::canonical::canonical_bytes(
@@ -636,7 +721,7 @@ fn checked_policy_scope_is_required_independently_of_signed_body() {
             &canonical,
             policy.owner(),
             policy.engine(),
-            policy.mainnet().cloned(),
+            policy.protections().cloned(),
             policy.contract_transfer_max_fee_stroops(),
             scope,
         );
@@ -646,7 +731,7 @@ fn checked_policy_scope_is_required_independently_of_signed_body() {
             &changed, &policy
         ));
         assert_eq!(
-            mainnet_consent_view_digest(&entry, &fixture.binding(), &changed)
+            presence_consent_view_digest(&entry, &fixture.binding(), &changed)
                 .unwrap_err()
                 .code(),
             "approval.presence_policy_unavailable"
@@ -657,17 +742,17 @@ fn checked_policy_scope_is_required_independently_of_signed_body() {
                 "approval.presence_policy_unavailable"
             );
         }
-        let error = crate::mainnet::enablement::verify_enablement_bindings(
+        let error = crate::protected::enablement::verify_enablement_bindings(
             &changed,
             fixture.name(),
             fixture.profile(),
             &fixture.home().join("profiles"),
-            &crate::mainnet::enablement::read_enablement_nonce,
+            &crate::protected::enablement::read_enablement_nonce,
         )
         .unwrap_err();
         assert!(matches!(
             error,
-            crate::error::ValidationError::MainnetEnablementInvalid {
+            crate::error::ValidationError::ProtectionsEnablementInvalid {
                 binding: "chain_id"
             }
         ));
@@ -688,14 +773,13 @@ fn engine() -> Arc<PolicyEngineV1> {
 
 #[test]
 #[serial]
-fn protected_testnet_opt_in_reverifies_consent() {
-    use crate::profile::caip2::Caip2;
+fn protected_opt_in_verifies_consent_and_refuses_wrong_scope() {
+    use crate::profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2};
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
-        let fixture = MainnetConsentFixture::on_chain("actual-opt-in", chain);
+        let fixture = ProtectedConsentFixture::on_chain("actual-opt-in", chain);
         let policy = fixture.current_policy();
         let entry = opt_in(chain.caip2_str());
-        let (store, blob) = fixture.consent(&entry);
-        assert!(blob.is_none());
+        let (store, _) = fixture.consent(&entry);
         assert!(!store.verify_attested_trustline_clawback_opt_in(
             &ATTESTATION_KEY,
             &fixture.binding(),
@@ -706,7 +790,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
         ));
         assert!(
             store
-                .verify_mainnet_trustline_clawback_opt_in(
+                .verify_protected_trustline_clawback_opt_in(
                     &ATTESTATION_KEY,
                     &fixture.binding(),
                     "USDC",
@@ -718,7 +802,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
         );
         assert!(
             !store
-                .verify_mainnet_trustline_clawback_opt_in(
+                .verify_protected_trustline_clawback_opt_in(
                     &ATTESTATION_KEY,
                     &fixture.binding(),
                     "USD",
@@ -730,7 +814,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
         );
         assert!(
             !store
-                .verify_mainnet_trustline_clawback_opt_in(
+                .verify_protected_trustline_clawback_opt_in(
                     &[0; 32],
                     &fixture.binding(),
                     "USDC",
@@ -740,10 +824,39 @@ fn protected_testnet_opt_in_reverifies_consent() {
                 )
                 .unwrap()
         );
+        let other = if chain.is_mainnet() {
+            Caip2::Testnet
+        } else {
+            Caip2::Mainnet
+        };
+        let own = fixture.profile().protection_requirements();
+        let foreign =
+            ProtectionRequirements::derive(other, Some(ProtectionSetting::MainnetEquivalent))
+                .unwrap();
+        for (requirements, policy, expected) in [
+            (own, Some(&policy), true),
+            (own, None, false),
+            (foreign, Some(&policy), false),
+        ] {
+            assert_eq!(
+                store.verified_trustline_clawback_opt_in(
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    requirements,
+                    policy,
+                    "USDC",
+                    ISSUER,
+                    now_ms()
+                ),
+                expected,
+                "{requirements:?}, policy: {}",
+                policy.is_some()
+            );
+        }
         let admission = fixture.authority().admit().unwrap();
         assert!(
             store
-                .verify_mainnet_trustline_clawback_opt_in_admitted(
+                .verify_protected_trustline_clawback_opt_in_admitted(
                     &ATTESTATION_KEY,
                     &fixture.binding(),
                     "USDC",
@@ -758,7 +871,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
             let binding = AttestationBinding::new(fixture.name(), wrong);
             assert_eq!(
                 store
-                    .verify_mainnet_trustline_clawback_opt_in(
+                    .verify_protected_trustline_clawback_opt_in(
                         &ATTESTATION_KEY,
                         &binding,
                         "USDC",
@@ -772,7 +885,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
             );
             assert_eq!(
                 store
-                    .verify_mainnet_trustline_clawback_opt_in_admitted(
+                    .verify_protected_trustline_clawback_opt_in_admitted(
                         &ATTESTATION_KEY,
                         &binding,
                         "USDC",
@@ -786,15 +899,10 @@ fn protected_testnet_opt_in_reverifies_consent() {
                 "approval.binding_mismatch"
             );
         }
-        let other = if chain.is_mainnet() {
-            Caip2::Testnet
-        } else {
-            Caip2::Mainnet
-        };
         let binding = AttestationBinding::new(fixture.name(), other.caip2_str());
         assert_eq!(
             store
-                .verify_mainnet_trustline_clawback_opt_in(
+                .verify_protected_trustline_clawback_opt_in(
                     &ATTESTATION_KEY,
                     &binding,
                     "USDC",
@@ -808,7 +916,7 @@ fn protected_testnet_opt_in_reverifies_consent() {
         );
         assert_eq!(
             store
-                .verify_mainnet_trustline_clawback_opt_in_admitted(
+                .verify_protected_trustline_clawback_opt_in_admitted(
                     &ATTESTATION_KEY,
                     &binding,
                     "USDC",
@@ -831,7 +939,7 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
         ApprovalExpectation, ApprovedKind, verify_approval, verify_approval_admitted,
     };
     let fixture =
-        MainnetConsentFixture::on_chain("standard-proof", crate::profile::caip2::Caip2::Testnet);
+        ProtectedConsentFixture::on_chain("standard-proof", crate::profile::caip2::Caip2::Testnet);
     let policy = fixture.current_policy();
     for (approver, surface) in [
         (AttestedApprover::Local, Surface::Cli),
@@ -843,32 +951,19 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
         ),
     ] {
         let admission = fixture.authority().admit().unwrap();
-        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        let mut writer = fixture.audit_writer();
         for entry in [
             fixture.payment(DEFAULT_TTL_MS),
             opt_in(fixture.binding().chain_id),
         ] {
-            store.insert(entry.clone(), now_ms()).unwrap();
-            let surfaced = attest_and_persist(
-                &mut store,
-                &entry,
-                &ATTESTATION_KEY,
-                &fixture.binding(),
-                surface,
-                ConsentAudit::Writer(&mut writer),
-                ConsentAuthorization::Standard(&approver),
-                |_, _| panic!("value consent"),
-            )
-            .unwrap();
+            let (store, recorded) = fixture.standard_consent(&entry, &approver, surface);
             assert_eq!(
                 store
                     .get(&entry.approval_nonce)
                     .unwrap()
                     .attestation_version,
-                4
+                PENDING_ATTESTATION_VERSION
             );
-            if let Some(blob) = surfaced {
+            if matches!(entry.kind, ApprovalKind::PaymentSimulated { .. }) {
                 assert_eq!(
                     crate::approval::inspection::inspect_stored_approval(
                         crate::approval::inspection::InspectionEntry::Pending(
@@ -883,10 +978,14 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                     .reason,
                     crate::approval::inspection::InspectionReason::AttestationInvalid,
                 );
-                let blob = URL_SAFE_NO_PAD.decode(blob).unwrap().try_into().unwrap();
+                let blob = URL_SAFE_NO_PAD
+                    .decode(recorded.unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
                 let expected = ApprovalExpectation {
                     kind: ApprovedKind::Payment,
-                    subject: mainnet_consent_subject(&entry, &fixture.binding()).unwrap(),
+                    subject: presence_consent_subject(&entry, &fixture.binding()).unwrap(),
                 };
                 assert_eq!(
                     verify_approval_admitted(
@@ -920,6 +1019,17 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                     "approval.presence_required"
                 );
             } else {
+                for policy in [Some(&policy), None] {
+                    assert!(!store.verified_trustline_clawback_opt_in(
+                        &ATTESTATION_KEY,
+                        &fixture.binding(),
+                        fixture.profile().protection_requirements(),
+                        policy,
+                        "USDC",
+                        ISSUER,
+                        now_ms()
+                    ));
+                }
                 assert!(store.verify_attested_trustline_clawback_opt_in(
                     &ATTESTATION_KEY,
                     &fixture.binding(),
@@ -930,7 +1040,7 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                 ));
                 assert!(
                     !store
-                        .verify_mainnet_trustline_clawback_opt_in_admitted(
+                        .verify_protected_trustline_clawback_opt_in_admitted(
                             &ATTESTATION_KEY,
                             &fixture.binding(),
                             "USDC",
@@ -943,7 +1053,7 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                 );
                 assert!(
                     !store
-                        .verify_mainnet_trustline_clawback_opt_in(
+                        .verify_protected_trustline_clawback_opt_in(
                             &ATTESTATION_KEY,
                             &fixture.binding(),
                             "USDC",
@@ -958,8 +1068,8 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
     }
 }
 
-fn credential_of(authenticator: &TestAuthenticator) -> MainnetApprovalCredential {
-    MainnetApprovalCredential::from_raw(
+fn credential_of(authenticator: &TestAuthenticator) -> PresenceApprovalCredential {
+    PresenceApprovalCredential::from_raw(
         authenticator.credential_id(),
         &authenticator.public_key_sec1(),
     )
@@ -972,18 +1082,20 @@ fn policy_with(credentials: &[&TestAuthenticator]) -> VerifiedPolicy {
     policy_at(7, b"", [9; 32], credentials)
 }
 
-fn policy_at(
+fn policy_with_body(
     sequence: i64,
     canonical: &[u8],
     owner: [u8; 32],
     credentials: &[&TestAuthenticator],
+    approval_origin: Option<ApprovalOrigin>,
+    approval_cert_spki_sha256: Option<[u8; 32]>,
 ) -> VerifiedPolicy {
     VerifiedPolicy::from_verified(
         sequence,
         canonical,
         owner,
         engine(),
-        Some(MainnetBody {
+        Some(ProtectionsBody {
             profile: PROFILE.to_owned(),
             endpoint_host: "rpc.example.invalid".to_owned(),
             oracle_host: "oracle.example.invalid".to_owned(),
@@ -992,8 +1104,8 @@ fn policy_at(
             authorization_ttl_seconds: Some(60),
             cross_check_thresholds: None,
             approval_credentials: credentials.iter().map(|a| credential_of(a)).collect(),
-            approval_origin: None,
-            approval_cert_spki_sha256: None,
+            approval_origin,
+            approval_cert_spki_sha256,
         }),
         None,
         Some(
@@ -1006,6 +1118,15 @@ fn policy_at(
     )
 }
 
+fn policy_at(
+    sequence: i64,
+    canonical: &[u8],
+    owner: [u8; 32],
+    credentials: &[&TestAuthenticator],
+) -> VerifiedPolicy {
+    policy_with_body(sequence, canonical, owner, credentials, None, None)
+}
+
 fn binding() -> AttestationBinding<'static> {
     AttestationBinding::new(PROFILE, MAINNET_CHAIN_ID)
 }
@@ -1015,12 +1136,12 @@ fn binding() -> AttestationBinding<'static> {
 fn contract_presence_binds_active_chain() {
     use crate::approval::IntentAsset;
     use crate::profile::caip2::Caip2;
-    let fixture = MainnetConsentFixture::new("contract-presence");
+    let fixture = ProtectedConsentFixture::new("contract-presence");
     let binding = AttestationBinding::new(fixture.name(), MAINNET_CHAIN_ID);
     let policy = fixture.current_policy();
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
         let entry = fixtures::sac_payment_pending(chain, IntentAsset::Native);
-        let result = issue_mainnet_presence(
+        let result = issue_presence(
             &entry,
             &binding,
             &policy,
@@ -1048,7 +1169,7 @@ fn payment_of(amount: i64) -> PendingApproval {
     let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
     fixtures::payment_pending(
         &source,
-        crate::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+        crate::approval::protected_fixtures::ALLOWED_DESTINATION,
         "XLM",
         amount,
         None,
@@ -1064,28 +1185,11 @@ fn payment() -> PendingApproval {
 }
 
 fn opt_in(network: &str) -> PendingApproval {
-    PendingApproval::new_trustline_clawback_opt_in_pending(
-        network.to_owned(),
-        "USDC".to_owned(),
-        ISSUER.to_owned(),
-        process_uid_for_attestation().unwrap(),
-        DEFAULT_TTL_MS,
-    )
-    .unwrap()
+    fixtures::clawback_opt_in_pending(network, ISSUER)
 }
 
-fn issue(entry: &PendingApproval, policy: &VerifiedPolicy) -> PendingMainnetPresence {
-    issue_mainnet_presence(entry, &binding(), policy, ORIGIN, now_ms(), Instant::now()).unwrap()
-}
-
-fn input(assertion: &TestAssertion) -> AssertionInput {
-    AssertionInput::new(
-        assertion.credential_id.clone(),
-        assertion.authenticator_data.clone(),
-        assertion.client_data_json.clone(),
-        assertion.signature_compact.clone(),
-    )
-    .unwrap()
+fn issue(entry: &PendingApproval, policy: &VerifiedPolicy) -> PendingPresence {
+    issue_presence(entry, &binding(), policy, ORIGIN, now_ms(), Instant::now()).unwrap()
 }
 
 /// Issues a challenge for a payment under `policy`, has `sign` produce the
@@ -1093,14 +1197,15 @@ fn input(assertion: &TestAssertion) -> AssertionInput {
 fn verify_signed(
     policy: &VerifiedPolicy,
     sign: impl FnOnce(&[u8; 32]) -> TestAssertion,
-) -> Result<VerifiedMainnetPresence, WalletError> {
+) -> Result<VerifiedPresence, WalletError> {
     let pending = issue(&payment(), policy);
     let assertion = sign(&pending.challenge);
-    verify_mainnet_presence(pending, input(&assertion), now_ms(), Instant::now())
-}
-
-fn code<T: std::fmt::Debug>(result: Result<T, WalletError>) -> String {
-    result.unwrap_err().code().to_owned()
+    verify_presence(
+        pending,
+        ProtectedConsentFixture::input(&assertion),
+        now_ms(),
+        Instant::now(),
+    )
 }
 
 // ── Challenge ───────────────────────────────────────────────────────────────
@@ -1121,23 +1226,60 @@ struct Facts {
 }
 
 impl Facts {
-    fn challenge(&self) -> [u8; 32] {
+    fn fixed(entry: PendingApproval, policy: VerifiedPolicy, origin: &str) -> Self {
+        let subject = presence_consent_subject(&entry, &binding()).unwrap();
+        Self {
+            random: [1; 32],
+            request_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            entry,
+            profile: PROFILE.to_owned(),
+            chain: MAINNET_CHAIN_ID.to_owned(),
+            subject,
+            policy,
+            origin: origin.to_owned(),
+            issued: 5_000,
+            expires: 65_000,
+        }
+    }
+
+    fn challenge_with(&self, rp_id: &str, layout: ChallengeLayout<'_>) -> [u8; 32] {
         let binding = AttestationBinding::new(&self.profile, &self.chain);
-        mainnet_presence_challenge(&ChallengeFacts {
+        protected_presence_challenge(&ChallengeFacts {
             random: &self.random,
             request_id: &self.request_id,
-            entry: &self.entry,
+            entry: pending_signed_fields(&self.entry),
             binding: &binding,
             subject: &self.subject,
             policy: &self.policy,
-            rp_id: MAINNET_APPROVAL_RP_ID,
+            rp_id,
             expected_origin: &self.origin,
-            layout: ChallengeLayout::Legacy,
+            layout,
             issued_at_unix_ms: self.issued,
             expires_at_unix_ms: self.expires,
         })
         .unwrap()
     }
+
+    fn challenge(&self) -> [u8; 32] {
+        self.challenge_with(PRESENCE_RP_ID, ChallengeLayout::Legacy)
+    }
+}
+
+fn common_fact_edits() -> [(&'static str, FactEdit); 12] {
+    [
+        ("random", |f| f.random[0] ^= 1),
+        ("request id", |f| f.request_id.push('0')),
+        ("nonce", |f| f.entry.approval_nonce.push('A')),
+        ("profile", |f| f.profile.push('x')),
+        ("chain", |f| "stellar:testnet".clone_into(&mut f.chain)),
+        ("kind", |f| f.entry.kind = payment().kind),
+        ("subject", |f| f.subject[0] ^= 1),
+        ("process uid", |f| f.entry.process_uid.push('1')),
+        ("created", |f| f.entry.created_at_unix_ms += 1),
+        ("expires", |f| f.entry.expires_at_unix_ms += 1),
+        ("issued", |f| f.issued += 1),
+        ("challenge expiry", |f| f.expires += 1),
+    ]
 }
 
 /// The challenge follows the documented layout with a frozen vector, and
@@ -1146,24 +1288,8 @@ impl Facts {
 #[test]
 fn presence_challenge_binds_every_consent_field() {
     let policy = policy_with(&[&fixture_authenticator()]);
-    let mut entry = opt_in(MAINNET_CHAIN_ID);
-    "bm9uY2U".clone_into(&mut entry.approval_nonce);
-    "1000".clone_into(&mut entry.process_uid);
-    entry.created_at_unix_ms = 1_000;
-    entry.expires_at_unix_ms = 2_000_000;
-    let subject = mainnet_consent_subject(&entry, &binding()).unwrap();
-    let base = Facts {
-        random: [1; 32],
-        request_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-        entry: entry.clone(),
-        profile: PROFILE.to_owned(),
-        chain: MAINNET_CHAIN_ID.to_owned(),
-        subject,
-        policy: policy.clone(),
-        origin: ORIGIN.to_owned(),
-        issued: 5_000,
-        expires: 65_000,
-    };
+    let entry = frozen(opt_in(MAINNET_CHAIN_ID));
+    let base = Facts::fixed(entry.clone(), policy.clone(), ORIGIN);
     assert_eq!(
         crate::hex::encode(&approval_view_digest(&entry, &binding()).unwrap()),
         "222d207e1cb41099b23a312cc11e9c98e7b6769a24379f64b84441cddb3f0120"
@@ -1172,44 +1298,29 @@ fn presence_challenge_binds_every_consent_field() {
         crate::hex::encode(&base.challenge()),
         "2f60f36c17ce1bc6a6eaac0cbc5062b3afed68c1d91ec7a434723e8f805d35a4"
     );
-    assert_eq!(
-        crate::hex::encode(&mainnet_consent_view_digest(&entry, &binding(), &policy).unwrap()),
-        "9292abb6c68083708af06c1d8cf9795593bbe968206e6897d314ac3c0870c4f9"
-    );
 
-    let variants: Vec<(&str, FactEdit)> = vec![
-        ("random", Box::new(|f| f.random[0] ^= 1)),
-        ("request id", Box::new(|f| f.request_id.push('0'))),
-        ("nonce", Box::new(|f| f.entry.approval_nonce.push('A'))),
-        ("profile", Box::new(|f| f.profile.push('x'))),
-        (
-            "chain",
-            Box::new(|f| "stellar:testnet".clone_into(&mut f.chain)),
-        ),
-        ("kind", Box::new(|f| f.entry.kind = payment().kind)),
-        ("subject", Box::new(|f| f.subject[0] ^= 1)),
-        ("process uid", Box::new(|f| f.entry.process_uid.push('1'))),
-        ("created", Box::new(|f| f.entry.created_at_unix_ms += 1)),
-        ("expires", Box::new(|f| f.entry.expires_at_unix_ms += 1)),
+    let mut variants: Vec<(&str, FactEdit)> = common_fact_edits().to_vec();
+    variants.extend([
         (
             "policy sequence",
-            Box::new(|f| f.policy = policy_at(8, b"", [9; 32], &[&fixture_authenticator()])),
+            (|f: &mut Facts| f.policy = policy_at(8, b"", [9; 32], &[&fixture_authenticator()]))
+                as FactEdit,
         ),
         (
             "policy digest",
-            Box::new(|f| f.policy = policy_at(7, b"x", [9; 32], &[&fixture_authenticator()])),
+            (|f: &mut Facts| f.policy = policy_at(7, b"x", [9; 32], &[&fixture_authenticator()]))
+                as FactEdit,
         ),
         (
             "policy owner",
-            Box::new(|f| f.policy = policy_at(7, b"", [10; 32], &[&fixture_authenticator()])),
+            (|f: &mut Facts| f.policy = policy_at(7, b"", [10; 32], &[&fixture_authenticator()]))
+                as FactEdit,
         ),
         (
             "origin",
-            Box::new(|f| "http://localhost:4101".clone_into(&mut f.origin)),
+            (|f: &mut Facts| "http://localhost:4101".clone_into(&mut f.origin)) as FactEdit,
         ),
-        ("issued", Box::new(|f| f.issued += 1)),
-        ("challenge expiry", Box::new(|f| f.expires += 1)),
-    ];
+    ]);
     let reference = base.challenge();
     for (label, vary) in variants {
         let mut varied = base.clone();
@@ -1219,18 +1330,7 @@ fn presence_challenge_binds_every_consent_field() {
 
     let policy = policy_with(&[&fixture_authenticator()]);
     let consented = payment_of(10);
-    let pending = issue(&consented, &policy);
-    let assertion = fixture_authenticator().assert(
-        pending.challenge,
-        ORIGIN,
-        MAINNET_APPROVAL_RP_ID,
-        FLAG_UP | FLAG_UV,
-        1,
-    );
-    let receipt = verify_mainnet_presence(pending, input(&assertion), now_ms(), Instant::now())
-        .unwrap()
-        .into_parts()
-        .receipt;
+    let receipt = verified_receipt(&policy, &consented);
     assert!(verify_receipt(&consented, &receipt, &binding(), &policy, now_ms()).is_ok());
     let mut other = payment_of(11);
     other.approval_nonce.clone_from(&consented.approval_nonce);
@@ -1238,8 +1338,8 @@ fn presence_challenge_binds_every_consent_field() {
     other.created_at_unix_ms = consented.created_at_unix_ms;
     other.expires_at_unix_ms = consented.expires_at_unix_ms;
     assert_ne!(
-        mainnet_consent_subject(&other, &binding()).unwrap(),
-        mainnet_consent_subject(&consented, &binding()).unwrap()
+        presence_consent_subject(&other, &binding()).unwrap(),
+        presence_consent_subject(&consented, &binding()).unwrap()
     );
     assert_eq!(
         code(verify_receipt(
@@ -1253,7 +1353,9 @@ fn presence_challenge_binds_every_consent_field() {
     );
 }
 
-/// The subject of each supported kind, and the refusal of every other.
+/// Payment and clawback opt-in entries produce their expected consent subjects;
+/// a foreign-network opt-in refuses with a binding mismatch and a toolset gate
+/// refuses as an unsupported kind.
 #[test]
 fn consent_subject_covers_supported_kinds_only() {
     let payment = payment();
@@ -1264,11 +1366,11 @@ fn consent_subject_covers_supported_kinds_only() {
         unreachable!()
     };
     assert_eq!(
-        mainnet_consent_subject(&payment, &binding()).unwrap(),
+        presence_consent_subject(&payment, &binding()).unwrap(),
         crate::approval::subject::approval_subject_classic(envelope_xdr_b64)
     );
     assert_eq!(
-        mainnet_consent_subject(&opt_in(MAINNET_CHAIN_ID), &binding()).unwrap(),
+        presence_consent_subject(&opt_in(MAINNET_CHAIN_ID), &binding()).unwrap(),
         crate::approval::attestation::compute_trustline_clawback_opt_in_digest(
             MAINNET_CHAIN_ID,
             "USDC",
@@ -1276,7 +1378,7 @@ fn consent_subject_covers_supported_kinds_only() {
         )
     );
     assert_eq!(
-        code(mainnet_consent_subject(
+        code(presence_consent_subject(
             &opt_in("stellar:testnet"),
             &binding()
         )),
@@ -1296,7 +1398,7 @@ fn consent_subject_covers_supported_kinds_only() {
         DEFAULT_TTL_MS,
     )
     .unwrap();
-    let error = mainnet_consent_subject(&gate, &binding()).unwrap_err();
+    let error = presence_consent_subject(&gate, &binding()).unwrap_err();
     assert_eq!(error.code(), "approval.wrong_kind");
     assert!(
         error.to_string().contains(UNSUPPORTED_KIND_MESSAGE),
@@ -1306,10 +1408,10 @@ fn consent_subject_covers_supported_kinds_only() {
 
 // ── Issue ───────────────────────────────────────────────────────────────────
 
-/// The issuer refuses another chain, a policy that cannot authorize the
-/// profile, an origin of another shape, and an entry that is not live and
-/// unattested; the challenge lives for the shorter of 120 seconds and the
-/// entry's remaining life.
+/// The issuer refuses a policy that cannot authorize the profile, an origin
+/// of another shape, and an entry that is not live and unattested; the
+/// challenge lives for the shorter of 120 seconds and the entry's remaining
+/// life.
 #[test]
 fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
     let policy = policy_with(&[&fixture_authenticator()]);
@@ -1319,17 +1421,8 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
                       binding: &AttestationBinding<'_>,
                       policy: &VerifiedPolicy,
                       origin: &str| {
-        issue_mainnet_presence(entry, binding, policy, origin, now, Instant::now())
+        issue_presence(entry, binding, policy, origin, now, Instant::now())
     };
-    assert_eq!(
-        code(issue_with(
-            &entry,
-            &AttestationBinding::new(PROFILE, "stellar:testnet"),
-            &policy,
-            ORIGIN
-        )),
-        "approval.presence_policy_unavailable"
-    );
     let no_mainnet = VerifiedPolicy::from_verified(7, b"", [9; 32], engine(), None, None, None);
     assert_eq!(no_mainnet.contract_transfer_max_fee_stroops(), None);
     let no_credentials = policy_with(&[]);
@@ -1339,15 +1432,6 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
             "approval.presence_policy_unavailable"
         );
     }
-    assert_eq!(
-        code(issue_with(
-            &entry,
-            &AttestationBinding::new("other", MAINNET_CHAIN_ID),
-            &policy,
-            ORIGIN
-        )),
-        "approval.presence_policy_unavailable"
-    );
     for origin in [
         "https://localhost:4100",
         "http://localhost",
@@ -1366,8 +1450,8 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
             "{origin}"
         );
     }
-    assert!(is_mainnet_presence_origin("http://localhost:1"));
-    assert!(is_mainnet_presence_origin("http://localhost:65535"));
+    assert!(is_presence_origin("http://localhost:1"));
+    assert!(is_presence_origin("http://localhost:65535"));
 
     let mut future = payment();
     future.created_at_unix_ms = now + 60_000;
@@ -1389,12 +1473,9 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
 
     let full = issue_with(&entry, &binding(), &policy, ORIGIN).unwrap();
     let options = full.options();
-    assert_eq!(
-        options.expires_at_unix_ms,
-        now + MAINNET_PRESENCE_CHALLENGE_TTL_MS
-    );
+    assert_eq!(options.expires_at_unix_ms, now + PRESENCE_CHALLENGE_TTL_MS);
     assert_eq!(options.timeout_ms, 120_000);
-    assert_eq!(options.rp_id, MAINNET_APPROVAL_RP_ID);
+    assert_eq!(options.rp_id, PRESENCE_RP_ID);
     assert_eq!(
         options.allow_credentials,
         vec![fixture_authenticator().credential_id_b64url()]
@@ -1410,11 +1491,6 @@ fn issue_refuses_unusable_inputs_and_bounds_the_challenge() {
     let bounded = issue_with(&short, &binding(), &policy, ORIGIN).unwrap();
     assert_eq!(bounded.options().expires_at_unix_ms, now + 30_000);
     assert_eq!(bounded.options().timeout_ms, 30_000);
-    let again = issue_with(&entry, &binding(), &policy, ORIGIN).unwrap();
-    assert_ne!(
-        again.challenge, full.challenge,
-        "every issue draws fresh randomness"
-    );
 }
 
 // ── Assertion checks ────────────────────────────────────────────────────────
@@ -1427,7 +1503,7 @@ fn presence_requires_up_uv_and_valid_backup_flags() {
     let policy = policy_with(&[&authenticator]);
     let with_flags = |flags: u8| {
         verify_signed(&policy, |challenge| {
-            authenticator.assert(*challenge, ORIGIN, MAINNET_APPROVAL_RP_ID, flags, 1)
+            authenticator.assert(*challenge, ORIGIN, PRESENCE_RP_ID, flags, 1)
         })
     };
     for accepted in [
@@ -1492,10 +1568,7 @@ fn presence_checks_origin_rp_and_original_json() {
         },
     ];
     for (index, json) in accepted.into_iter().enumerate() {
-        assert!(
-            raw(MAINNET_APPROVAL_RP_ID, json).is_ok(),
-            "accepted {index}"
-        );
+        assert!(raw(PRESENCE_RP_ID, json).is_ok(), "accepted {index}");
     }
     let refused: [(&str, ClientData); 10] = [
         ("other origin", |c| {
@@ -1548,7 +1621,7 @@ fn presence_checks_origin_rp_and_original_json() {
     ];
     for (label, json) in refused {
         assert_eq!(
-            code(raw(MAINNET_APPROVAL_RP_ID, json)),
+            code(raw(PRESENCE_RP_ID, json)),
             "approval.presence_invalid",
             "{label}"
         );
@@ -1560,8 +1633,7 @@ fn presence_checks_origin_rp_and_original_json() {
     );
     assert_eq!(
         code(verify_signed(&policy, |challenge| {
-            let mut assertion =
-                authenticator.assert(*challenge, ORIGIN, MAINNET_APPROVAL_RP_ID, flags, 1);
+            let mut assertion = authenticator.assert(*challenge, ORIGIN, PRESENCE_RP_ID, flags, 1);
             assertion.client_data_json.push(b' ');
             assertion
         })),
@@ -1570,8 +1642,7 @@ fn presence_checks_origin_rp_and_original_json() {
     );
     assert_eq!(
         code(verify_signed(&policy, |challenge| {
-            let mut assertion =
-                authenticator.assert(*challenge, ORIGIN, MAINNET_APPROVAL_RP_ID, flags, 1);
+            let mut assertion = authenticator.assert(*challenge, ORIGIN, PRESENCE_RP_ID, flags, 1);
             assertion.authenticator_data.push(0);
             assertion
         })),
@@ -1587,20 +1658,14 @@ fn presence_checks_origin_rp_and_original_json() {
 #[test]
 #[serial]
 fn presence_uses_the_signed_key_for_the_selected_id() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let own = fixture_authenticator();
     let second = TestAuthenticator::from_seed([0x33; 32], vec![0x44; 20]);
     let unlisted = TestAuthenticator::from_seed([0x55; 32], vec![0x66; 32]);
     let policy = policy_with(&[&own, &second]);
     for authenticator in [&own, &second] {
         let verified = verify_signed(&policy, |challenge| {
-            authenticator.assert(
-                *challenge,
-                ORIGIN,
-                MAINNET_APPROVAL_RP_ID,
-                FLAG_UP | FLAG_UV,
-                1,
-            )
+            authenticator.assert(*challenge, ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1)
         })
         .unwrap();
         assert_eq!(
@@ -1610,13 +1675,8 @@ fn presence_uses_the_signed_key_for_the_selected_id() {
     }
     assert_eq!(
         code(verify_signed(&policy, |challenge| {
-            let mut assertion = second.assert(
-                *challenge,
-                ORIGIN,
-                MAINNET_APPROVAL_RP_ID,
-                FLAG_UP | FLAG_UV,
-                1,
-            );
+            let mut assertion =
+                second.assert(*challenge, ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1);
             assertion.credential_id = own.credential_id().to_vec();
             assertion
         })),
@@ -1633,7 +1693,7 @@ fn presence_uses_the_signed_key_for_the_selected_id() {
             crate::approval::operator_credentials::OperatorApprovalCredential {
                 credential_id_b64url: unlisted.credential_id_b64url(),
                 public_key_sec1_b64: unlisted.public_key_sec1_b64url(),
-                rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+                rp_id: PRESENCE_RP_ID.to_owned(),
                 label: "unlisted".to_owned(),
                 registered_at_unix_ms: now_ms(),
                 sign_count: None,
@@ -1649,13 +1709,7 @@ fn presence_uses_the_signed_key_for_the_selected_id() {
     );
     assert_eq!(
         code(verify_signed(&policy, |challenge| {
-            unlisted.assert(
-                *challenge,
-                ORIGIN,
-                MAINNET_APPROVAL_RP_ID,
-                FLAG_UP | FLAG_UV,
-                1,
-            )
+            unlisted.assert(*challenge, ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1)
         })),
         "approval.presence_invalid",
         "a credential only the operator store holds"
@@ -1672,13 +1726,7 @@ fn counter_values_do_not_replace_fresh_challenges() {
     let policy = policy_with(&[&authenticator]);
     for count in [5, 5, 0, 3] {
         let verified = verify_signed(&policy, |challenge| {
-            authenticator.assert(
-                *challenge,
-                ORIGIN,
-                MAINNET_APPROVAL_RP_ID,
-                FLAG_UP | FLAG_UV,
-                count,
-            )
+            authenticator.assert(*challenge, ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, count)
         })
         .unwrap();
         let parts = verified.into_parts();
@@ -1690,61 +1738,20 @@ fn counter_values_do_not_replace_fresh_challenges() {
     let replayed = authenticator.assert(
         first.challenge,
         ORIGIN,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         9,
     );
     let second = issue(&payment(), &policy);
     assert_eq!(
-        code(verify_mainnet_presence(
+        code(verify_presence(
             second,
-            input(&replayed),
+            ProtectedConsentFixture::input(&replayed),
             now_ms(),
             Instant::now()
         )),
         "approval.presence_invalid"
     );
-}
-
-/// The verifier refuses outside the challenge's life on either clock and a
-/// wall clock before issuance.
-#[test]
-fn verify_refuses_outside_the_challenge_life() {
-    let authenticator = fixture_authenticator();
-    let policy = policy_with(&[&authenticator]);
-    let entry = payment();
-    let issued_ms = now_ms();
-    let issued = Instant::now();
-    let attempt = |now_ms: u64, now: Instant| {
-        let pending =
-            issue_mainnet_presence(&entry, &binding(), &policy, ORIGIN, issued_ms, issued).unwrap();
-        let assertion = authenticator.assert(
-            pending.challenge,
-            ORIGIN,
-            MAINNET_APPROVAL_RP_ID,
-            FLAG_UP | FLAG_UV,
-            1,
-        );
-        verify_mainnet_presence(pending, input(&assertion), now_ms, now)
-    };
-    let ttl = MAINNET_PRESENCE_CHALLENGE_TTL_MS;
-    assert!(attempt(issued_ms, issued).is_ok());
-    assert!(attempt(issued_ms + ttl - 1, issued).is_ok());
-    for (label, now_ms, now) in [
-        ("wall expiry", issued_ms + ttl, issued),
-        ("wall before issue", issued_ms - 1, issued),
-        (
-            "monotonic expiry",
-            issued_ms,
-            issued + Duration::from_millis(ttl),
-        ),
-    ] {
-        assert_eq!(
-            code(attempt(now_ms, now)),
-            "approval.presence_expired",
-            "{label}"
-        );
-    }
 }
 
 /// Each receipt field refuses during decoding at one byte over its bound.
@@ -1778,8 +1785,8 @@ fn receipt_wire_bounds_reject_before_construction() {
     }
     for (field, bound) in [
         ("credential_id", CREDENTIAL_ID_MAX_BYTES),
-        ("authenticator_data", MAINNET_AUTHENTICATOR_DATA_BYTES),
-        ("client_data_json", MAINNET_CLIENT_DATA_JSON_MAX_BYTES),
+        ("authenticator_data", PRESENCE_AUTHENTICATOR_DATA_BYTES),
+        ("client_data_json", PRESENCE_CLIENT_DATA_JSON_MAX_BYTES),
         ("signature_compact", RECEIPT_SIGNATURE_BYTES),
     ] {
         let mut at_bound = wire.clone();
@@ -1802,38 +1809,101 @@ fn receipt_wire_bounds_reject_before_construction() {
     at_bound
         .assertion
         .client_data_json
-        .resize(MAINNET_CLIENT_DATA_JSON_MAX_BYTES, b' ');
+        .resize(PRESENCE_CLIENT_DATA_JSON_MAX_BYTES, b' ');
     assert!(
-        serde_json::from_str::<MainnetPresenceReceipt>(&serde_json::to_string(&at_bound).unwrap())
-            .is_ok()
+        serde_json::from_str::<PresenceReceipt>(&serde_json::to_string(&at_bound).unwrap()).is_ok()
     );
 }
 
 /// The store caps the receipt's serialized span before decoding its fields.
+/// Padding inside a field counts, and so does padding before each identity
+/// key of a signed-origin receipt when that key ends the receipt.
 #[test]
 #[serial]
 fn pending_store_caps_serialized_presence_receipt() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
+    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
+    let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let (store, _) = fixture.consent(&entry);
-    drop(store);
+    let presence = presence_for_site(&fixture, &entry, &policy);
+    attest_presence_with_writer(
+        &fixture,
+        &entry,
+        presence,
+        &policy,
+        &fixture.binding(),
+        Surface::Cli,
+        false,
+    )
+    .unwrap();
     let raw = std::fs::read_to_string(fixture.store_path()).unwrap();
-    let padding = " ".repeat(MAINNET_PRESENCE_RECEIPT_MAX_BYTES);
-    let oversized = raw.replace(
-        "client_data_json = [",
-        &format!("client_data_json = [{padding}"),
-    );
-    assert_ne!(raw, oversized);
-    std::fs::write(fixture.store_path(), oversized).unwrap();
-    let error = PendingApprovalStore::open(fixture.store_path()).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("mainnet_presence exceeds its serialized byte bound"),
-        "{error}"
-    );
-    std::fs::write(fixture.store_path(), raw).unwrap();
-    assert!(PendingApprovalStore::open(fixture.store_path()).is_ok());
+
+    // The assertion table moves ahead of the receipt's own keys, and `key`
+    // moves behind them, so no other field follows it.
+    let ending_with = |key: &str, padding: &str| {
+        let receipt = raw.find("[pending.mainnet_presence]").unwrap();
+        let assertion = raw.find("[pending.mainnet_presence.assertion]").unwrap();
+        let end = raw[assertion + 1..]
+            .find("\n[")
+            .map_or(raw.len(), |next| assertion + 1 + next + 1);
+        let (moved, kept): (Vec<&str>, Vec<&str>) = raw[receipt..assertion]
+            .lines()
+            .filter(|line| !line.is_empty())
+            .partition(|line| line.starts_with(key));
+        assert_eq!(moved.len(), 1, "{key}");
+        format!(
+            "{}{}\n{}\n{padding}{}\n{}",
+            &raw[..receipt],
+            &raw[assertion..end],
+            kept.join("\n"),
+            moved[0],
+            &raw[end..]
+        )
+    };
+    let in_field = |padding: &str| {
+        raw.replace(
+            "client_data_json = [",
+            &format!("client_data_json = [{padding}"),
+        )
+    };
+    let padding = " ".repeat(PROTECTED_PRESENCE_RECEIPT_MAX_BYTES);
+    for (label, fitting, oversized) in [
+        ("client_data_json", in_field(""), in_field(&padding)),
+        (
+            "cert_spki_sha256",
+            ending_with("cert_spki_sha256", ""),
+            ending_with("cert_spki_sha256", &padding),
+        ),
+        (
+            "listener_policy_digest",
+            ending_with("listener_policy_digest", ""),
+            ending_with("listener_policy_digest", &padding),
+        ),
+    ] {
+        assert_ne!(fitting, oversized, "{label}");
+        std::fs::write(fixture.store_path(), fitting).unwrap();
+        let fitting = PendingApprovalStore::open(fixture.store_path()).map(drop);
+        assert!(fitting.is_ok(), "{label}: {:?}", fitting.err());
+        std::fs::write(fixture.store_path(), oversized).unwrap();
+        let refusal = PendingApprovalStore::open(fixture.store_path());
+        assert!(
+            matches!(
+                &refusal,
+                Err(crate::approval::ApprovalError::InvalidEntry { detail })
+                    if detail.contains("mainnet_presence exceeds its serialized byte bound")
+            ),
+            "{label}: {:?}",
+            refusal.err()
+        );
+    }
+}
+
+#[test]
+fn presence_wire_boundary_constants_match_literals() {
+    assert_eq!(CREDENTIAL_ID_MIN_BYTES, 16);
+    assert_eq!(CREDENTIAL_ID_MAX_BYTES, 64);
+    assert_eq!(PRESENCE_AUTHENTICATOR_DATA_BYTES, 37);
+    assert_eq!(PRESENCE_CLIENT_DATA_JSON_MAX_BYTES, 1024);
 }
 
 /// The wire form decodes canonical, bounded fields and normalizes the
@@ -1842,14 +1912,8 @@ fn pending_store_caps_serialized_presence_receipt() {
 #[test]
 fn assertion_wire_decodes_canonical_bounded_fields() {
     let authenticator = fixture_authenticator();
-    let assertion = authenticator.assert(
-        [7; 32],
-        ORIGIN,
-        MAINNET_APPROVAL_RP_ID,
-        FLAG_UP | FLAG_UV,
-        1,
-    );
-    let wire = |assertion: &TestAssertion| MainnetAssertionWire {
+    let assertion = authenticator.assert([7; 32], ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1);
+    let wire = |assertion: &TestAssertion| PresenceAssertionWire {
         credential_id_b64url: URL_SAFE_NO_PAD.encode(&assertion.credential_id),
         authenticator_data_b64url: URL_SAFE_NO_PAD.encode(&assertion.authenticator_data),
         client_data_json_b64url: URL_SAFE_NO_PAD.encode(&assertion.client_data_json),
@@ -1879,16 +1943,18 @@ fn assertion_wire_decodes_canonical_bounded_fields() {
             w.credential_id_b64url.push('h');
         }),
         ("short id", |w| {
-            w.credential_id_b64url = URL_SAFE_NO_PAD.encode([1; 15])
+            w.credential_id_b64url = URL_SAFE_NO_PAD.encode([1; CREDENTIAL_ID_MIN_BYTES - 1])
         }),
         ("long id", |w| {
-            w.credential_id_b64url = URL_SAFE_NO_PAD.encode([1; 65])
+            w.credential_id_b64url = URL_SAFE_NO_PAD.encode([1; CREDENTIAL_ID_MAX_BYTES + 1])
         }),
         ("short authenticator data", |w| {
-            w.authenticator_data_b64url = URL_SAFE_NO_PAD.encode([1; 36]);
+            w.authenticator_data_b64url =
+                URL_SAFE_NO_PAD.encode([1; PRESENCE_AUTHENTICATOR_DATA_BYTES - 1]);
         }),
         ("long client data", |w| {
-            w.client_data_json_b64url = URL_SAFE_NO_PAD.encode([b' '; 1025]);
+            w.client_data_json_b64url =
+                URL_SAFE_NO_PAD.encode([b' '; PRESENCE_CLIENT_DATA_JSON_MAX_BYTES + 1]);
         }),
         ("empty client data", |w| w.client_data_json_b64url.clear()),
         ("compact signature", |w| {
@@ -1915,7 +1981,7 @@ fn assertion_wire_decodes_canonical_bounded_fields() {
         "signature_der_b64url": "AA",
         "extra": 1,
     });
-    assert!(serde_json::from_value::<MainnetAssertionWire>(unknown).is_err());
+    assert!(serde_json::from_value::<PresenceAssertionWire>(unknown).is_err());
     assert_eq!(
         format!("{:?}", wire(&assertion)),
         "MainnetAssertionWire { .. }"
@@ -1929,7 +1995,7 @@ fn approval_credential_encoding_is_canonical() {
     use stellar_agent_test_support::webauthn::{
         FIXTURE_CREDENTIAL_ID_B64URL, FIXTURE_PUBLIC_KEY_B64URL,
     };
-    let credential = MainnetApprovalCredential::from_encoded(
+    let credential = PresenceApprovalCredential::from_encoded(
         FIXTURE_CREDENTIAL_ID_B64URL,
         FIXTURE_PUBLIC_KEY_B64URL,
     )
@@ -1972,13 +2038,13 @@ fn approval_credential_encoding_is_canonical() {
         ),
         (
             "short id",
-            URL_SAFE_NO_PAD.encode([1; 15]),
+            URL_SAFE_NO_PAD.encode([1; CREDENTIAL_ID_MIN_BYTES - 1]),
             FIXTURE_PUBLIC_KEY_B64URL.to_owned(),
             ApprovalCredentialError::CredentialId,
         ),
         (
             "long id",
-            URL_SAFE_NO_PAD.encode([1; 65]),
+            URL_SAFE_NO_PAD.encode([1; CREDENTIAL_ID_MAX_BYTES + 1]),
             FIXTURE_PUBLIC_KEY_B64URL.to_owned(),
             ApprovalCredentialError::CredentialId,
         ),
@@ -2008,7 +2074,7 @@ fn approval_credential_encoding_is_canonical() {
         ),
     ] {
         assert_eq!(
-            MainnetApprovalCredential::from_encoded(&id, &public_key).unwrap_err(),
+            PresenceApprovalCredential::from_encoded(&id, &public_key).unwrap_err(),
             expected,
             "{label}"
         );
@@ -2017,16 +2083,8 @@ fn approval_credential_encoding_is_canonical() {
 
 // ── Receipt ─────────────────────────────────────────────────────────────────
 
-fn verified_receipt(policy: &VerifiedPolicy, entry: &PendingApproval) -> MainnetPresenceReceipt {
-    let pending = issue(entry, policy);
-    let assertion = fixture_authenticator().assert(
-        pending.challenge,
-        ORIGIN,
-        MAINNET_APPROVAL_RP_ID,
-        FLAG_UP | FLAG_UV,
-        1,
-    );
-    verify_mainnet_presence(pending, input(&assertion), now_ms(), Instant::now())
+fn verified_receipt(policy: &VerifiedPolicy, entry: &PendingApproval) -> PresenceReceipt {
+    verify_issued(issue(entry, policy))
         .unwrap()
         .into_parts()
         .receipt
@@ -2046,8 +2104,8 @@ fn presence_receipt_is_bound_by_v5() {
         credential_id_b64url: first.credential_id_b64url(),
     };
     let lifetime = entry.attested_lifetime();
-    let subject = mainnet_consent_subject(&entry, &binding()).unwrap();
-    let blob = |receipt: &MainnetPresenceReceipt| {
+    let subject = presence_consent_subject(&entry, &binding()).unwrap();
+    let blob = |receipt: &PresenceReceipt| {
         compute_attestation_v5(
             &ATTESTATION_KEY,
             &binding(),
@@ -2060,7 +2118,14 @@ fn presence_receipt_is_bound_by_v5() {
         )
     };
     assert_ne!(blob(&first), blob(&second));
-    let scope = |receipt| AttestationScope::pending(5, lifetime, Some(&approver), Some(receipt));
+    let scope = |receipt| {
+        AttestationScope::pending(
+            PROTECTED_ATTESTATION_VERSION,
+            lifetime,
+            Some(&approver),
+            Some(receipt),
+        )
+    };
     assert!(verify_attestation(
         &ATTESTATION_KEY,
         &binding(),
@@ -2094,17 +2159,54 @@ fn presence_receipt_is_bound_by_v5() {
         credential_id_b64url: URL_SAFE_NO_PAD.encode([1; 16]),
     };
     assert!(
-        AttestationScope::pending(5, lifetime, Some(&AttestedApprover::Local), Some(&first))
-            .is_none()
+        AttestationScope::pending(
+            PROTECTED_ATTESTATION_VERSION,
+            lifetime,
+            Some(&AttestedApprover::Local),
+            Some(&first)
+        )
+        .is_none()
     );
-    assert!(AttestationScope::pending(5, lifetime, Some(&approver), None).is_none());
-    assert!(AttestationScope::pending(5, lifetime, Some(&other_id), Some(&first)).is_none());
     assert!(
-        AttestationScope::pending(4, lifetime, Some(&AttestedApprover::Local), Some(&first))
+        AttestationScope::pending(
+            PROTECTED_ATTESTATION_VERSION,
+            lifetime,
+            Some(&approver),
+            None
+        )
+        .is_none()
+    );
+    assert!(
+        AttestationScope::pending(
+            PROTECTED_ATTESTATION_VERSION,
+            lifetime,
+            Some(&other_id),
+            Some(&first)
+        )
+        .is_none()
+    );
+    assert!(
+        AttestationScope::pending(
+            PENDING_ATTESTATION_VERSION,
+            lifetime,
+            Some(&AttestedApprover::Local),
+            Some(&first)
+        )
+        .is_none()
+    );
+    assert!(
+        AttestationScope::pending(PENDING_ATTESTATION_VERSION, lifetime, Some(&approver), None)
             .is_none()
     );
-    assert!(AttestationScope::pending(4, lifetime, Some(&approver), None).is_none());
-    assert!(AttestationScope::pending(4, lifetime, Some(&AttestedApprover::Local), None).is_some());
+    assert!(
+        AttestationScope::pending(
+            PENDING_ATTESTATION_VERSION,
+            lifetime,
+            Some(&AttestedApprover::Local),
+            None
+        )
+        .is_some()
+    );
 }
 
 /// A receipt verifies only within its documented time relations.
@@ -2152,18 +2254,24 @@ fn stored_receipt_times_are_bounded() {
     for (label, edit) in [
         (
             "verified at expiry",
-            (|r: &mut MainnetPresenceReceipt| r.verified_at_unix_ms = r.expires_at_unix_ms)
-                as fn(&mut MainnetPresenceReceipt),
+            (|r: &mut PresenceReceipt| r.verified_at_unix_ms = r.expires_at_unix_ms)
+                as fn(&mut PresenceReceipt),
         ),
         ("verified before issue", |r| {
             r.verified_at_unix_ms = r.issued_at_unix_ms - 1
         }),
         ("window too long", |r| {
-            r.issued_at_unix_ms = r.expires_at_unix_ms - MAINNET_PRESENCE_CHALLENGE_TTL_MS - 1
+            r.issued_at_unix_ms = r.expires_at_unix_ms - PRESENCE_CHALLENGE_TTL_MS - 1
         }),
         ("malformed request id", |r| r.request_id.push('x')),
         ("uppercase digest", |r| {
             r.policy_digest_hex.make_ascii_uppercase()
+        }),
+        ("short digest", |r| {
+            r.policy_digest_hex = "a".repeat(63);
+        }),
+        ("non-hex digest", |r| {
+            r.policy_digest_hex = "g".repeat(64);
         }),
         ("other origin", |r| {
             "http://localhost:4101".clone_into(&mut r.expected_origin)
@@ -2171,8 +2279,15 @@ fn stored_receipt_times_are_bounded() {
     ] {
         let mut edited = receipt.clone();
         edit(&mut edited);
-        assert!(
-            verify_receipt(&entry, &edited, &binding(), &policy, now_ms()).is_err(),
+        assert_eq!(
+            code(verify_receipt(
+                &entry,
+                &edited,
+                &binding(),
+                &policy,
+                now_ms()
+            )),
+            "approval.presence_invalid",
             "{label}"
         );
     }
@@ -2187,14 +2302,21 @@ fn resigned_receipt_refuses_on_the_stored_bounds() {
     let policy = policy_with(&[&fixture_authenticator()]);
     let entry = payment();
     let receipt = verified_receipt(&policy, &entry);
-    let resigned = |entry: &PendingApproval, mut receipt: MainnetPresenceReceipt| {
+    let resigned = |entry: &PendingApproval, mut receipt: PresenceReceipt| {
         let challenge = receipt
-            .challenge_for(entry, &binding(), &policy, None)
+            .challenge_for(
+                entry,
+                pending_signed_fields(entry),
+                &binding(),
+                &policy,
+                PresenceSite::of(policy.protections().unwrap()).unwrap(),
+                None,
+            )
             .unwrap();
-        receipt.assertion = input(&fixture_authenticator().assert(
+        receipt.assertion = ProtectedConsentFixture::input(&fixture_authenticator().assert(
             challenge,
             ORIGIN,
-            MAINNET_APPROVAL_RP_ID,
+            PRESENCE_RP_ID,
             FLAG_UP | FLAG_UV,
             1,
         ));
@@ -2212,7 +2334,7 @@ fn resigned_receipt_refuses_on_the_stored_bounds() {
         "the signing reproduces a valid receipt"
     );
     let mut long = receipt.clone();
-    long.issued_at_unix_ms = long.expires_at_unix_ms - MAINNET_PRESENCE_CHALLENGE_TTL_MS - 1;
+    long.issued_at_unix_ms = long.expires_at_unix_ms - PRESENCE_CHALLENGE_TTL_MS - 1;
     let mut short = entry.clone();
     short.expires_at_unix_ms = receipt.expires_at_unix_ms - 1;
     for (label, entry, receipt) in [
@@ -2237,7 +2359,7 @@ fn resigned_receipt_refuses_on_the_stored_bounds() {
     }
 }
 
-// ── The attester's mainnet path ─────────────────────────────────────────────
+// ── The attester's protected path ───────────────────────────────────────────
 
 fn consent_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(path)
@@ -2256,24 +2378,77 @@ fn consent_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-#[test]
-#[serial]
-fn consent_store_crashes_preserve_atomic_replacement() {
-    consent_store_crashes_on_chain(crate::profile::caip2::Caip2::Mainnet);
+fn anchored_writer_and_outbox(
+    path: &std::path::Path,
+) -> (
+    Arc<crate::audit_log::tip_anchor::InMemoryTipAnchorStore>,
+    crate::audit_log::AuditWriter,
+    crate::audit_log::AuditOutbox,
+) {
+    use crate::audit_log::{
+        AuditOutbox, AuditWriter, BindingHistory, tip_anchor::InMemoryTipAnchorStore,
+    };
+    let anchors = Arc::new(InMemoryTipAnchorStore::new());
+    let writer = AuditWriter::open_with_tip_anchor(
+        path.to_owned(),
+        Some(zeroize::Zeroizing::new([0x5a; 32])),
+        anchors.clone(),
+        BindingHistory::NotRecorded,
+    )
+    .unwrap();
+    let outbox =
+        AuditOutbox::for_log_keyed(path, anchors.clone(), zeroize::Zeroizing::new([0x5a; 32]));
+    (anchors, writer, outbox)
+}
+
+fn enrolled_outbox(
+    path: &std::path::Path,
+    audit_key: Option<[u8; 32]>,
+) -> (
+    Arc<crate::audit_log::tip_anchor::InMemoryTipAnchorStore>,
+    crate::audit_log::AuditOutbox,
+) {
+    use crate::audit_log::{AuditOutbox, tip_anchor::InMemoryTipAnchorStore};
+    let anchors = Arc::new(InMemoryTipAnchorStore::new());
+    crate::audit_log::test_helpers::enroll_carriers(path, anchors.as_ref()).unwrap();
+    let outbox = match audit_key {
+        Some(key) => {
+            AuditOutbox::for_log_keyed(path, anchors.clone(), zeroize::Zeroizing::new(key))
+        }
+        None => AuditOutbox::for_log(path, anchors.clone()),
+    };
+    (anchors, outbox)
+}
+
+fn record_policy_sign_count(
+    fixture: &ProtectedConsentFixture,
+    presence: &VerifiedPresence,
+    rp_id: &str,
+) -> (std::path::PathBuf, Vec<u8>) {
+    let counter_path =
+        crate::approval::default_operator_approval_credentials_path(fixture.name()).unwrap();
+    let counters = crate::approval::OperatorApprovalCredentialStore::new(counter_path.clone());
+    counters
+        .check_policy_sign_count(presence.credential(), rp_id, presence.sign_count())
+        .unwrap();
+    let counter_bytes = std::fs::read(&counter_path).unwrap();
+    (counter_path, counter_bytes)
 }
 
 #[test]
 #[serial]
-fn protected_testnet_consent_store_crashes_preserve_atomic_replacement() {
-    consent_store_crashes_on_chain(crate::profile::caip2::Caip2::Testnet);
+fn consent_store_crashes_preserve_atomic_replacement() {
+    for chain in [
+        crate::profile::caip2::Caip2::Mainnet,
+        crate::profile::caip2::Caip2::Testnet,
+    ] {
+        consent_store_crashes_on_chain(chain);
+    }
 }
 
 fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
     for signed in [true, false] {
         use crate::approval::store::persist_test_seam::{self, Step};
-        use crate::audit_log::{
-            AuditOutbox, AuditWriter, BindingHistory, tip_anchor::InMemoryTipAnchorStore,
-        };
         for queued in [false, true] {
             for step in [
                 Step::TemporarySynced,
@@ -2281,7 +2456,7 @@ fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
                 Step::FileSynced,
                 Step::DirectorySynced,
             ] {
-                let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
+                let mut fixture = ProtectedConsentFixture::on_chain(PROFILE, chain);
                 if signed {
                     fixture.sign_signed_origin_policy(
                         &[&fixture_authenticator()],
@@ -2290,40 +2465,15 @@ fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
                 }
                 let policy = fixture.current_policy();
                 let entry = fixture.payment(DEFAULT_TTL_MS);
-                let anchors = Arc::new(InMemoryTipAnchorStore::new());
-                let mut writer = AuditWriter::open_with_tip_anchor(
-                    fixture.audit_path(),
-                    Some(zeroize::Zeroizing::new([0x5a; 32])),
-                    anchors.clone(),
-                    BindingHistory::NotRecorded,
-                )
-                .unwrap();
-                let outbox = AuditOutbox::for_log_keyed(
-                    &fixture.audit_path(),
-                    anchors,
-                    zeroize::Zeroizing::new([0x5a; 32]),
-                );
+                let (_anchors, mut writer, outbox) =
+                    anchored_writer_and_outbox(&fixture.audit_path());
                 let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
                 store.insert(entry.clone(), now_ms()).unwrap();
                 let before = std::fs::read(fixture.store_path()).unwrap();
                 let presence = presence_for_site(&fixture, &entry, &policy);
-                let counter_path =
-                    crate::approval::default_operator_approval_credentials_path(fixture.name())
-                        .unwrap();
-                let counters =
-                    crate::approval::OperatorApprovalCredentialStore::new(counter_path.clone());
-                counters
-                    .check_policy_sign_count(
-                        presence.credential(),
-                        if signed {
-                            SIGNED_RP_ID
-                        } else {
-                            MAINNET_APPROVAL_RP_ID
-                        },
-                        presence.sign_count(),
-                    )
-                    .unwrap();
-                let counter_bytes = std::fs::read(&counter_path).unwrap();
+                let rp_id = if signed { SIGNED_RP_ID } else { PRESENCE_RP_ID };
+                let (counter_path, counter_bytes) =
+                    record_policy_sign_count(&fixture, &presence, rp_id);
                 persist_test_seam::on_step(&fixture.store_path(), step, || {
                     panic!("test crash: approval replacement")
                 });
@@ -2339,7 +2489,7 @@ fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
                         } else {
                             ConsentAudit::Writer(&mut writer)
                         },
-                        ConsentAuthorization::Mainnet {
+                        ConsentAuthorization::Presence {
                             presence,
                             policy: &policy,
                         },
@@ -2385,7 +2535,7 @@ fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
                         &fixture.binding(),
                         Surface::Cli,
                         ConsentAudit::Writer(&mut writer),
-                        ConsentAuthorization::Mainnet {
+                        ConsentAuthorization::Presence {
                             presence: presence_for_site(&fixture, &entry, &policy),
                             policy: &policy,
                         },
@@ -2419,7 +2569,7 @@ fn consent_store_crashes_on_chain(chain: crate::profile::caip2::Caip2) {
 #[serial]
 fn a_direct_mainnet_consent_needs_a_current_anchor() {
     use crate::audit_log::{AuditWriter, BindingHistory, tip_anchor::InMemoryTipAnchorStore};
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
     let anchors = Arc::new(InMemoryTipAnchorStore::new());
@@ -2439,7 +2589,12 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms()).unwrap();
     let before = std::fs::read(fixture.store_path()).unwrap();
-    anchors.fail_next_writes(3);
+    // Strict consent makes two best-effort tip-anchor writes during
+    // `commit_append` plus one required post-write retry in
+    // `require_anchor_current` (three total). Compatibility wrappers perform
+    // only the two best-effort attempts and succeed without the third retry.
+    const STRICT_ANCHOR_WRITE_ATTEMPTS: usize = 3;
+    anchors.fail_next_writes(STRICT_ANCHOR_WRITE_ATTEMPTS);
     let result = crate::approval::attest::attest_and_persist_with_row(
         &mut store,
         &entry,
@@ -2447,7 +2602,7 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence: fixture.presence(&entry, &policy),
             policy: &policy,
         },
@@ -2506,7 +2661,7 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
     );
 
     for confirmation in [false, true] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let anchors = Arc::new(InMemoryTipAnchorStore::new());
@@ -2519,9 +2674,9 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
         .unwrap();
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms()).unwrap();
-        anchors.fail_next_writes(3);
+        anchors.fail_next_writes(STRICT_ANCHOR_WRITE_ATTEMPTS);
         let result = if confirmation {
-            crate::approval::attest::attest_mainnet_confirmation(
+            crate::approval::attest::attest_protected_confirmation(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -2539,13 +2694,13 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
                 &fixture.binding(),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut writer),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence: fixture.presence(&entry, &policy),
                     policy: &policy,
                 },
                 |_, _| panic!("no grant"),
             )
-            .map(|blob| assert!(blob.is_some()))
+            .map(|blob| assert!(blob.is_none()))
         };
         assert!(result.is_ok(), "confirmation={confirmation}: {result:?}");
         assert_eq!(consent_rows(&fixture.audit_path()).len(), 1);
@@ -2561,26 +2716,22 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
 
 #[test]
 #[serial]
-fn wrapper_outbox_unkeyed_mainnet_matches_head() {
+fn unkeyed_outbox_refuses_strict_consent_and_allows_wrappers() {
     use crate::approval::attest::{
-        attest_and_persist_with_row, attest_mainnet_confirmation,
-        attest_mainnet_confirmation_with_row,
+        attest_and_persist_with_row, attest_protected_confirmation,
+        attest_protected_confirmation_with_row,
     };
-    use crate::audit_log::{AuditOutbox, tip_anchor::InMemoryTipAnchorStore};
 
     for confirmation in [false, true] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
-        let anchors = Arc::new(InMemoryTipAnchorStore::new());
-        crate::audit_log::test_helpers::enroll_carriers(&fixture.audit_path(), anchors.as_ref())
-            .unwrap();
-        let outbox = AuditOutbox::for_log(&fixture.audit_path(), anchors);
+        let (_anchors, outbox) = enrolled_outbox(&fixture.audit_path(), None);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms()).unwrap();
         let before = std::fs::read(fixture.store_path()).unwrap();
         let strict = if confirmation {
-            attest_mainnet_confirmation_with_row(
+            attest_protected_confirmation_with_row(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -2599,7 +2750,7 @@ fn wrapper_outbox_unkeyed_mainnet_matches_head() {
                 &fixture.binding(),
                 Surface::Cli,
                 ConsentAudit::Outbox(&outbox),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence: fixture.presence(&entry, &policy),
                     policy: &policy,
                 },
@@ -2612,7 +2763,7 @@ fn wrapper_outbox_unkeyed_mainnet_matches_head() {
         assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
 
         let result = if confirmation {
-            attest_mainnet_confirmation(
+            attest_protected_confirmation(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -2630,13 +2781,13 @@ fn wrapper_outbox_unkeyed_mainnet_matches_head() {
                 &fixture.binding(),
                 Surface::Cli,
                 ConsentAudit::Outbox(&outbox),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence: fixture.presence(&entry, &policy),
                     policy: &policy,
                 },
                 |_, _| panic!("no grant"),
             )
-            .map(|blob| assert!(blob.is_some()))
+            .map(|blob| assert!(blob.is_none()))
         };
         assert_eq!(result.map_err(|error| error.code()), Ok(()));
         let bytes = std::fs::read(outbox.path()).unwrap();
@@ -2659,62 +2810,71 @@ fn wrapper_outbox_unkeyed_mainnet_matches_head() {
 )]
 fn wrapper_outbox_keyed_markers_and_readers() {
     use crate::approval::attest::{
-        attest_and_persist_with_row, attest_mainnet_confirmation_with_row,
+        attest_and_persist_with_row, attest_protected_confirmation_with_row,
     };
-    use crate::audit_log::{
-        AuditEntry, AuditOutbox, outbox::test_seam, tip_anchor::InMemoryTipAnchorStore,
-    };
+    use crate::audit_log::{AuditEntry, outbox::test_seam};
 
-    for mode in ["standard", "mainnet", "confirmation"] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+    #[derive(Clone, Copy, Debug)]
+    enum WrapperMode {
+        Standard,
+        Presence,
+        Confirmation,
+    }
+    for mode in [
+        WrapperMode::Standard,
+        WrapperMode::Presence,
+        WrapperMode::Confirmation,
+    ] {
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
-        let anchors = Arc::new(InMemoryTipAnchorStore::new());
-        crate::audit_log::test_helpers::enroll_carriers(&fixture.audit_path(), anchors.as_ref())
-            .unwrap();
-        let outbox = AuditOutbox::for_log_keyed(
-            &fixture.audit_path(),
-            anchors.clone(),
-            zeroize::Zeroizing::new([0x5a; 32]),
-        );
+        let (anchors, outbox) = enrolled_outbox(&fixture.audit_path(), Some([0x5a; 32]));
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms()).unwrap();
-        if mode == "confirmation" {
-            crate::approval::attest::attest_mainnet_confirmation(
-                &mut store,
-                &entry,
-                &ATTESTATION_KEY,
-                &fixture.binding(),
-                ConsentAudit::Outbox(&outbox),
-                "stellar_pay_commit",
-                &policy,
-                fixture.presence(&entry, &policy),
-            )
-            .unwrap();
-        } else {
-            let binding = if mode == "standard" {
-                AttestationBinding::new(PROFILE, "stellar:testnet")
-            } else {
-                fixture.binding()
-            };
-            attest_and_persist(
-                &mut store,
-                &entry,
-                &ATTESTATION_KEY,
-                &binding,
-                Surface::Cli,
-                ConsentAudit::Outbox(&outbox),
-                if mode == "standard" {
-                    ConsentAuthorization::Standard(&AttestedApprover::Local)
-                } else {
-                    ConsentAuthorization::Mainnet {
+        match mode {
+            WrapperMode::Confirmation => {
+                crate::approval::attest::attest_protected_confirmation(
+                    &mut store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    ConsentAudit::Outbox(&outbox),
+                    "stellar_pay_commit",
+                    &policy,
+                    fixture.presence(&entry, &policy),
+                )
+                .unwrap();
+            }
+            WrapperMode::Standard => {
+                let binding = crate::approval::fixtures::standard_binding(PROFILE);
+                attest_and_persist(
+                    &mut store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &binding,
+                    Surface::Cli,
+                    ConsentAudit::Outbox(&outbox),
+                    ConsentAuthorization::Standard(&AttestedApprover::Local),
+                    |_, _| panic!("no grant"),
+                )
+                .unwrap();
+            }
+            WrapperMode::Presence => {
+                attest_and_persist(
+                    &mut store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    Surface::Cli,
+                    ConsentAudit::Outbox(&outbox),
+                    ConsentAuthorization::Presence {
                         presence: fixture.presence(&entry, &policy),
                         policy: &policy,
-                    }
-                },
-                |_, _| panic!("no grant"),
-            )
-            .unwrap();
+                    },
+                    |_, _| panic!("no grant"),
+                )
+                .unwrap();
+            }
         }
         let bytes = std::fs::read(outbox.path()).unwrap();
         let line = bytes.strip_suffix(b"\n").unwrap();
@@ -2727,14 +2887,7 @@ fn wrapper_outbox_keyed_markers_and_readers() {
         );
 
         let baseline_path = fixture.audit_path().with_file_name("baseline.jsonl");
-        let baseline_anchors = Arc::new(InMemoryTipAnchorStore::new());
-        crate::audit_log::test_helpers::enroll_carriers(&baseline_path, baseline_anchors.as_ref())
-            .unwrap();
-        let baseline = AuditOutbox::for_log_keyed(
-            &baseline_path,
-            baseline_anchors.clone(),
-            zeroize::Zeroizing::new([0x5a; 32]),
-        );
+        let (baseline_anchors, baseline) = enrolled_outbox(&baseline_path, Some([0x5a; 32]));
         baseline.append(&row).unwrap();
         let baseline_bytes = std::fs::read(baseline.path()).unwrap();
         assert_eq!(
@@ -2748,19 +2901,12 @@ fn wrapper_outbox_keyed_markers_and_readers() {
         );
 
         let strict_path = fixture.audit_path().with_file_name("strict.jsonl");
-        let strict_anchors = Arc::new(InMemoryTipAnchorStore::new());
-        crate::audit_log::test_helpers::enroll_carriers(&strict_path, strict_anchors.as_ref())
-            .unwrap();
-        let strict_outbox = AuditOutbox::for_log_keyed(
-            &strict_path,
-            strict_anchors.clone(),
-            zeroize::Zeroizing::new([0x5a; 32]),
-        );
+        let (strict_anchors, strict_outbox) = enrolled_outbox(&strict_path, Some([0x5a; 32]));
         let mut strict_store =
             PendingApprovalStore::open(fixture.store_path().with_file_name("strict.toml")).unwrap();
         strict_store.insert(entry.clone(), now_ms()).unwrap();
-        let reference = if mode == "confirmation" {
-            attest_mainnet_confirmation_with_row(
+        let reference = match mode {
+            WrapperMode::Confirmation => attest_protected_confirmation_with_row(
                 &mut strict_store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -2770,32 +2916,39 @@ fn wrapper_outbox_keyed_markers_and_readers() {
                 &policy,
                 fixture.presence(&entry, &policy),
             )
-            .unwrap()
-        } else {
-            let binding = if mode == "standard" {
-                AttestationBinding::new(PROFILE, "stellar:testnet")
-            } else {
-                fixture.binding()
-            };
-            attest_and_persist_with_row(
-                &mut strict_store,
-                &entry,
-                &ATTESTATION_KEY,
-                &binding,
-                Surface::Cli,
-                ConsentAudit::Outbox(&strict_outbox),
-                if mode == "standard" {
-                    ConsentAuthorization::Standard(&AttestedApprover::Local)
-                } else {
-                    ConsentAuthorization::Mainnet {
+            .unwrap(),
+            WrapperMode::Standard => {
+                let binding = crate::approval::fixtures::standard_binding(PROFILE);
+                attest_and_persist_with_row(
+                    &mut strict_store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &binding,
+                    Surface::Cli,
+                    ConsentAudit::Outbox(&strict_outbox),
+                    ConsentAuthorization::Standard(&AttestedApprover::Local),
+                    |_, _| panic!("no grant"),
+                )
+                .unwrap()
+                .1
+            }
+            WrapperMode::Presence => {
+                attest_and_persist_with_row(
+                    &mut strict_store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    Surface::Cli,
+                    ConsentAudit::Outbox(&strict_outbox),
+                    ConsentAuthorization::Presence {
                         presence: fixture.presence(&entry, &policy),
                         policy: &policy,
-                    }
-                },
-                |_, _| panic!("no grant"),
-            )
-            .unwrap()
-            .1
+                    },
+                    |_, _| panic!("no grant"),
+                )
+                .unwrap()
+                .1
+            }
         };
         assert!(reference.is_some());
         let strict_bytes = std::fs::read(strict_outbox.path()).unwrap();
@@ -2864,47 +3017,24 @@ fn read_wrapper_outbox(
 
 #[test]
 #[serial]
-fn a_mainnet_consent_refuses_an_unkeyed_outbox() {
-    use crate::audit_log::{AuditOutbox, tip_anchor::InMemoryTipAnchorStore};
-    let fixture = MainnetConsentFixture::new(PROFILE);
-    let policy = fixture.current_policy();
+fn a_standard_consent_succeeds_with_an_unkeyed_outbox() {
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let anchors = Arc::new(InMemoryTipAnchorStore::new());
-    crate::audit_log::test_helpers::enroll_carriers(&fixture.audit_path(), anchors.as_ref())
-        .unwrap();
-    let outbox = AuditOutbox::for_log(&fixture.audit_path(), anchors);
+    let (_anchors, outbox) = enrolled_outbox(&fixture.audit_path(), None);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms()).unwrap();
-    let before = std::fs::read(fixture.store_path()).unwrap();
-    let error = crate::approval::attest::attest_and_persist_with_row(
-        &mut store,
-        &entry,
-        &ATTESTATION_KEY,
-        &fixture.binding(),
-        Surface::Cli,
-        ConsentAudit::Outbox(&outbox),
-        ConsentAuthorization::Mainnet {
-            presence: fixture.presence(&entry, &policy),
-            policy: &policy,
-        },
-        |_, _| panic!("no grant"),
-    )
-    .unwrap_err();
-    assert_eq!(error.code(), "audit.chain_key_unavailable");
-    assert!(!outbox.path().exists());
-    assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
     let (blob, reference) = crate::approval::attest::attest_and_persist_with_row(
         &mut store,
         &entry,
         &ATTESTATION_KEY,
-        &AttestationBinding::new(PROFILE, "stellar:testnet"),
+        &crate::approval::fixtures::standard_binding(PROFILE),
         Surface::Cli,
         ConsentAudit::Outbox(&outbox),
         ConsentAuthorization::Standard(&AttestedApprover::Local),
         |_, _| panic!("no grant"),
     )
     .unwrap();
-    assert!(blob.is_some());
+    assert!(blob.is_none());
     assert_eq!(reference, None);
 }
 
@@ -2912,42 +3042,20 @@ fn a_mainnet_consent_refuses_an_unkeyed_outbox() {
 #[serial]
 fn the_attester_returns_the_queued_reference_on_mainnet() {
     use crate::approval::attest::attest_and_persist_with_row;
-    use crate::audit_log::{AuditOutbox, tip_anchor::InMemoryTipAnchorStore};
-    let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
-    let uid = process_uid_for_attestation().unwrap();
     let entries = [
         payment(),
         claim_entry(),
-        fixtures::trustline_pending(
-            &source,
-            "USD",
-            &source,
-            Some(100),
-            100,
-            7,
-            uid,
-            DEFAULT_TTL_MS,
-        ),
+        trustline_entry(),
         opt_in(MAINNET_CHAIN_ID),
         x402_entry(),
     ];
     for entry in entries {
         for direct in [false, true] {
-            let fixture = MainnetConsentFixture::new(PROFILE);
+            let fixture = ProtectedConsentFixture::new(PROFILE);
             let policy = fixture.current_policy();
             let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
             store.insert(entry.clone(), now_ms()).unwrap();
-            let anchors = Arc::new(InMemoryTipAnchorStore::new());
-            crate::audit_log::test_helpers::enroll_carriers(
-                &fixture.audit_path(),
-                anchors.as_ref(),
-            )
-            .unwrap();
-            let outbox = AuditOutbox::for_log_keyed(
-                &fixture.audit_path(),
-                anchors,
-                zeroize::Zeroizing::new([0x5a; 32]),
-            );
+            let (_anchors, outbox) = enrolled_outbox(&fixture.audit_path(), Some([0x5a; 32]));
             let mut writer = fixture.audit_writer();
             let (blob, reference) = attest_and_persist_with_row(
                 &mut store,
@@ -2960,7 +3068,7 @@ fn the_attester_returns_the_queued_reference_on_mainnet() {
                 } else {
                     ConsentAudit::Outbox(&outbox)
                 },
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence: fixture.presence(&entry, &policy),
                     policy: &policy,
                 },
@@ -2968,10 +3076,7 @@ fn the_attester_returns_the_queued_reference_on_mainnet() {
             )
             .unwrap();
             assert_eq!(reference.is_some(), !direct, "{}", entry.kind.kind_name());
-            assert_eq!(
-                blob.is_some(),
-                !matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. })
-            );
+            assert_eq!(blob, None);
             if let Some(reference) = reference {
                 let bytes = std::fs::read(outbox.path()).unwrap();
                 assert_eq!(
@@ -2989,22 +3094,14 @@ fn the_attester_returns_the_queued_reference_on_mainnet() {
 #[test]
 #[serial]
 fn the_confirmation_returns_the_queued_reference() {
-    use crate::approval::attest::attest_mainnet_confirmation_with_row;
-    use crate::audit_log::{AuditOutbox, tip_anchor::InMemoryTipAnchorStore};
+    use crate::approval::attest::attest_protected_confirmation_with_row;
     for (wrapper, direct) in [(false, false), (false, true), (true, false), (true, true)] {
-        let fixture = MainnetConsentFixture::new(PROFILE);
+        let fixture = ProtectedConsentFixture::new(PROFILE);
         let policy = fixture.current_policy();
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms()).unwrap();
-        let anchors = Arc::new(InMemoryTipAnchorStore::new());
-        crate::audit_log::test_helpers::enroll_carriers(&fixture.audit_path(), anchors.as_ref())
-            .unwrap();
-        let outbox = AuditOutbox::for_log_keyed(
-            &fixture.audit_path(),
-            anchors,
-            zeroize::Zeroizing::new([0x5a; 32]),
-        );
+        let (_anchors, outbox) = enrolled_outbox(&fixture.audit_path(), Some([0x5a; 32]));
         let mut writer = fixture.audit_writer();
         let audit = if direct {
             ConsentAudit::Writer(&mut writer)
@@ -3012,7 +3109,7 @@ fn the_confirmation_returns_the_queued_reference() {
             ConsentAudit::Outbox(&outbox)
         };
         if wrapper {
-            let result = crate::approval::attest::attest_mainnet_confirmation(
+            let result = crate::approval::attest::attest_protected_confirmation(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -3024,7 +3121,7 @@ fn the_confirmation_returns_the_queued_reference() {
             );
             assert!(result.is_ok());
         } else {
-            let reference = attest_mainnet_confirmation_with_row(
+            let reference = attest_protected_confirmation_with_row(
                 &mut store,
                 &entry,
                 &ATTESTATION_KEY,
@@ -3050,12 +3147,21 @@ fn the_confirmation_returns_the_queued_reference() {
 #[test]
 #[serial]
 fn consent_crash_boundaries_keep_approval_state_consistent() {
+    use crate::audit_log::{AuditWriter, BindingHistory};
+
+    #[derive(Clone, Copy, Debug)]
+    enum CrashBoundary {
+        DirectRow,
+        DirectAnchor,
+        Queue,
+    }
     for signed in [true, false] {
-        use crate::audit_log::{
-            AuditOutbox, AuditWriter, BindingHistory, tip_anchor::InMemoryTipAnchorStore,
-        };
-        for boundary in ["direct-row", "direct-anchor", "queue"] {
-            let mut fixture = MainnetConsentFixture::new(PROFILE);
+        for boundary in [
+            CrashBoundary::DirectRow,
+            CrashBoundary::DirectAnchor,
+            CrashBoundary::Queue,
+        ] {
+            let mut fixture = ProtectedConsentFixture::new(PROFILE);
             if signed {
                 fixture.sign_signed_origin_policy(
                     &[&fixture_authenticator()],
@@ -3064,47 +3170,24 @@ fn consent_crash_boundaries_keep_approval_state_consistent() {
             }
             let policy = fixture.current_policy();
             let entry = fixture.payment(DEFAULT_TTL_MS);
-            let anchors = Arc::new(InMemoryTipAnchorStore::new());
-            let mut writer = AuditWriter::open_with_tip_anchor(
-                fixture.audit_path(),
-                Some(zeroize::Zeroizing::new([0x5a; 32])),
-                anchors.clone(),
-                BindingHistory::NotRecorded,
-            )
-            .unwrap();
-            let outbox = AuditOutbox::for_log_keyed(
-                &fixture.audit_path(),
-                anchors.clone(),
-                zeroize::Zeroizing::new([0x5a; 32]),
-            );
+            let (anchors, mut writer, outbox) = anchored_writer_and_outbox(&fixture.audit_path());
             let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
             store.insert(entry.clone(), now_ms()).unwrap();
             let before = std::fs::read(fixture.store_path()).unwrap();
             let presence = presence_for_site(&fixture, &entry, &policy);
-            let counter_path =
-                crate::approval::default_operator_approval_credentials_path(fixture.name())
-                    .unwrap();
-            let counters =
-                crate::approval::OperatorApprovalCredentialStore::new(counter_path.clone());
-            counters
-                .check_policy_sign_count(
-                    presence.credential(),
-                    if signed {
-                        SIGNED_RP_ID
-                    } else {
-                        MAINNET_APPROVAL_RP_ID
-                    },
-                    presence.sign_count(),
-                )
-                .unwrap();
-            let counter_bytes = std::fs::read(&counter_path).unwrap();
-            if boundary == "direct-row" {
-                writer.set_fail_after_entry_before_sidecar(true);
-            } else {
-                crate::approval::attest::consent_test_seam::on_written(
-                    &fixture.store_path(),
-                    || panic!("test crash: consent persistence"),
-                );
+            let rp_id = if signed { SIGNED_RP_ID } else { PRESENCE_RP_ID };
+            let (counter_path, counter_bytes) =
+                record_policy_sign_count(&fixture, &presence, rp_id);
+            match boundary {
+                CrashBoundary::DirectRow => {
+                    writer.set_fail_after_entry_before_sidecar(true);
+                }
+                CrashBoundary::DirectAnchor | CrashBoundary::Queue => {
+                    crate::approval::attest::consent_test_seam::on_written(
+                        &fixture.store_path(),
+                        || panic!("test crash: consent persistence"),
+                    );
+                }
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::approval::attest::attest_and_persist_with_row(
@@ -3113,25 +3196,29 @@ fn consent_crash_boundaries_keep_approval_state_consistent() {
                     &ATTESTATION_KEY,
                     &fixture.binding(),
                     Surface::Cli,
-                    if boundary == "queue" {
-                        ConsentAudit::Outbox(&outbox)
-                    } else {
-                        ConsentAudit::Writer(&mut writer)
+                    match boundary {
+                        CrashBoundary::Queue => ConsentAudit::Outbox(&outbox),
+                        CrashBoundary::DirectRow | CrashBoundary::DirectAnchor => {
+                            ConsentAudit::Writer(&mut writer)
+                        }
                     },
-                    ConsentAuthorization::Mainnet {
+                    ConsentAuthorization::Presence {
                         presence,
                         policy: &policy,
                     },
                     |_, _| panic!("no grant"),
                 )
             }));
-            if boundary == "direct-row" {
-                assert!(result.unwrap().is_err());
-            } else {
-                assert!(
-                    result.is_err(),
-                    "consent stops before persistence: {boundary}"
-                );
+            match boundary {
+                CrashBoundary::DirectRow => {
+                    assert!(result.unwrap().is_err());
+                }
+                CrashBoundary::DirectAnchor | CrashBoundary::Queue => {
+                    assert!(
+                        result.is_err(),
+                        "consent stops before persistence: {boundary:?}"
+                    );
+                }
             }
             assert_eq!(
                 std::fs::read(fixture.store_path()).unwrap(),
@@ -3162,7 +3249,7 @@ fn consent_crash_boundaries_keep_approval_state_consistent() {
             .unwrap();
             assert_eq!(consent_rows(&fixture.audit_path()).len(), 1);
             assert_eq!(writer.drain_outbox().unwrap(), 0);
-            let consent = || ConsentAuthorization::Mainnet {
+            let consent = || ConsentAuthorization::Presence {
                 presence: presence_for_site(&fixture, &entry, &policy),
                 policy: &policy,
             };
@@ -3198,27 +3285,18 @@ fn consent_crash_boundaries_keep_approval_state_consistent() {
     }
 }
 
-/// A standard approver on a mainnet binding refuses for every attestable
-/// kind and surface before the key is read: no row, nothing persisted.
+/// A standard approver on a mainnet binding refuses payment, claim, trustline,
+/// and clawback opt-in entries across the CLI, local serve, confirmation, and
+/// remote serve surfaces with `approval.presence_required`, writing no audit
+/// row and persisting no consent.
 #[test]
 #[serial]
 fn standard_mainnet_attestation_records_nothing() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
-    let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
-    let uid = process_uid_for_attestation().unwrap();
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let entries = [
         payment(),
-        fixtures::claim_pending(&source, [9; 32], None, 100, 7, uid.clone(), DEFAULT_TTL_MS),
-        fixtures::trustline_pending(
-            &source,
-            "USD",
-            &source,
-            Some(100),
-            100,
-            7,
-            uid,
-            DEFAULT_TTL_MS,
-        ),
+        claim_entry(),
+        trustline_entry(),
         opt_in(MAINNET_CHAIN_ID),
     ];
     for entry in entries {
@@ -3265,16 +3343,20 @@ fn standard_mainnet_attestation_records_nothing() {
 #[test]
 #[serial]
 fn presence_recheck_rejects_changed_entry_lifetime() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    #[derive(Clone, Copy, Debug)]
+    enum LifetimeField {
+        Created,
+        Expires,
+    }
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
-    for field in ["created", "expires"] {
+    for field in [LifetimeField::Created, LifetimeField::Expires] {
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let presence = fixture.presence(&entry, &policy);
         let mut stored = entry.clone();
-        if field == "created" {
-            stored.created_at_unix_ms -= 1;
-        } else {
-            stored.expires_at_unix_ms += 1;
+        match field {
+            LifetimeField::Created => stored.created_at_unix_ms -= 1,
+            LifetimeField::Expires => stored.expires_at_unix_ms += 1,
         }
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(stored, now_ms()).unwrap();
@@ -3286,14 +3368,14 @@ fn presence_recheck_rejects_changed_entry_lifetime() {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
             |_, _| panic!("no grant"),
         )
         .unwrap_err();
-        assert_eq!(error.code(), "approval.presence_changed", "{field}");
+        assert_eq!(error.code(), "approval.presence_changed", "{field:?}");
         assert!(
             store
                 .get(&entry.approval_nonce)
@@ -3301,57 +3383,94 @@ fn presence_recheck_rejects_changed_entry_lifetime() {
                 .attestation_blob_b64
                 .is_none()
         );
-        assert!(consent_rows(&fixture.audit_path()).is_empty(), "{field}");
+        assert!(consent_rows(&fixture.audit_path()).is_empty(), "{field:?}");
     }
 }
 
-/// The mainnet attester refuses the remote surface, another chain, another
-/// entry, and a presence verified under a policy other than the current one.
+fn attest_presence_with_writer(
+    fixture: &ProtectedConsentFixture,
+    entry: &PendingApproval,
+    presence: VerifiedPresence,
+    policy: &VerifiedPolicy,
+    binding: &AttestationBinding<'_>,
+    surface: Surface,
+    insert_if_absent: bool,
+) -> Result<Option<String>, WalletError> {
+    let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+    if !insert_if_absent || store.get(&entry.approval_nonce).is_none() {
+        store.insert(entry.clone(), now_ms()).unwrap();
+    }
+    let mut writer = fixture.audit_writer();
+    attest_and_persist(
+        &mut store,
+        entry,
+        &ATTESTATION_KEY,
+        binding,
+        surface,
+        ConsentAudit::Writer(&mut writer),
+        ConsentAuthorization::Presence { presence, policy },
+        |_, _| panic!("no grant"),
+    )
+}
+
+/// A second opt-in request while the owner's consent runs leaves the entry the
+/// consent validated as it was, so the consent completes.
+#[test]
+#[serial]
+fn a_second_opt_in_request_leaves_a_running_consent_valid() {
+    let fixture = ProtectedConsentFixture::new(PROFILE);
+    let policy = fixture.current_policy();
+    let uid = process_uid_for_attestation().unwrap();
+    let request = |now_ms| {
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        let (nonce, _) = store
+            .request_trustline_clawback_opt_in(MAINNET_CHAIN_ID, "USDC", ISSUER, &uid, now_ms)
+            .unwrap();
+        store.get(&nonce).unwrap().clone()
+    };
+    let started = now_ms();
+    let entry = request(started);
+    let pending = fixture.challenge(&entry, &policy);
+    request(started + 1);
+    let assertion = ProtectedConsentFixture::sign(&fixture_authenticator(), &pending);
+    let presence = verify_presence(
+        pending,
+        ProtectedConsentFixture::input(&assertion),
+        now_ms(),
+        Instant::now(),
+    )
+    .unwrap();
+    attest_presence_with_writer(
+        &fixture,
+        &entry,
+        presence,
+        &policy,
+        &fixture.binding(),
+        Surface::Cli,
+        true,
+    )
+    .unwrap();
+    let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+    assert_eq!(store.len(), 1, "the consent found the entry it validated");
+}
+
+/// The mainnet attester refuses another chain, another entry, and a presence
+/// verified under a policy other than the current one.
 #[test]
 #[serial]
 fn mainnet_attester_refuses_mismatched_authorization() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
-    let attempt = |fixture: &MainnetConsentFixture,
-                   entry: &PendingApproval,
-                   presence: VerifiedMainnetPresence,
-                   policy: &VerifiedPolicy,
-                   binding: &AttestationBinding<'_>,
-                   surface: Surface| {
-        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        if store.get(&entry.approval_nonce).is_none() {
-            store.insert(entry.clone(), now_ms()).unwrap();
-        }
-        let mut writer = fixture.audit_writer();
-        attest_and_persist(
-            &mut store,
-            entry,
-            &ATTESTATION_KEY,
-            binding,
-            surface,
-            ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet { presence, policy },
-            |_, _| panic!("no grant"),
-        )
-    };
     let entry = fixture.payment(DEFAULT_TTL_MS);
     let other = fixture.payment(DEFAULT_TTL_MS);
     let cases: [(
         &str,
         &str,
         PendingApproval,
-        VerifiedMainnetPresence,
+        VerifiedPresence,
         AttestationBinding<'_>,
         Surface,
-    ); 3] = [
-        (
-            "remote surface",
-            "approval.mainnet_remote_unsupported",
-            entry.clone(),
-            fixture.presence(&entry, &policy),
-            fixture.binding(),
-            Surface::ServeRemote,
-        ),
+    ); 2] = [
         (
             "testnet binding",
             "approval.binding_mismatch",
@@ -3371,8 +3490,8 @@ fn mainnet_attester_refuses_mismatched_authorization() {
     ];
     for (label, expected, target, presence, binding, surface) in cases {
         assert_eq!(
-            code(attempt(
-                &fixture, &target, presence, &policy, &binding, surface
+            code(attest_presence_with_writer(
+                &fixture, &target, presence, &policy, &binding, surface, true
             )),
             expected,
             "{label}"
@@ -3383,13 +3502,14 @@ fn mainnet_attester_refuses_mismatched_authorization() {
     let presence = fixture.presence(&entry, &policy);
     fixture.sign_policy(&[&fixture_authenticator()]);
     assert_eq!(
-        code(attempt(
+        code(attest_presence_with_writer(
             &fixture,
             &entry,
             presence,
             &policy,
             &fixture.binding(),
-            Surface::Cli
+            Surface::Cli,
+            true
         )),
         "approval.presence_policy_unavailable",
         "the policy was signed again since the challenge"
@@ -3403,10 +3523,10 @@ fn mainnet_attester_refuses_mismatched_authorization() {
 #[test]
 #[serial]
 fn presence_expires_on_both_clocks() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let authenticator = fixture_authenticator();
-    let ttl = MAINNET_PRESENCE_CHALLENGE_TTL_MS;
+    let ttl = PRESENCE_CHALLENGE_TTL_MS;
     let past = Instant::now()
         .checked_sub(Duration::from_millis(ttl + 1_000))
         .expect("the monotonic clock reaches back past one challenge life");
@@ -3416,24 +3536,29 @@ fn presence_expires_on_both_clocks() {
     ] {
         let mut entry = fixture.payment(DEFAULT_TTL_MS);
         entry.created_at_unix_ms -= 2 * ttl;
-        let pending = issue_mainnet_presence(
+        let pending = issue_presence(
             &entry,
             &fixture.binding(),
             &policy,
-            &MainnetConsentFixture::origin(),
+            &ProtectedConsentFixture::origin(),
             issued_ms,
             issued,
         )
         .unwrap();
         let assertion = authenticator.assert(
             pending.challenge,
-            &MainnetConsentFixture::origin(),
-            MAINNET_APPROVAL_RP_ID,
+            &ProtectedConsentFixture::origin(),
+            PRESENCE_RP_ID,
             FLAG_UP | FLAG_UV,
             1,
         );
-        let presence =
-            verify_mainnet_presence(pending, input(&assertion), issued_ms, issued).unwrap();
+        let presence = verify_presence(
+            pending,
+            ProtectedConsentFixture::input(&assertion),
+            issued_ms,
+            issued,
+        )
+        .unwrap();
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms()).unwrap();
         let mut writer = fixture.audit_writer();
@@ -3444,7 +3569,7 @@ fn presence_expires_on_both_clocks() {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -3483,65 +3608,47 @@ fn presence_persists_after_audit_outbox_unlocks() {
 }
 
 fn attest_with_held_outbox(expire: bool, draining: bool) {
-    use crate::audit_log::{
-        BindingHistory,
-        outbox::{AuditOutbox, outbox_lock_path},
-        tip_anchor::InMemoryTipAnchorStore,
-        writer::AuditWriter,
-    };
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let mut entry = fixture.payment(DEFAULT_TTL_MS);
-    entry.created_at_unix_ms -= MAINNET_PRESENCE_CHALLENGE_TTL_MS;
-    let anchors = Arc::new(InMemoryTipAnchorStore::new());
-    let mut writer = AuditWriter::open_with_tip_anchor(
-        fixture.audit_path(),
-        Some(zeroize::Zeroizing::new([0x5a; 32])),
-        anchors.clone(),
-        BindingHistory::NotRecorded,
-    )
-    .unwrap();
-    let outbox = AuditOutbox::for_log_keyed(
-        &fixture.audit_path(),
-        anchors,
-        zeroize::Zeroizing::new([0x5a; 32]),
-    );
-    let lock =
-        crate::audit_log::test_helpers::hold_audit_lock(&outbox_lock_path(&fixture.audit_path()))
-            .unwrap();
+    entry.created_at_unix_ms -= PRESENCE_CHALLENGE_TTL_MS;
+    let (_anchors, mut writer, outbox) = anchored_writer_and_outbox(&fixture.audit_path());
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms()).unwrap();
     let before = std::fs::read(fixture.store_path()).unwrap();
     let issued = Instant::now();
     let issued_ms = now_ms();
-    let pending = issue_mainnet_presence(
+    let pending = issue_presence(
         &entry,
         &fixture.binding(),
         &policy,
-        &MainnetConsentFixture::origin(),
+        &ProtectedConsentFixture::origin(),
         issued_ms,
         issued,
     )
     .unwrap();
     let assertion = fixture_authenticator().assert(
         pending.challenge,
-        &MainnetConsentFixture::origin(),
-        MAINNET_APPROVAL_RP_ID,
+        &ProtectedConsentFixture::origin(),
+        PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         1,
     );
-    let presence = verify_mainnet_presence(pending, input(&assertion), issued_ms, issued).unwrap();
+    let presence = verify_presence(
+        pending,
+        ProtectedConsentFixture::input(&assertion),
+        issued_ms,
+        issued,
+    )
+    .unwrap();
     let deadline = presence.deadline;
     let nonce = entry.approval_nonce.clone();
-    crate::audit_log::outbox::test_seam::on_contended(
-        &outbox_lock_path(&fixture.audit_path()),
-        move || {
-            if expire {
-                crate::approval::attest::consent_test_seam::advance_clock(&nonce, deadline);
-            }
-            drop(lock);
-        },
-    );
+    crate::audit_log::outbox::test_seam::change_during_wait(&fixture.audit_path(), move || {
+        if expire {
+            crate::approval::attest::consent_test_seam::advance_clock(&nonce, deadline);
+        }
+    })
+    .unwrap();
     assert!(
         Instant::now() < presence.deadline,
         "proof is alive at entry"
@@ -3557,7 +3664,7 @@ fn attest_with_held_outbox(expire: bool, draining: bool) {
         } else {
             ConsentAudit::Outbox(&outbox)
         },
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -3574,7 +3681,7 @@ fn attest_with_held_outbox(expire: bool, draining: bool) {
         assert!(consent_rows(outbox.path()).is_empty());
     } else {
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(stored.attestation_version, 5);
+        assert_eq!(stored.attestation_version, PROTECTED_ATTESTATION_VERSION);
         assert!(stored.mainnet_presence.is_some());
         assert!(stored.attestation_blob_b64.is_some());
         let row_path = if draining {
@@ -3599,8 +3706,8 @@ fn attest_with_held_outbox(expire: bool, draining: bool) {
 /// the presence facts, and no credential ID, key, client data or signature.
 #[test]
 #[serial]
-fn mainnet_presence_audit_is_correlated_and_redacted() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+fn presence_audit_is_correlated_and_redacted() {
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let entry = fixture.payment(DEFAULT_TTL_MS);
     let policy = fixture.current_policy();
     let (store, surfaced) = fixture.consent(&entry);
@@ -3623,7 +3730,14 @@ fn mainnet_presence_audit_is_correlated_and_redacted() {
         crate::hex::encode(&receipt.digest().unwrap())
     );
     let challenge = receipt
-        .challenge_for(&entry, &fixture.binding(), &policy, None)
+        .challenge_for(
+            &entry,
+            pending_signed_fields(&entry),
+            &fixture.binding(),
+            &policy,
+            PresenceSite::of(policy.protections().unwrap()).unwrap(),
+            None,
+        )
         .unwrap();
     assert_eq!(
         presence["challenge_sha256_hex"],
@@ -3634,8 +3748,11 @@ fn mainnet_presence_audit_is_correlated_and_redacted() {
         crate::hex::encode(&policy.digest())
     );
     assert_eq!(presence["policy_sequence"], 1);
-    assert_eq!(presence["rp_id"], MAINNET_APPROVAL_RP_ID);
-    assert_eq!(presence["webauthn_origin"], MainnetConsentFixture::origin());
+    assert_eq!(presence["rp_id"], PRESENCE_RP_ID);
+    assert_eq!(
+        presence["webauthn_origin"],
+        ProtectedConsentFixture::origin()
+    );
     assert_eq!(presence["user_present"], true);
     assert_eq!(presence["user_verified"], true);
     assert_eq!(presence["sign_count"], 1);
@@ -3664,9 +3781,9 @@ fn mainnet_presence_audit_is_correlated_and_redacted() {
 /// version, approver and receipt do not belong together refuses to load.
 #[test]
 #[serial]
-fn mainnet_presence_store_round_trip_and_partial_record_refusal() {
+fn presence_store_round_trip_and_partial_record_refusal() {
     for signed in [true, false] {
-        let mut fixture = MainnetConsentFixture::new(PROFILE);
+        let mut fixture = ProtectedConsentFixture::new(PROFILE);
         if signed {
             fixture
                 .sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
@@ -3682,7 +3799,7 @@ fn mainnet_presence_store_round_trip_and_partial_record_refusal() {
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut fixture.audit_writer()),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence: presence_for_site(&fixture, &entry, &policy),
                 policy: &policy,
             },
@@ -3693,7 +3810,7 @@ fn mainnet_presence_store_round_trip_and_partial_record_refusal() {
         drop(store);
         let reopened = PendingApprovalStore::open(fixture.store_path()).unwrap();
         let loaded = reopened.get(&entry.approval_nonce).unwrap();
-        assert_eq!(loaded.attestation_version, 5);
+        assert_eq!(loaded.attestation_version, PROTECTED_ATTESTATION_VERSION);
         assert_eq!(loaded.mainnet_presence, original.mainnet_presence);
         assert_eq!(loaded.attestation_blob_b64, original.attestation_blob_b64);
         assert!(matches!(
@@ -3809,15 +3926,15 @@ fn mainnet_presence_store_round_trip_and_partial_record_refusal() {
 }
 
 fn presence_for_site(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     entry: &PendingApproval,
     policy: &VerifiedPolicy,
-) -> VerifiedMainnetPresence {
-    if policy.mainnet().unwrap().approval_origin.is_none() {
+) -> VerifiedPresence {
+    if policy.protections().unwrap().approval_origin.is_none() {
         return fixture.presence(entry, policy);
     }
     let identity = ListenerIdentity::capture(policy).unwrap();
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         entry,
         &fixture.binding(),
         policy,
@@ -3838,7 +3955,7 @@ fn presence_for_site(
 #[test]
 #[serial]
 fn mainnet_opt_in_requires_signed_presence() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let binding = AttestationBinding::new(PROFILE, MAINNET_CHAIN_ID);
 
@@ -3876,7 +3993,7 @@ fn mainnet_opt_in_requires_signed_presence() {
     ));
     assert!(
         !store
-            .verify_mainnet_trustline_clawback_opt_in(
+            .verify_protected_trustline_clawback_opt_in(
                 &ATTESTATION_KEY,
                 &binding,
                 "USDC",
@@ -3886,40 +4003,28 @@ fn mainnet_opt_in_requires_signed_presence() {
             )
             .unwrap()
     );
+    assert!(!store.verified_trustline_clawback_opt_in(
+        &ATTESTATION_KEY,
+        &binding,
+        fixture.profile().protection_requirements(),
+        Some(&policy),
+        "USDC",
+        ISSUER,
+        now_ms()
+    ));
 
     let presence_opt_in = opt_in(MAINNET_CHAIN_ID);
-    let (store, surfaced) = fixture.consent(&presence_opt_in);
-    assert!(surfaced.is_none(), "an opt-in surfaces no attestation");
+    let (store, _) = fixture.consent(&presence_opt_in);
     assert_eq!(
         store
             .get(&presence_opt_in.approval_nonce)
             .unwrap()
             .attestation_version,
-        5
+        PROTECTED_ATTESTATION_VERSION
     );
-    assert!(
-        store
-            .verify_mainnet_trustline_clawback_opt_in(
-                &ATTESTATION_KEY,
-                &binding,
-                "USDC",
-                ISSUER,
-                &policy,
-                now_ms()
-            )
-            .unwrap()
-    );
-    assert!(!store.verify_attested_trustline_clawback_opt_in(
-        &ATTESTATION_KEY,
-        &binding,
-        MAINNET_CHAIN_ID,
-        "USDC",
-        ISSUER,
-        now_ms()
-    ));
     assert!(
         !store
-            .verify_mainnet_trustline_clawback_opt_in(
+            .verify_protected_trustline_clawback_opt_in(
                 &[0x11; 32],
                 &binding,
                 "USDC",
@@ -3932,7 +4037,7 @@ fn mainnet_opt_in_requires_signed_presence() {
     );
     assert!(
         !store
-            .verify_mainnet_trustline_clawback_opt_in(
+            .verify_protected_trustline_clawback_opt_in(
                 &ATTESTATION_KEY,
                 &binding,
                 "EURC",
@@ -3945,7 +4050,7 @@ fn mainnet_opt_in_requires_signed_presence() {
     );
     fixture.sign_policy(&[&fixture_authenticator()]);
     assert_eq!(
-        code(store.verify_mainnet_trustline_clawback_opt_in(
+        code(store.verify_protected_trustline_clawback_opt_in(
             &ATTESTATION_KEY,
             &binding,
             "USDC",
@@ -3955,19 +4060,38 @@ fn mainnet_opt_in_requires_signed_presence() {
         )),
         "approval.presence_policy_unavailable"
     );
+    let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+        assert!(!store.verified_trustline_clawback_opt_in(
+            &ATTESTATION_KEY,
+            &binding,
+            fixture.profile().protection_requirements(),
+            Some(&policy),
+            "USDC",
+            ISSUER,
+            now_ms()
+        ));
+    });
+    let refusals: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("approval.presence_policy_unavailable"))
+        .collect();
+    assert!(
+        matches!(refusals[..], [line] if line.contains("DEBUG")),
+        "{logs}"
+    );
 }
 
 /// The opt-in verifier checks the assertion even when its version 5 HMAC verifies.
 #[test]
 #[serial]
 fn mainnet_opt_in_reverifies_the_assertion() {
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let entry = opt_in(MAINNET_CHAIN_ID);
     let (genuine, _) = fixture.consent(&entry);
     assert!(
         genuine
-            .verify_mainnet_trustline_clawback_opt_in(
+            .verify_protected_trustline_clawback_opt_in(
                 &ATTESTATION_KEY,
                 &fixture.binding(),
                 "USDC",
@@ -3988,7 +4112,7 @@ fn mainnet_opt_in_reverifies_the_assertion() {
     let approver = AttestedApprover::MainnetPasskey {
         credential_id_b64url: receipt.credential_id_b64url(),
     };
-    let subject = mainnet_consent_subject(&entry, &fixture.binding()).unwrap();
+    let subject = presence_consent_subject(&entry, &fixture.binding()).unwrap();
     let blob = compute_attestation_v5(
         &ATTESTATION_KEY,
         &fixture.binding(),
@@ -4011,7 +4135,7 @@ fn mainnet_opt_in_reverifies_the_assertion() {
     let mut altered = PendingApprovalStore::open(fixture.home().join("altered.toml")).unwrap();
     altered.insert(entry.clone(), now_ms()).unwrap();
     altered
-        .record_mainnet_attestation_at(
+        .record_protected_attestation_at(
             &entry.approval_nonce,
             blob,
             approver,
@@ -4022,7 +4146,7 @@ fn mainnet_opt_in_reverifies_the_assertion() {
         .unwrap();
     assert!(
         !altered
-            .verify_mainnet_trustline_clawback_opt_in(
+            .verify_protected_trustline_clawback_opt_in(
                 &ATTESTATION_KEY,
                 &fixture.binding(),
                 "USDC",
@@ -4034,51 +4158,82 @@ fn mainnet_opt_in_reverifies_the_assertion() {
     );
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test-only independent HMAC layout encoder with explicit field parameters"
+)]
+fn independent_presence_attestation_hmac(
+    domain: &[u8],
+    profile: &str,
+    chain: &str,
+    entry: &PendingApproval,
+    kind: &[u8],
+    subject: &[u8; 32],
+    receipt_credential_id: &str,
+    receipt_digest: &[u8; 32],
+) -> [u8; 32] {
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    use sha2::Sha256;
+    let mut message = domain.to_vec();
+    for field in [
+        profile.as_bytes(),
+        chain.as_bytes(),
+        entry.approval_nonce.as_bytes(),
+    ] {
+        lp(&mut message, field);
+    }
+    message.extend(subject);
+    lp(&mut message, entry.process_uid.as_bytes());
+    lp(&mut message, kind);
+    message.extend(entry.created_at_unix_ms.to_be_bytes());
+    message.extend(entry.expires_at_unix_ms.to_be_bytes());
+    message.push(0x02);
+    lp(&mut message, receipt_credential_id.as_bytes());
+    message.extend(receipt_digest);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&ATTESTATION_KEY).unwrap();
+    mac.update(&message);
+    mac.finalize().into_bytes().into()
+}
+
 /// The receipt digest and the version 5 attestation follow their documented
 /// layouts, computed here independently of the production builders: the
 /// version 1 receipt of a payment, and the version 2 receipts of a payment
 /// at a loopback origin with an intent and at the signed origin.
 #[test]
 fn version_5_layout_matches_independent_hmac() {
-    use hmac::{Hmac, KeyInit as _, Mac as _};
     use sha2::{Digest as _, Sha256};
-    let lp = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
-        out.extend(bytes);
-    };
-    let independent_digest =
-        |receipt: &MainnetPresenceReceipt, policy: &VerifiedPolicy, origin: &str| {
-            let mut preimage = b"stellar-agent-mainnet-presence-receipt:v1".to_vec();
-            preimage.extend(receipt.version.to_be_bytes());
-            lp(&mut preimage, receipt.request_id.as_bytes());
-            preimage.extend(URL_SAFE_NO_PAD.decode(&receipt.random_b64url).unwrap());
-            preimage.extend(7_i64.to_be_bytes());
-            preimage.extend(policy.digest());
-            preimage.extend([9; 32]);
-            lp(&mut preimage, origin.as_bytes());
-            if receipt.version == 2 {
-                match &policy.mainnet().unwrap().approval_cert_spki_sha256 {
-                    Some(pin) => {
-                        preimage.push(1);
-                        preimage.extend(pin);
-                        preimage.extend(policy.digest());
-                    }
-                    None => preimage.push(0),
+    let independent_digest = |receipt: &PresenceReceipt, policy: &VerifiedPolicy, origin: &str| {
+        let mut preimage = b"stellar-agent-mainnet-presence-receipt:v1".to_vec();
+        preimage.extend(receipt.version.to_be_bytes());
+        lp(&mut preimage, receipt.request_id.as_bytes());
+        preimage.extend(URL_SAFE_NO_PAD.decode(&receipt.random_b64url).unwrap());
+        preimage.extend(7_i64.to_be_bytes());
+        preimage.extend(policy.digest());
+        preimage.extend([9; 32]);
+        lp(&mut preimage, origin.as_bytes());
+        if receipt.version == 2 {
+            match &policy.protections().unwrap().approval_cert_spki_sha256 {
+                Some(pin) => {
+                    preimage.push(1);
+                    preimage.extend(pin);
+                    preimage.extend(policy.digest());
                 }
+                None => preimage.push(0),
             }
-            preimage.extend(receipt.issued_at_unix_ms.to_be_bytes());
-            preimage.extend(receipt.expires_at_unix_ms.to_be_bytes());
-            preimage.extend(receipt.verified_at_unix_ms.to_be_bytes());
-            for field in [
-                &receipt.assertion.credential_id,
-                &receipt.assertion.authenticator_data,
-                &receipt.assertion.client_data_json,
-                &receipt.assertion.signature_compact,
-            ] {
-                lp(&mut preimage, field);
-            }
-            <[u8; 32]>::from(Sha256::digest(&preimage))
-        };
+        }
+        preimage.extend(receipt.issued_at_unix_ms.to_be_bytes());
+        preimage.extend(receipt.expires_at_unix_ms.to_be_bytes());
+        preimage.extend(receipt.verified_at_unix_ms.to_be_bytes());
+        for field in [
+            &receipt.assertion.credential_id,
+            &receipt.assertion.authenticator_data,
+            &receipt.assertion.client_data_json,
+            &receipt.assertion.signature_compact,
+        ] {
+            lp(&mut preimage, field);
+        }
+        <[u8; 32]>::from(Sha256::digest(&preimage))
+    };
     let policy = policy_with(&[&fixture_authenticator()]);
     let entry = payment();
     let receipt = verified_receipt(&policy, &entry);
@@ -4108,26 +4263,17 @@ fn version_5_layout_matches_independent_hmac() {
         );
     }
 
-    let subject = mainnet_consent_subject(&entry, &binding()).unwrap();
-    let mut mac = Hmac::<Sha256>::new_from_slice(&ATTESTATION_KEY).unwrap();
-    let mut message = b"stellar-agent-approval-attestation:v5".to_vec();
-    for field in [
-        PROFILE.as_bytes(),
-        MAINNET_CHAIN_ID.as_bytes(),
-        entry.approval_nonce.as_bytes(),
-    ] {
-        lp(&mut message, field);
-    }
-    message.extend(subject);
-    lp(&mut message, entry.process_uid.as_bytes());
-    lp(&mut message, b"PaymentSimulated");
-    message.extend(entry.created_at_unix_ms.to_be_bytes());
-    message.extend(entry.expires_at_unix_ms.to_be_bytes());
-    message.push(0x02);
-    lp(&mut message, receipt.credential_id_b64url().as_bytes());
-    message.extend(digest);
-    mac.update(&message);
-    let expected: [u8; 32] = mac.finalize().into_bytes().into();
+    let subject = presence_consent_subject(&entry, &binding()).unwrap();
+    let expected = independent_presence_attestation_hmac(
+        b"stellar-agent-approval-attestation:v5",
+        PROFILE,
+        MAINNET_CHAIN_ID,
+        &entry,
+        b"PaymentSimulated",
+        &subject,
+        &receipt.credential_id_b64url(),
+        &digest,
+    );
     assert_eq!(
         compute_attestation_v5(
             &ATTESTATION_KEY,
@@ -4150,38 +4296,23 @@ fn version_5_layout_matches_independent_hmac() {
 #[test]
 #[serial]
 fn version_6_layout_matches_independent_hmac() {
-    use hmac::{Hmac, KeyInit as _, Mac as _};
-    use sha2::Sha256;
-    let lp = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
-        out.extend(bytes);
-    };
-    let fixture = MainnetConsentFixture::new("versionsix");
+    let fixture = ProtectedConsentFixture::new("versionsix");
     let (entry, intent) = fixture.intent_payment(3_600_000);
     let (store, surfaced) = fixture.intent_consent(&entry, &intent);
     let blob = URL_SAFE_NO_PAD.decode(surfaced.unwrap()).unwrap();
     let record = store.get(&entry.approval_nonce).unwrap();
     assert_eq!(record.attestation_version, 6);
     let receipt = record.mainnet_presence.as_ref().unwrap();
-    let mut message = b"stellar-agent-approval-attestation:v6".to_vec();
-    for field in [
-        fixture.name().as_bytes(),
-        MAINNET_CHAIN_ID.as_bytes(),
-        record.approval_nonce.as_bytes(),
-    ] {
-        lp(&mut message, field);
-    }
-    message.extend(intent.digest().as_bytes());
-    lp(&mut message, record.process_uid.as_bytes());
-    lp(&mut message, b"PaymentSimulated");
-    message.extend(record.created_at_unix_ms.to_be_bytes());
-    message.extend(record.expires_at_unix_ms.to_be_bytes());
-    message.push(0x02);
-    lp(&mut message, receipt.credential_id_b64url().as_bytes());
-    message.extend(receipt.digest().unwrap());
-    let mut mac = Hmac::<Sha256>::new_from_slice(&ATTESTATION_KEY).unwrap();
-    mac.update(&message);
-    let expected: [u8; 32] = mac.finalize().into_bytes().into();
+    let expected = independent_presence_attestation_hmac(
+        b"stellar-agent-approval-attestation:v6",
+        fixture.name(),
+        MAINNET_CHAIN_ID,
+        record,
+        b"PaymentSimulated",
+        intent.digest().as_bytes(),
+        &receipt.credential_id_b64url(),
+        &receipt.digest().unwrap(),
+    );
     assert_eq!(blob, expected, "the production blob");
     assert_eq!(
         crate::approval::attestation::compute_attestation_v6(
@@ -4259,22 +4390,25 @@ fn claim_entry() -> PendingApproval {
     )
 }
 
+/// A USD trustline for source/issuer `[1; 32]` with limit 100.
+fn trustline_entry() -> PendingApproval {
+    let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+    fixtures::trustline_pending(
+        &source,
+        "USD",
+        &source,
+        Some(100),
+        100,
+        7,
+        process_uid_for_attestation().unwrap(),
+        DEFAULT_TTL_MS,
+    )
+}
+
 /// The legacy challenge of `entry` under `policy` from the fixed facts of
 /// the frozen vectors.
 fn legacy_challenge(entry: &PendingApproval, policy: &VerifiedPolicy) -> [u8; 32] {
-    Facts {
-        random: [1; 32],
-        request_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-        entry: entry.clone(),
-        profile: PROFILE.to_owned(),
-        chain: MAINNET_CHAIN_ID.to_owned(),
-        subject: mainnet_consent_subject(entry, &binding()).unwrap(),
-        policy: policy.clone(),
-        origin: ORIGIN.to_owned(),
-        issued: 5_000,
-        expires: 65_000,
-    }
-    .challenge()
+    Facts::fixed(entry.clone(), policy.clone(), ORIGIN).challenge()
 }
 
 /// The legacy challenge and consent view layouts keep their bytes for an
@@ -4303,7 +4437,7 @@ fn legacy_challenge_vectors_hold() {
             "{label} challenge"
         );
         assert_eq!(
-            crate::hex::encode(&mainnet_consent_view_digest(&entry, &binding(), &policy).unwrap()),
+            crate::hex::encode(&presence_consent_view_digest(&entry, &binding(), &policy).unwrap()),
             view,
             "{label} consent view"
         );
@@ -4326,14 +4460,9 @@ fn legacy_challenge_vectors_hold() {
 #[test]
 fn localhost_receipt_version_1_bytes_unchanged() {
     let policy = policy_with(&[&fixture_authenticator()]);
-    let assertion = fixture_authenticator().assert(
-        [7; 32],
-        ORIGIN,
-        MAINNET_APPROVAL_RP_ID,
-        FLAG_UP | FLAG_UV,
-        1,
-    );
-    let receipt: MainnetPresenceReceipt = serde_json::from_value(serde_json::json!({
+    let assertion =
+        fixture_authenticator().assert([7; 32], ORIGIN, PRESENCE_RP_ID, FLAG_UP | FLAG_UV, 1);
+    let receipt: PresenceReceipt = serde_json::from_value(serde_json::json!({
         "version": 1,
         "request_id": "00000000-0000-4000-8000-000000000001",
         "random_b64url": URL_SAFE_NO_PAD.encode([1; 32]),
@@ -4372,7 +4501,7 @@ fn localhost_receipt_version_1_bytes_unchanged() {
 // ── Intent layout and signed origin ─────────────────────────────────────────
 
 use crate::approval::fixtures::intent::fixture as intent_fixture;
-use crate::approval::mainnet_fixtures::{SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID};
+use crate::approval::protected_fixtures::{SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID};
 
 /// The signed approval origin `text`, parsed as the policy loader parses it.
 fn approval_origin(text: &str) -> ApprovalOrigin {
@@ -4391,31 +4520,13 @@ fn signed_policy_at(
     pin: [u8; 32],
     credentials: &[&TestAuthenticator],
 ) -> VerifiedPolicy {
-    VerifiedPolicy::from_verified(
+    policy_with_body(
         sequence,
         signed_canonical(sequence, origin, &pin).as_bytes(),
         [9; 32],
-        engine(),
-        Some(MainnetBody {
-            profile: PROFILE.to_owned(),
-            endpoint_host: "rpc.example.invalid".to_owned(),
-            oracle_host: "oracle.example.invalid".to_owned(),
-            installation_nonce_sha256: [3; 32],
-            classic_max_fee_per_op_stroops: 500,
-            authorization_ttl_seconds: Some(60),
-            cross_check_thresholds: None,
-            approval_credentials: credentials.iter().map(|a| credential_of(a)).collect(),
-            approval_origin: Some(approval_origin(origin)),
-            approval_cert_spki_sha256: Some(pin),
-        }),
-        None,
-        Some(
-            crate::profile::protections::ProtectionRequirements::derive(
-                crate::profile::caip2::Caip2::Mainnet,
-                None,
-            )
-            .unwrap(),
-        ),
+        credentials,
+        Some(approval_origin(origin)),
+        Some(pin),
     )
 }
 
@@ -4451,8 +4562,8 @@ fn issue_on(
     policy: &VerifiedPolicy,
     listener: PresenceListener<'_>,
     intent: Option<&ClassicIntent>,
-) -> Result<PendingMainnetPresence, WalletError> {
-    issue_mainnet_intent_presence(
+) -> Result<PendingPresence, WalletError> {
+    issue_intent_presence(
         entry,
         &binding(),
         policy,
@@ -4464,9 +4575,14 @@ fn issue_on(
 }
 
 /// `pending` signed at its own RP ID and origin, then verified now.
-fn verify_issued(pending: PendingMainnetPresence) -> Result<VerifiedMainnetPresence, WalletError> {
-    let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    verify_mainnet_presence(pending, input(&assertion), now_ms(), Instant::now())
+fn verify_issued(pending: PendingPresence) -> Result<VerifiedPresence, WalletError> {
+    let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+    verify_presence(
+        pending,
+        ProtectedConsentFixture::input(&assertion),
+        now_ms(),
+        Instant::now(),
+    )
 }
 
 /// The receipt of a verified ceremony for `entry` under `policy` on
@@ -4476,7 +4592,7 @@ fn receipt_on(
     policy: &VerifiedPolicy,
     listener: PresenceListener<'_>,
     intent: Option<&ClassicIntent>,
-) -> MainnetPresenceReceipt {
+) -> PresenceReceipt {
     verify_issued(issue_on(entry, policy, listener, intent).unwrap())
         .unwrap()
         .into_parts()
@@ -4484,7 +4600,7 @@ fn receipt_on(
 }
 
 /// The receipt of a signed-origin ceremony for `entry` without an intent.
-fn signed_receipt(entry: &PendingApproval, policy: &VerifiedPolicy) -> MainnetPresenceReceipt {
+fn signed_receipt(entry: &PendingApproval, policy: &VerifiedPolicy) -> PresenceReceipt {
     let identity = ListenerIdentity::capture(policy).unwrap();
     receipt_on(
         entry,
@@ -4509,25 +4625,13 @@ struct IntentFacts {
 
 impl IntentFacts {
     fn challenge(&self) -> [u8; 32] {
-        let facts = &self.facts;
-        let binding = AttestationBinding::new(&facts.profile, &facts.chain);
-        mainnet_presence_challenge(&ChallengeFacts {
-            random: &facts.random,
-            request_id: &facts.request_id,
-            entry: &facts.entry,
-            binding: &binding,
-            subject: &facts.subject,
-            policy: &facts.policy,
-            rp_id: &self.rp_id,
-            expected_origin: &facts.origin,
-            layout: ChallengeLayout::Intent {
+        self.facts.challenge_with(
+            &self.rp_id,
+            ChallengeLayout::Intent {
                 intent: self.intent.as_ref(),
                 pin: self.pin.as_ref(),
             },
-            issued_at_unix_ms: facts.issued,
-            expires_at_unix_ms: facts.expires,
-        })
-        .unwrap()
+        )
     }
 }
 
@@ -4536,18 +4640,7 @@ fn intent_facts() -> IntentFacts {
     let policy = signed_policy();
     let entry = frozen(opt_in(MAINNET_CHAIN_ID));
     IntentFacts {
-        facts: Facts {
-            random: [1; 32],
-            request_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-            subject: mainnet_consent_subject(&entry, &binding()).unwrap(),
-            entry,
-            profile: PROFILE.to_owned(),
-            chain: MAINNET_CHAIN_ID.to_owned(),
-            policy,
-            origin: SIGNED_ORIGIN.to_owned(),
-            issued: 5_000,
-            expires: 65_000,
-        },
+        facts: Facts::fixed(entry, policy, SIGNED_ORIGIN),
         rp_id: SIGNED_RP_ID.to_owned(),
         intent: Some(*intent_a().digest().as_bytes()),
         pin: Some(SIGNED_CERT_SPKI_SHA256),
@@ -4571,107 +4664,106 @@ fn tag(out: &mut Vec<u8>, value: Option<&[u8; 32]>) {
     }
 }
 
-/// The intent challenge is SHA-256 over the documented layout, typed out
-/// here with its domain literal, with the intent and pin tags present and
-/// absent.
-#[test]
-fn intent_challenge_matches_independent_preimage() {
-    use sha2::{Digest as _, Sha256};
-    let base = intent_facts();
-    let mut bare = base.clone();
-    bare.intent = None;
-    bare.pin = None;
-    for facts in [base, bare] {
-        let f = &facts.facts;
-        let mut preimage = b"stellar-agent-wallet/intent-challenge/v1".to_vec();
-        preimage.extend(f.random);
-        lp(&mut preimage, f.request_id.as_bytes());
-        lp(&mut preimage, f.entry.approval_nonce.as_bytes());
-        lp(&mut preimage, f.profile.as_bytes());
-        lp(&mut preimage, f.chain.as_bytes());
-        lp(&mut preimage, b"TrustlineClawbackOptIn");
-        preimage.extend(f.subject);
-        lp(&mut preimage, f.entry.process_uid.as_bytes());
-        preimage.extend(1_000_u64.to_be_bytes());
-        preimage.extend(2_000_000_u64.to_be_bytes());
-        preimage.extend(7_i64.to_be_bytes());
-        preimage.extend(f.policy.digest());
-        preimage.extend([9; 32]);
-        tag(&mut preimage, facts.intent.as_ref());
-        lp(&mut preimage, b"approve.example.invalid");
-        lp(&mut preimage, b"https://approve.example.invalid:8443");
-        tag(&mut preimage, facts.pin.as_ref());
-        preimage.extend(5_000_u64.to_be_bytes());
-        preimage.extend(65_000_u64.to_be_bytes());
-        let independent: [u8; 32] = Sha256::digest(&preimage).into();
-        assert_eq!(facts.challenge(), independent);
-        assert_ne!(
-            facts.facts.challenge(),
-            independent,
-            "the legacy layout differs"
-        );
-    }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test-only independent consent-fields encoder with explicit expected bytes"
+)]
+fn append_consent_fields(
+    out: &mut Vec<u8>,
+    nonce: &[u8],
+    profile: &[u8],
+    chain: &[u8],
+    kind: &[u8],
+    subject: &[u8; 32],
+    uid: &[u8],
+    created: u64,
+    expires: u64,
+    policy_sequence: i64,
+    policy_digest: [u8; 32],
+    policy_owner: [u8; 32],
+) {
+    lp(out, nonce);
+    lp(out, profile);
+    lp(out, chain);
+    lp(out, kind);
+    out.extend(subject);
+    lp(out, uid);
+    out.extend(created.to_be_bytes());
+    out.extend(expires.to_be_bytes());
+    out.extend(policy_sequence.to_be_bytes());
+    out.extend(policy_digest);
+    out.extend(policy_owner);
 }
 
-/// Fixed testnet fields use the same domains and length prefixes as mainnet.
-/// This checks hash preimages directly; it does not construct consent authority.
+/// Legacy and intent challenges match SHA-256 over their documented layouts
+/// across mainnet and testnet, with intent and pin tags present and absent.
 #[test]
-fn testnet_challenges_match_independent_preimages() {
+fn challenges_match_independent_preimages() {
     use sha2::{Digest as _, Sha256};
-    let mut facts = intent_facts();
-    facts.facts.chain = "stellar:testnet".to_owned();
-    facts.facts.entry = frozen(opt_in("stellar:testnet"));
-    facts.facts.subject = mainnet_consent_subject(
-        &facts.facts.entry,
-        &AttestationBinding::new(PROFILE, "stellar:testnet"),
-    )
-    .unwrap();
-    for canonical in [false, true] {
-        let f = &facts.facts;
-        let mut preimage = if canonical {
-            b"stellar-agent-wallet/intent-challenge/v1".to_vec()
-        } else {
-            b"stellar-agent-mainnet-presence:v1".to_vec()
-        };
-        preimage.extend([1; 32]);
-        lp(&mut preimage, b"00000000-0000-4000-8000-000000000001");
-        lp(&mut preimage, f.entry.approval_nonce.as_bytes());
-        lp(&mut preimage, PROFILE.as_bytes());
-        lp(&mut preimage, b"stellar:testnet");
-        lp(&mut preimage, b"TrustlineClawbackOptIn");
-        preimage.extend(f.subject);
-        lp(&mut preimage, f.entry.process_uid.as_bytes());
-        preimage.extend(1_000_u64.to_be_bytes());
-        preimage.extend(2_000_000_u64.to_be_bytes());
-        preimage.extend(7_i64.to_be_bytes());
-        preimage.extend(f.policy.digest());
-        preimage.extend([9; 32]);
-        if canonical {
-            tag(&mut preimage, facts.intent.as_ref());
+    for chain in [MAINNET_CHAIN_ID, "stellar:testnet"] {
+        let mut base = intent_facts();
+        base.facts.chain = chain.to_owned();
+        base.facts.entry = frozen(opt_in(chain));
+        base.facts.subject =
+            presence_consent_subject(&base.facts.entry, &AttestationBinding::new(PROFILE, chain))
+                .unwrap();
+        let mut bare = base.clone();
+        bare.intent = None;
+        bare.pin = None;
+        for facts in [base, bare] {
+            for canonical in [false, true] {
+                let f = &facts.facts;
+                let mut preimage = if canonical {
+                    b"stellar-agent-wallet/intent-challenge/v1".to_vec()
+                } else {
+                    b"stellar-agent-mainnet-presence:v1".to_vec()
+                };
+                preimage.extend([1; 32]);
+                lp(&mut preimage, b"00000000-0000-4000-8000-000000000001");
+                append_consent_fields(
+                    &mut preimage,
+                    b"bm9uY2U",
+                    PROFILE.as_bytes(),
+                    chain.as_bytes(),
+                    b"TrustlineClawbackOptIn",
+                    &f.subject,
+                    b"1000",
+                    1_000,
+                    2_000_000,
+                    7,
+                    f.policy.digest(),
+                    [9; 32],
+                );
+                if canonical {
+                    tag(&mut preimage, facts.intent.as_ref());
+                }
+                lp(
+                    &mut preimage,
+                    if canonical {
+                        b"approve.example.invalid"
+                    } else {
+                        b"localhost"
+                    },
+                );
+                lp(&mut preimage, b"https://approve.example.invalid:8443");
+                if canonical {
+                    tag(&mut preimage, facts.pin.as_ref());
+                }
+                preimage.extend(5_000_u64.to_be_bytes());
+                preimage.extend(65_000_u64.to_be_bytes());
+                let independent: [u8; 32] = Sha256::digest(&preimage).into();
+                if canonical {
+                    assert_eq!(facts.challenge(), independent, "{chain} intent");
+                    assert_ne!(
+                        f.challenge(),
+                        independent,
+                        "{chain}: the legacy layout differs"
+                    );
+                } else {
+                    assert_eq!(f.challenge(), independent, "{chain} legacy");
+                }
+            }
         }
-        lp(
-            &mut preimage,
-            if canonical {
-                b"approve.example.invalid"
-            } else {
-                b"localhost"
-            },
-        );
-        lp(&mut preimage, b"https://approve.example.invalid:8443");
-        if canonical {
-            tag(&mut preimage, facts.pin.as_ref());
-        }
-        preimage.extend(5_000_u64.to_be_bytes());
-        preimage.extend(65_000_u64.to_be_bytes());
-        let independent: [u8; 32] = Sha256::digest(&preimage).into();
-        assert_eq!(
-            if canonical {
-                facts.challenge()
-            } else {
-                f.challenge()
-            },
-            independent
-        );
     }
 }
 
@@ -4686,7 +4778,7 @@ fn intent_challenge_binds_every_consent_field() {
             canonical.as_bytes(),
             owner,
             engine(),
-            signed_policy().mainnet().cloned(),
+            signed_policy().protections().cloned(),
             None,
             signed_policy().checked_requirements(),
         )
@@ -4696,32 +4788,13 @@ fn intent_challenge_binds_every_consent_field() {
         signed(7, &canonical, [9; 32]).digest(),
         signed_policy().digest()
     );
+    let reference = base.challenge();
+    for (label, vary) in common_fact_edits() {
+        let mut varied = base.clone();
+        vary(&mut varied.facts);
+        assert_ne!(varied.challenge(), reference, "{label}");
+    }
     let variants: Vec<FactChange> = vec![
-        ("random", Box::new(|f| f.facts.random[0] ^= 1)),
-        ("request id", Box::new(|f| f.facts.request_id.push('0'))),
-        (
-            "nonce",
-            Box::new(|f| f.facts.entry.approval_nonce.push('A')),
-        ),
-        ("profile", Box::new(|f| f.facts.profile.push('x'))),
-        (
-            "chain",
-            Box::new(|f| "stellar:testnet".clone_into(&mut f.facts.chain)),
-        ),
-        ("kind", Box::new(|f| f.facts.entry.kind = payment().kind)),
-        ("subject", Box::new(|f| f.facts.subject[0] ^= 1)),
-        (
-            "process uid",
-            Box::new(|f| f.facts.entry.process_uid.push('1')),
-        ),
-        (
-            "created",
-            Box::new(|f| f.facts.entry.created_at_unix_ms += 1),
-        ),
-        (
-            "expires",
-            Box::new(|f| f.facts.entry.expires_at_unix_ms += 1),
-        ),
         (
             "policy sequence",
             Box::new(move |f| f.facts.policy = signed(8, &canonical, [9; 32])),
@@ -4740,8 +4813,6 @@ fn intent_challenge_binds_every_consent_field() {
                 );
             }),
         ),
-        ("issued", Box::new(|f| f.facts.issued += 1)),
-        ("challenge expiry", Box::new(|f| f.facts.expires += 1)),
         (
             "intent digest",
             Box::new(|f| f.intent = Some(*intent_b().digest().as_bytes())),
@@ -4758,7 +4829,6 @@ fn intent_challenge_binds_every_consent_field() {
         ("pin", Box::new(|f| f.pin = Some([0xac; 32]))),
         ("pin absent", Box::new(|f| f.pin = None)),
     ];
-    let reference = base.challenge();
     for (label, vary) in variants {
         let mut varied = base.clone();
         vary(&mut varied);
@@ -4775,7 +4845,7 @@ fn consent_view_digest_binds_the_intent() {
     let signed = signed_policy();
     let entry = frozen(opt_in(MAINNET_CHAIN_ID));
     let view = |policy: &VerifiedPolicy, intent: Option<&ClassicIntent>| {
-        mainnet_intent_consent_view_digest(&entry, &binding(), policy, intent).unwrap()
+        presence_intent_consent_view_digest(&entry, &binding(), policy, intent).unwrap()
     };
     assert_eq!(
         crate::hex::encode(&view(&local, None)),
@@ -4784,23 +4854,26 @@ fn consent_view_digest_binds_the_intent() {
     );
     assert_eq!(
         view(&local, None),
-        mainnet_consent_view_digest(&entry, &binding(), &local).unwrap()
+        presence_consent_view_digest(&entry, &binding(), &local).unwrap()
     );
 
-    let subject = mainnet_consent_subject(&entry, &binding()).unwrap();
+    let subject = presence_consent_subject(&entry, &binding()).unwrap();
     let independent = |policy: &VerifiedPolicy, intent: Option<&ClassicIntent>| {
         let mut preimage = b"stellar-agent-wallet/intent-consent-view/v1".to_vec();
-        lp(&mut preimage, b"bm9uY2U");
-        lp(&mut preimage, PROFILE.as_bytes());
-        lp(&mut preimage, MAINNET_CHAIN_ID.as_bytes());
-        lp(&mut preimage, b"TrustlineClawbackOptIn");
-        preimage.extend(subject);
-        lp(&mut preimage, b"1000");
-        preimage.extend(1_000_u64.to_be_bytes());
-        preimage.extend(2_000_000_u64.to_be_bytes());
-        preimage.extend(7_i64.to_be_bytes());
-        preimage.extend(policy.digest());
-        preimage.extend([9; 32]);
+        append_consent_fields(
+            &mut preimage,
+            b"bm9uY2U",
+            PROFILE.as_bytes(),
+            MAINNET_CHAIN_ID.as_bytes(),
+            b"TrustlineClawbackOptIn",
+            &subject,
+            b"1000",
+            1_000,
+            2_000_000,
+            7,
+            policy.digest(),
+            [9; 32],
+        );
         tag(
             &mut preimage,
             intent.map(|intent| *intent.digest().as_bytes()).as_ref(),
@@ -4835,32 +4908,7 @@ fn consent_view_digest_binds_the_intent() {
 /// origin and pin, whose canonical bytes and owner are those of
 /// [`policy_with`], so a receipt under that policy names it.
 fn policy_with_site(origin: Option<ApprovalOrigin>, pin: Option<[u8; 32]>) -> VerifiedPolicy {
-    VerifiedPolicy::from_verified(
-        7,
-        b"",
-        [9; 32],
-        engine(),
-        Some(MainnetBody {
-            profile: PROFILE.to_owned(),
-            endpoint_host: "rpc.example.invalid".to_owned(),
-            oracle_host: "oracle.example.invalid".to_owned(),
-            installation_nonce_sha256: [3; 32],
-            classic_max_fee_per_op_stroops: 500,
-            authorization_ttl_seconds: Some(60),
-            cross_check_thresholds: None,
-            approval_credentials: vec![credential_of(&fixture_authenticator())],
-            approval_origin: origin,
-            approval_cert_spki_sha256: pin,
-        }),
-        None,
-        Some(
-            crate::profile::protections::ProtectionRequirements::derive(
-                crate::profile::caip2::Caip2::Mainnet,
-                None,
-            )
-            .unwrap(),
-        ),
-    )
+    policy_with_body(7, b"", [9; 32], &[&fixture_authenticator()], origin, pin)
 }
 
 /// An origin without a pin, or a pin without an origin, is never served as
@@ -4976,7 +5024,7 @@ fn receipt_binding(
     entry: &PendingApproval,
     policy: &VerifiedPolicy,
     intent: &ClassicIntent,
-) -> MainnetPresenceReceipt {
+) -> PresenceReceipt {
     let mut pending = issue_on(
         entry,
         policy,
@@ -4985,12 +5033,12 @@ fn receipt_binding(
     )
     .unwrap();
     let digest = *intent.digest().as_bytes();
-    pending.challenge = mainnet_presence_challenge(&ChallengeFacts {
+    pending.challenge = protected_presence_challenge(&ChallengeFacts {
         random: &pending.random,
         request_id: &pending.request_id,
-        entry,
+        entry: pending_signed_fields(entry),
         binding: &binding(),
-        subject: &mainnet_consent_subject(entry, &binding()).unwrap(),
+        subject: &presence_consent_subject(entry, &binding()).unwrap(),
         policy,
         rp_id: &pending.rp_id,
         expected_origin: &pending.expected_origin,
@@ -5012,7 +5060,7 @@ fn receipt_binding(
 fn verification_refuses_an_intent_for_another_chain_or_kind() {
     let local = policy_with(&[&fixture_authenticator()]);
     let entry = payment();
-    let verify = |receipt: &MainnetPresenceReceipt, intent: &ClassicIntent| {
+    let verify = |receipt: &PresenceReceipt, intent: &ClassicIntent| {
         verify_receipt_for_intent(&entry, receipt, &binding(), &local, Some(intent), now_ms())
     };
     let own = receipt_binding(&entry, &local, &intent_a());
@@ -5028,9 +5076,9 @@ fn verification_refuses_an_intent_for_another_chain_or_kind() {
 }
 
 /// A receipt for intent A verifies only through the intent-aware path with
-/// intent A: intent B and the legacy path recompute another challenge. The
-/// attester verifies through the legacy path, so it records nothing for a
-/// presence that bound an intent.
+/// intent A: intent B and the legacy path recompute another challenge. An
+/// envelope-text entry verifies through the legacy path, so the attester
+/// records nothing for a presence that bound an intent.
 #[test]
 #[serial]
 fn a_receipt_for_one_intent_refuses_another() {
@@ -5042,7 +5090,7 @@ fn a_receipt_for_one_intent_refuses_another() {
             PresenceListener::SignedOrigin,
         );
         let receipt = receipt_on(&entry, &policy, listener, Some(&intent_a()));
-        assert_eq!(receipt.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+        assert_eq!(receipt.version(), PRESENCE_RECEIPT_VERSION_2);
         let verify = |intent: Option<&ClassicIntent>| {
             verify_receipt_for_intent(&entry, &receipt, &binding(), &policy, intent, now_ms())
         };
@@ -5061,14 +5109,14 @@ fn a_receipt_for_one_intent_refuses_another() {
         );
     }
 
-    let fixture = MainnetConsentFixture::new(PROFILE);
+    let fixture = ProtectedConsentFixture::new(PROFILE);
     let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         &entry,
         &fixture.binding(),
         &policy,
-        PresenceListener::Loopback(&MainnetConsentFixture::origin()),
+        PresenceListener::Loopback(&ProtectedConsentFixture::origin()),
         Some(&intent_a()),
         now_ms(),
         Instant::now(),
@@ -5085,7 +5133,7 @@ fn a_receipt_for_one_intent_refuses_another() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -5109,11 +5157,16 @@ fn a_receipt_for_one_rp_refuses_another() {
         listener: PresenceListener<'_>,
         origin: &str,
         rp_id: &str,
-    ) -> Result<VerifiedMainnetPresence, WalletError> {
+    ) -> Result<VerifiedPresence, WalletError> {
         let pending = issue_on(&payment(), policy, listener, None).unwrap();
         let assertion =
             fixture_authenticator().assert(pending.challenge, origin, rp_id, FLAG_UP | FLAG_UV, 1);
-        verify_mainnet_presence(pending, input(&assertion), now_ms(), Instant::now())
+        verify_presence(
+            pending,
+            ProtectedConsentFixture::input(&assertion),
+            now_ms(),
+            Instant::now(),
+        )
     }
     let signed = signed_policy();
     let identity = ListenerIdentity::capture(&signed).unwrap();
@@ -5140,10 +5193,17 @@ fn a_receipt_for_one_rp_refuses_another() {
     let receipt = signed_receipt(&entry, &signed);
     assert!(verify_receipt(&entry, &receipt, &binding(), &signed, now_ms()).is_ok());
     let mut relying = receipt.clone();
-    relying.assertion = input(
+    relying.assertion = ProtectedConsentFixture::input(
         &fixture_authenticator().assert(
             receipt
-                .challenge_for(&entry, &binding(), &signed, None)
+                .challenge_for(
+                    &entry,
+                    pending_signed_fields(&entry),
+                    &binding(),
+                    &signed,
+                    PresenceSite::of(signed.protections().unwrap()).unwrap(),
+                    None,
+                )
                 .unwrap(),
             SIGNED_ORIGIN,
             "localhost",
@@ -5179,7 +5239,7 @@ fn a_receipt_for_one_origin_refuses_another() {
         (&local, SIGNED_ORIGIN),
     ] {
         assert_eq!(
-            code(issue_mainnet_presence(
+            code(issue_presence(
                 &entry,
                 &binding(),
                 policy,
@@ -5224,9 +5284,9 @@ fn a_receipt_for_one_origin_refuses_another() {
             1,
         );
         assert_eq!(
-            code(verify_mainnet_presence(
+            code(verify_presence(
                 pending,
-                input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 now_ms(),
                 Instant::now()
             )),
@@ -5276,26 +5336,20 @@ fn signed_origin_issue_takes_rp_and_origin_from_policy() {
     let options = pending.options();
     assert_eq!(options.rp_id, SIGNED_RP_ID);
     assert_eq!(pending.expected_origin(), SIGNED_ORIGIN);
+    let mut expected_facts = Facts::fixed(current.clone(), policy.clone(), SIGNED_ORIGIN);
+    expected_facts.random = pending.random;
+    expected_facts.request_id.clone_from(&pending.request_id);
+    expected_facts.issued = pending.issued_at_unix_ms;
+    expected_facts.expires = pending.expires_at_unix_ms;
     let expected = IntentFacts {
-        facts: Facts {
-            random: pending.random,
-            request_id: pending.request_id.clone(),
-            subject: mainnet_consent_subject(&current, &binding()).unwrap(),
-            entry: current.clone(),
-            profile: PROFILE.to_owned(),
-            chain: MAINNET_CHAIN_ID.to_owned(),
-            policy: policy.clone(),
-            origin: SIGNED_ORIGIN.to_owned(),
-            issued: pending.issued_at_unix_ms,
-            expires: pending.expires_at_unix_ms,
-        },
+        facts: expected_facts,
         rp_id: SIGNED_RP_ID.to_owned(),
         intent: None,
         pin: Some(SIGNED_CERT_SPKI_SHA256),
     };
     assert_eq!(pending.challenge, expected.challenge());
     let receipt = verify_issued(pending).unwrap().into_parts().receipt;
-    assert_eq!(receipt.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+    assert_eq!(receipt.version(), PRESENCE_RECEIPT_VERSION_2);
     assert_eq!(receipt.expected_origin(), SIGNED_ORIGIN);
     assert_eq!(
         receipt.cert_spki_sha256_hex(),
@@ -5347,25 +5401,14 @@ fn signed_origin_issue_takes_rp_and_origin_from_policy() {
 #[test]
 #[serial]
 fn presence_audit_names_the_policy_rp() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
     let local = fixture.payment(DEFAULT_TTL_MS);
     let (store, _) = fixture.consent(&local);
     drop(store);
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let policy = fixture.current_policy();
-    let identity = ListenerIdentity::capture(&policy).unwrap();
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let pending = issue_mainnet_intent_presence(
-        &entry,
-        &fixture.binding(),
-        &policy,
-        PresenceListener::SignedOrigin(&identity),
-        None,
-        now_ms(),
-        Instant::now(),
-    )
-    .unwrap();
-    let presence = verify_issued(pending).unwrap();
+    let presence = presence_for_site(&fixture, &entry, &policy);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms()).unwrap();
     let mut writer = fixture.audit_writer();
@@ -5376,7 +5419,7 @@ fn presence_audit_names_the_policy_rp() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -5389,15 +5432,11 @@ fn presence_audit_names_the_policy_rp() {
         .mainnet_presence
         .clone()
         .unwrap();
-    assert_eq!(receipt.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+    assert_eq!(receipt.version(), PRESENCE_RECEIPT_VERSION_2);
     let rows = consent_rows(&fixture.audit_path());
     assert_eq!(rows.len(), 2);
     for (row, rp_id, origin) in [
-        (
-            &rows[0],
-            MAINNET_APPROVAL_RP_ID,
-            MainnetConsentFixture::origin(),
-        ),
+        (&rows[0], PRESENCE_RP_ID, ProtectedConsentFixture::origin()),
         (&rows[1], SIGNED_RP_ID, SIGNED_ORIGIN.to_owned()),
     ] {
         assert_eq!(row["mainnet_presence"]["rp_id"], rp_id);
@@ -5415,14 +5454,13 @@ fn receipt_versions_verify_under_their_own_layout() {
     let local = policy_with(&[&fixture_authenticator()]);
     let signed = signed_policy();
     let entry = payment();
-    let verify = |receipt: &MainnetPresenceReceipt,
-                  policy: &VerifiedPolicy,
-                  intent: Option<&ClassicIntent>| {
-        verify_receipt_for_intent(&entry, receipt, &binding(), policy, intent, now_ms())
-    };
+    let verify =
+        |receipt: &PresenceReceipt, policy: &VerifiedPolicy, intent: Option<&ClassicIntent>| {
+            verify_receipt_for_intent(&entry, receipt, &binding(), policy, intent, now_ms())
+        };
 
     let legacy = verified_receipt(&local, &entry);
-    assert_eq!(legacy.version(), MAINNET_PRESENCE_RECEIPT_VERSION);
+    assert_eq!(legacy.version(), PRESENCE_RECEIPT_VERSION);
     assert!(verify(&legacy, &local, None).is_ok());
     let intent_bound = receipt_on(
         &entry,
@@ -5430,14 +5468,14 @@ fn receipt_versions_verify_under_their_own_layout() {
         PresenceListener::Loopback(ORIGIN),
         Some(&intent_a()),
     );
-    assert_eq!(intent_bound.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+    assert_eq!(intent_bound.version(), PRESENCE_RECEIPT_VERSION_2);
     assert!(verify(&intent_bound, &local, Some(&intent_a())).is_ok());
     let at_signed = signed_receipt(&entry, &signed);
-    assert_eq!(at_signed.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+    assert_eq!(at_signed.version(), PRESENCE_RECEIPT_VERSION_2);
     assert!(verify(&at_signed, &signed, None).is_ok());
 
     let mut relabeled = legacy.clone();
-    relabeled.version = MAINNET_PRESENCE_RECEIPT_VERSION_2;
+    relabeled.version = PRESENCE_RECEIPT_VERSION_2;
     assert!(relabeled.is_well_formed());
     assert_eq!(
         code(verify(&relabeled, &local, None)),
@@ -5445,7 +5483,7 @@ fn receipt_versions_verify_under_their_own_layout() {
         "version 1 relabeled as 2"
     );
     let mut relabeled = intent_bound.clone();
-    relabeled.version = MAINNET_PRESENCE_RECEIPT_VERSION;
+    relabeled.version = PRESENCE_RECEIPT_VERSION;
     assert!(relabeled.is_well_formed());
     assert_eq!(
         code(verify(&relabeled, &local, Some(&intent_a()))),
@@ -5453,7 +5491,7 @@ fn receipt_versions_verify_under_their_own_layout() {
         "an intent-bound version 2 relabeled as 1"
     );
     let mut relabeled = at_signed.clone();
-    relabeled.version = MAINNET_PRESENCE_RECEIPT_VERSION;
+    relabeled.version = PRESENCE_RECEIPT_VERSION;
     relabeled.cert_spki_sha256 = None;
     relabeled.listener_policy_digest = None;
     ORIGIN.clone_into(&mut relabeled.expected_origin);
@@ -5493,9 +5531,9 @@ fn receipt_versions_verify_under_their_own_layout() {
     }
 
     let mut wire = serde_json::to_value(&legacy).unwrap();
-    assert!(serde_json::from_value::<MainnetPresenceReceipt>(wire.clone()).is_ok());
+    assert!(serde_json::from_value::<PresenceReceipt>(wire.clone()).is_ok());
     wire["version"] = serde_json::json!(3);
-    assert!(serde_json::from_value::<MainnetPresenceReceipt>(wire).is_err());
+    assert!(serde_json::from_value::<PresenceReceipt>(wire).is_err());
 }
 
 /// The receipt origin bound admits `https://`, a 253-byte host and
@@ -5515,10 +5553,10 @@ fn receipt_origin_bound_admits_267_bytes() {
     assert_eq!(longest.len(), 267);
     let mut wire = serde_json::to_value(&receipt).unwrap();
     wire["expected_origin"] = serde_json::json!(longest);
-    let loaded: MainnetPresenceReceipt = serde_json::from_value(wire.clone()).unwrap();
+    let loaded: PresenceReceipt = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(loaded.expected_origin(), longest);
     wire["expected_origin"] = serde_json::json!(format!("https://{host}e:65535"));
-    let error = serde_json::from_value::<MainnetPresenceReceipt>(wire)
+    let error = serde_json::from_value::<PresenceReceipt>(wire)
         .err()
         .unwrap();
     assert!(
@@ -5533,7 +5571,7 @@ fn receipt_origin_bound_admits_267_bytes() {
 #[test]
 fn receipt_version_2_requires_both_identity_fields() {
     let signed = serde_json::to_value(signed_receipt(&payment(), &signed_policy())).unwrap();
-    assert!(serde_json::from_value::<MainnetPresenceReceipt>(signed.clone()).is_ok());
+    assert!(serde_json::from_value::<PresenceReceipt>(signed.clone()).is_ok());
     let local = serde_json::to_value(verified_receipt(
         &policy_with(&[&fixture_authenticator()]),
         &payment(),
@@ -5567,6 +5605,16 @@ fn receipt_version_2_requires_both_identity_fields() {
                 serde_json::json!(pin.as_str().unwrap().to_ascii_uppercase());
             wire
         }),
+        ("short pin", {
+            let mut wire = signed.clone();
+            wire["cert_spki_sha256"] = serde_json::json!("a".repeat(63));
+            wire
+        }),
+        ("non-hex pin", {
+            let mut wire = signed.clone();
+            wire["cert_spki_sha256"] = serde_json::json!("g".repeat(64));
+            wire
+        }),
         ("a loopback origin with both", {
             let mut wire = signed.clone();
             wire["expected_origin"] = serde_json::json!(ORIGIN);
@@ -5586,7 +5634,7 @@ fn receipt_version_2_requires_both_identity_fields() {
     ];
     for (label, wire) in edits {
         assert!(
-            serde_json::from_value::<MainnetPresenceReceipt>(wire).is_err(),
+            serde_json::from_value::<PresenceReceipt>(wire).is_err(),
             "{label}"
         );
     }
@@ -5594,82 +5642,69 @@ fn receipt_version_2_requires_both_identity_fields() {
 
 // ── The remote surface at a signed origin ───────────────────────────────────
 
-/// The remote surface records a mainnet consent only for a receipt of a
+/// The remote surface records a protected consent only for a receipt of a
 /// signed-origin ceremony. Such consent is a version 5 attestation with
 /// the mainnet passkey approver and a `serve-remote` row. A loopback
 /// receipt refuses as unsupported with no row.
 #[test]
 #[serial]
 fn serve_remote_admits_only_signed_origin_receipts() {
-    let mut fixture = MainnetConsentFixture::new(PROFILE);
-    let attempt = |fixture: &MainnetConsentFixture,
-                   entry: &PendingApproval,
-                   presence: VerifiedMainnetPresence,
-                   policy: &VerifiedPolicy| {
-        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        store.insert(entry.clone(), now_ms()).unwrap();
-        let mut writer = fixture.audit_writer();
-        attest_and_persist(
-            &mut store,
-            entry,
-            &ATTESTATION_KEY,
-            &fixture.binding(),
-            Surface::ServeRemote,
-            ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet { presence, policy },
-            |_, _| panic!("no grant"),
-        )
-    };
+    let mut fixture = ProtectedConsentFixture::new(PROFILE);
     let local = fixture.current_policy();
     let loopback_entry = fixture.payment(DEFAULT_TTL_MS);
     let presence = fixture.presence(&loopback_entry, &local);
     assert_eq!(
-        code(attempt(&fixture, &loopback_entry, presence, &local)),
-        "approval.mainnet_remote_unsupported"
+        code(attest_presence_with_writer(
+            &fixture,
+            &loopback_entry,
+            presence,
+            &local,
+            &fixture.binding(),
+            Surface::ServeRemote,
+            false
+        )),
+        "approval.presence_remote_unsupported"
     );
     assert!(consent_rows(&fixture.audit_path()).is_empty());
 
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let policy = fixture.current_policy();
-    let identity = ListenerIdentity::capture(&policy).unwrap();
     let entry = fixture.payment(DEFAULT_TTL_MS);
-    let pending = issue_mainnet_intent_presence(
+    let presence = presence_for_site(&fixture, &entry, &policy);
+    attest_presence_with_writer(
+        &fixture,
         &entry,
-        &fixture.binding(),
+        presence,
         &policy,
-        PresenceListener::SignedOrigin(&identity),
-        None,
-        now_ms(),
-        Instant::now(),
+        &fixture.binding(),
+        Surface::ServeRemote,
+        false,
     )
     .unwrap();
-    let presence = verify_issued(pending).unwrap();
-    let surfaced = attempt(&fixture, &entry, presence, &policy)
-        .unwrap()
-        .unwrap();
 
     let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let stored = store.get(&entry.approval_nonce).unwrap();
     let receipt = stored.mainnet_presence.clone().unwrap();
-    assert_eq!(receipt.version(), MAINNET_PRESENCE_RECEIPT_VERSION_2);
+    assert_eq!(receipt.version(), PRESENCE_RECEIPT_VERSION_2);
     assert_eq!(receipt.expected_origin(), SIGNED_ORIGIN);
     let approver = AttestedApprover::MainnetPasskey {
         credential_id_b64url: receipt.credential_id_b64url(),
     };
     assert_eq!(stored.attested_approver.as_ref(), Some(&approver));
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(stored.attestation_blob_b64.as_ref().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(URL_SAFE_NO_PAD.encode(blob), surfaced);
+    let blob = stored.decoded_attestation_blob().unwrap();
     let lifetime = entry.attested_lifetime();
-    let scope = AttestationScope::pending(5, lifetime, Some(&approver), Some(&receipt)).unwrap();
+    let scope = AttestationScope::pending(
+        PROTECTED_ATTESTATION_VERSION,
+        lifetime,
+        Some(&approver),
+        Some(&receipt),
+    )
+    .unwrap();
     assert!(verify_attestation(
         &ATTESTATION_KEY,
         &fixture.binding(),
         &entry.approval_nonce,
-        &mainnet_consent_subject(&entry, &fixture.binding()).unwrap(),
+        &presence_consent_subject(&entry, &fixture.binding()).unwrap(),
         &entry.process_uid,
         &scope,
         &blob
@@ -5684,50 +5719,48 @@ fn serve_remote_admits_only_signed_origin_receipts() {
     );
 }
 
-/// A policy re-sign with the same pin refuses persistence by its listener digest.
+/// A policy re-sign with the same pin or a changed pin for the same origin
+/// between verification and persistence refuses signed-origin consent as stale
+/// across mainnet and testnet on both remote and local surfaces, writing no
+/// row and leaving the entry unattested.
 #[test]
 #[serial]
 fn signed_origin_persistence_refuses_a_same_pin_resign() {
-    signed_origin_resign_on_chain(crate::profile::caip2::Caip2::Mainnet);
+    for chain in [
+        crate::profile::caip2::Caip2::Mainnet,
+        crate::profile::caip2::Caip2::Testnet,
+    ] {
+        for next_pin in [SIGNED_CERT_SPKI_SHA256, [0xcd; 32]] {
+            signed_origin_policy_change_on_chain(chain, next_pin);
+        }
+    }
 }
 
-fn signed_origin_resign_on_chain(chain: crate::profile::caip2::Caip2) {
-    let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
+fn signed_origin_policy_change_on_chain(chain: crate::profile::caip2::Caip2, next_pin: [u8; 32]) {
+    let mut fixture = ProtectedConsentFixture::on_chain(PROFILE, chain);
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let policy = fixture.current_policy();
-    let identity = ListenerIdentity::capture(&policy).unwrap();
-    let verified = |entry: &PendingApproval| {
-        let pending = issue_mainnet_intent_presence(
-            entry,
-            &fixture.binding(),
-            &policy,
-            PresenceListener::SignedOrigin(&identity),
-            None,
-            now_ms(),
-            Instant::now(),
-        )
-        .unwrap();
-        verify_issued(pending).unwrap()
-    };
-    let cases: Vec<(Surface, PendingApproval, VerifiedMainnetPresence)> =
+    let cases: Vec<(Surface, PendingApproval, VerifiedPresence)> =
         [Surface::ServeRemote, Surface::Cli]
             .into_iter()
             .map(|surface| {
                 let entry = fixture.payment(DEFAULT_TTL_MS);
-                let presence = verified(&entry);
+                let presence = presence_for_site(&fixture, &entry, &policy);
                 (surface, entry, presence)
             })
             .collect();
-    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
+    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &next_pin);
     let current = fixture.current_policy();
-    assert_ne!(current.digest(), policy.digest());
+    if next_pin == SIGNED_CERT_SPKI_SHA256 {
+        assert_ne!(current.digest(), policy.digest());
+        assert_eq!(
+            current.protections().unwrap().approval_cert_spki_sha256,
+            policy.protections().unwrap().approval_cert_spki_sha256
+        );
+    }
     assert_eq!(
-        current.mainnet().unwrap().approval_cert_spki_sha256,
-        policy.mainnet().unwrap().approval_cert_spki_sha256
-    );
-    assert_eq!(
-        fixture.current_policy().mainnet().unwrap().approval_origin,
-        policy.mainnet().unwrap().approval_origin
+        current.protections().unwrap().approval_origin,
+        policy.protections().unwrap().approval_origin
     );
     for (surface, entry, presence) in cases {
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -5740,7 +5773,7 @@ fn signed_origin_resign_on_chain(chain: crate::profile::caip2::Caip2) {
             &fixture.binding(),
             surface,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
@@ -5749,88 +5782,11 @@ fn signed_origin_resign_on_chain(chain: crate::profile::caip2::Caip2) {
         assert_eq!(
             code(result),
             "approval.listener_policy_stale",
-            "{surface:?}"
+            "{chain} {surface:?}"
         );
         let stored = store.get(&entry.approval_nonce).unwrap();
-        assert!(stored.attestation_blob_b64.is_none(), "{surface:?}");
-        assert!(stored.mainnet_presence.is_none(), "{surface:?}");
+        assert!(stored.attestation_blob_b64.is_none(), "{chain} {surface:?}");
+        assert!(stored.mainnet_presence.is_none(), "{chain} {surface:?}");
     }
     assert!(consent_rows(&fixture.audit_path()).is_empty());
-}
-
-/// A pin change for the same origin between verification and persistence
-/// refuses signed-origin consent as stale. Both the remote and local surfaces
-/// write no row and leave the entry unattested.
-#[test]
-#[serial]
-fn signed_origin_persistence_refuses_a_stale_listener() {
-    signed_origin_stale_on_chain(crate::profile::caip2::Caip2::Mainnet);
-}
-
-fn signed_origin_stale_on_chain(chain: crate::profile::caip2::Caip2) {
-    let mut fixture = MainnetConsentFixture::on_chain(PROFILE, chain);
-    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
-    let policy = fixture.current_policy();
-    let identity = ListenerIdentity::capture(&policy).unwrap();
-    let verified = |entry: &PendingApproval| {
-        let pending = issue_mainnet_intent_presence(
-            entry,
-            &fixture.binding(),
-            &policy,
-            PresenceListener::SignedOrigin(&identity),
-            None,
-            now_ms(),
-            Instant::now(),
-        )
-        .unwrap();
-        verify_issued(pending).unwrap()
-    };
-    let cases: Vec<(Surface, PendingApproval, VerifiedMainnetPresence)> =
-        [Surface::ServeRemote, Surface::Cli]
-            .into_iter()
-            .map(|surface| {
-                let entry = fixture.payment(DEFAULT_TTL_MS);
-                let presence = verified(&entry);
-                (surface, entry, presence)
-            })
-            .collect();
-    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &[0xcd; 32]);
-    assert_eq!(
-        fixture.current_policy().mainnet().unwrap().approval_origin,
-        policy.mainnet().unwrap().approval_origin
-    );
-    for (surface, entry, presence) in cases {
-        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
-        store.insert(entry.clone(), now_ms()).unwrap();
-        let mut writer = fixture.audit_writer();
-        let result = attest_and_persist(
-            &mut store,
-            &entry,
-            &ATTESTATION_KEY,
-            &fixture.binding(),
-            surface,
-            ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet {
-                presence,
-                policy: &policy,
-            },
-            |_, _| panic!("no grant"),
-        );
-        assert_eq!(
-            code(result),
-            "approval.listener_policy_stale",
-            "{surface:?}"
-        );
-        let stored = store.get(&entry.approval_nonce).unwrap();
-        assert!(stored.attestation_blob_b64.is_none(), "{surface:?}");
-        assert!(stored.mainnet_presence.is_none(), "{surface:?}");
-    }
-    assert!(consent_rows(&fixture.audit_path()).is_empty());
-}
-
-#[test]
-#[serial]
-fn protected_testnet_signed_origin_policy_changes_refuse() {
-    signed_origin_resign_on_chain(crate::profile::caip2::Caip2::Testnet);
-    signed_origin_stale_on_chain(crate::profile::caip2::Caip2::Testnet);
 }

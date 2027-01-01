@@ -1,124 +1,55 @@
-//! Low-level signing dispatch for SEP-43 methods.
+//! The checks and signing calls behind the SEP-43 methods.
 //!
-//! Provides the three signing primitives consumed by the method modules:
-//!
-//! - [`sign_classic_transaction`]: SEP-23 envelope signing for
-//!   `signTransaction` over classic `TransactionEnvelope::Tx` entries.
-//! - [`sign_soroban_auth_entry`]: SEP-43 `signAuthEntry` signing over the
-//!   `HashIdPreimage` of an authorization entry (envelope type 9
-//!   `SorobanAuthorization` or type 10 `SorobanAuthorizationWithAddress`),
-//!   returning a base64 raw signature.
-//! - [`sign_message_bytes`]: SEP-53 message signing for `signMessage`, an
-//!   ed25519 signature via `sign_message` over
-//!   `SHA256("Stellar Signed Message:\n" ‖ message)`.
-//!
-//! [`validate_soroban_auth_entry`] runs the `signAuthEntry` input checks
-//! without a signer, so a caller can decide the authorized invocation before
-//! it loads a key.
-//!
-//! # Canonical byte-layout references
-//!
-//! - stellar-xdr `TransactionEnvelope`: `Tx` variant carries
-//!   `VecM<DecoratedSignature, 20>` for the signatures list.
-//!
-//! - stellar-xdr `HashIdPreimageSorobanAuthorization` (envelope type 9):
-//!   preimage layout `{ network_id, nonce, signature_expiration_ledger,
-//!   invocation }`; `HashIdPreimageSorobanAuthorizationWithAddress` (envelope
-//!   type 10, CAP-71): `{ network_id, nonce, signature_expiration_ledger,
-//!   address, invocation }`. The SHA-256 of the preimage's XDR is the
-//!   auth-entry signing payload; XDR decoding accepts only the canonical
-//!   encoding, so it is the hash of the received bytes.
-//!
-//! # Call-site discipline
-//!
-//! - [`sign_classic_transaction`] delegates to
-//!   `stellar_agent_network::signing::envelope_signing::attach_signature`:
-//!   the single SEP-23 signing call site.
-//! - [`sign_soroban_auth_entry`] invokes
-//!   `Signer::sign_soroban_address_auth_payload` over the
-//!   `SorobanAuthPayload` of the supplied preimage: the auth-entry signing
-//!   primitive. It refuses a mainnet preimage;
-//!   `sign_soroban_auth_entry_authorized`, which exists only in builds with
-//!   the `mainnet-write` feature, signs one under a Soroban intent
-//!   authorization through `SorobanAuthPayload::authorized`.
-//! - [`sign_message_bytes`] invokes `Signer::sign_message` over the SEP-53
-//!   `MessagePayload` of the message.
-//!
-//! # No HTTP/HTTPS client surface
-//!
-//! This module MUST NOT introduce any `reqwest`, `ureq`, or similar HTTP
-//! client dependency. Interop is stdio-based via MCP tools.
+//! The module makes no network request and must not gain an HTTP client. A caller
+//! passes in what an endpoint has to confirm, such as a [`MuxedContractAdmission`].
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, WalletError};
 use stellar_agent_core::observability::redact::redact_strkey_first5_last5;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
-use stellar_agent_network::MuxedContractAdmission;
-#[cfg(feature = "mainnet-write")]
-use stellar_agent_network::mainnet::authorization::{
-    MainnetSignedSorobanIntent, MainnetSorobanIntentAuthorization,
+use stellar_agent_network::checked::authorization::{
+    Authorization, SignedSorobanIntent, SorobanIntent,
 };
-#[cfg(feature = "mainnet-write")]
-use stellar_agent_network::mainnet::{
-    MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition,
+use stellar_agent_network::checked::{
+    CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
 };
-#[cfg(feature = "mainnet-write")]
 use stellar_agent_network::signing::AuthorizedPayloadError;
 use stellar_agent_network::signing::{MessagePayload, Signer, SorobanAuthPayload};
+use stellar_agent_network::{CheckedChain, MuxedContractAdmission};
 use stellar_agent_soroban_auth::{preimage_invocation, preimage_parts};
 use stellar_xdr::{
-    AccountId, HashIdPreimage, PublicKey, ReadXdr, ScAddress, SorobanAuthorizedInvocation, Uint256,
+    AccountId, HashIdPreimage, Limits, PublicKey, ReadXdr, ScAddress, SorobanAuthorizedInvocation,
+    Uint256, WriteXdr,
 };
 
 use crate::error::Sep43Error;
 
-/// Signs a classic `TransactionEnvelope` XDR string.
+/// Signs a base64 `TransactionEnvelope` and returns it with the signature attached.
 ///
-/// Decodes the base64 `TransactionEnvelope`, computes the SEP-23
-/// `TransactionSignaturePayload` hash, calls `Signer::sign_tx_payload` exactly
-/// once, attaches the resulting `DecoratedSignature`, and re-encodes as base64.
+/// V1 and fee-bump envelopes are signed. `network_passphrase_override` is the
+/// caller's passphrase, and `expected_network_passphrase` is that of the profile.
 ///
-/// Delegates to
-/// `stellar_agent_network::signing::envelope_signing::attach_signature`
-/// (the single SEP-23 signing call site).
-///
-/// # Network passphrase validation
-///
-/// If `network_passphrase_override` is `Some`, it must equal the
-/// `expected_network_passphrase` exactly. Mismatch returns
-/// [`Sep43Error::InvalidNetworkPassphrase`] before any signing attempt.
+/// The signer is asked for one signature, after every check of the envelope in
+/// [`attach_signature`](stellar_agent_network::signing::envelope_signing::attach_signature).
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — provided passphrase does not
-///   match the profile's.
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet; `attach_signature` refuses it before any key access.
-/// - [`Sep43Error::InvalidXdr`] — `transaction_xdr` is not a valid
-///   base64-encoded `TransactionEnvelope`.
-/// - [`Sep43Error::UserRejected`] — the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`] — the signer returned a
-///   wallet-state error.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: the two passphrases differ. This is
+///   checked first.
+/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is mainnet. The
+///   signer is not called.
+/// - [`Sep43Error::InvalidXdr`]: the envelope does not decode, is a legacy `TxV0`
+///   envelope, holds a muxed contract address (`W...`), or already has the 20
+///   signatures that fit.
+/// - A failure of the signer, as [`wallet_error_to_sep43`] maps it.
 pub async fn sign_classic_transaction(
     transaction_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
 ) -> Result<String, Sep43Error> {
-    // Network-passphrase guard: fail-closed if the client supplies a mismatched
-    // passphrase.
-    if let Some(provided) = network_passphrase_override
-        && provided != expected_network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            expected_network_passphrase,
-        ));
-    }
+    check_network_passphrase(network_passphrase_override, expected_network_passphrase)?;
 
     stellar_agent_network::signing::envelope_signing::attach_signature(
         transaction_xdr,
@@ -129,62 +60,56 @@ pub async fn sign_classic_transaction(
     .map_err(wallet_error_to_sep43)
 }
 
-/// Signs a SEP-43 `signAuthEntry` request over an authorization-entry preimage.
+/// Refuses a caller's network passphrase that differs from `expected`, that of the
+/// profile.
 ///
-/// Per the SEP-43 / Stellar-Wallets-Kit `signAuthEntry` contract, the input is
-/// the base64 XDR `HashIdPreimage` of the authorization entry and the output is
-/// the base64-encoded raw 64-byte ed25519 signature over `SHA256(preimage_bytes)`
-/// of the received bytes. The requester assembles the signature into the final
-/// `SorobanAuthorizationEntry`.
-///
-/// Two preimage cases are signed:
-///
-/// - envelope type 9, `HashIdPreimage::SorobanAuthorization`, the preimage of
-///   `SorobanCredentials::Address` entries;
-/// - envelope type 10, `HashIdPreimage::SorobanAuthorizationWithAddress`, the
-///   CAP-71 preimage of `SorobanCredentials::AddressV2` entries. It carries the
-///   credential's address, and the signature is bound to that address.
-///
-/// Every other `HashIdPreimage` case is refused. The preimage does not carry
-/// the credential arm: a type 10 preimage is signed only when it is bound to
-/// `ScAddress::Account(expected_signer)`, whichever credential type the entry
-/// uses, and a preimage bound to any other address, including another
-/// account, a contract or a muxed account, is refused with `InvalidAddress`
-/// before any signing attempt.
-///
-/// # Validation order
-///
-/// 1. If `network_passphrase_override` is `Some`, it must equal
-///    `expected_network_passphrase`.
-/// 2. The input must be base64 and decode, under untrusted-input limits, as a
-///    `HashIdPreimage`.
-/// 3. The preimage must be envelope type 9 or 10.
-/// 4. Its `network_id` must equal `SHA256(expected_network_passphrase)`.
-/// 5. The network must not be mainnet: a mainnet preimage is signed only by
-///    `sign_soroban_auth_entry_authorized`.
-/// 6. A type 10 preimage must be bound to `expected_signer`.
-///
-/// `expected_signer` must be the public key of `signer`. Callers already hold
-/// it, so the address check needs no second signer round-trip.
+/// `None` passes, because the option is optional in SEP-43.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase override mismatch, or
-///   the preimage's `network_id` does not match the active network.
-/// - [`Sep43Error::InvalidXdr`]: the input is not valid base64 or not a
-///   well-formed `HashIdPreimage`.
-/// - [`Sep43Error::MalformedAuthEntry`]: the preimage is neither envelope
-///   type 9 nor envelope type 10.
-/// - [`Sep43Error::MainnetSigningForbidden`]: the preimage is for mainnet; the
-///   signer is never called.
-/// - [`Sep43Error::InvalidAddress`]: a type 10 preimage is bound to an address
-///   other than `ScAddress::Account(expected_signer)`.
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
+/// [`Sep43Error::InvalidNetworkPassphrase`], which names `expected` and never the
+/// refused passphrase.
+pub fn check_network_passphrase(provided: Option<&str>, expected: &str) -> Result<(), Sep43Error> {
+    match provided {
+        Some(provided) if provided != expected => {
+            Err(Sep43Error::network_passphrase_mismatch(expected))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Signs the preimage of a Soroban authorization entry.
 ///
-/// # Panics
+/// `preimage_xdr` is the base64 `HashIdPreimage` of the entry, not the entry itself.
+/// The result is the base64 of the raw 64-byte signature over the SHA-256 of the
+/// received XDR bytes. The requester puts it into the entry.
 ///
-/// Never panics.
+/// `expected_signer` must be the public key of `signer`. The caller makes sure of
+/// that, because this function does not compare them.
+///
+/// # Checks
+///
+/// They run in this order, and all of them before the signer is called:
+///
+/// 1. `network_passphrase_override`, when given, equals `expected_network_passphrase`.
+/// 2. The input is base64, decodes under the limits for untrusted XDR, and is the
+///    canonical encoding of the decoded value.
+/// 3. The preimage holds no muxed contract address (`W...`).
+/// 4. It has envelope type 9 or 10.
+/// 5. Its `network_id` is that of `expected_network_passphrase`.
+/// 6. The network is not mainnet. A mainnet preimage needs
+///    [`sign_soroban_auth_entry_authorized`].
+/// 7. A type 10 preimage is bound to the account of `expected_signer`. A type 9
+///    preimage names no address, so nothing is compared.
+///
+/// # Errors
+///
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: check 1 or 5 fails.
+/// - [`Sep43Error::InvalidXdr`]: check 2 or 3 fails.
+/// - [`Sep43Error::MalformedAuthEntry`]: check 4 fails.
+/// - [`Sep43Error::MainnetSigningForbidden`]: check 6 fails.
+/// - [`Sep43Error::InvalidAddress`]: check 7 fails.
+/// - A failure of the signer, as [`wallet_error_to_sep43`] maps it.
 pub async fn sign_soroban_auth_entry(
     preimage_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
@@ -203,11 +128,16 @@ pub async fn sign_soroban_auth_entry(
     .await
 }
 
-/// Signs an auth entry with muxed contract admission from a checked endpoint.
+/// [`sign_soroban_auth_entry`] for a preimage that may hold muxed contract
+/// addresses (`W...`).
+///
+/// `admission` stands in for check 3. It must come from the endpoint that serves
+/// this operation. The value names no endpoint and no chain, so a wrong one is not
+/// noticed here.
 ///
 /// # Errors
-/// Returns the errors of [`sign_soroban_auth_entry`]. Muxed contract addresses
-/// are accepted under `admission`; all other preimage checks apply.
+///
+/// The errors of [`sign_soroban_auth_entry`], apart from check 3.
 pub async fn sign_soroban_auth_entry_admitted(
     preimage_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
@@ -244,70 +174,54 @@ async fn sign_soroban_auth_entry_inner(
     )?;
     let payload = SorobanAuthPayload::from_preimage(&preimage).map_err(wallet_error_to_sep43)?;
 
-    // Sign the preimage's payload with the auth-entry signing primitive.
     let sig_bytes = signer
         .sign_soroban_address_auth_payload(&payload)
         .await
         .map_err(wallet_error_to_sep43)?;
 
-    // Return the base64-encoded raw 64-byte signature.
     Ok(base64::engine::general_purpose::STANDARD.encode(sig_bytes))
 }
 
-/// Signs a mainnet SEP-43 `signAuthEntry` request under a Soroban intent
-/// authorization.
+/// Signs an authorization preimage under a checked Soroban intent authorization.
 ///
-/// One authorization signs one preimage. The call takes `authorization` by
-/// value; it returns the signature with the [`MainnetSignedSorobanIntent`]
-/// that takes the authorization's place, and on a refusal the authorization
-/// is dropped. The preimage must carry the bound invocation, nonce, and
-/// signature expiration ledger, so the one signature covers exactly the
-/// approved entry.
+/// One authorization signs one preimage. The call takes `authorization` and returns
+/// a signed one in its place. After an error the authorization is gone.
 ///
-/// The mainnet counterpart of [`sign_soroban_auth_entry`], with the same
-/// input and preimage checks, in this order:
+/// The preimage must carry the approved invocation, nonce and signature expiration
+/// ledger, so the signature covers exactly the approved entry. The steps are:
 ///
-/// 1. The checks 1 to 4 of [`sign_soroban_auth_entry`].
-/// 2. `SorobanAuthPayload::authorized`, which takes the authorization by
-///    value. It checks envelope type 9 or 10, the checked chain's network id,
-///    and the authorization's stored chain first. It then checks the type 10
-///    address against the authorization's signer, `expected_signer` against
-///    that signer, and the trusted clock. Finally it delegates to
-///    `check_preimage_against_authorization` for type, network, chain,
-///    address, consumer, expiry, invocation digest, nonce, and signature
-///    expiration ledger.
-/// 3. `MainnetSorobanAuthPayload::sign`: the signer's reported public key
-///    must be the authorization's agent signer, which is the only call on the
-///    signer before it signs, and the signature must verify under that key
-///    over the payload before it is returned.
+/// 1. The checks 1 to 5 of [`sign_soroban_auth_entry`] run.
+/// 2. The preimage, `consumer` and `expected_signer` are compared with the
+///    authorization, which must not have expired.
+/// 3. The authorization is claimed durably before any key access, so it cannot be used
+///    twice. The claim stays and its spend stays counted when a later step fails, as
+///    [`AuthorizedSorobanAuthPayload::sign`] explains.
+/// 4. The signer's key must be the one in the authorization, and the signature must
+///    verify under it before it is returned.
 ///
-/// Exists only in builds with the `mainnet-write` feature.
+/// [`AuthorizedSorobanAuthPayload::sign`]: stellar_agent_network::signing::AuthorizedSorobanAuthPayload::sign
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetAuthorizationRefused`]: a check of the
-///   authorization fails, the preimage is not for mainnet, or the signature
-///   does not verify. The broken precondition is logged.
-/// - [`Sep43Error::MainnetSigningForbidden`]: a check reports
-///   `network.mainnet_write_forbidden`.
-/// - [`Sep43Error::InvalidAddress`]: a type 10 preimage is bound to another
-///   address than the authorization's signer.
-/// - The other errors of [`sign_soroban_auth_entry`] for the input and the
+/// - [`Sep43Error::InvalidAddress`]: a type 10 preimage is bound to another address
+///   than the authorization's signer.
+/// - [`Sep43Error::ProtectedAuthorizationRefused`]: any other check of the
+///   authorization fails, its claim is refused, or the signature does not verify. The
+///   failed check is logged.
+/// - [`Sep43Error::MainnetSigningForbidden`]: the network layer refuses a mainnet
+///   write.
+/// - [`Sep43Error::SignerUnavailable`]: the clock cannot be read.
+/// - The errors of [`sign_soroban_auth_entry`] for its checks 1 to 5 and for the
 ///   signer.
-///
-/// # Panics
-///
-/// Never panics.
-#[cfg(feature = "mainnet-write")]
-pub async fn sign_soroban_auth_entry_authorized(
+pub async fn sign_soroban_auth_entry_authorized<C: CheckedChain>(
     preimage_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
-    authorization: MainnetSorobanIntentAuthorization,
-) -> Result<(String, MainnetSignedSorobanIntent), Sep43Error> {
+    consumer: CheckedConsumer,
+    authorization: Authorization<C, SorobanIntent>,
+) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
     sign_soroban_auth_entry_authorized_inner(
         preimage_xdr,
         signer,
@@ -321,26 +235,29 @@ pub async fn sign_soroban_auth_entry_authorized(
     .await
 }
 
-/// Signs a mainnet auth entry under intent authority and muxed contract admission.
+/// [`sign_soroban_auth_entry_authorized`] for a preimage that may hold muxed
+/// contract addresses (`W...`).
+///
+/// `admission` has the meaning it has in [`sign_soroban_auth_entry_admitted`].
 ///
 /// # Errors
-/// Returns the errors of [`sign_soroban_auth_entry_authorized`]. Muxed contract
-/// addresses are accepted under `admission`; all authorization checks apply.
-#[cfg(feature = "mainnet-write")]
+///
+/// The errors of [`sign_soroban_auth_entry_authorized`], apart from the refusal of
+/// muxed contract addresses.
 #[expect(
     clippy::too_many_arguments,
     reason = "the signing parameters carry intent authority and endpoint admission"
 )]
-pub async fn sign_soroban_auth_entry_authorized_admitted(
+pub async fn sign_soroban_auth_entry_authorized_admitted<C: CheckedChain>(
     preimage_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
-    authorization: MainnetSorobanIntentAuthorization,
+    consumer: CheckedConsumer,
+    authorization: Authorization<C, SorobanIntent>,
     admission: &MuxedContractAdmission,
-) -> Result<(String, MainnetSignedSorobanIntent), Sep43Error> {
+) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
     sign_soroban_auth_entry_authorized_inner(
         preimage_xdr,
         signer,
@@ -354,21 +271,20 @@ pub async fn sign_soroban_auth_entry_authorized_admitted(
     .await
 }
 
-#[cfg(feature = "mainnet-write")]
 #[expect(
     clippy::too_many_arguments,
     reason = "the shared signing boundary carries the same authority and admission"
 )]
-async fn sign_soroban_auth_entry_authorized_inner(
+async fn sign_soroban_auth_entry_authorized_inner<C: CheckedChain>(
     preimage_xdr: &str,
     signer: &(dyn Signer + Send + Sync),
     expected_signer: &stellar_strkey::ed25519::PublicKey,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
-    consumer: MainnetConsumer,
-    authorization: MainnetSorobanIntentAuthorization,
+    consumer: CheckedConsumer,
+    authorization: Authorization<C, SorobanIntent>,
     admission: Option<&MuxedContractAdmission>,
-) -> Result<(String, MainnetSignedSorobanIntent), Sep43Error> {
+) -> Result<(String, Authorization<C, SignedSorobanIntent>), Sep43Error> {
     const PATH: &str = "sign_soroban_auth_entry_authorized";
 
     let received = decode_preimage(
@@ -385,8 +301,8 @@ async fn sign_soroban_auth_entry_authorized_inner(
         authorization,
     )
     .map_err(|error| match error {
-        AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(
-            MainnetPrecondition::PreimageAddress,
+        AuthorizedPayloadError::Refused(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::PreimageAddress,
         )) => invalid_address(&bound_key),
         other => wallet_error_to_sep43(other.report(PATH)),
     })?;
@@ -401,23 +317,17 @@ async fn sign_soroban_auth_entry_authorized_inner(
     ))
 }
 
-/// Validates a `signAuthEntry` request for `expected_signer` and returns the
-/// invocation its preimage authorizes.
+/// Runs the checks of [`sign_soroban_auth_entry`] without a signer, and returns the
+/// invocation that the preimage authorizes.
 ///
-/// Runs the checks 1 to 6 of [`sign_soroban_auth_entry`] without a signer.
-/// Validation grants no signing authority: the signing functions repeat
-/// every check, and the signer's actual key must still be `expected_signer`.
+/// A caller can thus decide about the invocation before it loads a key. Passing the
+/// checks grants no signing authority, and each signing function runs its own checks.
+/// A mainnet preimage and a muxed contract address are refused here even if the
+/// caller holds an authorization or an admission for them.
 ///
 /// # Errors
 ///
-/// The input errors of [`sign_soroban_auth_entry`]:
-/// [`Sep43Error::InvalidNetworkPassphrase`], [`Sep43Error::InvalidXdr`],
-/// [`Sep43Error::MalformedAuthEntry`], [`Sep43Error::MainnetSigningForbidden`]
-/// and [`Sep43Error::InvalidAddress`].
-///
-/// # Panics
-///
-/// Never panics.
+/// The errors of [`sign_soroban_auth_entry`] for its checks 1 to 7.
 pub fn validate_soroban_auth_entry(
     preimage_xdr: &str,
     expected_signer: &stellar_strkey::ed25519::PublicKey,
@@ -436,8 +346,8 @@ pub fn validate_soroban_auth_entry(
         .ok_or_else(not_an_auth_preimage)
 }
 
-/// Runs the checks 1 to 6 of [`sign_soroban_auth_entry`] and returns the
-/// decoded preimage.
+/// Runs the checks 1 to 7 of [`sign_soroban_auth_entry`]. An `admission` lifts
+/// check 3.
 fn checked_preimage(
     preimage_xdr: &str,
     expected_signer: &stellar_strkey::ed25519::PublicKey,
@@ -458,7 +368,6 @@ fn checked_preimage(
     Ok(received.preimage)
 }
 
-/// The refusal of a `HashIdPreimage` that is neither envelope type 9 nor 10.
 fn not_an_auth_preimage() -> Sep43Error {
     Sep43Error::MalformedAuthEntry {
         detail: "preimage is not a Soroban authorization HashIdPreimage \
@@ -467,40 +376,30 @@ fn not_an_auth_preimage() -> Sep43Error {
     }
 }
 
-/// A received authorization-entry preimage that passed the input checks.
 struct ReceivedPreimage {
-    /// The decoded preimage.
     preimage: HashIdPreimage,
-    /// Its `network_id`, equal to the expected network's.
+    /// Equal to the id of the expected network.
     network_id: [u8; 32],
 }
 
-/// Runs the passphrase-override, decode, preimage-type, and network-id
-/// checks of a `signAuthEntry` request.
+/// Runs the checks 1 to 5 of [`sign_soroban_auth_entry`]. An `admission` lifts
+/// check 3.
 fn decode_preimage(
     preimage_xdr: &str,
     expected_network_passphrase: &str,
     network_passphrase_override: Option<&str>,
     admission: Option<&MuxedContractAdmission>,
 ) -> Result<ReceivedPreimage, Sep43Error> {
-    // Network-passphrase guard.
-    if let Some(provided) = network_passphrase_override
-        && provided != expected_network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            expected_network_passphrase,
-        ));
-    }
+    check_network_passphrase(network_passphrase_override, expected_network_passphrase)?;
 
-    // Decode the base64 preimage XDR.
     let preimage_bytes = base64::engine::general_purpose::STANDARD
         .decode(preimage_xdr)
         .map_err(|_| Sep43Error::InvalidXdr {
             detail: "authorization entry preimage must be base64-encoded XDR".to_owned(),
         })?;
 
-    // The preimage is caller-supplied and untrusted; bounded limits prevent a
-    // deeply nested SorobanAuthorizedInvocation chain from exhausting the stack.
+    // Without a depth bound, a nested `sub_invocations` chain in the caller's input
+    // would exhaust the stack.
     let preimage = HashIdPreimage::from_xdr(
         &preimage_bytes,
         stellar_agent_xdr_limits::untrusted_decode_limits(preimage_bytes.len()),
@@ -508,6 +407,17 @@ fn decode_preimage(
     .map_err(|e| Sep43Error::InvalidXdr {
         detail: format!("failed to decode HashIdPreimage: {e}"),
     })?;
+    // The decoder reads some non-canonical bytes, such as a boolean of 2, as a
+    // value whose encoding differs. The requester hashes the received bytes, so
+    // a signature over the decoded value would not cover its request.
+    if !preimage
+        .to_xdr(Limits::none())
+        .is_ok_and(|canonical| canonical == preimage_bytes)
+    {
+        return Err(Sep43Error::InvalidXdr {
+            detail: "the HashIdPreimage encoding is not canonical".to_owned(),
+        });
+    }
     if admission.is_none() && stellar_agent_core::sc_address::preimage_has_muxed_contract(&preimage)
     {
         return Err(Sep43Error::InvalidXdr {
@@ -532,11 +442,14 @@ fn decode_preimage(
     })
 }
 
-/// Refuses a W address at intake before an authorization request persists.
-/// Malformed XDR remains subject to the caller's existing validation order.
+/// Refuses a preimage with a muxed contract address (`W...`), so that no
+/// authorization request is stored for it.
+///
+/// Input that does not decode passes. The caller must still validate it.
 ///
 /// # Errors
-/// Returns `sep43.invalid_xdr` for a CAP-84 muxed contract address.
+///
+/// [`Sep43Error::InvalidXdr`] when the preimage holds such an address.
 pub fn check_preimage_address_forms(encoded: &str) -> Result<(), Sep43Error> {
     if let Ok(preimage) = HashIdPreimage::from_xdr_base64(
         encoded,
@@ -550,8 +463,9 @@ pub fn check_preimage_address_forms(encoded: &str) -> Result<(), Sep43Error> {
     Ok(())
 }
 
-/// Requires a type 10 preimage to be bound to the account of `key`; a type 9
-/// preimage carries no address.
+/// Refuses a type 10 preimage that is bound to another account than that of `key`.
+///
+/// A type 9 preimage carries no address and passes.
 fn check_bound_address(preimage: &HashIdPreimage, key: &[u8; 32]) -> Result<(), Sep43Error> {
     let Some((_, _, Some(bound_address))) = preimage_parts(preimage) else {
         return Ok(());
@@ -564,8 +478,6 @@ fn check_bound_address(preimage: &HashIdPreimage, key: &[u8; 32]) -> Result<(), 
     Err(invalid_address(key))
 }
 
-/// The refusal of a type 10 preimage bound to another address than the
-/// account of `key`.
 fn invalid_address(key: &[u8; 32]) -> Sep43Error {
     let expected = stellar_strkey::ed25519::PublicKey(*key).to_string();
     Sep43Error::InvalidAddress {
@@ -578,20 +490,10 @@ fn invalid_address(key: &[u8; 32]) -> Sep43Error {
     }
 }
 
-/// `SHA-256` of the mainnet passphrase: the mainnet network id.
 fn mainnet_network_id() -> [u8; 32] {
     Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into()
 }
 
-/// Refuses `network_passphrase` when it is the mainnet passphrase, with the
-/// structural mainnet refusal.
-///
-/// The SEP-43 method entries call it with the module's configured network
-/// before they ask the signer for anything.
-///
-/// # Errors
-///
-/// [`Sep43Error::MainnetSigningForbidden`] for the mainnet passphrase.
 pub(crate) fn refuse_mainnet(network_passphrase: &str) -> Result<(), Sep43Error> {
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(mainnet_signing_forbidden());
@@ -599,55 +501,23 @@ pub(crate) fn refuse_mainnet(network_passphrase: &str) -> Result<(), Sep43Error>
     Ok(())
 }
 
-/// The structural mainnet refusal of a signing primitive.
 fn mainnet_signing_forbidden() -> Sep43Error {
     Sep43Error::MainnetSigningForbidden {
         detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     }
 }
 
-/// Signs an arbitrary message byte slice for SEP-43 `signMessage`.
+/// Refuses a `signMessage` message that is empty or longer than
+/// [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
 ///
-/// Builds the SEP-53 message payload `SHA256("Stellar Signed Message:\n" ‖
-/// message_bytes)` and calls `Signer::sign_message` on it. The prefix is the
-/// domain separator that makes the signature
-/// verifiable by any SEP-53 verifier (including
-/// [`stellar_agent_sep53::verify_message`]) and matches the message-signing
-/// scheme used by reference SEP-43 wallets.
-///
-/// The returned tuple is `(base64_signature, signer_address_g_strkey)`, where
-/// the signature is the base64-encoded raw 64-byte ed25519 signature. The
-/// SEP-43 spec text says "HEX-encoded", but the reference wallets
-/// (Freighter / Stellar-Wallets-Kit) base64-encode the signature; this crate
-/// matches the reference behaviour for interoperability.
-///
-/// # Message validation
-///
-/// - Returns [`Sep43Error::MainnetSigningForbidden`] if `network_passphrase`
-///   is the mainnet passphrase, before any other check and before the signer
-///   is called. The SEP-53 digest carries no network, so the refusal rests on
-///   the network the caller declares; callers pass their profile's
-///   passphrase.
-/// - Returns [`Sep43Error::InvalidMessage`] if `message_bytes` is empty or
-///   exceeds [`stellar_agent_sep53::MAX_MESSAGE_BYTES`].
+/// The `signMessage` method runs this check before it signs. A caller that
+/// loads a key or counts the call runs it earlier, so a refused message costs
+/// neither.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetSigningForbidden`]: `network_passphrase` is the
-///   mainnet passphrase.
-/// - [`Sep43Error::InvalidMessage`] — `message_bytes` is empty or too large.
-/// - [`Sep43Error::UserRejected`] — signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`] — signer wallet-state error.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn sign_message_bytes(
-    message_bytes: &[u8],
-    signer: &(dyn Signer + Send + Sync),
-    network_passphrase: &str,
-) -> Result<(String, String), Sep43Error> {
-    refuse_mainnet(network_passphrase)?;
+/// [`Sep43Error::InvalidMessage`] naming the fault.
+pub fn check_message(message_bytes: &[u8]) -> Result<(), Sep43Error> {
     if message_bytes.is_empty() {
         return Err(Sep43Error::InvalidMessage {
             detail: "message must not be empty".to_owned(),
@@ -661,10 +531,26 @@ pub async fn sign_message_bytes(
             ),
         });
     }
+    Ok(())
+}
 
-    // The one SEP-53 digest implementation, SHA-256("Stellar Signed
-    // Message:\n" ‖ message), signed in the message domain; any SEP-53
-    // verifier accepts the signature.
+/// Signs a message by SEP-53 and returns the base64 signature and the signer's
+/// G-strkey.
+///
+/// SEP-43 asks for HEX. Freighter and Stellar-Wallets-Kit return base64, so this
+/// function does too.
+///
+/// The mainnet passphrase is refused before any other check. `signMessage` has
+/// refused a mainnet profile by then, and this second check covers any other caller.
+/// The digest carries no network, so the caller must pass its profile's passphrase.
+pub(super) async fn sign_message_bytes(
+    message_bytes: &[u8],
+    signer: &(dyn Signer + Send + Sync),
+    network_passphrase: &str,
+) -> Result<(String, String), Sep43Error> {
+    refuse_mainnet(network_passphrase)?;
+    check_message(message_bytes)?;
+
     let sig_bytes = signer
         .sign_message(&MessagePayload::sep53(message_bytes))
         .await
@@ -672,25 +558,26 @@ pub async fn sign_message_bytes(
 
     let public_key = signer.public_key().await.map_err(wallet_error_to_sep43)?;
 
-    // Encode the signer's public key as a G-strkey.
     let signer_address = stellar_strkey::ed25519::PublicKey(public_key.0)
         .to_string()
         .to_string();
 
-    // Return the base64-encoded raw 64-byte signature.
     let signed_message = base64::engine::general_purpose::STANDARD.encode(sig_bytes);
     Ok((signed_message, signer_address))
 }
 
-/// Maps a [`WalletError`] to a [`Sep43Error`].
-fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
+/// Maps a [`WalletError`] of a signer or of the network layer to a [`Sep43Error`].
+///
+/// Only a refusal on the hardware device is [`Sep43Error::UserRejected`], because
+/// SEP-43 tells the client not to retry it. A protocol error is
+/// [`Sep43Error::InvalidXdr`], and the refusals of a mainnet write and of a checked
+/// authorization keep their own variants. Anything else is
+/// [`Sep43Error::SignerUnavailable`] with its cause.
+pub fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
     use stellar_agent_core::error::{AuthError, NetworkError, WalletError as WE};
     match e {
         WE::Auth(AuthError::HardwareUserRefused) => Sep43Error::UserRejected {
             reason: "user declined on hardware device".to_owned(),
-        },
-        WE::Auth(_) => Sep43Error::UserRejected {
-            reason: "signing request rejected".to_owned(),
         },
         WE::WalletState(ws) => Sep43Error::SignerUnavailable {
             detail: format!("wallet state error: {ws}"),
@@ -699,8 +586,8 @@ fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
             detail: format!("XDR codec operation failed: {p}"),
         },
         WE::Network(NetworkError::MainnetWriteForbidden) => mainnet_signing_forbidden(),
-        WE::Network(NetworkError::MainnetAuthorizationRefused) => {
-            Sep43Error::MainnetAuthorizationRefused
+        WE::Network(NetworkError::ProtectedAuthorizationRefused) => {
+            Sep43Error::ProtectedAuthorizationRefused
         }
         other => Sep43Error::SignerUnavailable {
             detail: format!("signer error: {other}"),
@@ -726,54 +613,8 @@ mod tests {
 
     const TESTNET: &str = "Test SDF Network ; September 2015";
 
-    #[tokio::test]
-    async fn muxed_contract_preimage_refuses_before_signature() {
-        use stellar_xdr::{Hash, Limits, ScVal, WriteXdr};
-        let signer = CountingSigner::new([5; 32]);
-        let mut preimage = HashIdPreimage::from_xdr_base64(
-            minimal_soroban_auth_preimage_xdr(TESTNET),
-            Limits::none(),
-        )
-        .unwrap();
-        let HashIdPreimage::SorobanAuthorization(auth) = &mut preimage else {
-            panic!("authorization");
-        };
-        let stellar_xdr::SorobanAuthorizedFunction::ContractFn(call) =
-            &mut auth.invocation.function
-        else {
-            panic!("call");
-        };
-        call.args = vec![ScVal::Address(ScAddress::MuxedContract(
-            stellar_xdr::MuxedContract {
-                id: 7,
-                contract_id: stellar_xdr::ContractId(Hash([3; 32])),
-            },
-        ))]
-        .try_into()
-        .unwrap();
-        let encoded = preimage.to_xdr_base64(Limits::none()).unwrap();
-        let result = sign_soroban_auth_entry(
-            &encoded,
-            &signer,
-            &stellar_strkey::ed25519::PublicKey([1; 32]),
-            TESTNET,
-            None,
-        )
-        .await;
-        assert_eq!(signer.sign_calls(), 0);
-        let error = result.unwrap_err();
-        assert_eq!(error.wire_code(), "sep43.invalid_xdr");
-        assert!(
-            error
-                .to_string()
-                .ends_with("a muxed contract address (W) is not accepted on this path")
-        );
-    }
-
-    #[tokio::test]
-    async fn muxed_contract_admission_signs_at_30() {
+    async fn muxed_contract_admission_at_30() -> MuxedContractAdmission {
         use std::io::{Read as _, Write as _};
-        use stellar_xdr::{Limits, WriteXdr};
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let uri = format!("http://{}", listener.local_addr().unwrap());
         let responder = std::thread::spawn(move || {
@@ -807,29 +648,65 @@ mod tests {
             .unwrap();
         let admission = identity.muxed_contract_admission().unwrap();
         responder.join().unwrap();
-        let mut preimage = HashIdPreimage::from_xdr_base64(
-            minimal_soroban_auth_preimage_xdr(TESTNET),
-            Limits::none(),
-        )
-        .unwrap();
+        admission
+    }
+
+    fn with_muxed_contract_arg(mut preimage: HashIdPreimage) -> String {
+        use stellar_agent_test_support::xdr_fixtures::muxed_contract_address;
+        use stellar_xdr::{Limits, ScVal, WriteXdr};
         let HashIdPreimage::SorobanAuthorization(auth) = &mut preimage else {
             panic!("authorization");
         };
         let stellar_xdr::SorobanAuthorizedFunction::ContractFn(call) =
             &mut auth.invocation.function
         else {
-            panic!("transfer");
+            panic!("call");
         };
-        call.args = vec![stellar_xdr::ScVal::Address(ScAddress::MuxedContract(
-            stellar_xdr::MuxedContract {
-                id: 7,
-                contract_id: stellar_xdr::ContractId(stellar_xdr::Hash([3; 32])),
-            },
-        ))]
-        .try_into()
+        call.args = vec![ScVal::Address(muxed_contract_address())]
+            .try_into()
+            .unwrap();
+        preimage.to_xdr_base64(Limits::none()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn muxed_contract_preimage_refuses_before_signature() {
+        use stellar_xdr::Limits;
+        let signer = CountingSigner::new([5; 32]);
+        let preimage = HashIdPreimage::from_xdr_base64(
+            minimal_soroban_auth_preimage_xdr(TESTNET),
+            Limits::none(),
+        )
+        .unwrap();
+        let encoded = with_muxed_contract_arg(preimage);
+        let result = sign_soroban_auth_entry(
+            &encoded,
+            &signer,
+            &stellar_strkey::ed25519::PublicKey([1; 32]),
+            TESTNET,
+            None,
+        )
+        .await;
+        assert_eq!(signer.sign_calls(), 0);
+        let error = result.unwrap_err();
+        assert_eq!(error.wire_code(), "sep43.invalid_xdr");
+        assert!(
+            error
+                .to_string()
+                .ends_with("a muxed contract address (W) is not accepted on this path")
+        );
+    }
+
+    #[tokio::test]
+    async fn muxed_contract_admission_signs_at_30() {
+        use stellar_xdr::Limits;
+        let admission = muxed_contract_admission_at_30().await;
+        let preimage = HashIdPreimage::from_xdr_base64(
+            minimal_soroban_auth_preimage_xdr(TESTNET),
+            Limits::none(),
+        )
         .unwrap();
         let signer = CountingSigner::new([5; 32]);
-        let encoded = preimage.to_xdr_base64(Limits::none()).unwrap();
+        let encoded = with_muxed_contract_arg(preimage);
         let key = signer.public_key().await.unwrap();
         let refused = sign_soroban_auth_entry(&encoded, &signer, &key, TESTNET, None)
             .await
@@ -1097,6 +974,52 @@ mod tests {
             assert!(matches!(err, Sep43Error::InvalidXdr { .. }), "got: {err:?}");
             assert_eq!(err.sep43_code(), -3);
         });
+    }
+
+    /// A boolean of 2 decodes, but the decoded value encodes to other bytes. The
+    /// refusal comes before any key access and repeats no received byte.
+    #[tokio::test]
+    async fn a_non_canonical_preimage_is_refused_before_the_signer() {
+        use stellar_xdr::{ScVal, SorobanAuthorizedFunction};
+
+        let mut preimage = HashIdPreimage::from_xdr_base64(
+            minimal_soroban_auth_preimage_xdr(TESTNET),
+            Limits::none(),
+        )
+        .unwrap();
+        let HashIdPreimage::SorobanAuthorization(auth) = &mut preimage else {
+            panic!("a type 9 preimage");
+        };
+        let SorobanAuthorizedFunction::ContractFn(call) = &mut auth.invocation.function else {
+            panic!("a contract call");
+        };
+        call.args = vec![ScVal::Bool(true)].try_into().unwrap();
+        let mut bytes = preimage.to_xdr(Limits::none()).unwrap();
+        // The four-byte count of sub-invocations follows the boolean.
+        let boolean_low_byte = bytes.len() - 5;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let signer = CountingSigner::new([2u8; 32]);
+        let pk = stellar_strkey::ed25519::PublicKey(signer.key_bytes());
+        sign_soroban_auth_entry(&engine.encode(&bytes), &signer, &pk, TESTNET, None)
+            .await
+            .expect("the canonical encoding signs");
+        let accesses = signer.key_accesses();
+
+        assert_eq!(bytes[boolean_low_byte], 1);
+        bytes[boolean_low_byte] = 2;
+        let err = sign_soroban_auth_entry(&engine.encode(&bytes), &signer, &pk, TESTNET, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                Sep43Error::InvalidXdr { detail }
+                    if detail == "the HashIdPreimage encoding is not canonical"
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(signer.key_accesses(), accesses);
     }
 
     /// Valid base64 that is not a well-formed `HashIdPreimage` → `InvalidXdr`.
@@ -1565,7 +1488,7 @@ mod tests {
             .to_string();
         assert_eq!(addr, expected_addr, "addr must match signer public key");
 
-        // Base64-decode the signature — must be exactly 64 bytes.
+        // Base64-decode the signature; it must be exactly 64 bytes.
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(&b64_sig)
             .expect("returned signature must be valid base64");
@@ -1631,15 +1554,19 @@ mod tests {
     }
 
     #[test]
-    fn wallet_error_to_sep43_other_auth_maps_to_user_rejected() {
+    fn wallet_error_to_sep43_other_auth_maps_to_signer_unavailable() {
         use stellar_agent_core::error::{AuthError, WalletError};
 
         let err = wallet_error_to_sep43(WalletError::Auth(AuthError::KeyringLocked));
         assert!(
-            matches!(err, Sep43Error::UserRejected { .. }),
-            "non-hardware AuthError must map to UserRejected, got: {err:?}"
+            matches!(
+                &err,
+                Sep43Error::SignerUnavailable { detail }
+                    if detail.contains(&AuthError::KeyringLocked.to_string())
+            ),
+            "got: {err:?}"
         );
-        assert_eq!(err.sep43_code(), -4);
+        assert_eq!(err.sep43_code(), -1);
     }
 
     #[test]
@@ -1730,7 +1657,7 @@ mod tests {
             invocation: inner,
         });
 
-        // ENCODE with Limits::none() — write-side; does not invoke the bounded
+        // ENCODE with Limits::none() (write side); does not invoke the bounded
         // read path. Writing 600 levels of nesting fits the test stack.
         let deep_b64 = preimage
             .to_xdr_base64(Limits::none())
@@ -1861,11 +1788,213 @@ mod tests {
             "got: {forbidden:?}"
         );
         let refused = wallet_error_to_sep43(WalletError::Network(
-            NetworkError::MainnetAuthorizationRefused,
+            NetworkError::ProtectedAuthorizationRefused,
         ));
         assert!(
-            matches!(refused, Sep43Error::MainnetAuthorizationRefused),
+            matches!(refused, Sep43Error::ProtectedAuthorizationRefused),
             "got: {refused:?}"
         );
+    }
+
+    async fn testnet_soroban_fixture(
+        name: &str,
+    ) -> stellar_agent_network::signing::test_support::TestnetSorobanFixture {
+        use stellar_agent_network::signing::test_support::{
+            TestnetSorobanFixture, native_testnet_sac,
+        };
+        TestnetSorobanFixture::new(
+            name,
+            CheckedConsumer::X402Create,
+            false,
+            native_testnet_sac(),
+            -7,
+        )
+        .await
+    }
+
+    /// Checked Testnet type 9 and type 10 preimages sign, verify, and keep the
+    /// authorization id in both builds.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn sign_soroban_auth_entry_authorized_signs_checked_testnet_v1_and_v2() {
+        use ed25519_dalek::VerifyingKey;
+        use stellar_agent_network::signing::test_support::TESTNET_SIGNER_SEED;
+        use stellar_agent_soroban_auth::AuthCredentialsVersion;
+        use stellar_xdr::{Limits, WriteXdr};
+
+        for version in [AuthCredentialsVersion::V1, AuthCredentialsVersion::V2] {
+            let fixture = testnet_soroban_fixture(&format!("sep43-checked-sign-{version:?}")).await;
+            let auth = fixture.resolve_intent().await;
+            let expected_id = auth.id();
+            let encoded = fixture
+                .preimage(version)
+                .to_xdr_base64(Limits::none())
+                .unwrap();
+            let signer = CountingSigner::new(TESTNET_SIGNER_SEED);
+            let expected_signer = stellar_strkey::ed25519::PublicKey(signer.key_bytes());
+            let (sig_b64, signed) = sign_soroban_auth_entry_authorized(
+                &encoded,
+                &signer,
+                &expected_signer,
+                TESTNET,
+                None,
+                CheckedConsumer::X402Create,
+                auth,
+            )
+            .await
+            .unwrap();
+            let vk = VerifyingKey::from_bytes(&expected_signer.0).unwrap();
+            vk.verify_strict(&preimage_hash(&encoded), &decode_signature(&sig_b64))
+                .unwrap();
+            assert_eq!(signed.id(), expected_id);
+            assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.sign_calls(), 1);
+        }
+    }
+
+    /// Binding mismatches on checked Testnet refuse with zero key accesses and
+    /// their exact wire code.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn sign_soroban_auth_entry_authorized_refuses_mismatched_bindings_before_key_access() {
+        use stellar_agent_network::signing::test_support::TESTNET_SIGNER_SEED;
+        use stellar_agent_soroban_auth::AuthCredentialsVersion;
+        use stellar_xdr::{Hash, Limits, WriteXdr};
+
+        let bound_key = CountingSigner::new(TESTNET_SIGNER_SEED).key_bytes();
+        let expected_signer = stellar_strkey::ed25519::PublicKey(bound_key);
+        let other_signer = stellar_strkey::ed25519::PublicKey([0x77; 32]);
+
+        let cases: [(&str, &str); 6] = [
+            ("type10-address", "sep43.invalid_address"),
+            ("nonce", "sep43.protected_authorization_refused"),
+            ("expiration", "sep43.protected_authorization_refused"),
+            ("expected-signer", "sep43.protected_authorization_refused"),
+            ("foreign-network", "sep43.protected_authorization_refused"),
+            ("passphrase-override", "sep43.invalid_network_passphrase"),
+        ];
+
+        for (case, expected_code) in cases {
+            let fixture = testnet_soroban_fixture(&format!("sep43-checked-refuse-{case}")).await;
+            let auth = fixture.resolve_intent().await;
+            let (encoded, signer_key, passphrase) = match case {
+                "type10-address" => {
+                    let mut pre = fixture.preimage(AuthCredentialsVersion::V2);
+                    let HashIdPreimage::SorobanAuthorizationWithAddress(ref mut v2) = pre else {
+                        panic!("type 10 preimage");
+                    };
+                    v2.address = account_address(&other_signer);
+                    (
+                        pre.to_xdr_base64(Limits::none()).unwrap(),
+                        &expected_signer,
+                        TESTNET,
+                    )
+                }
+                "nonce" => {
+                    let mut pre = fixture.preimage(AuthCredentialsVersion::V1);
+                    let HashIdPreimage::SorobanAuthorization(ref mut v1) = pre else {
+                        panic!("type 9 preimage");
+                    };
+                    v1.nonce += 1;
+                    (
+                        pre.to_xdr_base64(Limits::none()).unwrap(),
+                        &expected_signer,
+                        TESTNET,
+                    )
+                }
+                "expiration" => {
+                    let mut pre = fixture.preimage(AuthCredentialsVersion::V1);
+                    let HashIdPreimage::SorobanAuthorization(ref mut v1) = pre else {
+                        panic!("type 9 preimage");
+                    };
+                    v1.signature_expiration_ledger += 1;
+                    (
+                        pre.to_xdr_base64(Limits::none()).unwrap(),
+                        &expected_signer,
+                        TESTNET,
+                    )
+                }
+                "expected-signer" => (
+                    fixture
+                        .preimage(AuthCredentialsVersion::V1)
+                        .to_xdr_base64(Limits::none())
+                        .unwrap(),
+                    &other_signer,
+                    TESTNET,
+                ),
+                "foreign-network" => {
+                    let mut pre = fixture.preimage(AuthCredentialsVersion::V1);
+                    let HashIdPreimage::SorobanAuthorization(ref mut v1) = pre else {
+                        panic!("type 9 preimage");
+                    };
+                    v1.network_id = Hash(mainnet_network_id());
+                    (
+                        pre.to_xdr_base64(Limits::none()).unwrap(),
+                        &expected_signer,
+                        MAINNET,
+                    )
+                }
+                "passphrase-override" => (
+                    fixture
+                        .preimage(AuthCredentialsVersion::V1)
+                        .to_xdr_base64(Limits::none())
+                        .unwrap(),
+                    &expected_signer,
+                    TESTNET,
+                ),
+                _ => unreachable!(),
+            };
+            let passphrase_override = (case == "passphrase-override").then_some(MAINNET);
+            let signer = CountingSigner::new(TESTNET_SIGNER_SEED);
+            let err = sign_soroban_auth_entry_authorized(
+                &encoded,
+                &signer,
+                signer_key,
+                passphrase,
+                passphrase_override,
+                CheckedConsumer::X402Create,
+                auth,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(signer.key_accesses(), 0, "{case}: zero key accesses");
+            assert_eq!(err.wire_code(), expected_code, "{case}: wire code");
+        }
+    }
+
+    /// `_admitted` accepts a muxed contract through decoding so the authorization
+    /// check refuses it rather than `sep43.invalid_xdr`.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn sign_soroban_auth_entry_authorized_admitted_passes_muxed_to_authorization() {
+        use stellar_agent_network::signing::test_support::TESTNET_SIGNER_SEED;
+        use stellar_agent_soroban_auth::AuthCredentialsVersion;
+
+        let admission = muxed_contract_admission_at_30().await;
+        let fixture = testnet_soroban_fixture("sep43-checked-admitted").await;
+        let auth = fixture.resolve_intent().await;
+        let encoded = with_muxed_contract_arg(fixture.preimage(AuthCredentialsVersion::V1));
+        let signer = CountingSigner::new(TESTNET_SIGNER_SEED);
+        let expected_signer = stellar_strkey::ed25519::PublicKey(signer.key_bytes());
+        let err = sign_soroban_auth_entry_authorized_admitted(
+            &encoded,
+            &signer,
+            &expected_signer,
+            TESTNET,
+            None,
+            CheckedConsumer::X402Create,
+            auth,
+            &admission,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(signer.key_accesses(), 0);
+        assert_eq!(err.wire_code(), "sep43.protected_authorization_refused");
     }
 }

@@ -1,103 +1,84 @@
-//! `stellar-agent pool list` subcommand.
-//!
-//! Lists all pool channels with BIP-44 index, G-strkey public key, and the
-//! current on-chain sequence number fetched via `fetch_account`.  Reads the
-//! pool configuration from the profile TOML (persisted by `pool init`).
-//!
-//! # Output
-//!
-//! JSON array of per-channel objects.
+//! `pool list`: shows the channels of the pool with their current sequence numbers.
+
+use std::io::Write;
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::fetch_account;
 use stellar_agent_pool::PoolError;
 
+use super::{pool_err_to_wallet_err, print_error};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::render_json;
+use crate::common::render::{escape_for_terminal, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `stellar-agent pool list`.
 #[derive(Debug, Args)]
-pub struct PoolListArgs {
-    /// Profile name.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct PoolListArgs {
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    pub(super) output: OutputFormat,
 }
 
-/// Per-channel entry in the `pool list` output.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct PoolChannelEntry {
-    /// BIP-44 derivation index (`m/44'/148'/index'`).
-    pub index: u32,
-    /// `G...` Stellar strkey (public; no secret).
-    pub public_key: String,
-    /// Current on-chain sequence number, or `null` if the RPC fetch failed.
+#[derive(Debug, Serialize)]
+struct PoolChannelEntry {
+    index: u32,
+    public_key: String,
+    /// Absent when the account could not be read. The command still succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence_number: Option<i64>,
+    sequence_number: Option<i64>,
 }
 
-/// Result of `pool list`.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct PoolListResult {
-    /// Total pool size.
-    pub pool_size: usize,
-    /// Per-channel entries.
-    ///
-    /// Sequence numbers are fetched live from the network; `in_flight` is
-    /// always `false` in a stateless CLI invocation.  Live per-channel
-    /// in-flight status is available from the concurrent-submission allocator.
-    pub channels: Vec<PoolChannelEntry>,
-    /// Interpretation note.
-    ///
-    /// Channel sequence numbers reflect the live on-chain state fetched at
-    /// list time.  In-flight status reflects the persisted config of a
-    /// stateless CLI process — `in_flight: false` does NOT mean "safe to
-    /// flood"; live utilisation is tracked by the concurrent-submission
-    /// allocator.
-    pub note: &'static str,
+#[derive(Debug, Serialize)]
+struct PoolListResult {
+    pool_size: usize,
+    channels: Vec<PoolChannelEntry>,
+    note: &'static str,
 }
 
-fn pool_err_to_wallet_err(e: &PoolError) -> WalletError {
-    WalletError::Internal(InternalError::UnexpectedState {
-        detail: e.to_string(),
-    })
+fn render_table(result: &PoolListResult) -> std::io::Result<String> {
+    let mut lines = Vec::new();
+    if result.channels.is_empty() {
+        lines.push("The pool has no channels.".to_owned());
+    } else {
+        lines.push(format!(
+            "{:<5}  {:<56}  sequence_number",
+            "index", "public_key"
+        ));
+        for channel in &result.channels {
+            let sequence_number = channel
+                .sequence_number
+                .map_or_else(|| "-".to_owned(), |n| n.to_string());
+            lines.push(format!(
+                "{:<5}  {:<56}  {sequence_number}",
+                channel.index,
+                escape_for_terminal(&channel.public_key)
+            ));
+        }
+    }
+    lines.push(format!("pool_size: {}", result.pool_size));
+    lines.push(format!("note: {}", escape_for_terminal(result.note)));
+    Ok(lines.join("\n"))
 }
 
-/// Runs `stellar-agent pool list`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err`; errors are captured in the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &PoolListArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
+/// Runs `pool list` and returns the exit code.
+pub(super) async fn run(args: &PoolListArgs) -> i32 {
+    run_to(args, &mut std::io::stdout()).await
+}
+
+/// [`run`] with its output injected, for the tests.
+pub(super) async fn run_to(args: &PoolListArgs, out: &mut (dyn Write + Send)) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    // Reconciled: a profile file whose owner-key coordinate names a different
-    // profile is refused rather than used under this name.
+    // Reconciled, so that a profile file copied from another name is refused.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!(error = %e, "profile access refused");
-            render_json(&profile_access_envelope(&e));
-            return 1;
+            return print_error(out, &profile_access_envelope(&e), args.output);
         }
     };
 
@@ -105,8 +86,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
         Some(c) => c,
         None => {
             let err = pool_err_to_wallet_err(&PoolError::NotInitialised);
-            render_json(&Envelope::<()>::err(&err));
-            return 1;
+            return print_error(out, &Envelope::err(&err), args.output);
         }
     };
 
@@ -114,8 +94,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
     let client = match context.primary_client() {
         Ok(c) => c,
         Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
+            return print_error(out, &Envelope::err(&e), args.output);
         }
     };
 
@@ -135,13 +114,10 @@ pub async fn run(args: &PoolListArgs) -> i32 {
     let result = PoolListResult {
         pool_size: pool_cfg.pool_size,
         channels,
-        note: "sequence numbers are live on-chain; in_flight status reflects persisted \
-               config of a stateless CLI process (live utilisation arrives with the \
-               concurrent-submission allocator)",
+        note: "sequence numbers were read from the network just now",
     };
 
-    render_json(&Envelope::ok(result));
-    0
+    print_success(out, result, args.output, render_table)
 }
 
 #[cfg(test)]

@@ -1,51 +1,20 @@
-//! Shared defence-in-depth middleware for the wallet's loopback-only HTTP
-//! listeners.
+//! What the wallet's browser-facing listeners share, so that their defenses
+//! and pages cannot drift apart.
 //!
-//! [`stellar-agent-webauthn-bridge`](https://docs.rs/stellar-agent-webauthn-bridge)
-//! and [`stellar-agent-approval-ui`](https://docs.rs/stellar-agent-approval-ui)
-//! each run independent loopback axum listeners with the same browser-facing
-//! threat model: DNS rebinding, cross-origin state-changing requests, and
-//! response caching/sniffing/framing by an untrusted page. A listener the
-//! browser reaches at `http://localhost:<port>` binds both `127.0.0.1` and
-//! `::1` on that port through [`loopback_pair`]. This crate is the single
-//! implementation of the three tower layers that guard against that threat
-//! model, so the listeners cannot silently drift apart.
+//! The threat is a web page the operator opens, or another account on the
+//! host, that tries to reach a listener, act through it, or pose as it.
 //!
-//! - [`host_header`] — `Host:` header allowlist (DNS-rebinding defence).
-//! - [`origin_header`] — `Origin:` header allowlist on state-changing methods.
-//! - [`security_headers`] — hardened response headers + CSP on every response.
+//! - [`host_header`] and [`origin_header`] check the names a request carries, for
+//!   a listener at `http://localhost:<port>` or `http://127.0.0.1:<port>`.
+//! - [`signed_origin`] does so for a listener at one HTTPS origin.
+//! - [`security_headers`] hardens the responses.
+//! - [`loopback_pair`] holds both addresses that `localhost` can mean, and
+//!   [`join_or_abort`] requests cancellation of a listener's task when the deadline
+//!   expires and waits for the task to end.
+//! - [`escape`] and [`brand`] render the pages, and [`request_trace`] keeps
+//!   secrets in a path out of the log.
 //!
-//! Each consumer constructs the layers with its own bound [`std::net::SocketAddr`]
-//! and applies them via `Router::layer`. The layers read only the port, so
-//! one router serves both sockets of a pair.
-//!
-//! [`loopback_pair`] is the server surface: [`LoopbackPair`] holds
-//! `127.0.0.1:<port>` and `[::1]:<port>` together before a ceremony creates
-//! any token, and [`PairServer`] serves one router on both and closes both
-//! together. A ceremony that cannot hold both addresses does not start.
-//!
-//! [`brand`] is the second shared surface: the stylesheet and inline mark the
-//! operator-facing pages render, plus [`brand::PageIdentity`], the optional
-//! per-deployment name and mark rendered inside that design. Kept here for the
-//! same reason as the middleware — one definition, so the listeners cannot
-//! drift apart. It fits inside the CSP [`security_headers`] sets and adds no
-//! served asset and no executable content.
-//!
-//! [`escape`] is the third: the single HTML-escaping definition every page
-//! applies to dynamic text.
-//!
-//! [`request_trace`] is the fourth: the route label each listener's request
-//! span records in place of the request path, which can carry a bearer
-//! secret.
-//!
-//! [`stellar-agent-approval-remote`](https://docs.rs/stellar-agent-approval-remote)
-//! serves over TLS on a private network rather than loopback; it uses the same
-//! response headers and the same brand surface, so it depends on this crate
-//! too.
-//!
-//! [`signed_origin`] holds the `Host` and `Origin` layers of a listener served
-//! at one owner-signed HTTPS origin, which admit that origin's exact bytes in
-//! place of the loopback forms.
+//! A loopback listener applies its three layers with [`guard_layers`].
 
 #![forbid(unsafe_code)]
 
@@ -58,7 +27,29 @@ pub mod request_trace;
 pub mod security_headers;
 pub mod signed_origin;
 
-pub use loopback_pair::{
-    LoopbackFamily, LoopbackPair, PAIR_BIND_ATTEMPTS, PairBindError, PairServer,
-};
+use std::net::SocketAddr;
+
+use axum::Router;
+
+use host_header::HostHeaderAllowlistLayer;
+use origin_header::OriginHeaderAllowlistLayer;
+use security_headers::SecurityHeadersLayer;
+
+pub use loopback_pair::{LoopbackFamily, LoopbackPair, PairBindError, PairServer, join_or_abort};
 pub use signed_origin::{SignedHostLayer, SignedOriginLayer};
+
+/// Wraps `router` in the checks of a loopback listener bound at `address`.
+///
+/// Only the port of `address` is read, so one router serves both sockets of a
+/// [`LoopbackPair`]. Pass the bound address, not a requested port `0`.
+///
+/// The layer added last runs first. The security headers are outermost, so that
+/// the refusals of the `Host` and `Origin` checks carry them too. A layer that the
+/// caller adds around the result runs before the checks, and its own answers lack
+/// the headers.
+pub fn guard_layers(router: Router, address: SocketAddr) -> Router {
+    router
+        .layer(OriginHeaderAllowlistLayer::new(address))
+        .layer(HostHeaderAllowlistLayer::new(address))
+        .layer(SecurityHeadersLayer::new())
+}

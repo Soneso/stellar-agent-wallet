@@ -1,5 +1,5 @@
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_post_hook_mismatch_keeps_consumed_proof() {
     use stellar_xdr::{
@@ -115,7 +115,7 @@ async fn toolset_canonical_post_hook_mismatch_keeps_consumed_proof() {
                 true,
             )
             .await;
-            run.issued_entries();
+            run.issued_entries("USD", &issuer);
             let destination = DESTINATIONS[usize::from(label == "mux-id")].0;
             run.grant_asset(destination, &asset);
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -150,11 +150,11 @@ async fn toolset_canonical_post_hook_mismatch_keeps_consumed_proof() {
             if edit.is_some() {
                 let (code, precondition) = match label {
                     "amount" | "destination" | "mux-id" | "issuer" | "code" | "asset-kind" => (
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         "toolset_restriction_mismatch",
                     ),
-                    "source" => ("network.mainnet_authorization_refused", "source_account"),
-                    "fee" => ("network.mainnet_authorization_refused", "fee_above_cap"),
+                    "source" => ("network.protected_authorization_refused", "source_account"),
+                    "fee" => ("network.protected_authorization_refused", "fee_above_cap"),
                     _ => ("simulation.divergence", "intent_divergence"),
                 };
                 assert_eq!(result["error"]["code"], code, "{label}: {result}");

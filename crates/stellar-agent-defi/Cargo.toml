@@ -11,10 +11,9 @@ keywords = ["stellar", "soroban", "defi", "wallet"]
 categories = ["cryptography::cryptocurrencies", "api-bindings"]
 
 [features]
-# Exposes test helper constructors, the mock adapter and the acceptance
-# submission recorder used by cross-crate tests. The recorder needs the
-# in-memory keyring, an owned temporary directory and a window store at an
-# explicit path. Never enable in production binaries.
+# Exposes a panicking registry assertion, the mock adapter and the acceptance
+# submission recorder to cross-crate tests. Never enable in production
+# binaries.
 test-helpers = [
     "dep:stellar-agent-test-support",
     "dep:tempfile",

@@ -1,175 +1,155 @@
-//! Read-only, redacted snapshot views over [`PendingApproval`] entries.
+//! Redacted views of pending entries for approval surfaces.
 //!
-//! [`PendingApprovalStore::snapshot`](super::store::PendingApprovalStore::snapshot)
-//! is the only way to enumerate the store's contents from outside this crate
-//! — `entries` stays private on the store itself. Every field exposed here is
-//! either public on-chain data or already redacted, matching the CLI
-//! `approve --id <nonce> --profile <name>` wallet-controlled summary. The CLI and
-//! resident approval-inbox servers share this non-secret rendering.
+//! A view holds display facts and no secret. A classic or contract payment
+//! shows what its stored envelope says, so an edited display field cannot
+//! change what the operator reads.
 
 use serde::Serialize;
 
-use crate::envelope_decode::{ClassicMemo, ClassicOperation, ClassicSummary};
+use crate::envelope_decode::{
+    ClassicMemo, ClassicOperation, ClassicSummary, ClassicTransactionKind,
+};
 
-use super::attest::classic_entry_summary;
+use super::attest::{ClassicEntry, classic_summary_for_entry};
+use super::inspection::InspectionReason;
 use super::rule_proposal::ContextRuleProposalSnapshot;
 use super::store::{ApprovalKind, PendingApproval, redact_g_strkey, redact_tx_hash};
 
-/// Read-only, non-secret view of a single pending approval entry.
+/// Number of leading hex characters of a package SHA-256 that an approval
+/// summary shows.
+pub const PACKAGE_SHASUM_DISPLAY_LEN: usize = 12;
+
+/// What an approval surface shows of one pending entry.
 ///
-/// Never carries raw secret material: `SignWithPasskey` / `RegisterPasskey`
-/// byte fields (`auth_digest`, `credential_id`, `csrf_token`, `user_handle`)
-/// and the `attestation_blob_b64` contents never appear here — only the same
-/// redacted / summary fields the CLI `approve --id <nonce> --profile <name>` prompt renders.
-///
-/// `Serialize` renders every field as JSON with no additional redaction: the
-/// fields on this type are already the non-secret, wallet-controlled summary
-/// (the same discipline as [`super::attestation`]'s digest-only surfaces), so
-/// this is the direct wire shape for `approve list` and any future
-/// approval-inbox surface.
+/// It never holds the attestation, a passkey challenge or credential, or a CSRF
+/// token. It serializes without further redaction, so a new field must be safe
+/// to print.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct PendingApprovalView {
-    /// Wallet-issued approval identifier
-    /// (see [`PendingApproval::approval_nonce`]).
+    /// Id the operator passes to `approve --id`.
     pub approval_nonce: String,
 
-    /// [`ApprovalKind::kind_name`] discriminator string.
+    /// Name of the entry's kind, as [`ApprovalKind::kind_name`] gives it.
     pub kind_name: &'static str,
 
-    /// Unix epoch timestamp (milliseconds) when this entry was created — or,
-    /// for an [`ApprovalKind::Rejected`] tombstone, when it was rejected.
+    /// When the entry was created, in Unix milliseconds. For a rejected entry,
+    /// when it was rejected.
     pub created_at_unix_ms: u64,
 
-    /// Unix epoch timestamp (milliseconds) when this entry expires.
+    /// When the entry expires, in Unix milliseconds.
     pub expires_at_unix_ms: u64,
 
-    /// Rule-provided explanation for requiring operator approval.
+    /// Why the policy rule requires approval, when the rule says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 
-    /// `true` if `expires_at_unix_ms <= now_unix_ms` at snapshot time.
+    /// Whether the entry had expired at the time of the view.
     pub expired: bool,
 
-    /// `true` if the entry already carries a recorded operator consent: an
-    /// HMAC attestation (`X402Payment` / `PaymentSimulated` / `ClaimSimulated` /
-    /// `TrustlineSimulated` / `TrustlineClawbackOptIn` / `RuleProposalSimulated` /
-    /// `MppChargeSimulated`) or a WebAuthn result (`SignWithPasskey` /
-    /// `RegisterPasskey`).
+    /// Whether the entry holds an operator consent: an attestation, or a
+    /// passkey result for the two passkey kinds. The consent is not verified
+    /// here.
     ///
-    /// Always `false` for `ToolsetFirstInvokeGate` (approval consumes the
-    /// entry immediately, so an entry of this kind in a snapshot is by
-    /// definition not yet approved), for `Rejected` (a rejection, not an
-    /// attestation), and for `Consumed` (a consumed entry no longer holds
-    /// consent).
+    /// Always `false` for a rejected or consumed entry, and for a toolset gate:
+    /// approving a gate records a grant and then tries to remove the entry.
     pub attested: bool,
 
-    /// Kind-specific, non-secret summary fields.
+    /// The durable record marks this entry revoked. Spent and rejected entries keep their decision.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
+
+    /// Why the current rules or signer prevent this request from being sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalidated_reason: Option<InspectionReason>,
+
+    /// What the entry would do.
     pub summary: ApprovalSummaryView,
 
-    /// Contract fee consent checked against the supplied intent and verified policy.
-    /// Absent from ordinary snapshots; consumers supply those bindings afresh.
+    /// The fee the operator consents to in a contract payment. Only
+    /// [`Self::sac_payment`] sets it, because it needs the intent and the
+    /// verified policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sac_fee_consent: Option<SacFeeConsentView>,
 }
 
-/// Display facts derived from a bound intent and verified policy metadata.
+/// The total fee cap of a contract payment and where it comes from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SacFeeConsentView {
-    /// Effective total bound, including resources and restoration.
+    /// Cap of the whole fee in stroops, including resources and restoration.
     #[serde(with = "crate::wire_stroops::u32")]
     pub total_cap_stroops: u32,
-    /// `signed_policy` or `testnet_default`, derived without a caller-supplied flag.
+    /// `signed_policy`, or `testnet_default` when the policy sets no cap.
     pub origin: &'static str,
 }
 
-/// Kind-specific summary fields rendered for [`PendingApprovalView::summary`].
+/// The kind-specific part of [`PendingApprovalView`].
 ///
-/// Mirrors the wallet-controlled rendering in the CLI `approve --id <nonce> --profile <name>` prompt:
-/// every field here is either public on-chain data or already redacted.
-///
-/// Serialises as a JSON object tagged with a `"kind"` discriminator
-/// (`"payment"`, `"trustline"`, `"claim"`, `"inconsistent"`, `"sign_with_passkey"`,
-/// `"register_passkey"`, `"toolset_first_invoke_gate"`, `"trustline_clawback_opt_in"`,
-/// `"rule_proposal"`, `"rejected"`), the same tagging convention as
-/// `stellar_agent_stablecoin::preview::GateDecisionView`.
-///
-/// Every value-denominated field (`amount_stroops`, `fee_stroops`,
-/// `limit_stroops`, `amount_min_stroops`, `amount_max_stroops`) is encoded as a decimal
-/// string via [`crate::wire_stroops`]: a JSON number backed by `f64` cannot
-/// represent an `i64`/`u32` stroop amount exactly once it exceeds `2^53`.
-/// `seq_num` and rule id lists are counts/ids, not value-denominated, and
-/// stay plain JSON numbers. The internal Rust field types are unchanged —
-/// only the served wire encoding differs — so the store schema and every
-/// in-crate consumer of these variants by field access are unaffected.
+/// It serializes as an object whose `kind` is the variant name in snake case.
+/// Amounts named `*_stroops` are decimal strings, because a JSON number loses
+/// precision above 2^53. Counts, ids and sequence numbers are JSON numbers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ApprovalSummaryView {
-    /// An x402 payment intent and its authenticated domain.
-    ///
-    /// The payee, the amount and the token contract are decoded from the
-    /// stored invocation, and all three are absent when that invocation is
-    /// not one `transfer(from, to, amount)` call.
+    /// An x402 payment. The terms are decoded from the stored invocation. A root
+    /// call other than `transfer(from, to, amount)` gives
+    /// [`Self::Inconsistent`]; the calls below the root are not shown.
     X402Payment {
-        /// Payee address.
-        payee: Option<String>,
-        /// Decimal token amount.
-        amount: Option<String>,
+        /// Payee address in full.
+        payee: String,
+        /// Amount in base units of the token.
+        amount: String,
         /// Token contract address.
-        asset: Option<String>,
-        /// Authenticated home domain.
+        asset: String,
+        /// Home domain the payment authenticates to.
         home_domain: Option<String>,
     },
 
-    /// [`ApprovalKind::PaymentSimulated`] summary, decoded from the envelope.
-    ///
-    /// Covers payments, path payments, account creation and contract
-    /// payments; for an account creation `to` is the new account,
-    /// `amount_stroops` its starting balance and `asset` is `"XLM"`.
+    /// A payment, path payment, account creation or contract payment, decoded
+    /// from the envelope. An account creation shows its starting balance in
+    /// `XLM`.
     Payment {
         /// Effective source G-strkey.
         source: String,
-        /// Destination as the envelope names it: a G-strkey, an M-strkey
-        /// for a muxed destination, or the C recipient of a contract payment.
+        /// Destination in full: a G, M or C address.
         to: String,
-        /// The G base account of a muxed `to`, shown on its own row so the
-        /// owner sees which account receives the funds. Absent for a G or C `to`.
+        /// The G account behind an M destination, so the operator sees which
+        /// account receives the funds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_base: Option<String>,
-        /// Amount the source pays in stroops, decimal-string encoded on the
-        /// wire (see [`stellar_agent_core::wire_stroops`](crate::wire_stroops)).
-        /// For a path payment, the most it pays.
+        /// Amount the source pays in stroops. For a path payment, the most it
+        /// pays.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_stroops: i64,
-        /// Asset the source pays (`"XLM"` or `"<code>:<issuer>"`).
+        /// Asset the source pays, `XLM` or `CODE:ISSUER`.
         asset: String,
         /// For a path payment, the asset the destination receives.
         #[serde(skip_serializing_if = "Option::is_none")]
         dest_asset: Option<String>,
-        /// For a path payment, the amount the destination receives (at least
-        /// this much for a strict send), decimal-string encoded.
+        /// For a path payment, the amount received in stroops. A strict send
+        /// gives at least this much.
         #[serde(
             with = "crate::wire_stroops::i64_opt",
             skip_serializing_if = "Option::is_none"
         )]
         dest_amount_stroops: Option<i64>,
-        /// The signed memo with its type preserved.
+        /// The memo of the transaction with its type.
         memo: ClassicMemo,
-        /// Transaction fee in stroops, decimal-string encoded.
+        /// Transaction fee in stroops.
         #[serde(with = "crate::wire_stroops::u32")]
         fee_stroops: u32,
         /// Transaction sequence number.
         seq_num: i64,
         /// For a contract payment, the part of `fee_stroops` that bids for
-        /// inclusion, decimal-string encoded.
+        /// inclusion.
         #[serde(
             serialize_with = "crate::wire_stroops::u32_opt::serialize",
             skip_serializing_if = "Option::is_none"
         )]
         inclusion_fee_stroops: Option<u32>,
-        /// For a contract payment, the Soroban resource part of
-        /// `fee_stroops`, including any restoration charge.
+        /// For a contract payment, the resource part of `fee_stroops`,
+        /// including restoration.
         #[serde(
             serialize_with = "crate::wire_stroops::u32_opt::serialize",
             skip_serializing_if = "Option::is_none"
@@ -177,16 +157,16 @@ pub enum ApprovalSummaryView {
         resource_fee_stroops: Option<u32>,
     },
 
-    /// [`ApprovalKind::TrustlineSimulated`] summary, decoded from the
-    /// envelope.
+    /// A trustline change, decoded from the envelope.
     Trustline {
         /// Trustline holder: the effective source G-strkey.
         holder: String,
         /// Asset code.
         asset_code: String,
-        /// Full issuer G-strkey the operator consents to trust.
+        /// Issuer in full, because the operator consents to trust it.
         asset_issuer: String,
-        /// Exact limit in stroops; `None` means unlimited.
+        /// New limit in stroops, or `None` for unlimited. Zero removes the
+        /// trustline.
         #[serde(with = "crate::wire_stroops::i64_opt")]
         limit_stroops: Option<i64>,
         /// Transaction fee in stroops.
@@ -194,188 +174,181 @@ pub enum ApprovalSummaryView {
         fee_stroops: u32,
         /// Transaction sequence number.
         seq_num: i64,
-        /// The signed memo and its type.
+        /// The memo with its type.
         memo: ClassicMemo,
     },
 
-    /// [`ApprovalKind::ClaimSimulated`] summary, decoded from the envelope.
-    ///
-    /// The envelope names the balance by id only; the balance's asset and
-    /// amount are ledger state the signed transaction does not carry.
+    /// A claim, decoded from the envelope. The envelope names only the balance
+    /// id; its asset and amount are ledger state.
     Claim {
-        /// `B...` strkey rendering of the balance id.
+        /// Balance id as a B strkey.
         balance_id_strkey: String,
         /// Claiming account: the effective source G-strkey.
         source: String,
-        /// Transaction fee in stroops, decimal-string encoded.
+        /// Transaction fee in stroops.
         #[serde(with = "crate::wire_stroops::u32")]
         fee_stroops: u32,
         /// Transaction sequence number.
         seq_num: i64,
-        /// The signed memo and its type.
+        /// The memo with its type.
         memo: ClassicMemo,
     },
 
-    /// An entry whose digest, envelope, context or recorded terms fail
-    /// verification.
-    /// It cannot be approved; it can be rejected.
+    /// An entry whose digest, envelope, context or recorded terms do not
+    /// verify. It can be rejected, not approved.
     Inconsistent {
-        /// `kind_name()` of the entry.
+        /// Kind name of the entry.
         original_kind_name: String,
         /// Why the entry cannot be shown or approved.
         reason: String,
     },
 
-    /// [`ApprovalKind::SignWithPasskey`] summary fields.
+    /// A passkey signature for a smart-account rule.
     SignWithPasskey {
-        /// First-5-last-5 redacted smart-account C-strkey.
+        /// The first and last five characters of the smart account.
         smart_account_redacted: String,
-        /// OZ context rule IDs being satisfied.
+        /// Ids of the context rules the signature satisfies.
         rule_ids: Vec<u32>,
         /// WebAuthn Relying Party identifier.
         rp_id: String,
     },
 
-    /// [`ApprovalKind::RegisterPasskey`] summary fields.
+    /// The registration of a new passkey for a smart account.
     RegisterPasskey {
-        /// First-5-last-5 redacted smart-account C-strkey.
+        /// The first and last five characters of the smart account.
         smart_account_redacted: String,
-        /// OZ context rule IDs being registered.
+        /// Ids of the context rules the new passkey is for.
         rule_ids: Vec<u32>,
         /// WebAuthn Relying Party identifier.
         rp_id: String,
     },
 
-    /// [`ApprovalKind::ToolsetFirstInvokeGate`] summary fields.
+    /// A toolset's first use of a capability.
     ToolsetFirstInvokeGate {
-        /// Toolset name requesting the capability.
+        /// Name of the toolset that asks.
         toolset_name: String,
-        /// Package version requesting consent.
+        /// Version of the installed package.
         package_version: String,
-        /// First 12 hex characters of the package SHA-256.
+        /// First [`PACKAGE_SHASUM_DISPLAY_LEN`] hex characters of the package
+        /// SHA-256.
         package_shasum_short: String,
-        /// Random identity of this installation.
+        /// Id of this installation. A new installation needs a new consent.
         install_id: String,
-        /// Signing-adjacent capability token requested.
+        /// The capability the toolset asks for.
         capability: String,
-        /// Complete destination from the validated stored terms: a G, M, or C
-        /// address for `sign-payment`, or a C-strkey for `sign-rule-create`.
+        /// Destination in full: a G, M or C address for `sign-payment`, a C
+        /// address for `sign-rule-create`.
         destination: String,
-        /// First-5-last-5 redaction of `destination` for diagnostics.
+        /// The first and last five characters of `destination`, for logs.
         destination_redacted: String,
-        /// The G base account of a muxed [`Self::ToolsetFirstInvokeGate::destination`].
+        /// The G account behind an M destination.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination_base: Option<String>,
-        /// Asset identifier.
+        /// The asset the grant covers.
         asset: String,
-        /// Minimum grant-bucket bound in stroops, decimal-string encoded.
+        /// Smallest amount the grant covers, in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_min_stroops: i64,
-        /// Maximum grant-bucket bound in stroops, decimal-string encoded.
+        /// Largest amount the grant covers, in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_max_stroops: i64,
     },
 
-    /// [`ApprovalKind::TrustlineClawbackOptIn`] summary fields.
+    /// A consent to trust an issuer that can claw back.
     TrustlineClawbackOptIn {
         /// CAIP-2 chain id.
         network: String,
         /// Asset code.
         code: String,
-        /// First-5-last-5 redacted issuer G-strkey.
-        issuer_redacted: String,
+        /// Issuer in full, because the operator accepts its clawback.
+        asset_issuer: String,
     },
 
-    /// [`ApprovalKind::RuleProposalSimulated`] summary fields (Package D, GH
-    /// issue #8).
-    ///
-    /// Carries the FULL resolved rule definition (`definition`) — not just a
-    /// flattened summary — because Leg 3's approval surfaces render every
-    /// operator-relevant field (context type, every signer with its
-    /// proposer tag, every policy, the override flags) so the operator
-    /// consents to exactly what will be installed. This is the same "shown
-    /// in full, non-secret" posture as `Payment` / `Claim`: every field here
-    /// is either public on-chain data or already redacted (`smart_account`
-    /// itself is never exposed — only its redaction).
+    /// The installation of a context rule. It carries the whole definition, so
+    /// the operator consents to every signer, policy and override flag that will
+    /// be installed.
     RuleProposal {
-        /// First-5-last-5 redacted smart-account C-strkey.
+        /// The first and last five characters of the smart account.
         smart_account_redacted: String,
         /// Network passphrase the proposal was simulated against.
         network_passphrase: String,
-        /// CAIP-2 chain ID.
+        /// CAIP-2 chain id.
         chain_id: String,
-        /// The fully-resolved rule definition snapshot.
+        /// The rule to install.
         definition: ContextRuleProposalSnapshot,
-        /// Hex-encoded `proposal_sha256` digest.
+        /// Digest of the proposal in lowercase hex.
         proposal_sha256_hex: String,
-        /// Pre-computed, non-secret one-line summary.
+        /// The stored one-line summary of the proposal.
         summary_line: String,
     },
 
-    /// [`ApprovalKind::MppChargeSimulated`] operator-visible terms.
+    /// An MPP charge. The full payer and recipient are in the stored entry.
     MppCharge {
-        /// Owning wallet profile.
+        /// Wallet profile that pays.
         profile: String,
-        /// CAIP-2 chain identifier.
+        /// CAIP-2 chain id.
         chain_id: String,
-        /// First-5-last-5 redacted payer G-strkey.
+        /// The first and last five characters of the payer.
         payer_redacted: String,
-        /// Bound request transport.
+        /// Transport of the paid request.
         transport: String,
-        /// Bound HTTPS authority or MCP server identifier.
+        /// HTTPS authority or MCP server identity.
         authority: String,
-        /// Bound HTTP path or MCP operation name.
+        /// HTTP path or MCP operation.
         target: String,
-        /// Canonical token amount.
+        /// Token amount as decimal text.
         amount: String,
-        /// Asset-contract C-strkey.
+        /// Token contract address in full.
         currency: String,
-        /// First-5-last-5 redacted recipient G- or C-strkey.
+        /// The first and last five characters of the recipient.
         recipient_redacted: String,
-        /// Challenge expiry as Unix seconds.
+        /// When the challenge expires, in Unix seconds.
         challenge_expires_at_unix: u64,
-        /// Simulated transaction fee in stroops, decimal-string encoded.
+        /// Simulated transaction fee in stroops.
         #[serde(with = "crate::wire_stroops::u32")]
         simulated_fee_stroops: u32,
     },
 
-    /// [`ApprovalKind::Rejected`] tombstone — carries no summary data, only
-    /// the kind name of the entry that was rejected.
+    /// A rejected entry. Its terms are gone.
     Rejected {
-        /// `kind_name()` of the entry before it was rejected.
+        /// Kind name of the entry before its rejection.
         original_kind_name: String,
     },
 
-    /// [`ApprovalKind::Consumed`] tombstone — carries no summary data, only
-    /// the kind name of the entry that was consumed, the value it was spent
-    /// on, and what is known about the outcome.
+    /// A consumed entry. Its terms are gone.
     Consumed {
-        /// `kind_name()` of the entry before it was consumed.
+        /// Kind name of the entry before its consumption.
         original_kind_name: String,
-        /// First-8-last-8 redaction of the value the approval was spent on:
-        /// the transaction hash for a submission, the final-envelope digest
-        /// of an x402 payment, or the proposal digest of a rule proposal.
+        /// The first and last eight characters of what the approval was spent
+        /// on. [`PendingApprovalStore::consume`](super::store::PendingApprovalStore::consume)
+        /// lists the value of each kind.
         tx_hash_redacted: String,
-        /// `confirmed` when the transaction reached a ledger, `unknown` while
-        /// its outcome is still to be reconciled. A rule proposal is spent
-        /// before its install starts, so its outcome stays `unknown`.
+        /// `confirmed` when the transaction was known on a ledger at the
+        /// consumption, else `unknown`. The value does not change later: a
+        /// receipt or a durable record holds the final outcome. A rule proposal
+        /// and an MPP charge are spent before anything is sent.
         outcome: String,
     },
 }
 
-/// Formats a trustline limit for wallet-controlled approval surfaces.
+/// The text of a trustline limit for the asset `code`, in units and in stroops.
+///
+/// It spells out removal and unlimited. `code` stands as it is: `native` is a
+/// valid issued code, which [`crate::asset_id::asset_code`] takes for XLM.
 #[must_use]
-pub fn format_trustline_limit(limit_stroops: Option<i64>) -> String {
+pub fn format_trustline_limit(limit_stroops: Option<i64>, code: &str) -> String {
     match limit_stroops {
         None => "unlimited".to_owned(),
         Some(0) => "0 stroops (removes the trustline)".to_owned(),
-        Some(n) => format!("{n} stroops"),
+        Some(n) => format!(
+            "{} {code} ({n} stroops)",
+            crate::amount::format_amount(i128::from(n))
+        ),
     }
 }
 
-/// A view of validated lasting intent facts, serialized with a `kind` tag.
-/// Amounts and the fee bound use decimal stroop strings. The memo preserves
-/// its type, and the policy digest uses its first and last eight hex characters.
+/// What an approval surface shows of a canonical intent. It serializes flat
+/// with a `kind` tag, and stroop amounts are decimal strings.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntentView {
     #[serde(flatten)]
@@ -388,72 +361,71 @@ pub struct IntentView {
     fee_at_most_stroops: u32,
 }
 
-/// The operation facts of an [`IntentView`]. Assets read `XLM` or
-/// `CODE:ISSUER`.
+/// The operation of an [`IntentView`]. Assets read `XLM` or `CODE:ISSUER`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IntentPayloadView {
     /// A classic payment.
     Pay {
-        /// The destination account.
+        /// Destination G or M address.
         destination: String,
-        /// The asset sent.
+        /// Asset sent.
         asset: String,
-        /// The amount, in stroops.
+        /// Amount in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_stroops: i64,
     },
-    /// The creation of an account.
+    /// An account creation.
     CreateAccount {
-        /// The new account.
+        /// New account.
         destination: String,
-        /// The starting balance asset, always `XLM`.
+        /// Always `XLM`.
         asset: String,
-        /// The starting balance, in stroops.
+        /// Starting balance in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         starting_balance_stroops: i64,
     },
     /// A trustline change.
     Trustline {
-        /// The issuer account.
+        /// Issuer account.
         issuer: String,
-        /// The asset code.
+        /// Asset code.
         code: String,
-        /// The limit, in stroops.
+        /// New limit in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         limit_stroops: i64,
-        /// The limit as text, which spells out removal and unlimited.
+        /// The limit as [`format_trustline_limit`] writes it.
         limit: String,
     },
-    /// An inbound claim.
+    /// A claim of a claimable balance.
     Claim {
-        /// The claimable balance ID as a `B` strkey.
+        /// Balance id as a B strkey.
         balance_id_strkey: String,
-        /// The asset claimed.
+        /// Asset claimed.
         asset: String,
-        /// The amount, in stroops.
+        /// Amount in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_stroops: i64,
-        /// The claimant account.
+        /// Account that claims.
         claimant: String,
     },
-    /// A classic-asset transfer to a contract.
+    /// A transfer of a classic asset to a contract.
     ContractPay {
-        /// The full C recipient.
+        /// Recipient C address in full.
         destination: String,
-        /// The asset sent.
+        /// Asset sent.
         asset: String,
-        /// The amount, in stroops.
+        /// Amount in stroops.
         #[serde(with = "crate::wire_stroops::i64")]
         amount_stroops: i64,
-        /// The inclusion bid the caller chose, in stroops.
+        /// Inclusion bid the caller chose, in stroops.
         #[serde(with = "crate::wire_stroops::u32_opt")]
         explicit_inclusion_bid_stroops: Option<u32>,
     },
 }
 
 impl IntentView {
-    /// Builds a display view from validated intent facts.
+    /// Builds the view of `intent`.
     #[must_use]
     pub fn new(intent: &super::intent::ClassicIntent) -> Self {
         use super::intent::{IntentAsset, IntentPayload, MemoFact};
@@ -489,6 +461,7 @@ impl IntentView {
                 limit_stroops: *limit_stroops,
                 limit: format_trustline_limit(
                     (*limit_stroops != i64::MAX).then_some(*limit_stroops),
+                    code,
                 ),
             },
             IntentPayload::Claim {
@@ -534,13 +507,13 @@ impl IntentView {
         }
     }
 
-    /// The operation facts.
+    /// The operation.
     #[must_use]
     pub fn payload(&self) -> &IntentPayloadView {
         &self.payload
     }
 
-    /// The CAIP-2 chain.
+    /// The CAIP-2 chain id.
     #[must_use]
     pub fn chain_id(&self) -> &str {
         &self.chain_id
@@ -564,10 +537,8 @@ impl IntentView {
         &self.memo
     }
 
-    /// The fee bound in stroops: a per-operation bound for classic intents,
-    /// or the total fee cap for a contract payment intent.
-    /// A classic bound is the explicit per-operation fee when chosen,
-    /// otherwise the tighter of the profile cap and the signed policy cap.
+    /// The fee bound in stroops. It bounds one operation of a classic intent,
+    /// and the total fee of a contract payment.
     #[must_use]
     pub fn fee_at_most_stroops(&self) -> u32 {
         self.fee_at_most_stroops
@@ -583,7 +554,7 @@ fn intent_balance_strkey(balance_id: &str) -> String {
     format!("{}", stellar_strkey::ClaimableBalance::V0(hash))
 }
 
-/// The G base account of a muxed `M...` destination; `None` for any other.
+/// The G account behind an M destination, or `None` for any other destination.
 fn muxed_base(destination: &str) -> Option<String> {
     crate::payment_accounts::PaymentAccount::parse(destination)
         .ok()
@@ -591,20 +562,16 @@ fn muxed_base(destination: &str) -> Option<String> {
         .map(|account| account.base_account().to_owned())
 }
 
-/// The summary of an envelope entry, decoded from its envelope, or
-/// [`ApprovalSummaryView::Inconsistent`] when the entry fails
-/// [`classic_entry_summary`].
-fn classic_summary_view(kind: &ApprovalKind) -> ApprovalSummaryView {
-    let inconsistent = |reason: String| ApprovalSummaryView::Inconsistent {
-        original_kind_name: kind.kind_name().to_owned(),
-        reason,
-    };
-    let summary = match classic_entry_summary(kind) {
-        Some(Ok(summary)) => summary,
-        Some(Err(error)) => return inconsistent(error.message()),
-        None => return inconsistent("the entry holds no classic transaction".to_owned()),
-    };
-    summary_view(summary)
+/// The summary of a classic entry, or [`ApprovalSummaryView::Inconsistent`]
+/// when its envelope does not verify.
+fn classic_summary_view(kind_name: &'static str, entry: ClassicEntry<'_>) -> ApprovalSummaryView {
+    match classic_summary_for_entry(entry) {
+        Ok(summary) => summary_view(summary),
+        Err(error) => ApprovalSummaryView::Inconsistent {
+            original_kind_name: kind_name.to_owned(),
+            reason: error.message(),
+        },
+    }
 }
 
 fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
@@ -615,8 +582,8 @@ fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
         memo,
         operation,
     } = summary;
-    // `classic_entry_summary` decodes each kind with the operations that kind
-    // accepts, so the operation determines the view.
+    // Each kind decodes only the operations it accepts, so the operation
+    // determines the view.
     match operation {
         ClassicOperation::Payment {
             destination,
@@ -719,20 +686,50 @@ fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
 }
 
 impl PendingApprovalView {
-    /// Builds C consent and response display from a retained entry and intent.
-    /// Reopened entries require the same verified policy binding. No cap or
-    /// origin is trusted from stored display metadata.
+    /// Returns whether the inbox entry records a spend or a rejection.
+    #[must_use]
+    pub fn is_tombstone(&self) -> bool {
+        matches!(
+            self.summary,
+            ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
+        )
+    }
+
+    /// Whether the entry still waits for its owner: it is not expired, holds no
+    /// consent, and has no rejection, revocation, invalidation, or spend.
+    ///
+    /// An inconsistent or passkey entry waits too, although no approval page can
+    /// approve it: its owner still has to act on it.
+    #[must_use]
+    pub fn awaits_decision(&self) -> bool {
+        !self.expired
+            && !self.attested
+            && !self.revoked
+            && self.invalidated_reason.is_none()
+            && !self.is_tombstone()
+    }
+
+    /// Builds the view of a contract payment with the fee cap the operator
+    /// consents to.
+    ///
+    /// The cap and its origin come from `intent` and `policy`, never from the
+    /// stored entry. A protected profile must have a signed cap; a standard one
+    /// falls back to the testnet default. The caller must pass the policy the
+    /// intent was built under.
     ///
     /// # Errors
-    /// Returns `approval.binding_mismatch` for disagreeing chains,
-    /// `approval.presence_policy_unavailable` for an unbound or incompatible
-    /// policy, `approval.entry_inconsistent` for mismatched facts, and the
-    /// closed SAC reasons for invalid data or insufficient fee consent.
+    /// - `approval.binding_mismatch` when the chains differ.
+    /// - `approval.presence_policy_unavailable` for a policy that does not fit
+    ///   `requirements`.
+    /// - `approval.entry_inconsistent` when the entry, the intent and the
+    ///   policy digest disagree.
+    /// - The contract payment refusals for invalid transaction data, a missing
+    ///   signed cap, or a fee above the cap.
     pub fn sac_payment(
         requirements: crate::profile::ProtectionRequirements,
         entry: &PendingApproval,
         intent: &super::ClassicIntent,
-        policy: Option<&crate::mainnet::verified_policy::VerifiedPolicy>,
+        policy: Option<&crate::protected::verified_policy::VerifiedPolicy>,
         now_unix_ms: u64,
     ) -> Result<Self, crate::error::WalletError> {
         use crate::sac_payment::{
@@ -807,45 +804,78 @@ impl PendingApprovalView {
         Ok(view)
     }
 
-    /// Builds a display view from a stored entry.
+    /// Builds the view of any entry.
     ///
-    /// A classic entry's summary is decoded from its envelope; its stored
-    /// `summary_*` fields are not read. A contextual contract payment also
-    /// requires its stored summary to agree with the envelope.
-    pub(super) fn from_entry(entry: &PendingApproval, now_unix_ms: u64) -> Self {
+    /// A classic summary is decoded from the envelope, and the stored
+    /// `summary_*` fields are not read. A contract payment also requires those
+    /// fields to match its envelope.
+    #[must_use]
+    pub fn from_entry(entry: &PendingApproval, now_unix_ms: u64) -> Self {
+        let inconsistent = |error: crate::error::WalletError| ApprovalSummaryView::Inconsistent {
+            original_kind_name: entry.kind.kind_name().to_owned(),
+            reason: error.message(),
+        };
         let summary = if let Err(error) = super::verify_entry_terms(&entry.kind) {
-            ApprovalSummaryView::Inconsistent {
-                original_kind_name: entry.kind.kind_name().to_owned(),
-                reason: error.message(),
-            }
+            inconsistent(error)
         } else {
             match &entry.kind {
                 ApprovalKind::X402Payment {
                     root_invocation_xdr,
                     home_domain,
                     ..
-                } => {
-                    use stellar_xdr::ReadXdr as _;
-                    let terms = stellar_xdr::SorobanAuthorizedInvocation::from_xdr_base64(
-                        root_invocation_xdr,
-                        stellar_agent_xdr_limits::untrusted_decode_limits(
-                            root_invocation_xdr.len(),
-                        ),
-                    )
-                    .ok()
-                    .as_ref()
-                    .and_then(super::store::x402_transfer_terms);
-                    ApprovalSummaryView::X402Payment {
-                        payee: terms.as_ref().map(|terms| terms.payee.clone()),
-                        amount: terms.as_ref().map(|terms| terms.amount.to_string()),
-                        asset: terms.map(|terms| terms.asset),
+                } => super::x402_entry_terms(root_invocation_xdr).map_or_else(
+                    inconsistent,
+                    |terms| ApprovalSummaryView::X402Payment {
+                        payee: terms.payee,
+                        amount: terms.amount.to_string(),
+                        asset: terms.asset,
                         home_domain: home_domain.clone(),
-                    }
-                }
+                    },
+                ),
 
-                ApprovalKind::PaymentSimulated { .. }
-                | ApprovalKind::TrustlineSimulated { .. }
-                | ApprovalKind::ClaimSimulated { .. } => classic_summary_view(&entry.kind),
+                ApprovalKind::PaymentSimulated {
+                    sac_payment_context: Some(_),
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::SacPayment(&entry.kind),
+                ),
+                ApprovalKind::PaymentSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Payment,
+                    },
+                ),
+                ApprovalKind::TrustlineSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Trustline,
+                    },
+                ),
+                ApprovalKind::ClaimSimulated {
+                    envelope_xdr_b64,
+                    envelope_sha256_hex,
+                    ..
+                } => classic_summary_view(
+                    entry.kind.kind_name(),
+                    ClassicEntry::Classic {
+                        envelope_xdr_b64,
+                        envelope_sha256_hex,
+                        classic_kind: ClassicTransactionKind::Claim,
+                    },
+                ),
                 ApprovalKind::SignWithPasskey {
                     smart_account_redacted,
                     rule_ids,
@@ -880,7 +910,10 @@ impl PendingApprovalView {
                     toolset_name: toolset_name.clone(),
                     install_id: install_id.clone(),
                     package_version: package_version.clone(),
-                    package_shasum_short: package_shasum.chars().take(12).collect(),
+                    package_shasum_short: package_shasum
+                        .chars()
+                        .take(PACKAGE_SHASUM_DISPLAY_LEN)
+                        .collect(),
                     capability: capability.clone(),
                     destination: destination.clone(),
                     destination_redacted: redact_g_strkey(destination),
@@ -896,7 +929,7 @@ impl PendingApprovalView {
                 } => ApprovalSummaryView::TrustlineClawbackOptIn {
                     network: network.clone(),
                     code: code.clone(),
-                    issuer_redacted: redact_g_strkey(issuer),
+                    asset_issuer: issuer.clone(),
                 },
                 ApprovalKind::RuleProposalSimulated {
                     smart_account_redacted,
@@ -911,10 +944,7 @@ impl PendingApprovalView {
                     network_passphrase: network_passphrase.clone(),
                     chain_id: chain_id.clone(),
                     definition: definition.clone(),
-                    proposal_sha256_hex: proposal_sha256
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
+                    proposal_sha256_hex: crate::hex::encode(proposal_sha256),
                     summary_line: summary_line.clone(),
                 },
                 ApprovalKind::MppChargeSimulated {
@@ -991,6 +1021,8 @@ impl PendingApprovalView {
             reason: entry.reason.clone(),
             expired: entry.is_expired(now_unix_ms),
             attested,
+            revoked: false,
+            invalidated_reason: None,
             summary,
             sac_fee_consent: None,
         }
@@ -1029,10 +1061,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_local_views_keep_actual_scope() {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::{ProtectionRequirements, caip2::Caip2};
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("local-view", chain);
+            let fixture = ProtectedConsentFixture::on_chain("local-view", chain);
             let requirements = fixture.profile().protection_requirements();
             let entry = fixtures::sac_payment_pending(chain, IntentAsset::Native);
             let now = entry.created_at_unix_ms;
@@ -1116,10 +1148,10 @@ mod tests {
     }
 
     fn refuses_sac_policy_scope(scope: Option<crate::profile::ProtectionRequirements>) {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::caip2::Caip2;
-        let fixture = MainnetConsentFixture::on_chain("sac-scope", Caip2::Testnet);
-        let policy = crate::mainnet::verified_policy::VerifiedPolicy::from_verified(
+        let fixture = ProtectedConsentFixture::on_chain("sac-scope", Caip2::Testnet);
+        let policy = crate::protected::verified_policy::VerifiedPolicy::from_verified(
             1,
             b"sac-scope",
             [0; 32],
@@ -1166,9 +1198,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn contract_consent_checks_intent_policy_and_fee_parts() {
-        use crate::approval::{IntentAsset, mainnet_fixtures::MainnetConsentFixture};
+        use crate::approval::{IntentAsset, protected_fixtures::ProtectedConsentFixture};
         use crate::profile::caip2::Caip2;
-        let fixture = MainnetConsentFixture::on_chain("consent", Caip2::Testnet);
+        let fixture = ProtectedConsentFixture::on_chain("consent", Caip2::Testnet);
         let entry = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
         let now = entry.created_at_unix_ms;
         let intent = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
@@ -1456,6 +1488,27 @@ mod tests {
         PendingApprovalStore::open(dir.path().join("default.toml")).unwrap()
     }
 
+    fn toolset_gate_entry(
+        toolset_name: &str,
+        destination: &str,
+        max_stroops: i64,
+    ) -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
+            toolset_name.to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            0,
+            max_stroops,
+            uid(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn snapshot_of_empty_store_is_empty() {
         let dir = TempDir::new().unwrap();
@@ -1659,20 +1712,7 @@ mod tests {
             DEFAULT_TTL_MS,
         )
         .unwrap();
-        let gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            muxed.clone(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let gate = toolset_gate_entry("my-toolset", &muxed, 1_000_000);
         store.insert(payment, TEST_NOW_MS).unwrap();
         store.insert(gate, TEST_NOW_MS).unwrap();
         let views = store.snapshot(TEST_NOW_MS);
@@ -1699,20 +1739,11 @@ mod tests {
     fn snapshot_renders_toolset_first_invoke_gate() {
         let dir = TempDir::new().unwrap();
         let mut store = open_store(&dir);
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         store.insert(entry, TEST_NOW_MS).unwrap();
 
         let views = store.snapshot(TEST_NOW_MS);
@@ -1748,11 +1779,8 @@ mod tests {
         let views = store.snapshot(TEST_NOW_MS);
         assert_eq!(views[0].kind_name, "TrustlineClawbackOptIn");
         match &views[0].summary {
-            ApprovalSummaryView::TrustlineClawbackOptIn {
-                issuer_redacted, ..
-            } => {
-                assert!(issuer_redacted.contains("..."));
-                assert!(!issuer_redacted.contains(TESTNET_USDC_ISSUER));
+            ApprovalSummaryView::TrustlineClawbackOptIn { asset_issuer, .. } => {
+                assert_eq!(asset_issuer, TESTNET_USDC_ISSUER);
             }
             other => panic!("expected TrustlineClawbackOptIn summary, got {other:?}"),
         }
@@ -1851,6 +1879,8 @@ mod tests {
         }
     }
 
+    /// An entry is expired from its expiry on. Only an undecided entry before
+    /// its expiry awaits a decision, whatever else holds after it.
     #[test]
     fn snapshot_flags_expired_entries() {
         let dir = TempDir::new().unwrap();
@@ -1870,6 +1900,27 @@ mod tests {
             !views_before[0].expired,
             "entry one ms before expiry must not be flagged expired"
         );
+
+        let path = dir.path().join("per-state.toml");
+        let [undecided, ..] = fixtures::insert_payment_per_state(&path, None);
+        let store = PendingApprovalStore::open(path).unwrap();
+        let created = store.get(&undecided).unwrap().created_at_unix_ms;
+        let awaiting = |now| {
+            let views = store.snapshot(now);
+            views
+                .iter()
+                .map(|view| (view.expired, view.awaits_decision()))
+                .collect::<Vec<_>>()
+        };
+        // Undecided, approved, rejected and spent.
+        let unexpired = [
+            (false, true),
+            (false, false),
+            (false, false),
+            (false, false),
+        ];
+        assert_eq!(awaiting(created), unexpired);
+        assert_eq!(awaiting(u64::MAX), [(true, false); 4]);
     }
 
     #[test]
@@ -2535,20 +2586,7 @@ mod tests {
     fn malformed_consent_terms_render_escaped() {
         const M_MAX: &str = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";
         let bad_m = format!("{}A", &M_MAX[..M_MAX.len() - 1]);
-        let mut gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "pay-tools".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            M_MAX.to_owned(),
-            "XLM".to_owned(),
-            0,
-            10,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let mut gate = toolset_gate_entry("pay-tools", M_MAX, 10);
         if let ApprovalKind::ToolsetFirstInvokeGate { destination, .. } = &mut gate.kind {
             destination.clone_from(&bad_m);
         }
@@ -2711,26 +2749,20 @@ mod tests {
         );
     }
 
+    /// The view shows the terms of the stored invocation, not the stored
+    /// summary. An invocation that is no transfer, and one that does not
+    /// decode, have no terms, so the entry is inconsistent.
     #[test]
     fn x402_view_renders_invocation_terms() {
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, InvokeContractArgs, PublicKey, ScAddress, ScVal,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Uint256, WriteXdr as _,
-        };
-        let account = |byte| {
-            ScVal::Address(ScAddress::Account(AccountId(
-                PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-            )))
-        };
-        let root = |function: &str| SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash([7; 32]))),
-                function_name: function.try_into().unwrap(),
-                args: vec![account(4), account(5), ScVal::from(1_234_i128)]
-                    .try_into()
-                    .unwrap(),
-            }),
-            sub_invocations: vec![].try_into().unwrap(),
+        use stellar_xdr::WriteXdr as _;
+        let root = |function: &str| {
+            stellar_agent_test_support::xdr_fixtures::token_invocation(
+                [7; 32],
+                function,
+                fixtures::sc_account(4),
+                fixtures::sc_account(5),
+                1_234,
+            )
         };
         let mut entry = PendingApproval::new_x402_pending(
             &[1; 32],
@@ -2763,39 +2795,44 @@ mod tests {
         };
         assert_eq!(
             payee,
-            Some(
-                stellar_strkey::ed25519::PublicKey([5; 32])
-                    .to_string()
-                    .to_string()
-            )
+            stellar_strkey::ed25519::PublicKey([5; 32])
+                .to_string()
+                .as_str()
         );
-        assert_eq!(amount.as_deref(), Some("1234"));
+        assert_eq!(amount, "1234");
         assert_eq!(
             asset,
-            Some(stellar_strkey::Contract([7; 32]).to_string().to_string())
+            stellar_strkey::Contract([7; 32]).to_string().as_str()
         );
         assert_eq!(home_domain.as_deref(), Some("merchant.example.invalid"));
 
-        let ApprovalKind::X402Payment {
-            root_invocation_xdr,
-            ..
-        } = &mut entry.kind
-        else {
-            unreachable!()
-        };
-        *root_invocation_xdr = root("approve")
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .unwrap();
-        let ApprovalSummaryView::X402Payment {
-            payee,
-            amount,
-            asset,
-            ..
-        } = PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary
-        else {
-            panic!("x402")
-        };
-        assert_eq!((payee, amount, asset), (None, None, None));
+        for unreadable in [
+            root("approve")
+                .to_xdr_base64(stellar_xdr::Limits::none())
+                .unwrap(),
+            "AAAA".to_owned(),
+        ] {
+            let ApprovalKind::X402Payment {
+                root_invocation_xdr,
+                ..
+            } = &mut entry.kind
+            else {
+                unreachable!()
+            };
+            root_invocation_xdr.clone_from(&unreadable);
+            let ApprovalSummaryView::Inconsistent {
+                original_kind_name,
+                reason,
+            } = PendingApprovalView::from_entry(&entry, TEST_NOW_MS).summary
+            else {
+                panic!("{unreadable}")
+            };
+            assert_eq!(original_kind_name, "X402Payment");
+            assert!(
+                reason.contains("its invocation is not a readable token transfer"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -2823,7 +2860,7 @@ mod tests {
             else {
                 panic!("payment");
             };
-            assert_eq!(payee, Some(destination.to_string()));
+            assert_eq!(payee, destination.to_string());
         }
     }
 
@@ -2896,22 +2933,12 @@ mod tests {
     /// from the stored record, and asserts that the reloaded entry keeps its
     /// kind and renders as inconsistent.
     fn assert_gate_request_without_fields_is_inconsistent(missing: &[&str]) {
-        use crate::approval::process_uid_for_attestation;
         let dir = TempDir::new().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         let nonce = entry.approval_nonce.clone();
         let path = dir.path().join("legacy.toml");
         let now = crate::timefmt::now_unix_ms().unwrap();

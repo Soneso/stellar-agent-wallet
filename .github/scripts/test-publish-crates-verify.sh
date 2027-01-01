@@ -77,8 +77,8 @@ case "${1:-}" in
     case "$behavior" in
       success) echo "   Uploading $name"; exit 0 ;;
       exists) echo "error: failed to publish $name to registry at https://crates.io"; echo "crate version is already uploaded"; exit 101 ;;
-      ratelimit) echo "error: the remote server responded with an error (status 429 Too Many Requests)"; exit 101 ;;
-      fail) echo "error: some other failure"; exit 101 ;;
+      index-network) echo "error: no matching package named \`$name\` found: connection closed"; exit 101 ;;
+      "error "*) echo "error: ${behavior#error }"; exit 101 ;;
     esac
     ;;
   *)
@@ -253,17 +253,51 @@ if run_case "$label" 0 "exists\n" "500\n200 $TARGET_SUM\n"; then
   report "$label" "$before"
 fi
 
-label="rate limited, then uploaded"
+# Each text that marks a rate limit is enough on its own.
+for text in "status 429" "Too Many Requests" "rate limit"; do
+  label="rate limited with '$text', then uploaded"
+  before=$failures
+  if run_case "$label" 0 "error the registry refused the upload: $text\nsuccess\n" "200 $TARGET_SUM\n"; then
+    [ "$(count_lines "$STATE/sleep.log" '^sleep 620$')" -eq 1 ] || fail "$label" "expected one 620 s wait"
+    expect_output "$label" "UPLOADED $TARGET (attempt 2)"
+    report "$label" "$before"
+  fi
+done
+
+# The last answer also matches the network branch, whose limit is higher.
+label="rate limited until the bound"
 before=$failures
-if run_case "$label" 0 "ratelimit\nsuccess\n" "200 $TARGET_SUM\n"; then
-  [ "$(count_lines "$STATE/sleep.log" 'sleep 620')" -eq 1 ] || fail "$label" "expected one 620 s wait"
-  expect_output "$label" "UPLOADED $TARGET (attempt 2)"
+if run_case "$label" 1 "$(printf 'error status 429\\n%.0s' 1 2 3 4 5 6)error status 429: connection closed\n" "200 $TARGET_SUM\n"; then
+  [ "$(count_lines "$STATE/cargo.log" "publish -p $TARGET ")" -eq 7 ] || fail "$label" "expected 7 uploads"
+  [ "$(count_lines "$STATE/sleep.log" '^sleep 620$')" -eq 6 ] || fail "$label" "expected 6 waits of 620 s"
+  [ "$(count_lines "$STATE/sleep.log" '')" -eq 6 ] || fail "$label" "waited for another reason"
+  expect_output "$label" "FAIL $TARGET rc=101 (attempt 7)"
+  expect_no_publish_of "$label" "$LATER"
   report "$label" "$before"
 fi
 
+label="index wait until the bound"
+before=$failures
+if run_case "$label" 1 "$(printf 'index-network\\n%.0s' 1 2 3 4 5 6 7)" "200 $TARGET_SUM\n"; then
+  [ "$(count_lines "$STATE/sleep.log" '^sleep 60$')" -eq 6 ] || fail "$label" "expected 6 waits of 60 s"
+  [ "$(count_lines "$STATE/sleep.log" '')" -eq 6 ] || fail "$label" "waited for another reason"
+  expect_output "$label" "FAIL $TARGET rc=101 (attempt 7)"
+  report "$label" "$before"
+fi
+
+for text in "packaged 35 files, 429.0KiB (96.1KiB compressed)" "too many open files"; do
+  label="other publish failure with '$text'"
+  before=$failures
+  if run_case "$label" 1 "error $text\n" "200 $TARGET_SUM\n"; then
+    expect_output "$label" "FAIL $TARGET rc=101 (attempt 1)"
+    [ "$(count_lines "$STATE/sleep.log" '')" -eq 0 ] || fail "$label" "waited before failing"
+    report "$label" "$before"
+  fi
+done
+
 label="other publish failure"
 before=$failures
-if run_case "$label" 1 "fail\n" ""; then
+if run_case "$label" 1 "error some other failure\n" ""; then
   expect_output "$label" "FAIL $TARGET rc=101"
   [ "$(count_lines "$STATE/curl.log" "/$TARGET/")" -eq 0 ] || fail "$label" "read a checksum after a failed upload"
   report "$label" "$before"

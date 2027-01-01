@@ -20,8 +20,6 @@ mod key_rotation_invalidates;
 mod key_too_short;
 #[path = "nonce/load_key_error_paths.rs"]
 mod load_key_error_paths;
-#[path = "nonce/load_key_panic_unwinds_through_zeroizing_scope.rs"]
-mod load_key_panic_unwinds_through_zeroizing_scope;
 #[path = "nonce/mint_verify_round_trip.rs"]
 mod mint_verify_round_trip;
 #[path = "nonce/osrng_key_generation.rs"]

@@ -46,9 +46,8 @@
 //! compared with the verifier pin, and each live policy with the policy pins.
 //! All 32 bytes of the live code hash must equal the pinned hash. A CAP-85
 //! external reference must also match its pinned owner, tag, and full
-//! resolved hash. An empty policy-pin list
-//! checks no policy code, so pins do not detect a policyless rule gaining a
-//! policy outside the wallet. During a `migrate-verifier` pair, the migrating
+//! resolved hash. A rule with a live policy whose record pins no policy
+//! refuses with `sa.policy_pin_missing`. During a `migrate-verifier` pair, the migrating
 //! rule skips its verifier pin check. Drift refuses with
 //! `sa.verifier_hash_drift` / `sa.policy_hash_drift`, and a check that cannot
 //! run refuses with `sa.pin_check_unavailable`. A rule whose record holds
@@ -60,10 +59,9 @@
 //! through an independently authorized rule. A rule without a pin record has
 //! no code check.
 //!
-//! # Mainnet defence
+//! # Profile refusal
 //!
-//! Structurally refused (`network.mainnet_write_forbidden`) before any RPC
-//! call or key-material access.
+//! Mainnet and protected testnet refuse before flag validation, RPC or key access.
 //!
 //! # Wire codes rendered
 //!
@@ -76,6 +74,7 @@
 //! - `sa.verifier_hash_drift`: `SaError::VerifierHashDrift`
 //! - `sa.policy_hash_drift`: `SaError::PolicyHashDrift`
 //! - `sa.pinned_policy_absent`: `SaError::PinnedPolicyAbsent`
+//! - `sa.policy_pin_missing`: `SaError::PolicyPinMissing`
 //! - `sa.pinned_verifier_absent`: `SaError::PinnedVerifierAbsent`
 //! - `sa.wasm_pin_incomplete`: `SaError::WasmPinIncomplete`
 //! - `sa.pin_check_unavailable`: `SaError::PinCheckUnavailable`
@@ -105,42 +104,34 @@ use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::SaInvocationResult;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{AuthError, NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{AuthError, ValidationError, WalletError};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::submit::redact_tx_hash;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
+use stellar_agent_smart_account::deployment::failed_invocation_result;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
 use stellar_agent_smart_account::submit::{
     Ed25519RuleSigner, PinCheck, SubmitInvokeArgs, submit_signed_invoke,
 };
-use stellar_xdr::{HostFunction, InvokeContractArgs, Limits, ReadXdr as _, ScSymbol, ScVal, VecM};
+use stellar_agent_xdr_limits::untrusted_decode_limits;
+use stellar_xdr::{HostFunction, InvokeContractArgs, ReadXdr as _, ScSymbol, ScVal, VecM};
 use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, construct_signers_manager_from_fields, load_command_profile,
-    map_access_error, open_audit_writer, open_verifier_registry, signing_secondary_rpc_url,
-    wrap_sa_error,
+    SignerSourceFlags, WriteEntry, construct_signers_manager_from_fields, open_audit_writer,
+    open_verifier_registry, parse_contract_flag, signing_secondary_rpc_url, wrap_sa_error,
+    write_entry,
 };
 use crate::commands::value_audit::write_row_logged;
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
-};
-use crate::common::render::{render_json, sanitize_for_table};
-use crate::common::resolve_profile_name;
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
+use crate::common::render::{print_table_error, render_json, sanitize_for_table};
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ExecuteArgs
@@ -149,18 +140,18 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 /// Arguments for `smart-account execute`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct ExecuteArgs {
+pub(super) struct ExecuteArgs {
     /// Smart-account C-strkey whose rule authorises the call (`auth_address`).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// External target contract C-strkey (`target_contract`).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub contract: String,
+    contract: String,
 
     /// Contract function to invoke.
     #[arg(long, value_name = "NAME", required = true)]
-    pub function: String,
+    function: String,
 
     /// Standard-base64 XDR `ScVal` argument. Repeatable; order preserved.
     ///
@@ -170,7 +161,7 @@ pub struct ExecuteArgs {
     /// submission, so the value validated is exactly the value sent.
     #[arg(long = "arg", value_name = "SCVAL_BASE64",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub arg: Vec<String>,
+    arg: Vec<String>,
 
     /// Context rule id(s) whose signers authorise this call.
     ///
@@ -181,7 +172,7 @@ pub struct ExecuteArgs {
     /// caller's mistake before submission. Repeatable.
     #[arg(long = "auth-rule-id", value_name = "U32", required = true,
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Name of the environment variable holding the rule signer's Ed25519
     /// seed (S-strkey).
@@ -192,7 +183,7 @@ pub struct ExecuteArgs {
     /// funded-source check other secret-env signers get is skipped (a rule
     /// key has no on-chain account).
     #[arg(long, value_name = "VAR", required = true)]
-    pub rule_signer_ed25519_secret_env: String,
+    rule_signer_ed25519_secret_env: String,
 
     /// Fail closed BEFORE signing if the seed-derived public key differs
     /// from this 64-hex-character value.
@@ -200,7 +191,7 @@ pub struct ExecuteArgs {
     /// Surfaces a misconfigured `--rule-signer-ed25519-secret-env` client-side
     /// instead of as an on-chain `NotAllowed`.
     #[arg(long, value_name = "64_HEX", value_parser = RuleSignerHexFlag)]
-    pub expect_rule_signer: Option<String>,
+    expect_rule_signer: Option<String>,
 
     /// Ed25519-verifier contract C-strkey override.
     ///
@@ -208,47 +199,45 @@ pub struct ExecuteArgs {
     /// Ed25519 verifier for the target network (deploy one via
     /// `smart-account deploy-ed25519-verifier`).
     #[arg(long, value_name = "C_STRKEY")]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Fee-payer signer-source mode and Ledger derivation index.
     ///
     /// The funded source account that pays the transaction fee and signs
     /// the envelope — distinct from the rule signer.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     /// Only both endpoints stored in the profile authorize retained charge closure.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -257,24 +246,23 @@ pub struct ExecuteArgs {
 
 /// Result envelope for `smart-account execute`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecuteResult {
+struct ExecuteResult {
     /// Always `"submitted"` on success.
-    pub status: String,
+    status: String,
     /// External target contract C-strkey.
-    pub contract: String,
+    contract: String,
     /// Contract function invoked.
-    pub function: String,
+    function: String,
     /// Number of `ScVal` arguments passed.
-    pub arg_count: u32,
+    arg_count: u32,
     /// Context rule IDs that authorised the call.
-    pub auth_rule_ids: Vec<u32>,
+    auth_rule_ids: Vec<u32>,
     /// First 8 hex characters of the rule signer's raw Ed25519 public key.
-    pub rule_signer_pubkey_first8: String,
+    rule_signer_pubkey_first8: String,
     /// Ed25519-verifier contract C-strkey used to authenticate the signer.
-    pub verifier_address: String,
+    verifier_address: String,
     /// Confirmed Stellar transaction hash (64-char hex).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
+    tx_hash: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -301,8 +289,6 @@ struct ExecutePlan {
 ///
 /// # Errors
 ///
-/// - [`NetworkError::MainnetWriteForbidden`]: a mainnet context is
-///   structurally refused (smart-account write convention).
 /// - [`ValidationError::AddressInvalid`] — empty or non-symbol `--function`,
 ///   malformed C-strkeys, an unresolvable verifier (no `--verifier` and no
 ///   registry entry for the target network), or too many `--arg` values.
@@ -313,13 +299,6 @@ fn validate_execute_inputs(
     args: &ExecuteArgs,
     context: &NetworkContext,
 ) -> Result<ExecutePlan, WalletError> {
-    // ── Mainnet structural refusal — before any RPC or key access ──────────
-    if context.chain_id.is_mainnet() {
-        return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
-    }
-
-    // ── Client-side refusals before any I/O ────────────────────────────────
-
     if args.function.trim().is_empty() {
         return Err(WalletError::Validation(ValidationError::address_check(
             "--function must not be empty",
@@ -333,13 +312,7 @@ fn validate_execute_inputs(
     // re-encoded at submission: the value validated is the value sent.
     let mut sc_args: Vec<ScVal> = Vec::with_capacity(args.arg.len());
     for (idx, raw) in args.arg.iter().enumerate() {
-        match ScVal::from_xdr_base64(
-            raw,
-            Limits {
-                depth: 500,
-                len: raw.len(),
-            },
-        ) {
+        match ScVal::from_xdr_base64(raw, untrusted_decode_limits(raw.len())) {
             Ok(v) => {
                 if stellar_agent_core::sc_address::scval_has_muxed_contract(&v) {
                     return Err(WalletError::Validation(
@@ -380,12 +353,12 @@ fn validate_execute_inputs(
             }
         }
     };
-    let verifier_sc_addr = parse_c_strkey("--verifier", &verifier_c_strkey)?;
+    let verifier_sc_addr = parse_contract_flag("--verifier", &verifier_c_strkey)?;
 
     // Parse the target contract and (pre-validate only) the smart-account
     // C-strkeys before any key material is touched.
-    let contract_sc_addr = parse_c_strkey("--contract", &args.contract)?;
-    parse_c_strkey("--account", &args.account)?;
+    let contract_sc_addr = parse_contract_flag("--contract", &args.contract)?;
+    parse_contract_flag("--account", &args.account)?;
 
     let function_name = ScSymbol::try_from(args.function.as_str()).map_err(|()| {
         WalletError::Validation(ValidationError::address_check(
@@ -418,45 +391,31 @@ fn validate_execute_inputs(
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ExecuteArgs) -> i32 {
-    let request_id = new_request_id();
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
-    // Halt check: before the policy engine, the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name) {
-        return emit_error(&e, args.output, &request_id);
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &resolved_profile.name,
+pub(super) async fn run(args: &ExecuteArgs) -> i32 {
+    let request_id = Uuid::new_v4().to_string();
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
     ) {
-        Ok(context) => context,
-        Err(e) => {
-            return emit_error(&e, args.output, &request_id);
-        }
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, args.output, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
 
-    // Client-side validation: mainnet refusal, function/arg well-formedness,
-    // and fail-closed verifier resolution — all before any key material or
-    // RPC access. Extracted so tests assert the typed refusal, not an exit
-    // code.
     let plan = match validate_execute_inputs(args, &context) {
         Ok(p) => p,
         Err(e) => return emit_error(&e, args.output, &request_id),
@@ -468,19 +427,18 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
         arg_count,
     } = plan;
     let network_passphrase = context.network_passphrase();
-    let profile_name = resolved_profile.name.clone();
+    let profile_name = resolved.name;
 
     // ── Audit pre-flight: prove the writer is acquirable BEFORE any signing ──
     // key is touched or anything is submitted. A persisted profile whose
     // audit chain key is unminted refuses here (audit.chain_key_unavailable);
     // the SAME writer is reused for every post-confirm row below.
-    let (audit_writer, audit_log_path) =
-        match open_audit_writer(&profile, origin, &resolved_profile.name) {
-            Ok((writer, path)) => (writer, path),
-            Err(e) => {
-                return emit_error(&e, args.output, &request_id);
-            }
-        };
+    let (audit_writer, audit_log_path) = match open_audit_writer(&profile, origin, &profile_name) {
+        Ok((writer, path)) => (writer, path),
+        Err(e) => {
+            return emit_error(&e, args.output, &request_id);
+        }
+    };
     // The signature rests on a second endpoint's ledger observation; a command
     // without one refuses before any key access.
     if let Err(e) = signing_secondary_rpc_url(&context) {
@@ -501,7 +459,6 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
         Ok(manager) => manager,
         Err(e) => return emit_error(&e, args.output, &request_id),
     };
-    let audit_writer = Some(audit_writer);
 
     // ── Rule-signer key ceremony (shared mlock ceremony) ─────────────────────
     // Funded-source verification is SKIPPED: a rule key has no on-chain
@@ -513,19 +470,17 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
     let SignerCeremonyOutcome {
         signer: rule_signer,
         mlock_degradation: rule_signer_mlock_degradation,
+        ..
     } = outcome;
-    let rule_pubkey_hex = hex::encode(rule_pubkey.0);
-    let rule_pubkey_first8 = rule_pubkey_hex
-        .get(..8)
-        .unwrap_or(&rule_pubkey_hex)
-        .to_owned();
+    // The first four key bytes are the first eight hex characters.
+    let rule_pubkey_first8 = hex::encode(&rule_pubkey.0[..4]);
 
     // ── Fee-payer signer ────────────────────────────────────────────────────
     let (fee_payer_signer, fee_payer_mlock_degradation) =
         match super::common::resolve_signer_for_role(
             &args.signer_source,
             &profile,
-            &resolved_profile.name,
+            &profile_name,
             "smart-account-write",
             stellar_agent_network::keyring::EnrolledRole::FeePayer,
         )
@@ -587,8 +542,10 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
             tool: "stellar_smart_account_execute",
             chain_id,
             effects: None,
-            audit: audit_writer.clone(),
+            audit: Some(Arc::clone(&audit_writer)),
+            request_id: request_id.clone(),
             now_ms,
+            sac_payment: None,
         },
     ) {
         Ok(r) => r,
@@ -630,37 +587,33 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
     // from has already been disposed inside the shared ceremony helper.
     drop(rule_signer);
 
-    if let Some(writer) = &audit_writer {
-        record_mlock_degradation(
-            writer,
-            rule_signer_mlock_degradation.as_ref(),
-            &profile_name,
-            &request_id,
-        );
-        record_mlock_degradation(
-            writer,
-            fee_payer_mlock_degradation.as_ref(),
-            &profile_name,
-            &request_id,
-        );
-    }
+    record_mlock_degradation(
+        &audit_writer,
+        rule_signer_mlock_degradation.as_ref(),
+        &profile_name,
+        &request_id,
+    );
+    record_mlock_degradation(
+        &audit_writer,
+        fee_payer_mlock_degradation.as_ref(),
+        &profile_name,
+        &request_id,
+    );
 
     match submit_result {
         Ok(result) => {
-            if let Some(writer) = &audit_writer {
-                write_success_audit_rows(
-                    writer,
-                    &account_redacted,
-                    args,
-                    arg_count,
-                    &auth_rule_ids_display,
-                    &rule_pubkey_first8,
-                    &verifier_c_strkey,
-                    &result.tx_hash,
-                    chain_id,
-                    &request_id,
-                );
-            }
+            write_success_audit_rows(
+                &audit_writer,
+                &account_redacted,
+                args,
+                arg_count,
+                &auth_rule_ids_display,
+                &rule_pubkey_first8,
+                &verifier_c_strkey,
+                &result.tx_hash,
+                chain_id,
+                &request_id,
+            );
             info!(
                 contract = %redact_strkey_first5_last5(&args.contract),
                 function = %args.function,
@@ -675,21 +628,19 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
                 auth_rule_ids: auth_rule_ids_display,
                 rule_signer_pubkey_first8: rule_pubkey_first8,
                 verifier_address: verifier_c_strkey,
-                tx_hash: Some(result.tx_hash),
+                tx_hash: result.tx_hash,
             };
             emit_success(&envelope_result, args.output, &request_id)
         }
         Err(e) => {
-            if let Some(writer) = &audit_writer {
-                write_failure_audit_row(
-                    writer,
-                    &account_redacted,
-                    &e,
-                    auth_rule_ids_display.len() as u32,
-                    chain_id,
-                    &request_id,
-                );
-            }
+            write_failure_audit_row(
+                &audit_writer,
+                &account_redacted,
+                &e,
+                auth_rule_ids_display.len() as u32,
+                chain_id,
+                &request_id,
+            );
             emit_error_sa(&e, args.output, &request_id)
         }
     }
@@ -746,13 +697,11 @@ fn write_success_audit_rows(
 
 /// Writes the `SaRawInvocation` audit row for a failed submission.
 ///
-/// Uses a minimal phase-based classification tailored to
-/// `submit_signed_invoke`'s error surface: `DeploymentFailed` at the
-/// `"submit"` / `"deploy"` / `"upload"` / `"post_deploy_verification"`
+/// The row's result comes from [`failed_invocation_result`]: `DeploymentFailed`
+/// at the `"submit"` / `"deploy"` / `"upload"` / `"post_deploy_verification"`
 /// phases is `OnChainRejected`; every other outcome (including the
 /// `"simulate"`-phase failures that carry the OZ symbolic error codes) is
-/// `PreSubmissionRefused`. Mirrors the phase rule the manager-layer
-/// classifier applies to the same `DeploymentFailed` variant.
+/// `PreSubmissionRefused`.
 fn write_failure_audit_row(
     audit_writer: &Arc<Mutex<AuditWriter>>,
     account_redacted: &str,
@@ -761,7 +710,7 @@ fn write_failure_audit_row(
     chain_id: &str,
     request_id: &str,
 ) {
-    let result = classify_invocation_result(err);
+    let result = failed_invocation_result(err);
     let raw = AuditEntry::new_sa_raw_invocation(
         account_redacted.to_owned(),
         err.wire_code().to_owned(),
@@ -774,38 +723,9 @@ fn write_failure_audit_row(
     write_row_logged(audit_writer, raw, "sa_raw_invocation", request_id);
 }
 
-/// Minimal phase-based `SaError` -> `SaInvocationResult` classifier for the
-/// `execute` verb's audit boundary. See [`write_failure_audit_row`].
-///
-/// A new `SaError` variant that can fail on-chain and is reachable from
-/// `execute` must be added to this match explicitly; otherwise it is
-/// classified as `PreSubmissionRefused` by the wildcard arm below, which
-/// under-counts on-chain failures in the audit log.
-fn classify_invocation_result(err: &SaError) -> SaInvocationResult {
-    match err {
-        SaError::DeploymentFailed {
-            phase: "submit" | "deploy" | "upload" | "post_deploy_verification",
-            ..
-        } => SaInvocationResult::OnChainRejected,
-        _ => SaInvocationResult::PreSubmissionRefused,
-    }
-}
-
-/// Parses a C-strkey via the smart-account crate helper, naming `flag` in
-/// the refusal message on failure.
-fn parse_c_strkey(flag: &str, s: &str) -> Result<stellar_xdr::ScAddress, WalletError> {
-    parse_c_strkey_to_smart_account(s).map_err(|e| {
-        WalletError::Validation(ValidationError::address_check(format!("{flag}: {e}")))
-    })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-fn new_request_id() -> String {
-    Uuid::new_v4().to_string()
-}
 
 fn emit_success(result: &ExecuteResult, output: OutputFormat, request_id: &str) -> i32 {
     let envelope = Envelope::ok_with_request_id(result, request_id.to_owned());
@@ -815,9 +735,7 @@ fn emit_success(result: &ExecuteResult, output: OutputFormat, request_id: &str) 
             {
                 println!(
                     "execute: submitted  contract={}  function={}  tx_hash={}",
-                    result.contract,
-                    result.function,
-                    result.tx_hash.as_deref().unwrap_or("(none)"),
+                    result.contract, result.function, result.tx_hash,
                 );
             }
         }
@@ -913,12 +831,9 @@ fn check_expected_rule_signer(
 fn emit_error(err: &WalletError, output: OutputFormat, request_id: &str) -> i32 {
     let envelope = Envelope::<()>::err_with_request_id(err, request_id.to_owned());
     match output {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
+        OutputFormat::Table => {
             if let Some(e) = &envelope.error {
-                let safe_msg = sanitize_for_table(&e.message);
-                println!("Error: {} — {}", e.code, safe_msg);
+                print_table_error(&e.code, &sanitize_for_table(&e.message));
             }
         }
         _ => render_json(&envelope),
@@ -931,7 +846,9 @@ fn emit_error_sa(err: &SaError, output: OutputFormat, request_id: &str) -> i32 {
     // transaction to reconcile, so the operator reads the same vocabulary a
     // classic verb gives them.
     if let Some(unresolved) = crate::commands::submission_record::unresolved_from_sa(err) {
-        crate::common::render::render_json(&unresolved.envelope());
+        crate::common::render::render_json(
+            &unresolved.envelope(crate::commands::submission_record::RECONCILE_VERB),
+        );
         return 1;
     }
     emit_error(&wrap_sa_error(err), output, request_id)
@@ -955,6 +872,7 @@ mod tests {
     use stellar_agent_core::wallet::{DEFAULT_TTL_SECONDS, MlockRequired, Wallet};
     use stellar_agent_network::signing::wallet::signer_from_wallet;
     use stellar_agent_test_support::StellarAgentHomeGuard;
+    use stellar_xdr::Limits;
     use zeroize::Zeroizing;
 
     use super::*;
@@ -1218,12 +1136,20 @@ mod tests {
             auth_rule_ids: vec![1],
             rule_signer_pubkey_first8: "aabb1122".to_owned(),
             verifier_address: "CVERI...WWWWW".to_owned(),
-            tx_hash: Some("a".repeat(64)),
+            tx_hash: "a".repeat(64),
         };
         let json = serde_json::to_string(&result).unwrap();
         let back: ExecuteResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back.status, "submitted");
         assert_eq!(back.tx_hash, result.tx_hash);
+
+        crate::common::render::take_rendered_for_test();
+        assert_eq!(emit_success(&result, OutputFormat::Json, "req-ok"), 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["request_id"], "req-ok");
+        assert_eq!(rendered[0]["data"]["tx_hash"], "a".repeat(64));
     }
 
     // ── M3: synthesized SaError renders through the verb's error path ─────
@@ -1245,30 +1171,6 @@ mod tests {
             }
             other => panic!("expected WalletError::SmartAccount, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn classify_invocation_result_maps_submit_phase_on_chain_rejected() {
-        let err = SaError::DeploymentFailed {
-            phase: "submit",
-            redacted_reason: "boom".to_owned(),
-        };
-        assert_eq!(
-            classify_invocation_result(&err),
-            SaInvocationResult::OnChainRejected
-        );
-    }
-
-    #[test]
-    fn classify_invocation_result_maps_simulate_phase_pre_submission_refused() {
-        let err = SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "boom".to_owned(),
-        };
-        assert_eq!(
-            classify_invocation_result(&err),
-            SaInvocationResult::PreSubmissionRefused
-        );
     }
 
     // ── Runtime refusals ────────────────────────────────────────────────────
@@ -1318,7 +1220,7 @@ mod tests {
                     .await
                     .err()
                     .unwrap();
-                assert_eq!(error.code(), "validation.mainnet_secret_env_refused");
+                assert_eq!(error.code(), "validation.protected_secret_env_refused");
                 assert_eq!(
                     error.to_string(),
                     "runtime signing for a profile with mainnet protections does not read a seed from the environment"
@@ -1428,9 +1330,6 @@ mod tests {
     }
 
     /// A mainnet profile exits 1 before any request reaches its endpoint.
-    /// The binary tests in `tests/cli/profile_env_var_resolution.rs` pin the
-    /// refusal's wire code; `validate_inputs_mainnet_yields_mainnet_write_forbidden`
-    /// pins the refusal inside `validate_execute_inputs`.
     #[tokio::test]
     #[serial_test::serial]
     async fn mainnet_profile_reaches_no_endpoint() {
@@ -1520,16 +1419,6 @@ mod tests {
     // The run()-level tests above prove the exit code end to end; these pin
     // the SPECIFIC typed refusal so deleting a guard cannot pass unnoticed
     // behind an unrelated exit-1 path.
-
-    /// Mainnet is the FIRST structural refusal, with its exact wire code.
-    #[test]
-    fn validate_inputs_mainnet_yields_mainnet_write_forbidden() {
-        let mut args = minimal_args();
-        args.network = Some(TargetNetwork::Mainnet);
-        let err =
-            validate_execute_inputs(&args, &flag_context(&args)).expect_err("mainnet must refuse");
-        assert_eq!(err.code(), "network.mainnet_write_forbidden");
-    }
 
     /// An empty `--function` yields the validation wire code and names the
     /// flag in the message.

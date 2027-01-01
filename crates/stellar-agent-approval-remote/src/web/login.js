@@ -1,14 +1,22 @@
-// Stellar Agent Wallet — remote-approval login-page browser glue.
+// Page script of the remote approval server's login page: the passkey login
+// ceremony, then the navigation to the inbox.
 //
-// Same-origin, no build step. Served ungated at GET /static/login.js: the
-// passkey login ceremony IS the authentication step, so there is no session
-// yet for this script to run behind. Runs the WebAuthn login ceremony —
-// mints a single-use login challenge, invokes navigator.credentials.get,
-// posts the resulting assertion — and on success navigates to /inbox (the
-// server has already set the session cookie by the time the POST resolves).
+// The page needs no session, because this ceremony creates it: the server sets
+// the session cookie in its answer to the assertion.
+//
+// The login page of a signed-origin listener carries a #login-destination
+// island. There the ceremony uses the relying party the challenge names, and
+// success leads to the destination of the island.
 
 (function () {
   "use strict";
+
+  // The WebAuthn ceremony timeout in milliseconds, and how many times a login
+  // starts again after the server answered that its store is busy. The server
+  // may have spent the challenge by then, so each retry needs a new challenge
+  // and another passkey prompt.
+  var WEBAUTHN_TIMEOUT_MS = 60000;
+  var MAX_BUSY_RETRIES = 3;
 
   function b64urlToBytes(b64url) {
     var b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
@@ -41,9 +49,10 @@
     };
   }
 
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face. Writes are textContent only.
+  // Sets the status line and the page's ceremony state, one of "busy", "ok",
+  // and "error". The text goes in as textContent, never as markup. The
+  // stylesheet turns the state into the pill's color and the brand mark's
+  // face.
   function setStatus(text, state) {
     var el = document.getElementById("status");
     if (el) {
@@ -51,6 +60,12 @@
       el.setAttribute("data-state", state);
     }
     document.documentElement.setAttribute("data-state", state);
+  }
+
+  // The #login-destination island of a signed-origin login page, which
+  // follows this script's tag and is read once the operator clicks.
+  function destinationIsland() {
+    return document.getElementById("login-destination");
   }
 
   function login(retries) {
@@ -63,13 +78,15 @@
         return resp.json();
       })
       .then(function (body) {
-        return navigator.credentials.get({
-          publicKey: {
-            challenge: b64urlToBytes(body.challenge),
-            userVerification: "required",
-            timeout: 60000,
-          },
-        });
+        var publicKey = {
+          challenge: b64urlToBytes(body.challenge),
+          userVerification: "required",
+          timeout: WEBAUTHN_TIMEOUT_MS,
+        };
+        if (destinationIsland()) {
+          publicKey.rpId = body.rp_id;
+        }
+        return navigator.credentials.get({ publicKey: publicKey });
       })
       .then(function (assertion) {
         setStatus("Verifying\u2026", "busy");
@@ -95,7 +112,8 @@
           throw new Error("login_failed");
         }
         setStatus("Signed in.", "ok");
-        window.location.href = "/inbox";
+        var island = destinationIsland();
+        window.location.href = island ? JSON.parse(island.textContent).destination : "/inbox";
       })
       .catch(function (error) {
         var message = error.message === "store_busy"
@@ -108,7 +126,7 @@
   var btn = document.getElementById("login-btn");
   if (btn) {
     btn.addEventListener("click", function () {
-      login(3);
+      login(MAX_BUSY_RETRIES);
     });
   }
 })();

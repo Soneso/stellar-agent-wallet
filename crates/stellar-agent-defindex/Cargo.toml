@@ -11,14 +11,11 @@ keywords = ["stellar", "soroban", "defindex", "vault", "defi"]
 categories = ["cryptography::cryptocurrencies", "api-bindings"]
 
 [features]
-# Exposes test helper constructors for cross-crate tests.
-# Never enable in production binaries.
+# Enables the test helpers of stellar-agent-defi. Never enable in production
+# binaries.
 test-helpers = ["stellar-agent-defi/test-helpers"]
-# Gated testnet acceptance tests. Implies test-helpers.
-# Forwards core's `test-helpers` so the acceptance tests can reach
-# `AuditWriter::open_keyed_unanchored_for_test`, the seam the audit-row fixture
-# is built with. Gated here rather than on the dev-dependency, whose features
-# would otherwise be on for every plain `cargo test -p` of this crate.
+# Builds the live suites. Their audit-row fixture needs
+# `AuditWriter::open_keyed_unanchored_for_test` from the test helpers of core.
 testnet-acceptance = [
     "test-helpers",
     "stellar-agent-core/test-helpers",
@@ -31,23 +28,22 @@ stellar-agent-defi    = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-smart-account = { workspace = true }
 stellar-xdr           = { workspace = true }
-stellar-strkey        = { workspace = true }
-stellar-agent-xdr-limits = { workspace = true }
 thiserror             = { workspace = true }
 serde                 = { workspace = true }
 tracing               = { workspace = true }
 async-trait           = { workspace = true }
-tokio                 = { workspace = true, features = ["rt", "time"] }
+tokio                 = { workspace = true, features = ["macros", "time"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 stellar-agent-smart-account = { workspace = true, features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
-# CountingSigner for the adapter submit tests.
 stellar-agent-network       = { workspace = true, features = ["test-helpers"] }
 serde_json                  = { workspace = true }
-tokio                       = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+wiremock                    = { workspace = true }
+tokio                       = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+stellar-strkey              = { workspace = true }
 zeroize                     = { workspace = true }
 
 [lints]

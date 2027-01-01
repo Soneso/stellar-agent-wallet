@@ -1,199 +1,132 @@
-//! `TOOLSET.md` parse pipeline.
+//! Bounded parsing of `TOOLSET.md`.
 //!
-//! The public entry point is [`parse_toolset`].  It reads `TOOLSET.md` from the given
-//! toolset directory, splits the YAML frontmatter, drives the bounded iterative-event
-//! parse, validates all fields, and returns a typed [`Toolset`].
-//!
-//! ## Parse pipeline
-//!
-//! 1. Read `TOOLSET.md` (256 KiB size cap before parse).
-//! 2. UTF-8 decode (non-UTF-8 → `NotUtf8`; never a panic).
-//! 3. Split the leading `---`-fenced frontmatter.
-//! 4. Drive the yaml-rust2 ITERATIVE event pull loop over the frontmatter string.
-//!    - Each event is pulled one at a time via `Parser::next_token()` — the
-//!      parser's state machine uses an explicit heap stack; there is no C-stack
-//!      recursion on the pull path (only `Parser::load` is C-stack recursive;
-//!      we do not call it).
-//!    - Reject YAML anchors/aliases at the event level (pre-expansion).
-//!    - Track nesting depth (both BLOCK and FLOW); exceed 8 → `FrontmatterTooDeep`.
-//!      Because we stop pulling events the instant depth > MAX_DEPTH, C-stack depth
-//!      stays O(1) for any nesting; scanner heap is bounded by the 256 KiB file cap
-//!      (a single-line flow document may buffer up to the capped input as tokens —
-//!      finite, no OOM/overflow — before the depth bound fires).
-//!    - Track keys at each mapping level; duplicate → `DuplicateKey`.
-//! 5. Map the event stream to a `Frontmatter` struct.
-//! 6. Validate `name` / `description` / `compatibility`.
-//! 7. Extract and parse the capability manifest.
-//! 8. Return `Toolset` or the first `ToolsetFormatError`.
+//! The parser treats the file as hostile. It does not rely on a hash or
+//! signature check that ran earlier.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use stellar_agent_core::audit_log::verify::read_bounded;
+use stellar_agent_core::regular_file::{FileAccess, FinalLink, open_regular_file};
 use yaml_rust2::parser::{Event, Parser};
-use yaml_rust2::scanner::ScanError;
+use yaml_rust2::scanner::{ScanError, TScalarStyle};
 
 use crate::capability::{
     CAPABILITY_KEY, RESERVED_PREFIX, is_valid_token_char, parse_capability_value,
 };
 use crate::{CapabilitySet, ToolsetFormatError};
 
-/// Maximum `TOOLSET.md` file size in bytes before parse (256 KiB).
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Name of the manifest file in a toolset directory.
+pub const TOOLSET_MD_FILE_NAME: &str = "TOOLSET.md";
 
-/// Maximum YAML frontmatter nesting depth (both BLOCK and FLOW styles).
-///
-/// Because the iterative pull loop stops pulling after depth > MAX_DEPTH, the
-/// C-stack depth for `Parser::next_token` is O(1) regardless of input nesting.
-/// Scanner heap is bounded by the 256 KiB file cap (a single-line flow document
-/// may buffer tokens up to the capped input size before the depth bound fires —
-/// finite, no OOM or stack overflow).
-const MAX_DEPTH: usize = 8;
+/// Maximum `TOOLSET.md` size in bytes; it also bounds the memory of the YAML scanner.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
-/// Maximum length for the `name` field.
-const NAME_MAX_LEN: usize = 64;
+/// Maximum nesting depth of the frontmatter, in block and flow style.
+pub(crate) const MAX_DEPTH: usize = 8;
 
-/// Maximum length for the `description` field.
-const DESC_MAX_LEN: usize = 1024;
+/// Maximum number of characters of `name`.
+pub(crate) const NAME_MAX_LEN: usize = 64;
 
-/// Maximum length for the `compatibility` field.
-const COMPAT_MAX_LEN: usize = 500;
+/// Maximum number of characters of `description`.
+pub(crate) const DESC_MAX_LEN: usize = 1024;
 
-// ── Public types ─────────────────────────────────────────────────────────────
+/// Maximum number of characters of `compatibility`.
+pub(crate) const COMPAT_MAX_LEN: usize = 500;
 
-/// A parsed and validated toolset.
-///
-/// Produced by [`parse_toolset`] when `TOOLSET.md` passes all format and validation
-/// rules.
-///
-/// `#[non_exhaustive]` so that future releases can add fields (e.g. publisher
-/// hash, install path, attestation token) without a breaking change to downstream
-/// consumers that destructure the struct.
-///
-/// ## Note on `metadata`
-///
-/// The full `metadata` map is retained VERBATIM, including the
-/// `stellar-agent-capabilities` key.  The [`Toolset::capabilities`] field is the
-/// typed view derived from it; future consumers may read other metadata keys
-/// directly.
+/// A toolset that passed the checks of [`parse_toolset`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct Toolset {
-    /// The toolset name.  ASCII `[a-z0-9-]`, 1–64 chars.
+    /// Toolset name: 1 to 64 characters of `[a-z0-9-]`, equal to the directory name.
     pub name: String,
 
-    /// Human-readable description of what the toolset does and when to use it.
+    /// What the toolset does and when to use it.
     pub description: String,
 
-    /// SPDX license identifier or reference to a bundled license file.
+    /// License identifier or a reference to a license file, unchecked.
     pub license: Option<String>,
 
-    /// Environment requirements (intended product, required packages, etc.).
+    /// Environment requirements, as free text.
     pub compatibility: Option<String>,
 
-    /// Verbatim `metadata` map from the frontmatter (string → string).
+    /// The `metadata` map, including the text behind [`Self::capabilities`].
     ///
-    /// Includes the `stellar-agent-capabilities` key if present.
+    /// It is empty when `metadata` is absent or has no value.
     pub metadata: HashMap<String, String>,
 
-    /// Whitespace-tokenised list of pre-approved tools from `allowed-tools`.
+    /// Tool names from `allowed-tools`, split at whitespace.
     ///
-    /// Captured verbatim; runtime enforcement is performed by the capability
-    /// enforcement layer.
+    /// The list can only narrow what the capabilities allow; it approves
+    /// nothing. An empty list narrows nothing.
     pub allowed_tools: Vec<String>,
 
-    /// Typed capability set parsed from `stellar-agent-capabilities`.
+    /// Capabilities declared under `stellar-agent-capabilities`.
     ///
-    /// Empty if the key is absent or the value is empty / whitespace-only.
+    /// The set is empty when the key is absent or has no tokens.
     pub capabilities: CapabilitySet,
 
-    /// Markdown body after the frontmatter fence.
-    ///
-    /// Contains the toolset instructions.
+    /// Text after the closing frontmatter fence, or empty when there is no
+    /// closing fence.
     pub instructions: String,
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Parse and validate a toolset directory.
+/// Parses and validates the `TOOLSET.md` of a toolset directory.
 ///
-/// `dir` must be the path to a toolset DIRECTORY (not the `TOOLSET.md` file itself).
-/// The directory name is used for the `name == directory-name` check.
-///
-/// ## Parse pipeline
-///
-/// 1. Read `TOOLSET.md` from `dir` (256 KiB size cap, UTF-8 only).
-/// 2. Split the leading `---` YAML frontmatter.
-/// 3. Parse the frontmatter with an ITERATIVE event pull loop (`Parser::next_token`
-///    — no C-stack recursion; the parser's state machine uses an explicit heap
-///    stack internally).  Anchors, both BLOCK and FLOW nesting depth, and duplicate
-///    keys are all checked at the event level.
-/// 4. Validate `name`, `description`, `compatibility`.
-/// 5. Parse the capability manifest from `stellar-agent-capabilities`.
-/// 6. Return [`Toolset`] or the first [`ToolsetFormatError`].
-///
-/// ## Security properties
-///
-/// - The parser operates on fully-adversarial bytes: no reliance on signature
-///   or hash verification running first.
-/// - YAML anchors/aliases are rejected at the event level before any tree is
-///   materialised (billion-laughs defence).
-/// - Nesting depth is bounded at 8 for BOTH BLOCK and FLOW styles via the
-///   iterative pull loop: the loop stops pulling events the instant depth exceeds
-///   MAX_DEPTH.  Because the underlying `Parser::next_token` state machine is
-///   iterative (explicit heap stack, no C-stack recursion), this bound prevents
-///   stack overflow for both compact block-sequence `- - - …` chains and deeply
-///   nested flow documents `{a:{a:…}}` / `[[[[…`.
-/// - Duplicate mapping keys are refused (viewer-vs-parser confusion defence).
-/// - The `sign-transaction` capability token is always refused.
+/// `dir` is the directory, and its last path component must equal the `name`
+/// field.
 ///
 /// # Errors
 ///
-/// Returns the first [`ToolsetFormatError`] encountered.  See the error variant
-/// documentation for the triggering conditions.
+/// The errors of [`read_toolset_md`] and [`parse_toolset_md`].
+pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    parse_toolset_md(&read_toolset_md(dir)?, dir_name)
+}
+
+/// Parses and validates the bytes of a `TOOLSET.md`.
+///
+/// Use it for bytes that are already verified: a later change of the file on
+/// disk cannot reach the result. `dir_name` is the name of the toolset
+/// directory, which must equal the `name` field.
+///
+/// # Errors
+///
+/// Returns the first problem found as a [`ToolsetFormatError`].
 ///
 /// # Examples
 ///
-/// ```
-/// use stellar_agent_toolsets::parse_toolset;
-/// use std::path::Path;
+/// A file with only the required fields:
 ///
-/// // The path must point to a directory whose name matches the toolset's `name`
-/// // field and which contains a valid `TOOLSET.md`.
-/// let dir = Path::new("tests/fixtures/valid-minimal/read-balance");
-/// match parse_toolset(dir) {
-///     Ok(toolset) => println!("parsed toolset: {}", toolset.name),
-///     Err(e) => eprintln!("parse error: {e}"),
-/// }
 /// ```
-pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
-    // Extract the directory name for the `name == dir-name` check.
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_owned();
+/// use stellar_agent_toolsets::parse::parse_toolset_md;
+///
+/// let bytes = b"---\nname: read-balance\ndescription: Reads a balance.\n---\n\nBody.\n";
+/// let toolset = parse_toolset_md(bytes, "read-balance")?;
+/// assert!(toolset.capabilities.is_empty());
+/// # Ok::<(), stellar_agent_toolsets::ToolsetFormatError>(())
+/// ```
+pub fn parse_toolset_md(bytes: &[u8], dir_name: &str) -> Result<Toolset, ToolsetFormatError> {
+    let size = bytes.len() as u64;
+    if size > MAX_FILE_BYTES {
+        return Err(ToolsetFormatError::ToolsetFileTooLarge {
+            size,
+            cap: MAX_FILE_BYTES,
+        });
+    }
 
-    // Step 1: size-cap then read.
-    let toolset_md_path = dir.join("TOOLSET.md");
-    let raw_bytes = read_size_capped(&toolset_md_path)?;
+    let content = std::str::from_utf8(bytes).map_err(|_| ToolsetFormatError::NotUtf8)?;
 
-    // Step 2: UTF-8 decode.
-    let content = std::str::from_utf8(&raw_bytes).map_err(|_| ToolsetFormatError::NotUtf8)?;
-
-    // Step 3: split frontmatter from body.
     let (frontmatter_yaml, body) = split_frontmatter(content)?;
 
-    // Steps 4-5: iterative event-based parse.
     let fm = parse_frontmatter(frontmatter_yaml)?;
 
-    // Step 6: field validation.
-    validate_name(&fm.name, &dir_name)?;
+    validate_name(&fm.name, dir_name)?;
     validate_description(&fm.description)?;
     if let Some(ref compat) = fm.compatibility {
         validate_compatibility(compat)?;
     }
 
-    // Step 7: capability manifest.
     let capabilities = extract_capabilities(&fm.metadata)?;
 
     Ok(Toolset {
@@ -208,9 +141,6 @@ pub fn parse_toolset(dir: &Path) -> Result<Toolset, ToolsetFormatError> {
     })
 }
 
-// ── Internal types ────────────────────────────────────────────────────────────
-
-/// Raw, unvalidated frontmatter fields after the event parse step.
 #[derive(Debug, Default)]
 struct Frontmatter {
     name: Option<String>,
@@ -221,74 +151,48 @@ struct Frontmatter {
     allowed_tools: Vec<String>,
 }
 
-// ── I/O helpers ───────────────────────────────────────────────────────────────
-
-/// Read a file after checking the size cap.
+/// Reads the `TOOLSET.md` of a toolset directory.
 ///
-/// Returns `Err(ToolsetFileTooLarge)` if the file exceeds `MAX_FILE_BYTES`, or
-/// `Err(Io)` on any other I/O failure.
-fn read_size_capped(path: &Path) -> Result<Vec<u8>, ToolsetFormatError> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).map_err(|e| ToolsetFormatError::Io {
+/// A link is refused, because it could lead out of the directory. A FIFO is
+/// refused without waiting for a writer.
+///
+/// # Errors
+///
+/// - [`ToolsetFormatError::ToolsetFileTooLarge`]: the file exceeds
+///   [`MAX_FILE_BYTES`].
+/// - [`ToolsetFormatError::Io`]: the file is missing, is not a regular file, or
+///   cannot be read.
+pub fn read_toolset_md(dir: &Path) -> Result<Vec<u8>, ToolsetFormatError> {
+    let io_error = |e: std::io::Error| ToolsetFormatError::Io {
         detail: e.to_string(),
-    })?;
-
-    let metadata = file.metadata().map_err(|e| ToolsetFormatError::Io {
-        detail: e.to_string(),
-    })?;
-
-    let file_size = metadata.len();
-    if file_size > MAX_FILE_BYTES {
-        return Err(ToolsetFormatError::ToolsetFileTooLarge {
-            size: file_size,
+    };
+    let file = open_regular_file(
+        &dir.join(TOOLSET_MD_FILE_NAME),
+        FinalLink::Refuse,
+        FileAccess::Read,
+    )
+    .map_err(|e| io_error(e.into()))?;
+    match read_bounded(&file, MAX_FILE_BYTES).map_err(io_error)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(ToolsetFormatError::ToolsetFileTooLarge {
+            size: file.metadata().map_err(io_error)?.len(),
             cap: MAX_FILE_BYTES,
-        });
+        }),
     }
-
-    // Read at most MAX_FILE_BYTES + 1 bytes.  The +1 detects files that grew
-    // between the metadata call and the read (TOCTOU window narrowed by
-    // the read-limit, not eliminated — we still catch and refuse).
-    let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX) + 1;
-    let mut buf = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0).min(limit));
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| ToolsetFormatError::Io {
-            detail: e.to_string(),
-        })?;
-
-    if buf.len() > usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX) {
-        return Err(ToolsetFormatError::ToolsetFileTooLarge {
-            size: u64::try_from(buf.len()).unwrap_or(u64::MAX),
-            cap: MAX_FILE_BYTES,
-        });
-    }
-
-    Ok(buf)
 }
 
-// ── Frontmatter splitting ─────────────────────────────────────────────────────
-
-/// Split the `---`-fenced YAML frontmatter from the Markdown body.
+/// Splits the YAML frontmatter from the Markdown body.
 ///
-/// Returns `(frontmatter_yaml, body_after_closing_fence)` or
-/// `Err(MissingFrontmatter)` if the file does not begin with `---\n` (or `---\r\n`).
-///
-/// The frontmatter is the content between the opening `---` and the closing
-/// `---` (or end of file if no closing fence is present — the agentskills format
-/// does not require a closing fence).
+/// Without a closing fence, the whole rest is frontmatter and the body is empty.
 fn split_frontmatter(content: &str) -> Result<(&str, &str), ToolsetFormatError> {
-    // The file must begin with "---" followed by a newline (LF or CRLF).
     let after_open = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
         .ok_or(ToolsetFormatError::MissingFrontmatter)?;
 
-    // Find the closing "---" fence.  It must be at the start of a line.
     if let Some(close_pos) = find_closing_fence(after_open) {
         let frontmatter = &after_open[..close_pos];
         let rest = &after_open[close_pos..];
-        // Skip the closing "---" line.
         let body = rest
             .strip_prefix("---\n")
             .or_else(|| rest.strip_prefix("---\r\n"))
@@ -296,21 +200,14 @@ fn split_frontmatter(content: &str) -> Result<(&str, &str), ToolsetFormatError> 
             .unwrap_or(rest);
         Ok((frontmatter, body))
     } else {
-        // No closing fence — entire remainder is frontmatter, body is empty.
         Ok((after_open, ""))
     }
 }
 
-/// Find the byte offset of the closing `---` line within `s`.
-///
-/// The closing fence must be EXACTLY the three characters `---` on their own
-/// line with no leading or trailing content (e.g. `---extra` is NOT a fence).
-///
-/// Returns `None` if no closing fence is found.
+/// Returns the byte offset of the closing fence, a line that is exactly `---`.
 fn find_closing_fence(s: &str) -> Option<usize> {
     let mut offset = 0;
     for line in s.lines() {
-        // `lines()` does not include line terminators, so we check the raw bytes.
         let line_start = offset;
         let line_bytes = line.len();
 
@@ -318,78 +215,43 @@ fn find_closing_fence(s: &str) -> Option<usize> {
             return Some(line_start);
         }
 
-        // Advance past the line + its terminator.
-        // lines() strips \n and \r\n; advance by the line length plus 1 or 2.
+        // `lines()` drops `\n` and `\r\n`, so the terminator is measured here.
         offset += line_bytes;
-        // Check whether the line was followed by \r\n or just \n.
         if s.as_bytes().get(offset) == Some(&b'\r') {
-            offset += 1; // skip \r
+            offset += 1;
         }
         if s.as_bytes().get(offset) == Some(&b'\n') {
-            offset += 1; // skip \n
+            offset += 1;
         }
     }
     None
 }
 
-// ── YAML iterative-event parse ────────────────────────────────────────────────
-
-/// Parse the YAML frontmatter string using the yaml-rust2 ITERATIVE event API.
+/// Parses the frontmatter by pulling one YAML event at a time.
 ///
-/// ## Why iterative and not `Parser::load`
-///
-/// `Parser::load` drives `load_document` → `load_node` → `load_mapping` /
-/// `load_sequence` which are mutually recursive on the C-stack, one frame per
-/// nesting level, with no internal depth limit for BLOCK-style nesting.
-/// `MarkedEventReceiver::on_event` returns `()` — there is no way for the
-/// receiver to abort the recursion.  Under the 256 KiB cap a compact block-
-/// sequence chain (`- - - - …`) or a nested block-mapping chain can reach ~60 000
-/// levels (~120 KB of `- ` prefixes), causing a stack overflow before the depth
-/// check in the receiver ever fires.
-///
-/// `Parser::next_token()` is a public iterative pull API.  The parser's state
-/// machine (`state` + `states: Vec<State>`) is an explicit heap stack —
-/// `next_token` has O(1) C-stack depth regardless of YAML nesting depth.
-/// By pulling one event at a time and stopping the moment depth > MAX_DEPTH, we
-/// ensure the C-stack never grows past a constant bound for ANY nesting style
-/// (BLOCK or FLOW) or ANY input.
-///
-/// The `FrontmatterReceiver` state machine and all security checks (anchor/alias
-/// rejection, depth bounding, duplicate-key detection) are identical to the former
-/// push-receiver design; this function is the thin adapter between the pull loop
-/// and those checks.
-///
-/// # Errors
-///
-/// - [`ToolsetFormatError::FrontmatterTooDeep`] — nesting depth > MAX_DEPTH (8).
-/// - [`ToolsetFormatError::YamlAnchorsForbidden`] — alias or anchored node event.
-/// - [`ToolsetFormatError::DuplicateKey`] — a key appears twice in any mapping.
-/// - [`ToolsetFormatError::MalformedFrontmatter`] — syntactically invalid YAML.
+/// `Parser::load` recurses once per nesting level and its receiver cannot stop
+/// it. A block sequence such as `- - - ...` within the file size cap could then
+/// overflow the call stack. `Parser::next_token` keeps its state on the heap,
+/// and the loop stops at the event that exceeds [`MAX_DEPTH`].
 fn parse_frontmatter(yaml_str: &str) -> Result<Frontmatter, ToolsetFormatError> {
     let mut receiver = FrontmatterReceiver::new();
     let mut parser = Parser::new_from_str(yaml_str);
 
     loop {
-        // Pull one event at a time — O(1) C-stack depth per call.
         let (ev, _) = parser.next_token().map_err(|e: ScanError| {
             ToolsetFormatError::MalformedFrontmatter {
                 detail: e.to_string(),
             }
         })?;
 
-        // Capture the stream-end test before moving the event into the receiver,
-        // so the event need not be cloned (it carries owned Strings for Scalars).
         let is_stream_end = ev == Event::StreamEnd;
 
-        // Process the event through the receiver state machine.
         receiver.process_event(ev);
 
-        // Propagate any error the receiver accumulated (anchor, depth, duplicate).
         if let Some(err) = receiver.error {
             return Err(err);
         }
 
-        // Stop when the stream ends.
         if is_stream_end {
             break;
         }
@@ -398,54 +260,34 @@ fn parse_frontmatter(yaml_str: &str) -> Result<Frontmatter, ToolsetFormatError> 
     Ok(receiver.frontmatter)
 }
 
-// ── Event receiver ────────────────────────────────────────────────────────────
-
-/// State in the event-driven frontmatter builder.
 #[derive(Debug)]
 enum ReceiverState {
-    /// Awaiting the document start.
+    /// Before the top-level mapping.
     Init,
-    /// Inside the top-level mapping; `current_key` is `None` (expecting a key)
-    /// or `Some(key_name)` (expecting the value for that key).
+    /// Inside the top-level mapping. Without a `current_key` the next scalar is
+    /// a key; with one it is the value.
     TopLevelMapping { current_key: Option<String> },
-    /// Inside the `metadata` sub-mapping.
+    /// Inside the `metadata` mapping, with the same meaning of `current_key`.
     MetadataMapping { current_key: Option<String> },
-    /// Skipping an unknown structured value (mapping or sequence) whose value is
-    /// not the recognised `metadata` sub-mapping.
+    /// Inside the list or mapping of an unknown top-level key.
     ///
-    /// `return_depth` is the depth at which the skip ends and the top-level
-    /// mapping state is resumed with `current_key: None` (the key has been
-    /// consumed; we now expect the next key in the parent mapping).
-    ///
-    /// Metadata-valued keys are rejected upstream (structured values inside the
-    /// `metadata` mapping produce `MalformedFrontmatter` or
-    /// `CapabilityManifestMalformed` before this state is ever entered), so this
-    /// state is ONLY entered from `TopLevelMapping` and ALWAYS resumes
-    /// `TopLevelMapping` on exit.
-    ///
-    /// Nesting depth bookkeeping and anchor/alias rejection continue globally
-    /// (handled in the pre-dispatch block) so that alias bombs or over-deep
-    /// structures inside a skipped subtree are still refused.
+    /// The content is discarded, and its keys are not checked for duplicates.
+    /// The anchor and depth checks still apply, because `process_event` runs
+    /// them before it looks at the state.
     SkippingUnknown {
-        /// The depth to which we return after skipping.
+        /// The depth at which the top-level mapping resumes.
         return_depth: usize,
     },
-    /// Done — document end has been received.
+    /// After the top-level mapping, where a second document is refused.
     Done,
 }
 
-/// Event receiver that builds a [`Frontmatter`] from the yaml-rust2 event stream.
 struct FrontmatterReceiver {
     frontmatter: Frontmatter,
     state: ReceiverState,
-    /// Depth of the current nesting (counts MappingStart/SequenceStart minus
-    /// MappingEnd/SequenceEnd).  Tracked for BOTH BLOCK and FLOW nesting.
     depth: usize,
-    /// Keys seen at the TOP LEVEL mapping (for duplicate-key detection).
     top_level_seen_keys: HashSet<String>,
-    /// Keys seen inside the `metadata` mapping (for duplicate-key detection).
     metadata_seen_keys: HashSet<String>,
-    /// Error accumulated during event processing; checked after each event.
     error: Option<ToolsetFormatError>,
 }
 
@@ -461,35 +303,22 @@ impl FrontmatterReceiver {
         }
     }
 
-    /// Record an error and transition to `Done` so subsequent events are ignored.
     fn set_error(&mut self, err: ToolsetFormatError) {
-        if self.error.is_none() {
-            self.error = Some(err);
-        }
-        self.state = ReceiverState::Done;
+        self.error = Some(err);
     }
 
-    /// Process a single YAML event.
     #[allow(
         clippy::too_many_lines,
         reason = "single large match over YAML event types"
     )]
     fn process_event(&mut self, ev: Event) {
-        // If we already have an error, ignore all further events.
-        if self.error.is_some() {
-            return;
-        }
-
         match &ev {
-            // ── Alias: refuse immediately, pre-expansion ──────────────────────
             Event::Alias(_) => {
                 self.set_error(ToolsetFormatError::YamlAnchorsForbidden);
                 return;
             }
 
-            // ── Depth tracking ────────────────────────────────────────────────
             Event::MappingStart(anchor_id, _) | Event::SequenceStart(anchor_id, _) => {
-                // Anchors on structures are also forbidden.
                 if *anchor_id != 0 {
                     self.set_error(ToolsetFormatError::YamlAnchorsForbidden);
                     return;
@@ -501,12 +330,9 @@ impl FrontmatterReceiver {
                 }
             }
             Event::MappingEnd | Event::SequenceEnd => {
-                // Saturating sub to avoid underflow on malformed input (parser
-                // should never emit more Ends than Starts, but be defensive).
                 self.depth = self.depth.saturating_sub(1);
             }
 
-            // Anchored scalars are also forbidden.
             Event::Scalar(_, _, anchor_id, _) if *anchor_id != 0 => {
                 self.set_error(ToolsetFormatError::YamlAnchorsForbidden);
                 return;
@@ -515,37 +341,21 @@ impl FrontmatterReceiver {
             _ => {}
         }
 
-        // ── State machine ─────────────────────────────────────────────────────
         match &self.state {
-            ReceiverState::Done => {}
+            ReceiverState::Done => {
+                if ev == Event::DocumentStart {
+                    self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                        detail: "frontmatter must contain a single YAML document".to_owned(),
+                    });
+                }
+            }
 
-            // ── SkippingUnknown ───────────────────────────────────────────────
-            //
-            // We are inside a structured value (mapping or sequence) whose top-
-            // level key was not a recognised key.  All events inside the subtree
-            // are discarded.  Depth tracking and anchor/alias rejection continue
-            // globally (handled above, before this dispatch), so an alias bomb or
-            // an over-deep structure INSIDE the skipped subtree is still refused.
-            //
-            // We resume the parent mapping state when `self.depth` returns to
-            // `return_depth`.  The MappingEnd / SequenceEnd that brings the depth
-            // back was already decremented above; we check the post-decrement depth
-            // here.
             ReceiverState::SkippingUnknown { return_depth } => {
-                // Copy before any mutation to avoid holding the borrow of
-                // `self.state` through the `self.state = ...` assignment.
                 let return_depth = *return_depth;
-                // Only end events can terminate the skip.
                 match ev {
-                    // `self.depth` was already decremented by the global pre-dispatch
-                    // block.  When we are back at `return_depth`, the skipped subtree
-                    // has closed — resume the top-level mapping state.
                     Event::MappingEnd | Event::SequenceEnd if self.depth == return_depth => {
                         self.state = ReceiverState::TopLevelMapping { current_key: None };
                     }
-                    // All other events (an end still inside the subtree, Scalar, inner
-                    // MappingStart/SequenceStart, stream framing) are discarded while
-                    // skipping.
                     _ => {}
                 }
             }
@@ -554,15 +364,11 @@ impl FrontmatterReceiver {
                 Event::StreamStart
                 | Event::DocumentStart
                 | Event::DocumentEnd
-                | Event::StreamEnd => {
-                    // No state transition needed for these framing events.
-                }
+                | Event::StreamEnd => {}
                 Event::MappingStart(_, _) => {
                     self.state = ReceiverState::TopLevelMapping { current_key: None };
                 }
                 _ => {
-                    // The frontmatter must be a top-level mapping, not a scalar
-                    // or sequence.
                     self.set_error(ToolsetFormatError::MalformedFrontmatter {
                         detail: "frontmatter must be a YAML mapping".to_owned(),
                     });
@@ -570,16 +376,12 @@ impl FrontmatterReceiver {
             },
 
             ReceiverState::TopLevelMapping { current_key } => {
-                match ev {
-                    Event::MappingEnd => {
+                match (current_key.as_deref(), ev) {
+                    (_, Event::MappingEnd) => {
                         self.state = ReceiverState::Done;
                     }
 
-                    Event::Scalar(value, _, _, _) if current_key.is_none() => {
-                        // This scalar is a KEY in the top-level mapping.
-                        let key = value;
-
-                        // Duplicate-key detection.
+                    (None, Event::Scalar(key, _, _, _)) => {
                         if !self.top_level_seen_keys.insert(key.clone()) {
                             self.set_error(ToolsetFormatError::DuplicateKey);
                             return;
@@ -590,23 +392,23 @@ impl FrontmatterReceiver {
                         };
                     }
 
-                    Event::Scalar(value, _, _, _) => {
-                        // This scalar is a VALUE for the current key.
-                        // SAFETY: `current_key` is `Some` in this arm (the
-                        // guard `if current_key.is_none()` selected the prior arm).
-                        let key = match current_key.as_deref() {
-                            Some(k) => k,
-                            None => {
-                                // Parser emitted a value scalar with no preceding key
-                                // scalar — the YAML is structurally malformed.
-                                self.set_error(ToolsetFormatError::MalformedFrontmatter {
-                                    detail: "unexpected scalar value without a key".to_owned(),
-                                });
-                                return;
-                            }
-                        };
-                        let val = value;
+                    // A missing value, `~` or `null` declares no metadata. Quoted or
+                    // tagged, the same text is a value of the wrong kind.
+                    (Some("metadata"), Event::Scalar(val, TScalarStyle::Plain, _, None))
+                        if matches!(val.as_str(), "" | "~" | "null") =>
+                    {
+                        self.state = ReceiverState::TopLevelMapping { current_key: None };
+                    }
 
+                    // Skipping any other value would install the toolset without
+                    // the capabilities that its author declared.
+                    (Some("metadata"), Event::Scalar(_, _, _, _) | Event::SequenceStart(_, _)) => {
+                        self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                            detail: "metadata must be a mapping".to_owned(),
+                        });
+                    }
+
+                    (Some(key), Event::Scalar(val, _, _, _)) => {
                         match key {
                             "name" => self.frontmatter.name = Some(val),
                             "description" => self.frontmatter.description = Some(val),
@@ -616,64 +418,57 @@ impl FrontmatterReceiver {
                                 self.frontmatter.allowed_tools =
                                     val.split_ascii_whitespace().map(str::to_owned).collect();
                             }
-                            // Unknown top-level scalar keys are tolerated
-                            // (forward-compat per the agentskills format spec).
+                            // Unknown keys are tolerated, so that a newer
+                            // `TOOLSET.md` still loads.
                             _other => {}
                         }
 
                         self.state = ReceiverState::TopLevelMapping { current_key: None };
                     }
 
-                    Event::MappingStart(_, _) if current_key.as_deref() == Some("metadata") => {
-                        // Entering the `metadata` sub-mapping.
+                    (Some("metadata"), Event::MappingStart(_, _)) => {
                         self.state = ReceiverState::MetadataMapping { current_key: None };
                     }
 
-                    // A non-metadata mapping or sequence value for any other top-
-                    // level key.  Tolerated as an unknown forward-compat structured
-                    // value per the agentskills format spec's forward-compat intent.
-                    //
-                    // We transition to `SkippingUnknown` so that:
-                    //   (a) inner scalar events are NOT inserted into
-                    //       `top_level_seen_keys` (false DuplicateKey prevention);
-                    //   (b) inner MappingEnd/SequenceEnd events do NOT prematurely
-                    //       terminate the top-level mapping (silent key-drop prevention).
-                    //
-                    // `return_depth` is the current depth AFTER the global pre-dispatch
-                    // block already incremented it for this MappingStart/SequenceStart.
-                    // When `self.depth` returns to that value — via the matching end
-                    // event — we resume `TopLevelMapping`.
-                    Event::MappingStart(_, _) | Event::SequenceStart(_, _) => {
-                        self.state = ReceiverState::SkippingUnknown {
-                            return_depth: self.depth - 1,
-                        };
+                    (None, Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
+                        self.set_error(ToolsetFormatError::MalformedFrontmatter {
+                            detail: "top-level keys must be text".to_owned(),
+                        });
                     }
 
-                    _ => {
-                        // StreamEnd etc. — ignore.
+                    (Some(key), Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
+                        let fields = [
+                            "name",
+                            "description",
+                            "license",
+                            "compatibility",
+                            "allowed-tools",
+                        ];
+                        if let Some(key) = fields.into_iter().find(|&field| field == key) {
+                            self.set_error(ToolsetFormatError::FieldMustBeText { key });
+                        } else {
+                            self.state = ReceiverState::SkippingUnknown {
+                                return_depth: self.depth - 1,
+                            };
+                        }
                     }
+
+                    _ => {}
                 }
             }
 
             ReceiverState::MetadataMapping { current_key } => {
-                match ev {
-                    Event::MappingEnd => {
-                        // Back to the top-level mapping (key was already consumed).
+                match (current_key.as_deref(), ev) {
+                    (_, Event::MappingEnd) => {
                         self.state = ReceiverState::TopLevelMapping { current_key: None };
-                        // Depth was decremented above.
                     }
 
-                    Event::Scalar(value, _, _, _) if current_key.is_none() => {
-                        // Metadata KEY.
-                        let key = value;
-
-                        // Duplicate-key detection within metadata.
+                    (None, Event::Scalar(key, _, _, _)) => {
                         if !self.metadata_seen_keys.insert(key.clone()) {
                             self.set_error(ToolsetFormatError::DuplicateKey);
                             return;
                         }
 
-                        // Reserved-prefix check.
                         if key.starts_with(RESERVED_PREFIX) && key != CAPABILITY_KEY {
                             self.set_error(ToolsetFormatError::ReservedMetadataKey);
                             return;
@@ -684,49 +479,25 @@ impl FrontmatterReceiver {
                         };
                     }
 
-                    Event::Scalar(value, _, _, _) => {
-                        // Metadata VALUE.
-                        // SAFETY: `current_key` is `Some` in this arm.
-                        let key = match current_key.as_ref() {
-                            Some(k) => k.clone(),
-                            None => {
-                                // Deliberately fail loud: a metadata value scalar
-                                // with no preceding key is structurally malformed
-                                // YAML.  Using `unwrap_or_default()` here would
-                                // silently insert under an empty-string key, masking
-                                // the parse error.
-                                self.set_error(ToolsetFormatError::MalformedFrontmatter {
-                                    detail: "unexpected metadata value scalar without a key"
-                                        .to_owned(),
-                                });
-                                return;
-                            }
-                        };
-                        self.frontmatter.metadata.insert(key, value);
+                    (Some(key), Event::Scalar(value, _, _, _)) => {
+                        self.frontmatter.metadata.insert(key.to_owned(), value);
                         self.state = ReceiverState::MetadataMapping { current_key: None };
                     }
 
-                    Event::MappingStart(_, _) | Event::SequenceStart(_, _) => {
-                        // A non-string metadata value.
-                        //
-                        // The agentskills format defines `metadata` values as strings;
-                        // a YAML list or mapping is a spec violation regardless of
-                        // which metadata key carries it.
-                        let key = current_key.as_deref().unwrap_or("");
-                        let detail = if key == CAPABILITY_KEY {
-                            "stellar-agent-capabilities value must be a string, not a mapping or sequence".to_owned()
+                    // The agentskills format defines metadata values as text.
+                    (key, Event::MappingStart(_, _) | Event::SequenceStart(_, _)) => {
+                        let err = if key == Some(CAPABILITY_KEY) {
+                            ToolsetFormatError::CapabilityManifestMalformed {
+                                detail: "stellar-agent-capabilities value must be a string, not a mapping or sequence".to_owned(),
+                            }
                         } else {
-                            "a metadata value must be a string, not a mapping or sequence"
-                                .to_owned()
+                            ToolsetFormatError::MalformedFrontmatter {
+                                detail:
+                                    "a metadata value must be a string, not a mapping or sequence"
+                                        .to_owned(),
+                            }
                         };
-
-                        if key == CAPABILITY_KEY {
-                            self.set_error(ToolsetFormatError::CapabilityManifestMalformed {
-                                detail,
-                            });
-                        } else {
-                            self.set_error(ToolsetFormatError::MalformedFrontmatter { detail });
-                        }
+                        self.set_error(err);
                     }
 
                     _ => {}
@@ -736,21 +507,6 @@ impl FrontmatterReceiver {
     }
 }
 
-// ── Field validators ──────────────────────────────────────────────────────────
-
-/// Validate the `name` field.
-///
-/// The length limit (64) is in Unicode scalar values (Rust `char` count), not bytes.
-///
-/// # Errors
-///
-/// - [`ToolsetFormatError::MissingName`] — field absent.
-/// - [`ToolsetFormatError::NameEmpty`] — field is empty.
-/// - [`ToolsetFormatError::NameTooLong`] — exceeds 64 Unicode scalar values.
-/// - [`ToolsetFormatError::NameInvalidChar`] — contains a char outside `[a-z0-9-]`.
-/// - [`ToolsetFormatError::NameLeadingTrailingHyphen`] — starts or ends with `-`.
-/// - [`ToolsetFormatError::NameConsecutiveHyphens`] — contains `--`.
-/// - [`ToolsetFormatError::NameDirMismatch`] — does not match the directory name.
 fn validate_name(name: &Option<String>, dir_name: &str) -> Result<(), ToolsetFormatError> {
     let n = name.as_deref().ok_or(ToolsetFormatError::MissingName)?;
 
@@ -774,10 +530,6 @@ fn validate_name(name: &Option<String>, dir_name: &str) -> Result<(), ToolsetFor
         return Err(ToolsetFormatError::NameConsecutiveHyphens);
     }
 
-    // Byte-exact comparison: name is ASCII-only (guaranteed by the charset gate
-    // above), and the dir_name may be arbitrary OS bytes.  If dir_name contains
-    // non-ASCII characters, the byte-exact comparison will fail here, which is
-    // the correct behaviour (homoglyph dir-spoof defence).
     if n != dir_name {
         return Err(ToolsetFormatError::NameDirMismatch);
     }
@@ -785,15 +537,6 @@ fn validate_name(name: &Option<String>, dir_name: &str) -> Result<(), ToolsetFor
     Ok(())
 }
 
-/// Validate the `description` field.
-///
-/// The length limit (1024) is in Unicode scalar values (Rust `char` count), not bytes.
-///
-/// # Errors
-///
-/// - [`ToolsetFormatError::MissingDescription`] — field absent.
-/// - [`ToolsetFormatError::DescriptionEmpty`] — empty or whitespace-only.
-/// - [`ToolsetFormatError::DescriptionTooLong`] — exceeds 1024 Unicode scalar values.
 fn validate_description(desc: &Option<String>) -> Result<(), ToolsetFormatError> {
     let d = desc
         .as_deref()
@@ -810,13 +553,6 @@ fn validate_description(desc: &Option<String>) -> Result<(), ToolsetFormatError>
     Ok(())
 }
 
-/// Validate the `compatibility` field.
-///
-/// The length limit (500) is in Unicode scalar values (Rust `char` count), not bytes.
-///
-/// # Errors
-///
-/// - [`ToolsetFormatError::CompatibilityTooLong`] — exceeds 500 Unicode scalar values.
 fn validate_compatibility(compat: &str) -> Result<(), ToolsetFormatError> {
     if compat.chars().count() > COMPAT_MAX_LEN {
         return Err(ToolsetFormatError::CompatibilityTooLong);
@@ -824,21 +560,6 @@ fn validate_compatibility(compat: &str) -> Result<(), ToolsetFormatError> {
     Ok(())
 }
 
-/// Extract and parse the capability manifest from the `metadata` map.
-///
-/// Non-string values for the `stellar-agent-capabilities` key are rejected
-/// earlier in the event receiver when inside the `metadata` mapping (which
-/// produces [`ToolsetFormatError::CapabilityManifestMalformed`] and transitions
-/// to the `Done` state before `extract_capabilities` is ever called).  By the
-/// time this function runs, the `metadata` map contains only validated `String`
-/// values; there is no re-check here.
-///
-/// # Errors
-///
-/// - Capability parse errors from [`parse_capability_value`]:
-///   [`ToolsetFormatError::CapabilityTokenInvalidChar`],
-///   [`ToolsetFormatError::BareSignTransactionForbidden`], or
-///   [`ToolsetFormatError::UnknownCapability`].
 fn extract_capabilities(
     metadata: &HashMap<String, String>,
 ) -> Result<CapabilitySet, ToolsetFormatError> {
@@ -847,8 +568,6 @@ fn extract_capabilities(
         Some(value) => parse_capability_value(value),
     }
 }
-
-// ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -908,6 +627,7 @@ mod tests {
         let long = "a".repeat(65);
         let err = validate_name(&Some(long.clone()), &long).unwrap_err();
         assert!(matches!(err, ToolsetFormatError::NameTooLong));
+        assert_eq!(err.to_string(), "TOOLSET.md 'name' exceeds 64 characters");
     }
 
     #[test]
@@ -942,7 +662,7 @@ mod tests {
 
     #[test]
     fn name_unicode_homoglyph_dir_refused() {
-        // Directory name with Cyrillic 'і' (looks like 'i') — does not match
+        // Directory name with Cyrillic 'і' (looks like 'i'); does not match
         // the ASCII 'i' in the name field.
         let cyrillic_dir = "my-sk\u{0456}ll"; // Cyrillic і
         let err = validate_name(&Some("my-toolset".to_owned()), cyrillic_dir).unwrap_err();
@@ -979,6 +699,10 @@ mod tests {
         let long = "a".repeat(1025);
         let err = validate_description(&Some(long)).unwrap_err();
         assert!(matches!(err, ToolsetFormatError::DescriptionTooLong));
+        assert_eq!(
+            err.to_string(),
+            "TOOLSET.md 'description' exceeds 1024 characters"
+        );
     }
 
     // ── Compatibility validation ──────────────────────────────────────────────
@@ -993,6 +717,10 @@ mod tests {
         let long = "x".repeat(501);
         let err = validate_compatibility(&long).unwrap_err();
         assert!(matches!(err, ToolsetFormatError::CompatibilityTooLong));
+        assert_eq!(
+            err.to_string(),
+            "TOOLSET.md 'compatibility' exceeds 500 characters"
+        );
     }
 
     // ── YAML iterative event parse ────────────────────────────────────────────
@@ -1017,6 +745,10 @@ mod tests {
         assert!(
             matches!(err, ToolsetFormatError::FrontmatterTooDeep),
             "expected FrontmatterTooDeep, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "TOOLSET.md frontmatter nesting exceeds the maximum depth of 8"
         );
     }
 
@@ -1080,7 +812,7 @@ mod tests {
     /// block, with `read-balance` declared in `stellar-agent-capabilities`.
     const SKIP_STATE_YAML: &str = "name: test-toolset\ndescription: A test.\nextended-info:\n  name: inner\nmetadata:\n  stellar-agent-capabilities: read-balance\n";
 
-    /// Unknown nested mapping BEFORE the metadata block — capabilities must survive.
+    /// Unknown nested mapping BEFORE the metadata block: capabilities must survive.
     #[test]
     fn skip_state_unknown_nested_map_before_metadata() {
         let fm = parse_frontmatter(SKIP_STATE_YAML).unwrap();
@@ -1090,7 +822,7 @@ mod tests {
         );
     }
 
-    /// Unknown nested mapping — inner key matching a top-level key must NOT
+    /// Unknown nested mapping: an inner key matching a top-level key must NOT
     /// cause a false `DuplicateKey`.
     #[test]
     fn skip_state_inner_key_not_inserted_into_top_level_seen() {
@@ -1101,7 +833,7 @@ mod tests {
         );
     }
 
-    /// Alias bomb inside a skipped unknown nested map — must still produce
+    /// Alias bomb inside a skipped unknown nested map: must still produce
     /// `YamlAnchorsForbidden`, not silently pass.
     #[test]
     fn skip_state_alias_inside_skipped_subtree_still_refused() {
@@ -1117,7 +849,8 @@ mod tests {
 
     // ── No-panic table ────────────────────────────────────────────────────────
     //
-    // Each input below must return Err(_), never panic / OOM / stack-overflow.
+    // Each input below must not panic / OOM / stack-overflow; the result itself
+    // is not checked.
 
     #[test]
     fn no_panic_truncated_input() {
@@ -1148,14 +881,14 @@ mod tests {
     // yaml-rust2's `Parser::load` drives `load_node` / `load_mapping` /
     // `load_sequence` which recurse on the C-stack proportional to nesting depth
     // with no internal limit for BLOCK-style nesting.  The iterative pull loop
-    // using `Parser::next_token()` has O(1) C-stack depth — it stops pulling
+    // using `Parser::next_token()` has O(1) C-stack depth: it stops pulling
     // events the instant depth > MAX_DEPTH without ever going deeper on the stack.
     //
     // The following tests prove that BOTH compact block-sequence chains AND
     // deeply-nested flow documents are refused with `Err` and NO stack overflow.
 
     /// Compact block-sequence chain: `- ` repeated ~60 000 times encodes ~60 000
-    /// nesting levels at only ~2 bytes per level (~120 KB total — within the
+    /// nesting levels at only ~2 bytes per level (~120 KB total, within the
     /// 256 KiB cap).  The iterative pull loop MUST return `FrontmatterTooDeep`
     /// (or `MalformedFrontmatter`) WITHOUT a stack overflow.
     ///
@@ -1168,7 +901,7 @@ mod tests {
         // Each `- ` prefix on the SAME line nests one level deeper.
         //
         // Example (5-deep): `- - - - - z`
-        // We use 10 000 levels — far above MAX_DEPTH (8) — so the depth guard
+        // We use 10 000 levels (far above MAX_DEPTH) so the depth guard
         // fires after 9 levels and we never recurse further.
         let levels = 10_000_usize;
         let mut yaml = String::with_capacity(levels * 2 + 4);
@@ -1190,7 +923,7 @@ mod tests {
     }
 
     /// Full `parse_toolset` path: compact block-sequence chain through the file
-    /// read, UTF-8 decode, frontmatter split, and parse pipeline — must return
+    /// read, UTF-8 decode, frontmatter split, and parse pipeline must return
     /// `Err` without stack overflow.
     #[test]
     fn block_sequence_deep_refused_via_parse_toolset_no_overflow() {

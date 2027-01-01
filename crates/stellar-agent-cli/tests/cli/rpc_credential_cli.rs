@@ -3,9 +3,10 @@
 //!
 //! `profile enroll-rpc-credential` stores the key and names it in the primary
 //! provider record; every verb on the classic path then sends it to the
-//! profile's endpoint. The mock endpoint answers only a request carrying the
-//! header with the stored value and answers HTTP 401 otherwise, so a verb
-//! whose client lost the credential ends on the identity request.
+//! profile's endpoint. The keyed mock endpoint refuses a request without the
+//! stored value in the header with HTTP 401, so a client that lost the
+//! credential is refused. The unkeyed one accepts every request and stands for
+//! an endpoint that must not get the credential.
 
 #![allow(
     clippy::unwrap_used,
@@ -37,7 +38,7 @@ const HEADLESS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const PROFILE: &str = "rpc-credential";
 
 /// The stored credential, sent as the value of [`HEADER`].
-const VALUE: &str = "Bearer K3Y-SENTINEL-0123456789";
+pub(super) const VALUE: &str = "Bearer K3Y-SENTINEL-0123456789";
 
 const HEADER: &str = "X-API-Key";
 
@@ -59,7 +60,7 @@ struct Rpc {
     accounts: Vec<String>,
 }
 
-fn carries_credential(request: &Request) -> bool {
+pub(super) fn carries_credential(request: &Request) -> bool {
     request
         .headers
         .get(HEADER)
@@ -149,7 +150,7 @@ fn methods(trace: &[(String, bool)]) -> Vec<&str> {
 
 // CLI driver and fixtures
 
-struct Run {
+pub(super) struct Run {
     code: i32,
     json: Value,
     stdout: String,
@@ -261,16 +262,16 @@ fn write_profile(home: &Path, rpc_url: &str, credential: bool) {
     receipts.mark_submitted(ENVELOPE_HASH).unwrap();
 }
 
-/// Stores [`VALUE`] through the binary, adding the header placement when the
+/// Stores [`VALUE`] for `profile` through the binary, adding the header placement when the
 /// record has none.
-fn enroll(home: &Path) -> Run {
+pub(super) fn enroll(home: &Path, profile: &str) -> Run {
     let run = run_cli(
         home,
         &[
             "profile",
             "enroll-rpc-credential",
             "--profile",
-            PROFILE,
+            profile,
             "--role",
             "primary",
             "--header",
@@ -320,7 +321,7 @@ async fn enroll_rpc_credential_stores_value_and_patches_record() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &server.uri(), false);
 
-    let run = enroll(home.path());
+    let run = enroll(home.path(), PROFILE);
     assert_eq!(
         run.json["data"],
         json!({
@@ -486,7 +487,7 @@ async fn classic_verbs_send_the_primary_credential() {
         let server = start(true).await;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         write_profile(home.path(), &server.uri(), false);
-        enroll(home.path());
+        enroll(home.path(), PROFILE);
         let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
         let seen = trace(&server).await;
         assert_eq!(
@@ -525,7 +526,7 @@ async fn classic_verbs_send_the_primary_credential() {
 /// reports its channels without a sequence.
 #[tokio::test]
 async fn classic_reads_send_the_primary_credential() {
-    let reads: [(&str, Vec<&str>, &str, i32); 4] = [
+    let reads: [(&str, Vec<&str>, &str, i32); 5] = [
         (
             "tx status",
             vec!["tx", "status", TX_HASH, "--profile", PROFILE],
@@ -553,6 +554,12 @@ async fn classic_reads_send_the_primary_credential() {
             1,
         ),
         (
+            "balances",
+            vec!["balances", "--account", DEST_G, "--profile", PROFILE],
+            "getLedgerEntries",
+            1,
+        ),
+        (
             "pool list",
             vec!["pool", "list", "--profile", PROFILE],
             "getLedgerEntries",
@@ -563,7 +570,7 @@ async fn classic_reads_send_the_primary_credential() {
         let server = start(true).await;
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         write_profile(home.path(), &server.uri(), false);
-        enroll(home.path());
+        enroll(home.path(), PROFILE);
         let run = run_cli(home.path(), &argv, None, &[]);
         let seen = trace(&server).await;
         assert_eq!(
@@ -603,6 +610,45 @@ async fn classic_reads_send_the_primary_credential() {
     }
 }
 
+/// `balances` sends the credential to the URL of the profile, also when
+/// `--rpc-url` repeats it. A URL with one more byte or a read without a
+/// profile reaches the same endpoint without it, and is refused there.
+#[tokio::test]
+async fn balances_sends_the_credential_only_to_the_url_of_the_profile() {
+    let server = start(true).await;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    write_profile(home.path(), &server.uri(), false);
+    enroll(home.path(), PROFILE);
+    let equal = server.uri();
+    let different = format!("{equal}/");
+    for (selection, keyed) in [
+        (vec!["--profile", PROFILE, "--rpc-url", &equal], true),
+        (vec!["--profile", PROFILE, "--rpc-url", &different], false),
+        (vec!["--rpc-url", &equal], false),
+    ] {
+        let before = trace(&server).await.len();
+        let mut argv = vec!["balances", "--account", DEST_G];
+        argv.extend(&selection);
+        let run = run_cli(home.path(), &argv, None, &[]);
+        assert_eq!(
+            trace(&server).await[before..],
+            [("getLedgerEntries".to_owned(), keyed)],
+            "{selection:?}"
+        );
+        if keyed {
+            assert_eq!(run.code, 0, "{}", run.json);
+        } else {
+            assert_eq!(run.code, 1, "{}", run.json);
+            assert_eq!(
+                run.json["error"]["code"], "network.rpc_credential_refused",
+                "{}",
+                run.json
+            );
+        }
+        assert_no_value(&run);
+    }
+}
+
 /// `--rpc-url` naming another endpoint gets no credential and opens no
 /// keyring entry: the record names an entry that was never stored, which a
 /// read would report as missing.
@@ -613,23 +659,29 @@ async fn an_overriding_rpc_url_gets_no_credential() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &profile_server.uri(), true);
 
-    let run = run_cli(home.path(), &as_strs(&pay_build_only()), None, &[]);
-    assert_eq!(run.code, 1, "{}", run.json);
-    assert_eq!(
-        run.json["error"]["code"], "auth.keyring_not_found",
-        "{}",
-        run.json
-    );
-    assert!(trace(&profile_server).await.is_empty());
+    let balances = ["balances", "--account", DEST_G, "--profile", PROFILE].map(str::to_owned);
+    for (mut argv, first) in [
+        (pay_build_only(), "getNetwork"),
+        (balances.to_vec(), "getLedgerEntries"),
+    ] {
+        let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
+        assert_eq!(run.code, 1, "{}", run.json);
+        assert_eq!(
+            run.json["error"]["code"], "auth.keyring_not_found",
+            "{}",
+            run.json
+        );
+        assert!(trace(&profile_server).await.is_empty());
 
-    let mut argv = pay_build_only();
-    argv.extend(["--rpc-url".to_owned(), other.uri()]);
-    let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
-    assert_eq!(run.code, 0, "{}", run.json);
-    let seen = trace(&other).await;
-    assert_eq!(methods(&seen).first(), Some(&"getNetwork"));
-    assert!(seen.iter().all(|(_, keyed)| !keyed), "{seen:?}");
-    assert!(trace(&profile_server).await.is_empty());
+        let before = trace(&other).await.len();
+        argv.extend(["--rpc-url".to_owned(), other.uri()]);
+        let run = run_cli(home.path(), &as_strs(&argv), None, &[]);
+        assert_eq!(run.code, 0, "{}", run.json);
+        let seen = &trace(&other).await[before..];
+        assert_eq!(methods(seen).first(), Some(&first));
+        assert!(seen.iter().all(|(_, keyed)| !keyed), "{seen:?}");
+        assert!(trace(&profile_server).await.is_empty());
+    }
 }
 
 /// A testnet environment overlay of `rpc_url` on the record's host keeps the
@@ -640,7 +692,7 @@ async fn a_testnet_overlay_on_the_same_host_keeps_the_credential() {
     let overlay_server = start(true).await;
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_profile(home.path(), &file_server.uri(), false);
-    enroll(home.path());
+    enroll(home.path(), PROFILE);
 
     let overlay = format!("{}/overlay", overlay_server.uri());
     let run = run_cli(

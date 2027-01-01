@@ -1,62 +1,42 @@
 //! The chain-bound authorization ledger inside the window-state store.
 //!
-//! An authorization on either supported Stellar chain is recorded in the same
-//! HMAC-protected, generation-committed file as the window's spend, so its holds and the
-//! window's records are admitted under one lock against one total.
+//! An authorization is recorded in the same authenticated, generation-committed
+//! file as the window's spend, so its holds and the window's records are
+//! admitted under one lock against one total.
 //!
 //! # Records and holds
 //!
-//! Each authorization has one record: its identity, profile, chain, domain,
-//! consuming verb, content digest, the typed facts of its domain, its state,
-//! its mint, expiry, and settlement times, the policy and approval it was
-//! minted under, its aggregate bindings digest, its holds digest, and, when
-//! it holds entries, its reservation, whose identity is the authorization's.
-//! An open authorization of a holding domain owns one hold per window entry,
-//! keyed by `(authorization id, ordinal)` and kept outside the window's
+//! An open or claimed authorization of a holding domain owns one hold per window
+//! entry, keyed by `(authorization id, ordinal)` and kept outside the window's
 //! bucket records. A hold counts against the window from the mint until the
-//! authorization is consumed or expires. Invalidation releases only unclaimed holds.
-//! An expired claim retains its spend as confirmed records dated at the claim.
-//!
-//! Every hold belongs to exactly one open or claimed authorization; a hold of a settled
-//! or unknown authorization, a duplicate identity or ordinal, a reservation
-//! other than the authorization's own, a hold kind other than the domain's,
-//! or authorization history in a snapshot below version 4 refuses the read.
+//! authorization is consumed, invalidated or expires. Invalidation takes only an
+//! unclaimed authorization, because a claimed one may already be signed. It also
+//! frees the native reservation, unless a committed exposure names the
+//! authorization or a live operation links it. An expired claim keeps its spend,
+//! as confirmed records dated at the claim, because it may be signed too.
 //!
 //! # Freshness
 //!
-//! Every transition reads the shared clock, [`crate::clock::now_ms`],
-//! itself; no caller supplies the time a transition is checked against. Under
-//! the lock, a transition sweeps expired authorizations outside live operations;
-//! live operations apply their own expiry edges. Claimed holds become
-//! confirmed spend; unclaimed holds are released.
-//! The spend admission of the window's own writers does the same before it
-//! counts. One transaction is one lock and one generation commit.
+//! A transition reads [`crate::clock::now_ms`] itself; no caller supplies the
+//! time it is checked against. Under the lock it first sweeps expired
+//! authorizations, except those a live operation links, which that operation's
+//! own step expires with an audit row.
 //!
 //! # The sealing boundary
 //!
-//! The ledger's mint transition is public and yields a [`MintedRecord`]
-//! with an optional [`WindowReservation`] proof; claim, consumption
-//! (yielding [`ConsumeReceipt`]s), and invalidation are crate-internal.
-//! None of them yields signing authority. Only this crate's authorization
-//! header can assemble a mainnet authorization, and only from the proofs its
+//! The mint is public and yields a [`MintedRecord`] with an optional
+//! [`WindowReservation`] proof. Claim, consumption and invalidation are
+//! crate-internal. None of them yields signing authority: only this crate's
+//! authorization header assembles a mainnet authorization, from the proofs its
 //! producers return.
-//!
-//! # Settlement isolation
-//!
-//! The store retains authorizations and their holds, submission records,
-//! signed-intent legs and total sums. Transaction consumption replaces its
-//! holds with pending submission records, which settle from network evidence.
-//! Hydration includes submission rows, signed-intent legs, total sums and
-//! eligible total holds. Ordinary authorization holds count in durable admission;
-//! hydration includes their rows after consumption or claimed expiry.
 
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::mainnet::decision::AuthorityScope;
 use stellar_agent_core::policy::pin::{self, PinError, PinScope};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::policy::v1::criteria::state_store::{CLOCK_SKEW_TOLERANCE_MS, WindowEntry};
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::AuthorityScope;
 
 use super::WindowStoreError;
 use super::accounting::Admission;
@@ -68,13 +48,13 @@ use super::store::{
     admit_as, check_total_shape, file_holds_id, find_or_insert_bucket, generation_entry_ref,
     i128_decimal_str, is_total_entry, is_total_hold, now_ms, prune_stale,
 };
-use crate::mainnet::digest::{BindingFacts, bindings_digest};
-use crate::mainnet::digest::{content_digest, entries_digest};
-use crate::mainnet::types::{
-    AuditFacts, AuthorizationDomain, AuthorizationId, HoldOwner, MainnetConsumer, MessageDomain,
+use crate::checked::digest::{BindingFacts, bindings_digest};
+use crate::checked::digest::{content_digest, entries_digest};
+use crate::checked::types::{
+    AuditFacts, AuthorizationDomain, AuthorizationId, CheckedConsumer, HoldOwner, MessageDomain,
     hex32,
 };
-use crate::mainnet::{MainnetPrecondition, refusal::require};
+use crate::checked::{CheckedPrecondition, refusal::require};
 
 /// Observes a prepared mint before it takes the durable accounting lock.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -105,18 +85,19 @@ pub mod mint_test_seam {
     }
 }
 
-/// The open-authorization cap for non-exempt admission.
-/// Successor attempts can bypass it through `MintOptions::exempt_cap`.
+/// The most open authorizations one window holds, so that an abandoning caller
+/// cannot fill it. A successor attempt is exempt
+/// ([`MintOptions::exempt_cap`]), because the attempt limit already bounds it.
 pub(crate) const MAX_OPEN_AUTHORIZATIONS: usize = 16;
 
 /// The longest invalidation reason a record keeps, in characters.
 const INVALIDATION_REASON_MAX: usize = 128;
 
-fn refused(precondition: MainnetPrecondition) -> WindowStoreError {
+fn refused(precondition: CheckedPrecondition) -> WindowStoreError {
     WindowStoreError::AuthorizationRefused { precondition }
 }
 
-fn check(holds: bool, precondition: MainnetPrecondition) -> Result<(), WindowStoreError> {
+fn check(holds: bool, precondition: CheckedPrecondition) -> Result<(), WindowStoreError> {
     require(holds, precondition).map_err(|_| refused(precondition))
 }
 
@@ -156,18 +137,14 @@ pub(super) mod opt_hex32 {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Domain facts and consumption bindings
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The facts of one domain an authorization is minted over, stored with its
-/// record and compared at consumption.
+/// The facts of one domain an authorization is minted over. Consumption compares
+/// them with the facts of what is about to be sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DomainBinding {
     /// A classic transaction.
     Transaction {
-        /// [`crate::mainnet::digest::approval_subject_classic`] of the unsigned
+        /// [`crate::checked::digest::approval_subject_classic`] of the unsigned
         /// envelope.
         #[serde(with = "hex32")]
         unsigned_envelope_sha256: [u8; 32],
@@ -178,7 +155,8 @@ pub enum DomainBinding {
         source: String,
         /// The sequence the transaction consumes.
         sequence: i64,
-        /// The final envelope execution bound, absent in legacy authorizations.
+        /// `TimeBounds.maxTime` in Unix seconds; absent when an older build
+        /// minted the authorization.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_time: Option<u64>,
     },
@@ -313,13 +291,12 @@ pub struct FeeBumpFacts {
     pub(crate) max_fee: i64,
 }
 
-/// The submission a consumed transaction authorization's holds become, as
-/// the recorder derives it from the final envelope and the endpoint's
-/// observations.
+/// The submission a consumed transaction authorization's holds become, derived
+/// from the final envelope and the endpoint's observations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionBinding {
-    /// Display provenance carried into consumption records and receipt reconstruction.
+    /// Payment destinations for display. They authorize nothing.
     #[serde(
         default,
         skip_serializing_if = "super::store::StoredDestinations::is_missing"
@@ -331,7 +308,7 @@ pub struct SubmissionBinding {
     /// Facts from a fee-bump envelope; absent for a transaction envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_bump: Option<FeeBumpFacts>,
-    /// [`crate::mainnet::digest::envelope_hash_hex`] of the signed envelope,
+    /// [`crate::checked::digest::envelope_hash_hex`] of the signed envelope,
     /// as bytes: the receipt and reservation identity.
     #[serde(with = "hex32")]
     pub envelope_hash: [u8; 32],
@@ -472,23 +449,18 @@ pub enum ConsumptionBinding {
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire records
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Where an authorization is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuthorizationState {
-    /// Minted and neither used, invalidated, nor expired.
+    /// Minted; neither claimed, used, invalidated nor expired.
     Open,
-    /// Its signature is being or was produced; its holds stay until settlement.
+    /// Its signature was requested and may exist, so its holds stay until it
+    /// is consumed or expires.
     Claimed,
-    /// Consumed once.
     Used,
     /// Its expiry passed before it was used.
     Expired,
-    /// Abandoned by its holder before use.
+    /// Abandoned by its holder before a claim.
     Invalidated,
 }
 
@@ -498,7 +470,6 @@ impl AuthorizationState {
     }
 }
 
-/// Which entries a hold carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum HoldKind {
@@ -518,18 +489,18 @@ impl HoldKind {
     }
 }
 
-/// One authorization record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAuthorization {
-    /// Mint acquired the classic pair before returning signing authority.
+    /// Whether the mint ran the pair check, so this record owns its source and
+    /// sequence until a pair release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) pair_owned: bool,
     pub(super) id: AuthorizationId,
     pub(super) profile: String,
     pub(super) chain: Caip2,
     pub(super) domain: AuthorizationDomain,
-    pub(super) consumer: MainnetConsumer,
+    pub(super) consumer: CheckedConsumer,
     #[serde(with = "hex32")]
     pub(super) content_digest: [u8; 32],
     pub(super) binding: DomainBinding,
@@ -565,16 +536,13 @@ pub(super) struct WireAuthorization {
     pub(super) consumption: Option<ConsumptionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) invalidation: Option<String>,
-    /// The operation attempt the authorization was minted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) operation: Option<OperationLink>,
-    /// The canonical intent checked for this envelope.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
     pub(super) intent_digest: Option<[u8; 32]>,
     /// The authorization of the operation's previous attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) predecessor: Option<AuthorizationId>,
-    /// How the authorization ended: used once, or ended unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) disposition: Option<Disposition>,
     /// The release row of the authorization's native reservation.
@@ -586,12 +554,11 @@ pub(super) struct WireAuthorization {
     pub(super) native_reservation: Option<NativeReservation>,
 }
 
-/// The native amounts one authorization reserves against the account
-/// balance, counted once per authorization whatever its buckets and epochs.
+/// The native amounts one authorization reserves against the account balance.
+/// They count once per authorization, whatever its buckets and epochs.
 ///
-/// Both amounts come from the authenticated action facts. The debit is the
-/// action's native amount, zero for a non-native action. The fee is the
-/// envelope's fee cap, zero for an x402 authorization.
+/// The debit is the action's native amount, zero for a non-native action. The
+/// fee is the envelope's fee cap, zero for an x402 authorization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeReservation {
@@ -618,9 +585,8 @@ impl WireAuthorization {
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::Invalid`] with the `WireAuthorizationShape`
-    /// detail unless the record carries exactly an approval nonce with its
-    /// expiry, or exactly a policy authority.
+    /// [`WindowStoreError::Invalid`] with the `WireAuthorizationShape` detail
+    /// unless the record carries exactly one authority.
     pub(super) fn authority(&self) -> Result<MintAuthority, WindowStoreError> {
         match (
             &self.approval_nonce,
@@ -638,17 +604,14 @@ impl WireAuthorization {
         }
     }
 
-    /// The end of the record's authority in Unix milliseconds: the
-    /// approval's expiry or the policy authority's governing end. A record
-    /// without a single authority has none and keeps nothing alive.
+    /// The end of the record's authority in Unix milliseconds. A record without
+    /// exactly one authority ends at zero, so it keeps nothing alive.
     pub(super) fn authority_end_ms(&self) -> u64 {
         self.authority()
             .map_or(0, |authority| authority.expires_at_ms())
     }
 }
 
-/// The wire fields of `authority`: the approval nonce and expiry, or the
-/// policy authority, each in its own optional field.
 fn wire_authority(
     authority: &MintAuthority,
 ) -> (
@@ -665,24 +628,20 @@ fn wire_authority(
     }
 }
 
-/// The detail of a record whose authority fields do not hold exactly one
-/// authority: an approval nonce with its expiry, or a policy authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WireAuthorizationShape;
 
 impl std::fmt::Display for WireAuthorizationShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "an authorization carries neither exactly an approval nonce with its expiry \
+            "an authorization carries neither exactly an approval ID with its expiry \
              nor exactly a policy authority",
         )
     }
 }
 
-/// The persisted policy authority of a record.
-///
-/// Every field is required and an unknown field refuses the read; the digest
-/// is 64 lowercase hex characters.
+/// The stored policy authority of a record. Every field is required and an
+/// unknown field refuses the read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WirePolicyAuthorityBinding {
@@ -701,7 +660,7 @@ pub(super) struct WirePolicyAuthorityBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WireAuthorityScope {
-    /// A write whose authority binds to its own transaction. A struct
+    /// A write whose authority binds to its own transaction. It is a struct
     /// variant, so an unknown field beside the tag refuses.
     Classic {},
     /// An authenticated x402 payment for one home domain by one tool.
@@ -744,7 +703,6 @@ impl From<WirePolicyAuthorityBinding> for PolicyAuthorityBinding {
     }
 }
 
-/// One hold an open authorization owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAuthorizationHold {
@@ -757,13 +715,18 @@ pub(super) struct WireAuthorizationHold {
     pub(super) ts_ms: u64,
     #[serde(with = "i128_decimal_str")]
     pub(super) amount: i128,
-    /// The policy digest a total-budget hold counts against. Only a hold of
-    /// a total bucket carries one.
+    /// The policy digest a total-budget hold counts against; absent for a hold
+    /// of any other bucket.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
     pub(super) epoch: Option<[u8; 32]>,
 }
 
 /// Validates the authorization history of one snapshot.
+///
+/// It refuses a hold without its open or claimed authorization, a repeated
+/// identity or ordinal, a reservation other than the authorization's own, and a
+/// hold of another kind than its domain's. Any of those would let spend leave the
+/// total or count twice.
 ///
 /// # Errors
 ///
@@ -877,19 +840,19 @@ pub(super) fn validate(wire: &WireFile) -> Result<(), WindowStoreError> {
     Ok(())
 }
 
-/// What one expiry sweep changed.
 #[derive(Debug, Default)]
 pub(super) struct SweepOutcome {
-    /// Whether any authorization expired.
+    /// Whether any authorization expired or any invalidated one was released.
     pub(super) swept: bool,
     /// The waiting operations the sweep adopted into `Authorized`.
     pub(super) adopted: Vec<OperationId>,
 }
 
-/// Expires open and claimed authorizations for a writer that keeps no
-/// operation audit, under a fresh commit identifier. An authorization that
-/// links a retained operation which has not ended stays untouched, holds
-/// included, until an operation step sweeps it; see [`sweep_expired_with`].
+/// Expires authorizations for a writer that keeps no operation audit. An
+/// authorization that links a live operation stays as it is, holds included,
+/// because adopting that operation needs an audit row.
+///
+/// It also runs [`release_invalidated`]. Returns whether `wire` changed.
 pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     sweep(
         wire,
@@ -900,17 +863,15 @@ pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     .swept
 }
 
-/// Expires open and claimed authorizations. Claimed or exposed holds become
-/// confirmed spend, preserving each hold's epoch. Claimed spend uses the
-/// claim time; exposed but unclaimed spend uses the mint time.
-/// Ordinary windows age converted spend out. Total-budget spend stays counted
-/// until checked failure or non-inclusion releases that authorization's debits.
+/// Expires open and claimed authorizations past their lifetime.
 ///
-/// An unclaimed, unexposed authorization first adopts its linked waiting
-/// operation into `Authorized`. It expires with disposition `unused` and an
-/// `Always` release row of class `proved_unspent` under `commit`.
-/// Claimed or exposed authorizations receive neither disposition nor release
-/// from this sweep. All changes belong to the caller's commit.
+/// A signature may exist for a claimed authorization and for one a committed
+/// exposure names. Their holds become confirmed spend with their epochs, dated
+/// at the claim, or at the mint without one, and they get no release. Any other
+/// authorization adopts its waiting operation and is released as
+/// `proved_unspent`.
+///
+/// It also runs [`release_invalidated`].
 pub(super) fn sweep_expired_with(
     wire: &mut WireFile,
     now_ms: u64,
@@ -919,18 +880,53 @@ pub(super) fn sweep_expired_with(
     sweep(wire, now_ms, commit, SweepScope::All)
 }
 
-/// Which expired authorizations one sweep settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepScope {
-    /// Every expired authorization; the operation step that runs it audits
-    /// each adoption.
+    /// Every expired authorization. The caller audits each adoption.
     All,
-    /// Every expired authorization except those linking a retained
-    /// operation that has not ended.
+    /// Every expired authorization except those that link a live operation.
     OutsideLiveOperations,
 }
 
+/// Whether no signature can spend `auth` and no live operation still has to end it.
+///
+/// A release row makes a record prunable, and a live `Sending` attempt needs its
+/// authorization's record to end.
+fn releasable(auth: &WireAuthorization, exposed: &[AuthorizationId], live: &[OperationId]) -> bool {
+    auth.claimed_ms.is_none()
+        && !exposed.contains(&auth.id)
+        && !auth
+            .operation
+            .is_some_and(|link| live.contains(&link.operation_id))
+}
+
+/// Releases the native reservation of each stored invalidated authorization that is
+/// [`releasable`], as `proved_unspent` under `commit`. Returns whether it released
+/// any.
+///
+/// A record without amounts keeps counting. A build that does not record a
+/// signing claim records no amounts either, so such a record cannot show that
+/// nothing was signed under it.
+fn release_invalidated(wire: &mut WireFile, commit: CommitId) -> bool {
+    let exposed = operations::exposed_authorizations(wire);
+    let live = operations::live_operations(wire);
+    let mut released = false;
+    for auth in &mut wire.authorizations {
+        if auth.state == AuthorizationState::Invalidated
+            && auth.native_release.is_none()
+            && auth.native_reservation.is_some()
+            && releasable(auth, &exposed, &live)
+        {
+            auth.disposition = Some(Disposition::Unused);
+            auth.native_release = Some(ReleaseRow::always(ReleaseClass::ProvedUnspent, commit));
+            released = true;
+        }
+    }
+    released
+}
+
 fn sweep(wire: &mut WireFile, now_ms: u64, commit: CommitId, scope: SweepScope) -> SweepOutcome {
+    let released = release_invalidated(wire, commit);
     let live = match scope {
         SweepScope::All => Vec::new(),
         SweepScope::OutsideLiveOperations => operations::live_operations(wire),
@@ -990,7 +986,7 @@ fn sweep(wire: &mut WireFile, now_ms: u64, commit: CommitId, scope: SweepScope) 
     wire.holds
         .retain(|hold| !swept.contains(&hold.authorization_id));
     SweepOutcome {
-        swept: !swept.is_empty(),
+        swept: released || !swept.is_empty(),
         adopted,
     }
 }
@@ -1006,50 +1002,59 @@ fn retain_hold(entries: &mut Vec<WireBucket>, hold: &WireAuthorizationHold, reco
     find_or_insert_bucket(entries, &key).records.push(record);
 }
 
-/// Whether settled history ages out: settled before `cutoff`, with an
-/// authority that ends at or before `now_ms`. Open and claimed records never
-/// do.
+/// Whether `auth` is settled history that may leave: settled before `cutoff`,
+/// under an authority that ended at or before `now_ms`. While the authority can
+/// still be presented, the record is what refuses its second use.
 pub(super) fn prunable(auth: &WireAuthorization, cutoff: u64, now_ms: u64) -> bool {
     !(auth.state.holds()
         || auth.authority_end_ms() > now_ms
         || auth.settled_ms.is_some_and(|t| t >= cutoff))
 }
 
-/// Drops settled authorization history older than `cutoff` whose authority
-/// ends at or before `now_ms`: the approval's expiry, or a policy authority's
-/// governing end. Open and claimed records stay whatever their age, and so
-/// does an unresolved mainnet classic authorization, an authorization an
-/// operation links, or one of a value-holding or fee-holding domain until it
-/// has a release row. The removal raises the window's admissible floors.
+fn unresolved_classic_ids(wire: &WireFile) -> Vec<AuthorizationId> {
+    wire.authorizations
+        .iter()
+        .filter(|auth| unresolved_classic(auth, wire))
+        .map(|auth| auth.id)
+        .collect()
+}
+
+/// Drops the settled history [`prunable`] admits. An authorization an operation
+/// links, one of a value-holding or fee-holding domain without a release row, and
+/// an unresolved protected classic one stay, because each may still owe
+/// something.
 pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
-    let releases = wire.pair_releases.clone();
+    let unresolved = unresolved_classic_ids(wire);
     operations::remove_authorizations(wire, |auth| {
         prunable(auth, cutoff, now_ms)
-            && !unresolved_classic(auth, &releases)
+            && !unresolved.contains(&auth.id)
             && !operations::unreleased_link(auth)
             && !operations::unreleased_native(auth)
     });
 }
 
-/// The authorization records a window state reset keeps. It keeps every
-/// record whose authority can still be presented at `now_ms`, by the
-/// approval's expiry or a policy authority's governing end, every unresolved
-/// mainnet classic authorization, and every record
-/// without a release row that an operation links. It keeps every
-/// value-holding or fee-holding record without a release row, except an
-/// unused one that no operation links and that was never claimed. The other
-/// records leave `wire` through
-/// [`operations::remove_authorizations`], so their release bounds raise its
-/// admissible floors. Removing such an unused record clears the native
-/// coverage marker. The
-/// successor holds no holds, so a kept record that holds capacity becomes
-/// expired at `now_ms`; a kept one that was never claimed and that no
-/// committed exposure names also becomes unused with an `Always` release row.
-/// A record linking a retained operation that has not ended stays as it is,
-/// since the reset keeps no operation audit.
+/// The authorization records a window reset keeps, after [`release_invalidated`].
+///
+/// It keeps a record when any of these holds:
+///
+/// - It links a live operation.
+/// - Its authority can still be presented at `now_ms`, so its nonce stays used.
+/// - It is an unresolved protected classic authorization.
+/// - An operation links it and it has no release row.
+/// - It is a value-holding or fee-holding record without a release row, unless it
+///   is still open and no committed exposure names it.
+///
+/// The others leave `wire` through [`operations::remove_authorizations`], which
+/// raises the floors or clears the native coverage marker.
+///
+/// The successor carries no holds, so a kept record that held capacity becomes
+/// expired. One that was never claimed or exposed is also released as unused. A
+/// record that links a live operation stays as it is, since the reset writes no
+/// operation audit row.
 pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAuthorization> {
-    let releases = wire.pair_releases.clone();
     let commit = CommitId::random();
+    release_invalidated(wire, commit);
+    let unresolved = unresolved_classic_ids(wire);
     let exposed = operations::exposed_authorizations(wire);
     let live = operations::live_operations(wire);
     let serves_live = |auth: &WireAuthorization| {
@@ -1061,7 +1066,7 @@ pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAutho
     };
     operations::remove_authorizations(wire, |auth| {
         !serves_live(auth)
-            && !unresolved_classic(auth, &releases)
+            && !unresolved.contains(&auth.id)
             && auth.authority_end_ms() <= now_ms
             && !operations::unreleased_link(auth)
             && (unused(auth) || !operations::unreleased_native(auth))
@@ -1087,15 +1092,14 @@ pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAutho
         .collect()
 }
 
-/// Releases the total-budget debits of authorization `auth_id`, whose
-/// transaction a checked recovery decision proves failed or never included.
+/// Releases the total-budget debits of authorization `auth_id`, after a checked
+/// recovery decision proved its transaction failed or never included.
 ///
-/// Every counted total row the authorization wrote becomes `proved_unspent`
-/// and keeps its amount for audit. An authorization that still holds is
-/// settled as expired at `now_ms`: its total holds become `proved_unspent`
-/// rows, and its other holds become confirmed spend dated at the claim, as an
-/// expiry retains them. Rows and holds of every other authorization stay. A
-/// repeated call changes nothing.
+/// Its counted total rows become `proved_unspent` and keep their amount for
+/// audit. An authorization that still holds is settled as expired: its total
+/// holds become `proved_unspent` rows, and its other holds become confirmed
+/// spend dated at the claim. Other authorizations stay charged. A repeated call
+/// changes nothing.
 pub(super) fn release_total_debits(wire: &mut WireFile, auth_id: AuthorizationId, now_ms: u64) {
     let holding = wire
         .authorizations
@@ -1164,12 +1168,13 @@ pub(super) fn release_total_debits(wire: &mut WireFile, auth_id: AuthorizationId
     }
 }
 
-/// Converts each total-budget hold of `original` into the reset successor's
-/// `entries` once. A hold of a claimed authorization, or of one a committed
-/// exposure names, becomes counted spend dated at the claim, or at the mint
-/// when no claim is recorded. An unclaimed, unexposed hold is released. The
-/// conversion reads the holds of `original`, so an authorization the reset
-/// drops still keeps its counted spend.
+/// Converts each total-budget hold of `original` into a row of the reset
+/// successor's `entries`, so a reset cannot refund a total budget.
+///
+/// A hold of a claimed or exposed authorization becomes counted spend, dated at
+/// the claim, or at the mint without one. Any other hold is released. The holds
+/// come from `original`, so an authorization the reset drops still keeps its
+/// spend.
 pub(super) fn retain_total_holds_on_reset(original: &WireFile, entries: &mut Vec<WireBucket>) {
     let exposed = operations::exposed_authorizations(original);
     for hold in original.holds.iter().filter(|hold| is_total_hold(hold)) {
@@ -1198,8 +1203,8 @@ pub(super) fn retain_total_holds_on_reset(original: &WireFile, entries: &mut Vec
     }
 }
 
-/// Every retained authorization a consumption without a transaction used.
-/// Its counted total rows are retained authorized spend.
+/// Every retained authorization a consumption without a transaction used. No
+/// chain outcome can return its total rows, so they are final.
 pub(super) fn retained_spend(wire: &WireFile) -> Vec<AuthorizationId> {
     wire.authorizations
         .iter()
@@ -1219,7 +1224,6 @@ pub(super) fn effective(auth: &WireAuthorization, now_ms: u64) -> bool {
     auth.state.holds() && auth.minted_ms <= now_ms && now_ms < auth.expires_ms
 }
 
-/// The number of effective open authorizations in `wire` at `now_ms`.
 pub(super) fn effective_open_count(wire: &WireFile, now_ms: u64) -> usize {
     wire.authorizations
         .iter()
@@ -1227,21 +1231,18 @@ pub(super) fn effective_open_count(wire: &WireFile, now_ms: u64) -> usize {
         .count()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Transition inputs and results
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What a mint records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintRequest {
-    /// Whether admission requires checked unresolved-pair exclusion.
+    /// Whether admission refuses while another unresolved submission may use the
+    /// same source and sequence.
     pub pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy,
     /// The chain the authorization is for: the profile's actual Stellar chain.
     pub chain: Caip2,
     /// The domain facts.
     pub binding: DomainBinding,
     /// The verb that may consume it.
-    pub consumer: MainnetConsumer,
+    pub consumer: CheckedConsumer,
     /// The verified policy's sequence, which must equal the policy pin's.
     pub policy_sequence: i64,
     /// The verified policy's digest, which must equal the policy pin's.
@@ -1257,7 +1258,8 @@ pub struct MintRequest {
     pub restriction_end_ms: Option<u64>,
     /// The authorization's lifetime, in milliseconds.
     pub authorization_ttl_ms: u64,
-    /// Per-proof fact digests. The reservation must be absent; mint computes it.
+    /// Per-proof fact digests. The reservation digest must be absent, because
+    /// the mint allocates that reservation and adds it.
     pub bindings: BindingFacts,
     /// The window entries the authorization holds: the value entries of a
     /// transaction, an inner fee bump, or a Soroban intent, and the fee
@@ -1276,19 +1278,20 @@ pub struct MintRequest {
     /// The authorization of that operation's latest attempt, if any.
     pub predecessor: Option<AuthorizationId>,
     /// The operation whose approval a mint without an operation link consumes.
-    /// This identity is not stored as the authorization's operation link.
+    /// It is not stored as the authorization's link. Setting both refuses.
     pub approval_operation: Option<OperationId>,
     /// The native amounts the authorization reserves, stored with the
     /// record whether or not it holds window entries.
     pub native_reservation: Option<NativeReservation>,
-    /// Checked observed facts for a signed balance floor, rechecked against
-    /// the locked image. The resolver sets it whenever a participating first
-    /// rule carries a floor, composing routed and restricted outer minima.
+    /// Observed facts for a signed balance floor, rechecked against the locked
+    /// image. The resolver sets it whenever a first matching rule carries a
+    /// floor.
     pub floor: Option<super::accounting::CheckedFloor>,
 }
 
 impl MintRequest {
-    /// Refuses a half-set restriction, including when no balance floor applies.
+    /// Refuses a restriction digest without its end, and an end without its
+    /// digest.
     pub(crate) fn check_restriction_coherence(&self) -> Result<(), WindowStoreError> {
         if self.bindings.restriction.is_some() != self.restriction_end_ms.is_some() {
             return Err(WindowStoreError::PolicyDenied {
@@ -1298,7 +1301,7 @@ impl MintRequest {
         Ok(())
     }
 
-    /// Resolves the approval identity before any mint reads retained state.
+    /// The one operation whose approval this mint consumes. Naming two refuses.
     pub(super) fn approval_identity(&self) -> Result<Option<OperationId>, WindowStoreError> {
         if self.operation.is_some() && self.approval_operation.is_some() {
             return Err(WindowStoreError::UnexpectedState {
@@ -1312,23 +1315,22 @@ impl MintRequest {
     }
 }
 
-/// How a mint inside an operation step relaxes the stand-alone rules.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct MintOptions {
     /// A successor attempt's mint does not count against
     /// [`MAX_OPEN_AUTHORIZATIONS`].
     pub(super) exempt_cap: bool,
-    /// The operation whose earlier authorizations may carry the same
-    /// approval nonce: an unused one, or one whose attempt ended in a
-    /// checked non-inclusion.
+    /// The operation whose earlier authorizations may carry the same approval
+    /// nonce: one that ended unused, or one whose attempt ended in a checked
+    /// non-inclusion.
     pub(super) lineage: Option<OperationId>,
 }
 
-/// The policy authority a record is minted under: the decision that allowed
-/// the action without an approval, and the end of the authority it grants.
+/// The policy authority a record is minted under: the decision that allowed the
+/// action without an approval, and the end of the authority it grants.
 ///
-/// Its digest, the policy authority digest that [`crate::mainnet::digest`] lays out, binds the
-/// record's authority into the header's bindings and its expectations.
+/// [`crate::checked::digest`] lays out its digest, which binds it into the
+/// authorization header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAuthorityBinding {
     /// The BLAKE3 digest of the verified policy's canonical bytes.
@@ -1350,7 +1352,7 @@ impl PolicyAuthorityBinding {
     /// The policy-authority digest of this binding.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        crate::mainnet::digest::policy_authority_digest(self)
+        crate::checked::digest::policy_authority_digest(self)
     }
 }
 
@@ -1369,8 +1371,6 @@ pub enum MintAuthority {
 }
 
 impl MintAuthority {
-    /// The end of the authority in Unix milliseconds: the approval's expiry
-    /// or the policy authority's governing end.
     #[must_use]
     fn expires_at_ms(&self) -> u64 {
         match self {
@@ -1380,22 +1380,22 @@ impl MintAuthority {
     }
 }
 
-/// Whether the retained record of the approval `auth` was minted under is
-/// revoked on `wire`. A policy authorization names no approval.
+/// Whether the approval `auth` was minted under has been revoked. A policy
+/// authorization names no approval.
 fn approval_revoked(wire: &WireFile, auth: &WireAuthorization) -> bool {
     auth.approval_nonce
         .as_deref()
-        .is_some_and(|nonce| super::approvals::is_revoked(wire, nonce))
+        .is_some_and(|nonce| super::approvals::is_revoked(wire, |record| record.nonce == nonce))
 }
 
-/// Compares the authority a transition presents with the one the record was
-/// minted under: an approval by nonce and then expiry, a policy authority by
-/// its digest. Two authorities of different variants never match.
+/// Compares the authority a transition presents with the recorded one: an
+/// approval by nonce and expiry, a policy authority by its digest. An approval
+/// never matches a policy authority.
 fn compare_authority(
     recorded: &MintAuthority,
     expected: &MintAuthority,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     match (recorded, expected) {
         (
             MintAuthority::Approval {
@@ -1420,10 +1420,10 @@ fn compare_authority(
 /// Whether a record of `domain` minted for `consumer` continues a parent: an
 /// x402 submission always does, and so does the Soroban intent of an
 /// authenticated x402 payment.
-fn requires_parent(domain: AuthorizationDomain, consumer: MainnetConsumer) -> bool {
+fn requires_parent(domain: AuthorizationDomain, consumer: CheckedConsumer) -> bool {
     domain == AuthorizationDomain::X402Submit
         || (domain == AuthorizationDomain::Soroban
-            && consumer == MainnetConsumer::X402Authenticated)
+            && consumer == CheckedConsumer::X402Authenticated)
 }
 
 /// The domain of the parent a `child` record continues, or `None` for a
@@ -1527,7 +1527,7 @@ impl WindowReservation {
     /// Fields, in order: `lp(profile)` and the 32-byte identity.
     #[must_use]
     pub(crate) fn fact_digest(&self) -> [u8; 32] {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_RESERVATION, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_RESERVATION, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_RESERVATION);
         digest
             .bytes(self.profile.as_bytes())
@@ -1536,7 +1536,7 @@ impl WindowReservation {
     }
 }
 
-/// What a mint recorded.
+/// What a mint recorded, for the caller that builds the authorization.
 #[derive(Debug)]
 pub struct MintedRecord {
     /// The aggregate over the supplied proofs and the minted reservation.
@@ -1545,20 +1545,20 @@ pub struct MintedRecord {
     pub id: AuthorizationId,
     /// When the store issued it, in Unix milliseconds on its clock.
     pub(crate) issued_at_ms: u64,
-    /// When it expires: the earliest of the issue time plus the lifetime, the
-    /// end of its authority, any retained approval cap, the envelope's on-chain
-    /// deadline, and the original restriction end.
+    /// When it expires: the earliest of its lifetime, its authority's end, the
+    /// retained approval cap, the envelope's on-chain deadline and the original
+    /// restriction end.
     pub expires_at_ms: u64,
     /// The window reservation of its holds; absent when it holds nothing.
     pub(crate) reservation: Option<WindowReservation>,
 }
 
-/// The sealed header facts a signing claim must match.
-/// Only the authorization header assembles this expectation.
+/// The header facts a signing claim must match. Only the authorization header
+/// assembles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimExpect {
     pub(crate) domain: AuthorizationDomain,
-    pub(crate) consumer: MainnetConsumer,
+    pub(crate) consumer: CheckedConsumer,
     pub(crate) bindings_digest: [u8; 32],
     pub(crate) policy_sequence: i64,
     pub(crate) policy_digest: [u8; 32],
@@ -1568,17 +1568,14 @@ pub(crate) struct ClaimExpect {
     pub(crate) predecessor: Option<AuthorizationId>,
 }
 
-/// The expectation a consumption is compared against: an authorization's
-/// bound facts with the consumer's recomputed digests and fresh audit facts.
-///
-/// Built by an authorization's `consume_expect`; its fields are private.
-/// Constructing or cloning this expectation does not grant signing authority.
+/// The bound facts of an authorization with the consumer's recomputed digests
+/// and fresh audit facts, compared at consumption. It grants no authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumeExpect {
     profile: String,
     chain: Caip2,
     domain: AuthorizationDomain,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     content_digest: [u8; 32],
     binding: DomainBinding,
     policy_sequence: i64,
@@ -1592,9 +1589,8 @@ pub struct ConsumeExpect {
 }
 
 impl ConsumeExpect {
-    /// Assembles an expectation from an authorization's bound facts and the
-    /// consumer's recomputed ones. The domain is the binding's. Construction
-    /// is inert and grants no authorization, including when the expectation is cloned.
+    /// Assembles the expectation. The domain is taken from `binding`, so the two
+    /// cannot disagree.
     #[allow(
         clippy::too_many_arguments,
         reason = "every compared fact is a separate input"
@@ -1602,7 +1598,7 @@ impl ConsumeExpect {
     pub(crate) fn new(
         profile: String,
         chain: Caip2,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         binding: DomainBinding,
         policy_sequence: i64,
         policy_digest: [u8; 32],
@@ -1610,7 +1606,7 @@ impl ConsumeExpect {
         reservation: Option<AuthorizationId>,
         bindings_digest: [u8; 32],
         recorded_audit: AuditFacts,
-        recomputed: &crate::mainnet::types::RecomputedFacts,
+        recomputed: &crate::checked::types::RecomputedFacts,
     ) -> Self {
         Self {
             profile,
@@ -1652,7 +1648,7 @@ pub struct OpenAuthorization {
     /// Its domain.
     pub domain: AuthorizationDomain,
     /// The verb that may consume it.
-    pub consumer: MainnetConsumer,
+    pub consumer: CheckedConsumer,
     /// When it was minted, in Unix milliseconds.
     pub minted_at_ms: u64,
     /// When signing is claimed, in Unix milliseconds, if claimed.
@@ -1661,17 +1657,13 @@ pub struct OpenAuthorization {
     pub expires_at_ms: u64,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Transitions
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) fn pin_refusal(error: PinError) -> WindowStoreError {
     match error {
         PinError::InstallationKeyCoordinate => WindowStoreError::InstallationKeyCoordinate,
-        PinError::Absent => refused(MainnetPrecondition::PolicyPinAbsent),
-        PinError::Mismatch { .. } => refused(MainnetPrecondition::PolicyPinMismatch),
+        PinError::Absent => refused(CheckedPrecondition::PolicyPinAbsent),
+        PinError::Mismatch { .. } => refused(CheckedPrecondition::PolicyPinMismatch),
         PinError::Keyring { detail } => WindowStoreError::Keyring { detail },
-        PinError::Malformed { .. } => refused(MainnetPrecondition::PolicyPinMalformed),
+        PinError::Malformed { .. } => refused(CheckedPrecondition::PolicyPinMalformed),
         other => WindowStoreError::Invalid {
             detail: other.to_string(),
         },
@@ -1684,7 +1676,7 @@ fn check_profile_handle(
 ) -> Result<(), WindowStoreError> {
     check(
         auth.profile == stellar_agent_core::profile::name::profile_name_for_approval(profile),
-        MainnetPrecondition::ProfileMismatch,
+        CheckedPrecondition::ProfileMismatch,
     )
 }
 
@@ -1692,7 +1684,7 @@ fn compare_expectation(
     auth: &WireAuthorization,
     expect: &ConsumeExpect,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     check(auth.profile == expect.profile, P::ProfileMismatch)?;
     check(auth.chain == expect.chain, P::ChainMismatch)?;
     check(auth.domain == expect.domain, P::DomainMismatch)?;
@@ -1739,14 +1731,14 @@ fn compare_expectation(
     )
 }
 
-/// Checks that `binding` consumes `auth`, and for an x402 submission that its
-/// parent is a used Soroban intent of the same profile and chain.
+/// Checks that `binding` consumes `auth`. For an x402 submission, the parent it
+/// names must be a used Soroban intent of the same profile and chain.
 fn check_consumption(
     wire: &WireFile,
     auth: &WireAuthorization,
     binding: &ConsumptionBinding,
 ) -> Result<(), WindowStoreError> {
-    use MainnetPrecondition as P;
+    use CheckedPrecondition as P;
     if let ConsumptionBinding::Transaction(submission) = binding {
         let scope = submission
             .chain_scope
@@ -1972,9 +1964,8 @@ fn apply_consumption(
                 authorization_id: Some(id),
                 ..WireRecord::confirmed_defaults()
             },
-            // Retained authorized spend: confirmed at the moment the store
-            // released it, as an authorized external settlement is. No
-            // supported release returns it, so its total charge is final.
+            // The payload leaves the wallet now, so its spend is confirmed at
+            // this moment. No supported release returns it.
             _ => WireRecord {
                 ts_ms: now,
                 amount: hold.amount,
@@ -2001,7 +1992,9 @@ fn apply_consumption(
     Ok(())
 }
 
-/// Binds every surviving hold and swept row to the signed identity proved by recovery.
+/// Binds an authorization's holds and swept rows to the signed identity a
+/// recovery proof names. A claim that crashed before its consumption has no
+/// submission record of its own, so the decision's accounting would find no row.
 pub(super) fn bind_recovered_claim(
     wire: &mut WireFile,
     id: AuthorizationId,
@@ -2067,7 +2060,9 @@ pub(super) fn bind_recovered_claim(
     Ok(())
 }
 
-/// Durable provenance written only by a checked recovery commit.
+/// The checked release of one source and sequence pair for one envelope
+/// identity. A checked recovery commit writes it, or the backfill from such a
+/// commit's retained proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PairRelease {
@@ -2137,7 +2132,7 @@ pub(super) fn validate_pair_releases(wire: &WireFile) -> Result<(), WindowStoreE
     Ok(())
 }
 
-/// A read of an already authenticated image while its window lock is held.
+/// Pair-release answers from an authenticated image, read under its window lock.
 pub(super) struct PairReleases<'a> {
     pub(super) wire: &'a WireFile,
     pub(super) chain: super::store::ChainScope,
@@ -2190,9 +2185,20 @@ impl stellar_agent_core::profile::receipt::SequenceReleases for PairReleases<'_>
     }
 }
 
-/// Claimed or exposed mainnet classic authority keeps recovery material until a checked outcome pair release is recorded.
-pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelease]) -> bool {
-    if !auth.chain.is_mainnet() {
+/// Whether `auth` is a claimed or exposed classic authorization of protected or
+/// unknown origin without a checked outcome release of its pair. Its record is
+/// what recovery works from, so it must stay.
+pub(super) fn unresolved_classic(auth: &WireAuthorization, wire: &WireFile) -> bool {
+    if !auth.pair_owned
+        && auth
+            .operation
+            .and_then(|link| operations::provenance::for_id(Some(wire), link.operation_id))
+            .is_some_and(|provenance| {
+                provenance
+                    .requirements()
+                    .is_ok_and(|requirements| !requirements.is_protected())
+            })
+    {
         return false;
     }
     let DomainBinding::Transaction {
@@ -2205,7 +2211,7 @@ pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelea
         return false;
     };
     (auth.claimed_ms.is_some() || auth.consumption.is_some())
-        && !releases.iter().any(|release| {
+        && !wire.pair_releases.iter().any(|release| {
             release.outcome_checked
                 && release.chain == super::store::ChainScope::for_chain(auth.chain)
                 && release.source == *source
@@ -2217,6 +2223,10 @@ pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelea
         })
 }
 
+/// Refuses a transaction whose source and sequence an unresolved submission still
+/// owns, in the window, the receipts or the detached recovery subjects. Two signed
+/// transactions at one sequence could otherwise both count on being applied. An
+/// ordinary pair policy skips the check.
 fn check_pair_admission(
     wire: &WireFile,
     profile: &Profile,
@@ -2333,28 +2343,31 @@ fn check_pair_admission(
 }
 
 /// Records a checked mint in `wire`: the authorization, its holds and its
-/// reservation, expiring at `expires`, on the store clock `now`.
+/// reservation.
 ///
-/// No open authorization may name the same domain and content; a
-/// continuation must continue a used parent of the same profile, chain,
-/// consumer, policy and authority that has no child yet; every other request
-/// under an approval carries a nonce that appears on no record within
-/// retention, except on earlier unused records of `options.lineage`'s
-/// operation; at most [`MAX_OPEN_AUTHORIZATIONS`] may be open unless
-/// `options.exempt_cap`; a link must name a retained, open operation; and
-/// the holds must be admitted against the window.
+/// It refuses, in this order:
+///
+/// 1. an open authorization of the same domain and content;
+/// 2. an unresolved owner of the same source and sequence;
+/// 3. a continuation whose used parent does not match or already has a child;
+/// 4. a reused approval nonce;
+/// 5. a link to an operation that is not retained and open;
+/// 6. an authorization past the cap on open ones;
+/// 7. holds the window cannot admit;
+/// 8. a balance floor that the locked image breaks.
+///
+/// An approval authority admits holds beyond the unlisted allowance. Any other limit
+/// applies to both authorities.
 ///
 /// # Errors
 ///
-/// [`WindowStoreError::AuthorizationRefused`] naming the broken
-/// precondition, [`WindowStoreError::DuplicateSequence`] when checked pair
-/// admission finds an unresolved owner on the same source and sequence after
-/// the `DuplicateOpen` check, [`WindowStoreError::PolicyDenied`] when the
-/// window cannot admit the holds, [`WindowStoreError::UnlistedApprovalRequired`]
-/// when a policy authority finds the unlisted allowance spent, and
-/// [`WindowStoreError::UnexpectedState`] for a link to an operation the
-/// window does not hold open. An approval authority admits holds beyond the
-/// unlisted allowance; every other limit applies to both authorities.
+/// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+/// - [`WindowStoreError::DuplicateSequence`] for an unresolved pair owner.
+/// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the holds.
+/// - [`WindowStoreError::UnlistedApprovalRequired`] when a policy authority finds
+///   the unlisted allowance spent.
+/// - [`WindowStoreError::UnexpectedState`] for a link to an operation the window
+///   does not hold open.
 pub(super) fn mint_into(
     wire: &mut WireFile,
     profile: &Profile,
@@ -2365,10 +2378,10 @@ pub(super) fn mint_into(
     options: MintOptions,
 ) -> Result<MintedRecord, WindowStoreError> {
     let approval_identity = request.approval_identity()?;
-    use MainnetPrecondition as P;
-    // Both public mint entries ran `check_total_shape` before their lock.
-    // The mint's prechecks compared `policy_digest` with the pin under the
-    // lock, so a total hold binds to the pin through it.
+    use CheckedPrecondition as P;
+    // `check_total_shape` ran before the lock. The prechecks compared
+    // `policy_digest` with the pin under it, so a total hold is bound to the
+    // pinned policy.
     if request
         .holds
         .iter()
@@ -2418,9 +2431,7 @@ pub(super) fn mint_into(
         None => {
             if let MintAuthority::Approval { nonce, .. } = &request.authority {
                 let exposed = operations::exposed_authorizations(wire);
-                // This check alone refuses a second mint under one approval
-                // nonce; `tests::an_approval_nonce_is_single_use_within_retention`
-                // pins it.
+                // No other check refuses a second mint under one approval nonce.
                 check(
                     !wire.authorizations.iter().any(|auth| {
                         auth.approval_nonce.as_ref() == Some(nonce)
@@ -2452,8 +2463,6 @@ pub(super) fn mint_into(
                 < MAX_OPEN_AUTHORIZATIONS,
         P::TooManyOpen,
     )?;
-    // The authority was verified above: a fresh approval's nonce was checked
-    // and consumed, and a child's authority equals its used parent's.
     let mode = match request.authority {
         MintAuthority::Approval { .. } => Admission::Approved,
         MintAuthority::Policy(_) => Admission::Policy,
@@ -2551,9 +2560,8 @@ pub(super) fn mint_into(
     })
 }
 
-/// The time the lifetime of `auth` is checked at on the authenticated
-/// `wire`: [`super::approvals::decision_time`] under an approval authority,
-/// and `now` under a policy authority.
+/// The time the lifetime of `auth` is checked at: the approval's
+/// [`super::approvals::decision_time`], or `now` under a policy authority.
 fn expiry_time(
     wire: &WireFile,
     profile: &Profile,
@@ -2566,9 +2574,8 @@ fn expiry_time(
     }
 }
 
-/// Whether `auth` is an earlier authorization of `lineage`'s operation that
-/// ended unused: never claimed, with disposition `unused`, and named by no
-/// committed exposure, so no transaction was signed under it and its
+/// Whether `auth` is an earlier authorization of `lineage`'s operation that was
+/// never claimed or exposed and ended unused. Nothing was signed under it, so its
 /// approval nonce may carry a remint of the same operation.
 fn earlier_unused_carrier(
     auth: &WireAuthorization,
@@ -2593,66 +2600,53 @@ thread_local! {
 }
 
 impl PersistedWindowStore {
+    /// Takes the window lock for one ledger transition, retrying contention with
+    /// bounded waits. A lock that stays held refuses with
+    /// [`WindowStoreError::WriterLocked`].
+    ///
+    /// The caller reads the clock after this returns. An authorization whose lifetime
+    /// ended during the wait then refuses.
     fn ledger_lock(&self, profile: &Profile) -> Result<WindowStoreLock, WindowStoreError> {
         super::store::ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
-        Ok(WindowStoreLock::acquire_for(
+        Ok(WindowStoreLock::acquire_for_with_retry(
             self.path(),
             &profile.policy_window_state_key_id,
         )?)
     }
 
-    /// Mints an authorization on the profile's chain: records it, its holds, and its
-    /// reservation, under the store's lock.
+    /// Mints an authorization on the profile's chain and records it with its holds
+    /// and its reservation, under the store's lock.
     ///
-    /// The chain must match the profile, and bindings must carry no reservation
-    /// digest. A Soroban intent requires an x402 consumer. Domains without
-    /// holds refuse entries. Holds cannot exceed the store clock plus
-    /// `CLOCK_SKEW_TOLERANCE_MS`.
+    /// The checks run in this order, and a refusal writes no store file:
     ///
-    /// [`MintRequest::parent`] defines continuations: an x402 submission names
-    /// its used Soroban parent; an authenticated x402 intent names its used
-    /// Message parent. Other requests have no parent.
+    /// 1. Before the lock: the operation identity and the shape of the total-budget
+    ///    entries.
+    /// 2. Under the lock, before a window key is created: the retained approval,
+    ///    then the bindings, consumer, holds, authority, lifetime and policy pin. An
+    ///    approval without a durable record refuses `ApprovalNotFound`.
+    /// 3. On the swept image: duplicates, the parent, the approval nonce, the
+    ///    open-authorization cap and the window's limits, which count recorded spend
+    ///    and the holds of other authorizations.
     ///
-    /// Policy authority and the present policy pin must match the request's
-    /// policy. Lifetime is capped by `authorization_ttl_ms`, authority end,
-    /// retained approval bound, envelope deadline and original restriction end.
-    /// A zero, overflowing or elapsed lifetime refuses. These prechecks precede
-    /// the window key, so their refusals mint no key.
+    /// A request whose link or approval operation names an operation with a
+    /// canonical intent refuses `IntentMismatch`: only that operation's attempt
+    /// begin mints its authorization.
     ///
-    /// After expiry sweeping, another open authorization with the same domain
-    /// and content refuses regardless of authority. A continuation requires a
-    /// childless used parent matching profile, chain, consumer, policy and authority.
-    /// Other approval requests require a nonce absent from retained records.
-    /// Admission enforces `MAX_OPEN_AUTHORIZATIONS` and counts window spend,
-    /// pending records and other holds against the requested holds.
-    ///
-    /// A request whose link or approval operation names an operation that
-    /// holds a canonical intent refuses `IntentMismatch` and writes nothing:
-    /// only the operation's attempt begin mints that authorization.
-    ///
-    /// Conflicting operation identities refuse before every store read.
-    /// Retained approvals are checked after the chain and before the other
-    /// prechecks, using a non-minting read under the lock. An approval without
-    /// a durable record, including one in a store without a file, refuses
-    /// `ApprovalNotFound`. A record's consent bound
-    /// also caps the authorization, including a continuation under a used parent.
-    /// An envelope approval additionally caps it at the signed pending expiry.
-    ///
-    /// A record holding entries adds its allocated reservation's fact digest
-    /// to the bindings. The aggregate digest is stored on the record and
-    /// returned in `MintedRecord::bindings_digest`.
+    /// A domain without holds refuses entries. The holds' time may lead the store
+    /// clock by at most `CLOCK_SKEW_TOLERANCE_MS`.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken
-    ///   precondition; the store file is not written.
-    /// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the
-    ///   holds or the restriction binding and end disagree in presence.
-    /// - [`WindowStoreError::ChainMismatch`] or [`WindowStoreError::ChainUnverifiable`]
-    ///   when the profile's chain and canonical passphrase disagree or cannot
-    ///   be verified. Profile validation precedes filesystem and key effects.
-    /// - Every integrity, keyring, lock, and I/O error of the store.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+    /// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the holds,
+    ///   or the restriction binding and its end do not come together.
+    /// - [`WindowStoreError::DuplicateSequence`] when an unresolved submission owns
+    ///   the source and sequence.
+    /// - [`WindowStoreError::ChainMismatch`] or
+    ///   [`WindowStoreError::ChainUnverifiable`] when the profile's canonical
+    ///   passphrase disagrees with its chain, before any filesystem or key effect.
+    /// - Every integrity, keyring, lock and I/O error of the store.
     pub fn mint_authorization(
         &self,
         profile: &Profile,
@@ -2663,7 +2657,7 @@ impl PersistedWindowStore {
         check_total_shape(&request.holds)?;
         check(
             request.chain == profile.chain_id,
-            MainnetPrecondition::ChainMismatch,
+            CheckedPrecondition::ChainMismatch,
         )?;
         #[cfg(any(test, feature = "test-helpers"))]
         mint_test_seam::fire(request);
@@ -2680,12 +2674,11 @@ impl PersistedWindowStore {
             hook();
         }
         let mut wire = self.retired_successor(&lock, profile, &original)?;
-        // A canonical operation's authorization is minted only inside its
-        // attempt's begin, which commits the mint with the attempt; the
-        // operation may be named by the link or by the approval identity.
+        // The attempt begin commits this mint together with the attempt, so a
+        // mint outside it could leave an authority no attempt accounts for.
         check(
             !operations::links_canonical(&wire, approval_identity),
-            MainnetPrecondition::IntentMismatch,
+            CheckedPrecondition::IntentMismatch,
         )?;
         sweep_expired(&mut wire, now);
         let minted = mint_into(
@@ -2703,13 +2696,13 @@ impl PersistedWindowStore {
         Ok(minted)
     }
 
-    /// Checks the chain and retained approval under the caller's window lock.
-    /// Inspection authenticates existing state without creating a window key.
-    /// The approval check refreshes its time under that lock, as
-    /// [`super::approvals::decision_time`] states, so both mint entries
-    /// decide on a floor read after any earlier validation. A continuation
-    /// mint under a parent refuses when its record is revoked or the record
-    /// cap is at or below it.
+    /// Checks a mint's retained approval under the caller's window lock, and
+    /// returns the execution cap its consent sets. The read creates no window key.
+    ///
+    /// The approval time is read again under the lock
+    /// ([`super::approvals::decision_time`]), so an evidence floor raised after an
+    /// earlier check counts. A continuation under a parent refuses when its record
+    /// is revoked or its cap has passed.
     pub(super) fn mint_record_checks(
         &self,
         profile: &Profile,
@@ -2719,22 +2712,22 @@ impl PersistedWindowStore {
     ) -> Result<Option<u64>, WindowStoreError> {
         check(
             request.chain == profile.chain_id,
-            MainnetPrecondition::ChainMismatch,
+            CheckedPrecondition::ChainMismatch,
         )?;
         let MintAuthority::Approval { nonce, .. } = &request.authority else {
             return Ok(None);
         };
-        // A store without a file holds no record, so the approval refuses
-        // before the window key exists.
+        // A store without a file holds no record. Refusing here keeps the
+        // window key from being created.
         let Some(wire) = self.read_for_inspection(profile)? else {
-            return Err(refused(MainnetPrecondition::ApprovalNotFound));
+            return Err(refused(CheckedPrecondition::ApprovalNotFound));
         };
         if request.parent.is_some() {
             let cap = super::approvals::continuation_cap(&wire, profile, nonce)?;
             let at = super::approvals::decision_time(&wire, profile, nonce, now)?;
             check(
                 cap.is_none_or(|end| at < end),
-                MainnetPrecondition::ApprovalExpired,
+                CheckedPrecondition::ApprovalExpired,
             )?;
             Ok(cap)
         } else {
@@ -2743,20 +2736,20 @@ impl PersistedWindowStore {
         }
     }
 
-    /// The mint checks that precede the window key, on the store clock
-    /// `now`, under `lock`: the bindings, the consumer, the holds,
-    /// the parent, the policy authority, the lifetime and the policy pin.
-    /// Restriction binding and end must both be present or both absent,
-    /// including when no balance floor applies.
-    /// Returns the authorization's expiry: the earliest of `now` plus the
-    /// lifetime, the end of the authority, the retained approval cap, the
-    /// envelope's on-chain deadline, and the original restriction end.
+    /// The mint checks that precede the window key, at `now` under `lock`: the
+    /// bindings, the consumer, the holds, the parent, the policy authority, the
+    /// lifetime and the policy pin.
+    ///
+    /// Returns the authorization's expiry: the earliest of `now` plus the lifetime,
+    /// the end of the authority, the retained approval cap `cap`, the envelope's
+    /// on-chain deadline and the original restriction end.
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::AuthorizationRefused`] naming the broken
-    /// precondition, and the pin's keyring and integrity errors.
-    /// [`WindowStoreError::PolicyDenied`] with `account.unread` for a half-set restriction.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+    /// - [`WindowStoreError::PolicyDenied`] with `account.unread` for a half-set
+    ///   restriction.
+    /// - The pin's keyring and integrity errors.
     pub(super) fn mint_prechecks(
         &self,
         lock: &WindowStoreLock,
@@ -2765,7 +2758,7 @@ impl PersistedWindowStore {
         now: u64,
         cap: Option<u64>,
     ) -> Result<u64, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         request.check_restriction_coherence()?;
         let domain = request.binding.domain();
         check(
@@ -2776,13 +2769,13 @@ impl PersistedWindowStore {
             domain != AuthorizationDomain::Soroban
                 || matches!(
                     request.consumer,
-                    MainnetConsumer::X402Create | MainnetConsumer::X402Authenticated
+                    CheckedConsumer::X402Create | CheckedConsumer::X402Authenticated
                 ),
             P::ConsumerMismatch,
         )?;
         check(
             domain != AuthorizationDomain::Message
-                || request.consumer == MainnetConsumer::X402Authenticated,
+                || request.consumer == CheckedConsumer::X402Authenticated,
             P::ConsumerMismatch,
         )?;
         check(
@@ -2867,34 +2860,32 @@ impl PersistedWindowStore {
         self.claim_authorization(profile, minted.id, &expect)
     }
 
-    /// Durably claims an open authorization before its signature is requested.
-    /// The claim retains its holds and commits under the window-state lock.
-    /// The lock is released before this method returns. Operation identity must
-    /// match even when no canonical intent digest is present.
-    /// Testnet and Mainnet use the same storage transition in both builds.
+    /// Durably claims an open authorization. The caller requests its signature only
+    /// after this succeeded, so a crash cannot leave a signature whose holds the
+    /// next sweep would release.
+    ///
+    /// The holds stay. The operation identity must match even without a canonical
+    /// intent digest.
     ///
     /// # Errors
     ///
-    /// Refuses a missing, non-open, or stale record, mismatched header facts,
-    /// a changed policy pin, or a revoked approval. Store integrity, keyring,
-    /// lock, and I/O errors also refuse the claim. An invalid profile
-    /// passphrase keeps the store's
-    /// `ChainMismatch` or `ChainUnverifiable` error.
+    /// Refuses a missing, settled, claimed or expired record, other header facts, a
+    /// changed policy pin and a revoked approval. The store's integrity, keyring,
+    /// lock and I/O errors also refuse the claim.
     pub(crate) fn claim_authorization(
         &self,
         profile: &Profile,
         id: AuthorizationId,
         expect: &ClaimExpect,
     ) -> Result<u64, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let lock = self.ledger_lock(profile)?;
         let now = now_ms()?;
         let (key, _mint) = self.load_or_mint_key(profile)?;
         let gen_entry = generation_entry_ref(profile);
         let original = self.read_verified(profile, &key, &gen_entry)?;
-        // State and lifetime are checked on the record as read, before the
-        // sweep marks an expired record `Expired`, so an expired record
-        // reports `Expired`.
+        // Checked on the record as read. The sweep would mark an expired record
+        // `Expired`, and the refusal would then name its state, not its expiry.
         let as_read = original
             .authorizations
             .iter()
@@ -2975,28 +2966,24 @@ impl PersistedWindowStore {
         })
     }
 
-    /// Consumes one authorization for the recorder about to send a
-    /// transaction's bytes, as [`Self::consume_authorization`] does, and when
-    /// `exposure` is given commits the exposure of the operation attempt it
-    /// serves in the same generation commit.
+    /// Consumes one authorization for the recorder about to send a transaction's
+    /// bytes. With `exposure`, it also commits the exposure of the operation attempt
+    /// in the same generation.
     ///
-    /// When `exposure` is given, the exposure follows the consumption under
-    /// the same lock, with the checks of
+    /// The exposure runs the checks of
     /// [`super::operations::OperationRecorder::expose`], and its audit row is
-    /// appended through `exposure.audit` before the window write. A refused
-    /// exposure or append commits neither.
+    /// appended before the window write. A refused exposure or append commits
+    /// neither.
     ///
-    /// A transaction binding also returns the capability of the reservation
-    /// its holds became, named by the binding's envelope hash. Only the
-    /// recorder that holds it before the bytes leave can release that
-    /// reservation's total-budget debits.
+    /// A transaction binding also returns the capability of the reservation its
+    /// holds became. Only the recorder that holds it before the bytes leave can
+    /// release that reservation's total-budget debits.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::consume_authorizations`];
-    /// `internal.unexpected_state` for an exposure the attempt does not
-    /// admit; [`WindowStoreError::AuditAppendFailed`] when the row cannot be
-    /// appended.
+    /// The errors of [`Self::consume_authorizations`]; `internal.unexpected_state`
+    /// for an exposure the attempt does not admit;
+    /// [`WindowStoreError::AuditAppendFailed`] when the row cannot be appended.
     pub(crate) fn consume_authorization_unsent(
         &self,
         profile: &Profile,
@@ -3021,40 +3008,33 @@ impl PersistedWindowStore {
         Ok((receipt, unsent))
     }
 
-    /// Consumes every listed authorization in one transaction, all or
+    /// Consumes every listed authorization in one generation commit, all or
     /// nothing.
     ///
-    /// Under one lock, the store sweeps expired authorizations on its clock.
-    /// The duplicate check runs first. A transaction envelope held by a reservation
-    /// or named by an earlier consumption refuses with a distinct cause, so the
-    /// caller can preserve a reserved submission's row or close a settled resend.
+    /// The duplicate check runs first. An envelope a reservation holds and one an
+    /// earlier consumption names refuse with distinct causes, so the caller can
+    /// preserve a reserved submission's row or close a settled resend.
     ///
-    /// Each record must exist, be open or claimed, and be inside its lifetime. The supplied
-    /// profile's name and chain must be the record's. Every expectation must equal
-    /// the record. The policy pin, read under the same lock, must still equal the
-    /// record's policy. The binding must match the domain's consumption and facts.
-    /// A record of every domain then refuses while the record of its approval
-    /// is revoked.
-    /// Both supported chains use this storage transition in either build;
-    /// invalid profile passphrases refuse before filesystem and key effects.
+    /// Each record must then be open or claimed and inside its lifetime, belong to
+    /// the supplied profile and chain, and equal its expectation. The policy pin,
+    /// read under the same lock, must still equal the record's policy. The binding
+    /// must match the domain's facts, and the record's approval must not be revoked.
     ///
-    /// Then each consumption is applied: transaction holds become pending records,
-    /// Soroban holds become retained authorized spend, and every record is marked
-    /// used with its binding. One generation commit covers the batch. A second
-    /// consumption of a record, in the same batch or later, refuses.
+    /// Transaction holds become pending records, and Soroban holds become retained
+    /// authorized spend. A second consumption of a record refuses, in the same batch
+    /// or later.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken
-    ///   precondition; the store file is not written.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition;
+    ///   the store file is not written.
     /// - [`WindowStoreError::DuplicateReservation`] for an envelope the window
     ///   already holds.
     /// - [`WindowStoreError::DuplicateConsumption`] for an envelope an earlier
     ///   authorization consumed.
-    /// - [`WindowStoreError::AccountingOverflow`] for an unrepresentable horizon;
-    ///   no consumption, successor, or exposure audit row is published.
-    ///   Transaction time conversion is checked even without holds.
-    /// - Every integrity, keyring, lock, and I/O error of the store.
+    /// - [`WindowStoreError::AccountingOverflow`] for an unrepresentable horizon,
+    ///   checked even without holds. Nothing is written, no audit row included.
+    /// - Every integrity, keyring, lock and I/O error of the store.
     fn consume_authorizations(
         &self,
         profile: &Profile,
@@ -3063,16 +3043,15 @@ impl PersistedWindowStore {
         self.consume_batch(profile, batch, None)
     }
 
-    /// Consumes every authorization in `batch` and, when `exposure` is given,
-    /// commits the operation attempt's exposure under the same lock and
-    /// generation commit.
+    /// [`Self::consume_authorizations`]. A given `exposure` is stored in the same
+    /// commit.
     fn consume_batch(
         &self,
         profile: &Profile,
         batch: &[(AuthorizationId, ConsumeExpect, ConsumptionBinding)],
         exposure: Option<super::operations::ConsumptionExposure<'_>>,
     ) -> Result<Vec<ConsumeReceipt>, WindowStoreError> {
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let lock = self.ledger_lock(profile)?;
         let now = now_ms()?;
         let (key, _mint) = self.load_or_mint_key(profile)?;
@@ -3083,8 +3062,8 @@ impl PersistedWindowStore {
         let scope = PinScope::for_profile(self.path(), profile);
         let mut receipts = Vec::with_capacity(batch.len());
         for (id, expect, binding) in batch {
-            // Establish ownership before any authorization refusal can close
-            // a submission's pending audit row, even for a grant without holds.
+            // Settle who owns the envelope first. A later refusal could make the caller
+            // close a submission's pending audit row, even for a grant without holds.
             if let ConsumptionBinding::Transaction(submission) = binding {
                 let envelope = stellar_agent_core::hex::encode(&submission.envelope_hash);
                 if file_holds_id(&original, &envelope) {
@@ -3105,8 +3084,7 @@ impl PersistedWindowStore {
                 .iter()
                 .find(|auth| auth.id == *id)
                 .ok_or_else(|| refused(P::UnknownAuthorization))?;
-            // This check alone refuses a second consume of one
-            // authorization; `tests::a_second_consume_refuses` pins it.
+            // No other check refuses a second consumption of one authorization.
             check(auth.state.holds(), P::NotOpen)?;
             // The sweep above leaves an authorization that links a live
             // operation to that operation's own step. Its lifetime is
@@ -3121,8 +3099,8 @@ impl PersistedWindowStore {
             pin::compare(&lock, &scope, auth.policy_sequence, &auth.policy_digest)
                 .map_err(pin_refusal)?;
             check_consumption(&wire, auth, binding)?;
-            // Every domain refuses a revoked approval before its use.
-            // Any used parent keeps its spend and consent.
+            // A used parent keeps its spend and consent; only the use
+            // of an authorization still ahead refuses.
             check(!approval_revoked(&wire, auth), P::ApprovalRevoked)?;
             let domain = auth.domain;
             apply_consumption(&mut wire, *id, binding, now)?;
@@ -3154,17 +3132,21 @@ impl PersistedWindowStore {
         Ok(receipts)
     }
 
-    /// Abandons an open authorization before its signing claim: marks it invalidated with a
-    /// bounded `reason`, sets its settlement time, and drops its holds.
+    /// Abandons an open authorization that was never claimed, and drops its holds.
+    /// `reason` is truncated to its bound.
     ///
-    /// Returns `Ok(false)` for a claimed, settled or expired record; this may still commit
-    /// the expiry sweep. A used record is never reopened.
+    /// Its native amounts stop counting too, with two exceptions. They keep counting
+    /// for an authorization that a committed exposure names. For one that links a live
+    /// operation they count at least until that operation ends.
+    ///
+    /// Returns `Ok(false)` for a claimed, settled or expired record; that call can
+    /// still commit the expiry sweep.
     ///
     /// # Errors
     ///
     /// - [`WindowStoreError::AuthorizationRefused`] with
-    ///   [`MainnetPrecondition::UnknownAuthorization`] for an unknown identity,
-    ///   and with [`MainnetPrecondition::ProfileMismatch`] when the name is not the record's.
+    ///   [`CheckedPrecondition::UnknownAuthorization`] for an unknown identity,
+    ///   and with [`CheckedPrecondition::ProfileMismatch`] when the name is not the record's.
     /// - [`WindowStoreError::ChainMismatch`] when the network is not the store's
     ///   or the profile's canonical passphrase disagrees with its chain.
     /// - [`WindowStoreError::ChainUnverifiable`] for an unsupported passphrase.
@@ -3183,21 +3165,34 @@ impl PersistedWindowStore {
         let original = self.read_verified(profile, &key, &gen_entry)?;
         let mut wire = self.retired_successor(&lock, profile, &original)?;
         let swept = sweep_expired(&mut wire, now);
+        let exposed = operations::exposed_authorizations(&wire);
+        let live = operations::live_operations(&wire);
         let auth = wire
             .authorizations
             .iter_mut()
             .find(|auth| auth.id == id)
-            .ok_or_else(|| refused(MainnetPrecondition::UnknownAuthorization))?;
+            .ok_or_else(|| refused(CheckedPrecondition::UnknownAuthorization))?;
         check_profile_handle(auth, profile)?;
-        // An authorization past its expiry is settled by its expiry, never
-        // invalidated. The sweep above expires it, or, while it links a live
-        // operation, leaves it to that operation's step, which expires it.
+        // The sweep expires an authorization past its expiry, or leaves it to the
+        // step of the live operation it links. Either way it is not invalidated.
         let invalidated = auth.state == AuthorizationState::Open && now < auth.expires_ms;
         if invalidated {
-            auth.state = AuthorizationState::Invalidated;
-            auth.settled_ms = Some(now);
-            auth.invalidation = Some(reason.chars().take(INVALIDATION_REASON_MAX).collect());
-            wire.holds.retain(|hold| hold.authorization_id != id);
+            let reason: String = reason.chars().take(INVALIDATION_REASON_MAX).collect();
+            if releasable(auth, &exposed, &live) {
+                operations::release_unused(
+                    &mut wire,
+                    id,
+                    ReleaseClass::ProvedUnspent,
+                    &reason,
+                    now,
+                    CommitId::random(),
+                );
+            } else {
+                auth.state = AuthorizationState::Invalidated;
+                auth.settled_ms = Some(now);
+                auth.invalidation = Some(reason);
+                wire.holds.retain(|hold| hold.authorization_id != id);
+            }
         }
         if invalidated || swept {
             prune_stale(&mut wire, now)?;
@@ -3253,10 +3248,13 @@ pub(crate) mod tests {
 
     use std::cell::Cell;
     use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use crate::policy_state::store::admit;
     use serial_test::serial;
     use stellar_agent_core::policy::pin::Pin;
+    use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
     use stellar_agent_core::policy::v1::criteria::state_store::{
         PolicyStateStore, StateKey, WindowLimit,
     };
@@ -3270,11 +3268,11 @@ pub(crate) mod tests {
         WIRE_VERSION_POLICY_AUTHORITY, deliver_accounting_expiries,
     };
     use super::*;
+    use crate::checked::types::RecomputedFacts;
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::types::RecomputedFacts;
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revocation_waits_for_the_mint_commit() {
         use super::super::approvals::{
@@ -3323,7 +3321,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             refusal(fx.store.mint_authorization(fx.fixture.profile(), &request)),
-            MainnetPrecondition::ApprovalRevoked
+            CheckedPrecondition::ApprovalRevoked
         );
     }
 
@@ -3467,10 +3465,11 @@ pub(crate) mod tests {
         _dir: TempDir,
         pub(crate) profile: Profile,
         pub(crate) store: PersistedWindowStore,
-        clock: TestClockGuard,
+        /// Shared with the lock observer of [`while_locked`].
+        clock: Arc<TestClockGuard>,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
-        consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+        consent: Option<stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture>,
         /// Keeps the unkeyed fixture's legacy payment consent unenforced, as
         /// the approvals fixture does; a ledger without approvals needs none.
         _unpublished: Option<super::super::approvals::ConsentEvidenceDisableGuard>,
@@ -3520,7 +3519,7 @@ pub(crate) mod tests {
         /// [`Self::approve`] can record durable approvals.
         fn with_approvals() -> Self {
             let consent =
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
                     "ledger",
                 );
             let dir = TempDir::new().unwrap();
@@ -3539,7 +3538,9 @@ pub(crate) mod tests {
         fn with_profile(
             dir: TempDir,
             profile: Profile,
-            consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+            consent: Option<
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+            >,
         ) -> Self {
             let store = PersistedWindowStore::at_path(dir.path().join("ledger.window"));
             let unpublished = consent.as_ref().map(|fixture| {
@@ -3552,7 +3553,7 @@ pub(crate) mod tests {
                 _dir: dir,
                 profile,
                 store,
-                clock: set_now_ms_for_test(T0),
+                clock: Arc::new(set_now_ms_for_test(T0)),
                 nonces: Cell::new(0),
                 consent,
                 _unpublished: unpublished,
@@ -3675,7 +3676,7 @@ pub(crate) mod tests {
             let n = self.nonces.get() + 1;
             self.nonces.set(n);
             MintRequest {
-                pair_policy: if self.profile.chain_id.is_mainnet() {
+                pair_policy: if self.profile.protection_requirements().is_protected() {
                     stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
                 } else {
                     stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
@@ -3686,10 +3687,10 @@ pub(crate) mod tests {
                 chain: self.profile.chain_id,
                 consumer: match binding.domain() {
                     AuthorizationDomain::Soroban | AuthorizationDomain::X402Submit => {
-                        MainnetConsumer::X402Create
+                        CheckedConsumer::X402Create
                     }
-                    AuthorizationDomain::Message => MainnetConsumer::X402Authenticated,
-                    _ => MainnetConsumer::CliPay,
+                    AuthorizationDomain::Message => CheckedConsumer::X402Authenticated,
+                    _ => CheckedConsumer::CliPay,
                 },
                 binding,
                 policy_sequence: 7,
@@ -3702,7 +3703,7 @@ pub(crate) mod tests {
                     rule_index: n,
                     evaluated_at_ms: T0,
                     governing_until_ms: T0 + APPROVAL_MS,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
@@ -3886,7 +3887,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn refusal<T: std::fmt::Debug>(result: Result<T, WindowStoreError>) -> MainnetPrecondition {
+    fn refusal<T: std::fmt::Debug>(result: Result<T, WindowStoreError>) -> CheckedPrecondition {
         match result {
             Err(WindowStoreError::AuthorizationRefused { precondition }) => precondition,
             other => panic!("expected an authorization refusal, got {other:?}"),
@@ -3922,21 +3923,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_prechecks_without_floor_refuses_binding_without_end() {
         no_floor_half_restriction(true);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_prechecks_without_floor_refuses_end_without_binding() {
         no_floor_half_restriction(false);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_moves_an_open_record_and_keeps_its_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3968,9 +3969,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
-    fn mainnet_pair_admission_survives_restart_and_handoff() {
+    fn checked_pair_admission_survives_restart_and_handoff() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let total_entry = |amount: i128| {
@@ -4137,9 +4138,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
-    fn mainnet_pair_admission_is_atomic_before_signing() {
+    fn checked_pair_admission_is_atomic_before_signing() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for entries in [vec![], vec![hold(50)]] {
@@ -4224,7 +4225,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_invalidation_after_the_claim_keeps_the_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4249,7 +4250,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_after_the_invalidation_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4265,12 +4266,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_expired_claim_keeps_its_spend_counted() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4382,7 +4383,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reopened_store_cannot_claim_twice_or_mint_the_approval_again() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4399,12 +4400,12 @@ pub(crate) mod tests {
                 minted.id,
                 &l.claim_expect(&request, &minted)
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         request.binding = tx(2);
         assert_eq!(
             refusal(reopened.mint_authorization(&l.profile, &request)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
@@ -4412,7 +4413,7 @@ pub(crate) mod tests {
     /// open authorization and one that holds a claimed one, refuses every
     /// mainnet read and write and stays as restored.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_restored_older_file_refuses_every_read_and_write() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4450,7 +4451,7 @@ pub(crate) mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(WindowStoreError::MainnetStateUnverifiable {
+                        Err(WindowStoreError::ProtectedStateUnverifiable {
                             defect: super::super::StateDefect::GenerationMismatch
                         })
                     ),
@@ -4466,7 +4467,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_round_trips_under_the_claim_version() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4520,7 +4521,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_time_on_an_open_record_is_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4538,7 +4539,7 @@ pub(crate) mod tests {
     /// A claim time belongs to a claimed record or to the used or expired
     /// record a claim settles into, and lies inside the record's lifetime.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claim_times_follow_the_record_state_and_lifetime() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4598,7 +4599,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claimed_content_refuses_a_duplicate_mint() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4611,13 +4612,13 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.mint(&l.request(tx(1), vec![]))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         assert_eq!(l.bytes(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claimed_records_count_toward_the_open_limit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4631,12 +4632,12 @@ pub(crate) mod tests {
         }
         assert_eq!(
             refusal(l.mint(&l.request(message(16), vec![]))),
-            MainnetPrecondition::TooManyOpen
+            CheckedPrecondition::TooManyOpen
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_holds_to_the_lifetime_on_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4649,12 +4650,12 @@ pub(crate) mod tests {
         l.clock.set(T0 - 1);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::NotYetValid
+            CheckedPrecondition::NotYetValid
         );
         l.clock.set(minted.expires_at_ms);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::Expired
+            CheckedPrecondition::Expired
         );
         assert_eq!(l.bytes(), before);
         l.clock.set(minted.expires_at_ms - 1);
@@ -4665,7 +4666,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_compares_operation_without_an_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4685,7 +4686,7 @@ pub(crate) mod tests {
                 assert!(matches!(
                     l.store.claim_authorization(&l.profile, minted.id, &expect),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::BindingMismatch
+                        precondition: CheckedPrecondition::BindingMismatch
                     })
                 ));
                 assert_eq!(l.bytes(), before);
@@ -4695,7 +4696,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_refuses_a_mismatched_expectation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4706,30 +4707,30 @@ pub(crate) mod tests {
         let request = l.approved(tx(1), vec![hold(70)]);
         let minted = l.mint(&request).unwrap();
         let before = l.bytes();
-        let cases: [(ExpectChange, MainnetPrecondition); 6] = [
+        let cases: [(ExpectChange, CheckedPrecondition); 6] = [
             (
                 |e| e.domain = AuthorizationDomain::Soroban,
-                MainnetPrecondition::DomainMismatch,
+                CheckedPrecondition::DomainMismatch,
             ),
             (
-                |e| e.consumer = MainnetConsumer::X402Create,
-                MainnetPrecondition::ConsumerMismatch,
+                |e| e.consumer = CheckedConsumer::X402Create,
+                CheckedPrecondition::ConsumerMismatch,
             ),
             (
                 |e| e.bindings_digest = [0; 32],
-                MainnetPrecondition::BindingsDigest,
+                CheckedPrecondition::BindingsDigest,
             ),
             (
                 |e| e.policy_sequence = 8,
-                MainnetPrecondition::PolicySequence,
+                CheckedPrecondition::PolicySequence,
             ),
             (
                 |e| e.policy_digest = [8; 32],
-                MainnetPrecondition::PolicyDigest,
+                CheckedPrecondition::PolicyDigest,
             ),
             (
                 |e| *e.authority.nonce_mut() = "another".to_owned(),
-                MainnetPrecondition::ApprovalNonce,
+                CheckedPrecondition::ApprovalNonce,
             ),
         ];
         for (change, expected) in cases {
@@ -4745,7 +4746,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claim_refuses_a_changed_policy_pin() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4768,7 +4769,7 @@ pub(crate) mod tests {
         l.pin(7, [8; 32]);
         assert_eq!(
             refusal(l.claim(&request, &minted)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         assert_eq!(l.bytes(), before);
         l.pin(7, [7; 32]);
@@ -4776,7 +4777,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claim_persistence_faults_reopen_the_committed_generation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4852,7 +4853,7 @@ pub(crate) mod tests {
         );
         let dir = TempDir::new().unwrap();
         let consent = approval.then(|| {
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                 &name,
                 Caip2::Testnet,
             )
@@ -4888,22 +4889,22 @@ pub(crate) mod tests {
         l: &Ledger,
         request: &MintRequest,
         minted: &MintedRecord,
-    ) -> crate::mainnet::authorization::Header<crate::Testnet> {
-        use crate::mainnet::authorization::{Header, SignerBinding};
+    ) -> crate::checked::authorization::Header<crate::Testnet> {
+        use crate::checked::authorization::{Header, SignerBinding};
         let name = l.name();
         stellar_agent_core::profile::loader::save_to_dir(&name, &l.profile, l._dir.path()).unwrap();
         let context = crate::NetworkContext::testnet_write(
             &l.profile,
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(&name),
             l._dir.path(),
-            crate::MainnetEndpointFlags::default(),
+            crate::CheckedEndpointFlags::default(),
         )
         .unwrap();
         if !l.profile.audit_log_path.exists() {
             let key = &l.profile.audit_log_hash_chain_key_id;
             crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
         }
-        let audit = crate::mainnet::audit_readiness::audit_readiness(&l.profile, &name).unwrap();
+        let audit = crate::checked::audit_readiness::audit_readiness(&l.profile, &name).unwrap();
         Header::assemble(
             &context,
             &PersistedWindowStore::at_path(l.store.path().to_owned()),
@@ -4921,7 +4922,7 @@ pub(crate) mod tests {
             None,
             SignerBinding {
                 public_key: [2; 32],
-                role: crate::mainnet::SignerRole::AgentSigner,
+                role: crate::checked::SignerRole::AgentSigner,
             },
             [4; 32],
             None,
@@ -4935,7 +4936,7 @@ pub(crate) mod tests {
         request: &MintRequest,
         minted: &MintedRecord,
     ) -> ConsumeExpect {
-        use crate::mainnet::authorization::*;
+        use crate::checked::authorization::*;
         let header = checked_testnet_header(l, request, minted);
         let audit = header.audit.fresh_facts().unwrap();
         let facts = RecomputedFacts {
@@ -5043,10 +5044,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_claim_is_single_winner() {
-        use crate::mainnet::authorization::*;
+        use crate::checked::authorization::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -5078,58 +5079,58 @@ pub(crate) mod tests {
                             let expected = match field {
                                 0 => {
                                     a.header.domain = AuthorizationDomain::Message;
-                                    MainnetPrecondition::DomainMismatch
+                                    CheckedPrecondition::DomainMismatch
                                 }
                                 1 => {
-                                    a.header.consumer = MainnetConsumer::CliClaim;
-                                    MainnetPrecondition::ConsumerMismatch
+                                    a.header.consumer = CheckedConsumer::CliClaim;
+                                    CheckedPrecondition::ConsumerMismatch
                                 }
                                 2 => {
                                     a.header.bindings_digest[0] ^= 1;
-                                    MainnetPrecondition::BindingsDigest
+                                    CheckedPrecondition::BindingsDigest
                                 }
                                 3 => {
                                     a.header.policy.sequence += 1;
-                                    MainnetPrecondition::PolicySequence
+                                    CheckedPrecondition::PolicySequence
                                 }
                                 4 => {
                                     a.header.policy.digest[0] ^= 1;
-                                    MainnetPrecondition::PolicyDigest
+                                    CheckedPrecondition::PolicyDigest
                                 }
                                 5 => {
                                     a.header.operation = Some(OperationLink {
                                         operation_id: OperationId::random(),
                                         attempt_index: 1,
                                     });
-                                    MainnetPrecondition::BindingMismatch
+                                    CheckedPrecondition::BindingMismatch
                                 }
                                 6 => {
                                     a.header.intent_digest = Some([99; 32]);
-                                    MainnetPrecondition::IntentMismatch
+                                    CheckedPrecondition::IntentMismatch
                                 }
                                 7 => {
                                     a.header.predecessor =
                                         Some(AuthorizationId::from_bytes([99; 32]));
-                                    MainnetPrecondition::PredecessorMismatch
+                                    CheckedPrecondition::PredecessorMismatch
                                 }
                                 8 => {
                                     a.header.id = AuthorizationId::from_bytes([99; 32]);
-                                    MainnetPrecondition::UnknownAuthorization
+                                    CheckedPrecondition::UnknownAuthorization
                                 }
                                 _ => match &mut a.header.authority {
                                     AuthorityBinding::Approval(bound) => {
                                         bound.nonce.push_str("-foreign");
-                                        MainnetPrecondition::ApprovalNonce
+                                        CheckedPrecondition::ApprovalNonce
                                     }
                                     AuthorityBinding::Policy(bound) => {
                                         bound.rule_index += 1;
-                                        MainnetPrecondition::AuthorityMismatch
+                                        CheckedPrecondition::AuthorityMismatch
                                     }
                                 },
                             };
                             assert_eq!(
                                 a.claim(),
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                                Err(crate::checked::CheckedAuthorizationError::Refused(expected))
                             );
                             assert_eq!(l.bytes(), image, "failed claim changes no image or holds");
                             assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -5145,14 +5146,14 @@ pub(crate) mod tests {
                             a.header.predecessor = request.predecessor;
                         }
                         for (at, expected) in [
-                            (minted.issued_at_ms - 1, MainnetPrecondition::NotYetValid),
-                            (minted.expires_at_ms, MainnetPrecondition::Expired),
-                            (minted.expires_at_ms + 1, MainnetPrecondition::Expired),
+                            (minted.issued_at_ms - 1, CheckedPrecondition::NotYetValid),
+                            (minted.expires_at_ms, CheckedPrecondition::Expired),
+                            (minted.expires_at_ms + 1, CheckedPrecondition::Expired),
                         ] {
                             l.clock.set(at);
                             assert_eq!(
                                 a.claim(),
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(expected))
+                                Err(crate::checked::CheckedAuthorizationError::Refused(expected))
                             );
                             assert_eq!(l.bytes(), image);
                         }
@@ -5200,17 +5201,17 @@ pub(crate) mod tests {
                         assert!(
                             matches!(
                                 loser,
-                                Err(crate::mainnet::MainnetAuthorizationError::Refused(
-                                    MainnetPrecondition::NotOpen
-                                        | MainnetPrecondition::StoreUnavailable
+                                Err(crate::checked::CheckedAuthorizationError::Refused(
+                                    CheckedPrecondition::NotOpen
+                                        | CheckedPrecondition::StoreUnavailable
                                 ))
                             ),
                             "the loser observes the claimed record or lock contention: {loser:?}"
                         );
                         assert_eq!(
                             a.claim(),
-                            Err(crate::mainnet::MainnetAuthorizationError::Refused(
-                                MainnetPrecondition::NotOpen
+                            Err(crate::checked::CheckedAuthorizationError::Refused(
+                                CheckedPrecondition::NotOpen
                             ))
                         );
                     }};
@@ -5244,14 +5245,14 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     refusal(l.claim(&request, &minted)),
-                    MainnetPrecondition::NotOpen
+                    CheckedPrecondition::NotOpen
                 );
             }
         }
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_consumption_preserves_exact_expectation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5267,7 +5268,7 @@ pub(crate) mod tests {
                 message(1),
             ] {
                 let l = capability_ledger_with_consent(approval);
-                let holds = if domain.domain().hold_owner() == crate::mainnet::HoldOwner::NoHolds {
+                let holds = if domain.domain().hold_owner() == crate::checked::HoldOwner::NoHolds {
                     vec![]
                 } else {
                     vec![capability_hold(&l, 70)]
@@ -5319,7 +5320,7 @@ pub(crate) mod tests {
                 let expect = generic_testnet_expectation(&l, &request, &minted);
                 let before = l.bytes();
                 type Edit = fn(&mut ConsumeExpect);
-                let cases: &[(Edit, MainnetPrecondition)] = &[
+                let cases: &[(Edit, CheckedPrecondition)] = &[
                     (
                         |e| {
                             e.domain = if e.domain == AuthorizationDomain::Message {
@@ -5328,59 +5329,59 @@ pub(crate) mod tests {
                                 AuthorizationDomain::Message
                             }
                         },
-                        MainnetPrecondition::DomainMismatch,
+                        CheckedPrecondition::DomainMismatch,
                     ),
                     (
-                        |e| e.consumer = MainnetConsumer::CliClaim,
-                        MainnetPrecondition::ConsumerMismatch,
+                        |e| e.consumer = CheckedConsumer::CliClaim,
+                        CheckedPrecondition::ConsumerMismatch,
                     ),
                     (
                         |e| e.binding = message(99),
-                        MainnetPrecondition::BindingMismatch,
+                        CheckedPrecondition::BindingMismatch,
                     ),
                     (
                         |e| e.reservation = Some(AuthorizationId::from_bytes([99; 32])),
-                        MainnetPrecondition::ReservationMismatch,
+                        CheckedPrecondition::ReservationMismatch,
                     ),
                     (
                         |e| e.profile.push('x'),
-                        MainnetPrecondition::ProfileMismatch,
+                        CheckedPrecondition::ProfileMismatch,
                     ),
                     (
                         |e| e.chain = Caip2::Mainnet,
-                        MainnetPrecondition::ChainMismatch,
+                        CheckedPrecondition::ChainMismatch,
                     ),
                     (
                         |e| e.content_digest[0] ^= 1,
-                        MainnetPrecondition::ContentDigest,
+                        CheckedPrecondition::ContentDigest,
                     ),
                     (
                         |e| e.entries_digest[0] ^= 1,
-                        MainnetPrecondition::EntriesDigest,
+                        CheckedPrecondition::EntriesDigest,
                     ),
                     (
                         |e| e.bindings_digest[0] ^= 1,
-                        MainnetPrecondition::BindingsDigest,
+                        CheckedPrecondition::BindingsDigest,
                     ),
                     (
                         |e| e.policy_sequence += 1,
-                        MainnetPrecondition::PolicySequence,
+                        CheckedPrecondition::PolicySequence,
                     ),
                     (
                         |e| e.policy_digest[0] ^= 1,
-                        MainnetPrecondition::PolicyDigest,
+                        CheckedPrecondition::PolicyDigest,
                     ),
                     (
                         |e| e.fresh_audit.log_path_digest[0] ^= 1,
-                        MainnetPrecondition::AuditLogPath,
+                        CheckedPrecondition::AuditLogPath,
                     ),
                     (
                         |e| e.fresh_audit.segment[0] ^= 1,
-                        MainnetPrecondition::AuditSegment,
+                        CheckedPrecondition::AuditSegment,
                     ),
                     (
                         |e| e.recorded_audit.anchored_count = e.fresh_audit.anchored_count + 1,
-                        MainnetPrecondition::AuditCount,
+                        CheckedPrecondition::AuditCount,
                     ),
                 ];
                 for (edit, expected) in cases {
@@ -5408,7 +5409,7 @@ pub(crate) mod tests {
                         l.store
                             .consume_authorization(&l.profile, minted.id, &wrong, &binding)
                     ),
-                    MainnetPrecondition::AuthorityMismatch
+                    CheckedPrecondition::AuthorityMismatch
                 );
                 if let MintAuthority::Approval {
                     nonce,
@@ -5419,12 +5420,12 @@ pub(crate) mod tests {
                         (
                             "foreign".to_owned(),
                             *expires_at_ms + 1,
-                            MainnetPrecondition::ApprovalNonce,
+                            CheckedPrecondition::ApprovalNonce,
                         ),
                         (
                             nonce.clone(),
                             *expires_at_ms + 1,
-                            MainnetPrecondition::ApprovalExpiry,
+                            CheckedPrecondition::ApprovalExpiry,
                         ),
                     ] {
                         wrong.authority = MintAuthority::Approval {
@@ -5448,7 +5449,7 @@ pub(crate) mod tests {
                             l.store
                                 .consume_authorization(&l.profile, minted.id, &expect, &binding)
                         ),
-                        MainnetPrecondition::NotOpen
+                        CheckedPrecondition::NotOpen
                     );
                     assert_eq!(l.bytes(), before);
                 }
@@ -5466,7 +5467,7 @@ pub(crate) mod tests {
                             )
                         ]
                     )),
-                    MainnetPrecondition::UnknownAuthorization
+                    CheckedPrecondition::UnknownAuthorization
                 );
                 assert_eq!(l.bytes(), before);
                 assert_eq!(
@@ -5474,7 +5475,7 @@ pub(crate) mod tests {
                         l.store
                             .consume_authorizations(&l.profile, &[item.clone(), item])
                     ),
-                    MainnetPrecondition::NotOpen
+                    CheckedPrecondition::NotOpen
                 );
                 assert_eq!(l.bytes(), before);
                 if approval {
@@ -5533,7 +5534,7 @@ pub(crate) mod tests {
                         Err(WindowStoreError::DuplicateReservation)
                             if matches!(binding, ConsumptionBinding::Transaction(_)) => {}
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::NotOpen,
+                            precondition: CheckedPrecondition::NotOpen,
                         }) if !matches!(binding, ConsumptionBinding::Transaction(_)) => {}
                         other => panic!("unexpected concurrent consumption: {other:?}"),
                     }
@@ -5548,7 +5549,7 @@ pub(crate) mod tests {
                         Err(WindowStoreError::DuplicateReservation)
                     ));
                 } else {
-                    assert_eq!(refusal(replay), MainnetPrecondition::NotOpen);
+                    assert_eq!(refusal(replay), CheckedPrecondition::NotOpen);
                 }
                 assert_eq!(l.bytes(), before);
             }
@@ -5564,7 +5565,13 @@ pub(crate) mod tests {
             .consume_authorization(&l.profile, used.id, &expect, &binding)
             .unwrap();
         assert!(l.store.pending_reservations(&l.profile).unwrap().is_empty());
-        let second = l.request(tx(1), vec![]);
+        // Checked pair exclusion refuses a second mint at the consumed pair, so
+        // a distinct open transaction presents the consumed binding.
+        assert!(matches!(
+            l.mint(&l.request(tx(1), vec![])),
+            Err(WindowStoreError::DuplicateSequence { .. })
+        ));
+        let second = l.request(tx(2), vec![]);
         let open = l.mint(&second).unwrap();
         let expect = generic_testnet_expectation(&l, &second, &open);
         let before = l.bytes();
@@ -5701,7 +5708,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_refuses_invalidated_and_foreign_parent() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5722,7 +5729,7 @@ pub(crate) mod tests {
                 &expect,
                 &l.consumption(&request.binding)
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         assert_eq!(l.bytes(), before);
         assert!(l.wire().holds.is_empty());
@@ -5757,7 +5764,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             refusal(check_consumption(&wire, child_record, &binding)),
-            MainnetPrecondition::IntentRecordMismatch
+            CheckedPrecondition::IntentRecordMismatch
         );
         assert!(matches!(
             l.store
@@ -5768,15 +5775,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_expiry_reads_fresh_decision_time() {
         use super::super::approvals::lifecycle_tests::{
             advance_floor, corrupt_evidence, keyed_evidence,
         };
         use super::super::approvals::{ConsentEvidenceEnforcementGuard, tests::Fx};
-        use crate::mainnet::MainnetAuthorizationError as A;
-        use crate::mainnet::authorization::{
+        use crate::checked::CheckedAuthorizationError as A;
+        use crate::checked::authorization::{
             AuthorityBinding, Authorization, Transaction, TxSignInner,
         };
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -5803,7 +5810,7 @@ pub(crate) mod tests {
                 _dir: TempDir::new().unwrap(),
                 profile: fx.fixture.profile().clone(),
                 store: PersistedWindowStore::at_path(fx.store.path().to_owned()),
-                clock: set_now_ms_for_test(now),
+                clock: Arc::new(set_now_ms_for_test(now)),
                 nonces: Cell::new(0),
                 consent: None,
                 _unpublished: None,
@@ -5824,21 +5831,21 @@ pub(crate) mod tests {
                 advance_floor(&l.profile, fx.fixture.name(), floor);
                 assert_eq!(
                     a.check_not_expired(now),
-                    Err(A::Refused(MainnetPrecondition::Expired))
+                    Err(A::Refused(CheckedPrecondition::Expired))
                 );
             }
             corrupt_evidence(&l.profile);
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::NotYetValid))
+                Err(A::Refused(CheckedPrecondition::NotYetValid))
             );
             assert_eq!(
                 a.check_not_expired(end),
-                Err(A::Refused(MainnetPrecondition::Expired))
+                Err(A::Refused(CheckedPrecondition::Expired))
             );
             assert_eq!(
                 a.check_not_expired(now),
-                Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+                Err(A::Refused(CheckedPrecondition::StoreUnavailable))
             );
             if let AuthorityBinding::Approval(approval) = &mut a.header.authority {
                 approval.expires_at_ms = end;
@@ -5846,7 +5853,7 @@ pub(crate) mod tests {
             a.header.expires_at_ms = end + 1;
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+                Err(A::Refused(CheckedPrecondition::LifetimeInvalid))
             );
             a.header.expires_at_ms = end;
             a.header.authority = AuthorityBinding::Policy(PolicyAuthorityBinding {
@@ -5855,7 +5862,7 @@ pub(crate) mod tests {
                 rule_index: 0,
                 evaluated_at_ms: now,
                 governing_until_ms: end,
-                scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
             });
             assert_eq!(
                 a.check_not_expired(now),
@@ -5865,17 +5872,17 @@ pub(crate) mod tests {
             a.header.expires_at_ms = end + 1;
             assert_eq!(
                 a.check_not_expired(now - 1),
-                Err(A::Refused(MainnetPrecondition::LifetimeInvalid))
+                Err(A::Refused(CheckedPrecondition::LifetimeInvalid))
             );
         }
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn generic_authorization_preserves_store_refusals() {
-        use crate::mainnet::MainnetAuthorizationError as A;
-        use crate::mainnet::authorization::{Authorization, Transaction, TxSignInner};
+        use crate::checked::CheckedAuthorizationError as A;
+        use crate::checked::authorization::{Authorization, Transaction, TxSignInner};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let l = capability_ledger();
@@ -5893,7 +5900,7 @@ pub(crate) mod tests {
         l.pin(8, [8; 32]);
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::PolicyPinMismatch))
+            Err(A::Refused(CheckedPrecondition::PolicyPinMismatch))
         );
         assert_eq!(l.bytes(), before);
         l.pin(7, [7; 32]);
@@ -5901,7 +5908,7 @@ pub(crate) mod tests {
         fs::rename(l.store.path(), &missing).unwrap();
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+            Err(A::Refused(CheckedPrecondition::StoreUnavailable))
         );
         assert!(!l.store.path().exists());
         fs::rename(&missing, l.store.path()).unwrap();
@@ -5909,7 +5916,7 @@ pub(crate) mod tests {
         fs::write(l.store.path(), b"corrupt authenticated store").unwrap();
         assert_eq!(
             a.claim(),
-            Err(A::Refused(MainnetPrecondition::StoreUnavailable))
+            Err(A::Refused(CheckedPrecondition::StoreUnavailable))
         );
         assert_eq!(l.bytes(), b"corrupt authenticated store");
         fs::write(l.store.path(), before).unwrap();
@@ -6075,7 +6082,7 @@ pub(crate) mod tests {
     // ── mint ─────────────────────────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_overflow_commits_no_accounting() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6193,7 +6200,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn zero_hold_consumption_checks_max_time() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6249,7 +6256,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn testnet_native_views_count_authorizations_once() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6390,7 +6397,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_records_the_authorization_its_holds_and_its_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6444,7 +6451,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_caps_the_authorization_at_the_chain_deadline() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6460,7 +6467,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_lifetime_is_the_earlier_of_the_ttl_and_the_approval_expiry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6476,25 +6483,25 @@ pub(crate) mod tests {
 
         let mut zero = l.approved(message(3), vec![]);
         zero.authorization_ttl_ms = 0;
-        assert_eq!(refusal(l.mint(&zero)), MainnetPrecondition::LifetimeInvalid);
+        assert_eq!(refusal(l.mint(&zero)), CheckedPrecondition::LifetimeInvalid);
 
         let mut overflow = l.approved(message(4), vec![]);
         overflow.authorization_ttl_ms = u64::MAX;
         assert_eq!(
             refusal(l.mint(&overflow)),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
 
         let mut elapsed = l.approved(message(5), vec![]);
         *elapsed.authority.approval_expiry_mut() = T0;
         assert_eq!(
             refusal(l.mint(&elapsed)),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_requires_the_actual_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6505,7 +6512,7 @@ pub(crate) mod tests {
         testnet.chain = Caip2::Testnet;
         assert_eq!(
             refusal(l.mint(&testnet)),
-            MainnetPrecondition::ChainMismatch
+            CheckedPrecondition::ChainMismatch
         );
 
         let mut testnet_profile = l.profile.clone();
@@ -6514,7 +6521,7 @@ pub(crate) mod tests {
         let request = l.request(message(2), vec![]);
         assert_eq!(
             refusal(l.store.mint_authorization(&testnet_profile, &request)),
-            MainnetPrecondition::ChainMismatch
+            CheckedPrecondition::ChainMismatch
         );
         assert!(!l.store.exists(), "a refused mint writes nothing");
         l.mint(&request).unwrap();
@@ -6523,7 +6530,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_requires_a_present_matching_pin() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6537,31 +6544,31 @@ pub(crate) mod tests {
         entry.delete_credential().unwrap();
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinAbsent
+            CheckedPrecondition::PolicyPinAbsent
         );
 
         entry.set_password("{\"v\":1}").unwrap();
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMalformed
+            CheckedPrecondition::PolicyPinMalformed
         );
 
         l.pin(8, [7; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [8; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [7; 32]);
         l.mint(&request).unwrap();
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_duplicate_open_content_refuses_until_the_record_settles() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6571,7 +6578,7 @@ pub(crate) mod tests {
         let first = l.request(tx(1), vec![]);
         let minted = l.mint(&first).unwrap();
         let again = l.request(tx(1), vec![]);
-        assert_eq!(refusal(l.mint(&again)), MainnetPrecondition::DuplicateOpen);
+        assert_eq!(refusal(l.mint(&again)), CheckedPrecondition::DuplicateOpen);
 
         // The content digest is tagged by domain: the same subject under
         // another domain is other content.
@@ -6598,7 +6605,7 @@ pub(crate) mod tests {
         let open_tx = l.mint(&expiring).unwrap();
         assert_eq!(
             refusal(l.mint(&l.request(tx(2), vec![]))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.clock.set(open_tx.expires_at_ms);
         l.mint(&l.request(tx(2), vec![])).unwrap();
@@ -6609,7 +6616,7 @@ pub(crate) mod tests {
         let again_msg = l.request(message(1), vec![]);
         assert_eq!(
             refusal(l.mint(&again_msg)),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
             .unwrap();
@@ -6622,7 +6629,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_approval_nonce_is_single_use_within_retention() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6651,7 +6658,7 @@ pub(crate) mod tests {
             reuse.approval_operation = first.approval_operation;
             assert_eq!(
                 refusal(l.mint(&reuse)),
-                MainnetPrecondition::ApprovalNonceReused
+                CheckedPrecondition::ApprovalNonceReused
             );
             assert!(
                 l.store
@@ -6660,14 +6667,14 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 refusal(l.mint(&reuse)),
-                MainnetPrecondition::ApprovalNonceReused,
+                CheckedPrecondition::ApprovalNonceReused,
                 "a settled record keeps its nonce spent"
             );
         }
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_mint_without_a_record_refuses_not_found() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6687,7 +6694,7 @@ pub(crate) mod tests {
         for _ in 0..2 {
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::ApprovalNotFound
+                CheckedPrecondition::ApprovalNotFound
             );
             assert_eq!(fs::read(l.store.path()).unwrap(), before);
             let wire = l.wire();
@@ -6703,7 +6710,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn at_most_sixteen_authorizations_are_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6717,7 +6724,7 @@ pub(crate) mod tests {
         let seventeenth = l.request(message(16), vec![]);
         assert_eq!(
             refusal(l.mint(&seventeenth)),
-            MainnetPrecondition::TooManyOpen
+            CheckedPrecondition::TooManyOpen
         );
         l.store
             .invalidate_authorization(&l.profile, minted[0].id, "make room")
@@ -6726,7 +6733,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_domain_without_holds_refuses_entries_and_records_no_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6739,7 +6746,7 @@ pub(crate) mod tests {
                 .then(|| AuthorizationId::from_bytes([1; 32]));
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::HoldsMismatch
+                CheckedPrecondition::HoldsMismatch
             );
         }
         let zero_debit = l.mint(&l.request(message(2), vec![])).unwrap();
@@ -6755,7 +6762,7 @@ pub(crate) mod tests {
     // ── admission and accounting ────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn holds_count_against_spend_pending_records_and_other_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6785,7 +6792,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn hydration_and_reconciliation_exclude_ordinary_authorization_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6809,7 +6816,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn expiry_at_equality_drops_only_the_expired_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6850,12 +6857,12 @@ pub(crate) mod tests {
         assert_eq!(confirmed, 6, "ordinary spend survives the sweep");
         assert_eq!(
             refusal(l.consume(&short.1, &short.0, &consumption_of(&short.1.binding))),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial]
     fn fresh_restricted_mint_sweeps_expired_capacity() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6897,7 +6904,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial]
     fn restricted_mint_recovers_composed_holds_at_each_commit_write() {
         use super::super::store::{
@@ -6958,7 +6965,7 @@ pub(crate) mod tests {
                 assert!(recovered.holds.iter().all(|hold| hold.amount == 10));
                 assert_eq!(
                     refusal(reopened.mint_authorization(&l.profile, &request)),
-                    MainnetPrecondition::DuplicateOpen
+                    CheckedPrecondition::DuplicateOpen
                 );
                 (record.id, record.bindings_digest)
             } else {
@@ -7000,7 +7007,7 @@ pub(crate) mod tests {
     // ── consumption ─────────────────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_transaction_consume_converts_its_holds_into_the_submission() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7050,7 +7057,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_consume_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7064,7 +7071,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
         assert_eq!(l.bytes(), before);
         assert_eq!(
@@ -7074,18 +7081,18 @@ pub(crate) mod tests {
                 &l.expect(&request, &minted),
                 &binding,
             )),
-            MainnetPrecondition::UnknownAuthorization
+            CheckedPrecondition::UnknownAuthorization
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_compares_every_expectation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::with_approvals();
         let request = l.approved(tx(1), vec![hold(10)]);
         let minted = l.mint(&request).unwrap();
@@ -7119,7 +7126,7 @@ pub(crate) mod tests {
             (
                 "consumer",
                 ConsumeExpect {
-                    consumer: MainnetConsumer::McpPay,
+                    consumer: CheckedConsumer::McpPay,
                     ..base.clone()
                 },
                 P::ConsumerMismatch,
@@ -7157,7 +7164,7 @@ pub(crate) mod tests {
                 P::PolicyDigest,
             ),
             (
-                "approval nonce",
+                "approval ID",
                 ConsumeExpect {
                     authority: MintAuthority::Approval {
                         nonce: "other".to_owned(),
@@ -7249,13 +7256,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_checks_the_binding_against_the_domain_facts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::new();
         let request = l.request(tx(1), vec![]);
         let minted = l.mint(&request).unwrap();
@@ -7351,7 +7358,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_rereads_the_pin_under_its_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7373,7 +7380,7 @@ pub(crate) mod tests {
         l.pin(8, [8; 32]);
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::PolicyPinMismatch
+            CheckedPrecondition::PolicyPinMismatch
         );
         l.pin(7, [7; 32]);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -7381,7 +7388,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_holds_to_the_lifetime_on_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7395,12 +7402,12 @@ pub(crate) mod tests {
         l.clock.set(T0 - 1);
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotYetValid
+            CheckedPrecondition::NotYetValid
         );
         l.clock.set(minted.expires_at_ms);
         assert_eq!(
             refusal(l.consume(&request, &minted, &binding)),
-            MainnetPrecondition::NotOpen,
+            CheckedPrecondition::NotOpen,
             "the record expires at its expiry"
         );
 
@@ -7413,7 +7420,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_soroban_consume_retains_its_holds_as_authorized_spend() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7448,7 +7455,7 @@ pub(crate) mod tests {
                     intent_digest: [1; 32]
                 }
             )),
-            MainnetPrecondition::NotOpen
+            CheckedPrecondition::NotOpen
         );
     }
 
@@ -7473,7 +7480,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_x402_submission_continues_its_used_intent_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7499,19 +7506,19 @@ pub(crate) mod tests {
         second.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&second)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "a parent has one child"
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_continuation_breaking_a_requirement_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         // The parent is used.
         {
             let l = Ledger::new();
@@ -7525,7 +7532,7 @@ pub(crate) mod tests {
         // The fields are equal.
         let mutations: [(&str, Mutation); 4] = [
             ("consumer", |c| {
-                c.consumer = MainnetConsumer::X402Authenticated
+                c.consumer = CheckedConsumer::X402Authenticated
             }),
             ("nonce", |c| *c.authority.nonce_mut() = "other".to_owned()),
             ("approval expiry", |c| {
@@ -7598,13 +7605,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_release_checks_its_parent_and_payload() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             let l = Ledger::on_chain(chain, true);
             let (_intent, parent, child) = used_intent(&l);
@@ -7685,7 +7692,7 @@ pub(crate) mod tests {
     /// signing claim refuses at the consumption, before its bytes are sent,
     /// and writes nothing: the record stays claimed.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_revoked_approval_refuses_the_transaction_consumption() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7699,7 +7706,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::ApprovalRevoked
+            CheckedPrecondition::ApprovalRevoked
         );
         assert_eq!(l.bytes(), before);
         assert_eq!(l.record(minted.id).state, AuthorizationState::Claimed);
@@ -7709,13 +7716,13 @@ pub(crate) mod tests {
     /// revoked, after the store's earlier refusals, and writes nothing.
     /// Another approval's revoked record does not refuse it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_release_refuses_its_revoked_approval() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let release =
             |parent: &MintedRecord, final_envelope_sha256| ConsumptionBinding::PayloadRelease {
                 intent_record: Some(parent.id),
@@ -7758,7 +7765,7 @@ pub(crate) mod tests {
     // ── fee bumps and batches ───────────────────────────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_fee_bump_roles_split_value_and_fee_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7837,13 +7844,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_fee_bump_consume_checks_its_role_facts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let l = Ledger::new();
         let outer = l.request(fee_outer(1), vec![hold_in("fee", 2)]);
         let minted = l.mint(&outer).unwrap();
@@ -7899,7 +7906,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_batch_consume_is_all_or_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7928,7 +7935,7 @@ pub(crate) mod tests {
                     (outer_minted.id, wrong, final_submission.clone()),
                 ],
             )),
-            MainnetPrecondition::BindingsDigest
+            CheckedPrecondition::BindingsDigest
         );
         assert_eq!(l.bytes(), before, "a refused batch writes nothing");
         assert_eq!(l.record(inner_minted.id).state, AuthorizationState::Open);
@@ -7949,14 +7956,14 @@ pub(crate) mod tests {
                     ),
                 ],
             )),
-            MainnetPrecondition::NotOpen,
+            CheckedPrecondition::NotOpen,
             "a record consumed twice in one batch refuses the batch"
         );
         assert_eq!(l.bytes(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consume_of_an_envelope_the_window_holds_is_a_duplicate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -7989,7 +7996,7 @@ pub(crate) mod tests {
     /// A consumed binding preserves ownership even when it reserved no window
     /// entries. The duplicate check runs before authorization expectations.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_consumed_envelope_without_holds_is_a_duplicate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8058,7 +8065,7 @@ pub(crate) mod tests {
     // ── contention, invalidation, pruning, versions ─────────────────────
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn concurrent_mints_of_one_content_yield_one_open_record() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8082,12 +8089,12 @@ pub(crate) mod tests {
                         error,
                         WindowStoreError::WriterLocked
                             | WindowStoreError::AuthorizationRefused {
-                                precondition: MainnetPrecondition::DuplicateOpen
+                                precondition: CheckedPrecondition::DuplicateOpen
                             }
                     ),
                     "{error:?}"
                 );
-                assert_eq!(refusal(l.mint(request)), MainnetPrecondition::DuplicateOpen);
+                assert_eq!(refusal(l.mint(request)), CheckedPrecondition::DuplicateOpen);
             }
         }
         assert_eq!(
@@ -8097,7 +8104,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_invalidation_releases_the_holds_and_never_reopens() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8140,12 +8147,12 @@ pub(crate) mod tests {
                 AuthorizationId::from_bytes([0xab; 32]),
                 "unknown"
             )),
-            MainnetPrecondition::UnknownAuthorization
+            CheckedPrecondition::UnknownAuthorization
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn settled_history_is_pruned_after_retention_and_the_version_follows() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8263,7 +8270,7 @@ pub(crate) mod tests {
     /// the store clock, so its nonce stays single use. Reset refuses while an
     /// Open or Claimed record is effective, in either build.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_every_record_whose_approval_can_be_presented() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8355,7 +8362,7 @@ pub(crate) mod tests {
             assert_eq!(wire.authorizations, vec![expected], "{name}");
             assert_eq!(
                 refusal(l.mint(&nonce_copy(&l, &request))),
-                MainnetPrecondition::ApprovalNonceReused,
+                CheckedPrecondition::ApprovalNonceReused,
                 "{name}"
             );
         }
@@ -8364,7 +8371,7 @@ pub(crate) mod tests {
     /// A record whose approval ends at or before the store clock does not
     /// survive the reset, and the store clock, not the caller's, decides.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_drops_records_whose_approval_expired() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8401,7 +8408,7 @@ pub(crate) mod tests {
                 again.authority = request.authority.clone();
                 assert_eq!(
                     refusal(l.mint(&again)),
-                    MainnetPrecondition::ApprovalNonceReused
+                    CheckedPrecondition::ApprovalNonceReused
                 );
             } else {
                 assert_eq!(wire.authorizations[0].id, minted.id);
@@ -8413,7 +8420,7 @@ pub(crate) mod tests {
     /// pruning keeps it while its approval can still be presented, even when
     /// the settlement lies before its retention window.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_settles_a_record_minted_ahead_of_the_store_clock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8454,14 +8461,14 @@ pub(crate) mod tests {
         *reuse.authority.approval_expiry_mut() = request.authority.expires_at_ms();
         assert_eq!(
             refusal(l.mint(&reuse)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
     /// A reset keeps a used intent and its child, so the intent continues
     /// once.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_a_continued_intent_and_its_child() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8492,7 +8499,7 @@ pub(crate) mod tests {
         second.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&second)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "a parent has one child across the reset"
         );
         assert_eq!(find(minted.id), Some(child_before));
@@ -8501,7 +8508,7 @@ pub(crate) mod tests {
     /// A reset keeps the acknowledged, unprojected expiry records and the
     /// presentable authorization records together.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_both_retained_collections() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8532,7 +8539,7 @@ pub(crate) mod tests {
         assert_eq!(wire.authorizations, vec![used]);
         assert_eq!(
             refusal(l.mint(&nonce_copy(&l, &request))),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
     }
 
@@ -8541,14 +8548,14 @@ pub(crate) mod tests {
     /// reset and `record` never runs.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn the_snapshot_refusals_precede_the_owner_consent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
-        let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &l.profile.policy_window_state_key_id,
         );
         keyring_core::Entry::new(&nonce.service, &nonce.account)
@@ -8651,7 +8658,7 @@ pub(crate) mod tests {
             profile: "ledger".to_owned(),
             chain: Caip2::Mainnet,
             domain: AuthorizationDomain::Transaction,
-            consumer: MainnetConsumer::CliPay,
+            consumer: CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state,
@@ -8766,7 +8773,7 @@ pub(crate) mod tests {
                 message_record.binding = message(1);
                 message_record.domain = AuthorizationDomain::Message;
                 message_record.content_digest = message(1).content_digest();
-                message_record.consumer = MainnetConsumer::X402Authenticated;
+                message_record.consumer = CheckedConsumer::X402Authenticated;
                 message_record.parent = Some(AuthorizationId::from_bytes([1; 32]));
                 w.authorizations[1] = message_record;
             }),
@@ -8802,7 +8809,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_authorizations_reads_without_writing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8820,7 +8827,7 @@ pub(crate) mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, minted.id);
         assert_eq!(open[0].domain, AuthorizationDomain::Message);
-        assert_eq!(open[0].consumer, MainnetConsumer::X402Authenticated);
+        assert_eq!(open[0].consumer, CheckedConsumer::X402Authenticated);
         assert_eq!(
             (open[0].minted_at_ms, open[0].expires_at_ms),
             (T0, minted.expires_at_ms)
@@ -8845,7 +8852,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_computes_the_reservation_aggregate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8868,7 +8875,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_refuses_a_supplied_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8879,7 +8886,7 @@ pub(crate) mod tests {
         request.bindings.reservation = Some([1; 32]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::ReservationMismatch
+            CheckedPrecondition::ReservationMismatch
         );
         assert!(!l.store.path().exists());
         request.bindings.reservation = None;
@@ -8887,7 +8894,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_absent_pin_mints_no_window_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8902,7 +8909,7 @@ pub(crate) mod tests {
         let request = l.request(tx(1), vec![]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::PolicyPinAbsent
+            CheckedPrecondition::PolicyPinAbsent
         );
         assert_eq!(
             crate::keyring::read_keyring_string(&l.profile.policy_window_state_key_id).unwrap(),
@@ -8919,7 +8926,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_future_hold_refuses_before_key_creation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8942,7 +8949,7 @@ pub(crate) mod tests {
         let mut request = l.request(tx(1), vec![entry(T0 + skew + 1)]);
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::HoldsMismatch
+            CheckedPrecondition::HoldsMismatch
         );
         assert_eq!(
             crate::keyring::read_keyring_string(&l.profile.policy_window_state_key_id).unwrap(),
@@ -8955,7 +8962,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn soroban_mint_requires_an_x402_consumer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8963,8 +8970,8 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
         for consumer in [
-            MainnetConsumer::X402Create,
-            MainnetConsumer::X402Authenticated,
+            CheckedConsumer::X402Create,
+            CheckedConsumer::X402Authenticated,
         ] {
             let mut request = l.request(
                 DomainBinding::Soroban {
@@ -8972,19 +8979,19 @@ pub(crate) mod tests {
                 },
                 vec![],
             );
-            request.consumer = MainnetConsumer::CliPay;
+            request.consumer = CheckedConsumer::CliPay;
             let before = l.store.path().exists().then(|| l.bytes());
             assert_eq!(
                 refusal(l.mint(&request)),
-                MainnetPrecondition::ConsumerMismatch
+                CheckedPrecondition::ConsumerMismatch
             );
             assert_eq!(l.store.path().exists().then(|| l.bytes()), before);
             request.consumer = consumer;
-            if consumer == MainnetConsumer::X402Authenticated {
+            if consumer == CheckedConsumer::X402Authenticated {
                 // An authenticated intent continues its used message record.
                 assert_eq!(
                     refusal(l.mint(&request)),
-                    MainnetPrecondition::IntentRecordMismatch
+                    CheckedPrecondition::IntentRecordMismatch
                 );
                 let (message_request, parent) = used_message(&l);
                 request.authority = message_request.authority.clone();
@@ -9017,7 +9024,7 @@ pub(crate) mod tests {
         n: u8,
     ) -> MintRequest {
         let mut child = l.request(soroban(n), vec![hold(40)]);
-        child.consumer = MainnetConsumer::X402Authenticated;
+        child.consumer = CheckedConsumer::X402Authenticated;
         child.authority = message_request.authority.clone();
         child.parent = Some(parent.id);
         child
@@ -9032,7 +9039,7 @@ pub(crate) mod tests {
         intent.binding = soroban(1);
         intent.domain = AuthorizationDomain::Soroban;
         intent.content_digest = soroban(1).content_digest();
-        intent.consumer = MainnetConsumer::X402Authenticated;
+        intent.consumer = CheckedConsumer::X402Authenticated;
         intent.parent = parent;
         intent
     }
@@ -9054,7 +9061,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_message_record_is_minted_only_for_the_authenticated_consumer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9062,19 +9069,19 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
         let mut request = l.request(message(1), vec![]);
-        request.consumer = MainnetConsumer::CliPay;
+        request.consumer = CheckedConsumer::CliPay;
         let before = l.store.path().exists().then(|| l.bytes());
         assert_eq!(
             refusal(l.mint(&request)),
-            MainnetPrecondition::ConsumerMismatch
+            CheckedPrecondition::ConsumerMismatch
         );
         assert_eq!(l.store.path().exists().then(|| l.bytes()), before);
-        request.consumer = MainnetConsumer::X402Authenticated;
+        request.consumer = CheckedConsumer::X402Authenticated;
         l.mint(&request).unwrap();
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_authenticated_intent_continues_its_used_message_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9089,13 +9096,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_authenticated_continuation_breaking_a_requirement_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let assert_unchanged_refusal = |l: &Ledger, request: &MintRequest, name: &str| {
             let before = l.bytes();
             assert_eq!(refusal(l.mint(request)), P::IntentRecordMismatch, "{name}");
@@ -9186,7 +9193,7 @@ pub(crate) mod tests {
             l.consume(&intent, &used, &consumption_of(&intent.binding))
                 .unwrap();
             let mut child = l.request(soroban(2), vec![hold(40)]);
-            child.consumer = MainnetConsumer::X402Authenticated;
+            child.consumer = CheckedConsumer::X402Authenticated;
             child.authority = message_request.authority.clone();
             child.parent = Some(used.id);
             assert_unchanged_refusal(&l, &child, "intent parent of an intent");
@@ -9196,7 +9203,7 @@ pub(crate) mod tests {
             let l = Ledger::new();
             let (message_request, parent) = used_message(&l);
             let mut child = l.request(x402(1), vec![]);
-            child.consumer = MainnetConsumer::X402Authenticated;
+            child.consumer = CheckedConsumer::X402Authenticated;
             child.authority = message_request.authority.clone();
             child.parent = Some(parent.id);
             assert_unchanged_refusal(&l, &child, "message parent of a submission");
@@ -9215,7 +9222,7 @@ pub(crate) mod tests {
     /// A message consume compares the recomputed content digest before the
     /// consumption binding.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_message_consume_compares_the_content_before_the_binding() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9249,13 +9256,13 @@ pub(crate) mod tests {
                 &expect,
                 &consumption_of(&message(2)),
             )),
-            MainnetPrecondition::ContentDigest
+            CheckedPrecondition::ContentDigest
         );
         assert_eq!(l.bytes(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_open_soroban_consume_checks_the_intent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9278,7 +9285,7 @@ pub(crate) mod tests {
                     intent_digest: [2; 32]
                 }
             )),
-            MainnetPrecondition::IntentDigest
+            CheckedPrecondition::IntentDigest
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9286,7 +9293,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_changed_audit_segment_refuses_even_after_the_count_recovers() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9308,7 +9315,7 @@ pub(crate) mod tests {
                     &expected,
                     &consumption_of(&request.binding)
                 )),
-                MainnetPrecondition::AuditSegment
+                CheckedPrecondition::AuditSegment
             );
             assert_eq!(l.bytes(), before);
             expected.fresh_audit.segment = expected.recorded_audit.segment;
@@ -9324,7 +9331,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_refuses_another_profile_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9344,7 +9351,7 @@ pub(crate) mod tests {
                 &l.expect(&request, &minted),
                 &consumption_of(&request.binding)
             )),
-            MainnetPrecondition::ProfileMismatch
+            CheckedPrecondition::ProfileMismatch
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9352,7 +9359,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_refuses_another_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9379,7 +9386,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalidate_refuses_another_profile_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9394,7 +9401,7 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.store.invalidate_authorization(&other, minted.id, "test")),
-            MainnetPrecondition::ProfileMismatch
+            CheckedPrecondition::ProfileMismatch
         );
         assert_eq!(l.bytes(), before);
         l.consume(&request, &minted, &consumption_of(&request.binding))
@@ -9402,7 +9409,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn invalidate_refuses_another_profile_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9424,13 +9431,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_fee_bump_fact_is_compared_at_consumption() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use MainnetPrecondition as P;
+        use CheckedPrecondition as P;
         let breakages: [(&str, DomainBinding, SubmissionChange, P); 11] = [
             (
                 "inner: inner hash",
@@ -9524,7 +9531,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn only_the_inner_hash_carried_by_the_envelope_consumes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9539,14 +9546,14 @@ pub(crate) mod tests {
         let before = l.bytes();
         assert_eq!(
             refusal(l.consume(&second, &b, &final_envelope)),
-            MainnetPrecondition::InnerTxHash
+            CheckedPrecondition::InnerTxHash
         );
         assert_eq!(l.bytes(), before);
         l.consume(&first, &a, &final_envelope).unwrap();
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_held_lock_refuses_a_mint() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9560,9 +9567,88 @@ pub(crate) mod tests {
                     .unwrap();
             assert!(
                 matches!(l.mint(&second), Err(WindowStoreError::WriterLocked)),
-                "a mint while another holder keeps the lock refuses without waiting"
+                "a mint refuses once every attempt met the held lock"
             );
         }
+    }
+
+    /// Runs `verb` against a held ledger lock. Before the verb's second
+    /// attempt the clock moves to `released_at` and the lock is released, so
+    /// a verb that reads the clock before it has the lock sees `T0`.
+    fn while_locked<T>(l: &Ledger, released_at: u64, verb: impl FnOnce() -> T) -> T {
+        l.clock.set(T0);
+        let key = &l.profile.policy_window_state_key_id;
+        let held = Mutex::new(Some(
+            WindowStoreLock::acquire_for(l.store.path(), key).unwrap(),
+        ));
+        let lock_path = window_lock_path(l.store.path(), key);
+        let attempts = AtomicU32::new(0);
+        let clock = Arc::clone(&l.clock);
+        let _observed = lock_requests::observe(move |path| {
+            if path == lock_path && attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+                clock.set(released_at);
+                drop(held.lock().unwrap().take());
+            }
+        });
+        verb()
+    }
+
+    /// A lock that is released after the first attempt costs a retry, not the
+    /// call. A lifetime that ends during the wait still refuses.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn a_briefly_held_lock_is_waited_for_and_the_clock_is_read_after_it() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let l = Ledger::new();
+        let request = l.request(tx(1), vec![hold(1)]);
+        let minted = while_locked(&l, T0, || l.mint(&request)).unwrap();
+        while_locked(&l, T0, || l.claim(&request, &minted)).unwrap();
+        while_locked(&l, T0, || {
+            l.consume(&request, &minted, &l.consumption(&request.binding))
+        })
+        .unwrap();
+        let unused = l.mint(&l.request(tx(2), vec![hold(1)])).unwrap();
+        let invalidate = |id| {
+            l.store
+                .invalidate_authorization(&l.profile, id, "abandoned")
+        };
+        assert!(while_locked(&l, T0, || invalidate(unused.id)).unwrap());
+
+        let late = T0 + APPROVAL_MS + 1;
+        let request = l.request(tx(3), vec![hold(1)]);
+        let refused = while_locked(&l, late, || l.mint(&request));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "mint: {refused:?}"
+        );
+        l.clock.set(T0);
+        let request = l.request(tx(4), vec![hold(1)]);
+        let minted = l.mint(&request).unwrap();
+        let refused = while_locked(&l, late, || l.claim(&request, &minted));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "claim: {refused:?}"
+        );
+        l.clock.set(T0);
+        let request = l.request(tx(5), vec![hold(1)]);
+        let minted = l.mint(&request).unwrap();
+        l.claim(&request, &minted).unwrap();
+        let consumption = l.consumption(&request.binding);
+        let refused = while_locked(&l, late, || l.consume(&request, &minted, &consumption));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "consume: {refused:?}"
+        );
+        l.clock.set(T0);
+        let unused = l.mint(&l.request(tx(6), vec![hold(1)])).unwrap();
+        assert!(
+            !while_locked(&l, late, || invalidate(unused.id)).unwrap(),
+            "expiry settles an authorization whose lifetime ended in the wait"
+        );
+        assert_eq!(l.record(unused.id).state, AuthorizationState::Expired);
     }
 
     /// A second handle over the ledger's keyring entry, at a byte copy of its
@@ -9583,7 +9669,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_path_over_one_entry_cannot_mint_while_the_first_holds_the_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9606,7 +9692,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_path_over_one_entry_cannot_admit_cancel_or_bind_while_the_first_holds_the_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9683,7 +9769,7 @@ pub(crate) mod tests {
     /// the nonce check nor the duplicate content check of the other's file
     /// can stop the second mint. The lock of the entry is what stops it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn two_paths_mint_one_approval_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9727,7 +9813,7 @@ pub(crate) mod tests {
     /// Each transition through a second path refuses while the entry's lock is
     /// held through the first, and neither file nor the commitment moves.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_store_transition_takes_the_entry_lock() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9888,7 +9974,15 @@ pub(crate) mod tests {
                     }
                 }),
             ),
-            ("resign", Box::new(|| second.resign(profile, &[9; 32]))),
+            (
+                "rotate_key",
+                Box::new(|| {
+                    second.rotate_key(profile).map_err(|error| match error {
+                        crate::policy_state::RotateKeyError::Lock(error) => error,
+                        other => panic!("{other}"),
+                    })
+                }),
+            ),
             (
                 "mint_authorization",
                 Box::new(|| second.mint_authorization(profile, &next).map(drop)),
@@ -9940,7 +10034,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     fn a_wrong_pin_guard_is_an_invalid_request() {
         assert!(matches!(
             pin_refusal(PinError::WrongGuard),
@@ -10015,7 +10109,7 @@ pub(crate) mod tests {
                         matches!(
                             check_consumption(&wire, auth, other),
                             Err(WindowStoreError::AuthorizationRefused {
-                                precondition: MainnetPrecondition::BindingMismatch
+                                precondition: CheckedPrecondition::BindingMismatch
                             })
                         ),
                         "{:?} consumed by {:?}",
@@ -10027,7 +10121,7 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_requires_the_submission_scope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10245,7 +10339,7 @@ pub(crate) mod tests {
     /// An open record blocks the same domain and content under either
     /// authority until it settles.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_duplicate_open_policy_content_refuses_until_the_record_settles() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10255,10 +10349,10 @@ pub(crate) mod tests {
         let first = under_policy(l.request(tx(1), vec![]), T0 + APPROVAL_MS);
         let minted = l.mint(&first).unwrap();
         let again = under_policy(l.request(tx(1), vec![]), T0 + APPROVAL_MS);
-        assert_eq!(refusal(l.mint(&again)), MainnetPrecondition::DuplicateOpen);
+        assert_eq!(refusal(l.mint(&again)), CheckedPrecondition::DuplicateOpen);
         assert_eq!(
             refusal(l.mint(&l.request(tx(1), vec![]))),
-            MainnetPrecondition::DuplicateOpen,
+            CheckedPrecondition::DuplicateOpen,
             "an approval does not bypass an open policy record"
         );
         l.consume(&first, &minted, &consumption_of(&first.binding))
@@ -10272,7 +10366,7 @@ pub(crate) mod tests {
         let again_msg = under_policy(l.request(message(1), vec![]), T0 + APPROVAL_MS);
         assert_eq!(
             refusal(l.mint(&again_msg)),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
             .unwrap();
@@ -10282,7 +10376,7 @@ pub(crate) mod tests {
                 l.request(message(1), vec![]),
                 T0 + APPROVAL_MS
             ))),
-            MainnetPrecondition::DuplicateOpen
+            CheckedPrecondition::DuplicateOpen
         );
         l.clock.set(reminted.expires_at_ms);
         l.mint(&under_policy(
@@ -10298,7 +10392,7 @@ pub(crate) mod tests {
     /// parent. A policy child of a policy parent under the same authority
     /// continues it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn policy_child_under_approval_parent_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10310,7 +10404,7 @@ pub(crate) mod tests {
             let child = under_policy(child, T0 + APPROVAL_MS);
             assert_eq!(
                 refusal(l.mint(&child)),
-                MainnetPrecondition::IntentRecordMismatch
+                CheckedPrecondition::IntentRecordMismatch
             );
         }
         let l = Ledger::new();
@@ -10322,13 +10416,13 @@ pub(crate) mod tests {
         approval_child.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&approval_child)),
-            MainnetPrecondition::IntentRecordMismatch
+            CheckedPrecondition::IntentRecordMismatch
         );
         let mut other_policy = under_policy(l.request(x402(1), vec![]), T0 + APPROVAL_MS - 1);
         other_policy.parent = Some(parent.id);
         assert_eq!(
             refusal(l.mint(&other_policy)),
-            MainnetPrecondition::IntentRecordMismatch,
+            CheckedPrecondition::IntentRecordMismatch,
             "another policy authority is another authority"
         );
         let mut child = under_policy(l.request(x402(1), vec![]), T0 + APPROVAL_MS);
@@ -10342,7 +10436,7 @@ pub(crate) mod tests {
     /// expiry, or a policy authority. Every other shape refuses the read, and
     /// a mainnet load reports the state unverifiable.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn wire_authorization_refuses_both_projections() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10416,7 +10510,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     error,
-                    WindowStoreError::MainnetStateUnverifiable {
+                    WindowStoreError::ProtectedStateUnverifiable {
                         defect: super::super::StateDefect::Malformed
                     }
                 ),
@@ -10435,7 +10529,7 @@ pub(crate) mod tests {
     /// authority, and reading a policy authority below
     /// `WIRE_VERSION_POLICY_AUTHORITY` refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn policy_authority_requires_at_least_its_introducing_version() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10506,7 +10600,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 &result,
-                Err(WindowStoreError::MainnetStateUnverifiable {
+                Err(WindowStoreError::ProtectedStateUnverifiable {
                     defect: super::super::StateDefect::Malformed
                 })
             ),
@@ -10573,7 +10667,7 @@ pub(crate) mod tests {
     /// variant or another policy authority refuses, the record's own
     /// proceeds.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_policy_record_compares_its_authority() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10593,7 +10687,7 @@ pub(crate) mod tests {
             claim.authority = authority.clone();
             assert_eq!(
                 refusal(l.store.claim_authorization(&l.profile, minted.id, &claim)),
-                MainnetPrecondition::AuthorityMismatch
+                CheckedPrecondition::AuthorityMismatch
             );
             let mut consume = l.expect(&request, &minted);
             consume.authority = authority;
@@ -10604,7 +10698,7 @@ pub(crate) mod tests {
                     &consume,
                     &consumption_of(&request.binding)
                 )),
-                MainnetPrecondition::AuthorityMismatch
+                CheckedPrecondition::AuthorityMismatch
             );
         }
         assert_eq!(l.bytes(), before);
@@ -10623,7 +10717,7 @@ pub(crate) mod tests {
                 &consume,
                 &consumption_of(&approved.binding)
             )),
-            MainnetPrecondition::AuthorityMismatch
+            CheckedPrecondition::AuthorityMismatch
         );
     }
 
@@ -10632,7 +10726,7 @@ pub(crate) mod tests {
     /// refuses, and a consumption refuses a record that outlives its
     /// authority.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_policy_record_lives_within_its_governing_end() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10647,14 +10741,14 @@ pub(crate) mod tests {
         if let MintAuthority::Policy(binding) = &mut foreign.authority {
             binding.policy_digest = [8; 32];
         }
-        assert_eq!(refusal(l.mint(&foreign)), MainnetPrecondition::PolicyDigest);
+        assert_eq!(refusal(l.mint(&foreign)), CheckedPrecondition::PolicyDigest);
         let mut foreign = under_policy(l.request(tx(2), vec![]), T0 + APPROVAL_MS);
         if let MintAuthority::Policy(binding) = &mut foreign.authority {
             binding.policy_sequence = 8;
         }
         assert_eq!(
             refusal(l.mint(&foreign)),
-            MainnetPrecondition::PolicySequence
+            CheckedPrecondition::PolicySequence
         );
 
         let mut sealed = l.wire();
@@ -10667,7 +10761,7 @@ pub(crate) mod tests {
         l.store.seal_unchecked_for_test(&l.profile, &sealed);
         assert_eq!(
             refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
-            MainnetPrecondition::LifetimeInvalid
+            CheckedPrecondition::LifetimeInvalid
         );
     }
 
@@ -10703,7 +10797,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn first_mint_consumes_the_record_for_its_operation() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -10737,7 +10831,7 @@ pub(crate) mod tests {
     /// A mint persists its native amounts with or without window entries,
     /// zero amounts included, and refuses negative amounts unwritten.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_persists_native_amounts_including_zero_buckets() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10782,7 +10876,7 @@ pub(crate) mod tests {
             });
             assert_eq!(
                 refusal(l.mint(&negative)),
-                MainnetPrecondition::HoldsMismatch
+                CheckedPrecondition::HoldsMismatch
             );
         }
         assert_eq!(l.bytes(), before);
@@ -10798,7 +10892,7 @@ pub(crate) mod tests {
     /// epochs. A row releases only at or past its bound. `used` alone
     /// releases nothing, and an absent observation keeps bounded rows.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn native_amounts_count_once_per_reservation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10877,7 +10971,7 @@ pub(crate) mod tests {
     /// Consumption keeps the authorization's native amounts and writes no
     /// release row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumption_keeps_native_amounts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10909,7 +11003,7 @@ pub(crate) mod tests {
     /// A remint under the same operation stores the successor's amounts and
     /// leaves the retired record's amounts beside it.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_carries_native_amounts() {
         use super::super::approvals::tests::Fx;
@@ -10969,7 +11063,7 @@ pub(crate) mod tests {
     /// A record minted without amounts keeps them absent: its bytes hold no
     /// amount field and round-trip unchanged.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn legacy_authorization_without_amounts_keeps_its_bytes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10997,7 +11091,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_under_the_same_operation_passes() {
         use super::super::approvals::tests::Fx;
@@ -11041,7 +11135,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_without_an_operation_link_refuses_under_a_record() {
         use super::super::approvals::tests::Fx;
@@ -11053,13 +11147,13 @@ pub(crate) mod tests {
         request.operation = None;
         assert_eq!(
             refusal(fx.store.mint_authorization(fx.fixture.profile(), &request)),
-            MainnetPrecondition::ApprovalNonceReused
+            CheckedPrecondition::ApprovalNonceReused
         );
         assert_eq!(fx.bytes(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consume_key_refuses_conflicting_identities_before_a_record_read() {
         use super::super::approvals::tests::Fx;
@@ -11175,7 +11269,7 @@ pub(crate) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalNonceReused
+                        precondition: CheckedPrecondition::ApprovalNonceReused
                     })
                 ),
                 "mint at {at}, execution expiry {expiry}: {result:?}"
@@ -11187,7 +11281,7 @@ pub(crate) mod tests {
     /// untouched: the window file keeps its bytes and generation, another
     /// operation still refuses, and so does a revoked record.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn inbox_gc_leaves_the_durable_approval_record() {
         use super::super::approvals::{ApprovalState, ApprovalStatus, tests::Fx};
@@ -11264,7 +11358,7 @@ pub(crate) mod tests {
                 now + 100,
                 MintOptions::default(),
             )),
-            MainnetPrecondition::ApprovalNonceReused,
+            CheckedPrecondition::ApprovalNonceReused,
             "another operation still refuses"
         );
         assert_eq!(fx.bytes(), before);
@@ -11291,13 +11385,13 @@ pub(crate) mod tests {
                 now + 100,
                 options,
             )),
-            MainnetPrecondition::ApprovalRevoked,
+            CheckedPrecondition::ApprovalRevoked,
             "a revoked record still refuses"
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revoked_record_refuses_every_mint() {
         use super::super::approvals::{ApprovalState, tests::Fx};
@@ -11335,13 +11429,13 @@ pub(crate) mod tests {
                     now + 100,
                     options,
                 )),
-                MainnetPrecondition::ApprovalRevoked
+                CheckedPrecondition::ApprovalRevoked
             );
         }
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn pending_record_without_consent_refuses_the_mint() {
         use super::super::approvals::tests::Fx;
@@ -11353,13 +11447,13 @@ pub(crate) mod tests {
                 fx.store
                     .mint_authorization(fx.fixture.profile(), &fx.mint_request())
             ),
-            MainnetPrecondition::ApprovalConsentMissing
+            CheckedPrecondition::ApprovalConsentMissing
         );
         assert_eq!(fx.bytes(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn execution_boundary_is_exclusive() {
         use super::super::approvals::tests::Fx;
@@ -11390,7 +11484,7 @@ pub(crate) mod tests {
                             at + 100,
                             MintOptions::default(),
                         )),
-                        MainnetPrecondition::ApprovalExpired
+                        CheckedPrecondition::ApprovalExpired
                     );
                     assert!(result.is_err());
                     assert_eq!(fx.bytes(), before);
@@ -11403,7 +11497,7 @@ pub(crate) mod tests {
     /// operation the window does not hold, or to an attempt outside the
     /// allowance, refuses without a write.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mint_stores_the_operation_link() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11488,12 +11582,12 @@ pub(crate) mod tests {
                     expect.predecessor = Some(AuthorizationId::from_bytes([99; 32]));
                     assert_eq!(
                         refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                        MainnetPrecondition::BindingMismatch
+                        CheckedPrecondition::BindingMismatch
                     );
                     expect.intent_digest = Some([99; 32]);
                     assert_eq!(
                         refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                        MainnetPrecondition::IntentMismatch
+                        CheckedPrecondition::IntentMismatch
                     );
                     assert_eq!(l.bytes(), before);
                 }
@@ -11506,19 +11600,19 @@ pub(crate) mod tests {
                 l.pin(7, [8; 32]);
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::PredecessorMismatch
+                    CheckedPrecondition::PredecessorMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 expect.predecessor = request.predecessor;
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::AuthorityMismatch
+                    CheckedPrecondition::AuthorityMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 expect.authority = request.authority.clone();
                 assert_eq!(
                     refusal(l.store.claim_authorization(&l.profile, minted.id, &expect)),
-                    MainnetPrecondition::PolicyPinMismatch
+                    CheckedPrecondition::PolicyPinMismatch
                 );
                 assert_eq!(l.bytes(), before);
                 l.pin(7, [7; 32]);
@@ -11747,7 +11841,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_total_epochs_survive_every_transition() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11818,7 +11912,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_hydration_excludes_only_expired_unclaimed_total_holds() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11873,7 +11967,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_native_and_classic_contract_total_identity() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11941,7 +12035,7 @@ pub(crate) mod tests {
         // ── probes on the mainnet route ──────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_survives_the_mcp_refresh() {
             let _guard_home = sandbox_home();
@@ -11967,7 +12061,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_survives_a_reopen_past_every_horizon() {
             let _guard_home = sandbox_home();
@@ -11987,7 +12081,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_new_epoch_starts_at_zero() {
             let _guard_home = sandbox_home();
@@ -12003,7 +12097,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_expired_signed_claim_stays_counted() {
             let _guard_home = sandbox_home();
@@ -12022,7 +12116,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_unresolved_send_stays_counted() {
             let _guard_home = sandbox_home();
@@ -12047,7 +12141,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_unused_hold_releases() {
             let _guard_home = sandbox_home();
@@ -12063,7 +12157,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn concurrent_admissions_admit_one() {
             let _guard_home = sandbox_home();
@@ -12146,7 +12240,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn total_rows_survive_successful_pruning() {
             let _guard_home = sandbox_home();
@@ -12164,7 +12258,7 @@ pub(crate) mod tests {
         /// Authorized spend of 2 and a retained Soroban consumption of 4 are
         /// final charges; a transaction consumption of 3 stays pending.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn each_writer_marks_only_its_final_charges() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12201,7 +12295,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn assets_are_isolated_within_one_digest() {
             let _guard_home = sandbox_home();
@@ -12213,7 +12307,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn open_holds_stay_in_their_epoch() {
             let _guard_home = sandbox_home();
@@ -12225,7 +12319,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_invalidated_hold_releases() {
             let _guard_home = sandbox_home();
@@ -12240,7 +12334,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_mint_binds_the_hold_epoch() {
             let _guard_home = sandbox_home();
@@ -12258,7 +12352,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn equality_at_the_limit_passes() {
             let _guard_home = sandbox_home();
@@ -12273,7 +12367,7 @@ pub(crate) mod tests {
         // ── reset ────────────────────────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn reset_retains_a_claimed_total_once() {
             let _guard_home = sandbox_home();
@@ -12307,7 +12401,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn reset_converts_each_hold_once() {
             let _guard_home = sandbox_home();
@@ -12367,7 +12461,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn earlier_build_content_is_not_relabelled() {
             let _guard_home = sandbox_home();
@@ -12412,7 +12506,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_refuses_a_total_mint() {
             let _guard_home = sandbox_home();
@@ -12433,7 +12527,7 @@ pub(crate) mod tests {
             );
             #[cfg(feature = "mainnet-write")]
             assert_eq!(
-                stellar_agent_core::error::WalletError::from(crate::mainnet::refusal::store_error(
+                stellar_agent_core::error::WalletError::from(crate::checked::refusal::store_error(
                     error
                 ))
                 .code(),
@@ -12443,7 +12537,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn hydration_and_admission_agree_on_the_sum() {
             let _guard_home = sandbox_home();
@@ -12501,7 +12595,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn hydration_samples_one_clock() {
             let _guard_home = sandbox_home();
@@ -12594,7 +12688,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn equivalent_asset_spellings_share_one_total() {
             for (chain, protected) in chain_tests::CHAINS {
@@ -12633,7 +12727,7 @@ pub(crate) mod tests {
         /// name taken from the policy text, counts in the one bucket that
         /// both spellings name.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn stored_rows_of_either_spelling_count_together() {
             let _guard_home = sandbox_home();
@@ -12698,7 +12792,7 @@ pub(crate) mod tests {
         /// refuses: the shape refusal wins, and no key, file, or counter is
         /// created.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_malformed_mint_creates_no_key() {
             let _guard_home = sandbox_home();
@@ -12778,7 +12872,7 @@ pub(crate) mod tests {
         // ── shape checks of the mint ─────────────────────────────────────
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_mint_refuses_an_amount_limit_on_a_total_key() {
             let _guard_home = sandbox_home();

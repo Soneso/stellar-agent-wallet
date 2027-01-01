@@ -1,136 +1,120 @@
-//! MCP stdio server for the Stellar agent wallet.
+//! The MCP server role of the `stellar-agent` executable: hardening,
+//! arguments, start order, shutdown and exit codes.
 //!
-//! Exposes wallet functionality to MCP-aware agents (Claude Code, Cursor) over
-//! stdio JSON-RPC. The CLI and MCP handlers share the core and network libraries.
-//! Selected-profile configuration checks precede backend initialization and
-//! policy construction. Runtime write admission remains separate from startup,
-//! so halted and feature-off mainnet profiles can start for inspection.
+//! The start refuses what the profile file alone decides before it reads the
+//! keyring. A halted profile, and a mainnet profile in a build without
+//! mainnet writes, still starts for inspection; each write tool refuses in
+//! its own call.
 //!
-//! # Stdout / stderr separation
-//!
-//! `stdout` is **reserved** for the MCP JSON-RPC transport.  The structured-log
-//! subscriber writes to `stderr`.  Mixing log output with the protocol stream
-//! would corrupt the wire format.  Clients that redirect stderr receive
-//! already-redacted log output (the `RedactingLayer` runs inside the
-//! subscriber pipeline before bytes reach the write handle).
-//!
-//! # Process isolation
-//!
-//! On Linux the server role calls [`harden_process`](crate::entry::harden_process) on the initial thread
-//! before spawning any other thread, setting `PR_SET_DUMPABLE 0` and
-//! `PR_SET_NO_NEW_PRIVS 1` via raw `libc::prctl` so every thread of the
-//! process inherits both.  Details and the macOS / Windows operator discipline
-//! are documented in `docs/mcp.md#launching-the-server`.
-//!
-//! # Transport safety
-//!
-//! The rmcp default `IntoTransport` adapter builds `JsonRpcMessageCodec` with
-//! `max_length = usize::MAX` — a DoS surface.  The server is constructed with
-//! an explicit 1 MiB bound via
-//! [`crate::STELLAR_AGENT_MCP_MAX_LINE_BYTES`].
-//!
-//! # Non-goals
-//!
-//! - HTTP/SSE transport.
-//!
-//! # Primary consumers
-//!
-//! Claude Code, Cursor, and any MCP-aware agent harness that spawns
-//! `stellar-agent-mcp` as a subprocess with piped stdin/stdout.
-//!
-//! # Related crates
-//!
-//! - [`stellar_agent_core`] — profile config, policy engine, error types.
-//! - [`stellar_agent_network`] — `fetch_account` and `AccountView`.
+//! `stdout` carries only the protocol once the server runs. Logs go to
+//! `stderr`, already redacted.
 
 use crate::transport;
 use stellar_agent_core::observability;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
-    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name,
-    validate_path_component_ascii_safe,
+    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, enroll_owner_key_command,
+    first_signature_command, resolve_profile_name, validate_path_component_ascii_safe,
 };
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
-/// Usage name for the server executable or an executable invoked by this name.
+/// The file name under which the executable serves without a subcommand.
 pub const INVOKED_NAME_ROUTE: &str = "stellar-agent-mcp";
 
-/// Usage name for the CLI's server subcommand.
+/// The CLI subcommand that serves, as usage text shows it.
 pub const SUBCOMMAND_ROUTE: &str = "stellar-agent mcp serve";
 
-/// Linux-only process-isolation hardening for the MCP server role.
-///
-/// Sets `PR_SET_DUMPABLE 0` to block `ptrace`-attach by non-root processes and
-/// `PR_SET_NO_NEW_PRIVS 1` to block setuid escalation paths. Call this on the
-/// initial thread before any other thread exists so every thread of the server
-/// process inherits both flags.
-///
-/// Both flags are compatible with the supported Linux keyring backends (GNOME
-/// Keyring / Secret Service and KWallet run as user-space D-Bus IPC and do not
-/// require setuid escalation).  Future Linux backend additions that require
-/// setuid must analyse compatibility before landing.
-///
-/// macOS / Windows: operator discipline described in
-/// `docs/mcp.md#launching-the-server`.
+/// A Linux process-isolation flag.
 #[cfg(target_os = "linux")]
-pub fn harden_process() {
-    stellar_agent_core::test_trace::record("hardening");
-    // SAFETY: prctl is a pure syscall that modifies only process-level kernel
-    // attributes.  The three trailing `0` arguments are unused for the flags
-    // we use (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS) per the Linux kernel ABI.
-    // No pointer aliasing; no memory is read or written through these arguments.
-    // Return value is checked; a non-zero return (errno-set failure) is logged
-    // to stderr and the process continues — the hardening is belt-and-braces,
-    // not a correctness invariant of the wallet logic.
+#[derive(Clone, Copy)]
+pub enum ProcessFlag {
+    /// Blocks a `ptrace` attach by an unprivileged process, and core dumps.
+    /// Applies to the whole process.
+    NonDumpable,
+    /// Prevents gaining privileges through `exec`. Applies to the calling
+    /// thread and to the threads it creates later.
+    NoNewPrivileges,
+}
+
+/// Sets one Linux process-isolation flag.
+///
+/// # Errors
+///
+/// Returns the syscall's errno on failure, or zero if none is available.
+#[cfg(target_os = "linux")]
+pub fn set_process_flag(flag: ProcessFlag) -> Result<(), i32> {
+    let (option, value): (_, libc::c_ulong) = match flag {
+        ProcessFlag::NonDumpable => (libc::PR_SET_DUMPABLE, 0),
+        ProcessFlag::NoNewPrivileges => (libc::PR_SET_NO_NEW_PRIVS, 1),
+    };
+    let unused: libc::c_ulong = 0;
+    // SAFETY: these prctl options change only kernel process attributes.
+    // The value and three unused zero arguments have the kernel ABI width.
+    // No pointers are passed, and the return value is checked.
     #[allow(unsafe_code, reason = "raw prctl syscall; see SAFETY comment")]
-    unsafe {
-        let rc = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        if rc != 0 {
-            // Subscriber not yet installed; eprintln is the pre-subscriber path.
-            #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
-            {
-                eprintln!(
-                    "stellar-agent-mcp: PR_SET_DUMPABLE failed (errno {}); \
-                     ptrace-hardening not active",
-                    *libc::__errno_location()
-                );
-            }
-        }
-        let rc = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        if rc != 0 {
-            #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
-            {
-                eprintln!(
-                    "stellar-agent-mcp: PR_SET_NO_NEW_PRIVS failed (errno {}); \
-                     setuid-escalation hardening not active",
-                    *libc::__errno_location()
-                );
-            }
-        }
+    let rc = unsafe { libc::prctl(option, value, unused, unused, unused) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
 }
 
-/// Linux-only process-isolation hardening for the MCP server role.
+/// Protects the server process from other processes of the same user on Linux.
 ///
-/// No-op on macOS and Windows; operator discipline is documented in
-/// `docs/mcp.md#launching-the-server`.
-#[cfg(not(target_os = "linux"))]
-pub fn harden_process() {
+/// Sets both [`ProcessFlag`]s. Call it on the initial thread before any other
+/// thread exists, because a running thread does not take over
+/// [`ProcessFlag::NoNewPrivileges`].
+///
+/// The caller must not start the server on an error: another process of the
+/// same user could then read a seed while the server signs. A failed
+/// `PR_SET_NO_NEW_PRIVS` only prints a warning, because it leaves the
+/// protection against unprivileged `ptrace` intact.
+///
+/// A Linux keyring backend that needs setuid does not work under
+/// `PR_SET_NO_NEW_PRIVS`, so check a new backend for that before you add it.
+///
+/// # Errors
+///
+/// The `errno` of a failed `PR_SET_DUMPABLE`, or `0` when the platform
+/// reported none.
+#[cfg(target_os = "linux")]
+pub fn harden_process() -> Result<(), i32> {
     stellar_agent_core::test_trace::record("hardening");
-    // macOS / Windows: operator discipline documented in
-    // docs/mcp.md#launching-the-server.  Neither platform provides a
-    // direct equivalent of PR_SET_DUMPABLE; relying on the keyring backend's
-    // per-app entitlement model and operator policy.
+    harden_with(set_process_flag)
 }
 
-/// Exit code for an unusable invocation: an argument that cannot be parsed, or
-/// a profile name that cannot be a path component.
+#[cfg(target_os = "linux")]
+fn harden_with(set_flag: impl Fn(ProcessFlag) -> Result<(), i32>) -> Result<(), i32> {
+    set_flag(ProcessFlag::NonDumpable)?;
+    if let Err(errno) = set_flag(ProcessFlag::NoNewPrivileges) {
+        // No log subscriber exists yet.
+        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
+        {
+            eprintln!(
+                "stellar-agent-mcp: PR_SET_NO_NEW_PRIVS failed (errno {errno}); \
+                 setuid-escalation hardening not active"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Sets no flag on this platform, because only Linux has `PR_SET_NO_NEW_PRIVS`.
 ///
-/// Distinct from the exit code `1` every later startup refusal uses.
+/// # Errors
+///
+/// None on this platform.
+#[cfg(not(target_os = "linux"))]
+pub fn harden_process() -> Result<(), i32> {
+    stellar_agent_core::test_trace::record("hardening");
+    Ok(())
+}
+
+/// Exit code for an argument that cannot be parsed or a profile name that
+/// cannot be a file name. Later startup refusals exit with `1`.
 const EXIT_USAGE: i32 = 2;
 
-/// The accepted flags, printed by `--help` and repeated with every usage
-/// refusal so a rejected invocation carries its own correction.
 fn usage(display_name: &str) -> String {
     format!(
         "\
@@ -144,33 +128,25 @@ Options:
   -V, --version         Print the version and exit.
 
 The selected profile binds at startup and stays bound for the life of the
-process. A mainnet profile needs `--profile <NAME>`, including `--profile default`.
-STELLAR_AGENT_PROFILE never selects a mainnet profile."
+process. A profile with mainnet protections needs `--profile <NAME>`, including
+`--profile default`. STELLAR_AGENT_PROFILE never selects one."
     )
 }
 
-/// What a parsed argv asks the process to do.
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
-    /// Start the server, with an explicitly named profile when one was given.
     Serve {
-        /// The `--profile` value, or `None` when the flag was absent.
+        /// `None` when the flag was absent.
         profile: Option<String>,
     },
-    /// Print the version and exit.
     Version,
-    /// Print the usage text and exit.
     Help,
 }
 
-/// Why an argv could not be parsed.
 #[derive(Debug, PartialEq, Eq)]
 enum ArgvError {
-    /// A token that is not one of the accepted flags.
     Unrecognised,
-    /// `--profile` was the last token, or was followed by another flag.
     ProfileValueMissing,
-    /// `--profile` was given an empty value.
     ProfileValueEmpty,
 }
 
@@ -184,23 +160,15 @@ impl std::fmt::Display for ArgvError {
     }
 }
 
-/// Parses the process arguments (argv without the program name).
+/// Parses the arguments after the program name.
 ///
-/// Accepts `--profile <NAME>` and `--profile=<NAME>`; the last occurrence wins.
-/// `--version`/`-V` and `--help`/`-h` return as soon as they are reached, so
-/// `--profile alice --help` prints help rather than starting a server.
+/// An unknown token is an error, so a mistyped flag cannot start the server
+/// on another profile. The last `--profile` wins. `--help` and `--version`
+/// answer as soon as they are reached.
 ///
-/// Every other token is rejected. The binary has never taken a meaningful
-/// argument and every documented client stanza passes an empty argument list,
-/// so nothing that works today is refused — while a mistyped `--profil
-/// mainnet-prod` in an unreviewed client config becomes an error instead of a
-/// silent start on the wrong profile, which is the failure this parser exists
-/// to prevent.
-///
-/// In the two-token form a value beginning with `-` is treated as a missing
-/// value rather than a profile name, matching the convention the CLI's argument
-/// parser follows: `--profile --help` is a mistake, not a request for a profile
-/// called `--help`.
+/// A separate value that begins with `-` counts as missing, as in the CLI:
+/// `--profile --help` is a mistake and names no profile. `--profile=-x` is
+/// accepted.
 fn parse_argv<I>(args: I) -> Result<Invocation, ArgvError>
 where
     I: IntoIterator<Item = String>,
@@ -235,11 +203,8 @@ where
     Ok(Invocation::Serve { profile })
 }
 
-/// Parses argv and returns the requested profile name, printing and exiting for
-/// `--version`, `--help`, and unusable invocations.
-///
-/// Runs before subscriber installation, so output goes through `println!` /
-/// `eprintln!`: `tracing` macros would write nowhere if subscriber init failed.
+/// Returns the requested profile name, or prints and exits for `--version`,
+/// `--help` and arguments that do not parse.
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -275,12 +240,10 @@ fn requested_profile_from_argv<I: IntoIterator<Item = String>>(
     }
 }
 
-/// Resolves the profile name from the flag, the environment, or the default,
-/// and refuses a name that cannot be a filesystem path component.
+/// Resolves the profile name and exits when it cannot be a file name.
 ///
-/// The name becomes `<profile_dir>/<name>.toml`, so it is checked here — before
-/// the subscriber, the keyring, and the loader — as well as inside the loader,
-/// which validates before every join for the callers that do not.
+/// The name becomes a path component, so it is checked before the first file
+/// access. The loader checks it again for its other callers.
 #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
 fn resolve_and_validate_profile_name(requested: Option<&str>) -> ResolvedProfileName {
     let resolved = resolve_profile_name(requested);
@@ -298,11 +261,8 @@ fn resolve_and_validate_profile_name(requested: Option<&str>) -> ResolvedProfile
     resolved
 }
 
-/// Exit code of a second shutdown event during the shutdown wait or the exit
-/// drain.
-///
-/// No other outcome of the binary uses it: `0` is help, version, and a clean
-/// shutdown, `1` a startup or server failure, and `2` a usage refusal.
+/// Exit code of a second shutdown event, distinct from `0` for a clean
+/// shutdown, `1` for a failure and [`EXIT_USAGE`].
 const EXIT_SECOND_SIGNAL: i32 = 3;
 
 /// Environment variable that names shutdown listeners whose registration
@@ -319,19 +279,15 @@ const LISTENER_FAILURE_ENV: &str = "STELLAR_AGENT_TEST_SHUTDOWN_LISTENER_FAILURE
 enum ShutdownEvent {
     /// SIGINT on Unix, Ctrl-C on Windows.
     Interrupt,
-    /// SIGTERM on Unix.
     #[cfg(unix)]
     Terminate,
-    /// A Ctrl-Break event on Windows.
     #[cfg(windows)]
     CtrlBreak,
-    /// A console close event on Windows.
     #[cfg(windows)]
     ConsoleClose,
 }
 
 impl ShutdownEvent {
-    /// The event's name in logs and in the test-only failure variable.
     fn name(self) -> &'static str {
         match self {
             #[cfg(unix)]
@@ -347,8 +303,7 @@ impl ShutdownEvent {
         }
     }
 
-    /// Logs that the event's listener is not registered, so that event ends
-    /// the process without the exit drain.
+    /// Warns that this event will end the process without the exit drain.
     fn warn_unregistered(self, error: &std::io::Error) {
         match self {
             #[cfg(unix)]
@@ -382,7 +337,7 @@ impl ShutdownEvent {
         }
     }
 
-    /// The registration failure the test-only variable names for this event.
+    /// Always `None` in a build without the `test-helpers` feature.
     fn injected_registration_failure(self) -> Option<std::io::Error> {
         #[cfg(feature = "test-helpers")]
         if std::env::var(LISTENER_FAILURE_ENV)
@@ -396,12 +351,11 @@ impl ShutdownEvent {
     }
 }
 
-/// Registers one listener and forwards each of its events to `$events`, and
-/// evaluates to whether the listener is registered.
+/// Registers one listener that forwards its events to `$events`, and
+/// evaluates to whether it is registered.
 ///
-/// A failed registration logs a warning and leaves that listener inactive;
-/// every other listener stays registered. The task skips an event that the
-/// native console close handler forwards itself.
+/// A failed registration logs a warning and leaves the other listeners active.
+/// The task skips an event that the native console close handler forwards.
 macro_rules! listen {
     ($events:expr, $event:expr, $register:expr) => {{
         let event: ShutdownEvent = $event;
@@ -432,13 +386,13 @@ macro_rules! listen {
     }};
 }
 
-/// Whether the native console close handler forwards `event` itself.
 #[cfg(unix)]
 fn forwarded_natively(_event: ShutdownEvent) -> bool {
     false
 }
 
-/// Whether the native console close handler forwards `event` itself.
+/// Whether the native console close handler forwards `event`, so that one
+/// close does not count as two events.
 #[cfg(windows)]
 fn forwarded_natively(event: ShutdownEvent) -> bool {
     event == ShutdownEvent::ConsoleClose && console_close::forwarded()
@@ -466,40 +420,23 @@ mod console_close {
 
     use super::ShutdownEvent;
 
-    /// The supervisor channel the handler sends the close event to.
     static EVENTS: OnceLock<UnboundedSender<ShutdownEvent>> = OnceLock::new();
 
-    /// Set while the handler sends the close event, and cleared when the
-    /// send fails.
+    /// Set while the handler sends the close event, and cleared when the send
+    /// fails because the supervisor is gone.
     ///
-    /// A successful send parks the handler thread, so Tokio's handler never
-    /// sees that event. A failed send means the supervisor's receiver is
-    /// closed. The handler then clears the flag and returns `FALSE`. A send
-    /// of the Tokio listener's task fails the same way, because it uses the
-    /// same channel.
-    ///
-    /// A close that Tokio receives before this handler is installed reaches
-    /// that task. The task forwards it while the flag is clear and drops it
-    /// once the flag is set.
-    ///
-    /// The flag holds no event identity. It merges a notification that
-    /// awaits forwarding from before installation with a later native
-    /// notification, and identifies neither. Two distinct closes can then
-    /// reach the supervisor as one.
+    /// The Tokio listener of the same event reads it and drops a close that
+    /// the handler has forwarded. The flag does not say which close it stands
+    /// for, so a close from before the installation and a later one can reach
+    /// the supervisor as one.
     static FORWARDED: AtomicBool = AtomicBool::new(false);
 
-    /// Whether the flag is set: the handler's send of the close event is
-    /// underway or complete.
     pub(super) fn forwarded() -> bool {
         FORWARDED.load(Ordering::SeqCst)
     }
 
-    /// Registers [`on_console_event`] after the Tokio listeners, so Windows
-    /// calls it first: the last registered handler runs first.
-    ///
-    /// # Errors
-    ///
-    /// When the handler is already installed or the registration fails.
+    /// Installs [`on_console_event`]. Call it after the Tokio listeners:
+    /// Windows calls the last registered handler first.
     pub(super) fn install(events: &UnboundedSender<ShutdownEvent>) -> std::io::Result<()> {
         EVENTS
             .set(events.clone())
@@ -513,16 +450,13 @@ mod console_close {
         Ok(())
     }
 
-    /// Sends [`ShutdownEvent::ConsoleClose`] to the supervisor on
-    /// `CTRL_CLOSE_EVENT` and blocks until the process ends.
+    /// Forwards a console close and then blocks, because Windows ends the
+    /// process when the handler returns.
     ///
-    /// Invariant: the handler blocks until the process ends, because Windows
-    /// ends the process when it returns. The supervisor's exit drain ends the
-    /// process through its own exit; otherwise Windows ends it at its
-    /// close deadline. Windows runs each handler on a thread of its own, so
-    /// the blocked thread holds up no runtime work. Every other event kind
-    /// returns `FALSE`, so Windows calls the next handler. A close event whose
-    /// send fails on a closed channel returns `FALSE` as well.
+    /// The exit after the drain ends the process, or Windows does at its close
+    /// deadline. Windows runs the handler on a thread of its own, so the block
+    /// holds up no runtime work. `FALSE` passes an event on to the next
+    /// handler: any other event, and a close that nobody can receive.
     unsafe extern "system" fn on_console_event(kind: u32) -> BOOL {
         if kind != CTRL_CLOSE_EVENT {
             return FALSE;
@@ -541,7 +475,6 @@ mod console_close {
     }
 }
 
-/// Registers the platform's shutdown listeners, each forwarding to `events`.
 #[cfg(unix)]
 fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<ShutdownEvent>) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -557,7 +490,6 @@ fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<Shutd
     );
 }
 
-/// Registers the platform's shutdown listeners, each forwarding to `events`.
 #[cfg(windows)]
 fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<ShutdownEvent>) {
     listen!(
@@ -575,8 +507,8 @@ fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<Shutd
         ShutdownEvent::ConsoleClose,
         tokio::signal::windows::ctrl_close()
     );
-    // The native handler is registered after the Tokio listeners, so it runs
-    // first. A failed installation leaves the console close listener above.
+    // Installed last so that it runs first. Without it, the listener above
+    // still reports the close.
     if close_listened && let Err(error) = console_close::install(events) {
         tracing::warn!(
             error = %error,
@@ -589,19 +521,11 @@ fn register_shutdown_listeners(events: &tokio::sync::mpsc::UnboundedSender<Shutd
 /// Starts the shutdown supervisor and returns a future that resolves on the
 /// first shutdown event.
 ///
-/// The events are SIGINT and SIGTERM on Unix, and Ctrl-C, Ctrl-Break, and
-/// console close on Windows. The server races the returned future against the
-/// stdio session. When it resolves, the transport cancels the session and
-/// returns, and `main` drains the audit outboxes of the writers this process
-/// cached before it exits.
+/// The supervisor is its own task, so it answers during the exit drain. A
+/// second event exits at once with [`EXIT_SECOND_SIGNAL`]. The end of the
+/// client's input is no event: after it, the first signal does not force the exit.
 ///
-/// The supervisor is a task of its own that counts the events it receives.
-/// The exit drain runs on a blocking thread, so the supervisor stays
-/// responsive during it. A second event during the shutdown wait or the drain
-/// exits the process at once with [`EXIT_SECOND_SIGNAL`]. Client EOF is not an
-/// event: after EOF the first signal still starts no forced exit.
-///
-/// When no listener can be registered, the returned future never resolves.
+/// When no listener can be registered, the future never resolves.
 fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     register_shutdown_listeners(&events_tx);
@@ -616,12 +540,10 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
                     "stellar-agent-mcp: shutdown event received; stopping the session and \
                      draining the audit outboxes"
                 );
-                // A dropped receiver means the session already ended, so the
-                // drain is running or done and nothing awaits the event.
+                // A dropped receiver means the session has already ended.
                 first.send(()).ok();
             } else {
-                // A forced exit is a crash for the outbox: rows it did not
-                // drain stay queued, and a later draining writer delivers them.
+                // Rows that are not drained stay queued for a later writer.
                 tracing::warn!(
                     event = event.name(),
                     exit_code = EXIT_SECOND_SIGNAL,
@@ -639,10 +561,10 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     }
 }
 
-/// Runs the MCP server on its own multi-thread runtime and exits the process.
+/// Runs the MCP server on its own runtime and exits the process.
 ///
-/// Call [`harden_process`] on the initial thread before any thread exists;
-/// this function does not harden.
+/// Call [`harden_process`] on the initial thread first; this function sets no
+/// process flag.
 ///
 /// `args` contains only server options, without the executable or subcommand.
 /// `display_name` identifies the invocation route in usage text.
@@ -667,73 +589,42 @@ pub fn run_server_process<I: IntoIterator<Item = String>>(
 }
 
 async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args: I) -> ! {
-    // ── 0. Argument parsing and profile-name resolution ──────────────────────
-    // Runs before any other startup step: a CLI probe for --version / --help,
-    // a mistyped flag, and an unusable profile name must not touch the
-    // subscriber, keyring, or profile loader. The name is resolved here so the
-    // load step below knows both the name AND where it came from.
+    // A probe for `--version`, a mistyped flag and an unusable profile name
+    // must not touch the subscriber, the keyring or a profile file.
     let resolved_profile = resolve_and_validate_profile_name(
         requested_profile_from_argv(display_name, args).as_deref(),
     );
 
-    // ── 1. Process isolation ──────────────────────────────────────────────────
-    // Process isolation is the caller's step; see [`run_server_process`].
-
-    // ── 2. Tracing subscriber + RedactingLayer ───────────────────────────────
-    // MUST be installed before rmcp transport startup so that rmcp's internal
-    // tracing::debug! calls (e.g. async_rw.rs raw-line logging) are routed
-    // through the redaction pipeline.
+    // Installed before the transport starts: rmcp logs raw protocol lines at
+    // debug level, and they must pass the redaction.
     let init_result = observability::init_subscriber(None);
     if let Err(err) = &init_result {
-        #[allow(clippy::print_stderr, reason = "pre-subscriber fatal startup path")]
+        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
         {
             eprintln!("stellar-agent-mcp: subscriber init failed ({err}); continuing without logs");
         }
     }
 
-    // ── 4. Load the selected profile ─────────────────────────────────────────
-    // The profile is selected by `--profile <name>`, then
-    // `STELLAR_AGENT_PROFILE`, then the name `default`. A named profile is
-    // loaded with no fallback (see `transport::load_selected_profile`); only
-    // the unnamed case falls back to a synthesised testnet default when no
-    // profile file exists yet (the first-run case, before
-    // `stellar-agent profile init`).
-    // The fallback profile is a synthesised testnet default with placeholder
-    // keyring coordinates, including an audit chain-root coordinate that was
-    // never minted. Any commit/submit tool that signs or moves value (e.g.
-    // `stellar_create_account_commit`) refuses `audit.chain_key_unavailable`
-    // from its audit pre-flight before ever probing the signer keyring — the
-    // MCP server's fallback profile is not origin-aware the way the CLI's
-    // zero-config `pay`/`claim`/`accounts create` synthesis is, so this
-    // refusal is unconditional here. The user must run
-    // `stellar-agent profile init` to create a real profile, then
-    // `stellar-agent profile rotate-audit-key` and
-    // `stellar-agent profile enroll-signer` to register the audit key and a
-    // signing key.  Note that `profile init` writes `engine = "v1"` by
-    // default, and a v1 profile
-    // makes THIS server refuse to start until the V1 ceremony completes
-    // (owner key, attestation key, audit key, signed policy); an operator who
-    // wants the server up immediately initialises with `--engine noop`.  This
-    // is the intended behaviour: the fallback profile enables
-    // `stellar_balances` and `stellar_create_account` (simulate step, which
-    // does NOT touch the signer keyring) without requiring a prior setup step.
+    // Only a start without a profile name falls back to the synthesized testnet
+    // profile, so that a first run can read balances. The fallback creates no
+    // keyring entry, so a tool that needs the nonce or audit key refuses.
     let (profile, origin) = match transport::load_selected_profile(&resolved_profile) {
         Ok(loaded) => loaded,
-        Err(loader::ProfileLoadError::MainnetRequiresExplicitProfile { named_by, .. }) => {
-            let err = loader::ProfileLoadError::MainnetRequiresExplicitProfile {
-                name: "<name>".to_owned(),
+        Err(loader::ProfileLoadError::ProtectedRequiresExplicitProfile { named_by, .. }) => {
+            let err = loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
+                name: "NAME".to_owned(),
                 named_by,
             };
             tracing::error!(
                 profile_source = resolved_profile.source.as_str(),
                 code = err.to_validation_error().code(),
-                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile <name>`"
+                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile NAME`"
             );
             std::process::exit(1);
         }
         Err(loader::ProfileLoadError::NotFound) => {
-            // The name may be a value typed into the wrong place, so neither it
-            // nor the path that ends in it is logged.
+            // The name can be a value typed into the wrong place, so neither it
+            // nor a path that holds it is logged.
             let origin = match resolved_profile.source {
                 ProfileNameSource::Flag => "the --profile flag",
                 ProfileNameSource::Env | ProfileNameSource::Default => PROFILE_ENV_VAR,
@@ -744,7 +635,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
                     .code(),
                 profile_source = resolved_profile.source.as_str(),
                 "stellar-agent-mcp: the profile named by {origin} has no profile file; create \
-                 it with `stellar-agent profile init --profile <name>`. A named profile is \
+                 it with `stellar-agent profile init --profile NAME`. A named profile is \
                  never replaced by the synthesised first-run testnet profile: that would serve \
                  testnet under the requested name and downgrade its policy engine"
             );
@@ -761,9 +652,6 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         }
     };
 
-    // ── 4b. Per-profile MCP kill-switch ──────────────────────────────────────
-    // A profile with `mcp_disabled = true` is an operator kill-switch: refuse to
-    // start so the MCP surface cannot be used for that profile.
     if let Some(code) = transport::mcp_disabled_refusal(&profile) {
         tracing::error!(
             code,
@@ -773,23 +661,12 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         std::process::exit(1);
     }
 
-    // ── 4c. Reconcile the selected name with the profile's own name ──────────
-    // Runs BEFORE the server is built. The server derives the name it uses for
-    // per-profile state from the profile's contents; if that disagrees with the
-    // name the profile was loaded under, every per-profile path — signed
-    // policy, approval store, window state — belongs to a different profile.
-    // Building first would report the other profile's missing owner key instead,
-    // a misleading second message for a single cause.
-    //
-    // The key-scope check follows: the profile's keyring coordinates must
-    // belong to it alone on this host. A mainnet conflict refuses to start; a
-    // testnet conflict, and every finding after the refusing one, is logged at
-    // `warn` on target `profile.key_scope`.
+    // Before the build: a profile that names another one would use that
+    // profile's policy, approvals and window state, and the build would report
+    // the other profile's missing owner key.
     if let Some(mismatch) =
         transport::profile_name_mismatch_refusal(&profile, &resolved_profile.name)
     {
-        // Rendered under this surface's own state layout: every per-profile
-        // store here keys on the derived name, which is not the CLI's layout.
         tracing::error!(
             code = "profile.name_mismatch",
             "stellar-agent-mcp: refusing to start: {}",
@@ -803,6 +680,9 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         chain_id = %profile.chain_id,
         "stellar-agent-mcp: profile loaded"
     );
+    // The profile's keyring coordinates must belong to it alone on this host.
+    // Only a protected profile is refused here; any other gets a warning.
+    // Unreadable siblings are skipped with a warning.
     if let Err(conflict) =
         stellar_agent_core::profile::key_scope::enforce_key_scope(&profile, &resolved_profile.name)
     {
@@ -814,38 +694,25 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         std::process::exit(1);
     }
 
-    // ── 4d. Initialise platform keyring store ─────────────────────────────────
-    // Registers the OS keyring backend as the process default so signing tools
-    // can resolve it later. It must run before any keyring access.
-    //
-    // A missing backend (for example a headless host with no D-Bus secret
-    // service) is not fatal: the server still starts and serves its read-only
-    // and simulate surface. The default-profile fallback uses the Noop policy
-    // engine, which accepts the absence of a registered store. When a store
-    // exists, owner and policy-pin reads still propagate its errors. Signing tools fail closed with a
-    // keyring error at call time, and a profile that selects the v1 policy
-    // engine fails to start because building it requires the owner key from the
-    // keyring. No key material is exposed and no gate is bypassed by degrading
-    // here, so a read-only deployment does not require a keyring backend.
+    // Before the first keyring access. A host without a keyring backend still
+    // starts a profile without policy rules and serves the tools that need no
+    // stored key; the tools that sign or mint a nonce refuse. With a registered
+    // backend, an owner key that cannot be read refuses the start.
     stellar_agent_core::test_trace::record("startup:configuration-admitted");
     let keyring_result = init_platform_keyring_store();
     if let Err(err) = keyring_result {
         tracing::warn!(
             error = %err,
-            "stellar-agent-mcp: platform keyring store unavailable; read-only and \
-             simulate tools remain available, but signing tools will be refused \
-             until a keyring backend is configured"
+            "stellar-agent-mcp: platform keyring store unavailable; tools that need no \
+             stored key remain available. Signing tools and the previews that return a \
+             commit nonce are refused, and a profile with the v1 policy engine does not \
+             start, until a keyring backend is configured"
         );
     }
 
-    // ── 5. Build the server ──────────────────────────────────────────────────
-    // Constructed separately from serving so the typed BuildRegistryError can
-    // be matched: the V1 startup ceremony fails at three successive walls, and
-    // naming only the first one sends the operator into a non-actionable exit
-    // one step later.
-    // The origin fixes the audit binding check for the server's lifetime: a
-    // profile read from a file records an absent binding, and the synthesized
-    // fallback only compares.
+    let protected = profile.protection_requirements().is_protected();
+    // The profile's origin fixes the audit binding check for the server's
+    // lifetime, so the synthesized profile never records a binding.
     let server = match transport::build_selected_server(
         profile,
         resolved_profile.source,
@@ -853,7 +720,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     ) {
         Ok(server) => server,
         Err(err) => {
-            report_build_failure(&err, &resolved_profile.name);
+            report_build_failure(&err, &resolved_profile.name, protected);
             std::process::exit(1);
         }
     };
@@ -863,21 +730,15 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         stellar_agent_core::test_trace::record(&format!("tool:{}", registration.name));
     }
 
-    // ── 6. Start MCP server ───────────────────────────────────────────────────
     let result = transport::serve_until(server, shutdown_signal()).await;
 
-    // ── 7. Drain the audit outboxes this process cached ───────────────────────
-    // The transport returns on client EOF and on the first shutdown event:
-    // SIGINT or SIGTERM on Unix, Ctrl-C, Ctrl-Break, or console close on
-    // Windows. Either way a `profile halt` or `profile resume` row queued while
-    // this server held the writer must reach the log now. A halted profile may
-    // see no further keyed command for a long time. The drain waits at most two
-    // seconds for each cached writer's mutex; a writer still held then keeps
-    // its queued rows. The bound covers the mutex wait only, not the drain's
-    // filesystem or keyring work. A failed check is logged by the registry; a
-    // refused drain leaves the outbox unchanged, so delivery stays at least
-    // once. The exit code is unaffected. The drain runs on a blocking thread,
-    // so the shutdown supervisor still exits with code 3 on a second event.
+    // Rows that `profile halt` or `profile resume` queued while this server
+    // held the writer must reach the log now: a halted profile can see no
+    // other keyed command for a long time. A writer that stays busy keeps its
+    // rows, and a failed drain leaves the exit code unchanged. The wait for a
+    // busy writer is bounded to two seconds per writer, but the drain's file and
+    // keyring work is not bounded. It runs on a blocking thread so that a second
+    // shutdown event still ends it.
     let drained = match tokio::task::spawn_blocking(
         stellar_agent_core::audit_log::AuditWriterRegistry::drain_cached_outboxes,
     )
@@ -903,64 +764,53 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         std::process::exit(1);
     }
 
-    // The stdio transport reads through `tokio::io::stdin()`, whose blocking
-    // read cannot be cancelled. With the client still holding the pipe open,
-    // dropping the runtime waits for that read to return, so a normal return
-    // would hang after a signal-triggered shutdown. The outboxes are drained
-    // above and the subscriber writes synchronously to stderr, so exit here.
+    // Dropping the runtime would wait for the blocking read of `stdin`, which
+    // cannot be canceled while the client holds the pipe open.
     std::process::exit(0);
 }
 
-/// Logs a server-construction failure, naming the command that fixes it for the
-/// refusals an operator can act on.
-///
-/// The V1 engine is what `stellar-agent profile init` writes by default, and
-/// bringing it up is a ceremony: the owner key must be enrolled, then the policy
-/// file signed, before the server will start. The owner-key step gets its
-/// command here. The loader refuses a policy file without a `[signature]` table
-/// with a message that names `stellar-agent profile sign-policy` with the profile.
-/// A policy file that fails any other check gets no hint.
-/// Variants that carry their own refusal text, such as a policy-window store
-/// that fails its integrity check, are logged as they are.
-fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, profile_name: &str) {
-    match build_failure_next_step(err, profile_name) {
+/// Logs a failed server construction, with recovery guidance when there is any.
+fn report_build_failure(
+    err: &stellar_agent_core::policy::BuildRegistryError,
+    profile_name: &str,
+    protected: bool,
+) {
+    match build_failure_next_step(err, profile_name, protected) {
         Some(next_step) => tracing::error!(
-            error = %err,
             profile = %profile_name,
             "stellar-agent-mcp: cannot start the server for profile '{profile_name}': {err}; \
              {next_step}"
         ),
         None => tracing::error!(
-            error = %err,
             profile = %profile_name,
             "stellar-agent-mcp: cannot start the server for profile '{profile_name}': {err}"
         ),
     }
 }
 
-/// Returns the command that clears a server-construction failure, or `None`
-/// for a failure whose own message is the guidance.
+/// Returns the step that clears a failed server construction, or `None` when
+/// the error text is the guidance.
 ///
-/// A V1 policy file that is read but fails a body check, such as an unknown
-/// key, gets no hint: re-signing does not clear it, and the error names the key's
-/// location and the accepted keys.
+/// A policy file with a wrong body gets no hint, because signing it again does
+/// not clear the error. A file that does not match its owner signature gets
+/// none, because the error names the step itself.
 fn build_failure_next_step(
     err: &stellar_agent_core::policy::BuildRegistryError,
     profile_name: &str,
+    protected: bool,
 ) -> Option<String> {
     use stellar_agent_core::policy::BuildRegistryError as E;
     use stellar_agent_core::policy::PolicyError;
     match err {
         E::OwnerKeyAbsent { .. } => Some(format!(
-            "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-             --profile {profile_name}`, then sign the policy file with \
-             `stellar-agent profile sign-policy --profile {profile_name}`. A profile \
-             that does not need V1 governance can be re-created with \
-             `stellar-agent profile init --profile <name> --engine noop`"
+            "enrol the policy owner key with `{}`, then sign the policy file with `{}`; to run \
+             without rules, create a profile under another name with \
+             `stellar-agent profile init --profile NEW_NAME --engine noop`",
+            enroll_owner_key_command(profile_name),
+            first_signature_command(profile_name, protected)
         )),
-        // Fires when the keyring store itself was never initialised, which is
-        // the headless-host case: startup only warns about a missing backend,
-        // so a v1 profile reaches here rather than at the keyring step.
+        // The start only warns about a missing keyring backend, so a profile
+        // with policy rules fails here.
         E::OwnerKeyringEntryUnreadable { .. } => Some(
             "no usable keyring backend is configured for this process; set \
              STELLAR_AGENT_KEYRING_BACKEND=headless-dpapi (Windows) or \
@@ -969,25 +819,21 @@ fn build_failure_next_step(
                 .to_owned(),
         ),
         E::OwnerKeyOlderForm { profile } => Some(format!(
-            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {profile} --force`"
+            "re-enrol the owner public key with `{} --force`",
+            enroll_owner_key_command(profile)
         )),
         E::OwnerKeyDecodeFailed { .. } => Some(format!(
             "the stored owner key is not a usable ed25519 public key; re-enrol it with \
-             `stellar-agent profile enroll-owner-key --profile {profile_name} --force`"
+             `{} --force`",
+            enroll_owner_key_command(profile_name)
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::PolicyFileLoadFailed { .. },
             ..
         } => Some(format!(
-            "the V1 policy file could not be read; create it if it is missing, then sign it with \
-             `stellar-agent profile sign-policy --profile {profile_name}`"
-        )),
-        E::PolicyFileLoadFailed {
-            source: PolicyError::OwnerSignatureInvalid { .. },
-            ..
-        } => Some(format!(
-            "review the V1 policy file and re-sign it with `stellar-agent profile \
-             sign-policy --profile {profile_name}`"
+            "the policy file could not be read; create it if it is missing, then sign it with \
+             `{}`",
+            first_signature_command(profile_name, protected)
         )),
         _ => None,
     }
@@ -1006,51 +852,153 @@ mod tests {
         }
     }
 
-    /// An owner-signature failure, with or without rule indexes, points at
-    /// review and re-signing.
+    /// The refusal of a policy file that does not exist.
+    fn unreadable_policy_file() -> PolicyError {
+        PolicyError::PolicyFileLoadFailed {
+            detail: "alice.toml: No such file or directory".to_owned(),
+        }
+    }
+
+    /// A process that stays dumpable is refused with the `errno`, before the
+    /// second flag is asked for. A missing no-new-privileges flag is not a
+    /// refusal.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn owner_signature_failure_hint_asks_to_review_and_re_sign() {
-        for rules_with_signed_optional_keys in [vec![], vec![0, 2]] {
-            let err = policy_load_failure(PolicyError::OwnerSignatureInvalid {
-                profile: "alice".to_owned(),
-                rules_with_signed_optional_keys,
-            });
+    fn only_a_failed_non_dumpable_flag_refuses() {
+        use super::{ProcessFlag, harden_with};
+
+        assert_eq!(
+            harden_with(|flag| match flag {
+                ProcessFlag::NonDumpable => Err(1),
+                ProcessFlag::NoNewPrivileges => unreachable!("the refusal comes first"),
+            }),
+            Err(1)
+        );
+        assert_eq!(
+            harden_with(|flag| match flag {
+                ProcessFlag::NonDumpable => Ok(()),
+                ProcessFlag::NoNewPrivileges => Err(2),
+            }),
+            Ok(())
+        );
+    }
+
+    /// A missing owner key points at the enrollment and the signature. The way
+    /// to run without rules names another profile, because `profile init`
+    /// refuses an existing one.
+    #[test]
+    fn missing_owner_key_hint_names_another_profile_to_run_without_rules() {
+        let err = BuildRegistryError::OwnerKeyAbsent {
+            profile: "alice".to_owned(),
+            detail: "no entry".to_owned(),
+        };
+        for (protected, command) in [(false, "sign-policy"), (true, "enable-protections")] {
             assert_eq!(
-                build_failure_next_step(&err, "alice").as_deref(),
-                Some(
-                    "review the V1 policy file and re-sign it with `stellar-agent profile \
-                     sign-policy --profile alice`"
-                )
+                build_failure_next_step(&err, "alice", protected),
+                Some(format!(
+                    "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
+                 --profile alice --secret-env OWNER_KEY`, then sign the policy file with \
+                 `stellar-agent profile {command} --profile alice --secret-env OWNER_KEY`; to run without rules, create a profile under \
+                 another name with `stellar-agent profile init --profile NEW_NAME --engine \
+                 noop`"
+                ))
             );
         }
     }
 
     /// A policy file that fails a body check, such as an unknown key, gets no
-    /// signing hint: re-signing does not clear it.
+    /// hint, because re-signing does not clear it. One that does not match its
+    /// owner signature gets none, because its error names the step.
     #[test]
-    fn policy_parse_failure_gets_no_signing_hint() {
-        let err = policy_load_failure(PolicyError::PolicyFileParseFailed {
-            detail: "rule[0]: unknown key; a rule accepts match, criteria, decision, reason, \
-                     ttl_secs, allow_opaque_signing"
-                .to_owned(),
-        });
-        assert_eq!(build_failure_next_step(&err, "alice"), None);
+    fn policy_parse_and_signature_failures_get_no_hint() {
+        for source in [
+            PolicyError::PolicyFileParseFailed {
+                detail: "rule[0]: unknown key; a rule accepts match, criteria, decision, reason, \
+                         ttl_secs, allow_opaque_signing"
+                    .to_owned(),
+            },
+            PolicyError::OwnerSignatureInvalid {
+                profile: "alice".to_owned(),
+            },
+        ] {
+            let err = policy_load_failure(source);
+            assert_eq!(build_failure_next_step(&err, "alice", false), None, "{err}");
+        }
     }
 
     /// A policy file that cannot be read points at creating it if missing,
     /// then signing it.
     #[test]
-    fn unreadable_policy_file_hint_asks_to_create_and_sign_it() {
-        let err = policy_load_failure(PolicyError::PolicyFileLoadFailed {
-            detail: "alice.toml: No such file or directory".to_owned(),
-        });
-        assert_eq!(
-            build_failure_next_step(&err, "alice").as_deref(),
-            Some(
-                "the V1 policy file could not be read; create it if it is missing, \
-                 then sign it with `stellar-agent profile sign-policy --profile alice`"
-            )
-        );
+    #[serial_test::serial]
+    fn unreadable_policy_file_hint_asks_to_create_and_sign_it() -> std::io::Result<()> {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new()?;
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let err = policy_load_failure(unreadable_policy_file());
+        let profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "alice",
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        let protected = profile.protection_requirements().is_protected();
+        for (flag, command) in [(false, "sign-policy"), (protected, "enable-protections")] {
+            let output = stellar_agent_test_support::with_captured_logs(|| {
+                super::report_build_failure(&err, "alice", flag);
+            });
+            let expected = format!(
+                "the policy file could not be read; create it if it is missing, \
+                 then sign it with `stellar-agent profile {command} --profile alice --secret-env OWNER_KEY`"
+            );
+            assert!(output.contains(&expected), "{output}");
+        }
+        Ok(())
+    }
+
+    /// Every hint that prints a command writes the profile name as one shell
+    /// argument, and an unusable owner key is replaced with `--force`.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let profile = || NAME_TO_QUOTE.to_owned();
+        let detail = || "detail".to_owned();
+        for err in [
+            BuildRegistryError::OwnerKeyAbsent {
+                profile: profile(),
+                detail: detail(),
+            },
+            policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
+        ] {
+            assert_commands_quote_the_name(
+                &build_failure_next_step(&err, NAME_TO_QUOTE, false).unwrap(),
+            );
+        }
+        for (err, hint) in [
+            (
+                BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
+                "re-enrol the owner public key with `stellar-agent profile enroll-owner-key \
+                 --profile 'it'\"'\"'s mine' --secret-env OWNER_KEY --force`",
+            ),
+            (
+                BuildRegistryError::OwnerKeyDecodeFailed {
+                    profile: profile(),
+                    detail: detail(),
+                },
+                "the stored owner key is not a usable ed25519 public key; re-enrol it with \
+                 `stellar-agent profile enroll-owner-key --profile 'it'\"'\"'s mine' \
+                 --secret-env OWNER_KEY --force`",
+            ),
+        ] {
+            assert_eq!(
+                build_failure_next_step(&err, NAME_TO_QUOTE, false).as_deref(),
+                Some(hint)
+            );
+        }
     }
 
     /// Parses a borrowed token list the way `std::env::args().skip(1)` yields
@@ -1085,9 +1033,7 @@ mod tests {
 
     #[test]
     fn profile_flag_is_read_anywhere_in_argv() {
-        // The flag is honoured at any argv position and the last occurrence
-        // wins: a parser that inspected only one position would ignore the
-        // rest, which is the shape of a silent wrong-profile start.
+        // The flag is honored at any argv position and the last occurrence wins.
         assert_eq!(
             parse(&["--profile", "alice", "--profile=bob"]),
             Ok(serve_with(Some("bob"))),
@@ -1161,27 +1107,21 @@ mod tests {
         );
     }
 
+    /// The startup error holds the message of the policy error once, so a
+    /// command in it is printed once. It also holds the wire code when the
+    /// message starts with it, and the next step when there is one.
     #[test]
-    fn usage_text_documents_the_profile_flag_and_environment_variable() {
-        let usage = super::usage(super::INVOKED_NAME_ROUTE);
-        assert!(usage.contains("--profile <NAME>"));
-        assert!(usage.contains("STELLAR_AGENT_PROFILE"));
-        assert!(usage.contains("A mainnet profile needs `--profile <NAME>`"));
-        assert!(usage.contains("STELLAR_AGENT_PROFILE never selects a mainnet profile"));
-        assert!(
-            !usage.contains("Takes no arguments"),
-            "the help text must not claim the binary takes no arguments"
-        );
-    }
-    #[test]
-    fn new_policy_codes_are_rendered_from_typed_causes() {
-        let capture = stellar_agent_test_support::CaptureWriter::new();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(capture.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn startup_error_prints_the_policy_error_once() {
+        let startup_output = |error: PolicyError| {
+            let message = error.to_string();
+            let err = policy_load_failure(error);
+            let output = stellar_agent_test_support::with_captured_logs(|| {
+                super::report_build_failure(&err, "alice", false);
+            });
+            assert_eq!(output.matches(&message).count(), 1, "{message}: {output}");
+            (output, build_failure_next_step(&err, "alice", false))
+        };
         for error in [
             PolicyError::SequenceRollback,
             PolicyError::SequenceFork,
@@ -1189,15 +1129,22 @@ mod tests {
             PolicyError::StateLockIo {
                 kind: std::io::ErrorKind::PermissionDenied,
             },
-            PolicyError::MainnetTableOnTestnet,
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectionsUnbound,
+            PolicyError::ProtectionsTableOnStandard,
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: "scope",
                 rule: None,
             },
         ] {
             let code = error.wire_code();
-            super::report_build_failure(&policy_load_failure(error), "operator");
-            assert!(capture.captured_str().contains(code));
+            let (output, _) = startup_output(error);
+            assert!(output.contains(code), "{code}: {output}");
         }
+        startup_output(PolicyError::OwnerSignatureInvalid {
+            profile: "alice".to_owned(),
+        });
+        let (output, next_step) = startup_output(unreadable_policy_file());
+        let next_step = next_step.unwrap();
+        assert!(output.contains(&next_step), "{next_step}: {output}");
     }
 }

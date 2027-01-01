@@ -449,6 +449,25 @@ async fn security_headers_present_on_200() {
     handle.shutdown().await.expect("shutdown");
 }
 
+/// A request for another host is refused, with the security headers.
+#[tokio::test]
+async fn security_headers_present_on_421() {
+    let (handle, _store, _dir) = start_test_bridge().await;
+    let local = handle.local_addr();
+
+    let resp = client()
+        .get(format!("http://{local}/healthz"))
+        .header("Host", format!("evil.example:{}", local.port()))
+        .send()
+        .await
+        .expect("GET /healthz");
+
+    assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    stellar_agent_loopback_http::security_headers::assert_security_headers(resp.headers());
+
+    handle.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn security_headers_present_on_404() {
     let (handle, _store, _dir) = start_test_bridge().await;
@@ -623,6 +642,7 @@ async fn register_post_rejects_missing_csrf() {
         .expect("POST /register/<nonce>/credential");
 
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers()["content-type"], "application/json");
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["error"], "csrf_invalid");
 
@@ -676,6 +696,7 @@ async fn register_post_records_a_verified_registration() {
 
     let resp = post_registration(local, &nonce, &csrf, &bridge_payload(&builder)).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body, serde_json::json!({"status": "recorded"}));
 

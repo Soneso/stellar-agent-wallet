@@ -82,10 +82,16 @@ impl Exposed {
 }
 
 /// Opens `business_id` under the fixture's current profile and runs its
-/// first attempt through the library producers to `sent_outcome_unknown`:
+/// first attempt through the library producers to the requested exposed state:
 /// a minted and claimed authorization, then the classic exposure of
 /// transaction hash `[n ^ 0x80; 32]` and envelope `[n ^ 0x5a; 32]`.
-fn seed_exposed(fx: &mut Fx, business_id: &str, n: u8) -> Exposed {
+fn seed_exposed(
+    fx: &mut Fx,
+    business_id: &str,
+    n: u8,
+    state: OperationState,
+    max_time: u64,
+) -> Exposed {
     let handle = fx.open_new(&OpenRequest {
         business_id: Some(BusinessId::parse(business_id).unwrap()),
         tool: OperationTool::CliPay,
@@ -107,7 +113,7 @@ fn seed_exposed(fx: &mut Fx, business_id: &str, n: u8) -> Exposed {
             tx_hash,
             source: SELECTION_SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
-            max_time: None,
+            max_time: (max_time > 0).then_some(max_time),
         },
         fx.policy(),
         vec![],
@@ -141,20 +147,26 @@ fn seed_exposed(fx: &mut Fx, business_id: &str, n: u8) -> Exposed {
                 envelope_sha256: envelope,
                 tx_hash,
                 sequence: 100 + i64::from(n),
-                max_time: 0,
+                max_time,
                 receipt: stellar_agent_core::hex::encode(&envelope),
             },
             Some(10),
         )
         .unwrap();
-    fx.recorder()
-        .transition(
-            handle.id(),
-            Some(started.attempt_index),
-            OperationState::SentOutcomeUnknown,
-            &TransitionEvidence::default(),
-        )
-        .unwrap();
+    if state == OperationState::NotSent {
+        fx.recorder()
+            .seed_legacy_not_sent(handle.id(), started.attempt_index)
+            .unwrap();
+    } else if state != OperationState::Sending {
+        fx.recorder()
+            .transition(
+                handle.id(),
+                Some(started.attempt_index),
+                state,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+    }
     Exposed {
         operation: handle.id(),
         tx_hash,
@@ -208,11 +220,18 @@ async fn selection_primary() -> wiremock::MockServer {
         .respond_with(|request: &wiremock::Request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let result = match body["method"].as_str() {
+                Some("getNetwork") => {
+                    stellar_agent_test_support::signed_envelope::get_network_result(
+                        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                    )
+                }
                 Some("getHealth") => serde_json::json!({
                     "status": "healthy",
                     "latestLedger": 2_000,
                     "oldestLedger": 1,
                     "ledgerRetentionWindow": 1_999,
+                    "latestLedgerCloseTime": crate::clock::now_ms().unwrap() / 1_000,
+                    "oldestLedgerCloseTime": 1,
                 }),
                 Some("getLedgers") => serde_json::json!({
                     "latestLedger": 2_000,
@@ -237,6 +256,32 @@ async fn selection_primary() -> wiremock::MockServer {
         .mount(&server)
         .await;
     server
+}
+
+/// Runs recovery against the shared Testnet endpoints and keeps their request logs.
+async fn selection_recovery(
+    fx: &Fx,
+) -> (
+    crate::policy_state::RecoveryReport,
+    [wiremock::MockServer; 2],
+) {
+    let primary = selection_primary().await;
+    let oracle = selection_primary().await;
+    let client = StellarRpcClient::new(&primary.uri()).unwrap();
+    let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+    let writer = Arc::new(Mutex::new(
+        AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
+    ));
+    let report = crate::policy_state::recovery::recover_outcomes(
+        &fx.store,
+        &fx.profile,
+        crate::policy_state::recovery::EndpointPair::from_clients(&client, Some(&oracle_client)),
+        &writer,
+        None,
+    )
+    .await
+    .unwrap();
+    (report, [primary, oracle])
 }
 
 /// The `getTransaction` hashes `server` was asked about, in order, and the
@@ -287,6 +332,12 @@ fn run_state(fx: &Fx, tx_hash: &[u8; 32]) -> String {
     )
 }
 
+/// The window file's authenticated image, after its 32-byte tag.
+fn window_json(fx: &Fx) -> serde_json::Value {
+    let bytes = std::fs::read(fx.store.path()).unwrap();
+    serde_json::from_slice(&bytes[32..]).unwrap()
+}
+
 fn stage_trace() -> Vec<&'static str> {
     RECOVERY_STAGE_TRACE.with_borrow_mut(std::mem::take)
 }
@@ -297,12 +348,68 @@ fn no_writer() -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
     ))
 }
 
+/// One status lookup of `tx_hash` against `servers`: the primary, then the
+/// oracle when there is one. Without `writer` another process holds the lock.
+pub(crate) async fn selection_status(
+    fx: &Fx,
+    profile_name: &str,
+    tx_hash: &str,
+    servers: &[wiremock::MockServer],
+    settle: bool,
+    retry_recovery: bool,
+    writer: Option<&Arc<Mutex<AuditWriter>>>,
+) -> StatusOutcome {
+    let clients: Vec<_> = servers
+        .iter()
+        .map(|server| StellarRpcClient::new(&server.uri()).unwrap())
+        .collect();
+    let request = StatusRequest {
+        profile: &fx.profile,
+        profile_name,
+        tx_hash,
+        window: &fx.store,
+        client: &clients[0],
+        oracle: clients.get(1),
+        retry_recovery,
+        surface: RecoverySurface::CliStatus,
+    };
+    let approval_dir = || -> Result<PathBuf, StateDirError> { Err(StateDirError) };
+    let writer = || {
+        writer.cloned().ok_or_else(|| {
+            stellar_agent_core::audit_log::audit_writer_refusal(
+                profile_name,
+                &stellar_agent_core::audit_log::WriterError::FileLocked,
+            )
+        })
+    };
+    if settle {
+        transaction_status(request, approval_dir, writer).await
+    } else {
+        transaction_status_unsettled(request, approval_dir, writer).await
+    }
+    .unwrap()
+}
+
+fn assert_writer_locked(outcome: &StatusOutcome, context: &str) {
+    assert!(
+        outcome
+            .recovery
+            .refusal
+            .as_ref()
+            .and_then(|refusal| refusal.message.as_deref())
+            .is_some_and(|message| {
+                message.contains(stellar_agent_core::audit_log::AUDIT_WRITER_LOCKED)
+            }),
+        "{context}: expected a held writer refusal: {outcome:?}"
+    );
+}
+
 /// A dispatch pass whose stored business-id read fails runs the legacy
 /// stage alone: its trace has no recovery stage, it is no recovery result,
 /// and it fails no dispatch. The control, with no business id on the same
 /// mainnet profile and a readable window, reaches the recovery stage.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn unreadable_stored_id_read_selects_the_legacy_stage() {
     let (_home, _root) = selection_home();
@@ -354,7 +461,7 @@ async fn unreadable_stored_id_read_selects_the_legacy_stage() {
 /// replays as the legacy stage alone, while an unstored or unparsable id
 /// runs the recovery stage.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_stored_business_id_replays_the_legacy_stage() {
     let (_home, _root) = selection_home();
@@ -397,79 +504,129 @@ async fn a_stored_business_id_replays_the_legacy_stage() {
     }
 }
 
-/// A mainnet hash that only authenticated window material records, here an
+/// A protected hash that only authenticated window material records, here an
 /// authorization minted outside any operation, with no receipt, no hold and
 /// no attempt, is wallet-owned: the unsettled lookup answers `UNKNOWN` with
-/// no primary request. A hash nothing records keeps the primary lookup.
+/// no primary request, including Testnet after protection is disabled.
+/// Settling status recovers the Testnet hash only while the profile is protected.
+/// A hash nothing records keeps the primary lookup.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn a_mainnet_hash_the_window_alone_owns_sends_no_primary_request() {
+async fn a_window_owned_hash_uses_checked_recovery_only() {
     let (_home, _root) = selection_home();
-    let fx = Fx::new();
-    let binding = DomainBinding::Transaction {
-        unsigned_envelope_sha256: [0x44; 32],
-        tx_hash: [0x45; 32],
-        source: SELECTION_SOURCE.to_owned(),
-        sequence: 145,
-        max_time: None,
-    };
-    let request = fx.mint_request(binding, fx.policy(), vec![]);
-    fx.store.mint_authorization(&fx.profile, &request).unwrap();
-    // A receipt alone records a hash as well.
-    let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open("owned").unwrap();
-    receipts
-        .try_begin(&"47".repeat(32), &"48".repeat(32), SELECTION_SOURCE, 7, 0, 1_000)
-        .unwrap();
-    receipts.mark_submitted(&"47".repeat(32)).unwrap();
-    for (target, owned) in [
-        ("45".repeat(32), true),
-        ("48".repeat(32), true),
-        ("46".repeat(32), false),
-    ] {
-        let server = selection_primary().await;
-        let client = StellarRpcClient::new(&server.uri()).unwrap();
-        let outcome = transaction_status_unsettled(
-            StatusRequest {
-                profile: &fx.profile,
-                profile_name: "owned",
-                tx_hash: &target,
-                window: &fx.store,
-                client: &client,
-                oracle: None,
-                retry_recovery: false,
-            },
-            || -> Result<PathBuf, StateDirError> { Err(StateDirError) },
-            no_writer,
-        )
-        .await
-        .unwrap();
-        let (hashes, _) = lookups(&server).await;
-        if owned {
-            assert_eq!(outcome.chain_status, "UNKNOWN", "{outcome:?}");
-            assert!(hashes.is_empty(), "{hashes:?}");
+    for testnet in [false, true] {
+        let mut fx = if testnet {
+            testnet_fx("owned", true)
         } else {
-            assert_eq!(hashes, std::slice::from_ref(&target), "{outcome:?}");
+            Fx::new()
+        };
+        let binding = DomainBinding::Transaction {
+            unsigned_envelope_sha256: [0x44; 32],
+            tx_hash: [0x45; 32],
+            source: SELECTION_SOURCE.to_owned(),
+            sequence: 145,
+            max_time: None,
+        };
+        let request = fx.mint_request(binding, fx.policy(), vec![]);
+        let minted = fx.store.mint_authorization(&fx.profile, &request).unwrap();
+        if testnet {
+            fx.claim(&request, &minted);
+            switch(&mut fx, "owned", false);
+        }
+        // A receipt alone records a hash as well.
+        let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open("owned").unwrap();
+        receipts
+            .try_begin(
+                &"47".repeat(32),
+                &"48".repeat(32),
+                SELECTION_SOURCE,
+                7,
+                0,
+                1_000,
+            )
+            .unwrap();
+        receipts.mark_submitted(&"47".repeat(32)).unwrap();
+        for (target, owned) in [
+            ("45".repeat(32), true),
+            ("48".repeat(32), true),
+            ("46".repeat(32), false),
+        ] {
+            let servers = [selection_primary().await];
+            let outcome =
+                selection_status(&fx, "owned", &target, &servers, false, false, None).await;
+            let (hashes, _) = lookups(&servers[0]).await;
+            if owned {
+                assert_writer_locked(&outcome, &target);
+                assert_eq!(outcome.chain_status, "UNKNOWN", "{outcome:?}");
+                assert!(hashes.is_empty(), "{hashes:?}");
+            } else {
+                assert_eq!(hashes, std::slice::from_ref(&target), "{outcome:?}");
+            }
+        }
+        if testnet {
+            fx.clock.set(SELECTION_T0 + 400_000);
+            let writer = Arc::new(Mutex::new(
+                AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            for profile_protected in [false, true] {
+                switch(&mut fx, "owned", profile_protected);
+                let servers = [selection_primary().await, selection_primary().await];
+                let target = "45".repeat(32);
+                let outcome =
+                    selection_status(&fx, "owned", &target, &servers, true, false, Some(&writer))
+                        .await;
+                if profile_protected {
+                    for server in &servers {
+                        assert_eq!(lookups(server).await.0, vec![target.clone()], "{outcome:?}");
+                    }
+                    assert!(outcome.recovery.subject.is_some(), "{outcome:?}");
+                } else {
+                    assert_eq!(outcome.chain_status, "UNKNOWN", "{outcome:?}");
+                    for server in &servers {
+                        assert_eq!(lookups(server).await.1, 0, "{outcome:?}");
+                    }
+                }
+            }
         }
     }
 }
 
 /// On testnet every dispatch pass keeps each target's retained
 /// requirements: in a window holding a protected-origin and a
-/// standard-origin operation under a profile switched to standard, the full,
-/// legacy and dispatch passes ask the primary only about the standard
-/// target's hold, keep the protected one, return the legacy stage's result
-/// with no recovery stage, and change no recovery run. A stored business id
-/// replays as the legacy stage; each pass makes one shared selection.
+/// standard-origin operation, the full, legacy and dispatch passes ask the
+/// primary only about the standard target's hold and keep the protected one.
+/// Recovery runs only while the profile is protected and requires its writer
+/// and checked pair. A stored business id replays as the legacy stage;
+/// each full or dispatch pass makes one shared selection.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn scheduling_keeps_each_targets_retained_requirements() {
     let (_home, _root) = selection_home();
-    let mut fx = testnet_fx("sched-mixed", true);
-    let protected = seed_exposed(&mut fx, "sched-protected", 1);
+    let mut fx = testnet_fx("sched-mixed", false);
+    let older: Vec<_> = (3..8)
+        .map(|n| {
+            seed_exposed(
+                &mut fx,
+                &format!("ordinary-sending-{n}"),
+                n,
+                OperationState::Sending,
+                0,
+            )
+        })
+        .collect();
+    fx.clock.set(SELECTION_T0 + 10);
+    switch(&mut fx, "sched-mixed", true);
+    let protected = seed_exposed(&mut fx, "sched-protected", 1, OperationState::Sending, 0);
     switch(&mut fx, "sched-mixed", false);
-    let standard = seed_exposed(&mut fx, "sched-standard", 2);
+    let standard = seed_exposed(
+        &mut fx,
+        "sched-standard",
+        2,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
     seed_hold(
         &fx,
         &protected.tx_hash,
@@ -492,84 +649,259 @@ async fn scheduling_keeps_each_targets_retained_requirements() {
     };
     let runs_before = runs(&fx);
 
-    for mode in ["full", "legacy", "dispatch-new", "dispatch-replay"] {
-        let server = selection_primary().await;
-        let client = StellarRpcClient::new(&server.uri()).unwrap();
-        let selections = crate::submission_flow::settlement_selections_for_test();
-        stage_trace();
-        let pass = match mode {
-            "full" => {
-                reconcile_pass(
-                    &fx.profile,
-                    &fx.store,
-                    &client,
-                    None,
-                    None,
-                    SELECTION_T0,
-                    no_writer,
-                )
-                .await
-            }
-            "legacy" => {
-                reconcile_legacy_pass(
-                    &fx.profile,
-                    &fx.store,
-                    &client,
-                    None,
-                    None,
-                    SELECTION_T0,
-                    no_writer,
-                )
-                .await
-            }
-            _ => {
-                reconcile_dispatch(
-                    &fx.profile,
-                    &fx.store,
-                    &client,
-                    None,
-                    None,
-                    SELECTION_T0,
-                    Some(if mode == "dispatch-new" {
-                        "sched-new"
-                    } else {
-                        "sched-protected"
-                    }),
-                    no_writer,
-                )
-                .await
-            }
-        };
-        let ReconcilePass::Completed(report) = &pass else {
-            panic!("{mode}: a testnet pass is the legacy stage's: {pass:?}");
-        };
-        assert!(!stage_trace().contains(&"recovery"), "{mode}");
-        // A pass that requests the recovery stage asks the shared selection
-        // once; the legacy pass requests none, so it has nothing to select.
-        assert_eq!(
-            crate::submission_flow::settlement_selections_for_test(),
-            selections + usize::from(mode != "legacy"),
-            "{mode}"
-        );
-        let (asked, _) = lookups(&server).await;
-        assert_eq!(asked, vec![standard.hash_hex()], "{mode}: {report:?}");
-        assert_eq!(report.examined, 1, "{mode}: {report:?}");
-        assert!(
-            pending_ids(&fx).contains(&protected.envelope),
-            "{mode}: the protected hold stays"
-        );
-        assert_eq!(runs(&fx), runs_before, "{mode}: no recovery run changes");
+    for profile_protected in [false, true] {
+        switch(&mut fx, "sched-mixed", profile_protected);
+        for mode in ["full", "legacy", "dispatch-new", "dispatch-replay"] {
+            let server = selection_primary().await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let selections = crate::submission_flow::settlement_selections_for_test();
+            stage_trace();
+            let pass = match mode {
+                "full" => {
+                    reconcile_pass(
+                        &fx.profile,
+                        &fx.store,
+                        &client,
+                        None,
+                        None,
+                        SELECTION_T0,
+                        no_writer,
+                    )
+                    .await
+                }
+                "legacy" => {
+                    reconcile_legacy_pass(
+                        &fx.profile,
+                        &fx.store,
+                        &client,
+                        None,
+                        None,
+                        SELECTION_T0,
+                        no_writer,
+                    )
+                    .await
+                }
+                _ => {
+                    reconcile_dispatch(
+                        &fx.profile,
+                        &fx.store,
+                        &client,
+                        None,
+                        None,
+                        SELECTION_T0,
+                        Some(if mode == "dispatch-new" {
+                            "sched-new"
+                        } else {
+                            "sched-protected"
+                        }),
+                        no_writer,
+                    )
+                    .await
+                }
+            };
+            let recover = profile_protected && matches!(mode, "full" | "dispatch-new");
+            let report = match &pass {
+                ReconcilePass::RecoveryFailed { legacy, .. } if recover => legacy,
+                ReconcilePass::Completed(report) if !recover => report,
+                _ => panic!("{mode}: {pass:?}"),
+            };
+            assert_eq!(stage_trace().contains(&"recovery"), recover, "{mode}");
+            // A pass that requests the recovery stage asks the shared selection
+            // once; the legacy pass requests none, so it has nothing to select.
+            assert_eq!(
+                crate::submission_flow::settlement_selections_for_test(),
+                selections + usize::from(mode != "legacy"),
+                "{mode}"
+            );
+            let (asked, _) = lookups(&server).await;
+            assert_eq!(asked, vec![standard.hash_hex()], "{mode}: {report:?}");
+            assert_eq!(report.examined, 1, "{mode}: {report:?}");
+            assert!(
+                pending_ids(&fx).contains(&protected.envelope),
+                "{mode}: the protected hold stays"
+            );
+            assert_eq!(runs(&fx), runs_before, "{mode}: no recovery run changes");
+        }
     }
+    fx.clock.set(SELECTION_T0 + 400_000);
+    let standard_before = run_state(&fx, &standard.tx_hash);
+    let (report, [primary, oracle]) = selection_recovery(&fx).await;
+    assert_eq!(
+        lookups(&primary).await.0,
+        vec![protected.hash_hex()],
+        "{report:?}"
+    );
+    assert_eq!(
+        lookups(&oracle).await.0,
+        vec![protected.hash_hex()],
+        "{report:?}"
+    );
+    assert_eq!(run_state(&fx, &standard.tx_hash), standard_before);
+    for ordinary in older {
+        assert_eq!(
+            crate::policy_state::OperationStatus::new(&fx.store, &fx.profile)
+                .projection(&ordinary.operation)
+                .unwrap()
+                .unwrap()
+                .state,
+            OperationState::Sending,
+            "paired recovery never promotes an ordinary attempt"
+        );
+    }
+}
+
+/// Under a protected profile, paired recovery releases only the retained
+/// protected terminal obligation of a mixed Testnet window. Both attempts
+/// were closed as not sent by a version that allowed this after exposure.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn recovery_releases_only_protected_testnet_obligations() {
+    let (_home, _root) = selection_home();
+    let mut fx = testnet_fx("release-mixed", false);
+    let ordinary = seed_exposed(
+        &mut fx,
+        "release-ordinary",
+        1,
+        OperationState::NotSent,
+        open_bound(),
+    );
+    switch(&mut fx, "release-mixed", true);
+    let protected = seed_exposed(
+        &mut fx,
+        "release-protected",
+        2,
+        OperationState::NotSent,
+        open_bound(),
+    );
+    switch(&mut fx, "release-mixed", false);
+    let status = crate::policy_state::OperationStatus::new(&fx.store, &fx.profile);
+    assert_eq!(status.release_candidates(None).unwrap().len(), 1);
+    assert_eq!(
+        status
+            .release_candidates(Some(&protected.tx_hash))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        status
+            .release_candidates(Some(&ordinary.tx_hash))
+            .unwrap()
+            .is_empty()
+    );
+    fx.clock.set((open_bound() + 1) * 1_000);
+    switch(&mut fx, "release-mixed", true);
+    let (report, [primary, oracle]) = selection_recovery(&fx).await;
+    let status = crate::policy_state::OperationStatus::new(&fx.store, &fx.profile);
+    assert!(
+        status.release_candidates(None).unwrap().is_empty(),
+        "{report:?}"
+    );
+    let wire = window_json(&fx);
+    for (operation, released) in [(ordinary.operation, false), (protected.operation, true)] {
+        let id = serde_json::to_value(operation).unwrap();
+        let authorization = wire["authorizations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["operation"]["operation_id"] == id)
+            .unwrap();
+        assert_eq!(
+            !authorization["native_release"].is_null(),
+            released,
+            "{authorization}"
+        );
+    }
+    for server in [&primary, &oracle] {
+        let (hashes, requests) = lookups(server).await;
+        assert!(hashes.is_empty(), "{report:?}");
+        assert_eq!(requests, 2, "one identity and health read: {report:?}");
+    }
+}
+
+/// A recovery subject stored under protection keeps its own unlinked hold
+/// ambiguous after a switch to standard: neither status lookup nor the
+/// dispatch pass asks the primary about it. A hold of another transaction
+/// taken after the switch stays ordinary.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_stored_recovery_subject_keeps_its_own_hold_ambiguous() {
+    let (_home, _root) = selection_home();
+    let name = "subject-evidence";
+    let mut fx = testnet_fx(name, true);
+    let (protected, protected_envelope) = ([0x51; 32], "c5".repeat(32));
+    let protected_hex = stellar_agent_core::hex::encode(&protected);
+    seed_hold(&fx, &protected, &protected_envelope, 400_000, 0);
+    let writer = Arc::new(Mutex::new(
+        AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
+    ));
+    let servers = [selection_primary().await, selection_primary().await];
+    let outcome = selection_status(
+        &fx,
+        name,
+        &protected_hex,
+        &servers,
+        true,
+        false,
+        Some(&writer),
+    )
+    .await;
+    let wire = window_json(&fx);
+    let [subject] = wire["detached_recovery"].as_array().unwrap().as_slice() else {
+        panic!("one stored subject: {outcome:?}");
+    };
+    assert_eq!(subject["tx_hash"], protected_hex, "{outcome:?}");
+
+    switch(&mut fx, name, false);
+    let ordinary = [0x52; 32];
+    seed_hold(&fx, &ordinary, &"c6".repeat(32), 400_000, 0);
+    for settle in [true, false] {
+        let servers = [selection_primary().await];
+        let outcome = selection_status(
+            &fx,
+            name,
+            &protected_hex,
+            &servers,
+            settle,
+            false,
+            Some(&writer),
+        )
+        .await;
+        assert_eq!(
+            outcome.chain_status, "UNKNOWN",
+            "settle={settle}: {outcome:?}"
+        );
+        assert_eq!(
+            lookups(&servers[0]).await.1,
+            0,
+            "settle={settle}: {outcome:?}"
+        );
+    }
+    let server = selection_primary().await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let report = fx
+        .store
+        .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(
+        lookups(&server).await.0,
+        vec![stellar_agent_core::hex::encode(&ordinary)],
+        "{report:?}"
+    );
+    assert!(pending_ids(&fx).contains(&protected_envelope), "{report:?}");
 }
 
 /// The direct reconciliation entries never route a protected or ambiguous
 /// testnet hold through the primary-only pass: `reconcile_one`,
-/// `reconcile_one_within`, `reconcile_due` and a hold rebuilt from its
-/// receipt keep it pending and send no request, for each kind of evidence.
+/// `reconcile_due` and a hold rebuilt from its receipt keep it pending and
+/// send no request, for each kind of evidence.
 /// A hold linked to a standard-origin operation and an unlinked hold in a
 /// window without evidence settle as ordinary, asking the primary once.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn direct_reconciliation_retains_protected_testnet() {
     let (_home, root) = selection_home();
@@ -625,7 +957,15 @@ async fn direct_reconciliation_retains_protected_testnet() {
     {
         let name = format!("direct-{n}");
         let mut fx = testnet_fx(&name, record.unwrap_or(profile_protected));
-        let exposed = record.map(|_| seed_exposed(&mut fx, &format!("direct-op-{n}"), 10));
+        let exposed = record.map(|_| {
+            seed_exposed(
+                &mut fx,
+                &format!("direct-op-{n}"),
+                10,
+                OperationState::SentOutcomeUnknown,
+                0,
+            )
+        });
         switch(&mut fx, &name, profile_protected);
         if mint {
             let request = fx.mint_request(
@@ -665,35 +1005,16 @@ async fn direct_reconciliation_retains_protected_testnet() {
         };
         seed_hold(&fx, &hash, &envelope, 400_000, open_bound());
 
-        for entry in ["one", "within", "due"] {
+        for entry in ["one", "due"] {
             let server = selection_primary().await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let report = match entry {
                 "one" => store
-                    .reconcile_one(&fx.profile, &client, None, None, &envelope, SELECTION_T0)
-                    .await
-                    .unwrap(),
-                "within" => store
-                    .reconcile_one_within(
-                        &fx.profile,
-                        &client,
-                        None,
-                        None,
-                        &envelope,
-                        SELECTION_T0,
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-                    )
+                    .reconcile_one(&fx.profile, &client, None, &envelope, SELECTION_T0)
                     .await
                     .unwrap(),
                 _ => store
-                    .reconcile_due(
-                        &fx.profile,
-                        &client,
-                        None,
-                        None,
-                        SELECTION_T0,
-                        RECONCILE_BUDGET,
-                    )
+                    .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
                     .await
                     .unwrap(),
             };
@@ -736,7 +1057,6 @@ async fn direct_reconciliation_retains_protected_testnet() {
                 .reconcile_one(
                     &fx.profile,
                     &client,
-                    None,
                     Some(&receipts),
                     &rebuilt,
                     SELECTION_T0,
@@ -754,14 +1074,26 @@ async fn direct_reconciliation_retains_protected_testnet() {
 /// examined and asked about in one `reconcile_due` pass. A kept hold past
 /// its accounting horizon still ends by accounting expiry with no request.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn kept_holds_leave_the_budget_and_still_expire() {
-    let (_home, _root) = selection_home();
+    let (_home, root) = selection_home();
     let mut fx = testnet_fx("budget", true);
-    seed_exposed(&mut fx, "budget-protected", 1);
+    seed_exposed(
+        &mut fx,
+        "budget-protected",
+        1,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
     switch(&mut fx, "budget", false);
-    let standard = seed_exposed(&mut fx, "budget-standard", 2);
+    let standard = seed_exposed(
+        &mut fx,
+        "budget-standard",
+        2,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
     for i in 0..RECONCILE_BUDGET {
         let n = 0x60 + u8::try_from(i).unwrap();
         seed_hold(
@@ -783,14 +1115,7 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .store
-        .reconcile_due(
-            &fx.profile,
-            &client,
-            None,
-            None,
-            SELECTION_T0,
-            RECONCILE_BUDGET,
-        )
+        .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
         .await
         .unwrap();
     assert_eq!(
@@ -838,19 +1163,12 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
         let client = StellarRpcClient::new(&server.uri()).unwrap();
         let report = if entry == "due" {
             fx.store
-                .reconcile_due(
-                    &fx.profile,
-                    &client,
-                    None,
-                    None,
-                    SELECTION_T0,
-                    RECONCILE_BUDGET,
-                )
+                .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
                 .await
                 .unwrap()
         } else {
             fx.store
-                .reconcile_one(&fx.profile, &client, None, None, &expiring, SELECTION_T0)
+                .reconcile_one(&fx.profile, &client, None, &expiring, SELECTION_T0)
                 .await
                 .unwrap()
         };
@@ -870,22 +1188,79 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
         }
         assert!(!pending_ids(&fx).contains(&expiring), "{entry}: {report:?}");
     }
+
+    // On mainnet this pass settles no chain answer, so every unexpired hold
+    // leaves the budget and one pass expires the hold behind them.
+    let fx = Fx::new();
+    for n in 0..RECONCILE_BUDGET {
+        let n = 0x60 + u8::try_from(n).unwrap();
+        seed_hold(
+            &fx,
+            &[n; 32],
+            &format!("{n:02x}").repeat(32),
+            900_000,
+            open_bound(),
+        );
+    }
+    // The unreadable receipt file concerns no selected hold, so the pass
+    // reports no receipt failure.
+    let receipts_dir = root.path().join("unreadable-receipts");
+    let receipts =
+        stellar_agent_core::profile::receipt::ReceiptStore::open_at(&receipts_dir, "budget")
+            .unwrap();
+    std::fs::write(receipts.file_path().unwrap(), b"corrupt").unwrap();
+    assert!(receipts.all().is_err());
+    let server = selection_primary().await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let pass = |receipts| {
+        fx.store.reconcile_due(
+            &fx.profile,
+            &client,
+            receipts,
+            SELECTION_T0,
+            RECONCILE_BUDGET,
+        )
+    };
+    let report = pass(Some(&receipts)).await.unwrap();
+    assert_eq!(report.examined, 0, "{report:?}");
+    assert_eq!(report.receipt_write_failed, 0, "{report:?}");
+    assert_eq!(report.receipt_write_error, None, "{report:?}");
+
+    seed_hold(&fx, &[0xe8; 32], &expiring, 400_000, past);
+    let report = pass(None).await.unwrap();
+    assert_eq!(report.examined, 1, "{report:?}");
+    assert_eq!(report.released, 1, "{report:?}");
+    assert_eq!(pending_ids(&fx).len(), RECONCILE_BUDGET, "{report:?}");
+    assert!(!pending_ids(&fx).contains(&expiring), "{report:?}");
+    assert_eq!(lookups(&server).await.1, 0, "mainnet sends no request");
 }
 
 /// The library status facade reads a protected testnet target from its
 /// cached results in the settling and the unsettled lookup alike: no
 /// primary request, `UNKNOWN`, its attempt as `NeedsEvidence` without a
-/// retry advice, and `retry_recovery` starts no run. A tombstone the library
-/// compacted from such a record answers `UNKNOWN` with an empty report. A
+/// retry advice when the writer is unavailable. An unresolved cancelled
+/// pair keeps its record through compaction. A
 /// standard-origin target keeps the primary lookup.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn protected_testnet_status_reads_cached_results() {
     let (_home, _root) = selection_home();
     let mut fx = testnet_fx("status-cached", true);
-    let protected = seed_exposed(&mut fx, "cached-protected", 1);
-    let cancelled = seed_exposed(&mut fx, "cached-tombstone", 3);
+    let protected = seed_exposed(
+        &mut fx,
+        "cached-protected",
+        1,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
+    let cancelled = seed_exposed(
+        &mut fx,
+        "cached-cancelled",
+        3,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
     fx.recorder()
         .transition(
             cancelled.operation,
@@ -902,17 +1277,23 @@ async fn protected_testnet_status_reads_cached_results() {
         )
         .unwrap();
     switch(&mut fx, "status-cached", false);
-    let standard = seed_exposed(&mut fx, "cached-standard", 2);
+    let standard = seed_exposed(
+        &mut fx,
+        "cached-standard",
+        2,
+        OperationState::SentOutcomeUnknown,
+        0,
+    );
     let later = SELECTION_T0 + crate::policy_state::operations::TERMINAL_RETENTION_MS + 1_000;
     fx.clock.set(later);
     fx.store.record_and_persist(&fx.profile, &[]).unwrap();
-    let tombstone = crate::policy_state::OperationStatus::new(&fx.store, &fx.profile)
+    let cancelled_projection = crate::policy_state::OperationStatus::new(&fx.store, &fx.profile)
         .projection(&cancelled.operation)
         .unwrap()
         .unwrap();
     assert!(
-        tombstone.compacted,
-        "the library compacted the cancelled record"
+        !cancelled_projection.compacted,
+        "the unresolved protected pair prevents compaction"
     );
     let run_before = run_state(&fx, &protected.tx_hash);
 
@@ -924,38 +1305,21 @@ async fn protected_testnet_status_reads_cached_results() {
                 (cancelled.hash_hex(), true),
                 (standard.hash_hex(), false),
             ] {
-                let server = selection_primary().await;
-                let client = StellarRpcClient::new(&server.uri()).unwrap();
-                let request = StatusRequest {
-                    profile: &fx.profile,
-                    profile_name: "status-cached",
-                    tx_hash: &target,
-                    window: &fx.store,
-                    client: &client,
-                    oracle: None,
-                    retry_recovery: true,
-                };
-                let approval_dir = || -> Result<PathBuf, StateDirError> { Err(StateDirError) };
-                let outcome = if settle {
-                    transaction_status(request, approval_dir, no_writer).await
-                } else {
-                    transaction_status_unsettled(request, approval_dir, no_writer).await
-                }
-                .unwrap();
+                let servers = [selection_primary().await];
+                let outcome =
+                    selection_status(&fx, "status-cached", &target, &servers, settle, true, None)
+                        .await;
                 let label = format!("profile={profile_protected} settle={settle} {target}");
-                let (asked, requests) = lookups(&server).await;
+                let (asked, requests) = lookups(&servers[0]).await;
                 if !managed {
                     assert_eq!(asked, vec![target.clone()], "{label}: {outcome:?}");
                     continue;
                 }
+                assert_writer_locked(&outcome, &label);
                 assert_eq!(requests, 0, "{label}: {outcome:?}");
                 assert_eq!(outcome.chain_status, "UNKNOWN", "{label}");
                 assert_eq!(outcome.ledger, None, "{label}");
-                if target == cancelled.hash_hex() {
-                    assert!(outcome.recovery.attempts.is_empty(), "{label}: {outcome:?}");
-                    assert!(outcome.recovery.subject.is_none(), "{label}: {outcome:?}");
-                    assert!(outcome.recovery.status_json().is_none(), "{label}");
-                } else {
+                {
                     let [attempt] = outcome.recovery.attempts.as_slice() else {
                         panic!("{label}: one cached attempt: {outcome:?}");
                     };
@@ -984,23 +1348,26 @@ async fn protected_testnet_status_reads_cached_results() {
 /// (success, failure, and non-inclusion) project their cached chain status
 /// and ledger with zero primary requests in both settling and unsettled
 /// lookups, before and after a switch to standard, without invoking any
-/// recovery engine. When an audit writer is unavailable, `projection_pending`
-/// stays true; once a writer is available, owed receipt repair writes and
-/// acknowledges all three receipts and restores them if removed.
+/// recovery engine. A held writer blocks only outstanding repairs. Once a
+/// writer is available, repair writes and acknowledges all three receipts
+/// and restores them if removed. After
+/// compaction, both lookup modes report UNKNOWN without recovery or requests.
 #[tokio::test(flavor = "current_thread")]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn protected_testnet_committed_decisions_project_and_repair() {
     use crate::policy_state::RecoveryInclusion;
-    use crate::policy_state::operations::tests::{Checked, FAILED_CODE, commit_checked, envelope_id};
+    use crate::policy_state::operations::tests::{
+        Checked, FAILED_CODE, commit_checked, envelope_id,
+    };
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore, ReleaseEvidence};
 
     let (_home, _root) = selection_home();
     let name = "status-committed";
     let mut fx = testnet_fx(name, true);
-    let (_op_succ, commit_succ) = commit_checked(&mut fx, 1, Checked::Succeeded);
-    let (_op_fail, commit_fail) = commit_checked(&mut fx, 2, Checked::Failed);
-    let (_op_not_inc, commit_not_inc) = commit_checked(&mut fx, 3, Checked::NotIncluded);
+    let (op_succ, commit_succ) = commit_checked(&mut fx, 1, Checked::Succeeded);
+    let (op_fail, commit_fail) = commit_checked(&mut fx, 2, Checked::Failed);
+    let (op_not_inc, commit_not_inc) = commit_checked(&mut fx, 3, Checked::NotIncluded);
 
     let cases = [
         (
@@ -1011,6 +1378,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
             Some(120_u32),
             ReceiptStatus::Success,
             None,
+            true,
         ),
         (
             "failed",
@@ -1022,6 +1390,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
                 code: FAILED_CODE.to_owned(),
             },
             None,
+            false,
         ),
         (
             "not_included",
@@ -1031,6 +1400,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
             None,
             ReceiptStatus::Ambiguous,
             Some(ReleaseEvidence::ReleasedOnEvidence),
+            true,
         ),
     ];
 
@@ -1040,28 +1410,17 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
     for profile_protected in [true, false] {
         switch(&mut fx, name, profile_protected);
         for settle in [true, false] {
-            for &(label, n, commit_id, expected_chain, expected_ledger, _, _) in &cases {
+            for &(label, n, commit_id, expected_chain, expected_ledger, ..) in &cases {
                 let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
-                let server = selection_primary().await;
-                let client = StellarRpcClient::new(&server.uri()).unwrap();
-                let request = StatusRequest {
-                    profile: &fx.profile,
-                    profile_name: name,
-                    tx_hash: &tx_hex,
-                    window: &fx.store,
-                    client: &client,
-                    oracle: None,
-                    retry_recovery: true,
-                };
-                let approval_dir = || -> Result<PathBuf, StateDirError> { Err(StateDirError) };
-                let outcome = if settle {
-                    transaction_status(request, approval_dir, no_writer).await
-                } else {
-                    transaction_status_unsettled(request, approval_dir, no_writer).await
-                }
-                .unwrap();
+                let servers = [selection_primary().await];
+                let outcome =
+                    selection_status(&fx, name, &tx_hex, &servers, settle, true, None).await;
                 let ctx = format!("{label} profile={profile_protected} settle={settle}");
-                assert_eq!(lookups(&server).await.1, 0, "{ctx}: zero primary requests");
+                assert_eq!(
+                    lookups(&servers[0]).await.1,
+                    0,
+                    "{ctx}: zero primary requests"
+                );
                 assert_eq!(outcome.chain_status, expected_chain, "{ctx}: {outcome:?}");
                 assert_eq!(outcome.ledger, expected_ledger, "{ctx}: {outcome:?}");
                 let [attempt] = outcome.recovery.attempts.as_slice() else {
@@ -1089,6 +1448,7 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
                         "{ctx}: {attempt:?}"
                     ),
                 }
+                assert_writer_locked(&outcome, &ctx);
                 let progress = outcome
                     .progress
                     .as_ref()
@@ -1103,35 +1463,50 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
     }
 
     // Phase 2: with an audit writer on the switched-to-standard profile,
-    // settling status performs owed receipt repair and acknowledges every
+    // both lookups perform owed receipt repair and acknowledge each
     // committed decision with zero primary requests.
     switch(&mut fx, name, false);
     let writer = Arc::new(Mutex::new(
         AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
     ));
-    for (label, n, commit_id, expected_chain, expected_ledger, expected_status, expected_release) in
-        &cases
+    for (
+        label,
+        n,
+        commit_id,
+        expected_chain,
+        expected_ledger,
+        expected_status,
+        expected_release,
+        settle,
+    ) in &cases
     {
         let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
         let env_hex = envelope_id(*n);
-        let server = selection_primary().await;
-        let client = StellarRpcClient::new(&server.uri()).unwrap();
-        let outcome = transaction_status(
-            StatusRequest {
-                profile: &fx.profile,
-                profile_name: name,
-                tx_hash: &tx_hex,
-                window: &fx.store,
-                client: &client,
-                oracle: None,
-                retry_recovery: true,
-            },
-            || -> Result<PathBuf, StateDirError> { Err(StateDirError) },
-            || Ok(Arc::clone(&writer)),
+        let servers = [selection_primary().await];
+        let outcome = selection_status(
+            &fx,
+            name,
+            &tx_hex,
+            &servers,
+            *settle,
+            true,
+            Some(&writer),
         )
-        .await
-        .unwrap();
-        assert_eq!(lookups(&server).await.1, 0, "{label}: zero primary requests");
+        .await;
+        for settle in [true, false] {
+            let locked = selection_status(&fx, name, &tx_hex, &servers, settle, true, None).await;
+            assert_eq!(locked.chain_status, *expected_chain, "{label}");
+            assert!(locked.recovery.refusal.is_none(), "{locked:?}");
+            assert!(
+                !locked.progress.unwrap().projection_pending,
+                "{label} settle={settle}"
+            );
+        }
+        assert_eq!(
+            lookups(&servers[0]).await.1,
+            0,
+            "{label}: zero primary requests"
+        );
         assert_eq!(outcome.chain_status, *expected_chain, "{label}");
         assert_eq!(outcome.ledger, *expected_ledger, "{label}");
         let progress = outcome.progress.as_ref().expect("progress");
@@ -1170,29 +1545,23 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
         .join(format!("{name}.json"));
     std::fs::remove_file(&receipt_file).unwrap();
     switch(&mut fx, name, true);
-    for (label, n, commit_id, _, expected_ledger, expected_status, expected_release) in &cases {
+    for (label, n, commit_id, _, expected_ledger, expected_status, expected_release, _) in &cases {
         let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
         let env_hex = envelope_id(*n);
-        let server = selection_primary().await;
-        let client = StellarRpcClient::new(&server.uri()).unwrap();
-        let outcome = transaction_status_unsettled(
-            StatusRequest {
-                profile: &fx.profile,
-                profile_name: name,
-                tx_hash: &tx_hex,
-                window: &fx.store,
-                client: &client,
-                oracle: None,
-                retry_recovery: false,
-            },
-            || -> Result<PathBuf, StateDirError> { Err(StateDirError) },
-            || Ok(Arc::clone(&writer)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(lookups(&server).await.1, 0, "{label}: zero primary requests");
+        let servers = [selection_primary().await];
+        let outcome =
+            selection_status(&fx, name, &tx_hex, &servers, false, false, Some(&writer)).await;
+        assert_eq!(
+            lookups(&servers[0]).await.1,
+            0,
+            "{label}: zero primary requests"
+        );
         assert!(
-            !outcome.progress.as_ref().expect("progress").projection_pending,
+            !outcome
+                .progress
+                .as_ref()
+                .expect("progress")
+                .projection_pending,
             "{label}"
         );
         let receipt = ReceiptStore::open(name)
@@ -1208,5 +1577,46 @@ async fn protected_testnet_committed_decisions_project_and_repair() {
             Some(commit_id.to_hex().as_str()),
             "{label}"
         );
+    }
+    let expiry = crate::policy_state::OperationStatus::new(&fx.store, &fx.profile)
+        .view(&BusinessId::parse("order-3").unwrap())
+        .unwrap()
+        .unwrap()
+        .execution_expires_at_ms
+        .unwrap()
+        + 1;
+    fx.clock.set(expiry);
+    fx.recorder().expire_due(expiry).unwrap();
+    fx.clock
+        .set(expiry + crate::policy_state::operations::TERMINAL_RETENTION_MS + 1_000);
+    fx.store.record_and_persist(&fx.profile, &[]).unwrap();
+    for operation in [&op_succ, &op_fail, &op_not_inc] {
+        assert!(
+            crate::policy_state::OperationStatus::new(&fx.store, &fx.profile)
+                .projection(&operation.id())
+                .unwrap()
+                .unwrap()
+                .compacted
+        );
+    }
+    for profile_protected in [false, true] {
+        switch(&mut fx, name, profile_protected);
+        for settle in [false, true] {
+            for (label, n, ..) in &cases {
+                let servers = [selection_primary().await];
+                let tx_hex = stellar_agent_core::hex::encode(&[n ^ 0x80; 32]);
+                let outcome =
+                    selection_status(&fx, name, &tx_hex, &servers, settle, false, Some(&writer))
+                        .await;
+                let ctx = format!("{label}, protected: {profile_protected}, settle: {settle}");
+                assert_eq!(outcome.chain_status, "UNKNOWN", "{ctx}: {outcome:?}");
+                assert_eq!(outcome.ledger, None, "{ctx}: {outcome:?}");
+                assert_eq!(lookups(&servers[0]).await.1, 0, "{ctx}: {outcome:?}");
+                assert!(
+                    outcome.recovery.status_json().is_none(),
+                    "{ctx}: {outcome:?}"
+                );
+            }
+        }
     }
 }

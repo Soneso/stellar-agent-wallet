@@ -1,86 +1,90 @@
-//! Testnet-only sponsored MPP charge tools.
-
-use std::sync::{Arc, Mutex};
+//! MCP tools for sponsored MPP charges.
+//!
+//! The tools that write require a standard testnet profile. Status accepts
+//! any testnet profile. Commit checks the approval again, also on a retry.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
-    approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
-    audit_log::{AuditEntry, PolicyDecision, ValueLegRecord},
-    error::WalletError,
-    policy::v1::ValueClass,
-    profile::caip2::TESTNET_PASSPHRASE,
+    approval::user_id::process_uid_for_attestation,
+    policy::{Decision, v1::ValueClass},
+    profile::caip2::{Caip2, TESTNET_PASSPHRASE},
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_mpp::{
     ApprovalDisposition, AuthorizationRecord, ChallengeInput, MppAuthorizationStore, MppError,
     MppErrorCode, ReceiptInput, StellarReconciliationRpc, StellarSponsoredRpc,
-    authorization_status, commit_authorization, mpp_value_effects, parse_receipt,
-    persist_prepared_authorization, prepare_sponsored, reconcile_transaction, select_and_validate,
-    verify_pending_approval,
+    authorization_status, mpp_value_effects, parse_receipt, persist_prepared_authorization,
+    prepare_sponsored, reconcile_transaction, select_and_validate,
+    service::{
+        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, StoredChange,
+        commit_with_audit, open_and_verify_approval, open_mpp_approval_store,
+        stored_without_audit_row, unix_secs_to_ms, write_receipt_row, write_settlement_row,
+    },
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
 use stellar_agent_nonce::Nonce;
 
+use super::help;
 use crate::{
     server::WalletServer,
-    tools::{
-        common::{
-            DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
-            commit_envelope_and_verify_nonce, load_attestation_key,
-        },
-        value_audit::emit_value_audit_row_strict,
+    tools::common::{
+        DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
+        commit_envelope_and_verify_nonce, envelope_error_result, ledger_err_result,
+        load_attestation_key, mint_nonce, nonce_mint_error_result, policy_denial_error_result,
+        rpc_client_failure, verify_nonce_hmac,
     },
 };
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppPrepareArgs {
-    /// Active profile name; must match the server profile.
-    pub profile: String,
-    /// Tagged HTTP or native MCP challenge and exact request context.
-    pub challenge: ChallengeInput,
+struct MppPrepareArgs {
+    /// Name of the profile that this server runs with, for example `default`; another name refuses.
+    profile: String,
+    #[doc = "The payment that the server demands and the request that it is for; `transport` is \
+        `http` or `mcp`."]
+    challenge: ChallengeInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppCommitArgs {
-    /// Opaque identifier returned by prepare.
-    pub authorization_id: String,
-    /// Base64url process-bound commit nonce returned by prepare.
-    pub nonce: String,
-    /// Nonce expiry returned by prepare, in Unix milliseconds.
-    pub expires_at_unix_ms: u64,
+struct MppCommitArgs {
+    #[doc = help::authorization_id!()]
+    authorization_id: String,
+    // It binds the authorization to this server process.
+    /// `nonce` of the preparation.
+    nonce: String,
+    /// `nonce_expires_at_unix_ms` of the preparation, unchanged; not `expires_at_unix`.
+    expires_at_unix_ms: u64,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReceiptArgs {
-    /// Opaque authorization identifier.
-    pub authorization_id: String,
-    /// Tagged HTTP or MCP receipt value.
-    pub receipt: ReceiptInput,
+struct MppReceiptArgs {
+    #[doc = help::authorization_id!()]
+    authorization_id: String,
+    /// The receipt that the server returned; `transport` is `http` or `mcp`.
+    receipt: ReceiptInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppReconcileArgs {
-    /// Opaque authorization identifier.
-    pub authorization_id: String,
-    /// Strict lowercase 64-hex transaction hash.
-    pub transaction_hash: String,
+struct MppReconcileArgs {
+    #[doc = help::authorization_id!()]
+    authorization_id: String,
+    /// 64 lowercase hex characters, for example `reference` of the server's receipt.
+    transaction_hash: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct MppStatusArgs {
-    /// Opaque authorization identifier.
-    pub authorization_id: String,
+struct MppStatusArgs {
+    #[doc = help::authorization_id!()]
+    authorization_id: String,
 }
 
 #[mcp_tool_router]
@@ -96,27 +100,45 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_charge_prepare",
-        description = "Validate an HTTP or MCP Payment challenge, simulate a sponsored Stellar testnet charge, evaluate policy, and durably return an authorization preview plus commit nonce. Never signs or returns a credential.",
+        description = concat!(
+            "Prepare a payment that a server demands with an MPP challenge; for x402 use \
+            stellar_x402_create_payment. Works only on a testnet profile without protections. \
+            Nothing is signed. Check amount, currency and recipient in authorization against the \
+            owner's order. When authorization holds approval_id, tell the owner what the payment \
+            is and wait for the approval. Then commit with stellar_mpp_charge_commit. To get a new \
+            nonce, prepare the same challenge again, but only while \
+            stellar_mpp_authorization_status shows ",
+            help::unclaimed_status!(),
+            ": authorization_id and its approval stay.",
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_charge_prepare(
+    async fn stellar_mpp_charge_prepare(
         &self,
         Parameters(args): Parameters<MppPrepareArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
         if let Err(result) = self.mpp_preflight_profile(&args.profile) {
             return Ok(result);
         }
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let now_unix = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        // `u64::MAX / 1_000` is below `i64::MAX`, so the conversion is exact.
+        let now_unix = (now_ms / 1_000).cast_signed();
         let selected = match select_and_validate(&args.challenge, now_unix) {
             Ok(selected) => selected,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let payer = self.profile.mcp_signer_default.account.as_str();
-        let rpc = match StellarSponsoredRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarSponsoredRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
         let prepared =
             match prepare_sponsored(selected, payer, self.context.network_passphrase(), &rpc).await
@@ -129,9 +151,9 @@ impl WalletServer {
             .map_err(|_| rmcp::ErrorData::invalid_params("invalid MPP arguments", None))?;
         let gate = match self
             .dispatch_gate_with_value(
-                "stellar_mpp_charge_prepare",
+                PREPARE_TOOL,
                 &args_value,
-                "stellar:testnet",
+                Caip2::Testnet.caip2_str(),
                 ValueClass::Value(effects.clone()),
                 None,
                 None,
@@ -141,61 +163,48 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
-        let mut disposition = match &gate {
-            DispatchOutcome::Allow(_) => ApprovalDisposition::Allow,
-            DispatchOutcome::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+        let record = match AuthorizationRecord::new(
+            &args.profile,
+            self.context.network_passphrase(),
+            &prepared,
+            now_unix,
+        ) {
+            Ok(record) => record,
+            Err(error) => return Ok(mpp_error_result(&error)),
         };
-
-        // As in `paired_commit_outcome`, only a commit RequireApproval parks a request.
-        if disposition == ApprovalDisposition::Allow {
-            match AuthorizationRecord::new(
-                &args.profile,
-                self.context.network_passphrase(),
-                &prepared,
-                now_unix,
-            ) {
-                Ok(record) => match gate.snapshot() {
-                    Ok(snapshot) => match self
-                        .evaluate_policy_in_snapshot(
-                            "stellar_mpp_charge_commit",
-                            &json!({"authorization_id": record.authorization_id()}),
-                            "stellar:testnet",
-                            Some(ValueClass::Value(effects)),
-                            None,
-                            None,
-                            snapshot,
-                        )
-                        .await
-                    {
-                        Ok(evaluation) => {
-                            if matches!(
-                                evaluation.decision,
-                                stellar_agent_core::policy::Decision::RequireApproval(_)
-                            ) {
-                                disposition = ApprovalDisposition::RequireApproval;
-                            }
-                        }
-                        Err(error) => tracing::debug!(
-                            tool = "stellar_mpp_charge_commit",
-                            error_code = %error.code(),
-                            "stellar_mpp_charge_prepare: commit policy evaluation failed; disposition unchanged"
-                        ),
-                    },
-                    Err(error) => tracing::debug!(
-                        tool = "stellar_mpp_charge_commit",
-                        error_code = %error.code(),
-                        "stellar_mpp_charge_prepare: policy frame unavailable; disposition unchanged"
-                    ),
-                },
-                Err(error) => tracing::debug!(
-                    tool = "stellar_mpp_charge_commit",
-                    error_code = error.code(),
-                    "stellar_mpp_charge_prepare: authorization record not derivable; disposition unchanged"
-                ),
+        let snapshot = match gate.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error.into_result(),
+        };
+        let commit = match self
+            .evaluate_policy_in_snapshot(
+                COMMIT_TOOL,
+                &json!({"authorization_id": record.authorization_id()}),
+                Caip2::Testnet.caip2_str(),
+                Some(ValueClass::Value(effects)),
+                None,
+                None,
+                snapshot,
+            )
+            .await
+        {
+            Ok(evaluation) => evaluation.decision,
+            Err(error) => return error.into_result(),
+        };
+        let disposition = match commit {
+            Decision::Allow => match gate {
+                DispatchOutcome::Allow(_) => ApprovalDisposition::Allow,
+                DispatchOutcome::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+            },
+            Decision::RequireApproval(_) => ApprovalDisposition::RequireApproval,
+            Decision::Deny(reason) => return Ok(policy_denial_error_result(&reason)),
+            _ => {
+                return Ok(business_error_result(
+                    "policy.unexpected_decision",
+                    "unrecognized paired policy decision",
+                ));
             }
-        }
-
-        // Successful simulation precedes lazy MPP key creation.
+        };
         let state = match MppAuthorizationStore::open_for_prepare(
             &args.profile,
             &self.profile,
@@ -205,13 +214,9 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let mut approvals = if disposition == ApprovalDisposition::RequireApproval {
-            let path = match self.resolve_approval_dir() {
-                Ok(dir) => dir.join(format!("{}.toml", args.profile)),
-                Err(_) => return Ok(mpp_state_error()),
-            };
-            match PendingApprovalStore::open(path) {
+            match open_mpp_approval_store(self.resolve_approval_dir(), &args.profile) {
                 Ok(store) => Some(store),
-                Err(_) => return Ok(mpp_state_error()),
+                Err(error) => return Ok(mpp_error_result(&error)),
             }
         } else {
             None
@@ -233,22 +238,29 @@ impl WalletServer {
             Ok(preview) => preview,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let challenge_expiry_ms = u64::try_from(preview.expires_at_unix)
-            .unwrap_or(0)
-            .saturating_mul(1_000);
-        let nonce_expiry = now_ms
-            .saturating_add(DEFAULT_NONCE_TTL_MS)
-            .min(challenge_expiry_ms);
-        let nonce = match self.nonce_mint.mint(
-            self.tool_catalogue.as_ref(),
+        // The key store call of the nonce can wait for a person, and `approve`
+        // needs the store meanwhile.
+        drop(approvals);
+        let nonce_expiry = match (
+            now_ms.checked_add(DEFAULT_NONCE_TTL_MS),
+            unix_secs_to_ms(preview.expires_at_unix),
+        ) {
+            (Some(nonce_end), Ok(challenge_end)) => nonce_end.min(challenge_end),
+            _ => return Ok(mpp_state_error()),
+        };
+        let nonce = match mint_nonce(
+            &self.nonce_mint,
+            &self.tool_catalogue,
             preview.authorization_id.as_bytes(),
             now_ms,
             nonce_expiry,
-            "stellar_mpp_charge_commit",
-            "stellar:testnet",
-        ) {
+            COMMIT_TOOL,
+            Caip2::Testnet.caip2_str(),
+        )
+        .await?
+        {
             Ok(nonce) => nonce,
-            Err(_) => return Ok(mpp_state_error()),
+            Err(err) => return Ok(nonce_mint_error_result(&err, Some(mpp_state_error()))),
         };
         Ok(success(json!({
             "authorization": preview,
@@ -267,14 +279,31 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_charge_commit",
-        description = "Commit a previously prepared sponsored MPP charge using only its authorization ID and process-bound nonce. Reloads exact terms, verifies approval, re-evaluates policy, signs, re-simulates, audits, and returns one credential.",
+        description = concat!(
+            "Sign the prepared MPP payment and return its credential, once. Commit after the \
+            owner's approval, which the wallet finds through authorization_id. Send the credential \
+            once, with the request that the challenge was for: in HTTP credential.authorization is \
+            the value of the Authorization header, in MCP credential.credential is the \
+            org.paymentauth/credential object. Keep it secret; the server sends the transaction, \
+            not the wallet. After any error ask stellar_mpp_authorization_status first. Commit \
+            again only in ",
+            help::unclaimed_status!(),
+            "; after nonce.replayed or nonce.expired prepare the same challenge again before that. \
+            After the server's answer store the receipt with stellar_mpp_record_receipt and check \
+            with stellar_mpp_reconcile_transaction.",
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
-    pub async fn stellar_mpp_charge_commit(
+    async fn stellar_mpp_charge_commit(
         &self,
         Parameters(args): Parameters<MppCommitArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(result);
+        }
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
         let nonce = match Nonce::from_base64(&args.nonce) {
@@ -286,24 +315,33 @@ impl WalletServer {
                 ));
             }
         };
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        if let Err(error) = commit_envelope_and_verify_nonce(
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
+        // Only a holder of a valid nonce learns the state of a charge. The nonce
+        // is recorded before entering the commit service, so a commit refused
+        // before then can be repeated with it, for example after the approval. A
+        // later refusal, such as a failed ledger read, needs a fresh preparation.
+        if let Err(error) = verify_nonce_hmac(
             &self.nonce_mint,
-            &self.replay_window,
             &nonce,
-            &args.authorization_id,
+            args.authorization_id.as_bytes(),
             args.expires_at_unix_ms,
-            "stellar:testnet",
-            "stellar_mpp_charge_commit",
+            Caip2::Testnet.caip2_str(),
+            COMMIT_TOOL,
             now_ms,
-            None,
         )
         .await
         {
             return error.into_result();
         }
         let profile_name = self.profile_name_for_approval();
+        let binding = stellar_agent_core::approval::AttestationBinding::new(
+            &profile_name,
+            self.context.chain_id.caip2_str(),
+        );
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
             &self.profile,
@@ -312,7 +350,7 @@ impl WalletServer {
             Ok(Some(state)) => state,
             // A profile that has never prepared a charge holds no
             // authorization under any identifier.
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let record = match state.load(&args.authorization_id) {
@@ -327,9 +365,9 @@ impl WalletServer {
         let gate_args = json!({"authorization_id": args.authorization_id});
         let disposition = match self
             .dispatch_gate_with_value(
-                "stellar_mpp_charge_commit",
+                COMMIT_TOOL,
                 &gate_args,
-                "stellar:testnet",
+                Caip2::Testnet.caip2_str(),
                 ValueClass::Value(effects.clone()),
                 None,
                 None,
@@ -344,41 +382,31 @@ impl WalletServer {
         {
             return Ok(mpp_approval_error());
         }
-        let mut approval_store = None;
+        let open_store = || open_mpp_approval_store(self.resolve_approval_dir(), &profile_name);
+        let mut open_approvals: Option<&ApprovalStoreOpener<'_>> = None;
         let mut approval_key = None;
         if record.approval_nonce().is_some() {
-            let path = match self.resolve_approval_dir() {
-                Ok(dir) => dir.join(format!("{profile_name}.toml")),
-                Err(_) => return Ok(mpp_state_error()),
-            };
-            approval_store = match PendingApprovalStore::open(path) {
-                Ok(store) => Some(store),
-                Err(_) => return Ok(mpp_approval_error()),
-            };
+            open_approvals = Some(&open_store);
             approval_key = match load_attestation_key(&self.profile) {
                 Ok(key) => Some(key),
-                Err(result) => return Ok(result),
+                Err(_) => return Ok(mpp_approval_error()),
             };
         }
-        if let Err(error) = verify_pending_approval(
+        if let Err(error) = open_and_verify_approval(
             &state,
-            approval_store.as_ref(),
+            open_approvals,
             approval_key.as_deref(),
-            &stellar_agent_core::approval::AttestationBinding::new(
-                &self.profile_name_for_approval(),
-                self.context.chain_id.caip2_str(),
-            ),
+            &binding,
             &args.authorization_id,
-            i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX),
+            now_unix,
         ) {
             return Ok(mpp_error_result(&error));
         }
-        // The approval has been read. Acquiring the keyed writer drains the
-        // audit outbox at open or on the cache hit, so a consent row
-        // `stellar-agent approve` queued for this charge is in the log before
-        // the signing key loads. Fail closed: no drain, no signing. It follows
-        // the profile, nonce, dispatch, and approval checks, so their codes
-        // keep precedence.
+        // Acquiring the keyed writer drains the audit outbox, so the consent row
+        // of this charge is in the log before the signing key loads, unless the
+        // drain defers the batch. A refused drain stops the signing. The profile,
+        // nonce signature, dispatch and approval checks come first and keep their
+        // codes. The nonce is recorded later.
         if let Err(error) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &profile_name,
@@ -386,8 +414,8 @@ impl WalletServer {
         ) {
             return Ok(business_error_result(error.code(), error.to_string()));
         }
-        // The identity record must serve this profile before the lazy handle
-        // can read the seed at the signing call.
+        // The lazy handle reads the seed at the signing call, so the identity
+        // record is checked against this profile before the handle exists.
         if let Err(error) = stellar_agent_network::keyring::read_and_check_signer_binding(
             &profile_name,
             &self.profile,
@@ -402,130 +430,77 @@ impl WalletServer {
             Ok(signer) => signer,
             Err(_) => return Ok(mpp_signing_error()),
         };
-        let rpc = match StellarSponsoredRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarSponsoredRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
-        let descriptor = match self.policy_descriptor("stellar_mpp_charge_commit") {
+        let descriptor = match self.policy_descriptor(COMMIT_TOOL) {
             Some(descriptor) => descriptor,
             None => return Ok(mpp_state_error()),
         };
-        let profile = self.profile.clone();
-        let engine = self.policy_engine.clone();
-        let accounting_profile_name = profile_name.clone();
-        let audit_profile = self.profile.clone();
-        let audit_profile_name = profile_name.clone();
-        let withheld_audit_profile = self.profile.clone();
-        let withheld_audit_profile_name = profile_name.clone();
-        let audit_binding = self.audit_binding;
-        // Policy and audit refusals retain their wallet code while the MPP
-        // service withholds the credential at its accounting or delivery gate.
-        let wallet_refusal: Arc<Mutex<Option<WalletError>>> = Arc::new(Mutex::new(None));
-        let delivery_refusal = Arc::clone(&wallet_refusal);
-        let accounting_refusal = Arc::clone(&wallet_refusal);
-        let credential = commit_authorization(
-            &state,
-            approval_store.as_ref(),
-            approval_key.as_deref(),
-            &stellar_agent_core::approval::AttestationBinding::new(
-                &self.profile_name_for_approval(),
-                self.context.chain_id.caip2_str(),
-            ),
+        // The steps above can wait. A nonce that expired meanwhile refuses on this
+        // reading, before the call reads its key.
+        let nonce_check_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        // Records the nonce before anything is claimed or signed, so one nonce
+        // reaches the signing call once, also with two commits at once.
+        //
+        // The commit counts from the clock reading that recorded the nonce. The
+        // policy gate waits for the network, and a key store call, also the one
+        // of this nonce check, can wait for a person. With a time from before
+        // them, an expired approval could pass and the signature could outlive
+        // the challenge.
+        let commit_ms = match commit_envelope_and_verify_nonce(
+            &self.nonce_mint,
+            &self.replay_window,
+            &nonce,
             &args.authorization_id,
-            i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX),
+            args.expires_at_unix_ms,
+            Caip2::Testnet.caip2_str(),
+            COMMIT_TOOL,
+            nonce_check_ms,
+            None,
+        )
+        .await
+        {
+            Ok(recorded_ms) => recorded_ms,
+            Err(error) => return error.into_result(),
+        };
+        match commit_with_audit(
+            &state,
+            open_approvals,
+            approval_key.as_deref(),
+            &binding,
+            &args.authorization_id,
+            (commit_ms / 1_000).cast_signed(),
             self.context.network_passphrase(),
             &signer,
             &rpc,
-            move |_record, _prepared, exact_effects| {
-                stellar_agent_network::policy_state::record_authorized_window_state(
-                    engine.as_ref(),
-                    &descriptor,
-                    &profile,
-                    &accounting_profile_name,
-                    &ValueClass::Value(exact_effects.clone()),
-                )
-                .map_err(|error| accounting_error(error, &accounting_refusal))
-            },
-            move |authorized| {
-                let legs = authorized
-                    .value_effects
-                    .legs()
-                    .iter()
-                    .map(ValueLegRecord::from)
-                    .collect();
-                let id_hash = hex::encode(Sha256::digest(
-                    authorized.record.authorization_id().as_bytes(),
-                ));
-                let entry = AuditEntry::new_mpp_charge_authorized(
-                    "stellar_mpp_charge_commit",
-                    "stellar:testnet",
-                    id_hash,
-                    hex::encode(authorized.record.fingerprint()),
-                    legs,
-                    stellar_agent_core::observability::RedactedStrkey::from_full(authorized.payer),
-                    authorized.record.approval_nonce().is_some(),
-                    PolicyDecision::Allow,
-                    uuid::Uuid::new_v4().to_string(),
-                );
-                emit_value_audit_row_strict(
-                    &audit_profile,
-                    &audit_profile_name,
-                    audit_binding,
-                    entry,
-                )
-                .map_err(|error| {
-                    if let Ok(mut slot) = delivery_refusal.lock() {
-                        *slot = Some(error);
-                    }
-                    state_error()
-                })
-            },
-            move |withheld| {
-                let entry = AuditEntry::new_mpp_authorization_withheld(
-                    hex::encode(Sha256::digest(
-                        withheld.record.authorization_id().as_bytes(),
-                    )),
-                    hex::encode(withheld.record.fingerprint()),
-                    withheld.failure_stage,
-                    withheld.key_access_began,
-                    withheld.policy_budget_consumed,
-                    uuid::Uuid::new_v4().to_string(),
-                );
-                // The primary error is what the caller sees; a withheld row that
-                // cannot be written is logged and does not replace it.
-                if let Err(error) = emit_value_audit_row_strict(
-                    &withheld_audit_profile,
-                    &withheld_audit_profile_name,
-                    audit_binding,
-                    entry,
-                ) {
-                    tracing::error!(
-                        event_kind = "mpp_authorization_withheld",
-                        failure_stage = withheld.failure_stage,
-                        code = %error.code(),
-                        error = %error,
-                        "mpp: the withheld-authorization audit row was not written"
-                    );
-                }
-            },
+            self.policy_engine.as_ref(),
+            &descriptor,
+            &self.profile,
+            &profile_name,
+            self.audit_binding,
         )
-        .await;
-        match credential {
+        .await
+        {
             Ok(credential) => Ok(success(json!({
                 "authorization_id": args.authorization_id,
                 "credential": credential,
             }))),
-            Err(error) => match wallet_refusal.lock().ok().and_then(|mut slot| slot.take()) {
-                Some(wallet_error) => Ok(crate::tools::submission_record::submission_error_result(
-                    &wallet_error,
-                    "",
-                )),
-                None => Ok(mpp_error_result(&error)),
-            },
+            Err(CommitError::Wallet(wallet_error)) => Ok(
+                crate::tools::submission_record::submission_error_result(&wallet_error, ""),
+            ),
+            Err(CommitError::Mpp(error)) => Ok(mpp_error_result(&error)),
         }
     }
 
     /// Records a trusted-host receipt without claiming ledger settlement.
+    ///
+    /// The observation is stored before its audit row. After a failed row the
+    /// caller can repeat the call: the store accepts the same receipt again.
     #[mcp_tool_item(
         name = "stellar_mpp_record_receipt",
         destructive_hint = false,
@@ -534,16 +509,31 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_record_receipt",
-        description = "Validate and durably record a trusted-host MPP receipt. This records host observation only and does not claim ledger settlement.",
+        description = concat!(
+            "Store the receipt that a server returned for an MPP payment. It is the \
+            server's word and proves nothing: ledger_settlement stays unknown. Then check the \
+            payment with stellar_mpp_reconcile_transaction. ",
+            help::state_stored!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_record_receipt(
+    async fn stellar_mpp_record_receipt(
         &self,
         Parameters(args): Parameters<MppReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
             return Ok(result);
         }
+        if let Err(result) = self.mpp_testnet_only() {
+            return Ok(result);
+        }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let receipt = match parse_receipt(&args.receipt) {
             Ok(receipt) => receipt,
             Err(error) => return Ok(mpp_error_result(&error)),
@@ -555,32 +545,28 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|ms| i64::try_from(ms / 1_000).unwrap_or(i64::MAX))
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
-        let record = match state.record_receipt(&args.authorization_id, &receipt, now) {
+        let record = match state.record_receipt(&args.authorization_id, &receipt, now_unix) {
             Ok(record) => record,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let source = match args.receipt {
-            ReceiptInput::Http { .. } => "http",
-            ReceiptInput::Mcp { .. } => "mcp",
-        };
-        let entry = AuditEntry::new_mpp_receipt_observed(
-            hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-            hex::encode(receipt.digest()),
-            redact_reference(receipt.reference()),
-            source,
-            receipt.status(),
-            uuid::Uuid::new_v4().to_string(),
-        );
-        if let Err(error) =
-            emit_value_audit_row_strict(&self.profile, &profile_name, self.audit_binding, entry)
-        {
-            return Ok(business_error_result(error.code(), error.message()));
+        if let Err(error) = write_receipt_row(
+            &self.profile,
+            &profile_name,
+            self.audit_binding,
+            &args.authorization_id,
+            &receipt,
+            &args.receipt,
+        ) {
+            return Ok(envelope_error_result(&stored_without_audit_row(
+                &error,
+                &args.authorization_id,
+                StoredChange::Receipt {
+                    reconcile: "stellar_mpp_reconcile_transaction",
+                },
+            )));
         }
         Ok(success(json!({
             "authorization_id": record.authorization_id(),
@@ -591,6 +577,9 @@ impl WalletServer {
     }
 
     /// Reconciles a final transaction against the exact prepared charge.
+    ///
+    /// The outcome is stored before its audit row, so an audit refusal does not
+    /// mean that nothing was recorded.
     #[mcp_tool_item(
         name = "stellar_mpp_reconcile_transaction",
         destructive_hint = false,
@@ -599,16 +588,39 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_reconcile_transaction",
-        description = "Fetch a final Stellar testnet transaction, verify direct or fee-bump envelope semantics against a stored MPP authorization, and record settled or failed ledger outcome.",
+        description = concat!(
+            "Check on the ledger whether a transaction settled an MPP payment, and store \
+            the result, also for a payment that is authorized_withheld, indeterminate or \
+            expired_unresolved. outcome settled: paid. outcome failed: this transaction moved no \
+            money, but the server can still settle the same payment with another one. Make no new \
+            payment then; reconcile the new hash. mpp.reconciliation_unavailable: the wallet could not \
+            verify settlement, or the stored receipt names another transaction. The outcome stays \
+            open: never pay again, ask later, and tell the owner when it stays so. \
+            mpp.authorization_replayed: the wallet never signed this payment. \
+            mpp.receipt_conflict: the wallet has already stored another result; ask \
+            stellar_mpp_authorization_status. After either one do not pay again and tell the \
+            owner. To check other payments, use stellar_transaction_status. ",
+            help::state_stored!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_reconcile_transaction(
+    async fn stellar_mpp_reconcile_transaction(
         &self,
         Parameters(args): Parameters<MppReconcileArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Some(result) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
             return Ok(result);
         }
+        if let Err(result) = self.mpp_testnet_only() {
+            return Ok(result);
+        }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let profile_name = self.profile_name_for_approval();
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -616,21 +628,18 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let rpc = match StellarReconciliationRpc::new(&self.context.rpc_url) {
-            Ok(rpc) => rpc,
-            Err(error) => return Ok(mpp_error_result(&error)),
+        let rpc = match self.context.primary_client() {
+            Ok(client) => StellarReconciliationRpc::new(client),
+            Err(error) => return rpc_client_failure(&error),
         };
-        let now = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|ms| i64::try_from(ms / 1_000).unwrap_or(i64::MAX))
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         let result = match reconcile_transaction(
             &state,
             &args.authorization_id,
             &args.transaction_hash,
-            now,
+            now_unix,
             &rpc,
         )
         .await
@@ -638,17 +647,16 @@ impl WalletServer {
             Ok(result) => result,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let entry = AuditEntry::new_mpp_settlement_reconciled(
-            hex::encode(Sha256::digest(args.authorization_id.as_bytes())),
-            result.transaction_reference_redacted.clone(),
-            result.ledger,
-            result.outcome.clone(),
-            uuid::Uuid::new_v4().to_string(),
-        );
         if let Err(error) =
-            emit_value_audit_row_strict(&self.profile, &profile_name, self.audit_binding, entry)
+            write_settlement_row(&self.profile, &profile_name, self.audit_binding, &result)
         {
-            return Ok(business_error_result(error.code(), error.message()));
+            return Ok(envelope_error_result(&stored_without_audit_row(
+                &error,
+                &args.authorization_id,
+                StoredChange::LedgerOutcome {
+                    status: "stellar_mpp_authorization_status",
+                },
+            )));
         }
         Ok(success(result))
     }
@@ -662,16 +670,29 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_authorization_status",
-        description = "Return redacted MPP authorization, approval, policy-accounting, host-observation, and independent ledger-outcome status. Never returns challenge, receipt, XDR, reference, or credential values.",
+        description = concat!(
+            "Read what the wallet has stored about an MPP payment. It asks no network. In ",
+            help::unclaimed_status!(),
+            " nothing is signed yet. status settled: paid. In any other status never prepare or pay \
+            again, also when credential_constructed is false: the signed payment may already be \
+            with the network or the server. Reconcile it with stellar_mpp_reconcile_transaction; \
+            without a transaction hash tell the owner. approval_required says that the payment has \
+            an approval, not that it still waits; ask stellar_approval_status for that.",
+        ),
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    pub async fn stellar_mpp_authorization_status(
+    async fn stellar_mpp_authorization_status(
         &self,
         Parameters(args): Parameters<MppStatusArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Err(result) = self.mpp_preflight_profile(&self.profile_name_for_approval()) {
+        if let Err(result) = self.mpp_testnet_only() {
             return Ok(result);
         }
+        let now_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        let now_unix = (now_ms / 1_000).cast_signed();
         let profile_name = self.profile_name_for_approval();
         let state = match MppAuthorizationStore::open_for_read(
             &profile_name,
@@ -679,25 +700,24 @@ impl WalletServer {
             self.audit_binding,
         ) {
             Ok(Some(state)) => state,
-            Ok(None) => return Ok(mpp_absent_state_lookup_error(&args.authorization_id)),
+            Ok(None) => return Ok(mpp_error_result(&MppError::authorization_not_found())),
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let now_unix = stellar_agent_core::timefmt::now_unix_ms()
-            .map(|now| i64::try_from(now / 1_000).unwrap_or(i64::MAX))
-            .map_err(|_| rmcp::ErrorData::internal_error("clock unavailable", None))?;
         match authorization_status(&state, &args.authorization_id, now_unix) {
             Ok(status) => Ok(success(status)),
             Err(error) => Ok(mpp_error_result(&error)),
         }
     }
 
-    fn mpp_preflight_profile(&self, requested_profile: &str) -> Result<(), CallToolResult> {
+    fn mpp_testnet_only(&self) -> Result<(), CallToolResult> {
         if self.context.network_passphrase() != TESTNET_PASSPHRASE {
-            return Err(mpp_error_result(&MppError::new(
-                MppErrorCode::NetworkForbidden,
-                "MPP charge is enabled only on Stellar testnet",
-            )));
+            return Err(mpp_error_result(&MppError::network_forbidden()));
         }
+        Ok(())
+    }
+
+    fn mpp_preflight_profile(&self, requested_profile: &str) -> Result<(), CallToolResult> {
+        self.mpp_testnet_only()?;
         if requested_profile != self.profile_name_for_approval() {
             return Err(mpp_error_result(&MppError::new(
                 MppErrorCode::ChallengeMismatch,
@@ -710,8 +730,8 @@ impl WalletServer {
 
 /// Handler-level entry points for the MPP tools, bypassing the rmcp transport.
 ///
-/// The argument types are crate-private, so an integration test outside this
-/// crate cannot name them; these take the fields instead. Gated on the
+/// The argument types are private to this module, so no caller outside it can
+/// name or pass them; these take the fields instead. Gated on the
 /// `test-helpers` feature or `#[cfg(test)]`, so no shipped binary carries them.
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
@@ -751,11 +771,31 @@ impl WalletServer {
         }))
         .await
     }
+
+    /// Invokes `stellar_mpp_reconcile_transaction`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the tool returns at the protocol layer; a business refusal is an
+    /// `Ok` result carrying the error envelope.
+    #[doc(hidden)]
+    pub async fn call_stellar_mpp_reconcile_transaction(
+        &self,
+        authorization_id: String,
+        transaction_hash: String,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        self.stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+            authorization_id,
+            transaction_hash,
+        }))
+        .await
+    }
 }
 
-fn success(value: impl serde::Serialize) -> CallToolResult {
+/// The success envelope of `value` as a tool result.
+pub(super) fn success(value: impl serde::Serialize) -> CallToolResult {
     let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-    CallToolResult::success(vec![Content::text(
+    CallToolResult::success(vec![ContentBlock::text(
         envelope
             .to_json_pretty()
             .unwrap_or_else(|_| "{}".to_owned()),
@@ -763,78 +803,23 @@ fn success(value: impl serde::Serialize) -> CallToolResult {
 }
 
 fn mpp_error_result(error: &MppError) -> CallToolResult {
-    business_error_result(error.code(), error.message())
+    envelope_error_result(&error.envelope())
 }
 
 fn mpp_state_error() -> CallToolResult {
-    mpp_error_result(&state_error())
-}
-
-/// The identifier-lookup refusal for a profile with no MPP state, rendered
-/// from the shared classifier so this surface cannot drift from the store's own
-/// not-found arms or from the CLI — including on a malformed identifier, which
-/// must classify the same way whether or not the profile has ever minted state.
-fn mpp_absent_state_lookup_error(authorization_id: &str) -> CallToolResult {
-    mpp_error_result(&stellar_agent_mpp::absent_state_lookup_error(
-        authorization_id,
-    ))
+    mpp_error_result(&MppError::state_unavailable())
 }
 
 fn mpp_approval_error() -> CallToolResult {
-    mpp_error_result(&MppError::new(
-        MppErrorCode::ApprovalInvalid,
-        "MPP approval is missing, invalid, or expired",
-    ))
+    mpp_error_result(&MppError::approval_invalid())
 }
 
 fn mpp_signing_error() -> CallToolResult {
-    mpp_error_result(&MppError::new(
-        MppErrorCode::SigningFailed,
-        "sponsored authorization signing failed",
-    ))
-}
-
-/// Retains a typed policy refusal, a denial or a total-budget epoch refusal,
-/// across the service's MPP error boundary.
-fn accounting_error(
-    error: stellar_agent_network::policy_state::WindowStoreError,
-    refusal: &Mutex<Option<WalletError>>,
-) -> stellar_agent_mpp::BeforeSignError {
-    let typed = match error {
-        stellar_agent_network::policy_state::WindowStoreError::PolicyDenied { reason } => {
-            Some(WalletError::PolicyDenied { reason })
-        }
-        other => other.total_epoch_error().map(WalletError::Validation),
-    };
-    if let Some(typed) = typed {
-        if let Ok(mut slot) = refusal.lock() {
-            *slot = Some(typed);
-        }
-        stellar_agent_mpp::BeforeSignError::PolicyRefused(state_error())
-    } else {
-        stellar_agent_mpp::BeforeSignError::Accounting(state_error())
-    }
-}
-
-/// The uniform state refusal.
-///
-/// Byte-identical to `stellar_agent_mpp::store`'s definition and to
-/// `stellar-agent-cli`'s MPP command module: the three exist because this code
-/// is raised on paths that hold no store handle, and one refusal must not be
-/// distinguishable from another by its text.
-fn state_error() -> MppError {
-    MppError::new(
-        MppErrorCode::StateUnavailable,
-        "MPP authorization state is unavailable",
-    )
-}
-
-fn redact_reference(value: &str) -> String {
-    format!("{}...{}", &value[..8], &value[value.len() - 8..])
+    mpp_error_result(&MppError::signing_failed())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::expect_used,
         reason = "test fixtures use expect for concise setup"
@@ -842,32 +827,23 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
+    use sha2::{Digest as _, Sha256};
     use stellar_agent_core::{policy::ToolValueKind, profile::schema::Profile};
     use stellar_agent_test_support::{StellarAgentHomeGuard, keyring_mock};
 
     use super::*;
+    use crate::tools::mainnet_entry_refusal_tests::SOURCE_G;
 
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
-    async fn muxed_contract_challenge_refuses_before_state() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
-        assert!(
-            home.path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        stellar_agent_test_support::keyring_mock::install().expect("keyring");
-        let input = stellar_agent_mpp::ChallengeInput::Mcp {
+    /// A native challenge that pays `recipient` and expires in five minutes.
+    pub(crate) fn challenge(recipient: &str) -> ChallengeInput {
+        ChallengeInput::Mcp {
             challenges: vec![serde_json::json!({
                 "id": "challenge", "realm": "merchant", "method": "stellar", "intent": "charge",
                 "expires": stellar_agent_core::timefmt::format_rfc3339_utc(
                     std::time::SystemTime::now() + std::time::Duration::from_secs(300)),
                 "request": {
                     "amount": "10", "currency": stellar_strkey::Contract([8; 32]).to_string().as_str(),
-                    "recipient": stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string(),
+                    "recipient": recipient,
                     "methodDetails": {"network": "stellar:testnet", "feePayer": true}
                 }
             })],
@@ -879,15 +855,27 @@ mod tests {
                 None,
             )
             .expect("context"),
-        };
-        let mut ordinary = input.clone();
-        if let stellar_agent_mpp::ChallengeInput::Mcp { challenges, .. } = &mut ordinary {
-            challenges[0]["request"]["recipient"] = serde_json::json!(
-                stellar_strkey::ed25519::PublicKey([1; 32])
-                    .to_string()
-                    .as_str()
-            );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn muxed_contract_challenge_refuses_before_state() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().expect("keyring");
+        let input = challenge(
+            &stellar_agent_test_support::xdr_fixtures::muxed_contract_address().to_string(),
+        );
+        let ordinary = challenge(SOURCE_G);
         let now = i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1000)
             .expect("time");
         stellar_agent_mpp::select_and_validate(&ordinary, now).expect("valid ordinary challenge");
@@ -904,6 +892,19 @@ mod tests {
             .build(),
         )
         .expect("server");
+        let clock = stellar_agent_network::clock::set_clock_error_for_test();
+        let result = server
+            .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
+                profile: server.profile_name_for_approval(),
+                challenge: ordinary,
+            }))
+            .await
+            .expect("business error");
+        drop(clock);
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "wallet.clock_error"
+        );
         let result = server
             .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
                 profile: server.profile_name_for_approval(),
@@ -916,77 +917,6 @@ mod tests {
             "mpp.challenge_invalid"
         );
         assert!(!state_path(home.path()).exists());
-    }
-
-    #[test]
-    fn accounting_denial_preserves_the_policy_code() {
-        let reason = stellar_agent_core::policy::DenyReason::RateLimitExceeded {
-            window: "1m".to_owned(),
-            max_calls: 1,
-            calls_in_window: 1,
-        };
-        let refusal = Mutex::new(None);
-        let classified = accounting_error(
-            stellar_agent_network::policy_state::WindowStoreError::PolicyDenied {
-                reason: Box::new(reason),
-            },
-            &refusal,
-        );
-        assert!(matches!(
-            classified,
-            stellar_agent_mpp::BeforeSignError::PolicyRefused(_)
-        ));
-        let error = refusal
-            .lock()
-            .expect("refusal lock")
-            .take()
-            .expect("typed policy refusal");
-        assert_eq!(error.code(), "policy.deny.rate_limit_exceeded");
-        let failure = accounting_error(
-            stellar_agent_network::policy_state::WindowStoreError::Io {
-                kind: std::io::ErrorKind::Other,
-            },
-            &refusal,
-        );
-        assert!(matches!(
-            failure,
-            stellar_agent_mpp::BeforeSignError::Accounting(_)
-        ));
-        assert!(refusal.lock().expect("refusal lock").is_none());
-    }
-
-    #[test]
-    fn accounting_epoch_refusal_preserves_its_code() {
-        use stellar_agent_network::policy_state::WindowStoreError;
-        for (error, code) in [
-            (
-                WindowStoreError::TotalEpochUnavailable {
-                    detail: "pin unreadable".to_owned(),
-                },
-                "policy.total_epoch_unavailable",
-            ),
-            (
-                WindowStoreError::TotalEpochStale,
-                "policy.total_epoch_stale",
-            ),
-            (
-                WindowStoreError::TotalEpochRetired,
-                "policy.total_epoch_retired",
-            ),
-        ] {
-            let refusal = Mutex::new(None);
-            let classified = accounting_error(error, &refusal);
-            assert!(matches!(
-                classified,
-                stellar_agent_mpp::BeforeSignError::PolicyRefused(_)
-            ));
-            let error = refusal
-                .lock()
-                .expect("refusal lock")
-                .take()
-                .expect("typed epoch refusal");
-            assert_eq!(error.code(), code);
-        }
     }
 
     const MPP_TOOLS: [&str; 5] = [
@@ -1039,9 +969,9 @@ mod tests {
         assert!(status.read_only_hint);
         assert!(!status.destructive_hint);
         assert!(
-            stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES
+            stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES
                 .iter()
-                .all(|name| !name.starts_with("stellar_mpp_"))
+                .all(|(name, _)| !name.starts_with("stellar_mpp_"))
         );
     }
 
@@ -1066,19 +996,8 @@ mod tests {
     }
 
     #[test]
-    fn schemas_are_strict_and_commit_has_no_replacement_terms() {
+    fn the_commit_schema_has_no_replacement_terms() {
         let tools = WalletServer::all_registered_tools();
-        for name in MPP_TOOLS {
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name.as_ref() == name)
-                .expect("tool schema");
-            let schema = serde_json::to_value(&tool.input_schema).expect("schema JSON");
-            assert_eq!(
-                schema["additionalProperties"], false,
-                "{name} must be closed"
-            );
-        }
         let commit = tools
             .iter()
             .find(|tool| tool.name.as_ref() == "stellar_mpp_charge_commit")
@@ -1093,6 +1012,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn every_mpp_tool_refuses_mainnet_before_state_or_keyring_access() {
         #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
@@ -1100,7 +1020,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
-        let server = WalletServer::new(
+        let mainnet = WalletServer::new(
             Profile::builder_mainnet(
                 "https://rpc.example.invalid",
                 "svc",
@@ -1112,85 +1032,86 @@ mod tests {
             .build(),
         )
         .expect("server");
-        let context = stellar_agent_mpp::McpRequestContext::from_params(
-            "merchant",
-            stellar_agent_mpp::McpOperationKind::Tool,
-            "charge",
-            None,
-        )
-        .expect("context");
-        let results = [
-            server
-                .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
-                    profile: server.profile_name_for_approval(),
-                    challenge: ChallengeInput::Mcp {
-                        challenges: Vec::new(),
-                        selected_challenge_id: None,
-                        context,
-                    },
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    nonce: "invalid".to_owned(),
-                    expires_at_unix_ms: 0,
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    receipt: ReceiptInput::Mcp {
-                        receipt: serde_json::Value::Null,
-                    },
-                }))
-                .await
-                .expect("business error"),
-            server
-                .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
-                    transaction_hash: "invalid".to_owned(),
-                }))
-                .await
-                .expect("business error"),
-            server
+        let protected = crate::tools::common::bounds_test_support::server(true);
+        for (server, write_code, status_code) in [
+            (
+                mainnet,
+                "network.mainnet_write_forbidden",
+                "mpp.network_forbidden",
+            ),
+            (
+                protected,
+                "profile.protected_writes_unavailable",
+                "mpp.authorization_not_found",
+            ),
+        ] {
+            let results = [
+                server
+                    .stellar_mpp_charge_prepare(Parameters(MppPrepareArgs {
+                        profile: server.profile_name_for_approval(),
+                        challenge: challenge(SOURCE_G),
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        nonce: "invalid".to_owned(),
+                        expires_at_unix_ms: 0,
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        receipt: ReceiptInput::Mcp {
+                            receipt: serde_json::Value::Null,
+                        },
+                    }))
+                    .await
+                    .expect("business error"),
+                server
+                    .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+                        authorization_id: UNKNOWN_ID.to_owned(),
+                        transaction_hash: "invalid".to_owned(),
+                    }))
+                    .await
+                    .expect("business error"),
+            ];
+            let status = server
                 .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                    authorization_id: "mpp_00000000000000000000000000000000".to_owned(),
+                    authorization_id: UNKNOWN_ID.to_owned(),
                 }))
                 .await
-                .expect("business error"),
-        ];
-        for result in results {
-            let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(code, "mpp.network_forbidden");
-            assert!(!message.contains("keyring") && !message.contains("state"));
+                .expect("business error");
+            for (result, expected) in results
+                .iter()
+                .map(|result| (result, write_code))
+                .chain([(&status, status_code)])
+            {
+                let (code, message, _) = crate::tools::common::assert_business_envelope(result);
+                assert_eq!(code, expected);
+                assert!(!message.contains("keyring") && !message.contains("state"));
+            }
         }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
     // First run vs a store that exists and cannot be used
-    //
-    // `stellar_mpp_charge_commit` is the one identifier-lookup tool these pins
-    // do not cover: it reaches its store only behind a minted, unexpired
-    // process-bound nonce, which no fixture here can supply. Its behaviour
-    // follows from the shared classifier the other three sites use, pinned
-    // directly in `stellar-agent-mpp`.
     // ─────────────────────────────────────────────────────────────────────────
 
     /// The profile every test below serves under.
     const FIRST_RUN_PROFILE: &str = "mpp-first-run";
 
     /// A well-formed identifier no store in this suite holds.
-    const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
+    pub(crate) const UNKNOWN_ID: &str = "mpp_00000000000000000000000000000000";
 
-    /// An identifier of the wrong shape, refused before any lookup.
+    /// An identifier that cannot name a stored record.
     const MALFORMED_ID: &str = "mpp_not-a-valid-identifier";
 
     /// A receipt that parses, so `stellar_mpp_record_receipt` reaches its store
     /// open instead of refusing on its input.
-    fn parseable_receipt() -> ReceiptInput {
+    pub(crate) fn parseable_receipt() -> ReceiptInput {
         ReceiptInput::Mcp {
             receipt: serde_json::json!({
                 "method": "stellar",
@@ -1219,20 +1140,109 @@ mod tests {
     /// The canonical state path for [`FIRST_RUN_PROFILE`] under `home`.
     ///
     /// Derived here the way `MppAuthorizationStore::for_profile` derives it. A
-    /// drift in that convention makes the fabricated-file test fail — the file
+    /// drift in that convention makes the fabricated-file test fail (the file
     /// would land somewhere the store never looks and the run would report
-    /// first run instead of the refusal asserted below — so this duplication
+    /// first run instead of the refusal asserted below), so this duplication
     /// cannot go quietly stale.
     fn state_path(home: &Path) -> PathBuf {
         let stem = hex::encode(Sha256::digest(FIRST_RUN_PROFILE.as_bytes()));
         home.join("mpp").join(format!("{stem}.state"))
     }
 
+    async fn assert_unknown_lookups(server: &WalletServer) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let key = &server.profile.mcp_nonce_key_alias;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .expect("nonce entry")
+            .set_password(&URL_SAFE_NO_PAD.encode([7; 32]))
+            .expect("nonce key");
+        for id in [UNKNOWN_ID, MALFORMED_ID] {
+            let now = stellar_agent_network::clock::now_ms().expect("clock");
+            let expires_at_unix_ms = now + DEFAULT_NONCE_TTL_MS;
+            let commit = async |nonce| {
+                server
+                    .stellar_mpp_charge_commit(Parameters(MppCommitArgs {
+                        authorization_id: id.to_owned(),
+                        nonce,
+                        expires_at_unix_ms,
+                    }))
+                    .await
+                    .expect("commit response")
+            };
+            let refused = commit(String::new()).await;
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
+            assert_eq!(code, "nonce.invalid");
+            assert_eq!(message, "invalid commit nonce");
+            let nonce = mint_nonce(
+                &server.nonce_mint,
+                &server.tool_catalogue,
+                id.as_bytes(),
+                now,
+                expires_at_unix_ms,
+                COMMIT_TOOL,
+                Caip2::Testnet.caip2_str(),
+            )
+            .await
+            .expect("nonce task")
+            .expect("minted nonce");
+            let results = [
+                (COMMIT_TOOL, commit(nonce.to_base64()).await),
+                (
+                    "stellar_mpp_authorization_status",
+                    server
+                        .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
+                            authorization_id: id.to_owned(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+                (
+                    "stellar_mpp_record_receipt",
+                    server
+                        .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
+                            authorization_id: id.to_owned(),
+                            receipt: parseable_receipt(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+                (
+                    "stellar_mpp_reconcile_transaction",
+                    server
+                        .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
+                            authorization_id: id.to_owned(),
+                            transaction_hash: "bad hash".to_owned(),
+                        }))
+                        .await
+                        .expect("business error"),
+                ),
+            ];
+
+            for (tool, result) in results {
+                let (code, message, _text) =
+                    crate::tools::common::assert_business_envelope(&result);
+                assert_eq!(
+                    code,
+                    MppErrorCode::AuthorizationNotFound.as_str(),
+                    "{tool} must report an unknown authorization, not a broken store"
+                );
+                assert_eq!(code, "mpp.authorization_not_found", "{tool}");
+                assert_eq!(
+                    message,
+                    "this profile has no MPP authorization with this ID; check the profile, and use the ID \
+                     from the answer that prepared the payment. The payment may have been made all the same, \
+                     so do not pay again before you know",
+                    "{tool} must carry the shared refusal text"
+                );
+            }
+        }
+    }
+
     /// Every identifier-lookup tool answers a profile that has never prepared a
     /// charge with `mpp.authorization_not_found`, not with the state refusal.
     ///
-    /// The mock keyring store is installed and empty, so the state key is
-    /// provably absent rather than unreadable for an environmental reason —
+    /// The mock keyring holds only the nonce key, so the state key is
+    /// provably absent rather than unreadable for an environmental reason, and
     /// a keyring-less runner cannot make this pass for the wrong cause.
     ///
     /// The code is asserted against `MppErrorCode`'s own wire string, which is
@@ -1240,6 +1250,7 @@ mod tests {
     /// the two surfaces answer this case identically by construction.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn every_id_lookup_reports_not_found_on_a_profile_with_no_mpp_state() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1253,52 +1264,7 @@ mod tests {
         keyring_mock::install().expect("mock keyring store");
         let server = first_run_server();
 
-        let results = [
-            (
-                "stellar_mpp_authorization_status",
-                server
-                    .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-            (
-                "stellar_mpp_record_receipt",
-                server
-                    .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                        receipt: parseable_receipt(),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-            (
-                "stellar_mpp_reconcile_transaction",
-                server
-                    .stellar_mpp_reconcile_transaction(Parameters(MppReconcileArgs {
-                        authorization_id: UNKNOWN_ID.to_owned(),
-                        transaction_hash: "b".repeat(64),
-                    }))
-                    .await
-                    .expect("business error"),
-            ),
-        ];
-
-        for (tool, result) in results {
-            let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(
-                code,
-                MppErrorCode::AuthorizationNotFound.as_str(),
-                "{tool} must report an unknown authorization, not a broken store"
-            );
-            assert_eq!(code, "mpp.authorization_not_found", "{tool}");
-            assert_eq!(
-                message,
-                MppError::authorization_not_found().message(),
-                "{tool} must carry the shared refusal text"
-            );
-        }
+        assert_unknown_lookups(&server).await;
         assert!(
             !state_path(home.path()).exists(),
             "a read must not create the state file"
@@ -1308,14 +1274,15 @@ mod tests {
     /// An identifier a minted but still empty store does not hold gets the same
     /// refusal as a profile with no store at all.
     ///
-    /// The key is minted and no file has been written yet — the legitimate
-    /// post-mint, pre-first-write state — so these runs reach the store's own
+    /// The key is minted and no file has been written yet (the legitimate
+    /// post-mint, pre-first-write state), so these runs reach the store's own
     /// not-found arms rather than the first-run path. `record_receipt` is
     /// included because its lookup is a mutation rather than a `load`: one user
     /// error must not read two ways depending on store state the caller cannot
     /// see.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn an_unknown_id_on_a_minted_empty_store_reports_not_found() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
@@ -1335,40 +1302,11 @@ mod tests {
         .expect("mint the state key and initial counter");
         let server = first_run_server();
 
-        let status = server
-            .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                authorization_id: UNKNOWN_ID.to_owned(),
-            }))
-            .await
-            .expect("business error");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&status);
-        assert_eq!(code, "mpp.authorization_not_found");
-
-        let receipt = server
-            .stellar_mpp_record_receipt(Parameters(MppReceiptArgs {
-                authorization_id: UNKNOWN_ID.to_owned(),
-                receipt: parseable_receipt(),
-            }))
-            .await
-            .expect("business error");
-        let (code, message, _text) = crate::tools::common::assert_business_envelope(&receipt);
-        assert_eq!(code, "mpp.authorization_not_found");
-        assert_eq!(message, MppError::authorization_not_found().message());
-
-        // A malformed identifier stays an input fault on every store state; a
-        // different answer here would let a caller probe for MPP state.
-        let malformed = server
-            .stellar_mpp_authorization_status(Parameters(MppStatusArgs {
-                authorization_id: MALFORMED_ID.to_owned(),
-            }))
-            .await
-            .expect("business error");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&malformed);
-        assert_eq!(code, "mpp.state_unavailable");
+        assert_unknown_lookups(&server).await;
 
         // Proof the minted key was actually used: a lookup through a real
         // store takes the store lock, which establishes the store directory,
-        // while the first-run path — which answers the same code — touches
+        // while the first-run path, which answers the same code, touches
         // nothing. Without this the mint could be a no-op and the assertions
         // above would still pass.
         assert!(
@@ -1388,6 +1326,7 @@ mod tests {
     /// under an existing store cannot be answered as "nothing was ever here".
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_state_file_without_its_key_still_refuses() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");

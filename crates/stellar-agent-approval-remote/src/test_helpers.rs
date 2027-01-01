@@ -96,6 +96,7 @@ impl SoftwareAuthenticator {
     /// `flags` is the raw `authenticatorData` flags byte — pass
     /// `FLAG_UP | FLAG_UV` for a normal assertion, or omit `FLAG_UV` to
     /// produce a UV-absent adversarial assertion.
+    /// `client_data_members` replaces or adds members before signing.
     ///
     /// # Panics
     ///
@@ -110,17 +111,27 @@ impl SoftwareAuthenticator {
         origin: &str,
         flags: u8,
         sign_count: u32,
+        client_data_members: &[(&str, serde_json::Value)],
     ) -> AssertionWire {
         let challenge_b64 = URL_SAFE_NO_PAD.encode(challenge);
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}","crossOrigin":false}}"#
-        )
-        .into_bytes();
+        let mut client_data = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": origin,
+            "crossOrigin": false,
+        });
+        for (name, value) in client_data_members {
+            client_data[*name] = value.clone();
+        }
+        let client_data_json = client_data.to_string().into_bytes();
 
-        let mut authenticator_data = vec![0u8; 37];
-        authenticator_data[..32].copy_from_slice(&Sha256::digest(rp_id.as_bytes()));
-        authenticator_data[32] = flags;
-        authenticator_data[33..37].copy_from_slice(&sign_count.to_be_bytes());
+        let mut authenticator_data =
+            vec![0u8; stellar_agent_core::approval::webauthn::AUTH_DATA_MIN_BYTES];
+        authenticator_data[..stellar_agent_core::approval::webauthn::RP_ID_HASH_BYTES]
+            .copy_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        authenticator_data[stellar_agent_core::approval::webauthn::FLAGS_OFFSET] = flags;
+        authenticator_data[stellar_agent_core::approval::webauthn::SIGN_COUNT_RANGE]
+            .copy_from_slice(&sign_count.to_be_bytes());
 
         let client_hash = Sha256::digest(&client_data_json);
         let mut sig_payload = Vec::with_capacity(authenticator_data.len() + 32);
@@ -158,7 +169,7 @@ impl SoftwareAuthenticator {
         origin: &str,
         sign_count: u32,
     ) -> AssertionWire {
-        self.sign_assertion(challenge, rp_id, origin, FLAG_UP | FLAG_UV, sign_count)
+        self.sign_assertion(challenge, rp_id, origin, FLAG_UP | FLAG_UV, sign_count, &[])
     }
 }
 
@@ -393,14 +404,14 @@ fn peer_error(code: &'static str) -> std::io::Error {
     std::io::Error::other(code)
 }
 
-/// Checks a supplied pair with the signed listener's pin and TLS configuration owners.
+/// Checks a supplied pair with the listener's pin and TLS configuration owners.
 /// The caller owns and clears the private buffer after this call.
 ///
 /// # Errors
 /// Returns fixed errors for a wrong pin or an invalid certificate/key pair.
 pub fn validate_pinned_pair(pair: &crate::ProvisionedTls, pin: &[u8; 32]) -> std::io::Result<()> {
     crate::tls::verify_pin(pair, pin).map_err(|_| peer_error("peer_pin_mismatch"))?;
-    crate::tls::signed_server_config(pair)
+    crate::tls::server_config(pair)
         .map(|_| ())
         .map_err(|_| peer_error("peer_pair_invalid"))
 }
@@ -630,7 +641,7 @@ pub struct ControlledPages {
 }
 
 impl ControlledPages {
-    /// Serves the supplied control HTML over the existing signed HTTP/1.1 TLS stack.
+    /// Serves the supplied control HTML over the listener's HTTP/1.1 TLS stack.
     ///
     /// # Errors
     /// Returns fixed errors for TLS setup, binding and listener configuration.
@@ -664,7 +675,7 @@ impl ControlledPages {
             key_pem,
             fingerprint_sha256_hex: String::new(),
         };
-        let config = crate::tls::signed_server_config(&tls);
+        let config = crate::tls::server_config(&tls);
         tls.key_pem.fill(0);
         let config = config.map_err(|_| peer_error("control_tls_invalid"))?;
         let listener =
@@ -970,6 +981,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.to_string(), "trust_bundle_unavailable");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut overrides = vec![std::ffi::OsString::new()];
         #[cfg(unix)]
         {

@@ -3,130 +3,36 @@
 
 Usage: check-consolidation.py tree | base REV | event
 
-consolidation-donors.toml records the baseline commit, the change keys in
-merge order with their dependencies, the landed change keys, the donor rows
-and the source-scanning suites.
-feature-gates.toml records the mainnet-write gate counts of every workspace
-member, the gate owners and the retained, ungated and moved identities.
-tree checks the working tree; base checks each first-parent pair from
-merge-base(REV, HEAD) to HEAD, then HEAD against a dirty working tree; event
-selects the pairs from the CI event: a pull request into next checks its
-merge result against its base and, when the landed keys at
-merge-base(BASE_SHA, HEAD_SHA) differ from those at HEAD_SHA, every
-first-parent pair from that merge base to HEAD_SHA;
-an unforced push into next checks every
-first-parent pair it adds; any other event checks the working tree. Other
-commits are read through git ls-tree, git show and git cat-file only.
+consolidation-donors.toml records the baseline commit, the changes in merge
+order, the donor rows and the source-scanning suites. feature-gates.toml
+records the mainnet-write gates of every workspace member. tree checks the
+working tree, base each first-parent pair since the merge base with REV, and
+event the pairs of the CI event. The script reads other commits through git
+ls-tree, git cat-file, git show, git diff and git grep, never a checkout.
 
-Sites are cfg and cfg_attr attributes, outer or inner, cfg! calls and
-required-features entries whose predicate names the feature, read after the
-feature-discipline lexer blanks comments. Polarity comes from every
-assignment of the predicate's atoms: positive is false whenever the feature
-is off, negative false whenever it is on, mixed otherwise. A cfg_attr doc
-string holding compile_fail is a doctest. Any other use of the feature
-string, and CARGO_FEATURE_MAINNET_WRITE, is an unrecognized gate. An
-identity is crate:file-stem::chain::kind name; a statement, expression,
-parameter or cfg! site belongs to its enclosing named item. An enum body
-splits into variants at its top-level commas: each unit, tuple or
-struct-like variant has its own identity, and each field of a struct-like
-variant its own under the variant. A test site is in a test file, in a
-module or item whose cfg is false whenever test is false, under such a
-predicate, or on an item that carries such a cfg before or after the site.
-Routes start at each member's targets: lib, main and bin files and build.rs
-are production roots, top-level tests/, benches/ and examples/ files test
-roots, and a file that any production target names stays production.
-Module forms are read from the whole lexed file of every member file,
-reached or not: every out-of-line mod item (raw identifiers included), every
-path or cfg_attr attribute (a raw r#path or r#cfg_attr name included) with
-any spacing, and every include macro with
-any spacing and delimiter is a candidate, and a candidate that no exact form
-holds is unresolved. A use item that imports include, include_str or
-include_bytes, renamed or not, is unresolved too. All attributes of a mod item count before an exact
-path is chosen. Exact forms resolve by Rust's rules in every reached file: a
-file-level mod line by its default path, a file-level #[path] module and a
-literal include! relative to the declaring file. Any other form (a cfg_attr
-path, a non-literal include!, a mod line or #[path] inside a block) fails as
-an unresolved module form unless a module_form row declares its target and
-class. A row names its form by file and line; a plain mod item, one without
-a path or cfg_attr path attribute whose enclosing blocks are all inline
-modules, it may name by file and module path instead, so the row survives
-line shifts. A file is a test file when a route reaches it and no production
-root reaches it through routes that are not test-gated.
+Rules for one tree:
+  tree  both files are well formed, the recorded counts equal the measured
+        counts, and every module form resolves
+  B5    a landed donor row leaves none of its removed code in production
+  C7    the scanner rows equal the suites that read Rust source
 
-Tree rules: both files exist and hold exactly their known keys with the
-right types; change and landed keys are unique, landed and depends keys are
-known; counts per crate and class equal the measured counts; the literal
-#[cfg(feature = "mainnet-write")] counts under src/ at the baseline commit
-equal BASELINE_LITERALS; each owner span lies in its baseline file and
-covers a baseline site; unassigned counts the production sites whose
-identity no owner span, retained row or moved destination covers, and is 0 in every
-crate once CLOSURE landed; once every change of a migrate owner row landed,
-no production site keeps an identity that row covered, apart from a retained
-one; retained, ungated and moved rows name known changes, and a retained row
-may name a merged commit SHA instead; a change row's optional
-doctests_removed table maps members of feature-gates.toml to positive
-integers; each module_form row holds exactly one of line and module, the
-module path being the inline module names from the file root and the
-declared name joined by ::, and matches exactly one found unresolved form,
-a module row only a plain mod item; each unresolved form has exactly one
-row, a form with two rows enters no lookup, the target exists and the class
-is test or production, and rows are validated before the lookup that
-classifies files is built.
-
-Donor rules (B5): donor keys are unique, owner and deletes are known change
-keys, kind is remove or retain, a retain row has reason, retain and
-delegates_to, each span lies in its baseline file and overlaps no span of
-another row, a symbol belongs to one row, and pending_expansion goes once
-the owner lands. Production code is every file that a production route
-reaches, #[path] targets outside src/ included, with comments, strings and
-test items blanked. Patterns match on tokens: source and pattern reduce to
-identifiers, numbers and punctuation, :: as one token, whitespace ignored;
-a pattern that holds a comment or a numeric literal, read by the source
-lexer, is refused. Once a remove
-row's deletes landed, no absent pattern stays in the production code of its
-scope. Once its owner landed, single has exactly one production definition
-(fn, const, static, static mut, struct, enum, union, type, trait, mod or
-macro_rules! item) in that code, no production function body of the scope
-but single holds a sequence in order, and each retained adapter exists and
-its body names delegates_to. A function body is the first { group after
-its name at depth zero of (), [] and <> (the > of -> closes nothing), with
-() and [] groups and { groups inside <> skipped whole, and nested fn items
-excluded; the same span keys C7 allowlists. A function whose signature holds
-a macro invocation (a name, ! and a group) is refused by these checks as a
-macro in a function signature, naming the file and the function; the never
-type of -> ! is no macro.
-Scanner rules (C7): suites are unique, and the scanner
-rows equal the member src/ and tests/ files that read Rust source, with
-their reads (an include_str! of one literal .rs file, any spacing around
-its !, or a .rs path literal with a slash outside a path attribute) and
-their allowlist constants with element counts, each keyed by its name
-under its innermost enclosing function; two functions of one name in one
-suite that declare the same constant fail as ambiguous, naming both lines;
-an include_str! of any other argument fails as an unresolved source read.
-
-Pair rules (parent to child) cover the members of both trees and the
-declared ones; a member that leaves the workspace or is renamed falls to
-zero in every class and keeps an all-zero crate row: schema and baseline stay; landed and change
-keys cannot be removed, and ungated and moved are append-only; each class
-count except doctest, and each unassigned count, only falls; an identity
-whose gates fall to zero needs an ungated row or a moved row from it; a
-moved row stays in its crate and moves a gated identity; no gate site but a
-doctest lands on an ungated identity or inside one; a newly gated identity
-needs a retained row that the pair adds, at any position, of any change
-the pair lands, or a moved row to it; R6: a member's doctest count may
-fall only when the changes the pair lands declare doctests_removed for it
-with exactly the number removed, and a declaration for a member whose count
-did not fall fails too; a rise is allowed. B6: a donor row is never
-removed, changes or is added only when its owner or deletes is among the
-keys the pair lands, and never after its deletes landed; the pair that
-adds the first donor rows adds them freely. No scanner allowlist count rises, and a suite
-that the parent lacks counts from an empty allowlist.
+Rules for a pair, from parent to child:
+  pair  the baseline stays, no landed key or change row goes, ungated and
+        moved are append-only, and no unassigned count or allowlist rises
+  R2    no class count except doctest rises
+  R3    an identity that loses its gates has an ungated or a moved row
+  R4    no gate returns to an ungated identity
+  R5    a newly gated identity has a new retained or moved row
+  R6    a doctest count falls only by the declared number
+  B6    a donor row changes only with its owner or its deletion, and after its
+        deletion landed only by a rename
 """
 import bisect
 import fnmatch
 import itertools
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -180,7 +86,7 @@ TOKEN = re.compile(r'#\s*!?\s*\[|\bcfg!\s*\(|[{};]')
 INCLUDE = r'\binclude\s*!\s*[(\[{]'
 PATH_ARG = re.compile(r'\bpath\s*=')  # A cfg_attr that carries path.
 CANDIDATE = re.compile(r'(?<![\w$])mod\s+(?:r#)?\w+\s*;|#\s*!?\s*\[\s*(?:r#)?(path|cfg_attr)\b|' + INCLUDE)
-# A source read of a scanner suite: include_str! of a file, any spacing and delimiter.
+# An include_str! call, with any spacing and delimiter.
 READ = re.compile(r'\binclude_str\s*!\s*[(\[{]')
 PLAIN_READ = re.compile(r'include_str\s*!\s*[(\[{]\s*"[^"]*"\s*[)\]}]')  # One string literal argument.
 # A use item that imports an include macro, renamed or not.
@@ -188,6 +94,8 @@ INCLUDE_USE = re.compile(r'\buse\b[^;]*\binclude(?:_str|_bytes)?\b')
 # Removal-check tokens of blanked code: :: as one token, an identifier (r#name as name) or number, one punctuation mark.
 LEX = re.compile(r'::|(?:r#)?\w+|\S')
 DEFINES = ('fn', 'const', 'static', 'static mut', 'struct', 'enum', 'union', 'type', 'trait', 'mod', 'macro_rules !')
+# The donor row fields that name code, which a rename may change after the deletion landed.
+RENAMED = ('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')
 ALLOWLIST = re.compile(r'\b(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:[^=;]*=\s*&?\s*\[')
 ALLOW_NAME = re.compile(r'ALLOW|EXEMPT|PERMIT|EXCEPT|ACCEPT|KNOWN|IGNORE|SKIP')
 PRED = re.compile(r'\s*(?:(?P<word>[A-Za-z_]\w*)|(?P<string>"[^"]*")|(?P<punct>[(),=]))')
@@ -195,9 +103,10 @@ SPAN = re.compile(r'([^:\s]+):(\d+)(?:-(\d+))?')
 ANALYSES, LEXED = {}, {}
 
 
-def git(*args, check=True):
-    result = subprocess.run(['git', *args], capture_output=True, text=True)
-    if check and result.returncode:
+def git(*args, check=True, answers=(0,)):
+    """The output of git; with check, an exit code outside answers raises git's error text."""
+    result = subprocess.run(['git', *args], capture_output=True, text=True, encoding='utf-8')
+    if check and result.returncode not in answers:
         raise ValueError(f'git {" ".join(args)}: {result.stderr.strip()}')
     return result.stdout if check else (result.returncode, result.stdout.strip())
 
@@ -273,6 +182,8 @@ def never(node, fixed):
 
 
 def polarity(node):
+    """positive when the predicate needs the feature, negative when it needs
+    the feature off, mixed otherwise, over every assignment of its atoms."""
     if never(node, {ATOM: False}):
         return 'positive'
     return 'negative' if never(node, {ATOM: True}) else 'mixed'
@@ -299,13 +210,11 @@ def scope_name(code, start, end):
 
 
 def functions(code, tests):
-    """Each fn item of code: its name, the offset of fn, its body span and whether a test range holds it.
+    """The fn items of code that have a body.
 
     The body is the first { group after the name at depth zero of (), [] and
-    <>, where the > of -> closes nothing; () and [] groups, and { groups
-    inside <>, are skipped whole. An item that reaches ; first has no body.
-    macro marks a signature that holds a macro invocation: a name, ! and a
-    group, or a name and ! just before the chosen body."""
+    <>, where the > of -> closes nothing. macro marks a signature that holds
+    a macro invocation, because its text can hide where the body starts."""
     found = []
     for m in re.finditer(r'(?<![\w$])fn\s+(?:r#)?(\w+)', code):
         pos, depth = m.end(), 0
@@ -327,12 +236,11 @@ def functions(code, tests):
 def scanner_reads(out, code, values, line):
     """The .rs files one file reads as source, and its allowlists.
 
-    A read is an include_str! of one string literal naming a .rs file, any
-    spacing around its !, or a string literal naming a .rs path with a slash
-    outside a #[path] attribute. An include_str! of any other argument is
-    recorded by line as unread, so the scanner rule refuses it instead of
-    dropping it. An allowlist is keyed by its name, under the name of its
-    innermost enclosing function when it has one."""
+    A read is an include_str! of one .rs string literal, or a string literal
+    naming a .rs path with a slash outside a #[path] attribute. An
+    include_str! whose argument is no single string literal goes to unread,
+    which the scanner rule refuses. An allowlist is keyed by its name, under
+    the name of its innermost enclosing function when it has one."""
     reads, out['unread'] = set(), []
     for m in READ.finditer(code):
         if PLAIN_READ.match(code, m.start()):
@@ -359,7 +267,14 @@ def scanner_reads(out, code, values, line):
 
 
 def analyse(text):
-    """Gate sites, test ranges, module declarations and includes of one Rust file."""
+    """Gate sites, test ranges, module declarations and includes of one Rust file.
+
+    A site is a cfg or cfg_attr attribute or a cfg! call whose predicate names
+    the feature. Its tail names the enclosing items and the item it gates; a
+    statement, expression or parameter belongs to its enclosing item. A
+    cfg_attr doc string that holds compile_fail is a doctest. free holds every
+    other use of the feature string.
+    """
     code, values = blank(text)
     starts = [0] + [m.end() for m in re.finditer('\n', code)]
     line = lambda pos: bisect.bisect_right(starts, pos)
@@ -523,8 +438,8 @@ def form_rows(tree, unresolved):
     form (file, line, module path) each declares, and the errors of the others.
 
     A row holds exactly one of line and module and matches exactly one of the
-    unresolved forms; a module row matches only a plain mod item, whose module
-    path is set. A form that two rows match enters no lookup."""
+    unresolved forms. A module row matches only a plain mod item and survives
+    line shifts. A form that two rows match enters no lookup."""
     try:
         rows = tomllib.loads(tree.read(DONORS) or '').get('module_form', [])
     except tomllib.TOMLDecodeError:
@@ -588,7 +503,7 @@ class Tree:
         if path not in self.blobs:
             return None
         if path not in self.texts:
-            self.texts[path] = (pathlib.Path(path).read_text() if self.rev is None
+            self.texts[path] = (pathlib.Path(path).read_text(encoding='utf-8') if self.rev is None
                                 else git('cat-file', 'blob', self.blobs[path]))
         return self.texts[path]
 
@@ -605,8 +520,8 @@ class Tree:
 
     def grep(self, *patterns):
         args = [arg for pattern in patterns for arg in ('-e', pattern)]
-        code, output = git('grep', '-l', '-I', *(['--untracked'] if self.rev is None else []), *args,
-                           *([self.rev] if self.rev else []), '--', '*.rs', check=False)
+        output = git('grep', '-l', '-I', *(['--untracked'] if self.rev is None else []), *args,
+                     *([self.rev] if self.rev else []), '--', '*.rs', answers=(0, 1))  # 1 is no match.
         return sorted(line.split(':', 1)[1] if self.rev else line for line in output.splitlines() if line)
 
     def analysis(self, path):
@@ -638,10 +553,8 @@ class Tree:
 
         Roots are each member's targets: lib, main and bin files and build.rs
         are production; top-level tests/, benches/ and examples/ files are
-        test. From each reached file, a file-level mod line resolves by Rust's
-        default path (beside a mod.rs-like file, under its stem otherwise), a
-        file-level #[path] module and a literal include! relative to the file;
-        a module_form row stands for an unresolved form. A file is test-only
+        test. Module lines and literal includes resolve by Rust's rules, and a
+        module_form row stands for an unresolved form. A file is test-only
         when a route reaches it and no production root reaches it through
         routes that are not test-gated."""
         if 'routes' in self.cache:
@@ -666,13 +579,13 @@ class Tree:
             for kind in ('lib', 'bin', 'test', 'bench', 'example'):
                 for entry in manifest.get(kind, []) if kind != 'lib' else [manifest.get('lib', {})]:
                     if 'path' in entry:
-                        root(os.path.normpath(f'{directory}/{entry["path"]}'), kind not in ('lib', 'bin'))
+                        root(posixpath.normpath(f'{directory}/{entry["path"]}'.replace('\\', '/')), kind not in ('lib', 'bin'))
         declared, row_errors = form_rows(self, unresolved)
         queue = [(path, True) for path in roots if path in self.blobs]
         seen = set(queue)
         while queue:
             path, mod_rs = queue.pop()
-            here = os.path.dirname(path) if mod_rs else path[:-3]
+            here = posixpath.dirname(path) if mod_rs else path[:-3]
             for kind, value, test, line in self.analysis(path)['forms']:
                 if kind == 'unresolved':
                     row = declared.get((path, line, value))
@@ -680,7 +593,7 @@ class Tree:
                 elif kind == 'mod':
                     found = [(f'{here}/{value}.rs', test, False), (f'{here}/{value}/mod.rs', test, True)]
                 else:
-                    found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]
+                    found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\', '/'))), test, True)]
                 for target, gated, child_rs in found:
                     if target in self.blobs:
                         # Edges join (file, mod.rs mode) nodes: each way of loading a
@@ -796,6 +709,13 @@ def baseline_spans(base, texts, where, errors):
 
 
 def check_tree(tree, errors, baselines={}):
+    """The rules for one tree; returns both inventories, None for one that does not load.
+
+    unassigned counts the production sites, doctests excluded, that no owner
+    span, retained row or moved destination covers. It is 0 once CLOSURE
+    landed. Once every change of a migrate owner landed, only a retained
+    identity of its spans keeps a gate in production. A retained row may
+    name a merged commit instead of a change."""
     donors = load(tree, DONORS, 'donors', errors)
     gates = load(tree, GATES, 'gates', errors)
     for name, data in ((DONORS, donors), (GATES, gates)):
@@ -829,6 +749,9 @@ def check_tree(tree, errors, baselines={}):
                 errors.append(f'{DONORS}: change {row["key"]}: doctests_removed names unknown member {member}')
             elif not I(count) or count < 1:
                 errors.append(f'{DONORS}: change {row["key"]}: doctests_removed for {member} must be a positive integer')
+    for key, depends in sorted((row['key'], row['depends']) for row in donors['change'] if row['key'] in landed):
+        for dep in sorted(dep for dep in depends if dep in known and dep not in landed):
+            errors.append(f'{DONORS}: landed {key} depends on unlanded {dep}')
     sites, free = tree.sites()
     errors.extend(free)
     unresolved, declared, row_errors = tree.routes()[1:4]
@@ -910,7 +833,10 @@ def find(pattern, code, start=0):
 
 
 def check_donor_rows(tree, donors, known, landed, base, errors):
-    """B5: the donor rows of a tree, and C7: its scanner rows."""
+    """B5: the donor rows of a tree, and C7: its scanner rows.
+
+    A pattern with a comment or a number is refused. pending_expansion goes
+    when the owner lands."""
     claimed, ranges = {}, []
     for row in donors.get('donor', []):
         where = f'{DONORS}: donor {row["key"]}'
@@ -946,7 +872,13 @@ def in_scope(path, scope):
 
 
 def check_donor(tree, row, landed, where, errors):
-    """The closure checks of one donor row once its deleting change or its owner landed."""
+    """The closure checks of one donor row.
+
+    Once deletes landed, a remove row leaves no absent pattern in production
+    code. Once the owner landed, single has one production definition, no
+    other function holds a sequence in order, and each retained adapter
+    names delegates_to. A macro in a function signature is refused where the
+    body matters."""
     scope = row['scope'] or sorted(tree.members().values())
     removal = row['kind'] == 'remove' and row['deletes'] in landed
     if not removal and row['owner'] not in landed:
@@ -1041,9 +973,72 @@ def check_scanners(tree, donors, errors):
             errors.append(f'{DONORS}: scanner {suite}: allowlists differ from the measured {found[suite]["allowlists"]}')
 
 
+def flat(value):
+    """The strings of a donor row field in order, each list led by its length."""
+    return [value] if S(value) else [len(value), *itertools.chain.from_iterable(map(flat, value))]
+
+
+def row_renames(old, new):
+    """The (scoped, old, new) paths of scope and names by which two donor rows differ; ValueError for any other difference."""
+    if old.keys() != new.keys():
+        raise ValueError('a field appears or disappears')
+    pairs = set()
+    for field in sorted(new):
+        if old[field] == new[field]:
+            continue
+        if field not in RENAMED:
+            raise ValueError(f'{field} differs')
+        for before, after in zip(flat(old[field]), flat(new[field])):
+            if I(before):
+                if before != after:
+                    raise ValueError(f'a list of {field} has {after} entries, not {before}')
+                continue
+            words, others = ([text] if field == 'scope' else lexed(text)[0].split('\0') for text in (before, after))
+            if len(words) != len(others):
+                raise ValueError(f'{before!r} and {after!r} differ in their token count')
+            pairs.update((field == 'scope', *pair) for pair in zip(words, others) if pair[0] != pair[1])
+    return pairs
+
+
+def exists(tree, name):
+    """Whether the production code of tree defines the identifier name."""
+    return name.isidentifier() and any(name in tree.read(path) and definitions(tree.production(path), name)
+                                       for path in tree.routes()[4])
+
+
+def rename_faults(parent, child, changed):
+    """Why each changed donor row, (old, new) by key, is more than a rename; a mere rename has no entry.
+
+    Old names are defined only in the parent and new names only in the child.
+    git finds every Rust file of an old path under the new one, and old and
+    new pair one to one across the rows."""
+    renames, faults = {}, {}
+    for key, (old, new) in changed.items():
+        try:
+            renames[key] = row_renames(old, new)
+        except ValueError as error:
+            faults[key] = str(error)
+    moved = git('diff', '-M', '-l0', '--name-status', '--diff-filter=R', '-z', parent.rev, *filter(None, [child.rev])).split('\0')
+    moved = dict(zip(moved[1::3], moved[2::3]))
+    every = set().union(*renames.values())
+    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):
+        if sum(scoped == s and (old == a or new == b) for s, a, b in every) > 1:
+            faults.setdefault(key, f'{old} -> {new} is not one to one')
+        if scoped and {moved.get(path) == new.rstrip('/') + path[len(old.rstrip('/')):]
+                       for path in parent.blobs if in_scope(path, [old])} != {True}:
+            faults.setdefault(key, f'git finds no rename of {old} to {new}')
+        for name, side, tree, other in () if scoped else ((old, 'parent', parent, child), (new, 'child', child, parent)):
+            if not exists(tree, name):
+                faults.setdefault(key, f'the {side} does not define {name}')
+            elif exists(other, name):
+                faults.setdefault(key, f'{name} is defined on both sides')
+    return faults
+
+
 def check_donor_pair(parent, child, old_donors, donors, changes, errors):
-    """B6: donor rows close and are never deleted, and change only with their owner or deletion; no allowlist grows."""
+    """B6: donor rows are never deleted, change only with their owner or deletion, and after it only by a rename; no allowlist grows."""
     old, rows = ({row['key']: row for row in data.get('donor', [])} for data in (old_donors, donors))
+    closed = {}
     # The pair that adds the first donor rows initializes them; after it, an added row is a change too.
     for key in sorted(old.keys() | (rows.keys() if old else set())):
         row, verb = old.get(key, rows.get(key)), 'changed' if key in old else 'added'
@@ -1051,9 +1046,11 @@ def check_donor_pair(parent, child, old_donors, donors, changes, errors):
             errors.append(f'pair: donor row {key} removed')
         elif rows[key] != old.get(key):
             if row['deletes'] in old_donors['landed']:
-                errors.append(f'pair: donor row {key} {verb} after its deletion landed')
+                closed[key] = old.get(key, {}), rows[key]
             elif row['owner'] not in changes and row['deletes'] not in changes:
                 errors.append(f'pair: donor row {key} {verb} without landing its owner or deletion')
+    for key, fault in rename_faults(parent, child, closed).items():
+        errors.append(f'pair: donor row {key} changed after its deletion landed: {fault}')
     old_scan = measured_scanners(parent)[0]
     for suite, row in measured_scanners(child)[0].items():
         before = old_scan.get(suite, {}).get('allowlists', {})  # A suite the parent lacks starts empty.
@@ -1071,6 +1068,12 @@ def gated(sites):
 
 
 def check_pair(parent, child, errors):
+    """The rules from a parent tree to its child, after the rules for the child.
+
+    A moved row starts from an identity that was gated or from the target of
+    an earlier row that the pair adds, and stays in its crate. A retained row
+    justifies a new gate only when the pair adds it for a change the pair
+    lands."""
     before = len(errors)
     donors, gates = check_tree(child, errors)
     if donors is None or gates is None:
@@ -1113,11 +1116,13 @@ def check_pair(parent, child, errors):
     ungated = {(r['crate'], r['identity']) for r in gates.get('ungated', [])}
     new_moves = gates.get('moved', [])[len(old_gates.get('moved', [])):]
     moved = {(r['crate'], r['from']) for r in gates.get('moved', [])}
+    movable = set(was)
     for row in new_moves:
         if not (row['from'].startswith(row['crate'] + ':') and row['to'].startswith(row['crate'] + ':')):
             errors.append(f'R3: moved {row["from"]} -> {row["to"]} crosses crates')
-        if (row['crate'], row['from']) not in was:
+        if (row['crate'], row['from']) not in movable:
             errors.append(f'R3: moved {row["from"]} was not gated')
+        movable.add((row['crate'], row['to']))
     for key in sorted(was.keys() - now.keys()):
         if key not in ungated and key not in moved:
             errors.append(f'R3: {key[1]} lost its gates without an ungated row')
@@ -1172,6 +1177,13 @@ def landed(rev):
 
 
 def main(argv):
+    """Select the trees or pairs and print the errors.
+
+    base ends with HEAD against a dirty working tree. event checks a pull
+    request into next as its merge result against its base, and also by its
+    first-parent pairs when it changes the landed keys. An unforced push into
+    next with a previous commit is checked by its first-parent pairs. Any other
+    event checks the working tree."""
     errors, env = [], os.environ
     try:
         if argv[1:] == ['tree']:

@@ -1,316 +1,141 @@
-//! `stellar-agent tx status <HASH>` — reconcile one submitted transaction
-//! against the chain.
+//! `tx status`: looks up one submission on the chain and reconciles the wallet's records with it.
 //!
-//! # What it is for
+//! It is the answer to `submission.tx_timeout`. Building and sending the payment again is not,
+//! because the first transaction can still apply and the payment would go out twice. No step here
+//! sends a transaction. `--retry-recovery` collects evidence only and authorizes no successor.
 //!
-//! A value verb records its submission before the transaction is sent, so a
-//! submission whose confirmation never arrived leaves a receipt behind. It
-//! also leaves a spending-window reservation when the policy produced window
-//! entries for the submission. Those hold the operator's caps and the
-//! wallet's duplicate check. This verb asks the endpoint what became of the
-//! transaction. It records a reported success on the receipt and classifies
-//! a missing transaction against the endpoint's retention. Accounting expiry
-//! ends the reservation independently of any answer.
-//!
-//! It is also the answer to `submission.tx_timeout`: rebuilding and
-//! re-submitting the same intent is never the answer, because the sequence the
-//! transaction consumes may already be spent by it.
-//!
-//! # What it changes
-//!
-//! The endpoint answers below are those of an ordinary testnet exposure. A
-//! mainnet subject and a protected testnet target follow the recovery results
-//! below, and a testnet hold the exposure classification keeps settles on no
-//! endpoint answer; accounting expiry applies to every hold.
-//!
-//! - `SUCCESS` is recorded on the receipt as a report, unless the receipt of
-//!   an untimed hold already records another outcome, which it keeps.
-//!   The reservation keeps counting through the transaction's accounting
-//!   horizon. No submitted row is written, and the pending row stays open.
-//! - A reported failure or missing transaction does not release possible
-//!   spending. `FAILED`, and `NOT_FOUND` with a consumed sequence or a ledger
-//!   close time past the time bound, keep the reservation, preserve the
-//!   existing receipt status, and owe no `value_action_failed` row.
-//! - The accounting horizon is the later of the signed time bound and the
-//!   first local success observation, plus each affected window's duration.
-//!   Once it has passed on this host's clock, the reservation ends with the
-//!   outcome unknown, and no failed row is owed. A `pending` or `ambiguous`
-//!   receipt is marked ambiguous with `release_code`
-//!   `submission.accounting_expired`; a receipt with another status keeps its
-//!   status and code. Every projected receipt carries the decision
-//!   identifier. The expiry owes one `submission_accounting_expired` audit event,
-//!   which this verb delivers from the verified window state. An absent
-//!   receipt is rebuilt from the committed expiry.
-//! - The receipt is display data. `record` carries
-//!   `settlement_evidence: "unavailable"`, and no receipt status writes an
-//!   audit row.
-//! - When the submission ledger predates the endpoint's retention floor,
-//!   `NOT_FOUND` proves nothing, so the reservation stands. A `pending` or
-//!   `ambiguous` receipt is marked ambiguous and keeps any release evidence
-//!   it already carries; `tx receipt clear` resolves it. The receipt of an
-//!   untimed hold keeps a recorded outcome. Any other receipt refuses
-//!   the transition, which the verb logs as a receipt write failure. An
-//!   absent receipt leaves an authenticated hold marked `operator_required`
-//!   unless the hold records a reported success.
-//!
-//! No step sends the transaction again.
-//!
-//! # Settlement readiness
-//!
-//! The selectors resolve first; settlement readiness is checked only for a
-//! selected transaction hash. A target with protected opening requirements,
-//! every mainnet target and a testnet target whose retained operation opened
-//! protected, runs the steps above only after the enablement verifies, with
-//! clients built from the profile whose primary and oracle hosts the signed
-//! policy binds. When the signed policy has a `[mainnet]` table and the
-//! enablement does not verify, the verb refuses with
-//! `profile.mainnet_enablement_invalid` before any client is built. When the
-//! owner key or the signed policy does not load and the installation holds an
-//! enablement nonce, or its nonce entry is unreadable, the verb refuses with
-//! that load's code before any client is built. A profile without an
-//! enablement record, because its verified policy has no `[mainnet]` table
-//! or its installation holds no enablement nonce, runs no reconciliation,
-//! recovery or release, and `--retry-recovery` has no effect. A protected
-//! testnet target under a profile whose current requirements are standard
-//! runs none of them either, without the check, and its stored provenance
-//! stays as it opened. Every wallet-owned mainnet transaction and every
-//! protected testnet target without a checked decision reports `UNKNOWN`
-//! with no primary fallback; any other hash uses the primary endpoint's
-//! lookup.
-//!
-//! # Recovery results
-//!
-//! For a managed mainnet attempt, `recovery` carries each attempt's typed
-//! result (`Included`, `NeverApplicable` or `NeedsEvidence`), its retry
-//! class, earliest retry time and next action, plus any refusal code. A
-//! protected Testnet target with a retained attempt carries the same object
-//! from its cached results; a compacted tombstone carries no `recovery` object.
-//! Paired Testnet recovery stays deferred, so an attempt without a checked
-//! decision stays `NeedsEvidence` with its stored reason, and
-//! `--retry-recovery` starts no run.
-//! Recovery runs from maxTime + 6 s, the reported earliest retry time;
-//! before it the verb sends no recovery request. An inclusion decision needs
-//! the primary and the oracle to report the same inclusion. It ends the hold
-//! and writes
-//! one `operation_transition` audit row with the evidence digest and both
-//! ledgers. A disagreement decides nothing and keeps the hold.
-//! `--retry-recovery` starts one new bounded evidence run for a stopped
-//! attempt, also before its retry time or after `RetriesExhausted`. That run
-//! resets the attempt's run count to one, so at most 15 automatic runs
-//! follow. It refuses a live lease, an earlier clock and unusable metadata.
-//! It collects evidence only: it never resubmits and authorizes no
-//! successor.
-//!
-//! # Selectors
-//!
-//! `HASH`, `--business-id`, or both select the submission. Neither refuses
-//! with `validation.usage_error`. On either network the selectors resolve
-//! from the authenticated window before settlement readiness and recovery:
-//! both must name one operation, an unknown business id refuses with
-//! `operation.unknown`, and a business id alone targets the operation's
-//! latest exposed classic hash, or reads no network when it has none.
-//! `operation` projects the stored state, attempts, last transition, bucket
-//! hold, awaiting approval and result, or is null for a hash no operation
-//! exposed. A selected tombstone with protected provenance and no checked
-//! decision reports `UNKNOWN` with no request.
+//! [`submission_flow::transaction_status`] defines the lookup of a target that may settle and
+//! [`submission_flow::transaction_status_unsettled`] the lookup of one that may not.
+//! [`settlement_readiness`] chooses between them. Neither releases possible spending because one
+//! endpoint reports a failure or a missing transaction; see [`PersistedWindowStore::reconcile_due`]
+//! for the rule.
 //!
 //! # Concurrency
 //!
-//! Mainnet recovery, the checked receipt repair of a mainnet or protected
-//! testnet target, and the delivery of an unacknowledged accounting audit
-//! event each need the audit writer's exclusive lock, and the verb acquires
-//! the writer only for them. While another process, such as an MCP server,
-//! holds that profile's writer, the verb still reconciles, reports and exits
-//! 0. It skips recovery, reports `recovery.refusal.code`
-//! `audit.chain_key_unavailable` and keeps the hold. An owed event stays
-//! owed, and the refusal is logged at WARN with `audit.writer_locked`. Stop
-//! that server and run the verb again to settle and deliver. The server
-//! acquires its writer when needed, including for V1 reservation
-//! reconciliation during simulation. The registry normally retains it until
-//! exit. A replaced-file
-//! refusal during acquisition marks it for eviction; a later acquisition
-//! drops it once callers release it.
+//! While another process, such as an MCP server, holds the profile's audit writer, the verb still
+//! answers with exit code 0. Checked recovery does not run, and an owed audit event stays owed. The
+//! reconciliation needs no writer, so it can still end a hold whose accounting horizon has passed.
 //!
-//! # Exit codes
-//!
-//! - 0 when the lookup completes, whatever the chain reported.
-//! - 1 when the profile, the record, or the endpoint could not be reached.
+//! When the lock prevents recovery or receipt repair, `recovery.refusal` explains how to retry.
+//! A checked decision whose receipt is already projected needs no writer. Owed audit events
+//! are reported separately by the accounting drain.
 
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_network::policy_state::{
     BusinessId, OperationProjection, PersistedWindowStore, StatusSelectors,
 };
-use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
+use stellar_agent_network::submission_flow::{
+    self, ReceiptStatusProjection, StatusFailure, StatusRequest,
+};
 
+use crate::common::help;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
-use crate::common::render::render_json;
+use crate::common::render::{print_error, print_success, render_field_lines};
 use crate::common::resolve_profile_name;
 
 /// Arguments for the `tx status` subcommand.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct StatusArgs {
-    /// Transaction hash to reconcile, 64 lowercase hex characters.
-    ///
-    /// This is the `details.tx_hash` a `submission.tx_timeout` response
-    /// carries. Optional when `--business-id` is given.
+pub(crate) struct StatusArgs {
+    /// Transaction hash, 64 lowercase hex characters. Optional with `--business-id`.
     #[arg(value_name = "HASH")]
-    pub tx_hash: Option<String>,
+    pub(crate) tx_hash: Option<String>,
 
-    /// Business id of the retained operation to report, on either network.
-    /// With HASH, both must name the same operation. An unknown id refuses
-    /// with `operation.unknown`.
+    /// The `--business-id` of the payment. With `HASH`, both must name the same one.
     #[arg(long = "business-id", value_name = "ID")]
-    pub business_id: Option<String>,
+    pub(crate) business_id: Option<String>,
 
-    /// Profile whose submission records and spending window are reconciled.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
+    pub(crate) profile: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub output: OutputFormat,
 
-    /// Start one new bounded recovery run for this hash's stopped mainnet
-    /// attempt, also before its retry time or after its runs are exhausted.
-    /// The run collects evidence only and never sends a transaction. It has
-    /// no effect on testnet.
+    /// Check a stopped payment of a protected profile once more, now. It sends no transaction.
     #[arg(long)]
-    pub retry_recovery: bool,
+    pub(crate) retry_recovery: bool,
 }
 
-/// The wallet's record of one submission, as reported to the operator.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
 struct RecordView {
-    /// The envelope hash the record is stored under. `tx receipt clear` takes
-    /// this value.
-    envelope_hash: String,
-    /// The receipt's settled status.
-    status: String,
-    /// Stable wire code for a failed submission.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure_code: Option<String>,
-    /// The ledger the transaction confirmed in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<u32>,
-    /// The source account, redacted first-5-last-5.
-    source_redacted: String,
-    /// The sequence number the transaction consumes.
-    sequence: i64,
-    /// Whether the transaction was sent.
-    submitted: bool,
-    /// Whether a spending-window reservation is still open for it.
-    reservation_open: bool,
-    /// A display observation or the accounting disposition, such as
-    /// `submission.accounting_expired`. Absent when the receipt records none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_code: Option<&'static str>,
-    /// Always `"unavailable"`: no receipt field authenticates a settlement.
-    settlement_evidence: &'static str,
-    /// The authenticated accounting decision a projection recorded. A copied
-    /// identifier proves nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    settlement_decision_id: Option<String>,
-    /// Complete payment provenance carried by the receipt.
+    #[serde(flatten)]
+    projection: ReceiptStatusProjection,
     #[serde(flatten)]
     destinations: stellar_agent_core::profile::receipt::DestinationFields,
 }
 
-/// Authenticated hold identity, available even when its receipt is absent.
+/// The authenticated hold, reported even when its receipt is absent.
 #[derive(Debug, Serialize)]
 struct ReservationView {
     envelope_hash: String,
     operator_required: bool,
 }
 
-/// Success payload for the `tx status` envelope.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct StatusData {
-    /// The transaction hash that was reconciled; absent when a business id
-    /// names an operation with no exposed hash.
+    /// Absent when a business id names an operation with no exposed hash, or whose open attempt
+    /// has none yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
-    /// The business id the call named.
     #[serde(skip_serializing_if = "Option::is_none")]
     business_id: Option<BusinessId>,
-    /// What the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`); for a
-    /// wallet-owned mainnet subject and a protected testnet target, the
-    /// checked recovery result or `UNKNOWN`.
+    /// The endpoint's answer (`SUCCESS`, `FAILED` or `NOT_FOUND`). For a mainnet transaction of the
+    /// wallet and a protected testnet target, the checked result or `UNKNOWN`.
     #[serde(skip_serializing_if = "Option::is_none")]
     chain_status: Option<String>,
-    /// The ledger the endpoint reports the transaction in.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<u32>,
-    /// The wallet's record of the submission, when it holds one.
+    /// Absent when no receipt exists, also while `reservation` shows a hold.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<RecordView>,
-    /// A held debit, including an orphan requiring operator recovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     reservation: Option<ReservationView>,
-    /// Typed recovery results and any refusal for managed mainnet attempts
-    /// and protected testnet targets.
+    /// Present only for mainnet transactions of the wallet and protected testnet targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<serde_json::Value>,
-    /// The stored operation the selectors name; null otherwise.
     operation: Option<OperationProjection>,
 }
 
 /// Runs `tx status`.
 ///
-/// Returns an exit code: `0` on success, `1` on any error.
-pub async fn run(args: &StatusArgs) -> i32 {
-    if args
-        .tx_hash
-        .as_deref()
-        .is_some_and(|hash| !is_tx_hash(hash))
-    {
-        render_json(&Envelope::<()>::err_raw(
-            "validation.address_invalid",
-            "HASH must be 64 lowercase hex characters",
-        ));
-        return 1;
-    }
+/// Returns `0` when the lookup completes, whatever the chain reports. Returns `1` on a refusal and
+/// when the answer cannot be printed.
+pub(crate) async fn run(args: &StatusArgs) -> i32 {
     let selectors =
         match StatusSelectors::parse(args.tx_hash.as_deref(), args.business_id.as_deref()) {
             Ok(selectors) => selectors,
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         };
 
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // The same origin rule the value verbs use. A zero-config operator's
-    // submission is recorded on a synthesized profile, and the verb that
-    // settles it has to be runnable on that same profile: refusing here would
-    // leave a dropped submission holding its sequence with nothing able to
-    // free it.
+    // The origin rule of the value verbs. A dropped submission on a synthesized profile would
+    // otherwise hold its sequence with no command able to free it.
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(e.code(), e.message()));
+            print_error(&Envelope::err_raw(e.code(), e.message()), args.output);
             return 1;
         }
     };
     if let Err(e) = stellar_agent_network::keyring::init_platform_keyring_store() {
-        render_json(&Envelope::<()>::err(&e));
+        print_error(&Envelope::err(&e), args.output);
         return 1;
     }
 
-    // The target is selected from the authenticated window first, on either
-    // network; an unknown or mismatched selector and a target without an
-    // exposed hash never reach settlement readiness or a client.
+    // Before the enablement check and any client, so an unknown or mismatched selector sends no
+    // request.
     let window = PersistedWindowStore::for_profile(&resolved.name);
     let target = match submission_flow::select_status(&profile, &window, &selectors) {
         Ok(target) => target,
         Err(error) => {
-            render_json(&status_error_envelope(error));
+            print_error(&status_error_envelope(error), args.output);
             return 1;
         }
     };
@@ -319,7 +144,7 @@ pub async fn run(args: &StatusArgs) -> i32 {
             let settle = match settlement_readiness(&resolved, &profile, &window, &target) {
                 Ok(settle) => settle,
                 Err(refusal) => {
-                    render_json(&refusal);
+                    print_error(&refusal, args.output);
                     return 1;
                 }
             };
@@ -341,35 +166,34 @@ pub async fn run(args: &StatusArgs) -> i32 {
         None => StatusData::default(),
     };
     match submission_flow::operation_projection(&profile, &window, &target) {
-        Ok(operation) => {
-            render_json(&Envelope::ok(StatusData {
+        Ok(operation) => print_success(
+            &mut std::io::stdout(),
+            StatusData {
                 business_id: selectors.business_id,
                 operation,
                 ..data
-            }));
-            0
-        }
+            },
+            args.output,
+            render_field_lines,
+        ),
         Err(error) => {
-            render_json(&status_error_envelope(error));
+            print_error(&status_error_envelope(error), args.output);
             1
         }
     }
 }
 
-/// Whether the lookup of the selected `target` may settle.
+/// Whether the lookup of `target` may settle its records.
 ///
-/// A target whose opening requirements are standard settles, as ordinary
-/// testnet does. Protected requirements, a mainnet profile's and a protected
-/// testnet target's, settle only on a verified enablement, whose record
-/// binds the primary and oracle hosts the clients are built from. A profile
-/// whose current requirements are not protected cannot pass that check, so
-/// its protected target is looked up without settlement and without the
-/// check. A profile without an enablement record answers without settlement.
+/// A target that opened standard may. A protected one, and every one on mainnet, may only when the
+/// enablement verifies, because that record binds the hosts of the primary and the oracle. A
+/// profile that is standard now cannot pass that check, so the answer is `false` without it. It is
+/// also `false` for a profile without an enablement record.
 ///
 /// # Errors
 ///
-/// The window's read refusal for invalid stored provenance, and the
-/// refusals of [`crate::commands::policy_engine::settlement_enablement`].
+/// The window's refusal of invalid stored provenance, and the refusals of
+/// [`crate::commands::policy_engine::settlement_enablement`].
 fn settlement_readiness(
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -393,9 +217,7 @@ fn settlement_readiness(
     .map(|record| record.is_some())
 }
 
-/// Reconciles `tx_hash` into its hash view, or renders the refusal and
-/// returns its exit code. Without `settle` the lookup runs no
-/// reconciliation, recovery stage, or release.
+/// Looks up `tx_hash`, or prints the refusal and returns its exit code.
 async fn hash_status(
     args: &StatusArgs,
     tx_hash: &str,
@@ -409,14 +231,14 @@ async fn hash_status(
     let client = match context.primary_client() {
         Ok(c) => c,
         Err(e) => {
-            // An unreadable window file refuses before a client failure, as
-            // the window is read first.
+            // An unreadable window is the graver refusal, so it goes before the client failure.
             if let Err(error) = window.pending_reservations(profile) {
-                render_json(&status_error_envelope(StatusFailure::WindowUnreadable(
-                    error,
-                )));
+                print_error(
+                    &status_error_envelope(StatusFailure::WindowUnreadable(error)),
+                    args.output,
+                );
             } else {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
             }
             return Err(1);
         }
@@ -426,47 +248,29 @@ async fn hash_status(
         crate::commands::submission_record::accounting_audit_writer(profile, profile_name, origin)
     };
     let approval_dir = stellar_agent_core::profile::schema::default_approval_dir;
-    let outcome = if settle {
-        let oracle = crate::commands::submission_record::settlement_oracle_in(profile, &context);
-        let request = status_request(
-            args,
-            tx_hash,
-            profile,
-            profile_name,
-            window,
-            &client,
-            oracle.as_ref(),
-        );
-        submission_flow::transaction_status(request, approval_dir, writer).await
-    } else {
-        let request = status_request(args, tx_hash, profile, profile_name, window, &client, None);
-        submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
-    }
-    .map_err(|error| {
-        render_json(&status_error_envelope(error));
-        1
-    })?;
-    Ok(status_data(tx_hash, outcome))
-}
-
-fn status_request<'a>(
-    args: &'a StatusArgs,
-    tx_hash: &'a str,
-    profile: &'a stellar_agent_core::profile::schema::Profile,
-    profile_name: &'a str,
-    window: &'a PersistedWindowStore,
-    client: &'a stellar_agent_network::StellarRpcClient,
-    oracle: Option<&'a stellar_agent_network::StellarRpcClient>,
-) -> StatusRequest<'a> {
-    StatusRequest {
+    let oracle = settle
+        .then(|| crate::commands::submission_record::settlement_oracle_in(profile, &context))
+        .flatten();
+    let request = StatusRequest {
         profile,
         profile_name,
         tx_hash,
         window,
-        client,
-        oracle,
+        client: &client,
+        oracle: oracle.as_ref(),
         retry_recovery: args.retry_recovery,
+        surface: stellar_agent_network::RecoverySurface::CliStatus,
+    };
+    let outcome = if settle {
+        submission_flow::transaction_status(request, approval_dir, writer).await
+    } else {
+        submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
     }
+    .map_err(|error| {
+        print_error(&status_error_envelope(error), args.output);
+        1
+    })?;
+    Ok(status_data(tx_hash, outcome))
 }
 
 fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> StatusData {
@@ -489,28 +293,14 @@ fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> Status
 
 fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
     RecordView {
-        envelope_hash: receipt.envelope_hash.clone(),
-        status: receipt.status.label().to_owned(),
-        failure_code: match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        ledger: receipt.ledger,
-        source_redacted: stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        sequence: receipt.sequence,
-        submitted: receipt.submitted,
-        reservation_open,
-        release_code: receipt.release_code.map(ReleaseEvidence::code),
-        settlement_evidence: "unavailable",
-        settlement_decision_id: receipt.settlement_decision_id.clone(),
+        projection: ReceiptStatusProjection::from_receipt(receipt, reservation_open),
         destinations: stellar_agent_core::profile::receipt::DestinationFields(
             receipt.destinations.clone(),
         ),
     }
 }
 
+/// One receipt destination of each shape, shared with the receipt tests.
 #[cfg(test)]
 pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::PaymentDestinations>
 {
@@ -540,33 +330,12 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
 }
 
 fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
-    match error {
-        StatusFailure::WindowUnreadable(e) => Envelope::err_raw(
-            e.submission_code(),
-            format!("the spending-window file could not be read: {e}"),
-        ),
-        StatusFailure::ReceiptStoreOpen { detail } => {
-            Envelope::err_raw("submission.record_unavailable", detail)
-        }
-        StatusFailure::ApprovalDirUnavailable(e) => {
-            Envelope::err_raw("submission.record_unavailable", e.to_string())
-        }
-        StatusFailure::ReceiptStoreRead(e) => Envelope::err_raw(
-            "submission.record_unavailable",
-            format!("the submission receipt store could not be read: {e}"),
-        ),
-        StatusFailure::ClockUnavailable(e) => {
-            Envelope::err_raw("wallet.clock_error", e.to_string())
-        }
-        StatusFailure::ReconcileRefused(e) => Envelope::err_raw(e.submission_code(), e.to_string()),
-        StatusFailure::RepairRefused(e) => Envelope::err(&e),
-        StatusFailure::ChainQueryFailed(e) => Envelope::err(&WalletError::Network(e)),
-        StatusFailure::SelectorRefused(e) => Envelope::err(&e),
-    }
+    let (code, message) = error.to_wire_error(|e| e.to_string(), |e| (e.code(), e.message()));
+    Envelope::err_raw(code, message)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::panic, reason = "test assertions")]
 
     const HASH: &str = "abababababababababababababababababababababababababababababababab";
@@ -648,29 +417,13 @@ mod tests {
         Ok(args)
     }
 
-    /// The real parser defaults the flag to false and forwards it into the
-    /// library request; the payload is the shared recovery projection.
+    /// Checks the parser defaults and the shared recovery projection.
     #[test]
-    #[serial_test::serial]
     fn status_recovery_result_and_retry_flag() {
-        use stellar_agent_network::policy_state::{
-            PersistedWindowStore, RecoveryRefusal, RecoveryReport,
-        };
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-            "svc", "acct", "n-svc", "n-acct",
-        )
-        .with_noop_engine()
-        .build();
-        let window = PersistedWindowStore::for_profile("status-flag");
-        let client =
-            stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:1").expect("client");
+        use stellar_agent_network::policy_state::{RecoveryRefusal, RecoveryReport};
         for (extra, expected) in [(&[][..], false), (&["--retry-recovery"][..], true)] {
             let args = parse(extra).expect("parse");
             assert_eq!(args.retry_recovery, expected);
-            let request = super::status_request(&args, HASH, &profile, "p", &window, &client, None);
-            assert_eq!(request.retry_recovery, expected);
         }
         assert!(parse(&["--retry-recovery=true"]).is_err());
         let mut recovery = RecoveryReport::default();
@@ -689,6 +442,7 @@ mod tests {
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
+            message: None,
         });
         let value = serde_json::to_value(super::status_data(HASH, outcome(recovery.clone())))
             .expect("payload");
@@ -701,8 +455,7 @@ mod tests {
     }
 
     /// The policy rule that allows `stellar_transaction_status` on mainnet.
-    #[cfg(feature = "mainnet-write")]
-    const STATUS_RULE: &str = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", \
+    pub(crate) const STATUS_RULE: &str = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", \
                                chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n";
 
     /// The real `tx status` handler and the real MCP tool on one managed
@@ -712,11 +465,11 @@ mod tests {
     /// same recovery object.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_handlers_forward_retry_on_a_managed_attempt() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
         use crate::test_rpc::{ClassicRpc, last_rendered};
@@ -736,13 +489,13 @@ mod tests {
             .oracle(endpoints[1].clone())
             .build()
             .await;
-        let paid = pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+        let paid = pay::run(&fixture, &pay::protected_args(&fixture)).await;
         assert_eq!(paid.code, 0, "{}", paid.envelope);
         let tx_hash = paid.envelope["data"]["tx_hash"]
             .as_str()
             .expect("hash")
             .to_owned();
-        let record = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture| {
+        let record = |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture| {
             fixture.window_body()["operations"]["records"][0].clone()
         };
         assert_eq!(record(&fixture)["state"], "sent_outcome_unknown");
@@ -803,7 +556,7 @@ mod tests {
                     })
             }
         };
-        let run_of = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture| {
+        let run_of = |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture| {
             record(fixture)["attempts"][0]["recovery_run"].clone()
         };
 
@@ -885,11 +638,11 @@ mod tests {
     /// MCP error flag with its envelope.
     #[cfg(feature = "mainnet-write")]
     async fn both_surfaces(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
         tx_hash: Option<&str>,
         business_id: Option<&str>,
     ) -> ((i32, serde_json::Value), (bool, serde_json::Value)) {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         crate::common::render::take_rendered_for_test();
         let code = super::run(&super::StatusArgs {
             tx_hash: tx_hash.map(str::to_owned),
@@ -946,38 +699,40 @@ mod tests {
         (cli, mcp)
     }
 
-    /// A tombstone the library compacted from a protected testnet operation
-    /// answers `UNKNOWN` from its stored projection on both surfaces, by its
-    /// hash alone and with its business id, with no primary request and no
-    /// recovery object: under its protected profile, whose lookup runs
-    /// without an enablement, and after the profile is switched to standard.
+    /// An unresolved cancelled protected Testnet operation keeps its record
+    /// and answers `UNKNOWN` on both surfaces without a primary request, under
+    /// its protected profile without enablement and after a switch to standard.
     /// The control is a tombstone with stored standard provenance, which
     /// keeps one `getTransaction` per surface.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn protected_tombstone_status_sends_no_primary_request() {
+    async fn cancelled_status_preserves_protected_obligations() {
         use crate::common::selection_fixture::TestnetFixture;
         for protected in [true, false] {
             let mut fixture =
-                TestnetFixture::new(&format!("tombstone-status-{protected}"), protected).await;
-            let tombstone = fixture.seed_tombstone("tombstone-order", 0x3c);
+                TestnetFixture::new(&format!("cancelled-status-{protected}"), protected).await;
+            let cancelled = fixture.seed_cancelled("cancelled-order", 0x3c);
             let switches: &[bool] = if protected { &[true, false] } else { &[false] };
             for &current in switches {
                 fixture.set_protected(current);
-                for business_id in [None, Some("tombstone-order")] {
+                for business_id in [None, Some("cancelled-order")] {
                     let before = fixture.requests().await;
                     let ((code, cli), (failed, mcp)) =
-                        testnet_surfaces(&fixture, Some(&tombstone.tx_hash), business_id).await;
+                        testnet_surfaces(&fixture, Some(&cancelled.tx_hash), business_id).await;
                     assert_eq!((code, failed), (0, false), "{cli} {mcp}");
                     let sent = fixture.requests().await[before.len()..].to_vec();
                     let lookups = sent.iter().filter(|m| *m == "getTransaction").count();
                     for view in [&cli["data"], &mcp["data"]] {
-                        assert_eq!(view["operation"]["compacted"], true, "{view}");
+                        assert_eq!(view["operation"]["compacted"], !protected, "{view}");
                         assert_eq!(view["operation"]["state"], "cancelled", "{view}");
                         if protected {
                             assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
                             assert!(view.get("ledger").is_none_or(Value::is_null), "{view}");
-                            assert!(view.get("recovery").is_none(), "{view}");
+                            assert_eq!(
+                                view["recovery"]["attempts"][0]["result"], "NeedsEvidence",
+                                "{view}"
+                            );
                         }
                     }
                     if protected {
@@ -1033,7 +788,8 @@ mod tests {
                 Some("\u{0}\u{1F600}"),
                 "validation.business_id_invalid",
             ),
-            (Some(&*"AB".repeat(32)), None, "validation.address_invalid"),
+            (Some(&*"AB".repeat(32)), None, "validation.usage_error"),
+            (Some("short"), Some("has space"), "validation.usage_error"),
             (Some(&*hash), Some("Order-8"), "validation.usage_error"),
         ] {
             let ((code, cli), (failed, mcp)) =
@@ -1046,6 +802,14 @@ mod tests {
                 (failed, &mcp["error"]["code"]),
                 (true, &serde_json::json!(expected))
             );
+            if tx_hash.is_some_and(|value| value != hash) {
+                for view in [&cli, &mcp] {
+                    assert_eq!(
+                        view["error"]["message"],
+                        stellar_agent_test_support::rejected_value::TRANSACTION_HASH_INVALID
+                    );
+                }
+            }
         }
 
         for (tx_hash, business_id) in [
@@ -1116,15 +880,15 @@ mod tests {
         }
 
         /// [`Self::seed_exposed`] at source sequence `sequence`, so several
-        /// retained operations of one source can coexist; with `tombstone`
+        /// retained operations of one source can coexist; with `cancelled`
         /// the operation is cancelled with its hash as its result and
-        /// compacted by the library.
+        /// subjected to the library's terminal pruning.
         fn seed_at(
             &self,
             business_id: &str,
             n: u8,
             sequence: i64,
-            tombstone: bool,
+            cancelled: bool,
         ) -> crate::common::selection_fixture::Seeded {
             use crate::common::selection_fixture::{SOURCE, Seeded};
             use stellar_agent_core::policy::pin::{self, Pin, PinScope};
@@ -1176,12 +940,16 @@ mod tests {
                 other => panic!("a fresh business id opens a new operation: {other:?}"),
             };
             let mint = MintRequest {
-                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                pair_policy: if self.profile.protection_requirements().is_protected() {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+                } else {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+                },
                 intent_digest: Some(tx_hash),
                 predecessor: None,
                 approval_operation: None,
                 chain: self.profile.chain_id,
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: envelope,
                     tx_hash,
@@ -1196,13 +964,15 @@ mod tests {
                     policy_sequence: 1,
                     rule_index: 0,
                     evaluated_at_ms: now_ms,
-                    governing_until_ms: now_ms + 600_000,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    governing_until_ms: now_ms
+                        + crate::common::selection_fixture::FIXTURE_GOVERNING_HORIZON_MS,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
-                authorization_ttl_ms: 60_000,
-                bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                authorization_ttl_ms:
+                    crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
+                bindings: stellar_agent_network::checked::digest::BindingFacts {
                     endpoint: None,
                     signer: [2; 32],
                     policy: [3; 32],
@@ -1266,7 +1036,7 @@ mod tests {
                     &TransitionEvidence::default(),
                 )
                 .expect("unknown");
-            if tombstone {
+            if cancelled {
                 recorder
                     .transition(
                         handle.id(),
@@ -1289,7 +1059,7 @@ mod tests {
                 .expect("pin entry")
                 .delete_credential()
                 .expect("remove pin");
-            if tombstone {
+            if cancelled {
                 self.compact(n);
             }
             Seeded {
@@ -1324,7 +1094,7 @@ mod tests {
         /// and signed policy do not load, so its protected settlement
         /// readiness refuses.
         fn break_enablement(&self) {
-            let coordinate = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let coordinate = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &self.profile.policy_window_state_key_id,
             );
             keyring_core::Entry::new(&coordinate.service, &coordinate.account)
@@ -1347,20 +1117,21 @@ mod tests {
     /// protected testnet profile whose enablement nonce exists while its
     /// owner key does not load, so that readiness refuses: missing, malformed,
     /// unknown and mismatched selectors give their selector codes, and a
-    /// business id without an exposed hash, a live record or a tombstone,
+    /// business id without an exposed hash
     /// projects locally; none builds a client, sends a request or writes an
     /// audit row. A protected target with a hash then reaches readiness, whose
     /// refusal the CLI reports before any client while MCP defers its
     /// settlement and answers from cached results; a hash no operation
     /// exposed keeps its primary lookup on both surfaces.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn status_target_precedes_settlement_readiness() {
         use crate::common::selection_fixture::TestnetFixture;
         use crate::test_rpc::clients_built_by;
         let mut fixture = TestnetFixture::new("status-target-first", true).await;
         let exposed = fixture.seed_at("protected-order", 0x21, 101, false);
-        let tombstone = fixture.seed_at("compacted-order", 0x22, 102, true);
+        let cancelled = fixture.seed_at("cancelled-order", 0x22, 102, true);
         fixture.open_unexposed("prepared-order");
         fixture.break_enablement();
         let server = fixture.mcp_server().expect("server");
@@ -1374,7 +1145,7 @@ mod tests {
             (
                 Some(malformed.as_str()),
                 None,
-                Some("validation.address_invalid"),
+                Some("validation.usage_error"),
             ),
             (
                 None,
@@ -1389,11 +1160,10 @@ mod tests {
             ),
             (
                 Some(exposed.tx_hash.as_str()),
-                Some("compacted-order"),
+                Some("cancelled-order"),
                 Some("validation.usage_error"),
             ),
             (None, Some("prepared-order"), None),
-            (None, Some("compacted-order"), None),
         ] {
             let before = fixture.requests().await.len();
             let ((code, cli), built) =
@@ -1424,22 +1194,35 @@ mod tests {
                     assert!(mcp["data"]["chain_status"].is_null(), "{case}: {mcp}");
                     assert_eq!(cli["data"]["operation"], mcp["data"]["operation"], "{case}");
                     assert_eq!(
-                        cli["data"]["operation"]["compacted"],
-                        business_id == Some("compacted-order"),
+                        cli["data"]["operation"]["compacted"], false,
                         "{case}: {cli}"
                     );
                 }
             }
         }
         assert_eq!(fixture.audit_rows(), audit, "no audit row is written");
-        assert!(tombstone.operation_id.is_some());
+        assert!(cancelled.operation_id.is_some());
 
         // A protected target with a hash reaches readiness: the CLI refuses
         // with the load's code before any client; MCP defers settlement.
-        for (tx_hash, business_id) in [
-            (None, Some("protected-order")),
-            (Some(exposed.tx_hash.as_str()), None),
-            (Some(exposed.tx_hash.as_str()), Some("protected-order")),
+        for (tx_hash, business_id, expected_hash) in [
+            (None, Some("protected-order"), exposed.tx_hash.as_str()),
+            (
+                Some(exposed.tx_hash.as_str()),
+                None,
+                exposed.tx_hash.as_str(),
+            ),
+            (
+                Some(exposed.tx_hash.as_str()),
+                Some("protected-order"),
+                exposed.tx_hash.as_str(),
+            ),
+            (None, Some("cancelled-order"), cancelled.tx_hash.as_str()),
+            (
+                Some(cancelled.tx_hash.as_str()),
+                None,
+                cancelled.tx_hash.as_str(),
+            ),
         ] {
             let before = fixture.requests().await.len();
             let ((code, cli), built) =
@@ -1450,7 +1233,7 @@ mod tests {
                 .mcp_status(&server, tx_hash, business_id, false)
                 .await;
             assert!(!failed, "{mcp}");
-            assert_eq!(mcp["data"]["tx_hash"], exposed.tx_hash.as_str(), "{mcp}");
+            assert_eq!(mcp["data"]["tx_hash"], expected_hash, "{mcp}");
             assert_eq!(mcp["data"]["chain_status"], "UNKNOWN", "{mcp}");
             assert_eq!(fixture.requests().await.len(), before, "no request");
         }
@@ -1486,11 +1269,12 @@ mod tests {
     /// A retained operation keeps its stored opening provenance and its
     /// projection when the profile is switched protected -> standard ->
     /// protected, and standard -> protected -> standard. By business id,
-    /// hash and both, with and without a receipt, and for a tombstone, both
+    /// hash and both, with and without a receipt, and after cancellation, both
     /// surfaces report the same operation each time, the JSON carries no
     /// provenance, the stored provenance is unchanged and nothing is sent. A
     /// protected-origin hash answers UNKNOWN with no request in every state.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_status_survives_disable_reenable() {
         use crate::common::selection_fixture::TestnetFixture;
@@ -1499,7 +1283,7 @@ mod tests {
                 TestnetFixture::new(&format!("status-retained-{origin}"), origin).await;
             let with_receipt = fixture.seed_at("receipted-order", 0x31, 201, false);
             let without_receipt = fixture.seed_at("unreceipted-order", 0x32, 202, false);
-            let tombstone = fixture.seed_at("retained-tombstone", 0x33, 203, true);
+            let cancelled = fixture.seed_at("retained-cancelled", 0x33, 203, true);
             fixture.seed_receipt(&with_receipt);
             let provenance = fixture.stored_provenance();
             let mut projections: std::collections::BTreeMap<String, Value> =
@@ -1521,8 +1305,8 @@ mod tests {
                         "unreceipted-order",
                     ),
                     (None, Some("unreceipted-order"), "unreceipted-order"),
-                    (Some(tombstone.tx_hash.as_str()), None, "retained-tombstone"),
-                    (None, Some("retained-tombstone"), "retained-tombstone"),
+                    (Some(cancelled.tx_hash.as_str()), None, "retained-cancelled"),
+                    (None, Some("retained-cancelled"), "retained-cancelled"),
                 ] {
                     let before = fixture.requests().await.len();
                     let (code, cli) = fixture.cli_status(tx_hash, business_id, false).await;
@@ -1609,7 +1393,7 @@ mod tests {
                 .mount(&primary)
                 .await;
             let _routes =
-                crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, &primary.uri())]);
+                crate::common::protected_write::set_test_routes(&[(PRIMARY_HOST, &primary.uri())]);
             for current in [true, false] {
                 fixture.set_protected(current);
                 let mut profile = fixture.profile.clone();
@@ -1756,8 +1540,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn status_selector_matrix_mainnet() {
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -1771,7 +1555,7 @@ mod tests {
             .oracle(ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]))
             .build()
             .await;
-        let args = pay::mainnet_args(&fixture);
+        let args = pay::protected_args(&fixture);
         let business_id = args.business_id.clone().expect("business id");
         let paid = pay::run(&fixture, &args).await;
         assert_eq!(paid.code, 0, "{}", paid.envelope);
@@ -1916,8 +1700,8 @@ mod tests {
     async fn settlement_fixture(
         name: &'static str,
         enabled: bool,
-    ) -> crate::common::mainnet_write_fixture::MainnetFixture {
-        use crate::common::mainnet_write_fixture::{
+    ) -> crate::common::protected_write_fixture::ProtectedWriteFixture {
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -1946,13 +1730,18 @@ mod tests {
 
     /// Whether the stored window still holds the seeded reservation.
     #[cfg(feature = "mainnet-write")]
-    fn holds_seeded(fixture: &crate::common::mainnet_write_fixture::MainnetFixture) -> bool {
+    fn holds_seeded(
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+    ) -> bool {
         holds(fixture, SEEDED_HOLD)
     }
 
     /// Whether the stored window still holds the reservation `id`.
     #[cfg(feature = "mainnet-write")]
-    fn holds(fixture: &crate::common::mainnet_write_fixture::MainnetFixture, id: &str) -> bool {
+    fn holds(
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+        id: &str,
+    ) -> bool {
         super::PersistedWindowStore::for_profile(fixture.name)
             .pending_reservations(&fixture.profile())
             .expect("window")
@@ -1963,9 +1752,9 @@ mod tests {
     /// The startup MCP server of `fixture`, routed to its endpoints.
     #[cfg(feature = "mainnet-write")]
     fn status_server(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
     ) -> stellar_agent_mcp::server::WalletServer {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         stellar_agent_mcp::server::WalletServer::new_with_selection_and_routes_for_test(
             fixture.profile(),
             stellar_agent_core::profile::name::ProfileNameSource::Flag,
@@ -1981,22 +1770,18 @@ mod tests {
     /// Runs `tx status` on the seeded hold.
     #[cfg(feature = "mainnet-write")]
     async fn cli_status(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
     ) -> (i32, serde_json::Value) {
-        cli_status_of(fixture, SEEDED_TX).await
+        cli_status_of(fixture.name, SEEDED_TX).await
     }
 
     /// Runs `tx status` on `tx_hash`.
-    #[cfg(feature = "mainnet-write")]
-    async fn cli_status_of(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
-        tx_hash: &str,
-    ) -> (i32, serde_json::Value) {
+    pub(crate) async fn cli_status_of(name: &str, tx_hash: &str) -> (i32, serde_json::Value) {
         crate::common::render::take_rendered_for_test();
         let code = super::run(&super::StatusArgs {
             tx_hash: Some(tx_hash.to_owned()),
             business_id: None,
-            profile: Some(fixture.name.to_owned()),
+            profile: Some(name.to_owned()),
             output: stellar_agent_core::envelope::OutputFormat::Json,
             retry_recovery: false,
         })
@@ -2039,29 +1824,41 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn status_refuses_a_moved_endpoint_before_any_settlement() {
-        use crate::common::mainnet_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
+        use crate::common::protected_write_fixture::{ORACLE_HOST, PRIMARY_HOST};
         for (name, binding) in [
             ("status-moved-oracle", "on_disk_oracle_host"),
             ("status-moved-primary", "on_disk_host"),
         ] {
             let fixture = settlement_fixture(name, true).await;
             let server = status_server(&fixture);
-            let moved = |fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
-                         moved: bool| {
-                match (binding, moved) {
-                    ("on_disk_host", true) => {
-                        fixture.set_stored_rpc_url("https://moved-primary.example.invalid");
+            let moved =
+                |fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
+                 moved: bool| {
+                    match (binding, moved) {
+                        ("on_disk_host", true) => {
+                            fixture.set_stored_rpc_url("https://moved-primary.example.invalid");
+                        }
+                        ("on_disk_host", false) => {
+                            fixture.set_stored_rpc_url(&format!("https://{PRIMARY_HOST}"));
+                        }
+                        (_, true) => {
+                            fixture.set_stored_oracle_url("https://moved-oracle.example.invalid");
+                        }
+                        (_, false) => {
+                            fixture.set_stored_oracle_url(&format!("https://{ORACLE_HOST}"))
+                        }
                     }
-                    ("on_disk_host", false) => {
-                        fixture.set_stored_rpc_url(&format!("https://{PRIMARY_HOST}"));
-                    }
-                    (_, true) => {
-                        fixture.set_stored_oracle_url("https://moved-oracle.example.invalid");
-                    }
-                    (_, false) => fixture.set_stored_oracle_url(&format!("https://{ORACLE_HOST}")),
-                }
-            };
+                };
             moved(&fixture, true);
+            // The policy is newer than the pin: a lookup must not advance it.
+            let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
+                &fixture.profile().policy_window_state_key_id,
+            );
+            let pin = keyring_core::Entry::new(&pin.service, &pin.account).expect("pin entry");
+            let mut older: serde_json::Value =
+                serde_json::from_str(&pin.get_password().expect("pin read")).expect("pin json");
+            older["sequence"] = 1.into();
+            pin.set_password(&older.to_string()).expect("pin write");
             let primary = fixture.primary_methods().await.len();
             let oracle = fixture.oracle_methods().await.len();
             let audit = fixture.audit_row_count();
@@ -2069,15 +1866,20 @@ mod tests {
             let (code, cli) = cli_status(&fixture).await;
             assert_eq!(code, 1, "{binding}: {cli}");
             assert_eq!(
-                cli["error"]["code"], "profile.mainnet_enablement_invalid",
+                cli["error"]["code"], "profile.protections_enablement_invalid",
                 "{binding}: {cli}"
             );
             let message = cli["error"]["message"].as_str().expect("message");
             assert!(message.ends_with(binding), "{message}");
+            assert_eq!(
+                pin.get_password().expect("pin read"),
+                older.to_string(),
+                "{binding}"
+            );
             let (failed, mcp) = mcp_status(&server, SEEDED_TX).await;
             assert!(failed, "{binding}: {mcp}");
             assert_eq!(
-                mcp["error"]["code"], "network.mainnet_write_forbidden",
+                mcp["error"]["code"], "network.protected_write_refused",
                 "{binding}: {mcp}"
             );
 
@@ -2133,6 +1935,19 @@ mod tests {
             assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
             assert!(view["ledger"].is_null(), "{view}");
         }
+        for key in [
+            "failure_code",
+            "ledger",
+            "release_code",
+            "settlement_decision_id",
+        ] {
+            assert!(cli["data"]["record"].get(key).is_none(), "{key}: {cli}");
+            assert_eq!(
+                mcp["data"]["record"].get(key),
+                Some(&Value::Null),
+                "{key}: {mcp}"
+            );
+        }
         assert!(holds_seeded(&fixture), "the hold stays pending");
         assert_eq!(
             fixture.oracle_methods().await.len(),
@@ -2151,7 +1966,7 @@ mod tests {
     /// otherwise flips one digit of its policy signature.
     #[cfg(feature = "mainnet-write")]
     fn break_policy_load(
-        fixture: &crate::common::mainnet_write_fixture::MainnetFixture,
+        fixture: &crate::common::protected_write_fixture::ProtectedWriteFixture,
         owner_removed: bool,
     ) {
         if owner_removed {
@@ -2314,7 +2129,7 @@ mod tests {
             let (mcp_failed, mcp) = mcp_status(&server, SEEDED_TX).await;
             assert!(mcp_failed, "{name}: {mcp}");
             assert_eq!(
-                mcp["error"]["code"], "network.mainnet_write_forbidden",
+                mcp["error"]["code"], "network.protected_write_refused",
                 "{name}: {mcp}"
             );
 
@@ -2374,7 +2189,7 @@ mod tests {
     async fn status_of_an_unloadable_policy_with_an_unreadable_nonce_refuses() {
         let fixture = settlement_fixture("status-unreadable-nonce", false).await;
         break_policy_load(&fixture, false);
-        let nonce = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+        let nonce = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
             &fixture.profile().policy_window_state_key_id,
         );
         stellar_agent_test_support::keyring_mock::inject_error(
@@ -2405,8 +2220,8 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     async fn testnet_settlement_fixture(
         name: &'static str,
-    ) -> crate::common::mainnet_write_fixture::MainnetFixture {
-        use crate::common::mainnet_write_fixture::{
+    ) -> crate::common::protected_write_fixture::ProtectedWriteFixture {
+        use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,
         };
         use crate::test_rpc::ClassicRpc;
@@ -2464,22 +2279,6 @@ mod tests {
     }
 
     #[test]
-    fn status_help_names_recovery_retry() {
-        let help = parse(&["--help"]).expect_err("help").to_string();
-        for phrase in [
-            "--retry-recovery",
-            "Start one new bounded recovery run",
-            "never sends a transaction",
-            "`recovery` reports the typed recovery result",
-            "it never resubmits",
-            "--business-id",
-            "both must name the same operation",
-        ] {
-            assert!(help.contains(phrase), "{phrase}: {help}");
-        }
-    }
-
-    #[test]
     fn receipt_views_show_every_destination() {
         use stellar_agent_core::profile::receipt::{PaymentDestinations, ReceiptStore};
         for destinations in super::destination_shapes() {
@@ -2513,55 +2312,42 @@ mod tests {
     /// `getTransaction` through a script the test arms after the payment,
     /// and report their latest ledger closed at the wallet clock.
     #[cfg(feature = "mainnet-write")]
-    mod settle_path {
-        use std::sync::{Arc, Mutex};
+    pub(crate) mod settle_path {
+        use crate::test_rpc::Answers;
 
         use serde_json::{Value, json};
         use sha2::{Digest as _, Sha256};
+        use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+        use stellar_agent_network::policy_state::RecoveryInclusion;
 
-        use crate::commands::pay::tests::mainnet_full as pay;
-        use crate::common::mainnet_write_fixture::{
-            AGENT_SEED, DESTINATION, ISSUER, MainnetFixture, Spec, pay_rule,
+        use crate::commands::pay::tests::protected_full as pay;
+        use crate::common::protected_write_fixture::{
+            AGENT_SEED, DESTINATION, ISSUER, PinnedClock, ProtectedWriteFixture, Spec, pay_rule,
         };
+        use crate::common::test_support::hold_writer;
         use crate::test_rpc::ClassicRpc;
-
-        /// The `getTransaction` answers of `[primary, oracle]`; `None` keeps
-        /// the endpoint's own answer.
-        type Answers = Arc<Mutex<[Option<Value>; 2]>>;
 
         /// The latest ledger the primary reports in its transaction answer.
         const PRIMARY_LATEST: u32 = 2001;
         /// The latest ledger the oracle reports in its transaction answer.
         const ORACLE_LATEST: u32 = 2002;
-        /// The including ledger both endpoints report.
-        const INCLUDED_LEDGER: u32 = 1005;
-        /// The fee the result charges, equal to the envelope's cap.
-        const FEE_CHARGED: i64 = 100;
+        use crate::test_rpc::{FAILED_FEE_CHARGED, INCLUDED_LEDGER};
+        use crate::test_rpc::{included, included_result, scripted};
+        /// The code of the underfunded payment a failed inclusion reports.
+        const FAILURE_CODE: &str = "ledger.insufficient_balance";
+        /// The ledger the payment records before its exposure.
+        const PRE_EXPOSURE_LEDGER: u32 = 2000;
+        /// The latest ledgers of `[primary, oracle]` once history is lost.
+        const PRUNED_TIPS: [u32; 2] = [2010, 2011];
         /// How many seconds before maxTime the including ledger closes.
         const INCLUSION_LEAD_SECS: u64 = 5;
+        /// Seconds from the wallet clock to the fixture transaction's maxTime.
+        const FIXTURE_TX_LIFETIME_SECS: u64 = 60;
 
-        /// The wallet clock in seconds, fixed or not, as the close time of
-        /// each endpoint's latest ledger.
-        fn wallet_close_secs() -> u64 {
-            stellar_agent_network::clock::now_ms().expect("clock") / 1_000
-        }
-
-        /// A mainnet endpoint funding the payment's accounts, with its
-        /// latest ledger closed at the wallet clock, answering
-        /// `getTransaction` with the armed answer of `role`.
-        fn scripted(answers: &Answers, role: usize) -> ClassicRpc {
+        pub(crate) fn funded() -> ClassicRpc {
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
-            let answers = Arc::clone(answers);
             ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
-                .with_close_clock(wallet_close_secs)
-                .with_script(move |method, _, _| {
-                    if method == "getTransaction" {
-                        answers.lock().expect("answers")[role].clone()
-                    } else {
-                        None
-                    }
-                })
         }
 
         /// The canonical transaction answer in the order the recovery
@@ -2578,11 +2364,27 @@ mod tests {
             oldest_ledger: u32,
         }
 
+        /// One spending row: its bucket, status, amount and time.
+        type Spent = (String, String, String, u64);
+
+        /// The day's spending of one payment: `native` stroops and the call
+        /// row's amount `calls`, both with `status` and dated `at_ms`.
+        fn day(status: &str, native: i64, calls: i64, at_ms: u64) -> Vec<Spent> {
+            [("native", native), ("rate_limit", calls)]
+                .map(|(bucket, amount)| {
+                    let status = status.to_owned();
+                    (bucket.to_owned(), status, amount.to_string(), at_ms)
+                })
+                .to_vec()
+        }
+
         /// A committed mainnet payment whose outcome is unknown, with its
         /// hold open and both endpoint scripts unarmed.
         struct Paid {
-            fixture: MainnetFixture,
+            fixture: ProtectedWriteFixture,
             answers: Answers,
+            /// The primary and the oracle, which the test moves after the payment.
+            endpoints: [ClassicRpc; 2],
             tx_hash: String,
             hold: String,
             envelope: String,
@@ -2591,18 +2393,32 @@ mod tests {
 
         impl Paid {
             async fn new(name: &'static str) -> Self {
+                Self::to(name, DESTINATION).await
+            }
+
+            async fn to(name: &'static str, destination: &str) -> Self {
                 let answers = Answers::default();
-                let endpoints = [scripted(&answers, 0), scripted(&answers, 1)];
+                let endpoints = [
+                    scripted(funded(), &answers, 0),
+                    scripted(funded(), &answers, 1),
+                ];
+                let mut rule = pay_rule("require_approval", "");
+                if destination != DESTINATION {
+                    // The cap covers the simulated transfer and the inclusion bid.
+                    const TRANSFER_CAP: u32 = 100_000;
+                    rule = stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                        &rule,
+                        destination,
+                        TRANSFER_CAP,
+                    );
+                }
                 let fixture = Spec::new(name)
-                    .rules(vec![
-                        pay_rule("require_approval", ""),
-                        super::STATUS_RULE.to_owned(),
-                    ])
+                    .rules(vec![rule, super::STATUS_RULE.to_owned()])
                     .primary(endpoints[0].clone())
                     .oracle(endpoints[1].clone())
                     .build()
                     .await;
-                let paid = pay::run(&fixture, &pay::mainnet_args(&fixture)).await;
+                let paid = pay::run(&fixture, &pay::protected_args_to(&fixture, destination)).await;
                 assert_eq!(paid.code, 0, "{}", paid.envelope);
                 let tx_hash = paid.envelope["data"]["tx_hash"]
                     .as_str()
@@ -2625,14 +2441,23 @@ mod tests {
                     "the payment holds one reservation: {holds:?}"
                 );
                 let hold = held[0].id.clone();
-                Self {
+                let paid = Self {
                     fixture,
                     answers,
+                    endpoints,
                     tx_hash,
                     hold,
                     envelope: sent[0].clone(),
                     max_time,
-                }
+                };
+                let spent = paid.spending();
+                let spent_at_ms = spent.first().expect("the payment spends").3;
+                assert_eq!(
+                    spent,
+                    day("exposure", pay::AMOUNT, 1, spent_at_ms),
+                    "the payment spends its amount and one call"
+                );
+                paid
             }
 
             /// The first time recovery may decide, maxTime + 6 s, in ms.
@@ -2663,30 +2488,41 @@ mod tests {
                 )
             }
 
-            /// The SUCCESS answer an endpoint reporting `latest` gives.
-            fn success(&self, latest: u32) -> Value {
+            /// The inclusion with `outcome` an endpoint reporting `latest` answers.
+            fn included(&self, outcome: RecoveryInclusion, latest: u32) -> Value {
+                included(
+                    outcome,
+                    &self.tx_hash,
+                    &self.envelope,
+                    self.included_close_secs(),
+                    latest,
+                )
+            }
+
+            /// The well-formed NOT_FOUND an endpoint retaining the ledgers from
+            /// `oldest` to `latest` answers at the due time.
+            fn absent(&self, [oldest, latest]: [u32; 2]) -> Value {
                 json!({
-                    "status": "SUCCESS",
+                    "status": "NOT_FOUND",
                     "txHash": self.tx_hash,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": self.included_close_secs().to_string(),
-                    "envelopeXdr": self.envelope,
-                    "resultXdr": success_result(),
                     "latestLedger": latest,
-                    "oldestLedger": 1,
+                    "oldestLedger": oldest,
+                    "latestLedgerCloseTime": (self.due_ms() / 1_000).to_string(),
+                    "oldestLedgerCloseTime": "1",
                 })
             }
 
-            /// Arms both endpoints with the same inclusion, differing only in
-            /// the latest ledger, and returns the expected evidence digest.
-            fn arm_agreeing_success(&self) -> String {
-                *self.answers.lock().expect("answers") = [
-                    Some(self.success(PRIMARY_LATEST)),
-                    Some(self.success(ORACLE_LATEST)),
-                ];
-                let result = success_result();
+            /// Arms both endpoints with the same inclusion with `outcome`,
+            /// differing only in the latest ledger, and returns the expected
+            /// evidence digest.
+            fn arm_agreeing(&self, outcome: RecoveryInclusion) -> String {
+                let answers =
+                    [PRIMARY_LATEST, ORACLE_LATEST].map(|latest| self.included(outcome, latest));
+                *self.answers.lock().expect("answers") = answers.clone().map(Some);
+                let status = answers[0]["status"].as_str().expect("answer status");
+                let result = included_result(outcome);
                 let canonical = |latest_ledger| Canonical {
-                    status: "SUCCESS",
+                    status,
                     ledger: Some(INCLUDED_LEDGER),
                     created_at: Some(self.included_close_secs()),
                     tx_hash: &self.tx_hash,
@@ -2705,16 +2541,24 @@ mod tests {
             /// NOT_FOUND whose retained range covers the including ledger.
             fn arm_oracle_not_found(&self) {
                 *self.answers.lock().expect("answers") = [
-                    Some(self.success(PRIMARY_LATEST)),
-                    Some(json!({
-                        "status": "NOT_FOUND",
-                        "txHash": self.tx_hash,
-                        "latestLedger": ORACLE_LATEST,
-                        "oldestLedger": 1,
-                        "latestLedgerCloseTime": (self.due_ms() / 1_000).to_string(),
-                        "oldestLedgerCloseTime": "1",
-                    })),
+                    Some(self.included(RecoveryInclusion::Success, PRIMARY_LATEST)),
+                    Some(self.absent([1, ORACLE_LATEST])),
                 ];
+            }
+
+            /// Moves both endpoints past the pre-exposure ledger, drops that
+            /// ledger from their history and answers the transaction as absent.
+            /// The primary consumed the source sequence when it accepted the
+            /// payment; the oracle follows.
+            fn arm_lost_history(&self) {
+                let ranges = PRUNED_TIPS.map(|latest| [PRE_EXPOSURE_LEDGER + 1, latest]);
+                for (endpoint, range) in self.endpoints.iter().zip(ranges) {
+                    *endpoint.history.lock().expect("history") = Some(range);
+                    endpoint.report_entries_ledger(range[1]);
+                }
+                self.endpoints[1].advance_sequence(&self.fixture.agent.g, 1);
+                *self.answers.lock().expect("answers") =
+                    ranges.map(|range| Some(self.absent(range)));
             }
 
             /// Whether the pending list still holds the payment's hold.
@@ -2722,25 +2566,76 @@ mod tests {
                 super::holds(&self.fixture, &self.hold)
             }
 
-            /// The `operation_transition` rows into `succeeded`.
-            fn succeeded_rows(&self) -> Vec<Value> {
+            /// The `operation_transition` rows into `step`.
+            fn transition_rows(&self, step: &str) -> Vec<Value> {
                 self.fixture
                     .audit_rows("operation_transition")
                     .into_iter()
-                    .filter(|row| row["step"] == "succeeded")
+                    .filter(|row| row["step"] == step)
                     .collect()
+            }
+
+            /// The rows of the day's spending.
+            fn spending(&self) -> Vec<Spent> {
+                let body = self.fixture.window_body();
+                let text = |value: &Value| value.as_str().expect("text").to_owned();
+                let mut rows = Vec::new();
+                for bucket in body["entries"].as_array().expect("buckets") {
+                    assert_eq!(bucket["window_secs"], 86_400, "{bucket}");
+                    for record in bucket["records"].as_array().expect("records") {
+                        rows.push((
+                            text(&bucket["bucket"]),
+                            text(&record["status"]),
+                            text(&record["amount"]),
+                            record["ts_ms"].as_u64().expect("time"),
+                        ));
+                    }
+                }
+                rows
+            }
+
+            async fn assert_projected_while_locked(&self) {
+                let server = super::status_server(&self.fixture);
+                let _holder = hold_writer(&self.fixture.profile(), self.fixture.name);
+                let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(None);
+                let (code, cli) = self.cli().await;
+                assert_eq!(code, 0, "{cli}");
+                let (failed, mcp) = super::mcp_status(&server, &self.tx_hash).await;
+                assert!(!failed, "{mcp}");
+                for answer in [cli, mcp] {
+                    assert_eq!(answer["ok"], true, "{answer}");
+                    let data = &answer["data"];
+                    assert_eq!(data["chain_status"], "SUCCESS", "{answer}");
+                    assert_eq!(
+                        data["recovery"].get("refusal"),
+                        Some(&Value::Null),
+                        "{answer}"
+                    );
+                }
+                assert!(capture.seen().is_empty(), "{:?}", capture.seen());
             }
 
             /// Runs `tx status` on the payment's hash.
             async fn cli(&self) -> (i32, Value) {
-                super::cli_status_of(&self.fixture, &self.tx_hash).await
+                super::cli_status_of(self.fixture.name, &self.tx_hash).await
             }
 
-            /// Asserts the settled answer, the one `succeeded` row with the
-            /// digest and both ledgers, and the hold's removal.
-            fn assert_settled(&self, view: &Value, digest: &str, surface: &str) {
+            /// Asserts the settled answer with the chain's `outcome`, the one
+            /// transition row with the digest and both ledgers, and the hold's
+            /// removal.
+            fn assert_settled(
+                &self,
+                view: &Value,
+                outcome: RecoveryInclusion,
+                digest: &str,
+                surface: &str,
+            ) {
+                let (chain_status, inclusion, state) = match outcome {
+                    RecoveryInclusion::Success => ("SUCCESS", "Success", "succeeded"),
+                    RecoveryInclusion::Failed => ("FAILED", "Failed", "failed"),
+                };
                 assert_eq!(view["tx_hash"], self.tx_hash.as_str(), "{surface}: {view}");
-                assert_eq!(view["chain_status"], "SUCCESS", "{surface}: {view}");
+                assert_eq!(view["chain_status"], chain_status, "{surface}: {view}");
                 assert_eq!(view["ledger"], INCLUDED_LEDGER, "{surface}: {view}");
                 assert_eq!(
                     view["record"]["reservation_open"], false,
@@ -2754,17 +2649,70 @@ mod tests {
                 assert_eq!(view["reservation"], Value::Null, "{surface}: {view}");
                 let attempt = &view["recovery"]["attempts"][0];
                 assert_eq!(attempt["result"], "Included", "{surface}: {view}");
-                assert_eq!(attempt["status"], "Success", "{surface}: {view}");
-                let rows = self.succeeded_rows();
-                assert_eq!(rows.len(), 1, "{surface}: one succeeded row: {rows:?}");
+                assert_eq!(attempt["status"], inclusion, "{surface}: {view}");
+                let rows = self.transition_rows(state);
+                assert_eq!(rows.len(), 1, "{surface}: one {state} row: {rows:?}");
                 let row = &rows[0];
                 assert_eq!(row["from_state"], "sent_outcome_unknown", "{row}");
                 assert_eq!(row["evidence_digest"], digest, "{row}");
                 assert_eq!(row["primary_ledger"], PRIMARY_LATEST, "{row}");
                 assert_eq!(row["witness_ledger"], ORACLE_LATEST, "{row}");
                 let record = self.fixture.window_body()["operations"]["records"][0].clone();
-                assert_eq!(record["state"], "succeeded", "{surface}: {record}");
+                assert_eq!(record["state"], state, "{surface}: {record}");
                 assert!(!self.holds(), "{surface}: the hold leaves the pending list");
+            }
+
+            /// [`Self::assert_settled`] for a failure, with the failed receipt
+            /// and the spending that stays.
+            fn assert_failed(&self, view: &Value, digest: &str, surface: &str) {
+                self.assert_settled(view, RecoveryInclusion::Failed, digest, surface);
+                assert_eq!(
+                    view["record"]["failure_code"], FAILURE_CODE,
+                    "{surface}: {view}"
+                );
+                let receipts = ReceiptStore::open(self.fixture.name)
+                    .and_then(|store| store.all())
+                    .expect("receipts");
+                assert_eq!(receipts.len(), 1, "{surface}: {receipts:?}");
+                assert_eq!(
+                    receipts[0].status,
+                    ReceiptStatus::Failed {
+                        code: FAILURE_CODE.to_owned()
+                    },
+                    "{surface}"
+                );
+                assert_eq!(receipts[0].ledger, Some(INCLUDED_LEDGER), "{surface}");
+                assert_eq!(
+                    self.spending(),
+                    day(
+                        "confirmed",
+                        FAILED_FEE_CHARGED,
+                        0,
+                        self.included_close_secs() * 1_000
+                    ),
+                    "{surface}: the charged fee and the call stay, dated at the close"
+                );
+            }
+
+            /// Asserts that the scan met the missing pre-exposure ledger, that
+            /// the loss is stored, and that `spending` did not change.
+            fn assert_history_lost(&self, view: &Value, surface: &str, spending: &[Spent]) {
+                self.assert_open(view, surface, "HistoryLost");
+                let record = self.fixture.window_body()["operations"]["records"][0].clone();
+                let attempt = &record["attempts"][0];
+                assert_eq!(
+                    attempt["pre_exposure_ledger"], PRE_EXPOSURE_LEDGER,
+                    "{surface}: {record}"
+                );
+                assert_eq!(
+                    attempt["recovery"]["history_incomplete"], true,
+                    "{surface}: {record}"
+                );
+                assert_eq!(
+                    attempt["recovery_run"]["stop"]["ledger"], PRE_EXPOSURE_LEDGER,
+                    "{surface}: the scan starts at the lost ledger: {record}"
+                );
+                assert_eq!(self.spending(), spending, "{surface}: spending unchanged");
             }
 
             /// Asserts an open hold, no `succeeded` row and an answer that
@@ -2789,7 +2737,7 @@ mod tests {
                     "{surface}: {view}"
                 );
                 assert!(
-                    self.succeeded_rows().is_empty(),
+                    self.transition_rows("succeeded").is_empty(),
                     "{surface}: no succeeded row"
                 );
                 let record = self.fixture.window_body()["operations"]["records"][0].clone();
@@ -2801,32 +2749,18 @@ mod tests {
             }
         }
 
-        /// A successful transaction result charging [`FEE_CHARGED`].
-        fn success_result() -> String {
-            use stellar_xdr::WriteXdr as _;
-            stellar_xdr::TransactionResult {
-                fee_charged: FEE_CHARGED,
-                result: stellar_xdr::TransactionResultResult::TxSuccess(
-                    stellar_xdr::VecM::default(),
-                ),
-                ext: stellar_xdr::TransactionResultExt::V0,
-            }
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .expect("result XDR")
-        }
-
         /// After the payment, both endpoints answer the same SUCCESS and
         /// `stellar_transaction_status` at maxTime + 6 s settles it: SUCCESS,
         /// `reservation_open: false`, `reservation: null`, one `succeeded`
         /// transition row with the evidence digest and both ledgers, and the
         /// hold gone from the pending list.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-mcp").await;
             let server = super::status_server(&paid.fixture);
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
@@ -2834,16 +2768,16 @@ mod tests {
             assert!(!failed, "{mcp}");
             assert_eq!(mcp["ok"], true, "{mcp}");
             assert_eq!(mcp["data"].get("reservation"), Some(&Value::Null), "{mcp}");
-            paid.assert_settled(&mcp["data"], &digest, "mcp");
+            paid.assert_settled(&mcp["data"], RecoveryInclusion::Success, &digest, "mcp");
         }
 
         /// The same settlement through `tx status` with no server.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_settles_an_agreed_success_at_the_due_time() {
             let paid = Paid::new("settle-cli").await;
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
 
             let (code, cli) = paid.cli().await;
@@ -2851,28 +2785,98 @@ mod tests {
             assert_eq!(code, 0, "{cli}");
             assert_eq!(cli["ok"], true, "{cli}");
             assert!(cli["data"].get("reservation").is_none(), "{cli}");
-            paid.assert_settled(&cli["data"], &digest, "cli");
+            paid.assert_settled(&cli["data"], RecoveryInclusion::Success, &digest, "cli");
+        }
+
+        /// Both endpoints answer the same FAILED inclusion of the original
+        /// envelope and `tx status` at maxTime + 6 s closes the operation: the
+        /// receipt is `Failed` with the payment's code, the hold leaves the
+        /// pending list, and the day keeps the charged fee and one call, dated
+        /// at the close of the including ledger.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn cli_status_closes_an_agreed_failure_at_the_due_time() {
+            let paid = Paid::new("settle-failed-cli").await;
+            let digest = paid.arm_agreeing(RecoveryInclusion::Failed);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (code, cli) = paid.cli().await;
+
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["ok"], true, "{cli}");
+            paid.assert_failed(&cli["data"], &digest, "cli");
+        }
+
+        /// The same failure through `stellar_transaction_status` on its own
+        /// payment.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn mcp_status_closes_an_agreed_failure_at_the_due_time() {
+            let paid = Paid::new("settle-failed-mcp").await;
+            let server = super::status_server(&paid.fixture);
+            let digest = paid.arm_agreeing(RecoveryInclusion::Failed);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
+
+            assert!(!failed, "{mcp}");
+            assert_eq!(mcp["ok"], true, "{mcp}");
+            paid.assert_failed(&mcp["data"], &digest, "mcp");
+        }
+
+        /// Both endpoints prove the expiry and a consumed sequence, but their
+        /// history starts one ledger after the pre-exposure ledger: the scan
+        /// that `tx status` runs stops on `HistoryLost`, stores the loss, and
+        /// keeps the unknown outcome, the hold and the spending.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn cli_status_with_lost_history_keeps_the_hold() {
+            let paid = Paid::new("settle-history-cli").await;
+            let spending = paid.spending();
+            paid.arm_lost_history();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (code, cli) = paid.cli().await;
+
+            assert_eq!(code, 0, "{cli}");
+            paid.assert_history_lost(&cli["data"], "cli", &spending);
+        }
+
+        /// The same loss through `stellar_transaction_status` on its own
+        /// payment.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn mcp_status_with_lost_history_keeps_the_hold() {
+            let paid = Paid::new("settle-history-mcp").await;
+            let server = super::status_server(&paid.fixture);
+            let spending = paid.spending();
+            paid.arm_lost_history();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+
+            let (failed, mcp) = super::mcp_status(&server, &paid.tx_hash).await;
+
+            assert!(!failed, "{mcp}");
+            paid.assert_history_lost(&mcp["data"], "mcp", &spending);
         }
 
         /// While another writer holds the profile's audit log, `tx status`
         /// at maxTime + 6 s refuses recovery with
-        /// `audit.chain_key_unavailable`, logged with `audit.writer_locked`,
-        /// exits 0 with UNKNOWN and keeps the hold. After the holder
-        /// releases the log, the same command settles it.
+        /// `audit.chain_key_unavailable` and the message of the held lock,
+        /// exits 0 with UNKNOWN without a writer warning, and keeps the
+        /// hold. After the holder releases the log, the same command settles
+        /// it.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_a_held_audit_writer_refuses_then_settles() {
             let paid = Paid::new("settle-cli-locked").await;
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
-            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(paid.fixture.name);
-            let holder = crate::commands::value_audit::open_best_effort_audit_writer(
-                &paid.fixture.profile(),
-                paid.fixture.name,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-            )
-            .expect("the holder opens the audit writer");
+            let holder = hold_writer(&paid.fixture.profile(), paid.fixture.name);
 
             let (capture, guard) = stellar_agent_test_support::WarningCapture::capture(None);
             let (code, cli) = paid.cli().await;
@@ -2884,20 +2888,58 @@ mod tests {
                 cli["data"]["recovery"]["refusal"]["code"], "audit.chain_key_unavailable",
                 "{cli}"
             );
-            paid.assert_open(&cli["data"], "locked", "RecoveryRequired");
-            let seen = capture.seen();
-            assert!(
-                seen.iter()
-                    .any(|fields| fields.values().any(|v| v.contains("audit.writer_locked"))),
-                "the refusal names the held lock: {seen:?}"
+            assert_eq!(
+                cli["data"]["recovery"]["refusal"]["message"],
+                stellar_agent_core::audit_log::audit_writer_refusal(
+                    paid.fixture.name,
+                    &stellar_agent_core::audit_log::WriterError::FileLocked,
+                )
+                .message(),
+                "{cli}"
             );
+            paid.assert_open(&cli["data"], "locked", "RecoveryRequired");
+            assert!(capture.seen().is_empty(), "{:?}", capture.seen());
 
             drop(holder);
             let (code, cli) = paid.cli().await;
             assert_eq!(code, 0, "{cli}");
             assert_eq!(cli["data"]["recovery"]["refusal"], Value::Null, "{cli}");
             assert!(cli["data"].get("reservation").is_none(), "{cli}");
-            paid.assert_settled(&cli["data"], &digest, "released");
+            paid.assert_settled(
+                &cli["data"],
+                RecoveryInclusion::Success,
+                &digest,
+                "released",
+            );
+            paid.assert_projected_while_locked().await;
+
+            let path = paid.fixture.profile().audit_log_path;
+            crate::common::test_support::cut_last_audit_row(&path);
+            let (code, cli) = paid.cli().await;
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["data"]["chain_status"], "SUCCESS", "{cli}");
+            let message = cli["data"]["recovery"]["refusal"]["message"]
+                .as_str()
+                .expect("damaged log");
+            assert!(
+                message.contains("refuses to proceed unaudited")
+                    && message.contains(stellar_agent_core::audit_log::AUDIT_RECOVERY_GUIDE),
+                "{message}"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn contract_status_with_a_held_writer_reports_the_projected_payment() {
+            let contract = stellar_strkey::Contract([2; 32]).to_string();
+            let paid = Paid::to("settle-contract-locked", &contract).await;
+            paid.arm_agreeing(RecoveryInclusion::Success);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
+            let (code, cli) = paid.cli().await;
+            assert_eq!(code, 0, "{cli}");
+            assert_eq!(cli["data"]["chain_status"], "SUCCESS", "{cli}");
+            paid.assert_projected_while_locked().await;
         }
 
         /// One second before maxTime + 6 s neither surface sends a request:
@@ -2905,12 +2947,12 @@ mod tests {
         /// and maxTime + 6 s as `earliest_retry_ms`, keeps the hold and
         /// writes no `succeeded` row.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn status_before_the_due_time_keeps_the_hold() {
             let paid = Paid::new("settle-early").await;
             let server = super::status_server(&paid.fixture);
-            paid.arm_agreeing_success();
+            paid.arm_agreeing(RecoveryInclusion::Success);
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms() - 1_000);
             let requests = paid.requests().await;
 
@@ -2944,7 +2986,7 @@ mod tests {
         /// status` reads the oracle's answer once, stops on `Disagreement`,
         /// writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn cli_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-cli").await;
@@ -2963,7 +3005,7 @@ mod tests {
         /// own payment: the tool reads the oracle's answer once, stops on
         /// `Disagreement`, writes no `succeeded` row and keeps the hold.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_status_with_an_absent_oracle_answer_keeps_the_hold() {
             let paid = Paid::new("settle-oracle-absent-mcp").await;
@@ -3069,14 +3111,14 @@ mod tests {
         /// via verified unsigned identity, project its receipt without inventing
         /// an operation record, and unlock its `(source, sequence)` pair.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
-        async fn mainnet_pair_admission_survives_restart_and_handoff() {
-            use stellar_agent_core::mainnet::decision::AuthorityScope;
+        async fn checked_pair_admission_survives_restart_and_handoff() {
             use stellar_agent_core::profile::caip2::Caip2;
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-            use stellar_agent_network::mainnet::MainnetConsumer;
-            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_core::protected::decision::AuthorityScope;
+            use stellar_agent_network::checked::CheckedConsumer;
+            use stellar_agent_network::checked::digest::BindingFacts;
             use stellar_agent_network::policy_state::{
                 DomainBinding, MintAuthority, MintRequest, PolicyAuthorityBinding,
             };
@@ -3090,14 +3132,16 @@ mod tests {
                 let answers = Answers::default();
                 let fixture = Spec::new(label)
                     .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
-                    .primary(scripted(&answers, 0))
-                    .oracle(scripted(&answers, 1))
+                    .primary(scripted(funded(), &answers, 0))
+                    .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
-                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
-                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
-                let max_time = base_ms / 1_000 + 60;
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+                let clock = PinnedClock::new(base_ms);
+                /// Governing policy-authority horizon for the claimed-authorization
+                /// recovery fixture, in milliseconds (5 minutes).
+                const CLAIMED_GOVERNING_HORIZON_MS: u64 = 300_000;
+                let max_time = base_ms / 1_000 + FIXTURE_TX_LIFETIME_SECS;
                 let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
                 let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
@@ -3130,7 +3174,7 @@ mod tests {
                     policy_sequence: pin.sequence(),
                     rule_index: 0,
                     evaluated_at_ms: base_ms,
-                    governing_until_ms: base_ms + 300_000,
+                    governing_until_ms: base_ms + CLAIMED_GOVERNING_HORIZON_MS,
                     scope: AuthorityScope::Classic,
                 });
                 let req = MintRequest {
@@ -3139,7 +3183,7 @@ mod tests {
                     predecessor: None,
                     approval_operation: None,
                     chain: Caip2::Mainnet,
-                    consumer: MainnetConsumer::CliPay,
+                    consumer: CheckedConsumer::CliPay,
                     binding: DomainBinding::Transaction {
                         unsigned_envelope_sha256: unsigned_sha,
                         tx_hash,
@@ -3152,7 +3196,8 @@ mod tests {
                     authority: authority.clone(),
                     chain_deadline_ms: None,
                     restriction_end_ms: None,
-                    authorization_ttl_ms: 60_000,
+                    authorization_ttl_ms:
+                        crate::common::selection_fixture::FIXTURE_AUTHORIZATION_TTL_MS,
                     bindings: BindingFacts {
                         endpoint: None,
                         signer: [2; 32],
@@ -3171,7 +3216,7 @@ mod tests {
                     native_reservation: None,
                 };
                 let minted = window.mint_authorization(&profile, &req).expect("mint");
-                stellar_agent_network::mainnet::test_support::claim_minted(
+                stellar_agent_network::checked::test_support::claim_minted(
                     &window, &profile, &req, &minted,
                 )
                 .expect("claim");
@@ -3184,7 +3229,7 @@ mod tests {
                 );
 
                 // Before recovery, distinct B at S+1 refuses with A's tx_hash and owner-only details.
-                let mut b_args = pay::mainnet_args(&fixture);
+                let mut b_args = pay::protected_args(&fixture);
                 b_args.memo_text = Some("blocked-by-claimed".to_owned());
                 let refused = pay::run(&fixture, &b_args).await;
                 assert_eq!(refused.code, 1, "{label}: {}", refused.envelope);
@@ -3210,20 +3255,17 @@ mod tests {
                 );
 
                 // At due time with agreeing inclusion, CLI or MCP status recovers the claimed owner!
-                clock.set((max_time + 6) * 1_000);
-                let agreed = json!({
-                    "status": "SUCCESS",
-                    "txHash": tx_hex,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
-                    "envelopeXdr": signed_xdr,
-                    "resultXdr": success_result(),
-                    "latestLedger": PRIMARY_LATEST,
-                    "oldestLedger": 1,
-                });
+                clock.hand.set((max_time + 6) * 1_000);
+                let agreed = included(
+                    RecoveryInclusion::Success,
+                    &tx_hex,
+                    &signed_xdr,
+                    max_time - INCLUSION_LEAD_SECS,
+                    PRIMARY_LATEST,
+                );
                 *answers.lock().expect("answers") = [Some(agreed.clone()), Some(agreed)];
                 let view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {
@@ -3243,9 +3285,9 @@ mod tests {
                 assert_eq!(projected.status, ReceiptStatus::Success, "{label}");
                 assert_eq!(projected.ledger, Some(INCLUDED_LEDGER), "{label}");
                 // Fresh independent B now succeeds!
-                clock.set(base_ms);
+                clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
-                let mut b_ok_args = pay::mainnet_args(&fixture);
+                let mut b_ok_args = pay::protected_args(&fixture);
                 b_ok_args.memo_text = Some("after-claimed-recovery".to_owned());
                 let ok = pay::run(&fixture, &b_ok_args).await;
                 assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);
@@ -3260,7 +3302,7 @@ mod tests {
         /// nonce and owner key, report `UNKNOWN` with the compacted
         /// projection, no recovery object and no primary or oracle request.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_tombstone_status_sends_no_primary_request() {
             let paid = Paid::new("status-tombstone").await;
@@ -3268,12 +3310,12 @@ mod tests {
                 .as_str()
                 .expect("business id")
                 .to_owned();
-            let digest = paid.arm_agreeing_success();
+            let digest = paid.arm_agreeing(RecoveryInclusion::Success);
             {
                 let _clock = stellar_agent_network::clock::set_now_ms_for_test(paid.due_ms());
                 let (code, cli) = paid.cli().await;
                 assert_eq!(code, 0, "{cli}");
-                paid.assert_settled(&cli["data"], &digest, "cli");
+                paid.assert_settled(&cli["data"], RecoveryInclusion::Success, &digest, "cli");
             }
             *paid.answers.lock().expect("answers") = [None, None];
             {
@@ -3340,7 +3382,7 @@ mod tests {
             }
             let fixture = &paid.fixture;
             fixture.delete_keyring_entry(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &fixture.profile().policy_window_state_key_id,
                 ),
             );
@@ -3364,7 +3406,7 @@ mod tests {
         /// `WireRecord`-verified legacy orphan receipt on paired inclusion
         /// without creating a business-operation record.
         #[tokio::test(flavor = "current_thread")]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn legacy_orphan_receipt_checked_recovery_releases_pair() {
             use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -3385,14 +3427,13 @@ mod tests {
                 let answers = Answers::default();
                 let fixture = Spec::new(label)
                     .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
-                    .primary(scripted(&answers, 0))
-                    .oracle(scripted(&answers, 1))
+                    .primary(scripted(funded(), &answers, 0))
+                    .oracle(scripted(funded(), &answers, 1))
                     .build()
                     .await;
-                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
-                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
-                let max_time = base_ms / 1_000 + 60;
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+                let clock = PinnedClock::new(base_ms);
+                let max_time = base_ms / 1_000 + FIXTURE_TX_LIFETIME_SECS;
                 let (source, _, _, signed_sha, tx_hash, signed_xdr) =
                     signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
                 let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
@@ -3413,16 +3454,13 @@ mod tests {
                     )
                     .expect("seed orphan");
                 receipts.mark_submitted(&signed_hex).expect("submitted");
-                let primary_success = json!({
-                    "status": "SUCCESS",
-                    "txHash": tx_hex,
-                    "ledger": INCLUDED_LEDGER,
-                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
-                    "envelopeXdr": signed_xdr,
-                    "resultXdr": success_result(),
-                    "latestLedger": PRIMARY_LATEST,
-                    "oldestLedger": 1,
-                });
+                let primary_success = included(
+                    RecoveryInclusion::Success,
+                    &tx_hex,
+                    &signed_xdr,
+                    max_time - INCLUSION_LEAD_SECS,
+                    PRIMARY_LATEST,
+                );
                 let oracle_nf = json!({
                     "status": "NOT_FOUND",
                     "txHash": tx_hex,
@@ -3432,7 +3470,7 @@ mod tests {
                 *answers.lock().expect("answers") =
                     [Some(primary_success.clone()), Some(oracle_nf)];
                 let orphan_view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {
@@ -3484,7 +3522,7 @@ mod tests {
                     .expect("wire record");
 
                 // Same-pair B still refuses before checked recovery.
-                let mut b_refused_args = pay::mainnet_args(&fixture);
+                let mut b_refused_args = pay::protected_args(&fixture);
                 b_refused_args.memo_text = Some("orphan-blocked".to_owned());
                 let b_refused = pay::run(&fixture, &b_refused_args).await;
                 assert_eq!(b_refused.code, 1, "{label}: {}", b_refused.envelope);
@@ -3495,11 +3533,11 @@ mod tests {
                 );
 
                 // At due time with agreeing inclusion, verified LegacySigned recovery unlocks pair!
-                clock.set((max_time + 6) * 1_000);
+                clock.hand.set((max_time + 6) * 1_000);
                 *answers.lock().expect("answers") =
                     [Some(primary_success.clone()), Some(primary_success)];
                 let settled_view = if !use_mcp {
-                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    let (rc, env) = super::cli_status_of(fixture.name, &tx_hex).await;
                     assert_eq!(rc, 0, "{label}: {env}");
                     env["data"].clone()
                 } else {
@@ -3533,9 +3571,9 @@ mod tests {
                     "{label}: orphan recovery must not create a business-operation record"
                 );
                 // Fresh independent B at S+1 now succeeds cleanly!
-                clock.set(base_ms);
+                clock.hand.set(base_ms);
                 *answers.lock().expect("answers") = [None, None];
-                let mut b_ok_args = pay::mainnet_args(&fixture);
+                let mut b_ok_args = pay::protected_args(&fixture);
                 b_ok_args.memo_text = Some("orphan-released".to_owned());
                 let ok = pay::run(&fixture, &b_ok_args).await;
                 assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);

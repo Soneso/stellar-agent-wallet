@@ -3,10 +3,12 @@
 use super::value::asset_normalise;
 use crate::asset_id::{AssetIdError, CanonicalAsset};
 
-/// Parses an allowlist identity, including the explicit native spelling.
+/// Parses an asset identity that names exactly one asset: `native`,
+/// `CODE:GISSUER`, or a contract address.
 ///
 /// # Errors
-/// Refuses unpinned codes, native aliases, and malformed addresses.
+/// Refuses a code without an issuer, every other spelling of the native asset,
+/// and a malformed address.
 pub fn pinned_asset(value: &str) -> Result<CanonicalAsset, AssetIdError> {
     if value == "native" {
         Ok(CanonicalAsset::Native)
@@ -15,12 +17,13 @@ pub fn pinned_asset(value: &str) -> Result<CanonicalAsset, AssetIdError> {
     }
 }
 
-/// The identity that keys a total-budget allocation of `asset` on the network
-/// of `network_passphrase`. Every spelling of one asset maps to one identity.
+/// The identity that keys the accounting of `asset` on the network of
+/// `network_passphrase`.
 ///
-/// The native asset and its asset contract map to `native`. An issued asset
-/// and its asset contract map to that contract's address. Any other contract
-/// keeps its address, and an unparsable value keeps its normalised text.
+/// The native asset and its asset contract map to `native`. An issued asset and
+/// its asset contract map to that contract's address, so no spelling opens a
+/// second allocation. Any other contract keeps its address, and a value that
+/// does not parse keeps its [`asset_normalise`] form.
 ///
 /// # Examples
 ///
@@ -55,7 +58,10 @@ pub fn total_budget_identity(asset: &str, network_passphrase: &str) -> String {
     }
 }
 
-/// Compares native aliases, pinned identities, and their network-specific SACs.
+/// Whether `a` and `b` name one asset on the network of `network_passphrase`:
+/// the same identity, or an asset and its asset contract.
+///
+/// A value that does not parse equals only its own text.
 #[must_use]
 pub fn assets_equivalent(a: &str, b: &str, network_passphrase: &str) -> bool {
     let a = asset_normalise(a);

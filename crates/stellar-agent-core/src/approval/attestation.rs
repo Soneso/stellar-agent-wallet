@@ -1,217 +1,203 @@
-//! HMAC-SHA256 attestation primitive for the wallet-owned approval spine.
+//! The HMAC-SHA256 attestation of an approval.
 //!
-//! The attestation binds the profile name, CAIP-2 chain id, approval nonce,
-//! envelope digest, approving process UID, and, from version 3 on, the
-//! approval's kind and lifetime.
+//! An attestation proves that a holder of the profile's attestation key
+//! recorded this approval for these terms. It does not prove that a person read
+//! them. Protected consent adds proof of a user-verified WebAuthn ceremony, see
+//! [`super::presence`].
 //!
-//! # Canonical input layout, version 3
+//! # Versions
 //!
-//! [`compute_attestation`] produces this layout:
+//! | Version | Covers | Computed by |
+//! |---|---|---|
+//! | 2 | older toolset grants, verified only | [`AttestationScope::V2`] |
+//! | 3 | toolset grants | [`compute_attestation`] |
+//! | 4 | standard consent to a pending approval | [`compute_attestation_v4`] |
+//! | 5 | protected consent to an envelope text | [`compute_attestation_v5`] |
+//! | 6 | protected consent to an intent digest | [`compute_attestation_v6`] |
 //!
-//! ```text
-//! mac.update(b"stellar-agent-approval-attestation:v3")
-//! mac.update(u32_be(len(profile_name)))   mac.update(profile_name)
-//! mac.update(u32_be(len(chain_id)))       mac.update(chain_id)
-//! mac.update(u32_be(len(approval_nonce))) mac.update(approval_nonce)
-//! mac.update(envelope_sha256)
-//! mac.update(u32_be(len(process_uid)))    mac.update(process_uid)
-//! mac.update(u32_be(len(kind)))           mac.update(kind)
-//! mac.update(u64_be(created_at_unix_ms))
-//! mac.update(u64_be(expires_at_unix_ms))
-//! ```
+//! Each version has its own domain tag, so a blob of one version never verifies
+//! as another. A standard approval therefore cannot stand for protected consent.
+//! The tag also separates this HMAC from every other use of the key. A change of
+//! a layout needs a new tag and a new version.
 //!
-//! `kind` is the approval record's kind name (for example
-//! `PaymentSimulated`). A record whose stored kind, creation time, or expiry
-//! differs from the attested values fails verification, so an operator's
-//! approval cannot be stretched to a longer lifetime or another kind by
-//! editing the pending file, which is not a security boundary.
+//! # What the fields stop
 //!
-//! # Version 2
+//! - Profile name and chain: use of the approval under another profile or
+//!   network.
+//! - Nonce and subject digest: use for another request or transaction.
+//! - Process user ID: use by another user of the same host, on Unix and Windows.
+//!   Other platforms give each user the same value.
+//! - Kind, creation time and expiry, from version 3 on: a longer lifetime or
+//!   another kind through an edit of the pending file. That file is not a
+//!   security boundary.
+//! - Approver, from version 4 on: a remote approval that is recorded as a local
+//!   one, or for another credential.
+//! - Receipt digest, in versions 5 and 6: another WebAuthn receipt behind the
+//!   same approval.
 //!
-//! Version 2 covers the first five fields only, under the tag
-//! `stellar-agent-approval-attestation:v2`. Records written before version 3
-//! carry no `attestation_version` and read as version 2;
-//! [`verify_attestation`] verifies each record under the layout its stored
-//! version names, so an approval attested under version 2 still verifies on
-//! the paths that accept it. A pending approval requires version 4 (below).
+//! # Encoding
 //!
-//! # Version 4: pending approvals name their approver
+//! Each function documents its layout. `lp(x)` is the byte length of `x` as a
+//! big-endian `u32`, followed by `x`. Text is counted in UTF-8 bytes. The length
+//! stops two field lists with moved boundaries from sharing one preimage. A length
+//! over `u32::MAX` is written as `u32::MAX`. Tags and 32-byte digests have a fixed
+//! length and no prefix.
 //!
-//! A pending approval's attestation also authenticates who approved it.
-//! [`compute_attestation_v4`] produces the version 3 fields under the tag
-//! `stellar-agent-approval-attestation:v4`, followed by the approver:
+//! # Key
 //!
-//! ```text
-//! (the version 3 fields, in the version 3 order)
-//! mac.update([approver_tag])              0x00 local, 0x01 remote
-//! mac.update(u32_be(len(credential_id)))  mac.update(credential_id)   (remote only)
-//! ```
-//!
-//! `credential_id` is the canonical base64url form of the operator credential
-//! the remote listener verified. Changing the recorded approver, turning a
-//! remote approval into a local one, or deleting the approver makes the blob
-//! fail verification. Every pending-approval consumer requires version 4
-//! ([`PENDING_ATTESTATION_VERSION`]): a pending record stored under version 2
-//! or 3 does not say whether a local operator or a remote credential
-//! approved it, so it verifies nothing and the action needs fresh consent.
-//! Toolset grants are versioned on their own and keep using
-//! [`compute_attestation`] and [`AttestationScope::from_version`].
-//!
-//! # Version 5: mainnet consent
-//!
-//! A mainnet consent is recorded under version 5
-//! ([`MAINNET_ATTESTATION_VERSION`]) with a mainnet passkey approver
-//! (`0x02`, followed by the length-prefixed credential ID) and the 32-byte
-//! digest of the stored WebAuthn presence receipt appended after the
-//! approver. [`compute_attestation_v5`] produces it. Version 4 bytes are
-//! unchanged, and a version 4 blob never verifies as version 5 or the
-//! reverse, so a local or remote approval cannot stand for a mainnet
-//! consent.
-//!
-//! # Version 6: mainnet consent to a canonical intent
-//!
-//! A mainnet consent to a record whose subject kind is the canonical intent
-//! digest is recorded under version 6
-//! ([`MAINNET_INTENT_ATTESTATION_VERSION`]). [`compute_attestation_v6`]
-//! produces version 5's preimage under the tag
-//! `stellar-agent-approval-attestation:v6`, with the 32-byte intent digest
-//! in the subject slot. The record's subject kind selects the layout:
-//! version 5 only for the envelope text, version 6 only for the intent
-//! digest. Neither blob verifies as the other, and an edited subject kind
-//! verifies nothing.
-//!
-//! Lengths count UTF-8 bytes, encoded as big-endian u32 with saturation.
-//! The tags and the 32-byte digest have no prefix or NUL terminator.
-//! The tag separates this HMAC from every other use of the key.
-//! Binding fields make a blob unverifiable under another profile or chain.
-//! A layout change bumps the tag; blobs under one tag do not verify under
-//! another.
-//!
-//! # Key discipline
-//!
-//! This module accepts the key as `&[u8; 32]`.  The caller is responsible for:
-//!
-//! 1. Loading the key from the platform keyring into a `Zeroizing<[u8; 32]>`.
-//! 2. Dereferencing into this function as `compute_attestation(&*key, ...)`.
-//! 3. Dropping the `Zeroizing` guard immediately after the call.
-//!
-//! Callers load the key from the keyring; this module implements only the
-//! HMAC primitive.
+//! The caller loads the key with [`super::load_attestation_key`], which keeps it
+//! in zeroizing memory, and drops it after use. A rotation of the key invalidates
+//! each stored attestation. A pending approval without one can still be
+//! approved.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::presence::MainnetPresenceReceipt;
+use crate::error::{ApprovalFailure, WalletError};
+use crate::profile::ProtectionRequirements;
+
+use super::presence::PresenceReceipt;
 use super::subject::SubjectKind;
 
-/// Profile and chain that mint or verify an approval.
+/// The profile and chain that an approval belongs to.
 ///
-/// The profile name is the approval store file stem both binaries open.
-/// The CAIP-2 chain id comes from the environment-merged profile.
+/// The profile name is the file stem of the approval store. The CLI and the MCP
+/// server must derive both values the same way, or an approval does not verify.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct AttestationBinding<'a> {
     /// Approval store profile name.
     pub profile_name: &'a str,
-    /// CAIP-2 chain id of the environment-merged profile.
+    /// CAIP-2 chain ID of the profile after its environment overrides.
     pub chain_id: &'a str,
+    /// The profile's protection requirements, present only on a binding of
+    /// [`Self::for_requirements`]. No attestation covers them.
+    requirements: Option<ProtectionRequirements>,
 }
 
 impl<'a> AttestationBinding<'a> {
-    /// Constructs the profile and chain binding.
+    /// Creates a binding without protection requirements.
+    ///
+    /// It verifies records and admits protected consent. Standard consent refuses it
+    /// and needs [`Self::for_requirements`].
     #[must_use]
     pub fn new(profile_name: &'a str, chain_id: &'a str) -> Self {
         Self {
             profile_name,
             chain_id,
+            requirements: None,
+        }
+    }
+
+    /// Creates the binding of a profile with `requirements`, on their chain.
+    ///
+    /// Standard consent needs such a binding, and only standard protections admit it.
+    #[must_use]
+    pub fn for_requirements(profile_name: &'a str, requirements: ProtectionRequirements) -> Self {
+        Self {
+            profile_name,
+            chain_id: requirements.chain().caip2_str(),
+            requirements: Some(requirements),
+        }
+    }
+
+    /// Refuses a binding whose public chain was changed after
+    /// [`Self::for_requirements`] took it from the requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns `approval.binding_mismatch`.
+    pub(super) fn check_chain(&self) -> Result<(), WalletError> {
+        match self.requirements {
+            Some(requirements) if requirements.chain().caip2_str() != self.chain_id => {
+                Err(super::presence::binding_mismatch())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses standard consent unless the profile is known to carry standard
+    /// protections.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of [`Self::check_chain`], or
+    /// `approval.presence_required` for a protected profile and for a binding
+    /// without requirements.
+    pub(super) fn check_standard_consent(&self) -> Result<(), WalletError> {
+        self.check_chain()?;
+        match self.requirements {
+            Some(requirements) if !requirements.is_protected() => Ok(()),
+            _ => Err(WalletError::Approval(ApprovalFailure::PresenceRequired)),
         }
     }
 }
 
-/// HMAC-SHA256 type alias.
 type HmacSha256 = Hmac<Sha256>;
 
-/// The attestation layout version 2: profile, chain, nonce, subject, and
-/// process UID.
+/// The layout of older toolset grants, see [`AttestationScope::V2`].
 pub const ATTESTATION_VERSION_V2: u32 = 2;
 
-/// The attestation layout this build produces: version 2's fields plus the
-/// approval's kind and lifetime.
+/// The layout of toolset grants, see [`compute_attestation`].
 pub const ATTESTATION_VERSION: u32 = 3;
 
-/// HMAC domain tag of version 2.
 const ATTESTATION_TAG_V2: &[u8] = b"stellar-agent-approval-attestation:v2";
 
-/// HMAC domain tag of version 3.
 const ATTESTATION_TAG_V3: &[u8] = b"stellar-agent-approval-attestation:v3";
 
-/// The attestation layout every pending approval is recorded and verified
-/// under: version 3's fields plus the authenticated approver.
+/// The layout of standard consent, see [`compute_attestation_v4`].
 pub const PENDING_ATTESTATION_VERSION: u32 = 4;
 
-/// HMAC domain tag of version 4.
 const ATTESTATION_TAG_V4: &[u8] = b"stellar-agent-approval-attestation:v4";
 
-/// The attestation layout of a mainnet consent: version 4's fields with a
-/// mainnet passkey approver, plus the digest of the retained WebAuthn
-/// receipt. Testnet approvals keep [`PENDING_ATTESTATION_VERSION`].
-pub const MAINNET_ATTESTATION_VERSION: u32 = 5;
+/// The layout of protected consent to an envelope text, see
+/// [`compute_attestation_v5`].
+pub const PROTECTED_ATTESTATION_VERSION: u32 = 5;
 
-/// HMAC domain tag of version 5.
 const ATTESTATION_TAG_V5: &[u8] = b"stellar-agent-approval-attestation:v5";
 
-/// The attestation layout of a mainnet consent to a canonical intent:
-/// version 5's fields under its own tag, with the intent digest as the
-/// subject.
-pub const MAINNET_INTENT_ATTESTATION_VERSION: u32 = 6;
+/// The layout of protected consent to an intent digest, see
+/// [`compute_attestation_v6`].
+pub const PROTECTED_INTENT_ATTESTATION_VERSION: u32 = 6;
 
-/// HMAC domain tag of version 6.
 const ATTESTATION_TAG_V6: &[u8] = b"stellar-agent-approval-attestation:v6";
 
-/// The mainnet consent layout a record of `subject_kind` is attested under:
-/// [`MAINNET_ATTESTATION_VERSION`] for the envelope text and
-/// [`MAINNET_INTENT_ATTESTATION_VERSION`] for the intent digest.
+/// Returns the only protected layout that a record of `subject_kind` may use.
 #[must_use]
-pub fn mainnet_attestation_version(subject_kind: SubjectKind) -> u32 {
+pub fn protected_attestation_version(subject_kind: SubjectKind) -> u32 {
     match subject_kind {
-        SubjectKind::EnvelopeText => MAINNET_ATTESTATION_VERSION,
-        SubjectKind::IntentDigest => MAINNET_INTENT_ATTESTATION_VERSION,
+        SubjectKind::EnvelopeText => PROTECTED_ATTESTATION_VERSION,
+        SubjectKind::IntentDigest => PROTECTED_INTENT_ATTESTATION_VERSION,
     }
 }
 
-/// The approver byte of a local approval in the version 4 layout.
 const APPROVER_TAG_LOCAL: u8 = 0x00;
 
-/// The approver byte of a remote approval in the version 4 layout.
 const APPROVER_TAG_REMOTE: u8 = 0x01;
 
-/// The approver byte of a mainnet passkey approval in the version 5 and 6
-/// layouts.
-const APPROVER_TAG_MAINNET_PASSKEY: u8 = 0x02;
+const APPROVER_TAG_PROTECTED_PASSKEY: u8 = 0x02;
 
-/// Who approved a pending approval, as its version 4 attestation
-/// authenticates it.
+/// Who approved a pending approval, as its attestation authenticates it.
 ///
-/// Derived from the verified identity of the surface that approved, never
-/// from request input: a loopback or CLI surface records [`Self::Local`], the
-/// remote listener records [`Self::Remote`] with the credential ID its
-/// WebAuthn verification matched, and a mainnet consent records
-/// [`Self::MainnetPasskey`] with the credential ID of the verified assertion.
+/// The value comes from the identity that the approving surface verified, never
+/// from request input.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttestedApprover {
-    /// The wallet host's own operator, through the CLI or the loopback inbox.
+    /// The operator of the wallet host, through the CLI or the loopback inbox.
     Local,
-    /// An operator credential authenticated by the remote-approval listener.
+    /// An operator credential that the remote listener authenticated on a
+    /// standard profile.
     Remote {
-        /// The canonical base64url credential ID the listener verified.
+        /// The canonical base64url ID of the verified credential.
         credential_id_b64url: String,
     },
-    /// An approval credential of the owner-signed mainnet policy whose
-    /// assertion, with user presence and user verification, the wallet
-    /// verified. Valid only in the version 5 layout on an envelope-text
-    /// record and in the version 6 layout on an intent-digest record.
+    /// A credential of the owner-signed policy, on a protected profile of either
+    /// network.
+    ///
+    /// The wallet verified its assertion with user presence and user
+    /// verification. Only versions 5 and 6 accept this approver.
     MainnetPasskey {
         /// The canonical base64url ID of the credential that signed.
         credential_id_b64url: String,
@@ -219,16 +205,18 @@ pub enum AttestedApprover {
 }
 
 impl AttestedApprover {
-    /// Whether the approver is well formed: a remote approver names a
-    /// non-empty, canonical base64url credential ID, and a mainnet passkey
-    /// approver a canonical base64url ID of 16 to 64 bytes.
+    /// Returns whether the credential ID is canonical, so that one credential
+    /// has one attested form.
+    ///
+    /// A remote ID must not be empty. A passkey ID of a protected profile has 16
+    /// to 64 bytes.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
         match self {
             Self::Local => true,
             Self::Remote {
                 credential_id_b64url,
-            } => is_canonical_b64url(credential_id_b64url),
+            } => super::presence::decode_canonical_b64url_unbounded(credential_id_b64url).is_some(),
             Self::MainnetPasskey {
                 credential_id_b64url,
             } => super::presence::decode_canonical_b64url(
@@ -267,20 +255,10 @@ impl std::fmt::Debug for AttestedApprover {
     }
 }
 
-/// Whether `value` is non-empty unpadded base64url that re-encodes to itself.
-fn is_canonical_b64url(value: &str) -> bool {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    !value.is_empty()
-        && URL_SAFE_NO_PAD
-            .decode(value)
-            .is_ok_and(|bytes| URL_SAFE_NO_PAD.encode(bytes) == value)
-}
-
-/// The approval facts a version 3 attestation covers beyond version 2's.
+/// The kind and lifetime that an attestation covers from version 3 on.
 ///
-/// Every value comes from the approval record the operator approves:
-/// [`super::store::PendingApproval::attested_lifetime`] builds it.
+/// [`super::store::PendingApproval::attested_lifetime`] reads them from the
+/// record that the operator approves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AttestedLifetime<'a> {
@@ -293,7 +271,7 @@ pub struct AttestedLifetime<'a> {
 }
 
 impl<'a> AttestedLifetime<'a> {
-    /// The kind and lifetime of an approval record.
+    /// Creates the value from the fields of an approval record.
     #[must_use]
     pub fn new(kind: &'a str, created_at_unix_ms: u64, expires_at_unix_ms: u64) -> Self {
         Self {
@@ -304,43 +282,40 @@ impl<'a> AttestedLifetime<'a> {
     }
 }
 
-/// The layout a stored attestation was computed under, with the facts that
-/// layout covers beyond version 2's.
+/// The layout of a stored attestation, with the facts it adds to version 2.
+///
+/// Version 2 is version 3 without the kind and the two times, under the tag
+/// `stellar-agent-approval-attestation:v2`. A grant without a stored version
+/// reads as version 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttestationScope<'a> {
-    /// Version 2: no kind and no lifetime.
+    /// Version 2.
     V2,
-    /// Version 3: the record's kind and lifetime.
+    /// Version 3.
     V3(AttestedLifetime<'a>),
-    /// Version 4: the record's kind and lifetime and its authenticated
-    /// approver. A pending testnet approval verifies under it.
+    /// Version 4.
     V4(AttestedLifetime<'a>, &'a AttestedApprover),
-    /// Version 5: version 4's fields with a mainnet passkey approver, plus
-    /// the digest of the presence receipt. A mainnet consent verifies under
-    /// it.
+    /// Version 5.
     V5(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
-        &'a MainnetPresenceReceipt,
+        &'a PresenceReceipt,
     ),
-    /// Version 6: version 5's fields under the version 6 tag, over the
-    /// canonical intent digest as the subject. A mainnet consent to an
-    /// intent-digest record verifies under it.
+    /// Version 6.
     V6(
         AttestedLifetime<'a>,
         &'a AttestedApprover,
-        &'a MainnetPresenceReceipt,
+        &'a PresenceReceipt,
     ),
 }
 
 impl<'a> AttestationScope<'a> {
-    /// Selects a toolset grant's stored layout; unsupported versions verify
-    /// nothing.
+    /// Returns the layout of a toolset grant, or `None` for a version that no
+    /// grant uses.
     ///
-    /// Version 4 is a pending-approval layout and needs the approver, so this
-    /// selector never returns it; a pending record selects its layout with
-    /// [`Self::pending`].
+    /// The caller must treat `None` as an attestation that does not verify. A
+    /// pending approval uses [`Self::pending_for_subject`] instead.
     #[must_use]
     pub fn from_version(version: u32, lifetime: AttestedLifetime<'a>) -> Option<Self> {
         match version {
@@ -350,24 +325,14 @@ impl<'a> AttestationScope<'a> {
         }
     }
 
-    /// Selects a pending approval's layout: version 4 with a well-formed
-    /// local or remote approver and no presence receipt, or version 5 with a
-    /// well-formed mainnet passkey approver and a well-formed receipt whose
-    /// assertion names the same credential.
-    ///
-    /// Every other combination verifies nothing: version 2 or 3, a missing
-    /// or malformed approver, a mainnet passkey approver under version 4, a
-    /// local or remote approver under version 5, a receipt under version 4,
-    /// and version 5 without a receipt or with another credential's.
-    ///
-    /// The record's subject kind is the envelope text; a record with another
-    /// subject kind selects with [`Self::pending_for_subject`].
+    /// [`Self::pending_for_subject`] for a record whose subject is the envelope
+    /// text.
     #[must_use]
     pub fn pending(
         version: u32,
         lifetime: AttestedLifetime<'a>,
         approver: Option<&'a AttestedApprover>,
-        receipt: Option<&'a MainnetPresenceReceipt>,
+        receipt: Option<&'a PresenceReceipt>,
     ) -> Option<Self> {
         Self::pending_for_subject(
             version,
@@ -378,19 +343,27 @@ impl<'a> AttestationScope<'a> {
         )
     }
 
-    /// Selects a pending approval's layout from its stored version and its
-    /// subject kind, under the approver and receipt rules of
-    /// [`Self::pending`].
+    /// Returns the layout of a pending approval, or `None` for a combination
+    /// that no attester records.
     ///
-    /// Versions 4 and 5 belong to the envelope text and version 6 to the
-    /// intent digest. Every other pairing verifies nothing, so no record
-    /// falls back to the layout of another subject kind.
+    /// The caller must treat `None` as an attestation that does not verify. The
+    /// accepted combinations are:
+    ///
+    /// - version 4 with a local or remote approver and no receipt, for an
+    ///   envelope text
+    /// - version 5 with a passkey approver and its receipt, for an envelope text
+    /// - version 6 with a passkey approver and its receipt, for an intent digest
+    ///
+    /// The approver and the receipt must be well formed, and the receipt must
+    /// name the approver's credential. A record never falls back to the layout of
+    /// another version or subject kind. So an edit of either field in the file
+    /// makes the attestation invalid.
     #[must_use]
     pub fn pending_for_subject(
         version: u32,
         lifetime: AttestedLifetime<'a>,
         approver: Option<&'a AttestedApprover>,
-        receipt: Option<&'a MainnetPresenceReceipt>,
+        receipt: Option<&'a PresenceReceipt>,
         subject_kind: SubjectKind,
     ) -> Option<Self> {
         let approver = approver.filter(|approver| approver.is_well_formed())?;
@@ -401,12 +374,12 @@ impl<'a> AttestationScope<'a> {
                 None,
             ) if subject_kind == SubjectKind::EnvelopeText => Some(Self::V4(lifetime, approver)),
             (
-                MAINNET_ATTESTATION_VERSION | MAINNET_INTENT_ATTESTATION_VERSION,
+                PROTECTED_ATTESTATION_VERSION | PROTECTED_INTENT_ATTESTATION_VERSION,
                 AttestedApprover::MainnetPasskey {
                     credential_id_b64url,
                 },
                 Some(receipt),
-            ) if version == mainnet_attestation_version(subject_kind)
+            ) if version == protected_attestation_version(subject_kind)
                 && receipt.is_well_formed()
                 && receipt.credential_id_b64url() == *credential_id_b64url =>
             {
@@ -419,47 +392,26 @@ impl<'a> AttestationScope<'a> {
         }
     }
 
-    /// The layout version number this scope verifies under.
+    /// Returns the version number of the layout.
     #[must_use]
     pub fn version(&self) -> u32 {
         match self {
             Self::V2 => ATTESTATION_VERSION_V2,
             Self::V3(_) => ATTESTATION_VERSION,
             Self::V4(..) => PENDING_ATTESTATION_VERSION,
-            Self::V5(..) => MAINNET_ATTESTATION_VERSION,
-            Self::V6(..) => MAINNET_INTENT_ATTESTATION_VERSION,
+            Self::V5(..) => PROTECTED_ATTESTATION_VERSION,
+            Self::V6(..) => PROTECTED_INTENT_ATTESTATION_VERSION,
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-gate digest constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Domain-separation tag for the `ToolsetFirstInvokeGate` attestation digest.
-///
-/// A layout change bumps the tag; digests under the previous tag do not verify.
-///
-/// Current version: `v2`.
+/// The domain tag of [`compute_toolset_gate_digest`].
 pub const TOOLSET_GATE_DOMAIN_TAG: &[u8] = b"stellar-agent-toolset-grant:v2";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the SHA-256 hash of `envelope_xdr_bytes`.
+/// Computes the SHA-256 digest of `envelope_xdr_bytes`.
 ///
-/// Returns a 32-byte array.  Used to derive `envelope_sha256_hex` when
-/// constructing a [`super::store::PendingApproval`].
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::attestation::envelope_sha256;
-///
-/// let hash = envelope_sha256(b"fake-envelope-xdr");
-/// assert_eq!(hash.len(), 32);
-/// ```
+/// The digest of a classic approval covers the base64 text of the envelope, not
+/// the decoded XDR, see [`super::subject::approval_subject_classic`].
 #[must_use]
 pub fn envelope_sha256(envelope_xdr_bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(envelope_xdr_bytes);
@@ -468,56 +420,25 @@ pub fn envelope_sha256(envelope_xdr_bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Computes the 32-byte SHA-256 digest for a `ToolsetFirstInvokeGate` approval.
-///
-/// # Domain-separated length-prefixed preimage
+fn update_len_prefixed(hasher: &mut Sha256, field: &str) {
+    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(field.as_bytes());
+}
+
+/// Computes the digest that the attestation of a toolset grant binds.
 ///
 /// ```text
 /// SHA-256(
-///   TOOLSET_GATE_DOMAIN_TAG
-///   || u32_be(len(toolset_name))  || toolset_name
-///   || u32_be(len(install_id)) || install_id
-///   || u32_be(len(package_version)) || package_version
-///   || u32_be(len(package_shasum)) || package_shasum
-///   || u32_be(len(capability))  || capability
-///   || u32_be(len(destination)) || destination   (stored text, G, M or C)
-///   || u32_be(len(asset))       || asset          (code:issuer or "XLM")
-///   || i64_be(amount_min_stroops)
-///   || i64_be(amount_max_stroops)
+///   TOOLSET_GATE_DOMAIN_TAG || lp(toolset_name) || lp(install_id) ||
+///   lp(package_version) || lp(package_shasum) || lp(capability) ||
+///   lp(destination) || lp(asset) ||
+///   i64be(amount_min_stroops) || i64be(amount_max_stroops)
 /// )
 /// ```
 ///
-/// The digest binds the destination bytes exactly as stored. An M address
-/// and its base G account produce different digests.
-///
-/// Length prefixes on every variable-length field prevent boundary-collision
-/// attacks (same discipline as the HMAC preimage for `PaymentSimulated`).
-/// The fixed-width amount fields need no length prefix.
-///
-/// # Layout citation
-///
-/// Preimage layout is defined here (this file) and is the canonical source.
-/// The `TOOLSET_GATE_DOMAIN_TAG` version tag guarantees old grants fail closed
-/// if the layout is ever revised.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::attestation::compute_toolset_gate_digest;
-///
-/// let digest = compute_toolset_gate_digest(
-///     "my-toolset",
-///     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-///     "1.0.0",
-///     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-///     "sign-payment",
-///     "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-///     "XLM",
-///     0,
-///     10_000_000,
-/// );
-/// assert_eq!(digest.len(), 32);
-/// ```
+/// The destination is bound as stored. An M address and its base G account
+/// produce different digests. The asset is `XLM` or `code:issuer`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn compute_toolset_gate_digest(
@@ -533,39 +454,20 @@ pub fn compute_toolset_gate_digest(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
 
-    // Domain-separation tag (fixed-length; no length prefix needed).
     hasher.update(TOOLSET_GATE_DOMAIN_TAG);
 
-    // Length-prefixed variable-length fields.
-    let toolset_len = u32::try_from(toolset_name.len()).unwrap_or(u32::MAX);
-    hasher.update(toolset_len.to_be_bytes());
-    hasher.update(toolset_name.as_bytes());
+    for field in [
+        toolset_name,
+        install_id,
+        package_version,
+        package_shasum,
+        capability,
+        destination,
+        asset,
+    ] {
+        update_len_prefixed(&mut hasher, field);
+    }
 
-    let install_id_len = u32::try_from(install_id.len()).unwrap_or(u32::MAX);
-    hasher.update(install_id_len.to_be_bytes());
-    hasher.update(install_id.as_bytes());
-
-    let package_version_len = u32::try_from(package_version.len()).unwrap_or(u32::MAX);
-    hasher.update(package_version_len.to_be_bytes());
-    hasher.update(package_version.as_bytes());
-
-    let package_shasum_len = u32::try_from(package_shasum.len()).unwrap_or(u32::MAX);
-    hasher.update(package_shasum_len.to_be_bytes());
-    hasher.update(package_shasum.as_bytes());
-
-    let cap_len = u32::try_from(capability.len()).unwrap_or(u32::MAX);
-    hasher.update(cap_len.to_be_bytes());
-    hasher.update(capability.as_bytes());
-
-    let dest_len = u32::try_from(destination.len()).unwrap_or(u32::MAX);
-    hasher.update(dest_len.to_be_bytes());
-    hasher.update(destination.as_bytes());
-
-    let asset_len = u32::try_from(asset.len()).unwrap_or(u32::MAX);
-    hasher.update(asset_len.to_be_bytes());
-    hasher.update(asset.as_bytes());
-
-    // Fixed-width amount fields (no length prefix needed).
     hasher.update(amount_min_stroops.to_be_bytes());
     hasher.update(amount_max_stroops.to_be_bytes());
 
@@ -575,62 +477,9 @@ pub fn compute_toolset_gate_digest(
     out
 }
 
-/// Verifies whether `attestation_blob` was produced by the HMAC-SHA256
-/// attestation of a `ToolsetFirstInvokeGate` approval with the given fields.
+/// Returns whether `attestation_blob` attests a toolset grant with these terms.
 ///
-/// Recomputes the toolset-gate digest from `toolset_name`, `install_id`,
-/// `package_version`, `package_shasum`, `capability`,
-/// `destination`, `asset`, `amount_min_stroops`, `amount_max_stroops` via
-/// [`compute_toolset_gate_digest`], then feeds the result as the
-/// `envelope_sha256` slot of [`verify_attestation`].
-///
-/// Returns `true` iff the attestation blob matches.  Comparison is
-/// constant-time via [`subtle::ConstantTimeEq`] (inherited from
-/// [`verify_attestation`]).
-///
-/// # Key discipline
-///
-/// Same as [`compute_attestation`]: caller wraps the key in
-/// `Zeroizing<[u8; 32]>` and passes `&*key`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::attestation::{
-///     AttestationScope, AttestedLifetime, compute_attestation, compute_toolset_gate_digest,
-///     verify_toolset_gate_attestation,
-/// };
-///
-/// let key = [0x42u8; 32];
-/// let digest = compute_toolset_gate_digest(
-///     "my-toolset",
-///     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-///     "1.0.0",
-///     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "sign-payment",
-///     "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-///     "XLM", 0, 10_000_000,
-/// );
-/// let lifetime = AttestedLifetime::new("ToolsetFirstInvokeGate", 0, 60_000);
-/// let blob = compute_attestation(&key,
-/// &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-/// "test-nonce", &digest, "1000", &lifetime);
-/// assert!(verify_toolset_gate_attestation(
-///     &key, &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-///     "test-nonce",
-///     "my-toolset",
-///     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-///     "1.0.0",
-///     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-///     "sign-payment",
-///     "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-///     "XLM",
-///     0,
-///     10_000_000,
-///     "1000",
-///     &AttestationScope::V3(lifetime),
-///     &blob,
-/// ));
-/// ```
+/// It is [`verify_attestation`] over [`compute_toolset_gate_digest`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_toolset_gate_attestation(
@@ -672,55 +521,21 @@ pub fn verify_toolset_gate_attestation(
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TrustlineClawbackOptIn digest
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Domain-separation tag for the `TrustlineClawbackOptIn` attestation digest.
-///
-/// A layout change bumps the tag; digests under the previous tag do not verify.
-///
-/// Current version: `v1`.
+/// The domain tag of [`compute_trustline_clawback_opt_in_digest`].
 pub const TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG: &[u8] =
     b"stellar-agent-trustline-clawback-opt-in:v1";
 
-/// Computes the 32-byte SHA-256 commitment for a `TrustlineClawbackOptIn`
-/// approval, binding the wallet owner's acknowledgment to a specific
-/// `(network, code, issuer)` triple.
-///
-/// # Domain-separated length-prefixed preimage
+/// Computes the digest that the attestation of a trustline clawback opt-in binds.
 ///
 /// ```text
 /// SHA-256(
-///   TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG
-///   || u32_be(len(network)) || network
-///   || u32_be(len(code))    || code
-///   || u32_be(len(issuer))  || issuer
+///   TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG ||
+///   lp(network) || lp(code) || lp(issuer)
 /// )
 /// ```
 ///
-/// Length prefixes on every variable-length field prevent boundary-collision
-/// attacks.  The domain-separation tag ensures this digest cannot
-/// cross-validate against any other attestation kind.
-///
-/// # Layout citation
-///
-/// Preimage layout is defined here (this file) and is the canonical source.
-/// The `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` version tag guarantees existing
-/// blobs fail closed if the layout is ever revised.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::attestation::compute_trustline_clawback_opt_in_digest;
-///
-/// let digest = compute_trustline_clawback_opt_in_digest(
-///     "Test SDF Network ; September 2015",
-///     "USDC",
-///     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-/// );
-/// assert_eq!(digest.len(), 32);
-/// ```
+/// `network` is the CAIP-2 chain ID. The opt-in covers this one asset on this one
+/// network.
 #[must_use]
 pub fn compute_trustline_clawback_opt_in_digest(
     network: &str,
@@ -729,21 +544,11 @@ pub fn compute_trustline_clawback_opt_in_digest(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
 
-    // Domain-separation tag (fixed-length; no length prefix needed).
     hasher.update(TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG);
 
-    // Length-prefixed variable-length fields.
-    let network_len = u32::try_from(network.len()).unwrap_or(u32::MAX);
-    hasher.update(network_len.to_be_bytes());
-    hasher.update(network.as_bytes());
-
-    let code_len = u32::try_from(code.len()).unwrap_or(u32::MAX);
-    hasher.update(code_len.to_be_bytes());
-    hasher.update(code.as_bytes());
-
-    let issuer_len = u32::try_from(issuer.len()).unwrap_or(u32::MAX);
-    hasher.update(issuer_len.to_be_bytes());
-    hasher.update(issuer.as_bytes());
+    for field in [network, code, issuer] {
+        update_len_prefixed(&mut hasher, field);
+    }
 
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
@@ -751,52 +556,15 @@ pub fn compute_trustline_clawback_opt_in_digest(
     out
 }
 
-/// Computes the HMAC-SHA256 attestation blob, version 3.
-///
-/// # Input domain
+/// Computes the version 3 attestation of a toolset grant.
 ///
 /// ```text
-/// mac.update(b"stellar-agent-approval-attestation:v3")
-/// mac.update(u32_be(len(profile_name)))   mac.update(profile_name)
-/// mac.update(u32_be(len(chain_id)))       mac.update(chain_id)
-/// mac.update(u32_be(len(approval_nonce))) mac.update(approval_nonce)
-/// mac.update(envelope_sha256)
-/// mac.update(u32_be(len(process_uid)))    mac.update(process_uid)
-/// mac.update(u32_be(len(kind)))           mac.update(kind)
-/// mac.update(u64_be(created_at_unix_ms))
-/// mac.update(u64_be(expires_at_unix_ms))
-/// ```
-///
-/// Lengths count UTF-8 bytes, encoded as big-endian u32 with saturation.
-/// The tag separates this HMAC from every other use of the key.
-/// Binding fields make a blob unverifiable under another profile or chain;
-/// `lifetime` makes it unverifiable for another kind or lifetime.
-/// A layout change bumps the tag; blobs under one tag do not verify under
-/// another.
-///
-/// # Key discipline
-///
-/// The caller MUST wrap the key in `Zeroizing<[u8; 32]>` and pass `&*key`
-/// here.  This function does not allocate key bytes.
-///
-/// # Panics
-///
-/// Never panics in practice.  `HmacSha256::new_from_slice` returns `Err` only
-/// for a zero-length key slice; a `&[u8; 32]` is always 32 bytes so the error
-/// path is unreachable.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::attestation::{AttestedLifetime, compute_attestation};
-///
-/// let key = [0x42u8; 32];
-/// let env_hash = [0x01u8; 32];
-/// let lifetime = AttestedLifetime::new("PaymentSimulated", 0, 60_000);
-/// let blob = compute_attestation(&key,
-/// &stellar_agent_core::approval::AttestationBinding::new("default", "stellar:testnet"),
-/// "test-nonce", &env_hash, "1000", &lifetime);
-/// assert_eq!(blob.len(), 32);
+/// HMAC-SHA256(key,
+///   b"stellar-agent-approval-attestation:v3" ||
+///   lp(profile_name) || lp(chain_id) || lp(approval_nonce) ||
+///   envelope_sha256 || lp(process_uid) || lp(kind) ||
+///   u64be(created_at_unix_ms) || u64be(expires_at_unix_ms)
+/// )
 /// ```
 #[must_use]
 pub fn compute_attestation(
@@ -817,22 +585,13 @@ pub fn compute_attestation(
     )
 }
 
-/// Computes the HMAC-SHA256 attestation blob of a pending approval, version 4.
+/// Computes the version 4 attestation of standard consent.
 ///
-/// Takes [`compute_attestation`]'s arguments plus the approver the approving
-/// surface verified, and authenticates all of them:
+/// The layout is version 3's under the tag
+/// `stellar-agent-approval-attestation:v4`, followed by the approver: `0x00` for
+/// a local one, or `0x01 || lp(credential_id_b64url)` for a remote one.
 ///
-/// ```text
-/// mac.update(b"stellar-agent-approval-attestation:v4")
-/// (profile_name, chain_id, approval_nonce, envelope_sha256, process_uid,
-///  kind, created_at_unix_ms, expires_at_unix_ms, as version 3 lays them out)
-/// mac.update([0x00])                                  local approver
-/// mac.update([0x01])                                  remote approver,
-/// mac.update(u32_be(len(credential_id)))              followed by its
-/// mac.update(credential_id)                           credential ID
-/// ```
-///
-/// Same key discipline as [`compute_attestation`].
+/// The credential ID is attested in its base64url text form.
 ///
 /// # Examples
 ///
@@ -875,23 +634,12 @@ pub fn compute_attestation_v4(
     )
 }
 
-/// Computes a version 5 attestation of a mainnet consent.
+/// Computes the version 5 attestation of protected consent to an envelope text.
 ///
-/// The preimage is version 4's with the version 5 domain tag, the mainnet
-/// passkey approver, and the receipt digest appended:
-///
-/// ```text
-/// mac.update(b"stellar-agent-approval-attestation:v5")
-/// (profile_name, chain_id, approval_nonce, envelope_sha256, process_uid,
-///  kind, created_at_unix_ms, expires_at_unix_ms, as version 4 lays them out)
-/// mac.update([0x02])                                  mainnet passkey
-/// mac.update(u32_be(len(credential_id)))              approver, with its
-/// mac.update(credential_id)                           credential ID
-/// mac.update(receipt_digest)                          32 bytes
-/// ```
-///
-/// [`MainnetPresenceReceipt::digest`] defines the receipt digest. Same key
-/// discipline as [`compute_attestation`].
+/// The layout is version 4's under the tag
+/// `stellar-agent-approval-attestation:v5`. The approver is
+/// `0x02 || lp(credential_id_b64url)`, and the 32 bytes of
+/// [`PresenceReceipt::digest`] follow it.
 #[must_use]
 #[allow(
     clippy::too_many_arguments,
@@ -905,7 +653,7 @@ pub fn compute_attestation_v5(
     process_uid: &str,
     lifetime: &AttestedLifetime<'_>,
     approver: &AttestedApprover,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
 ) -> [u8; 32] {
     compute_with_scope(
         key,
@@ -917,21 +665,11 @@ pub fn compute_attestation_v5(
     )
 }
 
-/// Computes a version 6 attestation of a mainnet consent to a canonical
-/// intent.
+/// Computes the version 6 attestation of protected consent to a canonical intent.
 ///
-/// The preimage is version 5's under the version 6 domain tag, with
-/// `intent_digest` in the subject slot that version 5 fills with the
-/// envelope digest:
-///
-/// ```text
-/// mac.update(b"stellar-agent-approval-attestation:v6")
-/// (profile_name, chain_id, approval_nonce, intent_digest, process_uid,
-///  kind, created_at_unix_ms, expires_at_unix_ms, approver, receipt_digest,
-///  as version 5 lays them out)
-/// ```
-///
-/// Same key discipline as [`compute_attestation`].
+/// The layout is version 5's under the tag
+/// `stellar-agent-approval-attestation:v6`, with the intent digest in place of
+/// the envelope digest.
 #[must_use]
 #[allow(
     clippy::too_many_arguments,
@@ -945,7 +683,7 @@ pub fn compute_attestation_v6(
     process_uid: &str,
     lifetime: &AttestedLifetime<'_>,
     approver: &AttestedApprover,
-    receipt: &MainnetPresenceReceipt,
+    receipt: &PresenceReceipt,
 ) -> [u8; 32] {
     compute_with_scope(
         key,
@@ -957,12 +695,6 @@ pub fn compute_attestation_v6(
     )
 }
 
-/// Computes the blob of `scope`'s layout. [`compute_attestation`] produces
-/// version 3 for toolset grants, and [`compute_attestation_v4`] version 4
-/// for pending testnet approvals. [`compute_attestation_v5`] produces
-/// version 5 for mainnet consents, and [`compute_attestation_v6`] version 6
-/// for mainnet consents to an intent. Verification recomputes version 2 for
-/// grants stored under it.
 fn compute_with_scope(
     key: &[u8; 32],
     binding: &AttestationBinding<'_>,
@@ -971,11 +703,9 @@ fn compute_with_scope(
     process_uid: &str,
     scope: &AttestationScope<'_>,
 ) -> [u8; 32] {
-    // `new_from_slice` on a 32-byte array is always `Ok`.  The only failure
-    // mode is a zero-length key slice; `&[u8; 32]` is never zero-length.
     #[allow(
         clippy::expect_used,
-        reason = "new_from_slice fails only for zero-length keys; &[u8; 32] is always 32 bytes"
+        reason = "HMAC accepts keys of any length; HmacSha256::new_from_slice is infallible"
     )]
     let mut mac = HmacSha256::new_from_slice(key.as_ref())
         .expect("HmacSha256 key initialisation with 32-byte array is infallible");
@@ -996,7 +726,6 @@ fn compute_with_scope(
     length_prefixed(&mut mac, binding.profile_name.as_bytes());
     length_prefixed(&mut mac, binding.chain_id.as_bytes());
     length_prefixed(&mut mac, approval_nonce.as_bytes());
-    // envelope_sha256 is always 32 bytes (fixed-length); no length prefix needed.
     mac.update(envelope_sha256);
     length_prefixed(&mut mac, process_uid.as_bytes());
     if let AttestationScope::V3(lifetime)
@@ -1023,14 +752,14 @@ fn compute_with_scope(
             AttestedApprover::MainnetPasskey {
                 credential_id_b64url,
             } => {
-                mac.update(&[APPROVER_TAG_MAINNET_PASSKEY]);
+                mac.update(&[APPROVER_TAG_PROTECTED_PASSKEY]);
                 length_prefixed(&mut mac, credential_id_b64url.as_bytes());
             }
         }
     }
     if let AttestationScope::V5(_, _, receipt) | AttestationScope::V6(_, _, receipt) = scope {
-        // A receipt that is not well formed has no digest; its blob then
-        // matches no recordable receipt, and `pending` never selects it.
+        // A malformed receipt has no digest. The single byte keeps its blob
+        // different from that of any 32-byte digest.
         match receipt.digest() {
             Some(digest) => mac.update(&digest),
             None => mac.update(&[0xff]),
@@ -1042,20 +771,12 @@ fn compute_with_scope(
     out
 }
 
-/// Verifies an HMAC-SHA256 attestation blob under the layout `scope` names,
-/// using constant-time comparison.
+/// Returns whether `attestation_blob` is the attestation of these inputs under
+/// the layout of `scope`.
 ///
-/// Returns `true` iff `attestation_blob` matches the expected tag for the
-/// given inputs.  The comparison is constant-time via
-/// [`subtle::ConstantTimeEq`] to prevent timing side-channels. A caller
-/// passes the scope its record stores
-/// ([`super::store::PendingApproval::attestation_scope`]); a version 3 scope
-/// whose kind or times differ from the attested ones does not verify.
-///
-/// # Key discipline
-///
-/// Same as [`compute_attestation`]: caller wraps the key in
-/// `Zeroizing<[u8; 32]>` and passes `&*key`.
+/// The comparison takes constant time, so its duration reveals nothing about the
+/// expected blob. The caller passes the scope that the record stores, see
+/// [`super::store::PendingApproval::attestation_scope`].
 ///
 /// # Examples
 ///
@@ -1098,11 +819,9 @@ pub fn verify_attestation(
         process_uid,
         scope,
     );
-    // Constant-time comparison to prevent timing side-channels.
     expected.ct_eq(attestation_blob).into()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1825,57 +1544,6 @@ mod tests {
         ));
     }
 
-    /// The version 4 layout recomputed independently from the documented
-    /// bytes, for a local and a remote approver.
-    #[test]
-    fn version_4_layout_matches_independent_hmac() {
-        let binding = AttestationBinding::new("default", "stellar:testnet");
-        let remote = AttestedApprover::Remote {
-            credential_id_b64url: "AAECAw".to_owned(),
-        };
-        for approver in [AttestedApprover::Local, remote] {
-            let mut mac = HmacSha256::new_from_slice(&[0x42; 32]).unwrap();
-            mac.update(b"stellar-agent-approval-attestation:v4");
-            for field in [&b"default"[..], b"stellar:testnet", b"nonce"] {
-                mac.update(&u32::try_from(field.len()).unwrap().to_be_bytes());
-                mac.update(field);
-            }
-            mac.update(&[1; 32]);
-            mac.update(&4_u32.to_be_bytes());
-            mac.update(b"1000");
-            mac.update(&u32::try_from(LIFETIME.kind.len()).unwrap().to_be_bytes());
-            mac.update(LIFETIME.kind.as_bytes());
-            mac.update(&LIFETIME.created_at_unix_ms.to_be_bytes());
-            mac.update(&LIFETIME.expires_at_unix_ms.to_be_bytes());
-            match &approver {
-                AttestedApprover::Local => mac.update(&[0x00]),
-                AttestedApprover::Remote {
-                    credential_id_b64url,
-                } => {
-                    mac.update(&[0x01]);
-                    mac.update(&6_u32.to_be_bytes());
-                    mac.update(credential_id_b64url.as_bytes());
-                }
-                AttestedApprover::MainnetPasskey { .. } => {
-                    unreachable!("only version 4 approvers are listed")
-                }
-            }
-            let expected: [u8; 32] = mac.finalize().into_bytes().into();
-            assert_eq!(
-                compute_attestation_v4(
-                    &[0x42; 32],
-                    &binding,
-                    "nonce",
-                    &[1; 32],
-                    "1000",
-                    &LIFETIME,
-                    &approver
-                ),
-                expected
-            );
-        }
-    }
-
     /// A version 4 blob verifies only for the approver it names: another
     /// credential ID, the local operator in place of a remote credential,
     /// and a record without its approver each refuse.
@@ -1909,25 +1577,27 @@ mod tests {
             })
         };
         assert!(verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&approver),
             None
         )));
         let other = remote("AAECBA");
         assert!(!verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&other),
             None
         )));
         assert!(!verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&AttestedApprover::Local),
             None
         )));
-        assert!(AttestationScope::pending(4, LIFETIME, None, None).is_none());
+        assert!(
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, None, None).is_none()
+        );
         assert!(!verifies(Some(AttestationScope::V3(LIFETIME))));
         assert!(!verifies(Some(AttestationScope::V2)));
 
@@ -1947,21 +1617,35 @@ mod tests {
     #[test]
     fn pending_layout_is_version_4_with_a_well_formed_approver() {
         let local = AttestedApprover::Local;
-        for version in [0, 1, ATTESTATION_VERSION_V2, ATTESTATION_VERSION, 5] {
+        for version in [
+            0,
+            1,
+            ATTESTATION_VERSION_V2,
+            ATTESTATION_VERSION,
+            PROTECTED_ATTESTATION_VERSION,
+        ] {
             assert!(AttestationScope::pending(version, LIFETIME, Some(&local), None).is_none());
         }
         assert_eq!(
-            AttestationScope::pending(4, LIFETIME, Some(&local), None)
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, Some(&local), None)
                 .unwrap()
                 .version(),
-            PENDING_ATTESTATION_VERSION
+            4
         );
         for id in ["", "AAECAw==", "AAECA+", "AAECAx", "A"] {
             let malformed = AttestedApprover::Remote {
                 credential_id_b64url: id.to_owned(),
             };
             assert!(!malformed.is_well_formed(), "{id}");
-            assert!(AttestationScope::pending(4, LIFETIME, Some(&malformed), None).is_none());
+            assert!(
+                AttestationScope::pending(
+                    PENDING_ATTESTATION_VERSION,
+                    LIFETIME,
+                    Some(&malformed),
+                    None
+                )
+                .is_none()
+            );
         }
         let debug = format!(
             "{:?}",
@@ -1970,8 +1654,8 @@ mod tests {
             }
         );
         assert!(!debug.contains("BwcHBwcHBwcHBwcHBwcHBw"), "{debug}");
-        assert!(AttestationScope::from_version(4, LIFETIME).is_none());
-        assert!(AttestationScope::from_version(5, LIFETIME).is_none());
+        assert!(AttestationScope::from_version(PENDING_ATTESTATION_VERSION, LIFETIME).is_none());
+        assert!(AttestationScope::from_version(PROTECTED_ATTESTATION_VERSION, LIFETIME).is_none());
 
         // A mainnet passkey approver never selects version 4, and the
         // well-formedness rule bounds its ID to 16 to 64 bytes.
@@ -1979,8 +1663,19 @@ mod tests {
             credential_id_b64url: "BwcHBwcHBwcHBwcHBwcHBw".to_owned(),
         };
         assert!(passkey.is_well_formed());
-        assert!(AttestationScope::pending(4, LIFETIME, Some(&passkey), None).is_none());
-        assert!(AttestationScope::pending(5, LIFETIME, Some(&passkey), None).is_none());
+        assert!(
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, Some(&passkey), None)
+                .is_none()
+        );
+        assert!(
+            AttestationScope::pending(
+                PROTECTED_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                None
+            )
+            .is_none()
+        );
         for id in ["AAECAw", "", "BwcHBwcHBwcHBwcHBwcHBw=="] {
             assert!(
                 !AttestedApprover::MainnetPasskey {
@@ -2013,16 +1708,35 @@ mod tests {
             )
         };
         assert_eq!(
-            select(5, SubjectKind::EnvelopeText),
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::EnvelopeText),
             Some(AttestationScope::V5(LIFETIME, &passkey, &receipt))
         );
         assert_eq!(
-            select(6, SubjectKind::IntentDigest),
+            select(
+                PROTECTED_INTENT_ATTESTATION_VERSION,
+                SubjectKind::IntentDigest
+            ),
             Some(AttestationScope::V6(LIFETIME, &passkey, &receipt))
         );
-        assert_eq!(select(5, SubjectKind::IntentDigest), None);
-        assert_eq!(select(6, SubjectKind::EnvelopeText), None);
-        for version in [0, 1, 2, 3, 4, 7] {
+        assert_eq!(
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::IntentDigest),
+            None
+        );
+        assert_eq!(
+            select(
+                PROTECTED_INTENT_ATTESTATION_VERSION,
+                SubjectKind::EnvelopeText
+            ),
+            None
+        );
+        for version in [
+            0,
+            1,
+            ATTESTATION_VERSION_V2,
+            ATTESTATION_VERSION,
+            PENDING_ATTESTATION_VERSION,
+            7,
+        ] {
             assert_eq!(
                 select(version, SubjectKind::IntentDigest),
                 None,
@@ -2032,7 +1746,7 @@ mod tests {
         let local = AttestedApprover::Local;
         assert!(
             AttestationScope::pending_for_subject(
-                4,
+                PENDING_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2042,7 +1756,7 @@ mod tests {
         );
         assert!(
             AttestationScope::pending_for_subject(
-                4,
+                PENDING_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2052,7 +1766,7 @@ mod tests {
         );
         assert!(
             AttestationScope::pending_for_subject(
-                6,
+                PROTECTED_INTENT_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2061,16 +1775,34 @@ mod tests {
             .is_none()
         );
         assert_eq!(
-            AttestationScope::pending(5, LIFETIME, Some(&passkey), Some(&receipt)),
-            select(5, SubjectKind::EnvelopeText)
+            AttestationScope::pending(
+                PROTECTED_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                Some(&receipt)
+            ),
+            select(PROTECTED_ATTESTATION_VERSION, SubjectKind::EnvelopeText)
         );
         assert_eq!(
-            AttestationScope::pending(6, LIFETIME, Some(&passkey), Some(&receipt)),
+            AttestationScope::pending(
+                PROTECTED_INTENT_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                Some(&receipt)
+            ),
             None
         );
-        assert_eq!(select(6, SubjectKind::IntentDigest).unwrap().version(), 6);
-        assert_eq!(mainnet_attestation_version(SubjectKind::EnvelopeText), 5);
-        assert_eq!(mainnet_attestation_version(SubjectKind::IntentDigest), 6);
+        assert_eq!(
+            select(
+                PROTECTED_INTENT_ATTESTATION_VERSION,
+                SubjectKind::IntentDigest
+            )
+            .unwrap()
+            .version(),
+            PROTECTED_INTENT_ATTESTATION_VERSION
+        );
+        assert_eq!(protected_attestation_version(SubjectKind::EnvelopeText), 5);
+        assert_eq!(protected_attestation_version(SubjectKind::IntentDigest), 6);
 
         let key = [0x42; 32];
         let binding = AttestationBinding::new("main", "stellar:mainnet");

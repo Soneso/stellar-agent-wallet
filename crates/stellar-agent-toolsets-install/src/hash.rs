@@ -1,19 +1,4 @@
-//! SHA-256 hash verification for toolset packages.
-//!
-//! ## Design
-//!
-//! - The package is read ONCE through a [`Read::take`] guard capped at
-//!   [`crate::MAX_PACKAGE_BYTES`] + 1.  If the limit is exceeded, reading is
-//!   aborted immediately and [`ToolsetInstallError::PackageTooLarge`] is returned
-//!   without buffering the full input.
-//! - The verified bytes are accumulated in a single in-memory buffer; SHA-256
-//!   is computed over that buffer.  The same buffer is later passed to the
-//!   extractor ("read once, one buffer").  This prevents TOCTOU attacks where
-//!   an attacker swaps the file between hash and extract.
-//! - The computed hex digest is compared to the trusted `expected_hex` string
-//!   with [`subtle::ConstantTimeEq`].  The comparison is over PUBLIC data (the
-//!   hash is not secret); `subtle` is used for uniformity/defence-in-depth, NOT
-//!   because a timing leak here is exploitable.
+//! SHA-256 checks of toolset packages.
 
 use std::io::Read;
 
@@ -22,77 +7,35 @@ use subtle::ConstantTimeEq;
 
 use crate::{MAX_PACKAGE_BYTES, ToolsetInstallError};
 
-/// Computes SHA-256 of `data` and returns the lowercase hex digest (64 chars).
-///
-/// Used at install time to hash the extracted `TOOLSET.md` bytes for
-/// dispatch-time content re-verification.
-///
-/// The result is stored in [`crate::pin::ToolsetPinRecord::toolset_md_shasum`] and
-/// compared on every dispatch against the live `TOOLSET.md` on disk to detect
-/// post-install tampering.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_toolsets_install::sha256_hex_of;
-///
-/// let digest = sha256_hex_of(b"hello");
-/// assert_eq!(digest.len(), 64);
-/// assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-/// ```
+/// Returns the SHA-256 of `data` as 64 lowercase hex characters.
 pub fn sha256_hex_of(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
 }
 
-/// Reads `reader` into a buffer (capped at [`MAX_PACKAGE_BYTES`]), computes
-/// SHA-256, and compares to `expected_hex` using constant-time equality.
+/// Refuses a source that is longer than [`MAX_PACKAGE_BYTES`], after reading at
+/// most one byte more.
+pub(crate) fn read_capped(reader: impl Read) -> Result<Vec<u8>, ToolsetInstallError> {
+    stellar_agent_core::audit_log::verify::read_bounded(reader, MAX_PACKAGE_BYTES as u64)
+        .map_err(ToolsetInstallError::from_io)?
+        .ok_or(ToolsetInstallError::PackageTooLarge {
+            cap: MAX_PACKAGE_BYTES,
+        })
+}
+
+/// Reads a package and checks its SHA-256 against `expected_hex`.
 ///
-/// Returns the buffer on success so it can be reused for extraction without
-/// re-opening the source.
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::PackageTooLarge`] — source is larger than
-///   [`MAX_PACKAGE_BYTES`].
-/// - [`ToolsetInstallError::Io`] — underlying read error.
-/// - [`ToolsetInstallError::HashMismatch`] — SHA-256 ≠ `expected_hex`.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// // read_and_verify_hash is pub(crate); tested via unit tests in hash.rs.
-/// ```
+/// Extract from the returned buffer and do not read the source again. The source
+/// could change between the hash check and a second read.
 pub(crate) fn read_and_verify_hash(
     reader: impl Read,
     expected_hex: &str,
 ) -> Result<Vec<u8>, ToolsetInstallError> {
-    // Cap reading at MAX_PACKAGE_BYTES + 1 so that a source of exactly
-    // MAX_PACKAGE_BYTES succeeds while MAX_PACKAGE_BYTES + 1 triggers the
-    // too-large path.
-    let cap = MAX_PACKAGE_BYTES;
-    let mut limited = reader.take((cap as u64) + 1);
+    let buf = read_capped(reader)?;
+    let computed_hex = sha256_hex_of(&buf);
 
-    let mut buf: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(ToolsetInstallError::from_io)?;
-
-    if buf.len() > cap {
-        return Err(ToolsetInstallError::PackageTooLarge { cap });
-    }
-
-    // Compute SHA-256 over the buffer.
-    let mut hasher = Sha256::new();
-    hasher.update(&buf);
-    let digest = hasher.finalize();
-    let computed_hex = hex::encode(digest);
-
-    // Constant-time comparison over the hex strings.
-    // Both are ASCII strings of equal length (64 bytes for SHA-256 hex).
-    // ConstantTimeEq is used for uniformity (defence-in-depth); the hash
-    // is not secret — timing leakage here is not exploitable.
+    // The hash is public, so nothing depends on the constant-time comparison.
     let matches = bool::from(computed_hex.as_bytes().ct_eq(expected_hex.as_bytes()));
 
     if !matches {
@@ -129,6 +72,18 @@ mod tests {
     }
 
     #[test]
+    fn reader_error_is_preserved() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        let error = read_and_verify_hash(Broken, &"a".repeat(64)).unwrap_err();
+        assert_eq!(error.to_string(), "i/o error: read failed");
+    }
+
+    #[test]
     fn wrong_hash_returns_mismatch() {
         let data = b"hello toolset package";
         let wrong_hex = "a".repeat(64);
@@ -143,9 +98,11 @@ mod tests {
     fn package_too_large_returns_error() {
         // Create a reader that would deliver more than MAX_PACKAGE_BYTES.
         // We use a slice just over the cap.
-        let big = vec![0u8; MAX_PACKAGE_BYTES + 1];
+        let big = vec![0u8; MAX_PACKAGE_BYTES + 2];
         let correct_hex = sha256_hex(&big); // won't matter; size check is first
-        let err = read_and_verify_hash(big.as_slice(), &correct_hex).unwrap_err();
+        let mut reader = std::io::Cursor::new(big);
+        let err = read_and_verify_hash(&mut reader, &correct_hex).unwrap_err();
+        assert_eq!(reader.position(), (MAX_PACKAGE_BYTES + 1) as u64);
         assert!(
             matches!(err, ToolsetInstallError::PackageTooLarge { .. }),
             "expected PackageTooLarge, got: {err:?}"

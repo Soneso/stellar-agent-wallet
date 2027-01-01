@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::policy_state::WireRecoveryRun;
+use crate::policy_state::store::INSPECT_ONCE_CALLS;
 use std::cell::RefCell;
 
 thread_local! {
@@ -88,7 +89,7 @@ pub(crate) fn fill_native_capacity(fx: &mut Fx) -> i128 {
     assert!(matches!(
         fx.store.mint_authorization(&fx.profile, &extra),
         Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::TooManyOpen
+            precondition: CheckedPrecondition::TooManyOpen
         })
     ));
     let total = OperationStatus::new(&fx.store, &fx.profile)
@@ -239,7 +240,7 @@ fn submission_progress_and_admission_share_predecessor_guards() {
         let expected = match case {
             "open" => "operation.attempt_open",
             "terminal" => "internal.unexpected_state",
-            "expired" => "network.mainnet_authorization_refused",
+            "expired" => "network.protected_authorization_refused",
             _ => "recovery.retry_refused",
         };
         assert!(!found.retry_eligible, "{case}: predecessor refuses");
@@ -250,7 +251,7 @@ fn submission_progress_and_admission_share_predecessor_guards() {
             assert!(matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::Expired
+                    precondition: CheckedPrecondition::Expired
                 }
             ));
         }
@@ -328,12 +329,18 @@ fn submission_progress_matches_runnability_and_clock() {
     for n in 1..=5 {
         unknown_due(&mut fx, n, T0);
     }
+    INSPECT_ONCE_CALLS.set(0);
     assert_eq!(
         OperationStatus::new(&fx.store, &fx.profile)
             .runnable_snapshot(None, T0)
             .unwrap()
             .len(),
         4
+    );
+    assert_eq!(
+        INSPECT_ONCE_CALLS.get(),
+        1,
+        "one verified image serves every attempt of a selection"
     );
     for n in 1..=5 {
         assert!(
@@ -482,7 +489,7 @@ fn submission_progress_limits() {
     fx.clock.set(T0 + 1);
     assert_eq!(
         progress(&fx, 1).retry_refusal.as_deref(),
-        Some("network.mainnet_authorization_refused"),
+        Some("network.protected_authorization_refused"),
         "exact expiry"
     );
     fx.clock.set(T0 + 86_400_000);
@@ -591,7 +598,8 @@ fn submission_progress_two_process_generations() {
             progress(&fx, 1).retry_eligible,
             "both processes read the predecessor"
         );
-        let handle = OperationHandle::of(&records(&fx.wire())[0]);
+        let wire = fx.wire();
+        let handle = OperationHandle::of(&records(&wire)[0], &wire);
         let mint = fx.operation_mint_request(&handle, tx(21), fx.policy(), vec![]);
         fx.begin_mint(&handle, &mint).unwrap();
         let coordinate = generation_entry_ref(&fx.profile);
@@ -707,7 +715,7 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalNonceReused
+                precondition: CheckedPrecondition::ApprovalNonceReused
             }
         ),
         "reused nonce: {error:?}"
@@ -733,7 +741,7 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::PolicyPinAbsent
+                precondition: CheckedPrecondition::PolicyPinAbsent
             }
         ),
         "missing pin: {error:?}"
@@ -749,10 +757,48 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         matches!(
             error,
             WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::PolicyPinMismatch
+                precondition: CheckedPrecondition::PolicyPinMismatch
             }
         ),
         "changed pin: {error:?}"
     );
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
+}
+
+/// A pair lookup that cannot read the window answers as if the pair were
+/// held, and logs one warning for each call. An absent file is no read
+/// failure.
+#[test]
+#[serial(clock)]
+#[serial]
+fn an_unreadable_window_holds_the_pair_and_warns() {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+    let (_guard, _home) = homed();
+    let fx = Fx::new();
+    let hash = "81".repeat(32);
+    for (label, damaged) in [("no file", false), ("a damaged file", true)] {
+        if damaged {
+            fs::write(fx.store.path(), b"corrupt").unwrap();
+        } else {
+            assert!(!fx.store.path().exists());
+        }
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        for fact in ["a pair release", "an unsigned identity"] {
+            let (warnings, guard) = stellar_agent_test_support::WarningCapture::capture(None);
+            if fact == "a pair release" {
+                assert!(!status.pair_released(SOURCE, 7, EnvelopeIdentity::Unsigned([1; 32])));
+            } else {
+                assert_eq!(status.unsigned_identity(SOURCE, 7, &hash), None);
+            }
+            drop(guard);
+            let seen: Vec<_> = warnings
+                .seen()
+                .iter()
+                .filter_map(|event| event.get("message").cloned())
+                .collect();
+            let expected = damaged
+                .then(|| format!("operation store: {fact} could not be read; the pair stays held"));
+            assert_eq!(seen, Vec::from_iter(expected), "{label}: {fact}");
+        }
+    }
 }

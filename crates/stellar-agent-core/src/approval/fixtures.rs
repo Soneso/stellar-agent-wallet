@@ -24,6 +24,240 @@ use stellar_xdr::{
 
 use super::store::PendingApproval;
 
+/// A fresh approval nonce, which a toolset grant of a test takes as its ID.
+#[must_use]
+pub fn approval_nonce() -> String {
+    super::store::generate_approval_nonce()
+}
+
+/// The binding of `profile_name` on testnet with standard protections, which
+/// admits standard consent.
+#[must_use]
+pub fn standard_binding(profile_name: &str) -> super::AttestationBinding<'_> {
+    super::AttestationBinding::for_requirements(
+        profile_name,
+        crate::profile::ProtectionRequirements::effective(
+            crate::profile::caip2::Caip2::Testnet,
+            None,
+        ),
+    )
+}
+
+/// Rewrites the inbox row of `nonce` in the approval store at `path`.
+///
+/// # Panics
+/// Panics if the store cannot be read or written, or holds no such row.
+pub fn edit_inbox_row(
+    path: &std::path::Path,
+    nonce: &str,
+    edit: impl FnOnce(&mut toml_edit::Table),
+) {
+    let mut document = std::fs::read_to_string(path)
+        .expect("the inbox row")
+        .parse::<toml_edit::DocumentMut>()
+        .expect("the inbox row");
+    let entry = document["pending"]
+        .as_array_of_tables_mut()
+        .expect("the inbox row")
+        .iter_mut()
+        .find(|entry| {
+            entry
+                .get("approval_nonce")
+                .and_then(toml_edit::Item::as_str)
+                == Some(nonce)
+        })
+        .expect("the inbox row");
+    edit(entry);
+    std::fs::write(path, document.to_string()).expect("the inbox row");
+}
+
+/// Replaces the recorded attestation of `nonce` with `attestation`. Without
+/// one it removes the attestation and its approver, so the entry reads as
+/// undecided.
+///
+/// # Panics
+///
+/// Panics as [`edit_inbox_row`] does.
+pub fn replace_recorded_attestation(
+    path: &std::path::Path,
+    nonce: &str,
+    attestation: Option<&str>,
+) {
+    edit_inbox_row(path, nonce, |row| match attestation {
+        Some(attestation) => row["attestation_blob_b64"] = toml_edit::value(attestation),
+        None => {
+            row.remove("attestation_blob_b64");
+            row.remove("attested_approver");
+        }
+    });
+}
+
+/// An edit of one inbox row, as [`edit_inbox_row`] takes it.
+pub type InboxRowEdit = fn(&mut toml_edit::Table);
+
+/// Ends the waiting time of a row at the moment it was created.
+pub const EXPIRE_ROW: InboxRowEdit = |row| {
+    row["expires_at_unix_ms"] = row["created_at_unix_ms"].clone();
+};
+
+/// Makes the stored terms of a classic row contradict each other: its digest is
+/// no longer that of its envelope.
+pub const CONTRADICT_ROW: InboxRowEdit = |row| {
+    row["envelope_sha256_hex"] = toml_edit::value("ab".repeat(32));
+};
+
+/// Edits after which an approved row releases nothing: its waiting time is over,
+/// its attestation does not decode, or its stored terms contradict each other.
+/// The last one needs a classic entry.
+pub const UNUSABLE_APPROVAL_EDITS: [(&str, InboxRowEdit); 3] = [
+    ("expired", EXPIRE_ROW),
+    ("undecodable", |row| {
+        row["attestation_blob_b64"] = toml_edit::value("not an attestation");
+    }),
+    ("inconsistent", CONTRADICT_ROW),
+];
+
+/// Each stored kind name that
+/// [`ApprovalKind::shown_name`](super::store::ApprovalKind::shown_name)
+/// translates, with its words, then an unknown and a hostile name, which it
+/// returns unchanged.
+pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
+    ("PaymentSimulated", "payment"),
+    ("X402Payment", "x402 payment"),
+    ("TrustlineSimulated", "trustline"),
+    ("ClaimSimulated", "claim"),
+    ("MppChargeSimulated", "charge"),
+    ("ToolsetFirstInvokeGate", "toolset access"),
+    ("TrustlineClawbackOptIn", "clawback opt-in"),
+    ("RuleProposalSimulated", "rule proposal"),
+    ("SignWithPasskey", "passkey signature"),
+    ("RegisterPasskey", "passkey registration"),
+    ("LaterKind", "LaterKind"),
+    ("<b>\u{202e}\u{1b}[2K", "<b>\u{202e}\u{1b}[2K"),
+];
+
+/// Simulates a durable read after the server releases the inbox lock.
+///
+/// # Errors
+/// Returns the unavailable-policy error when the fixture has no revocation data.
+///
+/// # Panics
+/// Panics if the supplied inbox is still locked or cannot be opened.
+pub fn mark_revoked(
+    views: &mut [super::PendingApprovalView],
+    inbox: Option<&std::path::Path>,
+    revoked: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(), crate::WalletError> {
+    if let Some(path) = inbox {
+        super::PendingApprovalStore::open(path.to_path_buf())
+            .expect("release the inbox before reading revocations");
+    }
+    let revoked = revoked.ok_or(crate::ApprovalFailure::PresencePolicyUnavailable)?;
+    for view in views {
+        view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
+    }
+    Ok(())
+}
+
+/// Inserts one payment per state into the approval store at `path`: undecided,
+/// approved, rejected and spent. Returns the nonces in that order. Each payment
+/// carries `memo`, which a rejected or spent entry no longer shows.
+///
+/// # Panics
+/// Panics if the store or the clock cannot be read, or the memo exceeds 28
+/// bytes.
+pub fn insert_payment_per_state(path: &std::path::Path, memo: Option<&str>) -> [String; 4] {
+    let mut store = super::PendingApprovalStore::open(path.to_path_buf()).expect("fixture store");
+    let now = crate::timefmt::now_unix_ms().expect("clock");
+    let nonces = [1, 2, 3, 4].map(|seq_num| {
+        let envelope = payment_envelope(
+            "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+            "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
+            "XLM",
+            1_000,
+            memo,
+            100,
+            seq_num,
+        );
+        let entry = PendingApproval::new_payment_pending_until(
+            envelope,
+            super::process_uid_for_attestation().expect("process uid"),
+            now,
+            now + super::store::DEFAULT_TTL_MS,
+            now,
+            None,
+        )
+        .expect("fixture payment entry");
+        let nonce = entry.approval_nonce.clone();
+        store.insert(entry, now).expect("fixture entry");
+        nonce
+    });
+    store
+        .record_attestation(&nonces[1], [0x11; 32], super::AttestedApprover::Local)
+        .expect("fixture approval");
+    assert!(
+        store
+            .reject(&nonces[2], now, super::store::DEFAULT_TTL_MS)
+            .expect("fixture rejection")
+    );
+    assert!(
+        store
+            .consume(
+                &nonces[3],
+                &"ab".repeat(32),
+                super::ConsumedOutcome::Confirmed
+            )
+            .expect("fixture submission")
+    );
+    nonces
+}
+
+/// Inserts two undecided entries that no approval page can approve into the
+/// approval store at `path`: a payment whose terms contradict each other, and a
+/// passkey signature. Returns the nonces in that order.
+///
+/// # Panics
+/// Panics if the store or the clock cannot be read.
+pub fn insert_unapprovable(path: &std::path::Path) -> [String; 2] {
+    let uid = super::process_uid_for_attestation().expect("process uid");
+    let account = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    let ttl = super::store::DEFAULT_TTL_MS;
+    let entries = [
+        payment_pending(
+            account,
+            account,
+            "XLM",
+            1_000,
+            None,
+            100,
+            1,
+            uid.clone(),
+            ttl,
+        ),
+        PendingApproval::new_passkey_pending(
+            [0x01; 32],
+            vec![0; 32],
+            "CAAAA...BBBBB".to_owned(),
+            vec![0],
+            [0x02; 32],
+            "localhost".to_owned(),
+            uid,
+            ttl,
+        )
+        .expect("fixture passkey entry"),
+    ];
+    let nonces = entries.each_ref().map(|entry| entry.approval_nonce.clone());
+    let mut store = super::PendingApprovalStore::open(path.to_path_buf()).expect("fixture store");
+    for entry in entries {
+        store
+            .insert(entry, crate::timefmt::now_unix_ms().expect("clock"))
+            .expect("fixture entry");
+    }
+    drop(store);
+    edit_inbox_row(path, &nonces[0], CONTRADICT_ROW);
+    nonces
+}
+
 /// Saves fixture credentials touched since `mutations` began, retaining earlier snapshot entries.
 ///
 /// # Panics
@@ -140,8 +374,7 @@ fn memo(text: Option<&str>) -> Memo {
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `source` is not a G-strkey or the XDR envelope fails to encode.
 #[must_use]
 pub fn envelope(source: &str, body: OperationBody, memo: Memo, fee: u32, seq_num: i64) -> String {
     TransactionEnvelope::Tx(TransactionV1Envelope {
@@ -201,8 +434,8 @@ pub fn payment_envelope(
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `holder` or `asset_issuer` is not a G-strkey, `asset_code` is
+/// longer than 12 bytes, or the XDR envelope fails to encode.
 #[must_use]
 pub fn change_trust_envelope(
     holder: &str,
@@ -385,6 +618,128 @@ pub fn balance_ids(balance_hash: [u8; 32]) -> (String, String) {
     )
 }
 
+#[cfg(test)]
+pub(super) fn sc_account(byte: u8) -> stellar_xdr::ScAddress {
+    stellar_xdr::ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+        [byte; 32],
+    ))))
+}
+
+/// The address of the contract `[byte; 32]`.
+#[must_use]
+pub fn sc_contract(byte: u8) -> stellar_xdr::ScAddress {
+    stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
+}
+
+/// An `X402Payment` entry on `chain`: a transfer of 10 units of the token
+/// contract `[3; 32]` from `source` to `destination`.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_pending_on_chain(
+    chain: crate::profile::caip2::Caip2,
+    source: stellar_xdr::ScAddress,
+    destination: stellar_xdr::ScAddress,
+    ttl_ms: u64,
+) -> PendingApproval {
+    use sha2::Digest as _;
+    let root = stellar_agent_test_support::xdr_fixtures::token_invocation(
+        [3; 32],
+        "transfer",
+        source,
+        destination,
+        10,
+    );
+    PendingApproval::new_x402_pending(
+        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
+        &root,
+        None,
+        super::process_uid_for_attestation().expect("process uid"),
+        ttl_ms,
+    )
+    .expect("x402 entry")
+}
+
+/// An `X402Payment` entry on `chain` whose invocation is a token call other
+/// than a transfer. Its intent digest matches that invocation, so only the
+/// missing payment terms make it inconsistent.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_without_terms(chain: crate::profile::caip2::Caip2, ttl_ms: u64) -> PendingApproval {
+    use sha2::Digest as _;
+    let (source, destination) = (sc_contract(4), sc_contract(5));
+    let root = stellar_agent_test_support::xdr_fixtures::token_invocation(
+        [3; 32],
+        "approve",
+        source.clone(),
+        destination.clone(),
+        10,
+    );
+    let mut entry = x402_pending_on_chain(chain, source, destination, ttl_ms);
+    let super::store::ApprovalKind::X402Payment {
+        intent_digest,
+        root_invocation_xdr,
+        ..
+    } = &mut entry.kind
+    else {
+        panic!("x402 entry");
+    };
+    *intent_digest = super::subject::soroban_intent_digest(
+        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
+        &root,
+    )
+    .expect("intent digest");
+    *root_invocation_xdr = root.to_xdr_base64(Limits::none()).expect("invocation");
+    entry
+}
+
+/// An `X402Payment` entry on `chain` whose invocation does not decode. A store
+/// file that holds it does not load.
+///
+/// # Panics
+///
+/// Panics when the process UID cannot be read.
+#[must_use]
+pub fn x402_undecodable(chain: crate::profile::caip2::Caip2, ttl_ms: u64) -> PendingApproval {
+    /// Three bytes, one short of the first XDR field of an invocation.
+    const TRUNCATED_INVOCATION_XDR: &str = "AAAA";
+    let mut entry = x402_without_terms(chain, ttl_ms);
+    let super::store::ApprovalKind::X402Payment {
+        root_invocation_xdr,
+        ..
+    } = &mut entry.kind
+    else {
+        panic!("x402 entry");
+    };
+    TRUNCATED_INVOCATION_XDR.clone_into(root_invocation_xdr);
+    entry
+}
+
+pub(super) fn classic_intent_no_memo(
+    chain: crate::profile::caip2::Caip2,
+    source: String,
+    policy_digest: [u8; 32],
+    payload: super::IntentPayload,
+) -> super::ClassicIntent {
+    super::ClassicIntent::new(
+        super::IntentBase::new(
+            chain.caip2_str().to_owned(),
+            source,
+            policy_digest,
+            100,
+            super::MemoFact::None,
+        )
+        .expect("intent base"),
+        payload,
+    )
+    .expect("classic intent")
+}
+
 /// A `PaymentSimulated` entry over [`payment_envelope`], its summary fields
 /// equal to the envelope's values.
 ///
@@ -429,12 +784,32 @@ pub fn payment_pending(
     .expect("fixture payment entry")
 }
 
+/// An unattested `TrustlineClawbackOptIn` entry of this process for the `USDC`
+/// of `issuer` on `network`, with the default lifetime.
+///
+/// # Panics
+///
+/// Panics when `network` or `issuer` is invalid, or the process UID or the
+/// clock cannot be read.
+#[must_use]
+pub fn clawback_opt_in_pending(network: &str, issuer: &str) -> PendingApproval {
+    PendingApproval::new_trustline_clawback_opt_in_pending(
+        network.to_owned(),
+        "USDC".to_owned(),
+        issuer.to_owned(),
+        super::process_uid_for_attestation().expect("process uid"),
+        super::store::DEFAULT_TTL_MS,
+    )
+    .expect("fixture opt-in entry")
+}
+
 /// A `TrustlineSimulated` entry over [`change_trust_envelope`].
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `holder` or `asset_issuer` is not a G-strkey, `asset_code` is
+/// not a valid 1-12 byte credit asset code, the XDR envelope fails to encode,
+/// or `PendingApproval::new_trustline_pending` rejects the entry fields.
 #[must_use]
 pub fn trustline_pending(
     holder: &str,
@@ -474,8 +849,9 @@ pub fn trustline_pending(
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `source` is not a G-strkey, the XDR envelope fails to encode, or
+/// `PendingApproval::new_claim_pending` / `new_claim_pending_unvalued` rejects
+/// the entry fields.
 #[must_use]
 pub fn claim_pending(
     source: &str,
@@ -571,12 +947,22 @@ pub fn bind_mpp_entry(mut entry: PendingApproval) -> PendingApproval {
 /// Panics if the test clock or fixed terms are invalid.
 #[must_use]
 pub fn mpp_pending() -> PendingApproval {
+    mpp_pending_for("a", "1000")
+}
+
+/// [`mpp_pending`] bound to `profile` and to the process of `process_uid`.
+///
+/// # Panics
+///
+/// Panics as [`mpp_pending`] does.
+#[must_use]
+pub fn mpp_pending_for(profile: &str, process_uid: &str) -> PendingApproval {
     let now = crate::timefmt::now_unix_ms().expect("test clock");
     bind_mpp_entry(
         PendingApproval::new_mpp_charge_pending(
             [0; 32],
             [0x22; 32],
-            "a".to_owned(),
+            profile.to_owned(),
             "stellar:testnet".to_owned(),
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             "mcp".to_owned(),
@@ -587,7 +973,7 @@ pub fn mpp_pending() -> PendingApproval {
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             now / 1000 + 3600,
             1100,
-            "1000".to_owned(),
+            process_uid.to_owned(),
             60_000,
         )
         .expect("valid MPP test entry"),
@@ -775,14 +1161,14 @@ pub fn rule_proposal_pending() -> PendingApproval {
 /// origin. It is issued 5 s after `base_ms`, verified at 6 s and expires at
 /// 65 s.
 #[cfg(test)]
-pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::MainnetPresenceReceipt {
+pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::PresenceReceipt {
     use base64::Engine as _;
     use stellar_agent_test_support::webauthn::{FLAG_UP, FLAG_UV, fixture_authenticator};
-    let origin = super::presence::mainnet_presence_origin(4100);
+    let origin = super::presence::presence_origin(4100);
     let assertion = fixture_authenticator().assert(
         [7; 32],
         &origin,
-        super::presence::MAINNET_APPROVAL_RP_ID,
+        super::presence::PRESENCE_RP_ID,
         FLAG_UP | FLAG_UV,
         1,
     );
@@ -805,6 +1191,17 @@ pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::MainnetPr
         },
     }))
     .expect("fixed presence receipt")
+}
+
+/// Extracts the error code string from an expected `Err(WalletError)`.
+#[cfg(test)]
+pub(super) fn error_code<T: std::fmt::Debug>(
+    result: Result<T, crate::error::WalletError>,
+) -> String {
+    result
+        .expect_err("expected WalletError refusal")
+        .code()
+        .to_owned()
 }
 
 #[cfg(test)]

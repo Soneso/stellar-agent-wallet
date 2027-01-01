@@ -1,137 +1,48 @@
-//! `stellar_sep43_sign_transaction` MCP tool — SEP-43 `signTransaction`.
+//! `stellar_sep43_sign_transaction` MCP tool: signs a supplied transaction and
+//! returns it without submitting it.
 //!
-//! Signs a base64-encoded `TransactionEnvelope` XDR and returns the signed
-//! envelope with the signer's address.
-//!
-//! Per `sep-0043.md` lines :62-76.
-//!
-//! # Signing path
-//!
-//! The order is: mainnet refusal, address forms, the tool's own rule, the
-//! effects decision of [`crate::tools::sep43_effects`], audit pre-flight,
-//! admission, signer, signature. Admission charges each payment route and
-//! the tool's own count limits, for every call, identical bytes included.
-//! A signer or signing failure keeps that admitted usage. An approved
-//! signature consumes its approval before the response returns it.
-//!
-//! Loads the signer from `profile.mcp_signer_default` via
-//! `stellar_agent_network::keyring::enrolled_keyring_signer`, then dispatches to
-//! `stellar_agent_sep43::StellarAgentModule::sign_transaction`. The
-//! `opaque_payload_signed` row carries the allowed payment legs.
+//! [`crate::tools::sep43_effects`] gives the order of the checks. Each
+//! admitted repetition counts against applicable limits. An approved call spends
+//! its approval before it returns the signature.
 
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
-    schemars, serde, tool, tool_router,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
 };
-use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
+use crate::tools::common::{SuppliedProof, ToolError};
+use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 
 /// Arguments for the `stellar_sep43_sign_transaction` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id` — CAIP-2 chain identifier; validated against the active profile.
-/// - `transaction_xdr` — base64-encoded `TransactionEnvelope` XDR.
-/// - `network_passphrase` — optional; if provided must match profile passphrase.
-/// - `address` — optional signer address (G-strkey); if provided must match
-///   the active signer.
-/// - `approval_nonce`, `approval_attestation`: the approval proof of the
-///   repeat call after an approval response.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignTransactionArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// Base64-encoded `TransactionEnvelope` XDR to sign.
+    #[doc = help::transaction_xdr!()]
     pub transaction_xdr: String,
 
-    /// Optional Stellar network passphrase override.
-    ///
-    /// If provided, must equal the profile's `network_passphrase` exactly.
-    /// Mismatch → error code -3.
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// If provided, must match the active signer enrolled in the profile.
-    /// Mismatch → error code -3.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
-    /// The `approval_nonce` of the approval response this call repeats.
+    #[doc = help::repeat_approval_nonce!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
-
-    /// The operator's attestation for `approval_nonce`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_attestation: Option<String>,
 }
 
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for Sep43SignTransactionArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sep43SignTransactionArgs")
-            .field("chain_id", &self.chain_id)
-            .field("transaction_xdr", &self.transaction_xdr)
-            .field("network_passphrase", &self.network_passphrase)
-            .field("address", &self.address)
-            .field("approval_nonce", &self.approval_nonce)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs a `TransactionEnvelope` XDR (SEP-43 `signTransaction`).
+/// Router of the `stellar_sep43_sign_transaction` tool.
 ///
-/// Loads the signer from the profile's default keyring entry and signs the
-/// provided transaction XDR.  Returns
-/// `{ "signedTxXdr": "...", "signerAddress": "G..." }` on success or a
-/// SEP-43 spec-compliant `{ "code": N, "message": "..." }` error object.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false` — creates a signature over the transaction.
-/// - `destructiveHint = false` — `signTransaction` per SEP-43 does NOT submit;
-///   the `submit?` opt defaults to `false`. Submission is a separate step.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :62-76 — `signTransaction(xdr, opts?)`.
-///
-/// # Errors
-///
-/// Returns a tool-level error (not a JSON-RPC error) when:
-/// - `chain_id` does not match the active profile.
-/// - `transaction_xdr` is not valid base64 `TransactionEnvelope`.
-/// - `network_passphrase` is provided but does not match the profile.
-/// - `address` is provided but does not match the active signer.
-/// - The keyring entry for the signer cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "transaction_xdr": "AAAAAQAA..."
-/// }
-/// ```
+/// A mismatched `chain_id`, an RPC URL the client refuses and an unusable
+/// approval store are JSON-RPC errors. A failed RPC credential and a refused
+/// transaction are tool errors.
 #[mcp_tool_router]
 #[tool_router(router = sep43_sign_transaction_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -144,209 +55,32 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_transaction",
-        description = "Sign a TransactionEnvelope XDR (SEP-43 signTransaction). \
-                       Does NOT submit; signing only. Testnet only. A mainnet profile refuses \
-                       with network.mainnet_write_forbidden before signing. \
-                       Returns { signedTxXdr: string, signerAddress: string }. \
-                       An approval requirement returns { approval } instead; the repeat \
-                       passes approval_nonce and approval_attestation. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign a finished transaction that an app supplies, without sending it. The answer \
+            holds signedTxXdr: whoever has it can send it, so sign only what the owner ordered. To \
+            send it too, use stellar_sep43_sign_and_submit_transaction; for a payment of the owner \
+            use stellar_pay. Works only on a testnet profile without protections. ",
+            help::approvable_transactions!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep43_sign_transaction(
         &self,
         Parameters(args): Parameters<Sep43SignTransactionArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
-        // This tool returns a signature the caller broadcasts externally; the
-        // submit-layer mainnet gate never fires because the wallet does not
-        // submit. Refuse on a mainnet profile so no valid mainnet signature is
-        // ever produced. Wire code: network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_signing_forbidden_result());
-        }
-
-        if let Err(result) =
-            crate::tools::common::check_sep43_envelope_address_forms(&args.transaction_xdr)
-        {
-            return Ok(result);
-        }
-
-        let args_value = json!({
-            "chain_id": &args.chain_id,
-            "transaction_xdr_len": args.transaction_xdr.len(),
-        });
-        // The effects gate decides an approval requirement of the tool rule.
-        let dispatch_outcome = match self
-            .dispatch_gate(
-                "stellar_sep43_sign_transaction",
-                &args_value,
-                &args.chain_id,
-            )
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-        // This tool has no recorder, so admission charges its own rule's
-        // count limits as well as every payment route.
-        let proof = crate::tools::common::SuppliedProof {
-            nonce: args.approval_nonce.clone(),
-            attestation: args.approval_attestation.clone(),
-        };
-        let effects = match self
-            .sep43_effects_gate(
-                "stellar_sep43_sign_transaction",
-                &args.transaction_xdr,
-                &args.chain_id,
-                true,
-                &dispatch_outcome,
-                &proof,
-            )
-            .await
-        {
-            Ok(effects) => effects,
-            Err(error) => return error.into_result(),
-        };
-
-        // ── Audit pre-flight: prove the writer is acquirable BEFORE signing ──
-        // Runs AFTER the dispatch gate: a policy denial or approval
-        // escalation signs nothing and needs no audit setup, so it must
-        // surface its own code rather than audit.chain_key_unavailable. The
-        // pre-flight still precedes every signing-key access — sign-only
-        // tools produce a signature the caller broadcasts externally, so the
-        // signature must not exist unless the row recording its production
-        // can be written.
-        let audit_writer = match crate::tools::value_audit::require_value_audit_writer(
-            &self.profile,
-            &self.profile_name_for_approval(),
-            self.audit_binding,
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    err.code(),
-                    err.to_string(),
-                ));
-            }
-        };
-
-        // Admission precedes the signer: a failure from here on keeps the
-        // admitted usage.
-        if let Err(result) = self.sep43_admit(&effects) {
-            return Ok(result);
-        }
-
-        use std::sync::Arc;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_sep43::StellarAgentModule;
-        use stellar_agent_sep43::module::ModuleAdapter;
-
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        // Load the signer from the keyring.
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
+        self.sep43_sign_supplied(SuppliedCall {
+            mode: SuppliedMode::Sign(SuppliedProof {
+                nonce: args.approval_nonce,
+            }),
+            chain_id: &args.chain_id,
+            xdr: &args.transaction_xdr,
+            network_passphrase: args.network_passphrase.as_deref(),
+            address: args.address.as_deref(),
+        })
         .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
-        };
-
-        let signer_g = signer_handle.public_key().to_string();
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
-
-        match module
-            .sign_transaction(
-                &args.transaction_xdr,
-                args.network_passphrase.as_deref(),
-                args.address.as_deref(),
-            )
-            .await
-        {
-            Ok(value) => {
-                // An approved signature spends its approval before it is
-                // returned; a failed spend withholds the signature.
-                if let Some(nonce) = &effects.approval_nonce {
-                    let signed = value
-                        .get("signedTxXdr")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    if let Err(result) = self.sep43_spend_approval(nonce, signed) {
-                        return Ok(result);
-                    }
-                }
-                // Record that the signature was produced: the payload digest
-                // (redacted) and the redacted signer — never the signature or
-                // the payload. Best-effort past this point: the signature
-                // exists, so a write failure warns and never changes the
-                // result.
-                let payload_digest = {
-                    use sha2::{Digest as _, Sha256};
-                    hex::encode(Sha256::digest(args.transaction_xdr.as_bytes()))
-                };
-                let entry =
-                    stellar_agent_core::audit_log::entry::AuditEntry::new_opaque_payload_signed(
-                        "stellar_sep43_sign_transaction",
-                        args.chain_id.as_str(),
-                        stellar_agent_network::submit::redact_tx_hash(&payload_digest),
-                        stellar_agent_core::observability::RedactedStrkey::from_full(&signer_g),
-                        uuid::Uuid::new_v4().to_string(),
-                        effects.legs,
-                        effects.decision,
-                    );
-                crate::tools::value_audit::emit_value_audit_row_with_writer(
-                    &audit_writer,
-                    &self.profile_name_for_approval(),
-                    entry,
-                );
-
-                let envelope = stellar_agent_core::envelope::Envelope::ok(value);
-                let json_str = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
-            }
-            Err(err) => Ok(crate::tools::common::business_error_result(
-                err.wire_code(),
-                err.to_string(),
-            )),
-        }
+        .or_else(ToolError::into_result)
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
@@ -355,10 +89,11 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Propagates `rmcp::ErrorData` from the `dispatch_gate` preamble (e.g.
-    /// chain_id mismatch, policy deny). A `RequireApproval` takes two calls:
+    /// Propagates `rmcp::ErrorData` for a protocol fault, such as a `chain_id`
+    /// mismatch. A policy denial is an `Ok` result with the business-error
+    /// envelope. A `RequireApproval` takes two calls:
     /// the first returns a pending approval, and the repeat with
-    /// `approval_nonce` and `approval_attestation` signs. A shape the approval
+    /// `approval_nonce` signs. A shape the approval
     /// surfaces cannot show refuses `policy.approval_required_unsupported`.
     ///
     /// # Panics
@@ -377,10 +112,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -480,7 +211,6 @@ mod tests {
                 ),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 network_passphrase: None,
             })
             .await
@@ -499,7 +229,7 @@ mod tests {
             .build();
         // No audit chain key is seeded at this profile's coordinate: gate
         // verdicts (RequireApproval here) precede the audit pre-flight, so
-        // this scenario must complete without one — the test's assertion on
+        // this scenario must complete without one; the test's assertion on
         // the fail-closed approval error doubles as the ordering pin.
         let mut server = crate::server::WalletServer::new(profile)
             .expect("WalletServer::new must not fail in tests");
@@ -548,7 +278,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -571,7 +300,7 @@ mod tests {
 
     /// A policy denial precedes the audit pre-flight: with a denying engine
     /// AND an unminted audit chain key, the surfaced wire code is the policy
-    /// denial — a denial signs nothing and needs no audit setup, so it must
+    /// denial. A denial signs nothing and needs no audit setup, so it must
     /// never be masked by `audit.chain_key_unavailable`.
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -599,7 +328,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -651,7 +379,6 @@ mod tests {
                     network_passphrase: None,
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                 })
                 .await
                 .expect("a business envelope");
@@ -691,7 +418,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -744,7 +470,6 @@ mod tests {
                 network_passphrase: None,
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .expect("a refusal is a business envelope");
@@ -791,7 +516,7 @@ mod tests {
                 .with_noop_engine()
                 .audit_log_path(dir.path().join("audit.jsonl"))
                 .build();
-        // Seed the audit chain-root key (unique profile name — no registry
+        // Seed the audit chain-root key (unique profile name: no registry
         // contention with other tests).
         let coord = profile.audit_log_hash_chain_key_id.clone();
         let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x41u8; 32]);
@@ -812,7 +537,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -845,6 +569,11 @@ mod tests {
             log.contains(&redacted),
             "the row must carry the redacted payload digest {redacted}; got:\n{log}"
         );
+        let signer = stellar_agent_core::observability::redact_strkey_first5_last5(&derived_g);
+        assert!(
+            log.contains(&format!("\"signer_redacted\":\"{signer}\"")),
+            "the row must carry the redacted signer {signer}; got:\n{log}"
+        );
     }
 
     /// A `RequireApproval` policy verdict on `stellar_sep43_sign_transaction`
@@ -867,7 +596,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server.call_stellar_sep43_sign_transaction(args).await;
         let result = result.expect(
@@ -879,8 +607,8 @@ mod tests {
             "wire code must be policy.approval_required_unsupported"
         );
         assert!(
-            message.contains("single-shot"),
-            "error message must mention single-shot; got: {message}"
+            message.contains("no approval route"),
+            "error message must name the missing approval route; got: {message}"
         );
         assert!(
             !text.contains("\"signature\""),
@@ -1022,7 +750,6 @@ mod tests {
                         network_passphrase: None,
                         address: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                     })
                     .await
                     .expect("sign");

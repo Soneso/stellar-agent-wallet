@@ -1,117 +1,87 @@
-//! Toolset management CLI subcommand group.
-//!
-//! Install / uninstall:
-//!
-//! - `toolsets install <pkg>@<version> --shasum <hex> [--force] [--allow-downgrade]`
-//!   — install a toolset from a local `.tar.gz` file.
-//! - `toolsets uninstall <pkg>` — uninstall a toolset.
-//!
-//! List / run:
-//!
-//! - `toolsets list` — enumerate installed toolsets + their declared actions (JSON).
-//! - `toolsets run <name> <action>` — run the four-part capability enforcement check
-//!   and report the resolved trusted tool name.  Note: the binary subcommand is
-//!   `toolsets run` (plural `toolsets`), not `toolset run`.
-//!
-//! JSON output by default.
+//! `stellar-agent toolsets`: packs, installs, lists, checks, and removes toolsets.
 
-pub mod install;
-pub mod list;
-pub mod run;
-pub mod uninstall;
+mod install;
+mod list;
+mod pack;
+mod run;
+mod uninstall;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::error::WalletError;
 use stellar_agent_toolsets_runtime::PinKey;
 
-/// Reads the installation's toolset pin key for `toolsets list` and
-/// `toolsets run`.
-///
-/// Initializes the platform keyring store, then reads the key without
-/// minting one. `Ok(None)` means the keyring holds no pin key entry.
-///
-/// # Errors
-///
-/// The keyring initialization or read error, which the caller reports.
+/// Reads the pin key that authenticates the install records. It never creates one, and `None` means
+/// that the keyring has none.
 fn read_pin_key() -> Result<Option<PinKey>, WalletError> {
     stellar_agent_network::keyring::init_platform_keyring_store()?;
     Ok(stellar_agent_network::keyring::read_toolset_pin_key()?.map(PinKey::from_bytes))
 }
 
-/// `stellar-agent toolsets ...` command group.
 #[derive(Debug, Args)]
-pub struct ToolsetsArgs {
-    /// Toolset subcommand.
+pub(crate) struct ToolsetsArgs {
     #[command(subcommand)]
-    pub command: ToolsetsSubcommand,
+    command: ToolsetsSubcommand,
 }
 
-/// Toolsets subcommands.
 #[derive(Debug, Subcommand)]
-pub enum ToolsetsSubcommand {
-    /// Install a toolset from a signed `.tar.gz` package.
+enum ToolsetsSubcommand {
+    /// Install a toolset from a signed package.
     ///
-    /// The package path, version, shasum, signature, and publisher key must all
-    /// be provided.  The publisher key must be present in the configured
-    /// trust set.
+    /// A toolset gives the agent named actions, limited to what the package declares. The wallet
+    /// checks the hash and the signature of the package, and the publisher must be in your trust
+    /// file. A toolset that can sign also needs an audit attestation from an auditor you trust,
+    /// or `--override-attestation`.
     Install(install::ToolsetInstallArgs),
 
-    /// List all installed toolsets and their declared actions (JSON output).
-    ///
-    /// Enumerates installed toolset pin records and their capability-derived
-    /// action lists.  This is the canonical scriptable enumeration (not
-    /// parsed from `--help` text).  Uninstall removes a toolset from the list
-    /// without recompiling the binary.
+    /// List the installed toolsets and their actions.
     List(list::ToolsetListArgs),
 
-    /// Check a toolset action against the capability enforcement gates.
+    /// Pack and sign a toolset and write the archive to the current folder.
     ///
-    /// Resolves the action to a trusted registry tool via the capability→tool
-    /// matrix, verifies the toolset's declared capabilities, and applies the
-    /// `allowed_tools` intersective narrowing. The routed tool is not
-    /// executed; the result names it under `data.routed_to`.
+    /// The source folder must have the manifest's name and contain only a regular TOOLSET.md.
+    /// Read the TOOLSET.md text shown in the terminal. Your signature covers exactly that text.
+    /// At the hidden prompt, use a separate publisher key made with `accounts generate-key`.
+    /// Never enter the payment key or the owner key.
     ///
-    /// The enforcement check is ADDITIVE: operator policy + chain gates of the
-    /// routed tool also apply.
+    /// If attestation_required is true, an auditor signs the finished package next. No command
+    /// makes this attestation. The auditor uses build_attestation_preimage from
+    /// stellar-agent-toolsets-install.
+    Pack(pack::ToolsetPackArgs),
+
+    /// Check whether a toolset may use an action.
+    ///
+    /// Despite its name, this runs nothing: `routed_to` in the answer names the tool that the
+    /// agent would call. That tool still applies your rules.
     Run(run::ToolsetRunArgs),
 
-    /// Uninstall a previously-installed toolset.
-    ///
-    /// Removes the toolset directory and pin record.  Refuses if the toolset is
-    /// not installed.
+    /// Remove an installed toolset.
     Uninstall(uninstall::ToolsetUninstallArgs),
 }
 
-/// Dispatches the toolsets command group.
-///
-/// # Exit codes
-///
-/// - `0` on success.
-/// - `1` on any error.
-pub async fn run(args: &ToolsetsArgs) -> i32 {
+/// Runs the selected subcommand and returns the exit code.
+pub(crate) async fn run(args: &ToolsetsArgs) -> i32 {
     match &args.command {
         ToolsetsSubcommand::Install(install_args) => install::run(install_args).await,
         ToolsetsSubcommand::List(list_args) => list::run(list_args).await,
+        ToolsetsSubcommand::Pack(pack_args) => pack::run(pack_args).await,
         ToolsetsSubcommand::Run(run_args) => run::run(run_args).await,
         ToolsetsSubcommand::Uninstall(uninstall_args) => uninstall::run(uninstall_args).await,
     }
 }
 
 impl ToolsetsArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
-    ///
-    /// No toolset subcommand selects a profile, so every arm is `None`.
+    /// Packing must not open a wallet profile.
+    pub(crate) fn packs_offline(&self) -> bool {
+        matches!(self.command, ToolsetsSubcommand::Pack(_))
+    }
+
+    /// No toolset command takes a profile. The startup advisory scans the fallback
+    /// profile for every toolset command except `pack`, which skips the advisory.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             ToolsetsSubcommand::Install(_)
             | ToolsetsSubcommand::List(_)
+            | ToolsetsSubcommand::Pack(_)
             | ToolsetsSubcommand::Run(_)
             | ToolsetsSubcommand::Uninstall(_) => None,
         }

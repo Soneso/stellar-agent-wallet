@@ -1,13 +1,6 @@
-//! BIP-39 English word list (2048 words).
-//!
-//! Sourced from the canonical bitcoin/bips BIP-0039 English word list.
-//! Reference copy at `stellar-php-sdk/Soneso/StellarSDK/SEP/Derivation/wordlists/english.txt`.
-//! Used exclusively by `secret_patterns::assert_no_secret_bytes` to detect
-//! mnemonic phrases that must never reach log output.
+//! The English word list of BIP-39, for [`crate::secret_patterns`].
 
-/// The BIP-39 English word list, sorted lexicographically.
-///
-/// Used by [`crate::secret_patterns::assert_no_secret_bytes`] for mnemonic detection.
+/// The 2048 words of `english.txt` in BIP-39, sorted for a binary search.
 pub(crate) static BIP39_ENGLISH: [&str; 2048] = [
     "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
     "abuse", "access", "accident", "account", "accuse", "achieve", "acid", "acoustic", "acquire",

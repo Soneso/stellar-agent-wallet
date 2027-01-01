@@ -1,13 +1,12 @@
-//! Shared audit emission for profile key-writing commands.
+//! Audit rows for the commands that write a key of a profile, and the audit key
+//! that authenticates them.
 //!
-//! Each profile command that writes long-lived key material to the platform
-//! keyring records a `KeyringKeyWritten` row after the write succeeds. Emission
-//! is non-fatal: the key write has already committed, so a row-write failure
-//! logs a warning and never changes the command's outcome or exit code. The row
-//! records only WHICH key slot was written, its keyring coordinates, and, for
-//! the signer and owner-key enroll commands, a redacted public address. It
-//! NEVER carries a key value, seed, base64 key material, an RPC credential, or
-//! any derived secret.
+//! Each row follows a key write that has already happened. A row that cannot be
+//! written logs a warning and does not change the outcome of the command, so a
+//! success does not prove that a row exists.
+//!
+//! A row names the keyring coordinate and, for a signer or an owner key, the
+//! redacted public address. It never holds secret key bytes or a credential.
 
 use stellar_agent_network::audit_acquisition::{self, KeyedAcquireError};
 use zeroize::Zeroizing;
@@ -15,23 +14,17 @@ use zeroize::Zeroizing;
 use stellar_agent_core::audit_log::{
     AuditEntry, AuditWriter, BindingCheck, KeyPurpose, audit_writer_refusal,
 };
-use stellar_agent_core::error::WalletError;
+use stellar_agent_core::error::{AuthError, KeyringMissingCause, WalletError};
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 
-/// Emits a `KeyringKeyWritten` row for a key that was just written to the
-/// keyring slot identified by `written_entry`.
+/// Records that a key was written at `written_entry`.
 ///
-/// Non-fatal: any failure to load the audit chain key, open the writer, or
-/// append the row logs a `tracing::warn!` and returns without disturbing the
-/// command result. `public_address` is `Some` only for the signer and
-/// owner-key enroll commands (redacted at the call site); the RPC credential
-/// enrollment and the HMAC-key rotations pass `None`.
+/// Call this after the write. Pass `public_address` only for a signer or an
+/// owner key, and `None` for every secret that has no public half.
 ///
-/// For `rotate-audit-key` this MUST be called AFTER the audit chain key has been
-/// rotated AND the per-file chain-root sidecars re-signed: the helper opens the
-/// writer with the CURRENT keyring key, so calling it before the re-sign would
-/// append a row the freshly rotated key cannot verify.
+/// A caller that holds the audit writer calls
+/// [`emit_keyring_key_written_with_writer`] instead.
 pub(super) fn emit_keyring_key_written(
     profile: &Profile,
     profile_name: &str,
@@ -54,12 +47,8 @@ pub(super) fn emit_keyring_key_written(
     });
 }
 
-/// Emits a `SignerIdentityEnrolled` row for the identity record just written
-/// at `identity_entry`.
-///
-/// Non-fatal, like [`emit_keyring_key_written`]: the record write has already
-/// committed. The row carries the record's coordinate, the redacted public
-/// address, and the role; never the seed.
+/// Records that the identity record of a signer was written at
+/// `identity_entry`. Call this after the write.
 pub(super) fn emit_signer_identity_enrolled(
     profile: &Profile,
     profile_name: &str,
@@ -87,10 +76,11 @@ pub(super) fn emit_signer_identity_enrolled(
     });
 }
 
-/// Runs `write` with the profile's keyed audit writer from the registry.
+/// Runs `write` with the audit writer of the profile, or logs a warning that
+/// names `row` when the writer is not available.
 ///
-/// Non-fatal: a failure to load the audit chain key, open the writer, or lock
-/// it logs a `tracing::warn!` naming `row` and skips `write`.
+/// The recorded audit binding is enforced. A profile whose log path or key
+/// coordinate changed since then gets no row here.
 fn with_profile_writer(
     profile: &Profile,
     profile_name: &str,
@@ -128,15 +118,11 @@ fn with_profile_writer(
     }
 }
 
-/// Emits the `KeyringKeyWritten` row through a writer the caller already holds.
+/// Records a key write through an audit writer that the caller holds.
 ///
-/// `rotate-audit-key` holds the audit writer across its whole sequence so no
-/// other process can append or rotate while the per-file chain-root sidecars are
-/// being re-signed. It appends the row through this function rather than through
-/// [`emit_keyring_key_written`], which would try to acquire the same writer and
-/// deadlock on the lock the caller is holding.
-///
-/// Non-fatal, like its acquiring twin: the key write has already committed.
+/// The rotation of the audit key and the reset of the window state hold the
+/// writer over their whole sequence. A second acquisition there would fail or
+/// wait on the lock that its own caller holds.
 pub(super) fn emit_keyring_key_written_with_writer(
     writer: &mut AuditWriter,
     profile_name: &str,
@@ -163,45 +149,61 @@ pub(super) fn emit_keyring_key_written_with_writer(
     }
 }
 
-/// Loads and decodes the profile's audit-log chain-root HMAC key from the
-/// platform keyring.
+/// Loads the key that authenticates the audit log of the profile.
 ///
-/// Thin profile adapter over [`stellar_agent_network::keyring::load_hmac_key_32`],
-/// the single source for chain-root HMAC key loading (using the same
-/// keyring-coordinate discipline and secret-safe error mapping as
-/// [`stellar_agent_network::keyring::keyed_audit_access`]). Its callers are
-/// `profile rotate-audit-key`, which reads the freshly rotated key back to
-/// re-sign the per-file chain-root sidecars, `pool init`, `audit reanchor`,
-/// and `audit acknowledge-outbox-loss`.
+/// The caller initializes the platform keyring store first.
 ///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the owner public key of `profile` selected as `profile_name`
-/// is refused after decoding.
+/// The owner public key is no secret. A log under it could be forged by anyone
+/// who knows it, so a key equal to it is refused. A reserved coordinate is
+/// refused before the read, as
+/// [`refuse_reserved_key_coordinate`] explains.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Auth`] if the keyring entry is unavailable.
-/// - [`WalletError::Internal`] if the stored value is not valid base64 or not
-///   exactly 32 bytes.
-/// - [`WalletError::Validation`] with `validation.key_matches_owner_public_key`
-///   when the key is or may be the owner public key.
-pub(crate) fn load_audit_hmac_key(
+/// - [`WalletError::Auth`] when the keyring entry is missing or cannot be read,
+///   or when an owner key entry cannot be read for the comparison.
+///   [`absent_key_as_none`] tells a missing entry from the other causes.
+/// - [`WalletError::Internal`] when the stored value is not 32 bytes in base64.
+/// - [`WalletError::Validation`] when the coordinate is reserved or the key is
+///   the owner public key.
+///
+/// [`refuse_reserved_key_coordinate`]:
+/// stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate
+pub(in crate::commands) fn load_audit_hmac_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Zeroizing<[u8; 32]>, WalletError> {
     use stellar_agent_core::profile::owner_key;
     let entry_ref = &profile.audit_log_hash_chain_key_id;
-    owner_key::refuse_owner_key_coordinate(
+    owner_key::refuse_reserved_key_coordinate(
         entry_ref,
         stellar_agent_network::keyring::AUDIT_KEY_FIELD,
     )?;
-    let key = stellar_agent_network::keyring::load_hmac_key_32(entry_ref)?;
+    let key = stellar_agent_network::keyring::load_hmac_key_32(entry_ref)
+        .map_err(stellar_agent_network::keyring::audit_key_error)?;
     owner_key::refuse_owner_public_key(
         key.as_ref(),
         &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
         stellar_agent_network::keyring::AUDIT_KEY_FIELD,
     )?;
     Ok(key)
+}
+
+/// Turns the read failure that means that no key is stored yet into `None`.
+///
+/// Every other failure stays an error. A keyring without a credential store
+/// reports the same code, `auth.keyring_not_found`, with another cause. A command
+/// that took it for a missing key would open the log unkeyed.
+pub(in crate::commands) fn absent_key_as_none<T>(
+    read: Result<T, WalletError>,
+) -> Result<Option<T>, WalletError> {
+    match read {
+        Ok(key) => Ok(Some(key)),
+        Err(WalletError::Auth(AuthError::KeyringNotFound {
+            cause: KeyringMissingCause::MissingEntry,
+        })) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -222,11 +224,8 @@ mod tests {
 
     /// A key-write row advances the tip anchor.
     ///
-    /// This surface opens its writer KEYED, so its rows are ones `audit verify`
-    /// covers — and, before the keyed open was made to carry the anchor store,
-    /// ones the anchor never counted. Removing such a row left the file back at
-    /// the anchored tip and every later check read Current, so the removal was
-    /// undetectable.
+    /// The anchor counts the row, so a log cut back to before it no longer
+    /// matches the anchor and the removal is detected.
     #[test]
     #[serial]
     fn a_key_write_row_advances_the_tip_anchor() {
@@ -283,8 +282,7 @@ mod tests {
     /// `emit_keyring_key_written` writes exactly one `keyring_key_written` row
     /// through the real acquisition path (keyring loader → writer registry →
     /// append), recording the key purpose and keyring coordinates and NO public
-    /// address for an HMAC-key rotation. Guards the #34 emission plumbing shared
-    /// by the six key-writing profile commands in push CI.
+    /// address for an HMAC-key rotation.
     #[test]
     #[serial]
     fn emit_keyring_key_written_writes_a_key_written_row() {
@@ -376,10 +374,51 @@ mod tests {
 
         profile.audit_log_hash_chain_key_id =
             KeyringEntryRef::new("stellar-agent-owner-B", "default");
+        keyring_mock::inject_error(
+            "stellar-agent-owner-B",
+            "default",
+            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
+        )
+        .unwrap();
         let Err(err) = load_audit_hmac_key(&profile, name) else {
             panic!("the load refuses");
         };
         assert_eq!(err.code(), "validation.key_matches_owner_public_key");
+        assert!(
+            matches!(
+                keyring_core::Entry::new("stellar-agent-owner-B", "default")
+                    .unwrap()
+                    .get_password(),
+                Err(keyring_core::Error::PlatformFailure(_))
+            ),
+            "the refusal comes before any read"
+        );
+    }
+
+    /// Only a store without the entry means that no key exists yet. A read
+    /// that finds no store carries the same code and stays an error.
+    #[test]
+    #[serial]
+    fn absent_key_as_none_keeps_a_missing_store_an_error() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let profile = Profile::builder_testnet_named("absent-key", "s", "a", "n", "a").build();
+        let read = || absent_key_as_none(load_audit_hmac_key(&profile, "absent-key"));
+        assert!(read().expect("a missing entry is no error").is_none());
+
+        let key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+            .expect("seed audit key");
+        keyring_mock::inject_error(
+            &key.service,
+            &key.account,
+            keyring_core::Error::NoDefaultStore,
+        )
+        .expect("inject");
+        let error = read().expect_err("a missing store is an error");
+        assert_eq!(error.code(), "auth.keyring_not_found");
     }
 
     #[test]

@@ -1,111 +1,26 @@
-//! `stellar-agent profile reset-window-state <name> --reason <reason>` clears
-//! the window history; the successor keeps every authorization record whose
-//! approval can still be presented.
+//! `profile reset-window-state`: clears the spending history of a profile, so
+//! that its period limits start again.
 //!
-//! # Command-group placement
+//! This lifts limits that the owner signed, so an owner who is on record must
+//! sign the reset. [`PersistedWindowStore::reset`] owns the rules: who must
+//! sign, which open work refuses, and which records the successor keeps. Total
+//! budgets keep what was spent.
 //!
-//! Placed under `profile` (not a new top-level `policy` group): every other
-//! per-profile keyring/state lifecycle command (`enroll-*`, `rotate-*-key`,
-//! `sign-policy`) already lives here, and this command has the identical
-//! shape (load profile → keyring/state op → audit row) as the `rotate-*-key`
-//! siblings. Introducing a new top-level group for one command would fragment
-//! an already-established taxonomy without a second command to justify it.
+//! A history that was altered or rolled back is refused, and no command
+//! recovers it. The operator creates a profile under a new name.
 //!
-//! # When to use
-//!
-//! The command clears verified accumulated history and establishes an empty
-//! store only when both the file and protected generation are absent.
-//! The successor keeps every authorization record whose approval can still be
-//! presented on the store clock.
-//! A tampered, unparseable, or rolled-back store refuses before
-//! the reset row, as does missing authenticated network provenance.
-//! No verb recovers such state; create a profile under a new name.
-//! File I/O failures refuse without changing state; retry after access is restored.
-//!
-//! # Audit-row ordering
-//!
-//! The command acquires the audit writer, then the store lock. It records the
-//! live wiped accrual before minting a key or replacing the store. A reset whose
-//! row cannot be written refuses on every chain. An MCP server acquires the
-//! audit writer at the first operation that needs it, such as a commit
-//! preflight, and normally holds it until it exits. While a server holds it,
-//! the reset refuses with `audit.chain_key_unavailable` carrying
-//! `audit.writer_locked`, so the operator stops the server before resetting.
-//!
-//! The row records intent and the generation pair. Completion requires loading
-//! the successor at the recorded generation after the mutation.
-//!
-//! # Owed accounting events
-//!
-//! Before the reset, the command delivers every owed
-//! `submission_accounting_expired` event under the writer it holds. A reset
-//! refuses with `submission.record_unavailable` while any such event stays
-//! unacknowledged, and the successor keeps each acknowledged record whose
-//! receipt projection is incomplete.
-//!
-//! # Newer formats
-//!
-//! On every chain, a store whose authenticated format version is newer than
-//! this build reads refuses the reset with
-//! `profile.reset_window_state_newer_version` and changes nothing; the build
-//! that wrote it reads it.
-//!
-//! # Protected profiles and retained obligations
-//!
-//! An enablement nonce requires `--owner-secret-env VAR` holding the pinned
-//! owner's seed in every build. The store reads the nonce and pin under its lock
-//! and verifies the owner's signature over the reset statement before the row.
-//! Without a nonce, a pin or enrolled owner still requires consent.
-//! The pin takes precedence; absent pins use the verified enrolled owner key.
-//! Only genuinely ownerless state permits unsigned reset.
-//! Owner, pin and signature refusals write no row and change no store,
-//! generation or key. The row records the owner's signature over the profile,
-//! chain, store digest, generation pair, reason bounded to 50 Unicode
-//! characters, request id and the store's challenge.
-//!
-//! In either build, unverifiable state of a protected profile refuses with
-//! `policy.window_state_unverifiable`. A verifiable store on any network that
-//! still holds an effective open or claimed authorization refuses the reset
-//! with `profile.reset_window_state_open_authorizations` and changes nothing.
-//! Nonterminal operations refuse with `reset.operations_open` and pending
-//! approvals with `reset.approvals_pending`.
-//!
-//! # Output (JSON envelope)
-//!
-//! The success envelope reports the wiped accrual. The audit row also carries
-//! `owner_authorization` when `--owner-secret-env` supplies the selected owner's seed.
-//! Reset preserves stored total-budget entries and creates no epoch.
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "reset": true,
-//!     "reason": "clear verified window history",
-//!     "wiped": {
-//!       "previous": "missing", "entry_count": 0, "buckets": [],
-//!       "truncated": false, "generation_before": null, "generation_after": 1
-//!     }
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded or the store reset
-//! fails. It also returns `1` when an owner-protected profile lacks the seed, the
-//! seed is invalid or names another owner, authority is absent or unreadable, or
-//! the signature does not verify.
+//! The audit writer is acquired before the store lock. A running MCP server
+//! usually holds the writer, and the reset then refuses with
+//! `audit.chain_key_unavailable` and the detail `audit.writer_locked`. The
+//! operator stops the server first.
 
 use super::owner_seed::{OwnerSeedError, with_owner_seed};
+use super::{key_ops::validate_nonblank_reason, profile_target};
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::audit_log::BindingCheck;
 use stellar_agent_core::audit_log::KeyPurpose;
+use stellar_agent_core::audit_log::entry::redact_free_text;
 use stellar_agent_core::audit_log::schema::{WindowResetAuthorization, WipedAccrualRecord};
 use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, WriterError, audit_writer_refusal};
 use stellar_agent_core::envelope::Envelope;
@@ -118,6 +33,7 @@ use stellar_agent_core::profile::owner_key::encode_owner_public_key;
 use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::profile::{ResolvedProfileName, loader};
+use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use stellar_agent_network::policy_state::{
     OwnerResetSignature, PersistedWindowStore, ResetConsent, ResetError, ResetRecord,
@@ -125,102 +41,57 @@ use stellar_agent_network::policy_state::{
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::render;
 
-use crate::commands::value_audit::{
-    acquire_keyed_audit_writer, append_value_audit_row_strict, audit_writer_open_failed,
-};
-
 use super::audit_emit::emit_keyring_key_written_with_writer;
 
-/// Arguments for `stellar-agent profile reset-window-state`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResetWindowStateArgs {
-    /// Profile name whose policy-window-state store should be reset, positional
-    /// form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
+    name: Option<String>,
 
-    /// Profile name whose policy-window-state store should be reset, flag form;
-    /// an alternative to the positional `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
+    profile: Option<String>,
 
-    /// Operator-supplied reason for the reset, recorded in the audit row
-    /// (e.g. `"clear verified window history"`).
-    #[arg(long)]
-    pub(crate) reason: String,
+    #[arg(long, help = help::AUDIT_REASON)]
+    reason: String,
 
-    /// Environment variable containing the selected policy owner's S-strkey.
-    /// Supply the variable name, never the secret itself.
-    #[arg(long, value_name = "VAR")]
-    pub(crate) owner_secret_env: Option<String>,
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
+    owner_secret_env: Option<String>,
 }
 
 impl ResetWindowStateArgs {
-    /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `reset-window-state` envelope.
 #[derive(Debug, Serialize)]
 struct ResetWindowStateData {
-    /// Name of the profile whose window-state store was reset.
     profile: String,
-    /// Always `true` on success.
     reset: bool,
-    /// The operator-supplied reason, echoed back.
     reason: String,
-    /// Live accrual recorded before the mutation.
+    /// What the reset cleared, as recorded in the audit row.
     wiped: WipedAccrualRecord,
 }
 
-/// Runs `stellar-agent profile reset-window-state <name> --reason <reason>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &ResetWindowStateArgs) -> i32 {
+pub(super) async fn run(args: &ResetWindowStateArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Runs the reset with profile loading and keyring initialization supplied.
 async fn run_with_dependencies(
     args: &ResetWindowStateArgs,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     init_keyring: impl FnOnce() -> Result<(), WalletError>,
 ) -> i32 {
-    if args.reason.trim().is_empty() {
-        render::render_json(&Envelope::<()>::err_raw(
-            "validation.reason_empty",
-            "--reason must contain non-whitespace text",
-        ));
+    if let Err(envelope) = validate_nonblank_reason(&args.reason) {
+        render::render_json(&envelope);
         return 1;
     }
 
@@ -279,14 +150,18 @@ async fn run_with_dependencies(
     reset_with_owner(args, &profile, None)
 }
 
-/// Acquires the writer and resets with the seed already unlocked, when supplied.
+/// Resets the store under the audit writer. `key` is the unlocked owner key
+/// when the operator gave one.
+///
+/// A row for the window-state key follows when the reset had to create that
+/// key, also when the reset then failed.
 fn reset_with_owner(
     args: &ResetWindowStateArgs,
     profile: &Profile,
     key: Option<&ed25519_dalek::SigningKey>,
 ) -> i32 {
     let name = args.profile_name();
-    let writer = match acquire_keyed_audit_writer(profile, name, BindingCheck::Enforce) {
+    let writer = match audit_acquisition::acquire_keyed(profile, name, BindingCheck::Enforce) {
         Ok(writer) => writer,
         Err(error) => {
             render::render_json(&Envelope::err(&error.into_wallet_error(name)));
@@ -296,7 +171,7 @@ fn reset_with_owner(
     let mut writer = match writer.lock() {
         Ok(writer) => writer,
         Err(_) => {
-            render::render_json(&Envelope::err(&audit_writer_open_failed(name)));
+            render::render_json(&Envelope::err(&audit_acquisition::writer_open_failed(name)));
             return 1;
         }
     };
@@ -311,9 +186,9 @@ fn reset_with_owner(
         }
     };
     let store = PersistedWindowStore::for_profile(name);
-    // Owed accounting events are delivered under the held writer first; the
-    // reset refuses while any stays unacknowledged. A store that cannot be
-    // read is left to the reset, which reports its own refusal.
+    // The reset refuses while an accounting event is owed, so deliver those
+    // first. A store that cannot be read is left to the reset, which names the
+    // cause.
     if store
         .owed_accounting_expiries(profile)
         .is_ok_and(|owed| !owed.unacknowledged.is_empty())
@@ -326,12 +201,13 @@ fn reset_with_owner(
             return 1;
         }
     }
+    let reason = redact_free_text(&args.reason);
     let request_id = Uuid::new_v4().to_string();
     let result = store.reset(
         profile,
         name,
         now_ms,
-        &args.reason,
+        &reason,
         &request_id,
         |record| Ok(sign_reset(record, key)),
         |record, consent| {
@@ -378,13 +254,12 @@ fn reset_with_owner(
     render::render_json(&Envelope::ok(ResetWindowStateData {
         profile: args.profile_name().to_owned(),
         reset: true,
-        reason: args.reason.clone(),
+        reason,
         wiped: outcome.accrual,
     }));
     0
 }
 
-/// A typed refusal rendered by the reset ceremony.
 enum ResetRefusal {
     Validation(ValidationError),
     Policy(PolicyError),
@@ -415,10 +290,10 @@ impl ResetRefusal {
     }
 }
 
-/// Signs the reset statement with the owner seed, when one is supplied.
+/// Signs the reset statement when the operator gave the owner key.
 ///
-/// The store verifies the returned consent under its lock; the command reads
-/// neither the enablement nonce nor the pin.
+/// The store decides under its lock whether a signature is required and whether
+/// this one is valid. A check here could be outdated by then.
 fn sign_reset(record: &ResetRecord<'_>, key: Option<&ed25519_dalek::SigningKey>) -> ResetConsent {
     ResetConsent {
         owner_signature: key.map(|key| OwnerResetSignature {
@@ -428,7 +303,7 @@ fn sign_reset(record: &ResetRecord<'_>, key: Option<&ed25519_dalek::SigningKey>)
     }
 }
 
-/// The audit row's record of the verified owner signature, when presented.
+/// The owner's signature as the audit row records it, with what it covers.
 fn owner_authorization(
     record: &ResetRecord<'_>,
     consent: &ResetConsent,
@@ -447,8 +322,6 @@ fn owner_authorization(
         })
 }
 
-/// Maps a store failure of the reset, including a consent refusal, to its
-/// rendered refusal.
 fn reset_refusal(name: &str, error: WindowStoreError) -> ResetRefusal {
     let profile = name.to_owned();
     match error {
@@ -478,13 +351,11 @@ fn reset_refusal(name: &str, error: WindowStoreError) -> ResetRefusal {
     }
 }
 
-/// Maps a store failure of the reset to its agent-facing error.
+/// Maps a store failure to the error that the operator reads.
 ///
-/// A store written by a newer build, protected integrity refusals, open
-/// authorization/operation/approval refusals, chain refusals, and
-/// total-budget epoch refusals carry their own validation codes; every other
-/// store failure is a wallet defect, with the recovery notice attached once
-/// for generic integrity failures.
+/// Refusals that the operator can act on keep their own code. Every other
+/// failure is an internal error, and a failed integrity check says that no
+/// command recovers the store.
 fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
     if let Some(refusal) = error
         .chain_validation_error()
@@ -505,7 +376,7 @@ fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
                 profile: name.to_owned(),
             })
         }
-        WindowStoreError::MainnetStateUnverifiable { defect } => {
+        WindowStoreError::ProtectedStateUnverifiable { defect } => {
             WalletError::Validation(ValidationError::WindowStateUnverifiable {
                 profile: name.to_owned(),
                 defect: defect.label(),
@@ -530,15 +401,13 @@ fn store_refusal(name: &str, error: WindowStoreError) -> WalletError {
     }
 }
 
-/// Records the attempted reset before the store or generation changes.
+/// Writes the audit row before the store changes, and refuses the reset when
+/// the row is not safe.
 ///
-/// Three steps run under the held writer, and a refusal at any of them stops
-/// the reset. [`AuditWriter::require_anchor_current`] first refuses a behind
-/// tip anchor before the row is written. The reset row follows. The second
-/// [`AuditWriter::require_anchor_current`] refuses when the row's own anchor
-/// write failed, so the store is never wiped on a row the anchor does not
-/// cover. A refusal there leaves a durable row describing an attempted reset
-/// that did not take effect.
+/// The anchor is required both before and after the row. The second check keeps
+/// the history from being cleared on a row that a rollback of the log could
+/// remove without a trace. A refusal there leaves a row for a reset that did
+/// not happen.
 fn record_window_reset(
     writer: &mut AuditWriter,
     name: &str,
@@ -560,14 +429,14 @@ fn record_window_reset(
         accrual.clone(),
         owner_authorization,
     );
-    append_value_audit_row_strict(writer, name, entry)?;
+    audit_acquisition::append_strict(writer, name, entry)?;
     writer
         .require_anchor_current()
         .map_err(|e| anchor_refusal(name, &e))
 }
 
-/// Maps a tip-anchor refusal to the audit refusal and logs it the way a refused
-/// strict append is logged.
+/// Maps a tip-anchor refusal and logs it as
+/// [`audit_acquisition::append_strict`] logs a refused row.
 fn anchor_refusal(name: &str, e: &WriterError) -> WalletError {
     tracing::warn!(
         profile = %name,
@@ -576,10 +445,6 @@ fn anchor_refusal(name: &str, e: &WriterError) -> WalletError {
     );
     audit_writer_refusal(name, e)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -674,6 +539,17 @@ mod tests {
     #[serial]
     async fn reset_window_state_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let blank_reason = ResetWindowStateArgs {
+            name: Some("__nonexistent_reset_window_state__".to_owned()),
+            profile: None,
+            reason: "   ".to_owned(),
+            owner_secret_env: None,
+        };
+        assert_eq!(run(&blank_reason).await, 1);
+        fixture.assert_refusal(
+            Some("validation.reason_empty"),
+            &["--reason must contain non-whitespace text"],
+        );
         let args = ResetWindowStateArgs {
             name: Some("__nonexistent_reset_window_state__".to_owned()),
             profile: None,
@@ -823,7 +699,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
         use stellar_agent_core::profile::schema::{
-            default_policy_window_state_path_for, mainnet_enablement_entry_ref,
+            default_policy_window_state_path_for, protections_enablement_entry_ref,
         };
         use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
 
@@ -842,7 +718,7 @@ mod tests {
             .build();
         let path = default_policy_window_state_path_for(name);
         let coordinate = profile.policy_window_state_key_id.clone();
-        let nonce = mainnet_enablement_entry_ref(&coordinate);
+        let nonce = protections_enablement_entry_ref(&coordinate);
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let nonce_reads = Arc::new(AtomicUsize::new(0));
         let handle_slot: Arc<Mutex<Option<std::sync::Arc<std::sync::Mutex<AuditWriter>>>>> =
@@ -894,7 +770,7 @@ mod tests {
             .unwrap()
             .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x2c; 32]))
             .unwrap();
-        let handle = acquire_keyed_audit_writer(&profile, name, BindingCheck::Enforce)
+        let handle = audit_acquisition::acquire_keyed(&profile, name, BindingCheck::Enforce)
             .unwrap_or_else(|_| panic!("the profile's audit writer opens"));
         *handle_slot.lock().unwrap() = Some(handle);
         let args = ResetWindowStateArgs {
@@ -938,9 +814,9 @@ mod tests {
             ),
             (
                 WindowStoreError::ResetEnablementUnreadable(
-                    ValidationError::MainnetEnablementInvalid { binding: "nonce" },
+                    ValidationError::ProtectionsEnablementInvalid { binding: "nonce" },
                 ),
-                "profile.mainnet_enablement_invalid",
+                "profile.protections_enablement_invalid",
             ),
             (
                 WindowStoreError::ResetSignatureInvalid,
@@ -1136,7 +1012,7 @@ mod tests {
     fn the_mainnet_store_refusals_keep_their_codes() {
         let unverifiable = store_refusal(
             "acme",
-            WindowStoreError::MainnetStateUnverifiable {
+            WindowStoreError::ProtectedStateUnverifiable {
                 defect: stellar_agent_network::policy_state::StateDefect::GenerationMismatch,
             },
         );
@@ -1261,7 +1137,7 @@ mod tests {
         ] {
             let err = store_refusal(
                 "prot",
-                WindowStoreError::MainnetStateUnverifiable { defect },
+                WindowStoreError::ProtectedStateUnverifiable { defect },
             );
             assert_eq!(err.code(), "policy.window_state_unverifiable");
             assert_eq!(err.category(), ErrorCategory::Validation);
@@ -1272,7 +1148,7 @@ mod tests {
             assert!(!msg.to_ascii_lowercase().contains("mainnet"), "{msg}");
             let ResetRefusal::Wallet(wrapped) = reset_refusal(
                 "prot",
-                WindowStoreError::MainnetStateUnverifiable { defect },
+                WindowStoreError::ProtectedStateUnverifiable { defect },
             ) else {
                 panic!("expected Wallet refusal");
             };
@@ -1362,7 +1238,7 @@ mod tests {
     /// Refusals preserve file bytes and generation and append no reset row.
     /// A successful reset renders its data, records a row, and advances generation.
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn reset_command_preserves_integrity_and_obligation_codes() {
         use base64::Engine as _;

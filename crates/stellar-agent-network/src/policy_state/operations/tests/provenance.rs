@@ -58,7 +58,7 @@ fn assert_malformed(profile: &Profile, error: &WindowStoreError, context: &str) 
         assert!(
             matches!(
                 error,
-                WindowStoreError::MainnetStateUnverifiable {
+                WindowStoreError::ProtectedStateUnverifiable {
                     defect: crate::policy_state::StateDefect::Malformed
                 }
             ),
@@ -80,10 +80,10 @@ pub(super) fn testnet_fx(setting: ProtectionSetting) -> Fx {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn testnet_accounting_refusals_preserve_committed_state() {
-    use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+    use crate::checked::types::{AuditFacts, RecomputedFacts};
     use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
     for setting in [
         ProtectionSetting::Standard,
@@ -126,7 +126,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                 assert!(matches!(
                     fx.begin_mint(&handle, &wrong),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
                 assert_eq!(file_bytes(&fx), before);
@@ -244,7 +244,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn testnet_attempt_faults_preserve_committed_state() {
     use crate::policy_state::store::{COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION};
@@ -301,7 +301,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ChainMismatch
+                        precondition: CheckedPrecondition::ChainMismatch
                     })
                 ));
             }
@@ -309,7 +309,7 @@ fn testnet_attempt_faults_preserve_committed_state() {
                 assert!(matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::PolicyPinMismatch
+                        precondition: CheckedPrecondition::PolicyPinMismatch
                     })
                 ));
             }
@@ -360,7 +360,7 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
         profile: "ops".to_owned(),
         chain: Caip2::Testnet,
         domain: AuthorizationDomain::Transaction,
-        consumer: MainnetConsumer::CliPay,
+        consumer: CheckedConsumer::CliPay,
         content_digest: binding.content_digest(),
         binding,
         state: AuthorizationState::Open,
@@ -404,7 +404,7 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
 /// Both standard and protected testnet retain business identity across
 /// reopen, conflict, restart, expiry, compaction, and tombstone replay.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn retained_testnet_identity_reopens() {
     for setting in [
@@ -517,14 +517,214 @@ fn retained_testnet_identity_reopens() {
         assert_eq!(tomb_result.operation_id, ended.id());
         assert_eq!(tomb_result.provenance, expected_prov);
         assert_eq!(tomb_result.result, Some(expected_result));
+
+        #[cfg(feature = "test-helpers")]
+        if expected_req.is_protected() {
+            let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
+                fx._dir.path(),
+                "retry-fixture",
+            )
+            .unwrap();
+            let retry = crate::policy_state::recovery::canonical_retry_fixture(
+                &fx.store,
+                &fx.profile,
+                &receipts,
+                "retry-fixture",
+                "retry-nonce",
+            )
+            .unwrap();
+            let record = fx.record(retry.id());
+            assert_eq!(record.state, OperationState::NotIncluded);
+            assert!(record.attempts[0].decision.as_ref().unwrap().projected);
+            let receipt = receipts.all().unwrap().pop().unwrap();
+            assert_eq!(receipt.status, ReceiptStatus::Pending);
+            assert!(receipt.submitted);
+            assert_eq!(receipt.approval_nonce.as_deref(), Some("retry-nonce"));
+        }
     }
+}
+
+/// Retained pair evidence survives legacy flags, disabled protection,
+/// pruning and reset; sequence evidence alone never closes the outcome.
+#[test]
+#[serial(clock)]
+#[serial]
+fn retained_classic_obligations_survive_pruning_and_reset() {
+    let (_guard, _home) = homed();
+    let mut fx = testnet_fx(ProtectionSetting::MainnetEquivalent);
+    let (handle, _) = decided_attempt(&mut fx, 1);
+    let id = fx.record(handle.id()).attempts[0].authorization_id;
+    fx.recorder()
+        .transition(
+            handle.id(),
+            Some(1),
+            OperationState::Cancelled,
+            &TransitionEvidence {
+                clear: Some(ClearForm::Timed),
+                ..TransitionEvidence::default()
+            },
+        )
+        .unwrap();
+    fx.rewrite(|wire| {
+        wire.authorizations
+            .iter_mut()
+            .for_each(|auth| auth.pair_owned = false)
+    });
+    fx.profile = testnet_profile(&fx._dir, "ops", ProtectionSetting::Standard);
+    let wire = fx.wire();
+    assert!(super::super::super::ledger::unresolved_classic(
+        &fx.auth(id),
+        &wire
+    ));
+    assert!(
+        wire.pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked)
+    );
+    let mut detached = wire.clone();
+    detached.operations.as_mut().unwrap().records.clear();
+    assert_eq!(
+        detached_subjects(&detached, &fx.profile, false, None).len(),
+        1,
+        "a false legacy pair-owned flag cannot erase a claimed pair"
+    );
+    // A retained protected tombstone makes unlinked row provenance ambiguous.
+    detached
+        .operations
+        .as_mut()
+        .unwrap()
+        .tombstones
+        .push(fx.record(handle.id()).tombstone());
+    detached.authorizations.clear();
+    assert_eq!(
+        detached_subjects(&detached, &fx.profile, false, None).len(),
+        1,
+        "the row-only fallback keeps retained protection"
+    );
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.clock.set(T0 + APPROVAL_MS + TERMINAL_RETENTION_MS + 1);
+    fx.prune_now();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked),
+        "pruning backfills sequence evidence without an outcome"
+    );
+    assert_eq!(fx.auth(id).id, id);
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.store
+        .reset(
+            &fx.profile,
+            "ops",
+            fx.now(),
+            "repair",
+            REQUEST_ID,
+            |statement| Ok::<_, ()>(signed_by(11, statement)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(fx.auth(id).id, id);
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| !release.outcome_checked),
+        "reset backfills sequence evidence"
+    );
+    for setting in [
+        ProtectionSetting::MainnetEquivalent,
+        ProtectionSetting::Standard,
+    ] {
+        fx.profile = testnet_profile(&fx._dir, "ops", setting);
+        assert_eq!(
+            OperationStatus::new(&fx.store, &fx.profile)
+                .outcome_snapshot(None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let attempt = OperationStatus::new(&fx.store, &fx.profile)
+        .outcome_snapshot(None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let commit = fx
+        .recorder()
+        .commit_decision(&decide(
+            &attempt,
+            DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+        ))
+        .unwrap();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| release.outcome_checked)
+    );
+    fx.rewrite(|wire| wire.pair_releases.clear());
+    fx.prune_now();
+    assert!(
+        fx.wire()
+            .pair_releases
+            .iter()
+            .any(|release| release.outcome_checked),
+        "pruning backfills the checked outcome"
+    );
+    fx.recorder()
+        .acknowledge_projection(handle.id(), 1, commit)
+        .unwrap();
+
+    let mut ordinary = testnet_fx(ProtectionSetting::Standard);
+    let ordinary_handle = unknown_named(&mut ordinary, 2);
+    ordinary
+        .recorder()
+        .transition(
+            ordinary_handle.id(),
+            Some(1),
+            OperationState::Cancelled,
+            &TransitionEvidence {
+                clear: Some(ClearForm::Untimed),
+                ..TransitionEvidence::default()
+            },
+        )
+        .unwrap();
+    ordinary.rewrite(|wire| {
+        wire.authorizations
+            .iter_mut()
+            .for_each(|auth| auth.pair_owned = false)
+    });
+    ordinary.clock.set(T0 + APPROVAL_MS + 1);
+    ordinary
+        .store
+        .reset(
+            &ordinary.profile,
+            "ops",
+            ordinary.now(),
+            "repair",
+            REQUEST_ID,
+            |statement| Ok::<_, ()>(signed_by(11, statement)),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert!(
+        ordinary.wire().detached_recovery.is_empty(),
+        "ordinary reset creates no recovery subjects"
+    );
+    assert!(
+        OperationStatus::new(&ordinary.store, &ordinary.profile)
+            .outcome_snapshot(None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Stored provenance survives profile setting toggles in both directions;
 /// conflicts hold across settings, and begin_attempt refuses mismatched
 /// settings before mint or audit.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn provenance_survives_setting_changes() {
     for (initial, switched) in [
@@ -691,7 +891,7 @@ fn provenance_survives_setting_changes() {
 /// provenance substitutions refuse on current and prepared images with zero
 /// side effects.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_scope_refuses_substitution() {
     let (_guard, _home) = homed();
@@ -800,8 +1000,9 @@ fn operation_scope_refuses_substitution() {
         ),
         Err(WindowStoreError::ChainMismatch)
     ));
+    let wire = fx.wire();
     let mut wrong_id_handle =
-        OperationHandle::of(&fx.wire().operations.as_ref().unwrap().records[0]);
+        OperationHandle::of(&wire.operations.as_ref().unwrap().records[0], &wire);
     wrong_id_handle.business_id = Some(BusinessId::parse("different-id").unwrap());
     assert!(matches!(
         fx.recorder().begin_attempt(
@@ -909,7 +1110,7 @@ fn operation_scope_refuses_substitution() {
 /// provenance without rewriting bytes; new writes upgrade to version 20 while
 /// preserving legacy absence, reader cap 19 refuses, and floor 20 never drops.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn version_twenty_preserves_legacy_protection() {
     let (_guard, _home) = homed();
@@ -1120,7 +1321,7 @@ fn version_twenty_preserves_legacy_protection() {
 /// Ambiguous or invalid authenticated operation provenance refuses on
 /// every fixture family while valid version-20 testnet controls succeed.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ambiguous_operation_provenance_refuses() {
     let (_guard, _home) = homed();
@@ -1331,16 +1532,15 @@ fn ambiguous_operation_provenance_refuses() {
     }
 }
 
-/// Re-signing reads the window without the snapshot checks, so its scope
-/// check still refuses a record whose explicit provenance names another chain
-/// than the window, and the file stays as it was.
+/// A rotation signs no record whose explicit provenance names another chain
+/// than the window, although the tag verifies, and the file stays as it was.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
-fn resign_refuses_provenance_outside_the_window_scope() {
+fn a_rotation_refuses_provenance_outside_the_window_scope() {
     let (_guard, _home) = homed();
     let mut fx = testnet_fx(ProtectionSetting::Standard);
-    fx.open_new(&request("resign-order", canonical(1)));
+    fx.open_new(&request("rotation-order", canonical(1)));
     let mut bad = fx.wire();
     bad.operations.as_mut().unwrap().records[0].provenance =
         Some(OperationProvenance::for_requirements(
@@ -1348,10 +1548,13 @@ fn resign_refuses_provenance_outside_the_window_scope() {
         ));
     fx.store.seal_unchecked_for_test(&fx.profile, &bad);
     let before = fs::read(fx.store.path()).unwrap();
-    let error = fx.store.resign(&fx.profile, &[9; 32]).unwrap_err();
+    let error = fx.store.rotate_key(&fx.profile).unwrap_err();
     assert!(
-        matches!(error, WindowStoreError::Invalid { .. }),
-        "resign must refuse the out-of-scope provenance, got {error:?}"
+        matches!(
+            error,
+            crate::policy_state::RotateKeyError::State(WindowStoreError::Invalid { .. })
+        ),
+        "{error:?}"
     );
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
 }
@@ -1359,7 +1562,7 @@ fn resign_refuses_provenance_outside_the_window_scope() {
 /// A prepared successor whose record names another profile refuses before the
 /// store selects or drops either side, on reads and writes alike.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn prepared_image_with_another_record_profile_refuses() {
     let (_guard, _home) = homed();

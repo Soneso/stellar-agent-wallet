@@ -76,7 +76,7 @@ fn approve_binary_case(mainnet: bool, case: ApprovalCase) {
     let builder = builder.audit_log_path(home.join("audit").join("approval.jsonl"));
     let mut profile = if mainnet {
         let mut profile = builder.build();
-        stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+        stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
         profile
     } else {
         builder.with_noop_engine().build()
@@ -110,7 +110,7 @@ fn approve_binary_case(mainnet: bool, case: ApprovalCase) {
     .set_password(&URL_SAFE_NO_PAD.encode([0x24_u8; 32]))
     .unwrap();
     if mainnet {
-        crate::mainnet_presence::sign_presence_policy(home, name, &profile);
+        crate::presence::sign_presence_policy(home, name, &profile);
     }
     let transaction_source = MuxedAccount::Ed25519(Uint256([2; 32]));
     let operation_source = MuxedAccount::Ed25519(Uint256([3; 32]));
@@ -221,7 +221,7 @@ fn approve_binary_case(mainnet: bool, case: ApprovalCase) {
             "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
             URL_SAFE_NO_PAD.encode(protection_key),
         )
-        .env(crate::mainnet_presence::NO_BROWSER_ENV, "1")
+        .env(crate::presence::NO_BROWSER_ENV, "1")
         .env_remove("STELLAR_AGENT_PROFILE")
         .output()
         .expect("approve binary runs");
@@ -274,16 +274,22 @@ fn approve_binary_case(mainnet: bool, case: ApprovalCase) {
         assert!(stderr.contains(&row), "missing {row:?}: {stderr}");
     }
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(json["data"]["approval_attestation"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    assert!(
+        json["data"].get("approval_attestation").is_none(),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(stellar_agent_core::approval::APPROVED_MESSAGE),
+        "{stderr}"
+    );
     let attested = PendingApprovalStore::open(home.join("approvals").join(format!("{name}.toml")))
         .expect("read attested approval")
         .get(&nonce)
         .expect("the attested request is persisted")
         .clone();
+    let blob = attested
+        .decoded_attestation_blob()
+        .expect("the attestation is recorded");
     let scope = attested
         .attestation_scope()
         .expect("the attested request names a readable attestation layout");
@@ -344,13 +350,13 @@ fn approve_binary_mainnet_without_yes_requires_a_browser() {
 /// The protected --yes rule is applied after the profile is loaded and before the
 /// approval store is opened, so a refusal never touches the pending file.
 #[test]
-fn the_mainnet_approve_rule_runs_before_the_store_opens() {
+fn the_protected_approve_rule_runs_before_the_store_opens() {
     assert_called_between(
         "commands/approve/run.rs",
         include_str!("../../src/commands/approve/run.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         "load_profile_reconciled(",
-        "mainnet_approve_rule(",
+        "protected_approve_rule(",
         "open_with_retry(",
     );
 }
@@ -369,6 +375,6 @@ fn approve_binary_closed_stdin_denies_without_attesting() {
 
 #[test]
 #[serial]
-fn approve_trustline_json_returns_approval_attestation() {
+fn approve_trustline_records_its_attestation() {
     approve_binary_case(false, ApprovalCase::Trustline);
 }

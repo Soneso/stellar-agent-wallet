@@ -1,62 +1,38 @@
 //! The operation record an optional business id names.
 //!
-//! A retained value call has one authenticated operation record per retained
-//! business id, kept in the window file beside the authorizations it links.
-//! The record carries the call's identity, its intent slot, its state, its
-//! attempts, their exposure and recovery evidence, its result and its
-//! clocks. No separate file or lock exists: every step takes the window lock
-//! once and commits one generation. Standard-testnet calls without a business
-//! id run through the same engine in process-local [`EphemeralOperations`].
+//! A retained value call has one authenticated operation record per business id,
+//! kept in the window file beside the authorizations it links. A standard-testnet
+//! call without a business id uses process-local [`EphemeralOperations`].
 //!
 //! # Identity and replay
 //!
-//! A business id holds 1 to 64 non-whitespace printable ASCII bytes (0x21 to
-//! 0x7E) and is unique within the profile's retained set of records and
-//! tombstones. Opening an id compares only the intent slot's kind and its
-//! `intent_digest`; the store never computes a digest. A business id becomes
-//! reusable once its tombstone is removed. Standard-testnet calls without an
-//! id open a fresh [`OperationId`].
-//!
-//! # States and edges
-//!
-//! [`OperationState`] has twelve states. One edge check holds the whole
-//! table; every other edge refuses with `internal.unexpected_state`. The
-//! terminal states are `Succeeded`, `Failed`, `NotSent`, `PayloadReleased`,
-//! `Expired` and `Cancelled`; `NotIncluded` stays resumable.
-//!
-//! # Release rows and floors
-//!
-//! Each linked authorization carries a release row once its native
-//! reservation is released. A record, or an authorization it links, is
-//! compacted or pruned only after every linked authorization has a release
-//! row and no unresolved mainnet classic pair remains. Removing an
-//! authorization whose release row has a ledger or close-time bound raises
-//! the window's admissible floors in the same commit; an `Always` bound
-//! raises nothing. Floors never decrease; a window reset keeps both, raised
-//! by the release bounds of any removed records.
+//! A [`BusinessId`] is unique within the profile's retained records and
+//! tombstones, and becomes reusable once its tombstone is removed. Opening a
+//! known id compares the operation kind of a record, the intent slot's kind and
+//! [`IntentSlot::intent_digest`]. A tombstone keeps the last two.
 //!
 //! # Retention
 //!
-//! A terminal record keeps its full form for seven days, and at most 256
-//! such records stay; the oldest eligible records compact first into
-//! tombstones. A tombstone stays 30 days, and at most 1,024 stay; the oldest
-//! goes first. A protected record exceeds the terminal cap and never refuses
-//! an `open`.
+//! A terminal record that still owes something is not compacted, so it can outlive
+//! [`TERMINAL_RETENTION_MS`] and exceed `TERMINAL_RECORDS_MAX`. That count refuses no
+//! new record, but the size of the file can. A tombstone may be pruned
+//! `TOMBSTONE_RETENTION_MS` after the close, or sooner above `TOMBSTONES_MAX`.
 //!
 //! # Audit
 //!
-//! Every creation, transition and exposure appends an `operation_transition`
-//! row, and every commit that adds evidence rows or records a sequence release
-//! (including a later matched release upgrading an unmatched one) appends one
-//! `operation_evidence` row. The row is appended before the window write; an
-//! append failure commits nothing. Each try draws a fresh commit identifier
-//! from the operating system's random source.
+//! Creations, transitions and exposures append an `operation_transition` row. A
+//! commit that adds evidence rows or stores a sequence release appends one
+//! `operation_evidence` row. Rows are appended before the window write, and an
+//! append failure commits nothing. A window write that fails afterwards leaves
+//! its row in the log, so a row alone proves no commit. Each try draws a fresh
+//! commit identifier, so a retry never repeats the identifier of such a row.
 
 use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::schema::{EvidenceKind, OperationEvidenceRow};
 use stellar_agent_core::audit_log::{AuditEntry, PolicyDecision};
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 use stellar_agent_core::policy::pin::{self, PinScope};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::profile::caip2::Caip2;
@@ -71,14 +47,14 @@ use super::ledger::{
     MintedRecord, WireAuthorization,
 };
 use super::notices::{CommittedBatch, CommittedTransition};
-use super::recovery::{CheckedRecoveryDecision, DecidedTransition};
+use super::recovery::{CheckedRecoveryDecision, DecidedTransition, RecoverySurface};
 use super::recovery_run::{RawRecoveryRun, RecoveryRunSnapshot};
 use super::store::{
     ChainScope, ChainTransition, PersistedWindowStore, WireFile, generation_entry_ref, now_ms,
     prune_stale,
 };
-use crate::mainnet::MainnetPrecondition;
-use crate::mainnet::types::{AuthorizationId, hex32};
+use crate::checked::CheckedPrecondition;
+use crate::checked::types::{AuthorizationId, hex32};
 
 mod ephemeral;
 mod projection;
@@ -91,15 +67,11 @@ pub use projection::{
 pub use provenance::OperationProvenance;
 pub(super) use provenance::{check_records_profile, check_scope, has_explicit_provenance};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Limits
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The longest business id, in bytes. A longer id refuses with
 /// `validation.business_id_invalid`.
 const BUSINESS_ID_MAX: usize = 64;
 
-/// The most operations one profile keeps in `Prepared` or `AwaitingApproval`.
+/// The most waiting operations that can still start an attempt.
 /// A further new record refuses with `operation.capacity`, detail
 /// `waiting_operations`.
 const MAX_WAITING_OPERATIONS: usize = 16;
@@ -109,26 +81,28 @@ const MAX_WAITING_OPERATIONS: usize = 16;
 /// `envelope_size`.
 pub(super) const ENVELOPE_XDR_MAX: usize = 8_192;
 
-/// The largest serialized intent slot of a new record, in bytes, with its
-/// digest and wrappers. A larger slot refuses with `operation.capacity`,
-/// detail `intent_size`.
+/// The largest serialized intent slot in bytes, with its digest and wrappers. A
+/// new record with a larger slot refuses with `operation.capacity`, detail
+/// `intent_size`.
 const INTENT_SLOT_MAX: usize = 1_377;
 
-/// M: the serialized operation allowance, including eight bounded run objects.
-/// A larger new record refuses with `operation.capacity`, detail `record_size`.
+/// The serialized size in bytes one new record may take, including eight
+/// bounded run objects. A larger one refuses with `operation.capacity`, detail
+/// `record_size`.
 const RECORD_MAX: usize = 192_685;
 
-/// T: the committed image size at which a new record refuses with
-/// `operation.capacity`, detail `file_size`. It is 4 MiB less the headroom
-/// of sixteen records of size M, rounded up to 64 KiB.
+/// The serialized image size at which a new record refuses with
+/// `operation.capacity`, detail `file_size`. It is 4 MiB less the headroom of
+/// sixteen records of [`RECORD_MAX`], rounded up to 64 KiB. Later steps of an
+/// existing record do not check it, so a full file cannot strand a payment.
 pub(super) const FILE_THRESHOLD: usize = 1_048_576;
 
 /// The most attempts one operation makes. A further `begin_attempt` refuses
 /// with `operation.attempt_limit`.
 const MAX_ATTEMPTS: usize = 8;
 
-/// The most evidence rows one attempt keeps. A further row evicts the row
-/// with the lowest observed ledger.
+/// The most evidence rows one attempt keeps. A further row evicts the row with
+/// the lowest observed ledger, the lowest sequence number first.
 pub(super) const MAX_EVIDENCE_ROWS: usize = 8;
 
 /// The most exposed classic attempts one untargeted recovery pass selects.
@@ -137,8 +111,7 @@ pub(super) const MAX_EVIDENCE_ROWS: usize = 8;
 /// whole budget, leaving later attempts unevaluated in that pass.
 const MAX_RECOVERY_SELECTION: usize = 4;
 
-/// The most history entries one record keeps: the initial transition and
-/// the latest 31.
+/// The most history entries one record keeps: the first and the latest 31.
 const HISTORY_MAX: usize = 32;
 
 /// The most transition and exposure commit identifiers one record keeps. The
@@ -204,10 +177,6 @@ const RETIRED_REASON: &str = "retired for a remint";
 /// The `invalidation` text of an unused authorization released by its
 /// operation's end.
 const RELEASED_REASON: &str = "released by its operation's end";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Identifiers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn random_16() -> [u8; 16] {
     let mut bytes = [0u8; 16];
@@ -348,11 +317,8 @@ pub struct OperationLink {
     pub attempt_index: u32,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Record vocabulary
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Where an operation is in its life.
+/// Where an operation is in its life. `edge_allowed` holds the edges between
+/// the states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationState {
@@ -416,16 +382,20 @@ impl OperationState {
         )
     }
 
-    /// Whether the operation waits for its first authority.
     #[must_use]
-    fn is_waiting(self) -> bool {
+    pub(crate) fn is_waiting(self) -> bool {
         matches!(self, Self::Prepared | Self::AwaitingApproval)
     }
 
-    /// Whether a call under the operation's business id continues it: a
-    /// waiting operation, and one whose authority stands with no attempt
-    /// in progress. Every other state answers a retry with its stored
-    /// state.
+    /// An open attempt can still send or settle after its approval ends.
+    pub(super) fn has_open_attempt(self) -> bool {
+        matches!(self, Self::Sending | Self::SentOutcomeUnknown)
+    }
+
+    /// Whether a call under the operation's business id continues it: a waiting
+    /// operation, one whose authority stands with no attempt in progress, and one
+    /// whose last attempt was not included. A retry in any other state gets the
+    /// stored state back.
     #[must_use]
     pub fn resumes(self) -> bool {
         matches!(
@@ -451,8 +421,8 @@ impl OperationState {
     ];
 }
 
-/// Whether the state table admits the edge from `from` to `to`; `None` is
-/// the record's creation.
+/// Whether the state table admits the edge from `from` to `to`; `None` is the
+/// record's creation. Every state change of a record passes this check.
 #[must_use]
 fn edge_allowed(from: Option<OperationState>, to: OperationState) -> bool {
     use OperationState as S;
@@ -538,8 +508,7 @@ impl OperationKind {
     }
 }
 
-/// The entry point that opened an operation: six MCP tools and four CLI
-/// verbs.
+/// The entry point that opened an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationTool {
@@ -566,7 +535,6 @@ pub enum OperationTool {
 }
 
 impl OperationTool {
-    /// The tool's wire name.
     #[must_use]
     fn wire_name(self) -> &'static str {
         match self {
@@ -598,10 +566,14 @@ pub struct X402Intent {
     pub pay_to: String,
     /// The amount as the payment requirements' decimal string.
     pub amount: String,
+    /// The home domain an authenticated payment signs in to. A record of
+    /// that tool without it predates wire version 23.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_domain: Option<String>,
 }
 
-/// What a business id is bound to. The store compares the slot's kind and
-/// its `intent_digest` and never computes a digest.
+/// What a business id is bound to, together with the operation kind of its
+/// record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntentSlot {
@@ -636,10 +608,23 @@ pub enum IntentSlot {
 }
 
 impl IntentSlot {
-    /// The digest a business id is compared by.
+    /// The digest a business id is compared by. An authenticated x402 payment
+    /// binds its home domain here, while its slot keeps the payment's own
+    /// digest for the accounting.
     #[must_use]
     pub fn intent_digest(&self) -> [u8; 32] {
         match self {
+            Self::X402 {
+                intent_digest,
+                intent:
+                    X402Intent {
+                        home_domain: Some(domain),
+                        ..
+                    },
+            } => stellar_agent_core::approval::subject::approval_subject_x402_authenticated(
+                intent_digest,
+                domain,
+            ),
             Self::Envelope { intent_digest, .. }
             | Self::Canonical { intent_digest, .. }
             | Self::X402 { intent_digest, .. } => *intent_digest,
@@ -705,7 +690,6 @@ enum OperationAuthority {
     },
 }
 
-/// One hold of the authorization an attempt runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HoldRef {
@@ -713,8 +697,8 @@ struct HoldRef {
     ordinal: u32,
 }
 
-/// A free text kept within a serialized bound, or the SHA-256 hex of a text
-/// above it with `truncated: true`.
+/// A free text kept within a serialized bound. A longer text keeps only its
+/// SHA-256 hex, with `truncated: true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BoundedText {
@@ -731,8 +715,8 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// The length of `text` as `serde_json` serializes it, escapes included and
-/// quotes excluded.
+/// The length of `text` as `serde_json` writes it: escapes included, quotes
+/// excluded.
 fn serialized_text_len(text: &str) -> usize {
     serde_json::to_string(text).map_or(usize::MAX, |quoted| quoted.len().saturating_sub(2))
 }
@@ -741,16 +725,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     stellar_agent_core::hex::encode(&Sha256::digest(bytes))
 }
 
-pub(super) fn is_lower_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 impl BoundedText {
-    /// `raw` when its serialized form fits `max` bytes, otherwise its
-    /// SHA-256 hex marked truncated.
     fn bound(raw: &str, max: usize) -> Self {
         if serialized_text_len(raw) <= max {
             Self {
@@ -765,13 +740,11 @@ impl BoundedText {
         }
     }
 
-    /// The kept text: the original, or the SHA-256 hex of an overlong text.
     #[must_use]
     fn text(&self) -> &str {
         &self.text
     }
 
-    /// Whether the text is the digest of an overlong original.
     #[must_use]
     fn truncated(&self) -> bool {
         self.truncated
@@ -779,14 +752,13 @@ impl BoundedText {
 
     fn fits(&self, max: usize) -> bool {
         if self.truncated {
-            is_lower_hex(&self.text, 64)
+            is_lower_hex(&self.text, SHA256_HEX_LEN)
         } else {
             serialized_text_len(&self.text) <= max
         }
     }
 }
 
-/// One state change of a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryEntry {
@@ -848,9 +820,9 @@ impl ExposureIdentity {
 
 /// A committed exposure.
 ///
-/// `source` and `submission_ledger` are the receipt projection facts a
-/// consumption commit records beside the exposure. An exposure without them
-/// omits both fields, so its bytes stay as they are.
+/// `source` and `submission_ledger` are receipt facts only a consumption commit
+/// records. An exposure without them omits both fields, so it serializes to the
+/// bytes it had before those fields existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireExposure {
@@ -863,10 +835,11 @@ pub(super) struct WireExposure {
     submission_ledger: Option<u32>,
 }
 
-/// The length of a G-strkey account identity.
+/// The length of a `G...` account address.
 const ACCOUNT_ID_LEN: usize = 56;
 
-/// Whether `source` consists of 56 ASCII uppercase letters or digits.
+/// Whether `source` has the length and alphabet of an account address. The
+/// prefix and the checksum are not checked.
 pub(super) fn account_id_shaped(source: &str) -> bool {
     source.len() == ACCOUNT_ID_LEN
         && source
@@ -875,7 +848,10 @@ pub(super) fn account_id_shaped(source: &str) -> bool {
 }
 
 /// The stored commit that proved an attempt's sequence released; a later
-/// matched release upgrades an unmatched one.
+/// matched release replaces an unmatched one.
+///
+/// It frees the source sequence only. It confirms no outcome, releases no
+/// budget and admits no successor attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SequenceReleased {
@@ -896,13 +872,9 @@ impl SequenceReleased {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointCoverage {
-    /// The first ledger the endpoint covered.
     pub(super) first_ledger: u32,
-    /// The last ledger the endpoint covered.
     pub(super) last_ledger: u32,
-    /// The endpoint's latest ledger.
     pub(super) latest_ledger: u32,
-    /// The endpoint's oldest retained ledger.
     pub(super) oldest_ledger: u32,
 }
 
@@ -910,7 +882,8 @@ pub struct EndpointCoverage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NotIncludedProof {
-    /// The account sequence passed the attempt's sequence without it.
+    /// Both endpoints report the account sequence below the attempt's, in ledgers at or
+    /// past the committed sequence release.
     AccountSequence {
         /// The primary endpoint's coverage.
         primary: EndpointCoverage,
@@ -929,15 +902,12 @@ pub enum NotIncludedProof {
 /// The outcome both endpoints agreed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgreedOutcome {
-    /// The endpoint status text.
     pub(super) status: String,
-    /// The ledger that included the transaction.
     pub(super) ledger: u32,
     /// The inclusion's close time in Unix seconds.
     pub(super) created_at: u64,
-    /// The result XDR in base64.
+    /// Base64.
     pub(super) result_xdr: String,
-    /// The digest of the included envelope XDR.
     pub(super) envelope_xdr_sha256: [u8; 32],
 }
 
@@ -964,7 +934,6 @@ impl WireAgreedOutcome {
     }
 }
 
-/// The endpoint an evidence row came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum EvidenceEndpoint {
@@ -1123,7 +1092,6 @@ impl WireEvidenceAnswer {
     }
 }
 
-/// One retained evidence row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireEvidenceRow {
@@ -1137,7 +1105,7 @@ pub(super) struct WireEvidenceRow {
 }
 
 impl WireEvidenceRow {
-    /// The duplicate key is the endpoint, answer kind and observed ledger.
+    /// A row with the same endpoint, answer kind and observed ledger is a duplicate.
     fn key(&self) -> (EvidenceEndpoint, u8, u32) {
         (self.endpoint, self.answer.kind(), self.observed_ledger)
     }
@@ -1177,7 +1145,7 @@ pub struct RecoveryUpdate {
     pub(crate) primary_upper: Option<u32>,
     /// The witness endpoint's upper bound.
     pub(crate) witness_upper: Option<u32>,
-    /// The count of endpoint disagreements; it saturates at 255.
+    /// The count of endpoint disagreements since the last decision.
     pub(crate) disagreements: u8,
     /// When the last pass ran, in Unix milliseconds.
     pub(crate) last_pass_at_ms: Option<u64>,
@@ -1236,7 +1204,7 @@ impl WireRecovery {
         }
     }
 
-    /// Applies `update`. `history_incomplete` only ever becomes set.
+    /// Applies `update`. A recorded history loss stays, whatever `update` says.
     fn apply(&mut self, update: &RecoveryUpdate) -> Result<(), WindowStoreError> {
         if let Some(name) = &update.last_outcome
             && !outcome_class_ok(name)
@@ -1266,9 +1234,7 @@ impl WireRecovery {
     }
 }
 
-/// The committed identity of an attempt's recovery decision: its commit,
-/// its evidence digest, both deciding ledgers, a failure's charged fee and
-/// the projection marker a successor needs.
+/// The committed identity of an attempt's recovery decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireDecision {
@@ -1281,7 +1247,8 @@ pub(super) struct WireDecision {
     pub(super) fee_charged: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) projected: bool,
-    /// A failure's stable code, derived from its complete result XDR.
+    /// A failure's stable code, derived from its complete result XDR before the
+    /// stored copy is bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure_code: Option<String>,
 }
@@ -1292,7 +1259,8 @@ fn code_fits(code: &str) -> bool {
 }
 
 /// The stable code of a failed transaction's complete base64 result XDR, or
-/// `None` when the result does not decode or its code exceeds its bound.
+/// `None` when the result does not decode or its code exceeds its bound. Only
+/// the code is read, so the mapping gets no envelope to name an account or asset.
 fn failure_code_of(result_xdr: &str) -> Option<String> {
     use stellar_xdr::{ReadXdr as _, TransactionResult};
     let result = TransactionResult::from_xdr_base64(
@@ -1300,11 +1268,10 @@ fn failure_code_of(result_xdr: &str) -> Option<String> {
         stellar_agent_xdr_limits::untrusted_decode_limits(result_xdr.len()),
     )
     .ok()?;
-    let code = crate::submit::map_failed_result(Some(&result)).code();
+    let code = crate::submit::map_failed_result(Some(&result), None).code();
     code_fits(code).then(|| code.to_owned())
 }
 
-/// One attempt of an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAttempt {
@@ -1357,18 +1324,25 @@ pub struct OperationResult {
     /// The refusal or failure code, at most 64 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    /// Whether a signed x402 payload was released.
+    /// Whether a signed x402 payload was or may have been released.
     #[serde(default, skip_serializing_if = "is_false")]
     pub payload_released: bool,
 }
 
 impl OperationResult {
+    /// An exposed x402 signature can reach the service before release is recorded.
+    pub(super) fn record_exposure(&mut self, identity: &ExposureIdentity) {
+        match identity {
+            ExposureIdentity::Classic { tx_hash, .. } => self.tx_hash = Some(*tx_hash),
+            ExposureIdentity::X402 { .. } => self.payload_released = true,
+        }
+    }
+
     fn well_formed(&self) -> bool {
         self.error_code.as_deref().is_none_or(code_fits)
     }
 }
 
-/// One operation record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireOperation {
@@ -1418,6 +1392,11 @@ pub(super) struct WireOperation {
 }
 
 impl WireOperation {
+    fn approval_revoked(&self, wire: &WireFile) -> bool {
+        self.approval_record_id
+            .is_some_and(|id| super::approvals::is_revoked(wire, |record| record.id == id))
+    }
+
     /// Records `commit` as a transition or exposure commit. A commit that
     /// already ends the list is not repeated.
     ///
@@ -1439,8 +1418,8 @@ impl WireOperation {
         Ok(())
     }
 
-    /// Moves the record to `to` at `at_ms` under `commit`, keeping the initial
-    /// history entry and the latest 31.
+    /// Moves the record to `to` under `commit`. A full history drops its second
+    /// entry, so the creation entry stays.
     fn step(
         &mut self,
         to: OperationState,
@@ -1467,7 +1446,7 @@ impl WireOperation {
         Ok(())
     }
 
-    fn current_attempt(&self) -> Option<&WireAttempt> {
+    pub(super) fn current_attempt(&self) -> Option<&WireAttempt> {
         self.attempts.last()
     }
 
@@ -1487,13 +1466,30 @@ impl WireOperation {
         })
     }
 
-    fn tombstone(&self) -> WireTombstone {
+    pub(super) fn tombstone(&self) -> WireTombstone {
+        let mut result = self.result.clone();
+        if let Some(attempt) = self.current_attempt() {
+            if self.state == OperationState::NotSent {
+                // Older writers kept the previous attempt's non-inclusion hash
+                // when a retry expired before exposure.
+                if let Some(stored) = &mut result {
+                    stored.tx_hash = None;
+                    if *stored == OperationResult::default() {
+                        result = None;
+                    }
+                }
+            } else if let Some(exposure) = &attempt.exposure {
+                result
+                    .get_or_insert_default()
+                    .record_exposure(&exposure.identity);
+            }
+        }
         WireTombstone {
             id: self.id,
             business_id: self.business_id.clone(),
             provenance: self.provenance,
             state: self.state,
-            result: self.result.clone(),
+            result,
             intent_digest: self.intent.intent_digest(),
             slot_kind: self.intent.kind(),
             closed_at_ms: self.closed_at_ms.unwrap_or(self.updated_at_ms),
@@ -1519,7 +1515,6 @@ pub(super) struct WireTombstone {
     pub(super) closed_at_ms: u64,
 }
 
-/// The operation records and tombstones of one window file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OperationsSection {
@@ -1545,7 +1540,8 @@ pub(super) fn section_absent(section: &Option<OperationsSection>) -> bool {
     section.as_ref().is_none_or(OperationsSection::is_empty)
 }
 
-/// The window's last stored chain observation.
+/// The window's last stored chain observation, against which bounded release
+/// rows take effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowObservation {
@@ -1557,29 +1553,26 @@ pub struct WindowObservation {
     pub observed_at_ms: u64,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Authorization dispositions and release rows
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// How a linked authorization ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Disposition {
-    /// Consumed once.
+    /// Consumed.
     Used,
-    /// Ended without a signature leaving.
+    /// Ended without ever being claimed.
     Unused,
 }
 
-/// Why a native reservation was released.
+/// Why a native reservation was released. `Unknown` means the outcome was never
+/// proved: an operator cleared it, or the signed validity ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ReleaseClass {
     /// Nothing was spent.
     ProvedUnspent,
-    /// The spend settled.
+    /// Both endpoints agreed that the transaction succeeded or failed.
     Settled,
-    /// An operator cleared an unknown outcome.
+    /// The reservation ended without a proved outcome.
     Unknown,
     /// Retired unused for a remint.
     RetiredUnused,
@@ -1597,8 +1590,7 @@ pub(super) enum ReleaseBound {
     Always,
 }
 
-/// The release row of one native reservation; the reservation's identity is
-/// its authorization's.
+/// The release row of one native reservation, held by its authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReleaseRow {
@@ -1621,7 +1613,8 @@ impl ReleaseRow {
     }
 }
 
-/// The window's admissible floors: observations below either refuse.
+/// The window's admissible floors. An observation below either refuses, because
+/// a removed release row may not have applied at it. A window reset keeps them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct AdmissibleFloors {
     /// The lowest admissible observed ledger.
@@ -1630,11 +1623,12 @@ pub(super) struct AdmissibleFloors {
     pub(super) close_time_ms: Option<u64>,
 }
 
-/// Removes every authorization `remove` selects. Each removed release row
-/// with a ledger or close-time bound raises the matching admissible floor to
-/// at least that bound; an `Always` bound raises nothing. Floors never
-/// decrease here. Removing an [`unreleased_native`] row clears the native
-/// coverage marker.
+/// Removes every authorization `remove` selects.
+///
+/// A removed release row with a ledger or close-time bound raises the matching
+/// admissible floor to at least that bound, because the row that said when the
+/// reservation ended is gone. Removing an [`unreleased_native`] row clears the
+/// native coverage marker, since its obligation is no longer on file.
 pub(super) fn remove_authorizations(
     wire: &mut WireFile,
     remove: impl Fn(&WireAuthorization) -> bool,
@@ -1671,13 +1665,11 @@ pub(super) fn unreleased_link(auth: &WireAuthorization) -> bool {
     auth.operation.is_some() && auth.native_release.is_none()
 }
 
-/// Whether `auth` belongs to a value-holding or fee-holding domain and has
-/// no release row. Only its release row can show that its native obligation
-/// ended, so retention keeps it whatever its link, age or clock. A reset
-/// keeps it too, except an unused one that no operation links and that was
-/// never claimed.
+/// Whether `auth` belongs to a value-holding or fee-holding domain and has no
+/// release row. Only its release row can show that its native obligation ended,
+/// so retention keeps it whatever its link, age or clock.
 pub(super) fn unreleased_native(auth: &WireAuthorization) -> bool {
-    auth.native_release.is_none() && auth.domain.hold_owner() != crate::mainnet::HoldOwner::NoHolds
+    auth.native_release.is_none() && auth.domain.hold_owner() != crate::checked::HoldOwner::NoHolds
 }
 
 /// Whether `row` releases its reservation at `observation`. `Always`
@@ -1714,7 +1706,7 @@ pub(super) fn native_reserved(
 
 /// Releases an unused authorization: it becomes invalidated with disposition
 /// `unused`, its holds go, and it gets an `Always` row of `class`.
-fn release_unused(
+pub(super) fn release_unused(
     wire: &mut WireFile,
     id: AuthorizationId,
     class: ReleaseClass,
@@ -1732,7 +1724,7 @@ fn release_unused(
     wire.holds.retain(|hold| hold.authorization_id != id);
 }
 
-/// Whether a committed exposure of any record names authorization `id`.
+/// Whether [`exposed_authorizations`] holds `id`.
 fn exposed(wire: &WireFile, id: AuthorizationId) -> bool {
     records(wire).iter().any(|record| {
         record
@@ -1745,7 +1737,8 @@ fn exposed(wire: &WireFile, id: AuthorizationId) -> bool {
     })
 }
 
-/// Every authorization a committed exposure names.
+/// Every authorization a committed exposure or a signed detached recovery
+/// subject names.
 pub(super) fn exposed_authorizations(wire: &WireFile) -> Vec<AuthorizationId> {
     records(wire)
         .iter()
@@ -1822,11 +1815,9 @@ pub(super) fn live_operations(wire: &WireFile) -> Vec<OperationId> {
         .collect()
 }
 
-/// Releases every authorization linked to operation `id` that has no
-/// release row, was never claimed, was not used and that no committed
-/// exposure names. An open one is invalidated and its holds go; each gets
-/// disposition `unused` and an `Always` row of class `proved_unspent` under
-/// `commit`. Returns how many were released.
+/// Releases every authorization linked to operation `id` that has no release
+/// row, was never claimed or used, and that no committed exposure names. Returns
+/// how many were released.
 fn release_linked_unused(
     wire: &mut WireFile,
     id: OperationId,
@@ -1868,15 +1859,10 @@ fn release_linked_unused(
     unused.len()
 }
 
-/// Writes an unsent attempt's missing `proved_unspent` row. This requires no
-/// committed exposure or proof that no send starts.
-fn release_unsent_attempt(
-    wire: &mut WireFile,
-    auth_id: AuthorizationId,
-    commit: CommitId,
-    send_never_started: bool,
-) {
-    if exposed(wire, auth_id) && !send_never_started {
+/// Releases an unsent attempt's authorization as `proved_unspent`, unless a
+/// committed exposure names it: an exposed signature may still be applied.
+fn release_unsent_attempt(wire: &mut WireFile, auth_id: AuthorizationId, commit: CommitId) {
+    if exposed(wire, auth_id) {
         return;
     }
     if let Some(auth) = wire
@@ -1889,14 +1875,16 @@ fn release_unsent_attempt(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Section access, adoption and expiry
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) fn records(wire: &WireFile) -> &[WireOperation] {
     wire.operations
         .as_ref()
         .map_or(&[], |section| section.records.as_slice())
+}
+
+pub(super) fn has_x402_home_domain(wire: &WireFile) -> bool {
+    records(wire).iter().any(|record| {
+        matches!(&record.intent, IntentSlot::X402 { intent, .. } if intent.home_domain.is_some())
+    })
 }
 
 pub(super) fn tombstones(wire: &WireFile) -> &[WireTombstone] {
@@ -1924,9 +1912,9 @@ fn record_index(wire: &WireFile, id: OperationId) -> Result<usize, WindowStoreEr
         .ok_or_else(|| unexpected("the window holds no operation with this identity"))
 }
 
-/// Whether version-11 content is present: an operation section, a floor, a
-/// stored observation, or an authorization's link, disposition or release
-/// row.
+/// Whether the image holds content that needs
+/// `WIRE_VERSION_OPERATIONS`: an operation section, a floor, a stored
+/// observation, or an authorization's link, disposition or release row.
 pub(super) fn has_content(wire: &WireFile) -> bool {
     !section_absent(&wire.operations)
         || wire.admissible_floor_ledger.is_some()
@@ -1949,7 +1937,7 @@ fn authority_of(
         },
         MintAuthority::Approval { nonce, .. } => {
             if nonce.len() > APPROVAL_NONCE_MAX {
-                return Err(invalid("an approval nonce exceeds its allowance"));
+                return Err(invalid("an approval ID exceeds its allowance"));
             }
             OperationAuthority::Approval {
                 approval_record_id: record.approval_record_id,
@@ -1959,10 +1947,9 @@ fn authority_of(
     })
 }
 
-/// On the operation route the handle `operation` names the approval
-/// identity, so a raw mint that carries an approval operation or a link to
-/// another operation refuses before any read. A link to the handle's own
-/// operation passes.
+/// Refuses a mint that names an approval operation or links another operation.
+/// On the operation route the handle `operation` supplies the approval identity,
+/// so a second identity on the mint could spend another operation's approval.
 fn handle_identity_only(
     mint: &MintRequest,
     operation: OperationId,
@@ -1979,9 +1966,9 @@ fn handle_identity_only(
     Ok(())
 }
 
-/// Takes `auth`'s authority onto `record`: the authority on first adoption,
-/// and an execution expiry no later than the authority's end, the envelope's
-/// end, the durable consent bound and any earlier execution expiry.
+/// Takes `auth`'s authority onto `record`, on first adoption only, and bounds
+/// the execution expiry by the authority's end, the envelope's end and the
+/// durable consent bound `cap`. An earlier execution expiry stays.
 fn take_authority(
     record: &mut WireOperation,
     auth: &WireAuthorization,
@@ -2035,9 +2022,10 @@ fn waiting_record<'w>(
         .find(|record| record.id == link.operation_id && record.state.is_waiting())
 }
 
-/// Adopts the waiting operation `auth` links into `Authorized`, when `auth`
-/// is still open. The sweep calls this before it marks `auth` expired.
-/// Returns whether a record was adopted.
+/// Adopts the waiting operation `auth` links into `Authorized`, when `auth` is
+/// still open. The sweep calls this before it marks `auth` expired, so the
+/// record keeps the authority it was granted. Returns whether a record was
+/// adopted.
 pub(super) fn adopt_on_expiry(
     section: &mut Option<OperationsSection>,
     auth: &WireAuthorization,
@@ -2082,7 +2070,10 @@ pub(super) fn links_canonical(wire: &WireFile, operation: Option<OperationId>) -
     })
 }
 
-/// Checks canonical lineage on the same locked image as the mint.
+/// Checks a mint's canonical lineage: its intent digest is the linked record's
+/// stored digest, and its predecessor is the authorization of that record's
+/// latest attempt. A mint without a digest may name neither a canonical
+/// operation nor a predecessor.
 pub(super) fn check_mint_lineage(
     wire: &WireFile,
     link: Option<OperationLink>,
@@ -2092,30 +2083,30 @@ pub(super) fn check_mint_lineage(
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     if digest.is_none() {
         if links_canonical(wire, link.map(|link| link.operation_id)) {
-            return Err(refuse(MainnetPrecondition::IntentMismatch));
+            return Err(refuse(CheckedPrecondition::IntentMismatch));
         }
         return if predecessor.is_none() {
             Ok(())
         } else {
-            Err(refuse(MainnetPrecondition::PredecessorMismatch))
+            Err(refuse(CheckedPrecondition::PredecessorMismatch))
         };
     }
     let record = link
         .and_then(|link| records(wire).iter().find(|r| r.id == link.operation_id))
-        .ok_or_else(|| refuse(MainnetPrecondition::IntentMismatch))?;
+        .ok_or_else(|| refuse(CheckedPrecondition::IntentMismatch))?;
     match &record.intent {
         IntentSlot::Canonical { intent_digest, .. } if Some(*intent_digest) == digest => {}
         IntentSlot::Canonical { .. } => {
-            return Err(refuse(MainnetPrecondition::IntentDivergence));
+            return Err(refuse(CheckedPrecondition::IntentDivergence));
         }
-        _ => return Err(refuse(MainnetPrecondition::IntentMismatch)),
+        _ => return Err(refuse(CheckedPrecondition::IntentMismatch)),
     }
     if predecessor
         != record
             .current_attempt()
             .map(|attempt| attempt.authorization_id)
     {
-        return Err(refuse(MainnetPrecondition::PredecessorMismatch));
+        return Err(refuse(CheckedPrecondition::PredecessorMismatch));
     }
     Ok(())
 }
@@ -2125,6 +2116,10 @@ pub(super) fn check_mint_lineage(
 struct AuditBatch<'a> {
     request_id: &'a str,
     chain_id: &'static str,
+    /// The surface a checked recovery subject's row names. Only the steps
+    /// that write a recovery run and the test helper `commit_decision` read
+    /// it, and they set it first.
+    surface: RecoverySurface,
     commit: CommitId,
     entries: Vec<AuditEntry>,
     committed: CommittedBatch,
@@ -2198,9 +2193,9 @@ fn adopt_live(
     Ok(changed)
 }
 
-/// Applies the expiry edges at `now_ms` and releases the unused
-/// authorizations of ended operations. Returns how many records expired or
-/// had an authorization released.
+/// Applies the expiry edges at `now_ms` and [`sending_crash_edge`], and releases
+/// the unused authorizations of ended operations. Returns how many records ended
+/// or had an authorization released.
 fn expire_records(
     wire: &mut WireFile,
     now_ms: u64,
@@ -2264,18 +2259,16 @@ fn expire_records(
         if from == S::Sending
             && let Some(auth_id) = attempt_auth
         {
-            release_unsent_attempt(wire, auth_id, audit.commit, false);
+            release_unsent_attempt(wire, auth_id, audit.commit);
         }
         ended += 1;
     }
     Ok(ended)
 }
 
-/// The release row an operator clear of `record` writes, and the
-/// authorization of the last exposed attempt it belongs to. `Untimed` needs
-/// an exposure without `max_time` and writes `Always`; `Timed` needs one with
-/// `max_time` and writes `CloseTime` at `max_time` in milliseconds. An x402
-/// exposure has no clear: recovery bounds it by its ledger.
+/// The release row an operator clear of `record` writes, and the authorization
+/// of the last exposed attempt it belongs to. An x402 exposure has no clear,
+/// because its signatures expire at a known ledger.
 fn clear_release(
     wire: &WireFile,
     record: &WireOperation,
@@ -2326,8 +2319,9 @@ fn clear_release(
 }
 
 /// The crash edge of a `Sending` record: `NotSent` when its attempt has no
-/// committed exposure and its authorization has left `Open` without ever
-/// being claimed. A claimed authorization keeps the record `Sending`.
+/// committed exposure and its authorization left `Open` without ever being
+/// claimed. A claimed authorization keeps the record `Sending`, because its
+/// signature may exist.
 fn sending_crash_edge(wire: &WireFile, record: &WireOperation) -> Option<OperationState> {
     let attempt = record.current_attempt()?;
     if attempt.exposure.is_some() {
@@ -2344,14 +2338,9 @@ fn sending_crash_edge(wire: &WireFile, record: &WireOperation) -> Option<Operati
     ended_unused.then_some(OperationState::NotSent)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The section's registration points
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// A window-file section's registration points: its checks on both prepared
 /// sides, its survivors of a window reset, and its in-memory pruning.
 pub(super) trait WindowSection {
-    /// What a reset keeps of the section.
     type Survivors;
 
     /// Checks the section's invariants on one snapshot.
@@ -2365,7 +2354,6 @@ pub(super) trait WindowSection {
     fn prune(wire: &mut WireFile, now_ms: u64);
 }
 
-/// The operations section's registration.
 pub(super) struct Operations;
 
 impl WindowSection for Operations {
@@ -2375,11 +2363,10 @@ impl WindowSection for Operations {
         validate_section(wire, RetentionMode::Durable)
     }
 
-    /// Refuses while any record is not terminal once the sweep and the
-    /// expiry edges apply at `now_ms`; those apply to a copy only, so the
-    /// reset changes no record. Keeps the stored records and tombstones. A
-    /// record the expiry edges end stays as stored until an operation step
-    /// commits that expiry with its audit row.
+    /// Refuses while any record would stay open after the sweep and the expiry
+    /// edges at `now_ms`. Both run on a copy, and the stored records and tombstones
+    /// are kept as they are. A record that expires only on the copy keeps its stored
+    /// state until an operation step commits that expiry with its audit row.
     fn on_reset(wire: Option<&WireFile>, now_ms: u64) -> Result<Self::Survivors, WindowStoreError> {
         let Some(wire) = wire else {
             return Ok(None);
@@ -2388,6 +2375,7 @@ impl WindowSection for Operations {
         let mut audit = AuditBatch {
             request_id: "",
             chain_id: "",
+            surface: RecoverySurface::Dispatch,
             commit: CommitId::random(),
             entries: Vec::new(),
             committed: CommittedBatch::default(),
@@ -2571,7 +2559,7 @@ fn validate_record(record: &WireOperation) -> Result<(), WindowStoreError> {
     if let Some(OperationAuthority::Approval { approval_nonce, .. }) = &record.authority
         && approval_nonce.len() > APPROVAL_NONCE_MAX
     {
-        return bad("holds an approval nonce above its allowance");
+        return bad("holds an approval ID above its allowance");
     }
     if record.attempts.len() > MAX_ATTEMPTS {
         return bad("holds more attempts than it may make");
@@ -2637,11 +2625,12 @@ fn validate_record(record: &WireOperation) -> Result<(), WindowStoreError> {
 }
 
 /// Prunes tombstones, then compacts terminal records past retention or above
-/// the terminal cap. A record compacts only when every authorization it
-/// links has a release row and no unresolved mainnet classic pair remains;
-/// the linked authorizations ordinary pruning would
-/// drop are removed through [`remove_authorizations`]. A compacted record
-/// without a business id is removed and leaves no tombstone.
+/// the terminal cap, the oldest first.
+///
+/// A record compacts only when every authorization it links has a release row and
+/// no unresolved protected classic pair remains. The linked authorizations
+/// ordinary pruning would drop go through [`remove_authorizations`], which
+/// raises the floors.
 fn prune_section(wire: &mut WireFile, now_ms: u64) {
     let Some(section) = wire.operations.as_mut() else {
         return;
@@ -2672,7 +2661,7 @@ fn prune_section(wire: &mut WireFile, now_ms: u64) {
                 auth.operation
                     .is_some_and(|link| link.operation_id == record.id)
                     && (auth.native_release.is_none()
-                        || super::ledger::unresolved_classic(auth, &wire.pair_releases))
+                        || super::ledger::unresolved_classic(auth, wire))
             })
     };
     let mut compact: Vec<OperationId> = records(wire)
@@ -2719,8 +2708,8 @@ fn prune_section(wire: &mut WireFile, now_ms: u64) {
         let mut kept = Vec::with_capacity(section.records.len());
         for record in std::mem::take(&mut section.records) {
             if compact.contains(&record.id) {
-                // An ephemeral record has no business id to retain, so it
-                // leaves the memory image without a tombstone.
+                // Only an ephemeral record has no business id. Without a tombstone it
+                // leaves the memory image entirely.
                 if record.business_id.is_some() {
                     section.tombstones.push(record.tombstone());
                 }
@@ -2743,22 +2732,18 @@ fn prune_section(wire: &mut WireFile, now_ms: u64) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Facade inputs and results
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The limit a new record or an attempt's envelope exceeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapacityDetail {
-    /// The envelope exceeds 8,192 base64 bytes.
+    /// The envelope exceeds `ENVELOPE_XDR_MAX`.
     EnvelopeSize,
-    /// The committed image reached 1,048,576 bytes.
+    /// The window image reached `FILE_THRESHOLD`.
     FileSize,
-    /// The serialized intent slot exceeds 1,377 bytes.
+    /// The serialized intent slot exceeds `INTENT_SLOT_MAX`.
     IntentSize,
-    /// The serialized record exceeds 192,685 bytes.
+    /// The serialized record exceeds `RECORD_MAX`.
     RecordSize,
-    /// 16 operations already wait.
+    /// `MAX_WAITING_OPERATIONS` operations already wait.
     WaitingOperations,
 }
 
@@ -2771,7 +2756,7 @@ impl CapacityDetail {
             Self::FileSize => "file_size",
             Self::IntentSize => "intent_size",
             Self::RecordSize => "record_size",
-            Self::WaitingOperations => "waiting_operations",
+            Self::WaitingOperations => stellar_agent_core::error::WAITING_OPERATIONS,
         }
     }
 }
@@ -2811,14 +2796,15 @@ pub struct OpenRequest {
 pub enum OpenOutcome {
     /// The id was unknown; a `Prepared` record was committed.
     New(OperationHandle),
-    /// The id names a record or tombstone with the same intent in a state
-    /// that does no further work; nothing was done for it.
+    /// The id names a record or tombstone with the same intent whose state
+    /// a call does not continue; no attempt was opened for it.
     Replay(OperationView),
-    /// The id names a waiting record inside its window, or an `Authorized`
-    /// or `NotIncluded` record inside its execution window.
+    /// The id names a record a call can continue, as
+    /// [`OperationState::resumes`] defines.
     Resumable(OperationHandle),
-    /// The id names a record or tombstone with another intent digest or slot
-    /// kind; the caller refuses with `operation.business_id_conflict`.
+    /// The id names a record or tombstone with a different intent digest,
+    /// slot kind or recorded operation kind. The caller refuses with
+    /// `operation.business_id_conflict`.
     Conflict,
 }
 
@@ -2826,10 +2812,9 @@ pub enum OpenOutcome {
 /// names, before any comparison with a request's intent.
 #[derive(Debug)]
 pub enum LookupOutcome {
-    /// A record or tombstone in a state that does no further work.
+    /// A record or tombstone whose state a call does not continue.
     Replay(OperationView),
-    /// A waiting record inside its window, or an `Authorized` or
-    /// `NotIncluded` record inside its execution window.
+    /// A record a call can continue, as [`OperationState::resumes`] defines.
     Resumable(OperationHandle),
 }
 
@@ -2908,11 +2893,6 @@ pub struct TransitionEvidence {
     /// The acknowledged operator clear that `SentOutcomeUnknown` to
     /// `Cancelled` requires.
     pub clear: Option<ClearForm>,
-    /// The submitter proved that no send of the attempt's payload started.
-    /// A `Sending` to `NotSent` transition then writes the attempt's `Always`
-    /// row of class `proved_unspent` also after a committed exposure; every
-    /// other transition ignores it.
-    pub send_never_started: bool,
 }
 
 /// How an operator clear of an unknown outcome releases the native
@@ -2928,7 +2908,8 @@ pub enum ClearForm {
 }
 
 impl ClearForm {
-    /// Returns `Timed` for a positive `max_time` and `Untimed` for zero.
+    /// The clear form an exposure with this `max_time` needs; zero means the
+    /// transaction has no time bound.
     #[must_use]
     pub fn for_max_time(max_time: u64) -> Self {
         if max_time > 0 {
@@ -2952,8 +2933,7 @@ pub(crate) struct EvidenceRowInput {
     pub(super) digest: [u8; 32],
 }
 
-/// A proof that an attempt's sequence was released; a later matched proof
-/// upgrades an unmatched stored release.
+/// A proof that an attempt's sequence was released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SequenceReleaseInput {
     /// The primary endpoint's release ledger.
@@ -2964,8 +2944,9 @@ pub(crate) struct SequenceReleaseInput {
     pub(crate) min_close_time_ms: u64,
 }
 
-/// Authenticated recovery material for a claim or exposure without a recoverable operation attempt.
-/// Its key is the authorization or original signed identity, never an invented operation.
+/// Recovery material for a claim or exposure that no operation attempt can
+/// recover. Its key is the authorization's id or the signed envelope's hash; no
+/// operation is invented for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DetachedRecovery {
@@ -2997,9 +2978,11 @@ pub(super) struct DetachedDecision {
     pub(super) outcome: WireAgreedOutcome,
 }
 
-/// Receipt repair for a subject that has no business operation.
+/// The receipt repair of a decided recovery subject without an operation
+/// decision.
 #[derive(Debug, Clone)]
 pub(crate) struct DetachedProjection {
+    pub(crate) projected: bool,
     pub(crate) subject: [u8; 32],
     pub(crate) commit: CommitId,
     pub(crate) projection: CheckedReceiptProjection,
@@ -3049,6 +3032,7 @@ impl DetachedRecovery {
             stellar_agent_core::profile::receipt::EnvelopeIdentity::LegacySigned(_) => None,
         };
         Some(DetachedProjection {
+            projected: decision.checked.projected,
             subject: self.key,
             commit: decision.checked.commit_id,
             state: decision.state,
@@ -3070,10 +3054,18 @@ impl DetachedRecovery {
     }
 }
 
-/// Reconstructs only subjects supported by authenticated authorization or reservation material.
-/// An authorization whose authenticated time bounds conflict with its consumption or a window
-/// row also blocks the row-only fallback for the same transaction hash.
-pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<DetachedRecovery> {
+/// The recovery subjects the image supports: the stored ones, then those
+/// rebuilt from unresolved classic authorizations and from window rows.
+///
+/// An authorization whose time bounds conflict with its consumption or a window
+/// row yields no subject. It also blocks the row-only fallback for the same
+/// transaction hash, so a conflict is never recovered under one of its bounds.
+pub(super) fn detached_subjects(
+    wire: &WireFile,
+    profile: &Profile,
+    stored_protection: bool,
+    tx: Option<&[u8; 32]>,
+) -> Vec<DetachedRecovery> {
     use stellar_agent_core::profile::receipt::EnvelopeIdentity;
     let outcome_checked =
         |chain: ChainScope, source: &str, sequence: i64, identity: EnvelopeIdentity| {
@@ -3088,7 +3080,7 @@ pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<D
     let mut subjects = wire.detached_recovery.clone();
     let mut conflicted_tx: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
     for auth in &wire.authorizations {
-        if !auth.chain.is_mainnet() {
+        if !super::ledger::unresolved_classic(auth, wire) {
             continue;
         }
         let DomainBinding::Transaction {
@@ -3101,17 +3093,6 @@ pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<D
         else {
             continue;
         };
-        if auth.claimed_ms.is_none() && auth.consumption.is_none() {
-            continue;
-        }
-        if outcome_checked(
-            ChainScope::for_chain(auth.chain),
-            source,
-            *sequence,
-            EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
-        ) {
-            continue;
-        }
         if records(wire)
             .iter()
             .flat_map(|record| &record.attempts)
@@ -3210,8 +3191,20 @@ pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<D
             sequence_release: None,
         });
     }
-    if let Some(chain) = wire.chain_scope.filter(|scope| scope.chain().is_mainnet()) {
+    if let Some(chain) = wire.chain_scope {
         for row in wire.entries.iter().flat_map(|bucket| &bucket.records) {
+            if super::ExposureOrigin::classify(
+                Some(wire),
+                profile,
+                stored_protection,
+                &row.tx_hash,
+                &row.id,
+                row.submission_anchor.is_some(),
+            )
+            .is_ordinary()
+            {
+                continue;
+            }
             let (Ok(signed), Ok(tx_hash)) = (
                 stellar_agent_core::hex::decode_hex32(&row.id),
                 stellar_agent_core::hex::decode_hex32(&row.tx_hash),
@@ -3273,15 +3266,16 @@ pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<D
     subjects
 }
 
-/// What `OperationRecorder::write_recovery_run` commits.
+/// What a recovery evidence commit writes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EvidenceInput {
-    /// The attempt snapshot required before applying a network evaluation.
+    /// The snapshot the pass evaluated. The commit refuses as stale when the
+    /// stored attempt differs from it.
     pub(crate) expected_attempt: Option<RecoveryAttempt>,
     /// New rows, at most `MAX_EVIDENCE_ROWS`; a duplicate is a no-op.
     pub(crate) rows: Vec<EvidenceRowInput>,
-    /// A sequence release; a first release is recorded and a later matched
-    /// release upgrades an unmatched one.
+    /// A sequence release. It is stored when the attempt has none, or when it is
+    /// matched and the stored one is not.
     pub(crate) sequence_released: Option<SequenceReleaseInput>,
     /// The attempt's replaceable recovery state.
     pub(crate) recovery: Option<RecoveryUpdate>,
@@ -3289,7 +3283,8 @@ pub(crate) struct EvidenceInput {
     pub(crate) observation: Option<WindowObservation>,
 }
 
-/// A capability to continue one operation, from [`OperationRecorder::open`].
+/// The identity and stored facts of one operation a caller continues, as read
+/// when the handle was issued. Steps check it against the window again.
 #[derive(Debug, Clone)]
 pub struct OperationHandle {
     id: OperationId,
@@ -3301,13 +3296,15 @@ pub struct OperationHandle {
     attempts: u32,
     waiting_expires_at_ms: u64,
     execution_expires_at_ms: Option<u64>,
+    approval_revoked: bool,
 }
 
 impl OperationHandle {
-    fn of(record: &WireOperation) -> Self {
+    fn of(record: &WireOperation, wire: &WireFile) -> Self {
         Self {
             id: record.id,
             business_id: record.business_id.clone(),
+            approval_revoked: record.approval_revoked(wire),
             provenance: provenance::normalized(record.provenance),
             state: record.state,
             intent: record.intent.clone(),
@@ -3334,6 +3331,12 @@ impl OperationHandle {
     #[must_use]
     pub(crate) const fn provenance(&self) -> OperationProvenance {
         self.provenance
+    }
+
+    /// Whether the linked approval was revoked when the handle was issued.
+    #[must_use]
+    pub fn approval_revoked(&self) -> bool {
+        self.approval_revoked
     }
 
     /// The state when the handle was issued.
@@ -3442,8 +3445,9 @@ pub struct OperationView {
     pub destinations: PaymentDestinations,
 }
 
-/// Authenticated progress of one retained classic exposure, from one window image.
-/// Receipt contents and current display repair do not grant successor authority.
+/// The progress of one retained classic exposure, from one authenticated window
+/// image. Receipt contents and display repair do not enter it, so editing a
+/// receipt cannot permit a successor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionProgress {
     /// The owning operation, whose current attempt may be later than `attempt`.
@@ -3458,16 +3462,16 @@ pub struct SubmissionProgress {
     pub(crate) exposure_present: bool,
     /// Whether ordinary evidence recovery is runnable at this read's time and configuration.
     pub(crate) outcome_recoverable: bool,
-    /// Whether the checked decision needs projection, including a current status repair refusal.
+    /// Whether the committed decision still owes its receipt projection. A
+    /// refused repair of the current call also sets it.
     pub(crate) projection_pending: bool,
     /// The first missing authenticated receipt fact, when projection cannot be reconstructed.
     pub(crate) projection_missing_fact: Option<String>,
-    /// Whether stored predecessor constraints permit trying a properly authorized successor.
-    /// A suitable prospective authorization, current policy and envelope are still required;
-    /// admission revalidates them and the predecessor under its mutation lock.
-    /// A fresh Approval successor remains possible after a spent predecessor approval.
+    /// Whether the stored predecessor permits trying a successor. It grants
+    /// nothing: admission checks the predecessor, the new authorization, the
+    /// policy pin and the envelope again under the lock.
     pub(crate) retry_eligible: bool,
-    /// The applicable existing refusal code when the predecessor does not permit a successor.
+    /// The refusal code when the predecessor permits no successor.
     pub(crate) retry_refusal: Option<String>,
     /// The selected attempt's retained endpoint disagreement count.
     pub(crate) disagreements: u8,
@@ -3489,10 +3493,27 @@ impl SubmissionProgress {
     }
 }
 
-/// Whether a classic exposure's receipt key or envelope digest names
-/// `envelope_hash`, 64 lowercase hex characters.
+/// Whether a classic exposure's receipt key or envelope digest is
+/// `envelope_hash`.
 fn classic_names_envelope(receipt: &str, envelope_sha256: &[u8; 32], envelope_hash: &str) -> bool {
     receipt == envelope_hash || stellar_agent_core::hex::encode(envelope_sha256) == envelope_hash
+}
+
+impl WireAttempt {
+    pub(super) fn transaction_for_envelope(&self, envelope_hash: &str) -> Option<(&[u8; 32], u64)> {
+        match &self.exposure.as_ref()?.identity {
+            ExposureIdentity::Classic {
+                tx_hash,
+                max_time,
+                receipt,
+                envelope_sha256,
+                ..
+            } if classic_names_envelope(receipt, envelope_sha256, envelope_hash) => {
+                Some((tx_hash, *max_time))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The normalized stored provenance of the retained operation one of whose
@@ -3507,24 +3528,17 @@ pub(super) fn linked_provenance(
         .iter()
         .find(|record| {
             record.attempts.iter().any(|attempt| {
-                matches!(
-                    attempt.exposure.as_ref().map(|exposure| &exposure.identity),
-                    Some(ExposureIdentity::Classic {
-                        tx_hash: stored,
-                        envelope_sha256,
-                        receipt,
-                        ..
-                    }) if stored == tx_hash
-                        && classic_names_envelope(receipt, envelope_sha256, envelope_hash)
-                )
+                attempt
+                    .transaction_for_envelope(envelope_hash)
+                    .is_some_and(|(hash, _)| hash == tx_hash)
             })
         })
         .map(|record| provenance::normalized(record.provenance))
 }
 
-/// Whether the image retains protection evidence an unlinked exposure
-/// cannot rule out: an operation record, tombstone or approval whose
-/// normalized provenance is protected or invalid.
+/// Whether the image holds an operation record, tombstone or approval of
+/// protected origin. An exposure no operation links may belong to one, so it
+/// cannot be treated as ordinary. Invalid provenance counts as protected.
 pub(super) fn retains_protected_provenance(wire: &WireFile) -> bool {
     let protected = |stored: Option<OperationProvenance>| {
         provenance::normalized(stored)
@@ -3545,8 +3559,8 @@ pub(super) fn retains_protected_provenance(wire: &WireFile) -> bool {
         })
 }
 
-/// The destinations of a pay record, from its validated canonical intent or
-/// its stored envelope; `None` when neither holds payment terms.
+/// The destinations of a pay record, from its canonical intent or its stored
+/// envelope; `None` when neither yields payment terms.
 fn record_destinations(record: &WireOperation) -> PaymentDestinations {
     use stellar_agent_core::approval::{ClassicIntent, IntentPayload};
     if record.kind != OperationKind::Pay {
@@ -3556,7 +3570,8 @@ fn record_destinations(record: &WireOperation) -> PaymentDestinations {
         IntentSlot::Canonical { intent, .. } => {
             match serde_json::from_value::<ClassicIntent>(intent.clone()) {
                 Ok(intent) => match intent.payload() {
-                    IntentPayload::Pay { destination, .. } => {
+                    IntentPayload::Pay { destination, .. }
+                    | IntentPayload::ContractPay { destination, .. } => {
                         PaymentDestinations::Single(destination.clone())
                     }
                     _ => PaymentDestinations::None,
@@ -3564,13 +3579,24 @@ fn record_destinations(record: &WireOperation) -> PaymentDestinations {
                 Err(_) => PaymentDestinations::None,
             }
         }
-        IntentSlot::Envelope { .. } => record.envelope_xdr.as_deref().map_or(
-            PaymentDestinations::None,
-            crate::operation_entry::envelope_result_destinations,
-        ),
+        IntentSlot::Envelope { .. } => record
+            .envelope_xdr
+            .as_deref()
+            .map_or(PaymentDestinations::None, |envelope| {
+                crate::operation_entry::envelope_result_destinations(envelope, None)
+            }),
         IntentSlot::X402 { .. } => PaymentDestinations::None,
     }
 }
+
+/// The retained slot, the retained envelope, the latest attempt's authorization
+/// and the record's execution end.
+pub(crate) type ResolutionFacts = (
+    IntentSlot,
+    Option<String>,
+    Option<AuthorizationId>,
+    Option<u64>,
+);
 
 impl OperationView {
     fn of_record(record: &WireOperation) -> Self {
@@ -3618,7 +3644,10 @@ impl OperationView {
     }
 }
 
-/// Appends an operation step's audit row durably, before the window write.
+/// Appends an operation step's audit rows before the window write.
+///
+/// An implementation returns `Ok` only once the row is durable, because the step
+/// commits on that answer.
 pub trait OperationAudit {
     /// Appends `entry`.
     ///
@@ -3637,26 +3666,22 @@ impl OperationAudit for stellar_agent_core::audit_log::AuditWriter {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The recorder
-// ─────────────────────────────────────────────────────────────────────────────
-
 enum RecorderBackend<'a> {
     Persisted(&'a PersistedWindowStore),
     Ephemeral(&'a mut EphemeralOperations),
 }
 
-/// Records the steps of a profile's operations in its window file or
+/// Records the steps of a profile's operations in its window file or in
 /// process-local [`EphemeralOperations`].
 ///
-/// Each persisted method takes the window lock once and commits at most one
-/// generation. Audit rows are appended before the window write or publish; an
-/// append failure returns `audit.append_failed` and commits nothing. A caller
-/// that holds an audit writer acquired it before calling, because the writer
-/// lock precedes the window lock.
+/// A persisted step takes the window lock once and commits at most one
+/// generation. A caller that holds an audit writer acquires it before calling,
+/// because the writer lock precedes the window lock.
 ///
-/// The recorder keeps the state edges of every successful commit until
-/// `Self::take_committed` moves them out.
+/// The recorder keeps the state edges of its successful commits until
+/// `Self::take_committed` moves them out. A caller that reports them takes them
+/// before it drops the recorder, also after a step failed, because an earlier step
+/// may have committed. Dropping the recorder loses them.
 pub struct OperationRecorder<'a> {
     backend: RecorderBackend<'a>,
     profile: &'a Profile,
@@ -3673,8 +3698,6 @@ impl std::fmt::Debug for OperationRecorder<'_> {
     }
 }
 
-/// One locked step: the store clock, the verified snapshot, its successor
-/// and the step's audit rows.
 pub(super) struct Session<'s> {
     pub(super) profile: &'s Profile,
     pub(super) now: u64,
@@ -3690,10 +3713,9 @@ pub(super) struct Session<'s> {
 }
 
 impl Session<'_> {
-    /// Links the approval and records its waiting edge in this session.
-    ///
-    /// The waiting window ends at the earlier of the signed waiting expiry
-    /// and the envelope's end, and `decision` becomes the prepare decision.
+    /// Links the approval and records the waiting edge in this session. The
+    /// waiting window ends at the earlier of the signed waiting expiry and the
+    /// envelope's end.
     pub(super) fn await_approval(
         &mut self,
         id: OperationId,
@@ -3737,9 +3759,9 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Sweeps expired authorizations, adopting the waiting records they
-    /// link, then adopts waiting records whose linked authorization is
-    /// open.
+    /// Expires authorizations past their lifetime, then adopts waiting records
+    /// whose linked authorization is open. The sweep adopts the records its
+    /// expired authorizations link.
     fn sweep_and_adopt(&mut self) -> Result<(), WindowStoreError> {
         let swept = super::ledger::sweep_expired_with(&mut self.wire, self.now, self.audit.commit);
         for id in swept.adopted {
@@ -3760,35 +3782,32 @@ impl Session<'_> {
         Ok(ended)
     }
 
-    /// Sweeps and adopts, applies the expiry edges at the store clock and
-    /// prunes, so a lookup reads the states a write would act on.
+    /// The maintenance before a lookup, so it reads the states a write would act
+    /// on.
     fn settle(&mut self) -> Result<(), WindowStoreError> {
         self.sweep_and_adopt()?;
         self.expire(self.now)?;
         prune_stale(&mut self.wire, self.now)
     }
 
-    /// The record or tombstone `business_id` names, with its slot kind and
-    /// intent digest.
-    fn retained(&self, business_id: &BusinessId) -> Option<(SlotKind, [u8; 32], LookupOutcome)> {
+    fn retained(&self, business_id: &BusinessId) -> Option<(Option<OperationKind>, LookupOutcome)> {
         if let Some(record) = records(&self.wire)
             .iter()
             .find(|record| record.business_id.as_ref() == Some(business_id))
         {
             let found = if record.state.resumes() {
-                LookupOutcome::Resumable(OperationHandle::of(record))
+                LookupOutcome::Resumable(OperationHandle::of(record, &self.wire))
             } else {
                 LookupOutcome::Replay(OperationView::of_record(record))
             };
-            return Some((record.intent.kind(), record.intent.intent_digest(), found));
+            return Some((Some(record.kind), found));
         }
         tombstones(&self.wire)
             .iter()
             .find(|tombstone| tombstone.business_id.as_ref() == Some(business_id))
             .map(|tombstone| {
                 (
-                    tombstone.slot_kind,
-                    tombstone.intent_digest,
+                    None,
                     LookupOutcome::Replay(OperationView::of_tombstone(tombstone)),
                 )
             })
@@ -3798,18 +3817,25 @@ impl Session<'_> {
         use OperationState as S;
         self.settle()?;
         if let Some(business_id) = &request.business_id
-            && let Some((kind, digest, found)) = self.retained(business_id)
+            && let Some((kind, found)) = self.retained(business_id)
         {
-            if kind != request.intent.kind() || digest != request.intent.intent_digest() {
+            let (slot, digest) = found.binding();
+            if slot != request.intent.kind()
+                || kind.is_some_and(|kind| kind != request.kind)
+                || digest != request.intent.intent_digest()
+            {
                 return Ok(OpenOutcome::Conflict);
             }
-            return Ok(match found {
-                LookupOutcome::Resumable(handle) => OpenOutcome::Resumable(handle),
-                LookupOutcome::Replay(view) => OpenOutcome::Replay(view),
-            });
+            return match found {
+                LookupOutcome::Resumable(handle) if handle.approval_revoked() => {
+                    Err(WindowStoreError::OperationApprovalRevoked)
+                }
+                LookupOutcome::Resumable(handle) => Ok(OpenOutcome::Resumable(handle)),
+                LookupOutcome::Replay(view) => Ok(OpenOutcome::Replay(view)),
+            };
         }
         let record = self.new_record(request)?;
-        let handle = OperationHandle::of(&record);
+        let handle = OperationHandle::of(&record, &self.wire);
         self.audit
             .transition(&record, None, None, S::Prepared.wire_name());
         section_mut(&mut self.wire).records.push(record);
@@ -3837,7 +3863,7 @@ impl Session<'_> {
         }
         let waiting = records(&self.wire)
             .iter()
-            .filter(|record| record.state.is_waiting())
+            .filter(|record| record.state.is_waiting() && !record.approval_revoked(&self.wire))
             .count();
         if waiting >= MAX_WAITING_OPERATIONS {
             return Err(capacity(CapacityDetail::WaitingOperations));
@@ -3860,7 +3886,8 @@ impl Session<'_> {
             }
         };
         let ttl_ms = request.rule_ttl_ms.unwrap_or(
-            stellar_agent_core::approval::MAINNET_POLICY_AUTHORITY_TTL_SECONDS.saturating_mul(1000),
+            stellar_agent_core::approval::PROTECTED_POLICY_AUTHORITY_TTL_SECONDS
+                .saturating_mul(1000),
         );
         let waiting_end = self.now.saturating_add(ttl_ms);
         if matches!(request.intent, IntentSlot::Canonical { .. })
@@ -3933,9 +3960,19 @@ impl Session<'_> {
         use OperationState as S;
         let id = handle.id;
         provenance::check_attempt(handle, Some(&self.wire), self.profile)?;
-        self.sweep_and_adopt()?;
         let index = record_index(&self.wire, id)?;
         let record = &records(&self.wire)[index];
+        check_attempt_state(record, self.now)?;
+        if record.approval_revoked(&self.wire) {
+            return Err(WindowStoreError::OperationApprovalRevoked);
+        }
+        let previous_state = record.state;
+        self.sweep_and_adopt()?;
+        let record = &records(&self.wire)[index];
+        // Adoption can shorten the execution window to the linked authority's lifetime.
+        if record.state != previous_state {
+            check_attempt_state(record, self.now)?;
+        }
         if record.state.is_waiting()
             && record.waiting_expires_at_ms <= self.now
             && !super::approvals::keeps_waiting(
@@ -3946,7 +3983,7 @@ impl Session<'_> {
             )
         {
             return Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::Expired,
+                precondition: CheckedPrecondition::Expired,
             });
         }
         if let IntentSlot::Envelope {
@@ -3958,7 +3995,6 @@ impl Session<'_> {
         {
             return Err(WindowStoreError::BusinessIdConflict);
         }
-        check_attempt_state(record, self.now)?;
         let from = record.state;
         if request_id.is_empty() || request_id.len() > REQUEST_ID_MAX {
             return Err(invalid("a request identifier exceeds its allowance"));
@@ -4022,13 +4058,13 @@ impl Session<'_> {
                 linked.id
             }
             AttemptAuthorization::Mint(mint) => {
-                // The authority was resolved for the attempt its link names;
-                // a link naming another attempt than the next one refuses
-                // with the lineage refusal under the held lock, after the
-                // attempt-state checks and before this step changes anything.
+                // The authority was resolved for the attempt the mint's link names.
+                // Another attempt than the next one refuses with the lineage refusal,
+                // after the attempt-state checks and before the mint retires or adds
+                // an authorization.
                 if mint.operation.is_some_and(|supplied| supplied != link) {
                     return Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::PredecessorMismatch,
+                        precondition: CheckedPrecondition::PredecessorMismatch,
                     });
                 }
                 if successor {
@@ -4063,8 +4099,7 @@ impl Session<'_> {
                     );
                 }
                 let mut mint = (**mint).clone();
-                // A supplied link equals the next attempt (checked above) and
-                // is never rewritten; an absent link takes the next attempt.
+                // An absent link takes the next attempt. A supplied one equals it.
                 mint.operation.get_or_insert(link);
                 let record = &records(&self.wire)[index];
                 let mut expires = self
@@ -4078,7 +4113,7 @@ impl Session<'_> {
                 }
                 if expires <= now {
                     return Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::LifetimeInvalid,
+                        precondition: CheckedPrecondition::LifetimeInvalid,
                     });
                 }
                 let record = super::ledger::mint_into(
@@ -4144,6 +4179,7 @@ impl Session<'_> {
         }
         let send_by_ms = request.send_by_ms.min(auth.expires_ms);
         record.holds = holds;
+        record.result = None;
         record.attempts.push(WireAttempt {
             index: next,
             authorization_id: auth_id,
@@ -4205,8 +4241,8 @@ impl Session<'_> {
         )
     }
 
-    /// The exposure step after the caller's own sweep. `facts` are the
-    /// receipt projection facts the exposure records beside its identity.
+    /// [`Self::expose`] for a caller that already swept the image, with the
+    /// receipt facts to store beside the exposure.
     fn expose_swept(
         &mut self,
         id: OperationId,
@@ -4311,6 +4347,9 @@ impl Session<'_> {
         let exposed_now = record
             .current_attempt()
             .is_some_and(|attempt| attempt.exposure.is_some());
+        if to == S::NotSent && exposed_now {
+            return Err(unexpected("an exposed attempt cannot end as not sent"));
+        }
         if record.state == S::Sending
             && matches!(to, S::SentOutcomeUnknown | S::PayloadReleased)
             && !exposed_now
@@ -4353,7 +4392,7 @@ impl Session<'_> {
         }
         let from = record.state;
         if let Some(index) = current
-            && matches!(from, S::Sending | S::SentOutcomeUnknown)
+            && from.has_open_attempt()
         {
             let attempt = record.attempt_mut(index)?;
             attempt.outcome = Some(to);
@@ -4390,8 +4429,7 @@ impl Session<'_> {
         if matches!(to, S::NotSent | S::Expired)
             && let Some(auth_id) = attempt_auth
         {
-            let unsent = from == S::Sending && to == S::NotSent && evidence.send_never_started;
-            release_unsent_attempt(&mut self.wire, auth_id, commit, unsent);
+            release_unsent_attempt(&mut self.wire, auth_id, commit);
         }
         self.changed = true;
         Ok(commit)
@@ -4505,9 +4543,9 @@ impl Session<'_> {
             attempt.recovery.get_or_insert_default().apply(update)?;
             mutable |= attempt.recovery != before;
         }
-        // Each successfully read transaction answer whose retention starts
-        // after the pre-exposure ledger proves history loss, with or without
-        // the other endpoint's answer.
+        // An endpoint whose retention starts after the pre-exposure ledger may
+        // have dropped the transaction. One such answer records the history as
+        // incomplete, as does any answer without a pre-exposure ledger.
         let pre_exposure = attempt.pre_exposure_ledger;
         let pruned = input.rows.iter().any(|row| {
             matches!(
@@ -4571,9 +4609,9 @@ impl Session<'_> {
         Ok(audited.then_some(commit))
     }
 
-    /// Commits a checked recovery decision with its accounting in this
-    /// generation. A decision the attempt already holds returns that
-    /// commit and writes nothing, so the first proof stands.
+    /// Commits a checked recovery decision with its accounting. A decision the
+    /// attempt already holds returns that decision's commit and writes nothing, so
+    /// the first proof stands.
     #[allow(
         clippy::too_many_lines,
         reason = "one commit binds the state, proof, accounting, release row and audit row"
@@ -4673,8 +4711,8 @@ impl Session<'_> {
             &mut self.audit,
         )?;
         let (primary_ledger, witness_ledger) = decision.ledgers();
-        // The complete result decides the stable code before the stored
-        // copy is bounded; an undecodable result stores no code.
+        // The complete result decides the stable code, because the stored copy
+        // may keep only a digest.
         let failure_code = match decision.transition() {
             DecidedTransition::Failed { outcome, .. } => failure_code_of(&outcome.result_xdr),
             DecidedTransition::Succeeded(_) | DecidedTransition::NotIncluded(_) => None,
@@ -4708,6 +4746,7 @@ impl Session<'_> {
         if cancelled {
             record.note_commit(commit)?;
             self.audit.entries.push(checked_subject_audit(
+                self.audit.surface,
                 self.audit.chain_id,
                 self.audit.request_id,
                 &record.id.to_hex(),
@@ -4750,19 +4789,18 @@ impl Session<'_> {
             chain,
             decision.evidence_digest(),
         )?;
-        // A checked failure moved no payment value and a checked
-        // non-inclusion moved none, so this attempt's total-budget debits
-        // leave the allocation. The charged fee stays in the native window
-        // rows above.
+        // Neither a checked failure nor a checked non-inclusion moved payment
+        // value, so this attempt's total-budget debits leave the allocation. The
+        // charged fee stays in the native window rows above.
         if matches!(
             decision.transition(),
             DecidedTransition::Failed { .. } | DecidedTransition::NotIncluded(_)
         ) {
             super::ledger::release_total_debits(&mut self.wire, auth_id, now);
         }
-        // A checked success keeps this attempt's total debits charged. The
-        // decision stored above is the evidence the commit's pruning reads to
-        // mark them final, including holds a later sweep converts.
+        // A checked success keeps this attempt's total debits charged. Pruning
+        // marks them final from the decision stored above, including debits a
+        // later sweep converts from holds.
         let row = match outcome {
             Some(outcome) => ReleaseRow {
                 class: ReleaseClass::Settled,
@@ -4791,9 +4829,10 @@ impl Session<'_> {
         Ok(commit)
     }
 
-    /// Commits the release of one obligation the verified window holds at
-    /// `observation`, with its proof, in one generation. A live x402 record
-    /// also becomes `Expired` with its transition audit row; a terminal
+    /// Commits the release of one obligation due at `observation`.
+    ///
+    /// A live x402 record becomes `Expired`; from `Sending` it passes through
+    /// `SentOutcomeUnknown` in the same commit, each with its audit row. A terminal
     /// record keeps its state.
     fn release_obligation(
         &mut self,
@@ -4832,18 +4871,20 @@ impl Session<'_> {
         if matches!(obligation.kind, ObligationKind::X402Expired { .. })
             && !record.state.is_terminal()
         {
-            let from = record.state;
-            check_edge(Some(from), S::Expired)?;
-            if record.current_attempt().map(|current| current.index) == Some(attempt_index) {
-                record.attempt_mut(attempt_index)?.outcome = Some(S::Expired);
+            let steps: &[S] = if record.state == S::Sending {
+                &[S::SentOutcomeUnknown, S::Expired]
+            } else {
+                &[S::Expired]
+            };
+            for &to in steps {
+                let from = record.state;
+                if record.current_attempt().map(|current| current.index) == Some(attempt_index) {
+                    record.attempt_mut(attempt_index)?.outcome = Some(to);
+                }
+                record.step(to, self.now, None, commit)?;
+                self.audit
+                    .transition(&record, Some(attempt_index), Some(from), to.wire_name());
             }
-            record.step(S::Expired, self.now, None, commit)?;
-            self.audit.transition(
-                &record,
-                Some(attempt_index),
-                Some(from),
-                S::Expired.wire_name(),
-            );
             section_mut(&mut self.wire).records[index] = record;
         }
         let auth = self
@@ -4864,10 +4905,11 @@ impl Session<'_> {
     }
 }
 
-/// Admission's ordered state guards, independent of the prospective authorization.
+/// The state checks of a next attempt, which need no knowledge of its
+/// authorization.
 fn check_attempt_state(record: &WireOperation, now: u64) -> Result<(), WindowStoreError> {
     use OperationState as S;
-    if matches!(record.state, S::Sending | S::SentOutcomeUnknown) {
+    if record.state.has_open_attempt() {
         return Err(WindowStoreError::AttemptOpen);
     }
     if record.attempts.len() >= MAX_ATTEMPTS {
@@ -4878,13 +4920,15 @@ fn check_attempt_state(record: &WireOperation, now: u64) -> Result<(), WindowSto
     }
     if record.execution_expires_at_ms.is_some_and(|end| end <= now) {
         return Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::Expired,
+            precondition: CheckedPrecondition::Expired,
         });
     }
     Ok(())
 }
 
-/// A successor uses its current predecessor's checked, acknowledged non-inclusion.
+/// Refuses a successor whose current predecessor lacks a checked non-inclusion
+/// with its receipt acknowledged. Without that proof both transactions could
+/// apply.
 fn check_successor_proof(record: &WireOperation) -> Result<(), WindowStoreError> {
     if record.state == OperationState::NotIncluded {
         if record.kind.is_x402() {
@@ -4900,8 +4944,8 @@ fn check_successor_proof(record: &WireOperation) -> Result<(), WindowStoreError>
     Ok(())
 }
 
-/// Whether `attempt` holds a non-inclusion proof and the projection marker of
-/// the checked decision that committed it.
+/// Whether `attempt` ended in a checked non-inclusion whose receipt projection
+/// was acknowledged.
 fn checked_not_included(attempt: &WireAttempt) -> bool {
     attempt.not_included.is_some()
         && attempt
@@ -4919,8 +4963,8 @@ fn canonical_record(wire: &WireFile, operation: OperationId) -> Option<&WireOper
 }
 
 /// Whether `auth` is the settled authorization of an attempt of `lineage`'s
-/// canonical operation that ended in a checked non-inclusion, so its
-/// approval nonce may carry a successor attempt of the same operation.
+/// canonical operation that ended in a checked non-inclusion. Its approval
+/// nonce may then carry a successor attempt of the same operation.
 pub(super) fn checked_lineage_member(
     wire: &WireFile,
     auth: &WireAuthorization,
@@ -4960,8 +5004,8 @@ fn canonical_attempt<'w>(
         })
 }
 
-/// Refuses a successor attempt whose authorization names another policy
-/// digest or sequence than the predecessor attempt's authorization.
+/// Refuses a successor whose authorization names another policy digest or
+/// sequence than its predecessor's.
 fn same_policy_as_predecessor(
     wire: &WireFile,
     previous_auth: Option<AuthorizationId>,
@@ -5005,26 +5049,27 @@ pub(super) enum ObligationKind {
     TerminalUntimed,
 }
 
-/// An exposed authorization of a retained record without a release row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReleaseObligation {
-    /// The owning operation.
     pub(crate) operation_id: OperationId,
-    /// The exposed attempt.
     pub(super) attempt_index: u32,
-    /// What the obligation needs.
     pub(super) kind: ObligationKind,
 }
 
-/// The obligation `attempt` in `record` owes before any proof: the attempt
-/// is exposed, its authorization has no release row, no checked decision
-/// owns its release, and it is x402 or on a terminal classic record. A
-/// classic `max_time` whose milliseconds overflow owes no release.
+/// The release `attempt` of `record` owes, before any proof that it is due.
+///
+/// Only a protected record owes one, for an exposed x402 attempt or a terminal
+/// classic one without a release row and without a checked decision, which writes
+/// that row itself. A classic `max_time` whose milliseconds overflow yields none,
+/// so its reservation stays held.
 fn obligation_candidate(
     wire: &WireFile,
     record: &WireOperation,
     attempt: &WireAttempt,
 ) -> Option<ReleaseObligation> {
+    if !provenance::is_protected(record.provenance) {
+        return None;
+    }
     let exposure = attempt.exposure.as_ref()?;
     let unreleased = wire
         .authorizations
@@ -5057,11 +5102,9 @@ fn obligation_candidate(
     })
 }
 
-/// The obligation of `attempt` in `record` that `observation` proves due.
-/// An x402 obligation is due only strictly past its expiration ledger, a
-/// timed classic one only when the close-time floor is strictly past
-/// `max_time`. An untimed one is always due; its release needs the
-/// operator's acknowledged clear.
+/// The obligation of `attempt` that `observation` proves due. Bounded ones are
+/// due strictly past their ledger or `max_time`. An untimed one is always
+/// returned, and its release needs the operator's acknowledged clear.
 fn obligation_of(
     wire: &WireFile,
     record: &WireOperation,
@@ -5096,27 +5139,22 @@ fn attempt_account(wire: &WireFile, attempt: &WireAttempt) -> Option<String> {
 /// What a consumption commit exposes beside the consumption: one attempt's
 /// signed identity, and the writer its row is appended to.
 pub(crate) struct ConsumptionExposure<'a> {
-    /// The operation the consumed authorization serves.
     pub(crate) operation_id: OperationId,
-    /// The attempt the consumed authorization serves.
     pub(crate) attempt_index: u32,
-    /// The signed identity the attempt is about to send.
     pub(crate) identity: ExposureIdentity,
-    /// The independently observed lower bound before exposure.
+    /// A ledger observed before the exposure, so the transaction is in no
+    /// earlier one.
     pub(crate) pre_exposure_ledger: Option<u32>,
-    /// The account whose sequence the transaction consumes, recorded on the
-    /// exposure as a receipt projection fact.
+    /// The account whose sequence the transaction consumes.
     pub(crate) source: Option<String>,
-    /// The ledger the submission recorded, stored on the exposure as a
-    /// receipt projection fact.
+    /// The ledger the submission recorded.
     pub(crate) submission_ledger: Option<u32>,
-    /// The writer the exposure row is appended to, before the window write.
+    /// The writer the caller appends the exposure row to before the window write.
     pub(crate) audit: &'a mut dyn OperationAudit,
-    /// The caller's request identifier on the exposure row.
     pub(crate) request_id: &'a str,
 }
 
-/// The receipt projection facts an exposure records beside its identity.
+/// The receipt facts an exposure records beside its identity.
 #[derive(Debug, Clone, Default)]
 struct ProjectionFacts {
     source: Option<String>,
@@ -5133,11 +5171,9 @@ impl std::fmt::Debug for ConsumptionExposure<'_> {
     }
 }
 
-/// Commits `exposure` into `wire`, the successor of `original` that one
-/// consumption commit writes after its own sweep, and returns the rows to
-/// append before that commit. The exposure checks are those of
-/// [`OperationRecorder::expose`]: the attempt is open and unexposed in
-/// `Sending`, and its authorization is claimed or used.
+/// Commits `exposure` into `wire`, the image one consumption commit is about to
+/// write after its own sweep. Returns the audit rows, which the caller appends
+/// before that write. The checks are those of [`OperationRecorder::expose`].
 pub(super) fn expose_in_consumption(
     wire: &mut WireFile,
     profile: &Profile,
@@ -5181,13 +5217,9 @@ fn store_observation(wire: &mut WireFile, observation: WindowObservation) -> boo
     newer
 }
 
-/// What one step returns: its value, the changed image, its audit rows and
-/// its edges.
 type StepOutput<T> = (T, Option<WireFile>, Vec<AuditEntry>, CommittedBatch);
 
 impl<'s> Session<'s> {
-    /// A step over `successor` that both the persisted and the memory
-    /// adapter run.
     fn for_step(
         profile: &'s Profile,
         request_id: &'s str,
@@ -5207,6 +5239,7 @@ impl<'s> Session<'s> {
             audit: AuditBatch {
                 request_id,
                 chain_id: profile.chain_id.caip2_str(),
+                surface: RecoverySurface::Dispatch,
                 commit: CommitId::random(),
                 entries: Vec::new(),
                 committed: CommittedBatch::default(),
@@ -5237,9 +5270,9 @@ fn append_audit(
     Ok(())
 }
 
-/// [`OperationRecorder::run`] on process-local state: the step runs on a
-/// copy, and `memory` takes the successor only after validation and every
-/// audit row succeeded.
+/// [`OperationRecorder::run`] on process-local state. The step runs on a copy,
+/// and `memory` takes the successor only after validation and every audit row
+/// succeeded.
 fn run_ephemeral<T>(
     memory: &mut EphemeralOperations,
     profile: &Profile,
@@ -5254,8 +5287,6 @@ fn run_ephemeral<T>(
             "an ephemeral operation cannot mint an authorization",
         ));
     }
-    // `OperationRecorder::ephemeral` checked the profile against the memory
-    // owner's identity, and every memory record opened under it.
     let original = memory.snapshot().clone();
     let now = now_ms()?;
     let (value, next, entries, edges) = Session::for_step(
@@ -5306,6 +5337,7 @@ impl<'a> OperationRecorder<'a> {
     /// Minting and `run_held` refuse with [`WindowStoreError::UnexpectedState`].
     ///
     /// # Errors
+    ///
     /// Refuses when `profile` disagrees with `store`'s identity or requirements.
     pub fn ephemeral(
         store: &'a mut EphemeralOperations,
@@ -5323,7 +5355,8 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// The authenticated full slot, including terminal records before compaction.
+    /// The stored intent of operation `id`. `None` for an unknown operation and for
+    /// one compacted to a tombstone.
     ///
     /// # Errors
     ///
@@ -5341,16 +5374,15 @@ impl<'a> OperationRecorder<'a> {
         }))
     }
 
-    /// Runs one locked step and commits it when it changed the window. A
-    /// mint checks its retained approval and other preconditions under the
-    /// lock before creating a key or reading the successor image.
+    /// Runs one locked step and commits it when it changed the window.
+    ///
+    /// A mint checks its approval record and its other preconditions under the lock
+    /// before the window key is loaded or created, so a refused mint creates no key.
     pub(super) fn run<T>(
         &mut self,
         mint: Option<(&MintRequest, &OperationHandle)>,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
     ) -> Result<T, WindowStoreError> {
-        // A malformed mint entry refuses before the lock, the key, and any
-        // read.
         if let Some((request, handle)) = mint {
             handle_identity_only(request, handle.id())?;
             super::store::check_total_shape(&request.holds)?;
@@ -5378,9 +5410,9 @@ impl<'a> OperationRecorder<'a> {
         }
     }
 
-    /// [`Self::run`] under `lock`, a guard the caller already holds and
-    /// keeps after the step, so the lock is taken once per request.
-    /// `original`, when supplied, was authenticated under this same lock.
+    /// [`Self::run`] under `lock`, which the caller already holds and keeps after
+    /// the step. `original`, when supplied, must have been authenticated under this
+    /// same lock.
     ///
     /// # Errors
     ///
@@ -5444,7 +5476,6 @@ impl<'a> OperationRecorder<'a> {
             prune_stale(&mut next, now)?;
             append_audit(&mut *self.audit, entries)?;
             store.commit_generation(&key, &gen_entry, original, next)?;
-            // Only edges whose commit returned success reach the recorder.
             self.committed.append(committed);
         }
         Ok(value)
@@ -5456,23 +5487,26 @@ impl<'a> OperationRecorder<'a> {
         std::mem::take(&mut self.committed)
     }
 
-    /// Opens or looks up the record `request.business_id` names.
+    /// Opens the record `request.business_id` names, or returns what a known id
+    /// holds.
     ///
-    /// Persisted recorders require `Some` and refuse `None` before store
-    /// effects; ephemeral recorders require `None` and open a fresh record
-    /// without lookup. Under the step boundary it sweeps expired
-    /// authorizations, adopts every waiting record whose linked authorization
-    /// is open, and applies the expiry edges; then it compares the stored slot
-    /// kind and intent digest.
+    /// A persisted recorder requires an id; an ephemeral one refuses an id and
+    /// opens a fresh record. The step first sweeps expired authorizations, adopts
+    /// waiting records whose linked authorization is open, and applies the expiry
+    /// edges. It then compares the stored slot kind, intent digest and, for a
+    /// record, operation kind.
     ///
     /// # Errors
     ///
-    /// - `Invalid` when `request.business_id` disagrees with retention mode.
+    /// - `Invalid` when `request.business_id` disagrees with the retention mode,
+    ///   the prepared decision or the profile name exceeds its allowance, or the
+    ///   waiting interval of a canonical intent overflows.
+    /// - `approval.revoked` for a matching resumable record whose approval was revoked.
     /// - `operation.capacity` for a new record: detail `envelope_size`,
     ///   `intent_size`, `waiting_operations`, `file_size` or `record_size`.
-    /// - `audit.append_failed` when an audit row cannot be appended; nothing
-    ///   is committed.
-    /// - Every integrity, keyring, lock and I/O error of the store.
+    /// - `audit.append_failed` when an audit row cannot be appended; nothing is
+    ///   committed.
+    /// - The store's integrity, keyring, lock and I/O errors.
     pub fn open(&mut self, request: &OpenRequest) -> Result<OpenOutcome, WindowStoreError> {
         match (&self.backend, &request.business_id) {
             (RecorderBackend::Persisted(_), None) => {
@@ -5488,13 +5522,12 @@ impl<'a> OperationRecorder<'a> {
         self.run(None, |session| session.open(request))
     }
 
-    /// Looks up the record or tombstone `business_id` names without opening
-    /// one.
+    /// Looks up the record or tombstone `business_id` names without opening one.
+    /// `None` for an unknown id.
     ///
-    /// Under the lock it runs the sweep, the adoption and the expiry edges
-    /// [`Self::open`] runs. The state it reports is thus the state an open or
-    /// an attempt would act on. It compares no intent: the caller compares
-    /// `LookupOutcome::binding` with its own. `None` for an unknown id.
+    /// It runs the same maintenance as [`Self::open`] under the lock, so it reports
+    /// the state an open or an attempt would act on. It compares no intent: the
+    /// caller compares `LookupOutcome::binding` with its own.
     ///
     /// # Errors
     ///
@@ -5507,45 +5540,49 @@ impl<'a> OperationRecorder<'a> {
     ) -> Result<Option<LookupOutcome>, WindowStoreError> {
         self.run(None, |session| {
             session.settle()?;
-            Ok(session.retained(business_id).map(|(_, _, found)| found))
+            Ok(session.retained(business_id).map(|(_, found)| found))
         })
     }
 
-    /// Opens the next attempt of `handle`'s operation and commits it with
-    /// `Sending` in one lock acquisition.
+    /// Opens the next attempt of `handle`'s operation and commits it with `Sending`
+    /// in one lock acquisition.
     ///
-    /// Mint approval-identity checks and the envelope-size check run before any
-    /// read or write. After
-    /// the sweep and adoption, a waiting record past its waiting expiry refuses
-    /// unless retained intent consent still grants an execution window. A record
-    /// past its execution expiry refuses. Then an `Envelope` record
-    /// refuses another envelope, an open attempt and a ninth attempt refuse,
-    /// and the edge must exist. A mint retires the
-    /// operation's open authorizations and mints in the same commit; a
-    /// successor needs its predecessor's checked non-inclusion with its
-    /// projection marker and an unchanged policy, and is exempt from the
-    /// open-authorization cap. A linked successor's policy must also match
-    /// the current policy pin, compared under the same lock.
+    /// The checks run in this order:
+    ///
+    /// 1. The mint's approval identity and the envelope size, before any read.
+    /// 2. Under the lock, the record's provenance against the profile, then the
+    ///    mint's own preconditions.
+    /// 3. An open attempt, the attempt limit, the edge, the execution expiry,
+    ///    and revocation of the operation's approval.
+    /// 4. After the sweep, the adopted authority's expiry or the waiting expiry
+    ///    unless consent still permits execution, then the envelope binding.
+    /// 5. For a successor, its predecessor's checked and acknowledged
+    ///    non-inclusion, and an unchanged policy.
+    ///
+    /// A mint retires the operation's open authorizations in the same commit. A
+    /// successor's mint is exempt from the open-authorization cap. A linked
+    /// successor skips the mint preconditions, so its policy is compared with the
+    /// current pin under the same lock.
     ///
     /// # Errors
     ///
     /// - `operation.capacity` with detail `envelope_size`.
-    /// - `network.mainnet_authorization_refused` with precondition `expired`
-    ///   for a waiting record with no remaining consent window or a record past its
-    ///   execution expiry, and with precondition `policy_pin_mismatch` for a
-    ///   linked successor whose policy the current pin no longer names.
-    /// - `operation.business_id_conflict` for another envelope under an
-    ///   `Envelope` record, or when the profile's current protection setting
-    ///   differs from the record's stored provenance.
+    /// - `approval.revoked` when the owner revoked the operation's approval.
+    /// - `network.protected_authorization_refused` with precondition `expired` for
+    ///   a record past its waiting or execution window. `predecessor_mismatch` stands
+    ///   for a mint linked to another attempt, and `policy_pin_mismatch` for a linked
+    ///   successor whose policy the current pin no longer names.
+    /// - `operation.business_id_conflict` for another envelope under an `Envelope`
+    ///   record, or when the profile's current protection setting differs from the
+    ///   record's stored provenance.
     /// - `operation.attempt_open` and `operation.attempt_limit`.
-    /// - `recovery.retry_refused` for a successor whose predecessor has no
-    ///   current attempt, no non-inclusion proof, no checked decision, or no
-    ///   projection marker.
-    /// - `internal.unexpected_state` for an edge outside the table, an
-    ///   exposed authorization a remint would retire, an ephemeral mint, or,
-    ///   before any read, a mint that carries a separate approval operation.
-    /// - The mint's refusals and every store error. Nothing is written on a
-    ///   refusal.
+    /// - `recovery.retry_refused` for a successor whose predecessor has no checked
+    ///   non-inclusion with its projection marker.
+    /// - `internal.unexpected_state` for an edge outside the table, a missing
+    ///   linked authorization or a successor under another policy. A remint that would
+    ///   retire an exposed authorization, an ephemeral mint and a mint that carries a
+    ///   separate approval operation refuse the same way.
+    /// - The mint's refusals and every store error. A refusal commits nothing.
     pub fn begin_attempt(
         &mut self,
         handle: &OperationHandle,
@@ -5553,9 +5590,6 @@ impl<'a> OperationRecorder<'a> {
     ) -> Result<AttemptStarted, WindowStoreError> {
         if let AttemptAuthorization::Mint(mint) = &request.authorization {
             mint.approval_identity()?;
-            // The step links the mint to `handle`'s operation, so a separate
-            // approval identity would be a second one; it refuses before any
-            // record read.
             if mint.approval_operation.is_some() {
                 return Err(WindowStoreError::UnexpectedState {
                     detail: "an operation step mint takes its approval identity from the operation"
@@ -5579,8 +5613,9 @@ impl<'a> OperationRecorder<'a> {
         self.run(mint, |session| session.begin(handle, request, &request_id))
     }
 
-    /// Commits the exposure of attempt `attempt_index` before its signed
-    /// payload is transmitted.
+    /// Commits the exposure of attempt `attempt_index`. The caller transmits or
+    /// returns the signed payload only after this succeeded, so a crash cannot leave
+    /// a released signature without a record.
     ///
     /// # Errors
     ///
@@ -5599,17 +5634,22 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// Moves an operation along one edge of the state table and commits the
-    /// attempt's outcome, its evidence and the release rows of an unexposed
-    /// end. `Sending` reaches `SentOutcomeUnknown` and `PayloadReleased` only
-    /// with the attempt's committed exposure. `Cancelled` takes the
-    /// operator's [`ClearForm`] in `evidence.clear` and writes the last
-    /// exposed attempt's `unknown` release row in the same commit. A repeated
-    /// transition to the current state of the same attempt returns the
-    /// record's last commit and writes nothing. A non-inclusion or an agreed
-    /// outcome commits only with a checked recovery decision from the recovery
-    /// pass. From `SentOutcomeUnknown`, this method permits only the operator
-    /// clear to `Cancelled`; other exits require checked recovery evidence.
+    /// Moves an operation along one edge of the state table, with the attempt's
+    /// outcome, its evidence and the release rows of an unexposed end.
+    ///
+    /// - `NotSent` refuses once the attempt has a committed exposure.
+    /// - `SentOutcomeUnknown` and `PayloadReleased` require that exposure.
+    /// - `Cancelled` takes the operator's [`ClearForm`] in `evidence.clear` and
+    ///   writes the last exposed attempt's `unknown` release row in the same commit.
+    ///   It is the only exit from `SentOutcomeUnknown` here, and it proves no chain
+    ///   outcome.
+    /// - `NotIncluded`, and any non-inclusion or agreed outcome, refuse: they commit
+    ///   only with a checked recovery decision.
+    ///
+    /// A repeated transition to the current state of the same attempt returns the
+    /// record's last commit and writes nothing. The attempt's time bound is not
+    /// compared with the clock: before a cancellation, the caller checks that any
+    /// such bound has passed.
     ///
     /// # Errors
     ///
@@ -5631,6 +5671,45 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
+    /// Recreates a closed legacy attempt without releasing its exposed authorization.
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_not_sent(
+        &mut self,
+        id: OperationId,
+        index: u32,
+    ) -> Result<(), WindowStoreError> {
+        self.run(None, |session| {
+            let slot = record_index(&session.wire, id)?;
+            let exposure = section_mut(&mut session.wire).records[slot]
+                .attempt_mut(index)?
+                .exposure
+                .take();
+            let commit = session.transition(
+                id,
+                Some(index),
+                OperationState::NotSent,
+                &tests::timeout_evidence(),
+            )?;
+            let attempt = section_mut(&mut session.wire).records[slot].attempt_mut(index)?;
+            let auth_id = attempt.authorization_id;
+            attempt.exposure = exposure;
+            // Hiding exposure for the transition also made the authorization look unspent.
+            if let Some(auth) = session
+                .wire
+                .authorizations
+                .iter_mut()
+                .find(|auth| auth.id == auth_id)
+                && auth
+                    .native_release
+                    .as_ref()
+                    .is_some_and(|row| row.commit_id == commit)
+            {
+                auth.native_release = None;
+            }
+            Ok(())
+        })
+    }
+
     /// Commits new evidence rows, a sequence release (recording the first or
     /// upgrading an unmatched release with a matched one) and the attempt's
     /// recovery state, promoting a crashed exposed classic `Sending` attempt
@@ -5646,10 +5725,6 @@ impl<'a> OperationRecorder<'a> {
     /// `internal.unexpected_state` for an unknown attempt; a stale snapshot refuses before writing;
     /// `audit.append_failed`, and every store error.
     #[cfg(any(test, feature = "test-helpers"))]
-    #[allow(
-        dead_code,
-        reason = "called by canonical_retry_fixture, which needs mainnet-write"
-    )]
     pub(crate) fn record_evidence(
         &mut self,
         operation_id: OperationId,
@@ -5661,9 +5736,14 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// Writes owned run metadata with its evidence and optional checked decision.
+    /// Commits a recovery pass: its evidence, an optional checked decision and the
+    /// run metadata, in one generation. Refuses when the stored attempt no longer
+    /// equals `expected`.
+    ///
+    /// `surface` names the caller in the audit row of a canceled attempt's decision.
     pub(super) fn write_recovery_run(
         &mut self,
+        surface: RecoverySurface,
         expected: &RecoveryAttempt,
         input: &EvidenceInput,
         run: &super::WireRecoveryRun,
@@ -5674,6 +5754,7 @@ impl<'a> OperationRecorder<'a> {
         )
         .map_err(|_| invalid("recovery run serialization"))?;
         self.run(None, |session| {
+            session.audit.surface = surface;
             let input = EvidenceInput {
                 expected_attempt: Some(expected.clone()),
                 ..input.clone()
@@ -5691,8 +5772,9 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// Moves crashed exposed classic `Sending` attempts to `SentOutcomeUnknown`
-    /// without releasing pair ownership or budget holds.
+    /// Moves exposed classic attempts a crash left in `Sending` to
+    /// `SentOutcomeUnknown`. Their pair ownership and budget holds stay. Returns how
+    /// many moved.
     pub(super) fn promote_exposed_sending(
         &mut self,
         tx_hash: Option<&[u8; 32]>,
@@ -5701,7 +5783,11 @@ impl<'a> OperationRecorder<'a> {
             session.sweep_and_adopt()?;
             let targets: Vec<(OperationId, u32)> = records(&session.wire)
                 .iter()
-                .filter(|record| record.state == OperationState::Sending && !record.kind.is_x402())
+                .filter(|record| {
+                    record.state == OperationState::Sending
+                        && !record.kind.is_x402()
+                        && provenance::is_protected(record.provenance)
+                })
                 .filter_map(|record| {
                     let attempt = record.current_attempt()?;
                     if attempt.decision.is_some() {
@@ -5735,15 +5821,24 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// Commits a reservation or checked result for an authenticated non-operation subject.
+    /// Commits a run reservation or a checked result for a recovery subject without
+    /// an operation attempt.
+    ///
+    /// A subject that already holds a decision returns `Ok` and writes nothing, so
+    /// the first proof stands. A subject that serves an operation moves that
+    /// operation through the decision instead, and leaves the detached list.
+    ///
+    /// `surface` names the caller in the subject's audit row.
     pub(super) fn write_detached_recovery(
         &mut self,
+        surface: RecoverySurface,
         generation: u64,
         expected: &DetachedRecovery,
         run: &super::WireRecoveryRun,
         proof: Option<&super::recovery::CheckedSubjectDecision>,
     ) -> Result<(), WindowStoreError> {
         self.run(None, |session| {
+            session.audit.surface = surface;
             if session
                 .wire
                 .detached_recovery
@@ -5753,7 +5848,15 @@ impl<'a> OperationRecorder<'a> {
                 return Ok(());
             }
             if session.original.generation != generation
-                || !detached_subjects(&session.wire, Some(&expected.tx_hash)).contains(expected)
+                || !detached_subjects(
+                    &session.wire,
+                    session.profile,
+                    session.held.is_some_and(|(_, store)| {
+                        store.stored_protection_evidence(session.profile)
+                    }),
+                    Some(&expected.tx_hash),
+                )
+                .contains(expected)
             {
                 return Err(invalid("recovery subject snapshot is stale"));
             }
@@ -5800,6 +5903,7 @@ impl<'a> OperationRecorder<'a> {
                 let op_transition = subject.operation.is_some() && proof.transition.is_some();
                 if !op_transition && (proof.transition.is_some() || proof.sequence.is_some()) {
                     session.audit.entries.push(checked_subject_audit(
+                        session.audit.surface,
                         session.audit.chain_id,
                         session.audit.request_id,
                         &stellar_agent_core::hex::encode(&subject.key),
@@ -5988,6 +6092,8 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
+    /// Marks the receipt projection of the subject's decision under `commit` as
+    /// written. The caller calls it only after its receipt write succeeded.
     pub(crate) fn acknowledge_detached_projection(
         &mut self,
         subject: [u8; 32],
@@ -6039,26 +6145,23 @@ impl<'a> OperationRecorder<'a> {
     /// for an edge outside the table; `audit.append_failed`; and every store
     /// error. Nothing is written on a refusal.
     #[cfg(any(test, feature = "test-helpers"))]
-    #[allow(
-        dead_code,
-        reason = "called by canonical_retry_fixture, which needs mainnet-write"
-    )]
     pub(crate) fn commit_decision(
         &mut self,
         decision: &CheckedRecoveryDecision,
     ) -> Result<CommitId, WindowStoreError> {
-        self.run(None, |session| session.commit_decision(decision))
+        self.run(None, |session| {
+            session.audit.surface = RecoverySurface::Dispatch;
+            session.commit_decision(decision)
+        })
     }
 
-    /// Commits the release row of one obligation in one generation, after
-    /// rechecking it against the verified window at `observation`.
+    /// Commits the release row of one obligation, after rechecking it against the
+    /// verified window at `observation`.
     ///
-    /// x402 entries strictly past their expiration ledger get an `unknown`
-    /// row bound at that ledger. A live x402 record also becomes `Expired`
-    /// with its transition audit row. A terminal timed classic attempt
-    /// needs a close-time floor strictly past its `max_time` and gets a row
-    /// bound at `max_time` in milliseconds. A terminal untimed one needs
-    /// `acknowledged_clear` and gets an `Always` row. Terminal states stay.
+    /// A bounded obligation gets an `unknown` row bound at its expiration ledger or
+    /// at its `max_time` in milliseconds, and refuses unless `observation` is
+    /// strictly past that bound. An untimed one needs `acknowledged_clear` and gets
+    /// an `Always` row. A live x402 record also becomes `Expired`.
     ///
     /// # Errors
     ///
@@ -6078,9 +6181,10 @@ impl<'a> OperationRecorder<'a> {
         })
     }
 
-    /// Writes the projection marker of the decision committed under
-    /// `commit_id` on attempt `attempt_index`, after the caller wrote its
-    /// receipt. A marker already written is kept. Appends no audit row.
+    /// Writes the projection marker of the decision committed under `commit_id`.
+    /// The caller calls it only after its receipt write succeeded, because the
+    /// marker permits a successor attempt and lets the record compact. Appends no
+    /// audit row.
     ///
     /// # Errors
     ///
@@ -6200,10 +6304,6 @@ impl<'a> OperationRecorder<'a> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Status reads and evidence classification
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy)]
 enum StatusBackend<'a> {
     Persisted(&'a PersistedWindowStore),
@@ -6217,35 +6317,30 @@ pub struct OperationStatus<'a> {
     profile: &'a Profile,
 }
 
-/// A committed recovery decision, read from the verified window.
+/// A committed recovery decision with what its receipt projection needs, read
+/// from the verified window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedDecision {
-    /// The owning operation.
     pub(crate) operation_id: OperationId,
-    /// The decided attempt.
     pub(crate) attempt_index: u32,
     /// The decided state: `Succeeded`, `Failed` or `NotIncluded`.
     pub(super) state: OperationState,
-    /// The decision's commit identifier.
     pub(crate) commit_id: CommitId,
     /// The digest of the ordered endpoint answers that decided it.
     evidence_digest: [u8; 32],
     /// The primary and oracle deciding ledgers.
     ledgers: (u32, u32),
-    /// The exposed signed envelope's hash.
     envelope_sha256: [u8; 32],
-    /// The exposed network transaction hash.
     pub(super) tx_hash: [u8; 32],
     /// The agreed including ledger of a success or failure.
     pub(super) ledger: Option<u32>,
     /// The fee a failure charged, in stroops.
     fee_charged: Option<i64>,
-    /// The non-inclusion proof.
     pub(super) not_included: Option<NotIncludedProof>,
     /// Whether the caller acknowledged the decision's receipt projection.
     pub(crate) projected: bool,
-    /// The attempt's receipt identity, when every authenticated fact it
-    /// needs is present.
+    /// The attempt's receipt identity; `None` when an authenticated fact it needs
+    /// is absent.
     pub(crate) projection_identity: Option<ReceiptProjectionIdentity>,
     /// The name of the first required projection fact absent from
     /// authenticated state: `source`, `submission_ledger` or `failure_code`.
@@ -6256,17 +6351,13 @@ pub struct CommittedDecision {
 }
 
 /// The receipt identity of one committed attempt, assembled on read from
-/// authenticated fields of that attempt.
+/// authenticated fields of the verified window.
 ///
-/// Sequence, `max_time` and the receipt reference come from the classic
-/// exposure. The source comes from the exposure, the transaction binding,
-/// the matching consumption or the matching reservation, and every present
-/// source agrees. The submission ledger comes from the consumption commit's
-/// exposure, then the attempt authorization's consumption when it names the
-/// same transaction, then the matching reservation, then an agreed outcome's
-/// ledger. Every source is a field
-/// of the verified window. The nonce comes from the attempt's authority; a
-/// policy authority authenticates its absence.
+/// The source comes from the exposure, the transaction binding, the matching
+/// consumption or the matching reservation, and every present one agrees. The
+/// submission ledger comes from the exposure, then the matching consumption, then
+/// the matching reservation, then an agreed outcome's ledger. The nonce comes
+/// from the attempt's authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptProjectionIdentity {
     /// The original unsigned envelope identity, when authenticated material retains it.
@@ -6495,7 +6586,8 @@ fn committed_failure_code(attempt: &WireAttempt, decision: &WireDecision) -> Opt
     })
 }
 
-/// Projects a checked decision using only the selected attempt's authenticated provenance.
+/// The committed decision of `attempt` with its receipt identity. `None` without
+/// a decision or a classic exposure.
 fn committed_decision(
     wire: &WireFile,
     record: &WireOperation,
@@ -6542,7 +6634,8 @@ fn committed_decision(
     })
 }
 
-/// Backfills retained checked outcomes and matched sequence releases under the same authenticated commit path.
+/// Stores the pair releases that retained decisions and matched sequence
+/// releases of older builds prove. Returns whether any was added.
 pub(super) fn backfill_pair_releases(wire: &mut WireFile) -> bool {
     let before = wire.pair_releases.clone();
     let decisions: Vec<_> = records(wire)
@@ -6556,8 +6649,8 @@ pub(super) fn backfill_pair_releases(wire: &mut WireFile) -> bool {
         })
         .collect();
     for (attempt, decision) in decisions {
-        // Historical decisions without retained identity material remain held.
-        // They do not prevent an independent pair from being evaluated.
+        // A decision without retained identity material keeps its pair held. The
+        // other decisions are still evaluated.
         let _ = retain_pair_release(
             wire,
             &attempt,
@@ -6654,6 +6747,13 @@ fn retain_pair_release(
     )
 }
 
+/// Stores the checked release of a source and sequence pair, once per envelope
+/// identity the target is authenticated under.
+///
+/// Every authenticated source must agree: the target, its authorization's
+/// binding and consumption, and the matching window rows. A conflict refuses, so
+/// no pair is freed on ambiguous material. A release from a checked outcome
+/// replaces one from a sequence release alone, never the reverse.
 #[allow(
     clippy::too_many_lines,
     reason = "single verified pair-release construction shared by operation and detached recovery"
@@ -6841,6 +6941,8 @@ fn retain_verified_pair_releases(
     Ok(())
 }
 
+/// Moves `record` from `Sending` to `SentOutcomeUnknown` when its attempt has a
+/// classic exposure and no decision. Returns whether it moved.
 fn promote_exposed_sending_record(
     record: &mut WireOperation,
     attempt_index: u32,
@@ -6875,6 +6977,7 @@ fn promote_exposed_sending_record(
 }
 
 fn checked_subject_audit(
+    surface: RecoverySurface,
     chain: &str,
     request: &str,
     subject: &str,
@@ -6883,7 +6986,7 @@ fn checked_subject_audit(
     ledgers: (u32, u32),
 ) -> AuditEntry {
     let mut entry = stellar_agent_core::audit_log::NewToolInvocation::new(
-        "tx status",
+        surface.audit_name(),
         chain,
         Vec::new(),
         PolicyDecision::Allow,
@@ -6899,6 +7002,9 @@ fn checked_subject_audit(
     AuditEntry::new_tool_invocation(entry)
 }
 
+/// Whether recovery can still decide `attempt`: an undecided classic exposure of
+/// a record that is `Sending`, `SentOutcomeUnknown` or `Cancelled`. An operator's
+/// clear proves no outcome, so a canceled record stays selectable.
 fn classic_selectable(record: &WireOperation, attempt: &WireAttempt) -> bool {
     !record.kind.is_x402()
         && matches!(
@@ -6914,6 +7020,86 @@ fn classic_selectable(record: &WireOperation, attempt: &WireAttempt) -> bool {
         )
 }
 
+/// The classic attempts of `wire` in start order, each with whether the driver
+/// can select it. `reporting` keeps every retained attempt; otherwise only
+/// selectable ones stay, at most one for a transaction hash and at most
+/// [`MAX_RECOVERY_SELECTION`] without one.
+fn classic_from_window(
+    wire: &WireFile,
+    tx_hash: Option<&[u8; 32]>,
+    reporting: bool,
+) -> Vec<(RecoveryAttempt, bool)> {
+    let mut attempts = Vec::new();
+    for record in records(wire) {
+        if record.kind.is_x402() {
+            continue;
+        }
+        for attempt in &record.attempts {
+            let Some(exposure) = &attempt.exposure else {
+                continue;
+            };
+            let ExposureIdentity::Classic {
+                tx_hash: stored_hash,
+                ..
+            } = &exposure.identity
+            else {
+                continue;
+            };
+            let selectable =
+                classic_selectable(record, attempt) && provenance::is_protected(record.provenance);
+            // A matched release stays selected until a decision resolves it.
+            if (!reporting && !selectable) || tx_hash.is_some_and(|hash| hash != stored_hash) {
+                continue;
+            }
+            let recovery = attempt.recovery.clone().unwrap_or_default();
+            let selected = RecoveryAttempt {
+                operation_id: record.id,
+                attempt_index: attempt.index,
+                exposure: exposure.identity.clone(),
+                started_at_ms: attempt.started_at_ms,
+                send_by_ms: attempt.send_by_ms,
+                pre_exposure_ledger: attempt.pre_exposure_ledger,
+                recovery: recovery.snapshot(),
+                recovery_run: RecoveryRunSnapshot::of(
+                    record.id,
+                    attempt,
+                    attempt_account(wire, attempt).as_deref(),
+                ),
+                sequence_released: attempt.sequence_released.is_some(),
+                reservation_present: wire
+                    .authorizations
+                    .iter()
+                    .any(|auth| auth.id == attempt.authorization_id && auth.reservation.is_some()),
+                generation: wire.generation,
+                account: attempt_account(wire, attempt),
+                sequence_release: attempt.sequence_released.as_ref().map(|released| {
+                    SequenceReleaseInput {
+                        primary_ledger: released.primary_ledger,
+                        witness_ledger: released.witness_ledger,
+                        min_close_time_ms: released.min_close_time_ms,
+                    }
+                }),
+            };
+            attempts.push((selected, selectable));
+        }
+    }
+    attempts.sort_by_key(|(attempt, _)| {
+        (
+            attempt.started_at_ms,
+            attempt.operation_id.to_hex(),
+            attempt.attempt_index,
+        )
+    });
+    if !reporting {
+        attempts.truncate(if tx_hash.is_some() {
+            1
+        } else {
+            MAX_RECOVERY_SELECTION
+        });
+    }
+    attempts
+}
+
 fn attempt_runnable(
     wire: &WireFile,
     record: &WireOperation,
@@ -6921,7 +7107,7 @@ fn attempt_runnable(
     now: u64,
     configuration: &str,
 ) -> bool {
-    if !classic_selectable(record, attempt) {
+    if !classic_selectable(record, attempt) || !provenance::is_protected(record.provenance) {
         return false;
     }
     let Some(WireExposure {
@@ -6968,16 +7154,14 @@ pub(super) fn committed_exposure_matches(
     })
 }
 
-/// An authenticated classic attempt eligible for recovery.
+/// A classic attempt eligible for recovery, as one verified snapshot holds it.
+/// The commit compares it with the stored attempt again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveryAttempt {
-    /// The owning operation.
     pub(super) operation_id: OperationId,
-    /// The exposed attempt's index.
     pub(super) attempt_index: u32,
     /// The signed identity committed before transmission.
     pub(super) exposure: ExposureIdentity,
-    /// The attempt's opening time in Unix milliseconds.
     pub(super) started_at_ms: u64,
     /// The exclusive send deadline in Unix milliseconds.
     pub(super) send_by_ms: u64,
@@ -6987,14 +7171,14 @@ pub(crate) struct RecoveryAttempt {
     pub(super) recovery: RecoveryUpdate,
     /// The authenticated run identity and interpreted metadata, when present.
     pub(super) recovery_run: Option<RecoveryRunSnapshot>,
-    /// Whether a sequence release exists; a commit refuses when its stored release changes.
+    /// Whether the attempt holds a sequence release, matched or not.
     pub(super) sequence_released: bool,
     /// Whether the attempt's authorization names a window reservation.
     pub(super) reservation_present: bool,
     /// The generation of the verified snapshot that holds the attempt.
     pub(super) generation: u64,
-    /// The account whose sequence the attempt consumes, from its
-    /// authenticated authorization's transaction binding.
+    /// The account whose sequence the attempt consumes, from its authorization's
+    /// transaction binding.
     pub(super) account: Option<String>,
     /// The committed facts of the attempt's stored sequence release.
     pub(super) sequence_release: Option<SequenceReleaseInput>,
@@ -7009,7 +7193,8 @@ impl<'a> OperationStatus<'a> {
             return Ok(false);
         };
         Ok(records(&wire).iter().any(|record| {
-            record.state == OperationState::Sending
+            provenance::is_protected(record.provenance)
+                && record.state == OperationState::Sending
                 && !record.kind.is_x402()
                 && record.current_attempt().is_some_and(|attempt| {
                     attempt.decision.is_none()
@@ -7029,7 +7214,32 @@ impl<'a> OperationStatus<'a> {
         let Some(wire) = self.read_raw()? else {
             return Ok((0, Vec::new()));
         };
-        Ok((wire.generation, detached_subjects(&wire, tx_hash)))
+        Ok((wire.generation, self.detached_from_window(&wire, tx_hash)))
+    }
+
+    fn detached_from_window(
+        &self,
+        wire: &WireFile,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Vec<DetachedRecovery> {
+        let stored_protection = match self.backend {
+            StatusBackend::Persisted(store) => store.stored_protection_evidence(self.profile),
+            StatusBackend::Ephemeral(_) => false,
+        };
+        detached_subjects(wire, self.profile, stored_protection, tx_hash)
+    }
+
+    /// A subject without a projectable decision is absent from the repair
+    /// list, but still prevents reporting that all receipts are complete.
+    pub(crate) fn detached_receipts_projected(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<bool, WindowStoreError> {
+        let (_, subjects) = self.detached_snapshot(Some(hash))?;
+        Ok(!subjects.is_empty()
+            && subjects
+                .iter()
+                .all(|subject| subject.projection().is_some_and(|p| p.projected)))
     }
 
     pub(crate) fn detached_projections(
@@ -7044,9 +7254,11 @@ impl<'a> OperationStatus<'a> {
             .collect())
     }
 
-    /// Reads scheduling advice for a retained classic attempt, including committed decisions.
+    /// The scheduling advice for a retained classic attempt, decided ones included.
+    /// `None` for an unknown attempt and for one without a classic exposure.
     ///
     /// # Errors
+    ///
     /// Returns the verified window's integrity, keyring and I/O errors.
     pub fn recovery_run_view(
         &self,
@@ -7099,6 +7311,7 @@ impl<'a> OperationStatus<'a> {
     /// A status reader for `profile`'s process-local ephemeral operations.
     ///
     /// # Errors
+    ///
     /// Refuses when `profile` disagrees with `store`'s identity or requirements.
     pub fn ephemeral(
         store: &'a EphemeralOperations,
@@ -7111,6 +7324,8 @@ impl<'a> OperationStatus<'a> {
         })
     }
 
+    /// The verified window as stored, with every record checked against the
+    /// profile's name.
     pub(super) fn read_raw(&self) -> Result<Option<WireFile>, WindowStoreError> {
         ChainScope::for_profile(self.profile)?;
         let wire = match self.backend {
@@ -7126,10 +7341,48 @@ impl<'a> OperationStatus<'a> {
         Ok(wire)
     }
 
-    /// Whether authenticated wallet material records this transaction, even without an operation.
+    /// The protection requirements recovery and expiry run under: those of the
+    /// retained material, not of the profile's current setting. Material of unknown
+    /// origin requires protected checks on the actual chain. `None` when nothing
+    /// retained needs them.
+    pub(crate) fn recovery_requirements(
+        &self,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Result<Option<stellar_agent_core::profile::ProtectionRequirements>, WindowStoreError> {
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        let wire = self.read_raw()?;
+        let retained = tx_hash.is_none()
+            && wire.as_ref().is_some_and(|wire| {
+                retains_protected_provenance(wire)
+                    || (super::ledger::has_pair_material(wire)
+                        && wire
+                            .authorizations
+                            .iter()
+                            .any(|auth| super::ledger::unresolved_classic(auth, wire)))
+            });
+        if self.profile.chain_id.is_mainnet()
+            || retained
+            || wire
+                .as_ref()
+                .is_some_and(|wire| !self.detached_from_window(wire, tx_hash).is_empty())
+        {
+            return ProtectionRequirements::derive(
+                self.profile.chain_id,
+                Some(ProtectionSetting::MainnetEquivalent),
+            )
+            .map(Some)
+            .map_err(|_| invalid("invalid recovery requirements"));
+        }
+        Ok(None)
+    }
+
+    /// Whether the wallet's authenticated state records this transaction, with or
+    /// without an operation.
     ///
     /// # Errors
-    /// Returns integrity and storage errors without falling back to an endpoint.
+    ///
+    /// Returns integrity and storage errors, so a caller cannot mistake unreadable
+    /// state for a foreign transaction.
     pub(crate) fn owns_transaction(&self, tx_hash: &[u8; 32]) -> Result<bool, WindowStoreError> {
         let Some(wire) = self.read_raw()? else {
             return Ok(false);
@@ -7167,9 +7420,8 @@ impl<'a> OperationStatus<'a> {
             }))
     }
 
-    /// The verified window, pruned in memory on the store clock. A read
-    /// applies only lifecycle pruning: it promotes and folds nothing, so it
-    /// keeps every proof and never refuses on maintenance.
+    /// The verified window, pruned in memory at the store clock. Only lifecycle
+    /// pruning runs, so a read keeps every proof and never refuses on maintenance.
     pub(super) fn read(&self) -> Result<Option<WireFile>, WindowStoreError> {
         let Some(mut wire) = self.read_raw()? else {
             return Ok(None);
@@ -7180,11 +7432,12 @@ impl<'a> OperationStatus<'a> {
         Ok(Some(wire))
     }
 
-    /// Reads progress for the exact retained classic exposure, including historical attempts.
-    /// All facts use one authenticated image and the captured store time and configuration.
-    /// This query performs no RPC, receipt access, adoption or durable write.
+    /// The progress of the retained classic exposure of `tx_hash`, historical
+    /// attempts included. Every fact comes from one authenticated image. The query
+    /// sends no request, reads no receipt and writes nothing.
     ///
     /// # Errors
+    ///
     /// Returns the verified window's integrity, keyring, clock and I/O errors.
     pub fn submission_progress(
         &self,
@@ -7260,14 +7513,13 @@ impl<'a> OperationStatus<'a> {
         Ok(None)
     }
 
-    /// Checks whether [`OperationRecorder::transition`] would accept this edge without writing anything.
-    ///
-    /// It accepts the chains and provenance the transition owner accepts, and
-    /// grants no mint, sign or send authority.
+    /// Checks whether [`OperationRecorder::transition`] would accept this edge,
+    /// without writing anything. It grants no mint, sign or send authority.
     ///
     /// # Errors
     ///
-    /// Returns the read, validation, and transition refusals of [`OperationRecorder::transition`].
+    /// The read, validation and transition refusals of
+    /// [`OperationRecorder::transition`].
     pub fn check_transition(
         &self,
         operation_id: OperationId,
@@ -7293,13 +7545,11 @@ impl<'a> OperationStatus<'a> {
         Ok(())
     }
 
-    /// The retained slot, the latest attempt's authorization and the
-    /// record's execution end once an authority stands, for resolver
-    /// inspection.
+    /// The [`ResolutionFacts`] of the record `id`.
     pub(crate) fn intent_for_resolution(
         &self,
         id: OperationId,
-    ) -> Result<(IntentSlot, Option<AuthorizationId>, Option<u64>), WindowStoreError> {
+    ) -> Result<ResolutionFacts, WindowStoreError> {
         let wire = self
             .read()?
             .ok_or_else(|| invalid("the operation is absent"))?;
@@ -7309,6 +7559,7 @@ impl<'a> OperationStatus<'a> {
             .ok_or_else(|| invalid("the operation is absent"))?;
         Ok((
             record.intent.clone(),
+            record.envelope_xdr.clone(),
             record
                 .current_attempt()
                 .map(|attempt| attempt.authorization_id),
@@ -7335,10 +7586,15 @@ impl<'a> OperationStatus<'a> {
             .iter()
             .find(|r| r.id == approval.operation_id)
             .ok_or_else(|| invalid("the approval and operation links disagree"))?;
-        Ok(Some((OperationHandle::of(operation), approval.clone())))
+        Ok(Some((
+            OperationHandle::of(operation, &wire),
+            approval.clone(),
+        )))
     }
 
-    /// Filters authenticated scheduling views before the driver's oldest-four limit.
+    /// The attempts a recovery call works on: the oldest runnable ones up to
+    /// [`MAX_RECOVERY_SELECTION`]. A transaction hash selects its attempt whatever
+    /// its schedule says.
     pub(super) fn runnable_snapshot(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -7378,15 +7634,17 @@ impl<'a> OperationStatus<'a> {
             }
         }
         candidates.sort();
-        let mut selected = Vec::new();
-        for (_, _, _, hash) in candidates.into_iter().take(MAX_RECOVERY_SELECTION) {
-            selected.extend(self.outcome_snapshot(Some(&hash))?);
-        }
-        Ok(selected)
+        Ok(candidates
+            .into_iter()
+            .take(MAX_RECOVERY_SELECTION)
+            .flat_map(|(_, _, _, hash)| classic_from_window(&wire, Some(&hash), false))
+            .map(|(attempt, _)| attempt)
+            .collect())
     }
 
-    /// Reads selected release markers together, including terminal attempts.
-    /// An absent attempt or changed exposure has an unavailable marker.
+    /// Whether each of `attempts` holds a matched sequence release, terminal
+    /// attempts included. `None` for an attempt that is gone or whose exposure
+    /// changed.
     pub(super) fn sequence_release_states(
         &self,
         attempts: &[RecoveryAttempt],
@@ -7413,14 +7671,15 @@ impl<'a> OperationStatus<'a> {
             .collect())
     }
 
-    /// Reads the four oldest selectable exposed classic attempts
-    /// (`SentOutcomeUnknown`, exposed `Sending`, or `Cancelled` without a
-    /// decision) for the outcome stage, attempts with a recorded sequence
-    /// release included. A transaction hash selects only its matching
-    /// attempt, released or not.
+    /// The oldest attempts recovery can still decide, up to
+    /// [`MAX_RECOVERY_SELECTION`]. Attempts with a recorded sequence release are
+    /// included, since a release proves no outcome. A transaction hash selects only
+    /// its matching attempt.
     ///
     /// # Errors
-    /// Returns every integrity, keyring, clock and I/O error of the verified window read.
+    ///
+    /// Returns every integrity, keyring, clock and I/O error of the verified window
+    /// read.
     pub(crate) fn outcome_snapshot(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -7432,9 +7691,8 @@ impl<'a> OperationStatus<'a> {
             .collect())
     }
 
-    /// Every retained classic attempt, each with whether the driver can select
-    /// it: an undecided classic exposure in `Sending`, `SentOutcomeUnknown`,
-    /// or `Cancelled`.
+    /// Every retained exposed classic attempt, each with whether recovery can still
+    /// decide it.
     pub(super) fn reporting_snapshot(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -7447,76 +7705,10 @@ impl<'a> OperationStatus<'a> {
         tx_hash: Option<&[u8; 32]>,
         reporting: bool,
     ) -> Result<Vec<(RecoveryAttempt, bool)>, WindowStoreError> {
-        let Some(wire) = self.read()? else {
-            return Ok(Vec::new());
-        };
-        let mut attempts = Vec::new();
-        for record in records(&wire) {
-            if record.kind.is_x402() {
-                continue;
-            }
-            for attempt in &record.attempts {
-                let Some(exposure) = &attempt.exposure else {
-                    continue;
-                };
-                let ExposureIdentity::Classic {
-                    tx_hash: stored_hash,
-                    ..
-                } = &exposure.identity
-                else {
-                    continue;
-                };
-                let selectable = classic_selectable(record, attempt);
-                // A matched release stays selected until a decision resolves it.
-                if (!reporting && !selectable) || tx_hash.is_some_and(|hash| hash != stored_hash) {
-                    continue;
-                }
-                let recovery = attempt.recovery.clone().unwrap_or_default();
-                let selected = RecoveryAttempt {
-                    operation_id: record.id,
-                    attempt_index: attempt.index,
-                    exposure: exposure.identity.clone(),
-                    started_at_ms: attempt.started_at_ms,
-                    send_by_ms: attempt.send_by_ms,
-                    pre_exposure_ledger: attempt.pre_exposure_ledger,
-                    recovery: recovery.snapshot(),
-                    recovery_run: RecoveryRunSnapshot::of(
-                        record.id,
-                        attempt,
-                        attempt_account(&wire, attempt).as_deref(),
-                    ),
-                    sequence_released: attempt.sequence_released.is_some(),
-                    reservation_present: wire.authorizations.iter().any(|auth| {
-                        auth.id == attempt.authorization_id && auth.reservation.is_some()
-                    }),
-                    generation: wire.generation,
-                    account: attempt_account(&wire, attempt),
-                    sequence_release: attempt.sequence_released.as_ref().map(|released| {
-                        SequenceReleaseInput {
-                            primary_ledger: released.primary_ledger,
-                            witness_ledger: released.witness_ledger,
-                            min_close_time_ms: released.min_close_time_ms,
-                        }
-                    }),
-                };
-                attempts.push((selected, selectable));
-            }
-        }
-        attempts.sort_by_key(|(attempt, _)| {
-            (
-                attempt.started_at_ms,
-                attempt.operation_id.to_hex(),
-                attempt.attempt_index,
-            )
-        });
-        if !reporting {
-            attempts.truncate(if tx_hash.is_some() {
-                1
-            } else {
-                MAX_RECOVERY_SELECTION
-            });
-        }
-        Ok(attempts)
+        Ok(self
+            .read()?
+            .map(|wire| classic_from_window(&wire, tx_hash, reporting))
+            .unwrap_or_default())
     }
 
     /// Every committed recovery decision of a retained record: terminal
@@ -7552,11 +7744,8 @@ impl<'a> OperationStatus<'a> {
         Ok(decisions)
     }
 
-    /// Every release obligation the verified window holds at `observation`,
-    /// or at the stored observation when `None` is passed. Obligations are
-    /// x402 entries strictly past their expiration ledger and terminal
-    /// classic attempts whose exposed authorization has no release row.
-    /// Obligations take no classic recovery slot.
+    /// Every release obligation due at `observation`, or at the stored observation
+    /// when `None` is passed. Untimed terminal ones are always included.
     ///
     /// # Errors
     ///
@@ -7583,12 +7772,10 @@ impl<'a> OperationStatus<'a> {
             .collect())
     }
 
-    /// Every release obligation the verified window holds before its proof,
-    /// with the structural checks of [`Self::release_obligations`] and no
-    /// observation. A transaction hash selects only the classic attempt
-    /// that exposed it. A candidate proves nothing and adopts nothing; only
-    /// [`Self::release_obligations`] at a verified observation names the
-    /// due ones.
+    /// Every release obligation the verified window holds, due or not. A
+    /// transaction hash selects only the classic attempt that exposed it. A
+    /// candidate proves nothing: [`Self::release_obligations`] at a verified
+    /// observation names the due ones.
     ///
     /// # Errors
     ///
@@ -7687,9 +7874,8 @@ impl<'a> OperationStatus<'a> {
     /// names that signed envelope hash; an x402 attempt and an attempt
     /// before its exposure name none.
     ///
-    /// The read takes no lock: the caller holds the window guard across it,
-    /// so no writer advances the file between the read and the caller's use
-    /// of the answer.
+    /// The read takes no lock. A caller that acts on the answer holds the window
+    /// guard across it, so no writer advances the file in between.
     ///
     /// # Errors
     ///
@@ -7763,13 +7949,12 @@ impl<'a> OperationStatus<'a> {
         native_reserved(&wire, observation.as_ref())
     }
 
-    /// The retained native exposure usable with this exact balance observation.
+    /// The native stroops still reserved at this balance observation.
     ///
-    /// Missing amounts refuse only this projection. Lifecycle and diagnostic
-    /// reads remain available. The sum counts every native obligation in
-    /// effect only on a file that carries the native coverage marker, at an
-    /// observation at or past both admissible floors, as
-    /// [`super::refuse_uncovered_floor`] requires of a passing floor.
+    /// The sum covers every native obligation in effect only on a file that carries
+    /// the native coverage marker, at an observation at or past both admissible
+    /// floors. Otherwise it refuses, and other reads stay available. `verified` is
+    /// the window a caller already read under its lock.
     ///
     /// # Errors
     ///
@@ -7780,13 +7965,38 @@ impl<'a> OperationStatus<'a> {
     pub(super) fn floor_reserved_stroops(
         &self,
         observation: Option<WindowObservation>,
+        verified: Option<WireFile>,
     ) -> Result<u64, WindowStoreError> {
         let unread = || WindowStoreError::PolicyDenied {
             reason: Box::new(stellar_agent_core::policy::DenyReason::AccountUnread),
         };
         let observation = observation.ok_or_else(unread)?;
-        let wire = self.read()?.ok_or_else(unread)?;
+        let wire = match verified {
+            Some(mut wire) => {
+                super::store::prune_lifecycle(&mut wire, now_ms()?);
+                wire
+            }
+            None => self.read()?.ok_or_else(unread)?,
+        };
         super::accounting::floor_reserved(&wire, &observation)
+    }
+}
+
+impl OperationStatus<'_> {
+    /// The verified window for a pair lookup of `fact`.
+    ///
+    /// A read error answers like an absent file, so the pair stays held. A release
+    /// without evidence could give a new transaction the sequence of one that is
+    /// already signed. The lookups cannot report the error, so only the log tells it
+    /// from an absent release.
+    fn read_for_pair(&self, fact: &str) -> Option<WireFile> {
+        self.read_raw().unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.submission_code(),
+                "operation store: {fact} could not be read; the pair stays held"
+            );
+            None
+        })
     }
 }
 
@@ -7797,20 +8007,21 @@ impl SequenceReleases for OperationStatus<'_> {
         sequence: i64,
         identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
     ) -> bool {
-        self.read_raw().ok().flatten().is_some_and(|mut wire| {
-            if wire.version < super::store::WIRE_VERSION_PAIR_OWNERSHIP {
-                backfill_pair_releases(&mut wire);
-            }
-            super::ledger::PairReleases {
-                wire: &wire,
-                chain: ChainScope::for_chain(self.profile.chain_id),
-            }
-            .pair_released(source, sequence, identity)
-        })
+        self.read_for_pair("a pair release")
+            .is_some_and(|mut wire| {
+                if wire.version < super::store::WIRE_VERSION_PAIR_OWNERSHIP {
+                    backfill_pair_releases(&mut wire);
+                }
+                super::ledger::PairReleases {
+                    wire: &wire,
+                    chain: ChainScope::for_chain(self.profile.chain_id),
+                }
+                .pair_released(source, sequence, identity)
+            })
     }
 
     fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
-        let wire = self.read_raw().ok().flatten()?;
+        let wire = self.read_for_pair("an unsigned identity")?;
         super::ledger::PairReleases {
             wire: &wire,
             chain: ChainScope::for_chain(self.profile.chain_id),
@@ -7829,14 +8040,13 @@ impl SequenceReleases for OperationStatus<'_> {
     }
 }
 
-/// The receipt facts of a claim, or of a gate, that continues one operation:
-/// committed sequence releases, and the attempts of that operation whose
-/// receipts may carry its approval nonce.
+/// The receipt facts of a claim or a gate that continues one operation:
+/// committed sequence releases, and the attempts whose receipts may carry its
+/// approval nonce.
 ///
-/// A holder carries the nonce when its signed envelope names an exposed
-/// attempt of the canonical operation that ended in a checked
-/// non-inclusion. The reads take no lock; a claim holds the window lock
-/// across them.
+/// A receipt carries the nonce when its signed envelope names an exposed attempt
+/// of the canonical operation that ended in a checked non-inclusion. The reads
+/// take no lock; a claim holds the window lock across them.
 pub struct ApprovalLineage<'a> {
     status: OperationStatus<'a>,
     operation: Option<OperationId>,
@@ -7958,22 +8168,22 @@ pub(crate) mod tests {
 
     use serial_test::serial;
     use stellar_agent_core::audit_log::schema::{EventKind, EvidenceSeqRange};
-    use stellar_agent_core::mainnet::decision::AuthorityScope;
     use stellar_agent_core::policy::pin::{self, Pin, PinScope};
     use stellar_agent_core::policy::v1::criteria::state_store::{
         StateKey, WindowEntry, WindowLimit,
     };
+    use stellar_agent_core::protected::decision::AuthorityScope;
     use stellar_agent_test_support::keyring_mock;
     use tempfile::TempDir;
 
     use super::super::reset_test::{owner_of, signed_by};
     use super::*;
+    use crate::checked::digest::BindingFacts;
+    use crate::checked::types::{AuthorizationDomain, CheckedConsumer};
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::digest::BindingFacts;
-    use crate::mainnet::types::{AuthorizationDomain, MainnetConsumer};
-    use crate::policy_state::ChainScope;
     use crate::policy_state::ledger::{ClaimExpect, DomainBinding, PolicyAuthorityBinding};
     use crate::policy_state::store::{RETENTION_MS, ResetConsent, ResetError};
+    use crate::policy_state::{ChainScope, NativeReservation};
 
     mod ephemeral;
     pub(crate) mod progress;
@@ -8036,7 +8246,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn outbox_drain_never_reacquires_the_window_lock() {
         use std::sync::Arc;
@@ -8172,7 +8382,7 @@ pub(crate) mod tests {
         pub(crate) sink: Sink,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
-        consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+        consent: Option<stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture>,
         /// Keeps the unkeyed fixture's legacy payment consent unenforced, as
         /// the approvals fixture does; a fixture without approvals needs none.
         _unpublished: Option<super::super::approvals::ConsentEvidenceDisableGuard>,
@@ -8210,7 +8420,9 @@ pub(crate) mod tests {
         /// [`Self::approve`] can record durable approvals.
         pub(crate) fn with_approvals() -> Self {
             let consent =
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new("ops");
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                    "ops",
+                );
             let dir = TempDir::new().unwrap();
             let mut profile = consent.profile().clone();
             profile.audit_log_path = dir.path().join("audit.jsonl");
@@ -8224,7 +8436,9 @@ pub(crate) mod tests {
         pub(crate) fn with_profile(
             dir: TempDir,
             profile: Profile,
-            consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
+            consent: Option<
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+            >,
         ) -> Self {
             let store = PersistedWindowStore::at_path(dir.path().join("ops.window"));
             let unpublished = consent.as_ref().map(|fixture| {
@@ -8349,6 +8563,18 @@ pub(crate) mod tests {
             })
         }
 
+        fn revoke(&mut self, operation: OperationId) {
+            let approval = self.record(operation).approval_record_id.unwrap();
+            super::super::approvals::ApprovalRecorder::new(
+                &self.store,
+                &self.profile,
+                &mut self.sink,
+                "revoke",
+            )
+            .revoke(approval)
+            .unwrap();
+        }
+
         /// Records a durable approval of `operation` on the fixture clock:
         /// its pending record and the operator's consent, through the
         /// producer facades, and returns its authority.
@@ -8418,8 +8644,8 @@ pub(crate) mod tests {
                 approval_operation: None,
                 chain: self.profile.chain_id,
                 consumer: match binding.domain() {
-                    AuthorizationDomain::Soroban => MainnetConsumer::X402Create,
-                    _ => MainnetConsumer::CliPay,
+                    AuthorizationDomain::Soroban => CheckedConsumer::X402Create,
+                    _ => CheckedConsumer::CliPay,
                 },
                 binding,
                 policy_sequence: 7,
@@ -8495,8 +8721,8 @@ pub(crate) mod tests {
             minted: &MintedRecord,
         ) -> super::super::ledger::ConsumeExpect {
             use super::super::ledger::ConsumeExpect;
-            use crate::mainnet::digest::entries_digest;
-            use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+            use crate::checked::digest::entries_digest;
+            use crate::checked::types::{AuditFacts, RecomputedFacts};
             let audit = AuditFacts {
                 segment: [0; 32],
                 log_path_digest: [5; 32],
@@ -8663,6 +8889,7 @@ pub(crate) mod tests {
             payer: SOURCE.to_owned(),
             pay_to: SOURCE.to_owned(),
             amount: amount.to_owned(),
+            home_domain: None,
         }
     }
 
@@ -8673,7 +8900,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn request(business_id: &str, intent: IntentSlot) -> OpenRequest {
+    pub(crate) fn request(business_id: &str, intent: IntentSlot) -> OpenRequest {
         let kind = match intent {
             IntentSlot::X402 { .. } => OperationKind::X402Payment,
             IntentSlot::Envelope { .. } | IntentSlot::Canonical { .. } => OperationKind::Pay,
@@ -8773,7 +9000,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_emitted_kinds_survive_eviction() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8819,7 +9046,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn evidence_key_is_kind_and_observed_ledger() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -8887,7 +9114,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_evidence_eviction_tie_breaks_on_sequence() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9023,7 +9250,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn outcome_snapshot_selects_oldest_eligible_and_targets_by_hash() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9101,23 +9328,29 @@ pub(crate) mod tests {
         // Protected profiles report the authentication mismatch as an unverifiable state in either build.
         assert_eq!(
             format!("{error:?}"),
-            "MainnetStateUnverifiable { defect: HmacInvalid }"
+            "ProtectedStateUnverifiable { defect: HmacInvalid }"
         );
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_returns_new_replay_resumable_and_conflict() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fx = Fx::new();
+        let mut fx = Fx::with_approvals();
         let a = fx.open_new(&request("order-1", canonical(1)));
         assert_eq!(a.state(), OperationState::Prepared);
         assert!(matches!(
             fx.open(&request("order-1", canonical(1))).unwrap(),
             OpenOutcome::Resumable(handle) if handle.id() == a.id()
+        ));
+        fx.approve(a.id());
+        fx.revoke(a.id());
+        assert!(matches!(
+            fx.open(&request("order-1", canonical(1))),
+            Err(WindowStoreError::OperationApprovalRevoked)
         ));
         for other in [canonical(2), x402([1; 32])] {
             let before = fx.generation();
@@ -9168,8 +9401,98 @@ pub(crate) mod tests {
         assert_ne!(reopened.id(), a.id());
     }
 
+    /// An x402 id opens again only for its own tool and home domain, as an
+    /// open record, an ended one and a tombstone. A record of the
+    /// authenticated tool without a home domain opens for no x402 call.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
+    #[serial]
+    fn an_x402_business_id_belongs_to_one_tool_and_home_domain() {
+        use stellar_agent_core::approval::subject::approval_subject_x402_authenticated;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let x402_request = |id: &str, authenticated: bool, domain: Option<&str>| {
+            let mut request = request(id, x402([1; 32]));
+            if let IntentSlot::X402 { intent, .. } = &mut request.intent {
+                intent.home_domain = domain.map(str::to_owned);
+            }
+            if authenticated {
+                request.kind = OperationKind::X402AuthenticatedPayment;
+                request.tool = OperationTool::X402AuthenticatedPayment;
+            }
+            request
+        };
+        let mut fx = Fx::new();
+        fx.open_new(&x402_request("create", false, None));
+        assert!(fx.wire().version < 23);
+        fx.open_new(&x402_request("signed-in", true, Some("a.example")));
+        assert_eq!(fx.wire().version, 23);
+        let mut earlier = fx.wire();
+        earlier.version = 22;
+        assert!(super::super::store::check_snapshot(&earlier).is_err());
+        fx.open_new(&x402_request("earlier", true, None));
+        let calls = [
+            (false, None),
+            (true, Some("a.example")),
+            (true, Some("b.example")),
+        ];
+        let owners = [
+            ("create", Some(0)),
+            ("signed-in", Some(1)),
+            ("earlier", None),
+        ];
+        let check = |fx: &mut Fx, state: &str| {
+            for (id, owner) in owners {
+                for (n, (authenticated, domain)) in calls.into_iter().enumerate() {
+                    let outcome = fx.open(&x402_request(id, authenticated, domain)).unwrap();
+                    assert_eq!(
+                        !matches!(outcome, OpenOutcome::Conflict),
+                        owner == Some(n),
+                        "{state} {id}, call {n}: {outcome:?}"
+                    );
+                }
+            }
+        };
+        check(&mut fx, "open");
+        let ids: Vec<_> = records(&fx.wire()).iter().map(|record| record.id).collect();
+        for id in ids {
+            fx.recorder()
+                .transition(
+                    id,
+                    None,
+                    OperationState::Expired,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+        }
+        check(&mut fx, "ended");
+        fx.clock.set(T0 + TERMINAL_RETENTION_MS);
+        fx.open_new(&request("later", canonical(3)));
+        let wire = fx.wire();
+        let digests: Vec<_> = tombstones(&wire).iter().map(|t| t.intent_digest).collect();
+        assert_eq!(
+            digests,
+            [
+                [1; 32],
+                approval_subject_x402_authenticated(&[1; 32], "a.example"),
+                [1; 32]
+            ]
+        );
+        for (n, (authenticated, domain)) in calls.into_iter().enumerate() {
+            let outcome = fx
+                .open(&x402_request("signed-in", authenticated, domain))
+                .unwrap();
+            assert_eq!(
+                !matches!(outcome, OpenOutcome::Conflict),
+                n == 1,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial(clock)]
     #[serial]
     fn envelope_record_retry_with_the_same_intent_resumes_with_the_stored_envelope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9196,7 +9519,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn envelope_record_expiry_is_capped_at_max_time() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9218,7 +9541,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn begin_attempt_refuses_another_envelope_for_an_envelope_record() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9280,17 +9603,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn waiting_operations_cap_refuses_the_seventeenth() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut fx = Fx::new();
+        let mut fx = Fx::with_approvals();
         let mut handles = Vec::new();
-        for n in 0..16_u8 {
+        for n in 0..u8::try_from(MAX_WAITING_OPERATIONS).unwrap() {
             handles.push(fx.open_new(&request(&format!("order-{n}"), canonical(n))));
         }
+        let handle = &handles[1];
+        fx.approve(handle.id());
         let before = fx.generation();
         let error = fx.open(&request("order-16", canonical(16))).unwrap_err();
         assert!(matches!(
@@ -9299,9 +9624,15 @@ pub(crate) mod tests {
                 detail: CapacityDetail::WaitingOperations
             }
         ));
-        assert_eq!(code(&error), "operation.capacity");
+        let full = crate::operation_entry::operation_refusal(error);
+        assert_eq!(full.code(), "operation.capacity");
+        assert_eq!(
+            full.message(),
+            "too many prepared actions of this profile wait (waiting_operations); \
+            send one, revoke one with `stellar-agent approve revoke`, or wait until one expires; nothing was recorded"
+        );
         assert_eq!(fx.generation(), before);
-        assert_eq!(records(&fx.wire()).len(), 16);
+        assert_eq!(records(&fx.wire()).len(), MAX_WAITING_OPERATIONS);
 
         fx.recorder()
             .transition(
@@ -9312,10 +9643,42 @@ pub(crate) mod tests {
             )
             .unwrap();
         fx.open_new(&request("order-16", canonical(16)));
+
+        revoke_and_refuse_policy_attempt(&mut fx, handle, 1);
+        fx.open_new(&request("order-17", canonical(17)));
+    }
+
+    fn revoke_and_refuse_policy_attempt(fx: &mut Fx, handle: &OperationHandle, next: u8) {
+        fx.revoke(handle.id());
+        let before = fx.generation();
+        let mint = fx.operation_mint_request(handle, tx(next), fx.policy(), vec![]);
+        let error =
+            crate::operation_entry::operation_refusal(fx.begin_mint(handle, &mint).unwrap_err());
+        assert_eq!(error.code(), "approval.revoked");
+        assert_eq!(
+            error.to_string(),
+            stellar_agent_core::ApprovalFailure::revoked().to_string()
+        );
+        assert_eq!(fx.generation(), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial]
+    fn revoked_approval_blocks_policy_retry_after_non_inclusion() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fx = Fx::with_approvals();
+        let handle = fx.open_new(&request("retry", canonical(1)));
+        let authority = fx.approve(handle.id());
+        fx.not_included_attempt_under(&handle, 1, authority);
+        let before = fx.record(handle.id());
+        assert_eq!(before.state, OperationState::NotIncluded);
+        revoke_and_refuse_policy_attempt(&mut fx, &handle, 2);
+        assert_eq!(fx.record(handle.id()), before);
+    }
+
+    #[test]
+    #[serial(clock)]
     #[serial]
     fn begin_attempt_refuses_an_open_attempt_and_a_ninth() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9345,7 +9708,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn longest_transition_path_fits_commit_ids() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9420,7 +9783,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_edge_outside_the_table_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9479,7 +9842,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn expose_after_not_sent_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9513,7 +9876,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn begin_attempt_refuses_oversized_envelope_before_mint() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9760,7 +10123,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn largest_record_fits_m() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -9832,7 +10195,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     #[allow(
         clippy::too_many_lines,
@@ -10053,7 +10416,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn free_text_bounds_measure_serialized_bytes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10139,7 +10502,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn sweep_adopts_waiting_operation_before_restart() {
         for expired in [false, true] {
@@ -10295,7 +10658,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn sweep_marks_open_unused_with_an_always_row_and_keeps_claimed() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10345,7 +10708,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_retires_unused_reservation_atomically() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10449,7 +10812,7 @@ pub(crate) mod tests {
     /// its holds and gets no row, and a file naming an open one under an
     /// exposure refuses the remint before any write.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn retire_after_expose_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10523,7 +10886,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn unexposed_sending_after_authorization_expiry_records_not_sent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10602,7 +10965,7 @@ pub(crate) mod tests {
     /// commits, and `false` for the unsigned envelope digests the records
     /// bind and for a hash no exposure names.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn sequence_releases_reads_by_envelope_hash() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10666,7 +11029,7 @@ pub(crate) mod tests {
     /// claimed. The committed exposure means its bytes may have reached the
     /// network.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_exposed_sending_attempt_never_recovers_as_not_sent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10675,6 +11038,16 @@ pub(crate) mod tests {
         let mut fx = Fx::new();
         let handle = fx.open_new(&request("order-1", canonical(1)));
         let auth_id = exposed_attempt(&mut fx, &handle, 1, &classic_exposure(1), vec![]);
+        assert!(
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::NotSent,
+                    &TransitionEvidence::default(),
+                )
+                .is_err()
+        );
         let now = fx.now();
         rewrite_auth(&fx, auth_id, |auth| {
             auth.state = AuthorizationState::Invalidated;
@@ -10688,10 +11061,22 @@ pub(crate) mod tests {
         assert_eq!(record.state, OperationState::Sending);
         assert_eq!(record.attempts[0].outcome, None);
         assert!(record.attempts[0].exposure.is_some());
+
+        fx.recorder().seed_legacy_not_sent(handle.id(), 1).unwrap();
+        let before = fx.record(handle.id());
+        fx.recorder()
+            .transition(
+                handle.id(),
+                Some(1),
+                OperationState::NotSent,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        assert_eq!(fx.record(handle.id()), before);
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claimed_unexposed_attempt_stays_sending() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10714,7 +11099,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn unreleased_reservation_blocks_compaction() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10816,7 +11201,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn late_release_ordinary_pruning_raises_floor() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10899,7 +11284,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn mainnet_reset_keeps_the_floors() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -10978,7 +11363,7 @@ pub(crate) mod tests {
             profile: "ops".to_owned(),
             chain: Caip2::Mainnet,
             domain: AuthorizationDomain::Transaction,
-            consumer: MainnetConsumer::CliPay,
+            consumer: CheckedConsumer::CliPay,
             content_digest: binding.content_digest(),
             binding,
             state: AuthorizationState::Expired,
@@ -11107,7 +11492,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn history_incomplete_survives_restart_and_eviction() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11170,7 +11555,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn evidence_cap_evicts_lowest_ledger_and_keeps_the_watermark() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11224,7 +11609,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn record_evidence_appends_one_audit_row_with_a_contiguous_range() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11335,7 +11720,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn audit_append_failure_commits_nothing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11420,7 +11805,7 @@ pub(crate) mod tests {
     /// transitions, both decision outcomes and non-inclusion, both expiry
     /// paths and the x402 obligation expiry.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn committed_batch_holds_every_state_edge() {
         use OperationState as S;
@@ -11680,7 +12065,7 @@ pub(crate) mod tests {
     /// the commit is durable. A failed optional compaction still returns
     /// success and publishes its edge.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn committed_batch_is_empty_without_a_commit() {
         use super::super::store::{
@@ -11758,7 +12143,7 @@ pub(crate) mod tests {
     /// An expiry a lookup commits stays in the recorder's batch when the
     /// recorder's next step refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn committed_batch_keeps_changes_before_a_later_error() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11790,7 +12175,7 @@ pub(crate) mod tests {
     /// Each drain moves the accumulated edges out once, with the record's
     /// identity, business id and approval link.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recorder_drains_once() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11831,7 +12216,7 @@ pub(crate) mod tests {
     /// A transition another recorder commits reaches this recorder's
     /// verified reads, never its batch.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn external_commits_add_no_notice() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11857,7 +12242,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn record_observation_writes_no_audit_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -11912,7 +12297,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn list_since_returns_open_and_recently_closed() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12030,11 +12415,21 @@ pub(crate) mod tests {
     ) -> AuthorizationId {
         let mint = fx.operation_mint_request(handle, tx(n), fx.policy(), holds);
         let started = fx.begin_mint(handle, &mint).unwrap();
-        fx.claim(&mint, started.minted.as_ref().unwrap());
+        claim_and_expose(fx, handle, &mint, &started, identity);
+        started.authorization_id
+    }
+
+    fn claim_and_expose(
+        fx: &mut Fx,
+        handle: &OperationHandle,
+        mint: &MintRequest,
+        started: &AttemptStarted,
+        identity: &ExposureIdentity,
+    ) {
+        fx.claim(mint, started.minted.as_ref().unwrap());
         fx.recorder()
             .expose(handle.id(), started.attempt_index, identity, None)
             .unwrap();
-        started.authorization_id
     }
 
     fn step(fx: &mut Fx, handle: &OperationHandle, attempt: Option<u32>, to: OperationState) {
@@ -12066,7 +12461,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn expose_refuses_an_unclaimed_authorization() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12104,7 +12499,7 @@ pub(crate) mod tests {
     /// the expiry sweep or a reset, even when it was never claimed; its record
     /// stays `Sending` or `SentOutcomeUnknown`.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_exposed_authorization_expires_without_a_release_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12165,7 +12560,7 @@ pub(crate) mod tests {
     /// A reset of an ended operation keeps an exposed authorization that
     /// still holds capacity without a release row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_writes_no_row_for_an_exposed_authorization() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12199,7 +12594,7 @@ pub(crate) mod tests {
     /// An approval nonce whose earlier authorization was claimed carries no
     /// remint, even after that authorization expired.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn remint_refuses_after_a_claimed_expired_carrier() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12220,7 +12615,7 @@ pub(crate) mod tests {
             matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalNonceReused
+                    precondition: CheckedPrecondition::ApprovalNonceReused
                 }
             ),
             "{error:?}"
@@ -12231,7 +12626,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn sent_outcome_unknown_needs_a_committed_exposure() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12274,7 +12669,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn payload_released_needs_a_committed_exposure() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12315,7 +12710,7 @@ pub(crate) mod tests {
     /// the commit that ends its operation; seven days and one retention later
     /// the record compacts and the authorization is pruned.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_invalidated_linked_authorization_is_released_when_its_operation_ends() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12368,11 +12763,201 @@ pub(crate) mod tests {
         assert!(wire.authorizations.iter().all(|auth| auth.id != minted.id));
     }
 
+    /// What one row of the release table does to an open authorization before
+    /// it is invalidated.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Holder {
+        /// Never claimed, not exposed, linking no operation.
+        Free,
+        /// Claimed for signing.
+        Claimed,
+        /// Named by a committed exposure, without a recorded claim.
+        Exposed,
+        /// Linked to an operation that has not ended.
+        Live,
+        /// Never claimed, without recorded native amounts.
+        NoAmounts,
+    }
+
+    /// Mints one authorization in the state `holder` names and returns it.
+    fn held_authorization(fx: &mut Fx, holder: Holder) -> AuthorizationId {
+        let amounts = Some(NativeReservation {
+            debit_stroops: 25,
+            fee_stroops: 300,
+        });
+        let id = match holder {
+            Holder::Exposed => {
+                let handle = fx.open_new(&request("order-1", canonical(1)));
+                let id = exposed_attempt(fx, &handle, 1, &classic_exposure(1), vec![]);
+                // The exposure alone has to keep the amounts, so neither a
+                // claim nor an operation link does.
+                rewrite_auth(fx, id, |auth| {
+                    auth.state = AuthorizationState::Open;
+                    auth.claimed_ms = None;
+                    auth.operation = None;
+                });
+                id
+            }
+            Holder::Live => {
+                let handle = fx.open_new(&request("order-1", linkable(1)));
+                let linked = linked_mint(fx, &handle, tx(1), fx.fresh_policy(), 1);
+                fx.store
+                    .mint_authorization(&fx.profile, &linked)
+                    .unwrap()
+                    .id
+            }
+            Holder::Free | Holder::Claimed | Holder::NoAmounts => {
+                let request = fx.mint_request(tx(1), fx.policy(), vec![]);
+                let minted = fx.store.mint_authorization(&fx.profile, &request).unwrap();
+                if holder == Holder::Claimed {
+                    fx.claim(&request, &minted);
+                }
+                minted.id
+            }
+        };
+        rewrite_auth(fx, id, |auth| {
+            auth.native_reservation = amounts.filter(|_| holder != Holder::NoAmounts);
+        });
+        id
+    }
+
+    /// Which invalidated authorizations release their native amounts: when
+    /// they are invalidated, and when a later write finds them stored
+    /// without a release row.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn only_an_unspendable_invalidation_releases() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for (holder, on_invalidation, on_heal) in [
+            (Holder::Free, true, true),
+            (Holder::Claimed, false, false),
+            (Holder::Exposed, false, false),
+            (Holder::Live, false, false),
+            // A stored record without amounts can come from a build that
+            // records no claim, so only a fresh invalidation releases it.
+            (Holder::NoAmounts, true, false),
+        ] {
+            let mut fx = Fx::new();
+            let id = held_authorization(&mut fx, holder);
+            let invalidated = fx
+                .store
+                .invalidate_authorization(&fx.profile, id, "abandoned")
+                .unwrap();
+            assert_eq!(invalidated, holder != Holder::Claimed, "{holder:?}");
+            assert_eq!(
+                fx.auth(id).native_release.map(|release| release.class),
+                on_invalidation.then_some(ReleaseClass::ProvedUnspent),
+                "{holder:?} on invalidation"
+            );
+            assert_eq!(
+                fx.auth(id).disposition == Some(Disposition::Unused),
+                on_invalidation,
+                "{holder:?} on invalidation"
+            );
+
+            // The sweep runs on an image in memory: the store refuses a file
+            // whose invalidated record carries a claim.
+            let mut fx = Fx::new();
+            let id = held_authorization(&mut fx, holder);
+            let mut wire = fx.wire();
+            wire.holds.clear();
+            let index = wire
+                .authorizations
+                .iter()
+                .position(|auth| auth.id == id)
+                .unwrap();
+            let auth = &mut wire.authorizations[index];
+            auth.state = AuthorizationState::Invalidated;
+            auth.settled_ms = Some(T0);
+            auth.invalidation = Some("abandoned".to_owned());
+            assert_eq!(
+                super::super::ledger::sweep_expired(&mut wire, T0),
+                on_heal,
+                "{holder:?} reports its release"
+            );
+            assert_eq!(
+                wire.authorizations[index]
+                    .native_release
+                    .map(|release| release.class),
+                on_heal.then_some(ReleaseClass::ProvedUnspent),
+                "{holder:?} on the next write"
+            );
+        }
+    }
+
+    /// An invalidated authorization of a live `Sending` attempt keeps its
+    /// record past the retention, so the attempt still ends as `NotSent`.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn an_invalidated_sending_attempt_ends_after_the_retention() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-1", canonical(1)));
+        let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![]);
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        let id = started.authorization_id;
+        rewrite_auth(&fx, id, |auth| {
+            auth.native_reservation = Some(NativeReservation {
+                debit_stroops: 25,
+                fee_stroops: 300,
+            });
+        });
+        assert!(
+            fx.store
+                .invalidate_authorization(&fx.profile, id, "abandoned")
+                .unwrap()
+        );
+        fx.clock
+            .set(T0 + TERMINAL_RETENTION_MS + RETENTION_MS + APPROVAL_MS + 1);
+        fx.prune_now();
+        assert_eq!(fx.record(handle.id()).state, OperationState::Sending);
+        let now = fx.now();
+        assert_eq!(fx.recorder().expire_due(now).unwrap(), 1);
+        assert_eq!(fx.record(handle.id()).state, OperationState::NotSent);
+    }
+
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn begin_linked_refuses_an_expired_authority_after_adoption() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let mut open = request("order-1", linkable(1));
+        open.rule_ttl_ms = Some(APPROVAL_MS + TTL_MS);
+        let handle = fx.open_new(&open);
+        let linked = linked_mint(&fx, &handle, tx(1), fx.policy(), 1);
+        let minted = fx.store.mint_authorization(&fx.profile, &linked).unwrap();
+        let now = fx.auth(minted.id).authority_end_ms() + 1;
+        fx.clock.set(now);
+        assert!(minted.expires_at_ms < now && now < handle.waiting_expires_at_ms());
+
+        let before = file_bytes(&fx);
+        let error = begin_linked(&mut fx, &handle).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WindowStoreError::AuthorizationRefused {
+                    precondition: CheckedPrecondition::Expired
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(file_bytes(&fx), before);
+    }
+
     /// A waiting record whose waiting expiry passed refuses a new attempt
     /// without a write; adoption through a linked open authorization still
     /// starts one.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn begin_attempt_refuses_after_the_waiting_expiry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12391,7 +12976,7 @@ pub(crate) mod tests {
             matches!(
                 error,
                 WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::Expired
+                    precondition: CheckedPrecondition::Expired
                 }
             ),
             "{error:?}"
@@ -12430,7 +13015,7 @@ pub(crate) mod tests {
     /// in milliseconds for one with it. Each form refuses the other exposure,
     /// and a cancellation without a clear refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn clear_writes_the_unknown_row_in_its_commit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12514,7 +13099,7 @@ pub(crate) mod tests {
     /// An unknown outcome keeps its reservation unreleased through expiry
     /// passes and every other step until the operator clear.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn no_unknown_row_without_the_clear() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12550,7 +13135,7 @@ pub(crate) mod tests {
     /// record holds has its audit row after another operation's mint, an
     /// expiry pass and a reset.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn transition_rows_match_commit_ids() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12613,7 +13198,7 @@ pub(crate) mod tests {
     /// A claimed authorization linked to an operation that has not ended
     /// stays through one more full retention after it expired.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_claimed_expired_link_outlives_the_retention() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12646,7 +13231,7 @@ pub(crate) mod tests {
     /// A reset after a linked authorization's authority ended keeps it while
     /// it has no release row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_reset_keeps_a_link_whose_authority_ended() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12686,7 +13271,7 @@ pub(crate) mod tests {
 
     /// Plain transitions out of an exposed `SentOutcomeUnknown` record refuse without changing state or authorization release.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn plain_exits_from_exposed_unknown_outcome_are_refused() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12740,7 +13325,7 @@ pub(crate) mod tests {
 
     /// Evidence-backed recovery decisions, x402 expiry, and explicit operator clears all exit `SentOutcomeUnknown`.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn evidence_backed_exits_from_sent_outcome_unknown_succeed() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12799,6 +13384,7 @@ pub(crate) mod tests {
                         payer: SOURCE.to_owned(),
                         pay_to: SOURCE.to_owned(),
                         amount: "100".to_owned(),
+                        home_domain: None,
                     },
                 },
             );
@@ -12861,7 +13447,7 @@ pub(crate) mod tests {
 
     /// `ClearForm::for_max_time` and `SubmissionProgress::max_time` distinguish timed, untimed, x402, and absent exposures.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn clear_form_and_submission_progress_max_time() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -12942,7 +13528,7 @@ pub(crate) mod tests {
     /// an approval whose provenance is protected shows protection alone in
     /// the image, and standard records and tombstones show none.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn protection_evidence_reads_records_tombstones_and_approvals() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13011,7 +13597,7 @@ pub(crate) mod tests {
 
     /// `OperationStatus::check_transition` validates edges, clear forms, capacity, and pruning without modifying disk or audit state.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn check_transition_validates_without_writing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13221,7 +13807,7 @@ pub(crate) mod tests {
 
     /// Consumption exposure and recorder sessions carry the caller request ID, profile chain ID, and store clock into audit rows and exposure state.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn session_construction_carries_request_id_chain_id_and_clock() {
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
@@ -13230,7 +13816,7 @@ pub(crate) mod tests {
     }
 
     fn session_construction_on_chain(chain: Caip2) {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
 
         /// Audit facts carried through consumption in the session construction test.
@@ -13342,10 +13928,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn exposing_consumption_overflow_appends_no_audit() {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -13435,7 +14021,7 @@ pub(crate) mod tests {
 
     /// `OperationStatus::check_transition` passes the store clock into its session so live authorization adoption reflects current time.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn check_transition_uses_session_clock_for_adoption() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13486,7 +14072,7 @@ pub(crate) mod tests {
     /// An expiry pass over an ended record leaves an open authorization an
     /// exposure names without a release row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn expire_due_keeps_an_exposed_open_link_of_an_ended_record() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13511,7 +14097,7 @@ pub(crate) mod tests {
     /// An exposed `Sending` attempt stays `Sending` once its authorization
     /// ended unused.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn an_exposed_sending_attempt_stays_sending_after_its_authorization_ended() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13533,7 +14119,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_linking_an_ended_operation_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13559,7 +14145,7 @@ pub(crate) mod tests {
 
     /// A mint link names the operation's next attempt and no other.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mint_link_names_the_next_attempt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13602,7 +14188,7 @@ pub(crate) mod tests {
     /// operation step commits the expiry and the adoption with their audit
     /// rows.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn reset_counts_a_record_its_expiry_edge_ends() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -13704,6 +14290,17 @@ pub(crate) mod tests {
         (handle, attempt)
     }
 
+    /// A timeout gives the attempt a stored error before recovery decides it.
+    pub(super) fn timeout_evidence() -> TransitionEvidence {
+        TransitionEvidence {
+            result: Some(OperationResult {
+                error_code: Some("network.rpc_timeout".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     /// Opens the next attempt of `handle` under a claimed mint of `binding`
     /// and exposes envelope `n`. The attempt reaches an unknown outcome with
     /// reservation records and a committed sequence release.
@@ -13739,7 +14336,7 @@ pub(crate) mod tests {
                 handle.id(),
                 Some(started.attempt_index),
                 OperationState::SentOutcomeUnknown,
-                &TransitionEvidence::default(),
+                &timeout_evidence(),
             )
             .unwrap();
         let id = envelope_id(n);
@@ -13772,18 +14369,7 @@ pub(crate) mod tests {
             }
         });
         fx.recorder()
-            .record_evidence(
-                handle.id(),
-                started.attempt_index,
-                &EvidenceInput {
-                    sequence_released: Some(SequenceReleaseInput {
-                        primary_ledger: 90,
-                        witness_ledger: 90,
-                        min_close_time_ms: T0,
-                    }),
-                    ..EvidenceInput::default()
-                },
-            )
+            .record_evidence(handle.id(), started.attempt_index, &matched_release(T0))
             .unwrap();
         OperationStatus::new(&fx.store, &fx.profile)
             .outcome_snapshot(Some(&[n ^ 0x80; 32]))
@@ -13792,128 +14378,174 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// Matching endpoint evidence lets the fixture commit a checked non-inclusion.
+    pub(in crate::policy_state) fn matched_release(now: u64) -> EvidenceInput {
+        EvidenceInput {
+            sequence_released: Some(SequenceReleaseInput {
+                primary_ledger: 90,
+                witness_ledger: 90,
+                min_close_time_ms: now,
+            }),
+            ..EvidenceInput::default()
+        }
+    }
+
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn claimed_pair_recovery_preserves_holds_and_projection() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        for linked in [false, true] {
-            for swept in [false, true] {
-                for holds in [vec![], vec![hold(70)]] {
-                    let mut fx = Fx::new();
-                    let handle = linked.then(|| fx.open_new(&request("claimed", canonical(1))));
-                    let binding = DomainBinding::Transaction {
-                        unsigned_envelope_sha256: [1; 32],
-                        tx_hash: [0x81; 32],
-                        source: SOURCE.to_owned(),
-                        sequence: 101,
-                        max_time: Some(T0 / 1_000 + 60),
-                    };
-                    let mint = match &handle {
-                        Some(handle) => {
-                            fx.operation_mint_request(handle, binding, fx.policy(), holds.clone())
+        for protected_testnet in [false, true] {
+            for linked in [false, true] {
+                for swept in [false, true] {
+                    for holds in [vec![], vec![hold(70)]] {
+                        let mut fx = if protected_testnet {
+                            provenance::testnet_fx(
+                                stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+                            )
+                        } else {
+                            Fx::new()
+                        };
+                        let handle = linked.then(|| fx.open_new(&request("claimed", canonical(1))));
+                        let binding = DomainBinding::Transaction {
+                            unsigned_envelope_sha256: [1; 32],
+                            tx_hash: [0x81; 32],
+                            source: SOURCE.to_owned(),
+                            sequence: 101,
+                            max_time: Some(T0 / 1_000 + 60),
+                        };
+                        let mint = match &handle {
+                            Some(handle) => fx.operation_mint_request(
+                                handle,
+                                binding,
+                                fx.policy(),
+                                holds.clone(),
+                            ),
+                            None => fx.mint_request(binding, fx.policy(), holds.clone()),
+                        };
+                        let minted = match &handle {
+                            Some(handle) => fx.begin_mint(handle, &mint).unwrap().minted.unwrap(),
+                            None => fx.store.mint_authorization(&fx.profile, &mint).unwrap(),
+                        };
+                        fx.claim(&mint, &minted);
+                        if protected_testnet {
+                            fx.rewrite(|wire| {
+                                wire.authorizations
+                                    .iter_mut()
+                                    .for_each(|auth| auth.pair_owned = false)
+                            });
+                            let mut standard = Profile::builder_testnet_named(
+                                "ops",
+                                "stellar-agent-signer-ops",
+                                "acct",
+                                "n-svc",
+                                "n-acct",
+                            )
+                            .build();
+                            standard.audit_log_path = fx.profile.audit_log_path.clone();
+                            fx.profile = standard;
                         }
-                        None => fx.mint_request(binding, fx.policy(), holds.clone()),
-                    };
-                    let minted = match &handle {
-                        Some(handle) => fx.begin_mint(handle, &mint).unwrap().minted.unwrap(),
-                        None => fx.store.mint_authorization(&fx.profile, &mint).unwrap(),
-                    };
-                    fx.claim(&mint, &minted);
-                    if swept {
-                        fx.clock.set(T0 + TTL_MS + 1);
-                        fx.prune_now();
-                    }
-                    let (generation, subjects) = OperationStatus::new(&fx.store, &fx.profile)
-                        .detached_snapshot(Some(&[0x81; 32]))
-                        .unwrap();
-                    assert_eq!(subjects.len(), 1);
-                    let subject = &subjects[0];
-                    assert_eq!(subject.authorization, Some(minted.id));
-                    assert_eq!(subject.signed, None);
-                    assert_eq!(subject.max_time, Some(T0 / 1_000 + 60));
-                    let run = super::super::WireRecoveryRun {
-                        version: 1,
-                        exposure: "01".repeat(32),
-                        phase: super::super::recovery_run::RecoveryRunPhase::Resolved,
-                        run_started_ms: fx.now(),
-                        run_deadline_ms: fx.now() + 20_000,
-                        automatic_runs: 1,
-                        consecutive_stops: 0,
-                        stop: None,
-                        scan: None,
-                    };
-                    let proof = super::super::recovery::CheckedSubjectDecision {
-                        subject: subject.key,
-                        generation,
-                        transition: Some(DecidedTransition::Succeeded(agreed(1, "SUCCESS"))),
-                        sequence: None,
-                        digest: [0xd1; 32],
-                        ledgers: (130, 131),
-                    };
-                    fx.recorder()
-                        .write_detached_recovery(generation, subject, &run, Some(&proof))
-                        .unwrap();
-                    let wire = fx.wire();
-                    assert!(
-                        wire.holds
-                            .iter()
-                            .all(|hold| hold.authorization_id != minted.id)
-                    );
-                    let rows: Vec<_> = wire
-                        .entries
-                        .iter()
-                        .flat_map(|bucket| &bucket.records)
-                        .filter(|row| row.authorization_id == Some(minted.id))
-                        .collect();
-                    assert_eq!(rows.len(), holds.len());
-                    for row in rows {
-                        assert_eq!(row.id, envelope_id(1));
-                        assert_eq!(row.unsigned_envelope_sha256, Some([1; 32]));
-                        assert_eq!(
-                            row.signed_envelope_sha256,
-                            Some(Sha256::digest(envelope_text(1)).into())
-                        );
-                    }
-                    if let Some(handle) = handle {
-                        let record = fx.record(handle.id());
-                        assert_eq!(record.state, OperationState::Succeeded);
+                        if swept {
+                            fx.clock.set(T0 + TTL_MS + 1);
+                            fx.prune_now();
+                        }
+                        let (generation, subjects) = OperationStatus::new(&fx.store, &fx.profile)
+                            .detached_snapshot(Some(&[0x81; 32]))
+                            .unwrap();
+                        assert_eq!(subjects.len(), 1);
+                        let subject = &subjects[0];
+                        assert_eq!(subject.authorization, Some(minted.id));
+                        assert_eq!(subject.signed, None);
+                        assert_eq!(subject.max_time, Some(T0 / 1_000 + 60));
+                        let run = super::super::WireRecoveryRun {
+                            version: 1,
+                            exposure: "01".repeat(32),
+                            phase: super::super::recovery_run::RecoveryRunPhase::Resolved,
+                            run_started_ms: fx.now(),
+                            run_deadline_ms: fx.now() + 20_000,
+                            automatic_runs: 1,
+                            consecutive_stops: 0,
+                            stop: None,
+                            scan: None,
+                        };
+                        let proof = super::super::recovery::CheckedSubjectDecision {
+                            subject: subject.key,
+                            generation,
+                            transition: Some(DecidedTransition::Succeeded(agreed(1, "SUCCESS"))),
+                            sequence: None,
+                            digest: [0xd1; 32],
+                            ledgers: (130, 131),
+                        };
+                        fx.recorder()
+                            .write_detached_recovery(
+                                RecoverySurface::Dispatch,
+                                generation,
+                                subject,
+                                &run,
+                                Some(&proof),
+                            )
+                            .unwrap();
+                        let wire = fx.wire();
                         assert!(
-                            record
-                                .history
+                            wire.holds
                                 .iter()
-                                .any(|step| step.to == OperationState::SentOutcomeUnknown)
+                                .all(|hold| hold.authorization_id != minted.id)
                         );
-                        assert!(
-                            OperationStatus::new(&fx.store, &fx.profile)
+                        let rows: Vec<_> = wire
+                            .entries
+                            .iter()
+                            .flat_map(|bucket| &bucket.records)
+                            .filter(|row| row.authorization_id == Some(minted.id))
+                            .collect();
+                        assert_eq!(rows.len(), holds.len());
+                        for row in rows {
+                            assert_eq!(row.id, envelope_id(1));
+                            assert_eq!(row.unsigned_envelope_sha256, Some([1; 32]));
+                            assert_eq!(
+                                row.signed_envelope_sha256,
+                                Some(Sha256::digest(envelope_text(1)).into())
+                            );
+                        }
+                        if let Some(handle) = handle {
+                            let record = fx.record(handle.id());
+                            assert_eq!(record.state, OperationState::Succeeded);
+                            assert!(
+                                record
+                                    .history
+                                    .iter()
+                                    .any(|step| step.to == OperationState::SentOutcomeUnknown)
+                            );
+                            assert!(
+                                OperationStatus::new(&fx.store, &fx.profile)
+                                    .detached_projections(Some(&[0x81; 32]))
+                                    .unwrap()
+                                    .is_empty()
+                            );
+                            let projections = OperationStatus::new(&fx.store, &fx.profile)
+                                .committed_decisions(Some(&[0x81; 32]))
+                                .unwrap();
+                            assert_eq!(projections.len(), 1);
+                            assert_eq!(projections[0].ledger, Some(120));
+                            fx.recorder()
+                                .acknowledge_projection(handle.id(), 1, projections[0].commit_id)
+                                .unwrap();
+                        } else {
+                            assert!(records(&wire).is_empty());
+                            let projections = OperationStatus::new(&fx.store, &fx.profile)
                                 .detached_projections(Some(&[0x81; 32]))
-                                .unwrap()
-                                .is_empty()
-                        );
-                        let projections = OperationStatus::new(&fx.store, &fx.profile)
-                            .committed_decisions(Some(&[0x81; 32]))
-                            .unwrap();
-                        assert_eq!(projections.len(), 1);
-                        assert_eq!(projections[0].ledger, Some(120));
-                        fx.recorder()
-                            .acknowledge_projection(handle.id(), 1, projections[0].commit_id)
-                            .unwrap();
-                    } else {
-                        assert!(records(&wire).is_empty());
-                        let projections = OperationStatus::new(&fx.store, &fx.profile)
-                            .detached_projections(Some(&[0x81; 32]))
-                            .unwrap();
-                        assert_eq!(projections.len(), 1);
-                        assert_eq!(projections[0].ledger, 120);
-                        fx.recorder()
-                            .acknowledge_detached_projection(subject.key, projections[0].commit)
-                            .unwrap();
-                        let bytes = std::fs::read(fx.store.path()).unwrap();
-                        fx.recorder()
-                            .acknowledge_detached_projection(subject.key, projections[0].commit)
-                            .unwrap();
-                        assert_eq!(std::fs::read(fx.store.path()).unwrap(), bytes);
+                                .unwrap();
+                            assert_eq!(projections.len(), 1);
+                            assert_eq!(projections[0].ledger, 120);
+                            fx.recorder()
+                                .acknowledge_detached_projection(subject.key, projections[0].commit)
+                                .unwrap();
+                            let bytes = std::fs::read(fx.store.path()).unwrap();
+                            fx.recorder()
+                                .acknowledge_detached_projection(subject.key, projections[0].commit)
+                                .unwrap();
+                            assert_eq!(std::fs::read(fx.store.path()).unwrap(), bytes);
+                        }
                     }
                 }
             }
@@ -14010,7 +14642,7 @@ pub(crate) mod tests {
     /// older observation keeps the row, and the stored observation stands
     /// in for a caller that passes none.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_release_counting_boundaries() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14094,7 +14726,7 @@ pub(crate) mod tests {
     /// complete old state; its appended row names a commit the record does
     /// not retain. An append failure persists nothing.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_transition_before_commit_point_keeps_old_state() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14153,7 +14785,7 @@ pub(crate) mod tests {
     /// A commit that stops after its counter moves reopens the complete new
     /// state: outcome, decision, accounting and release row together.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_transition_after_commit_point_reopens_new_state() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14194,7 +14826,7 @@ pub(crate) mod tests {
     /// `proved_unspent` row. The claimed authorization keeps its state and
     /// its holds.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_non_inclusion_keeps_a_claimed_authorizations_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14238,7 +14870,7 @@ pub(crate) mod tests {
     /// non-inclusion without its sequence release and direct proofs all
     /// refuse and write nothing.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_checked_decision_refuses_stale_substituted_or_direct_proofs() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14376,7 +15008,7 @@ pub(crate) mod tests {
     /// digest across restart and evidence eviction. Endpoint evidence keeps
     /// XDR digests only, and envelope bounds hold at 8,192 and 8,193.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_persisted_outcome_keeps_bounded_result_and_original_envelope_digest() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14489,7 +15121,7 @@ pub(crate) mod tests {
     /// selects one, and only the decision's own commit writes its
     /// projection marker, once.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_committed_decisions_survive_restart_and_gate_retry() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14601,7 +15233,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn every_rebuilt_receipt_keeps_its_destination() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14644,7 +15276,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn unusable_provenance_projects_none() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14738,7 +15370,7 @@ pub(crate) mod tests {
     /// successor with `recovery.retry_refused`, and the marker alone admits
     /// it; a receipt claims nothing here.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_committed_decisions_gate_the_successor_on_projection() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14762,7 +15394,7 @@ pub(crate) mod tests {
     /// commit. The proof, accounting, release row and audit rows stay as
     /// the first commit writes them, before and after restart.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_transition_replay_is_idempotent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14837,7 +15469,7 @@ pub(crate) mod tests {
     /// request id stays outer. All six evidence kinds audit, an uncovered
     /// answer falls back to the shared ledger, and no row names an endpoint.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_transition_and_evidence_audit_rows_name_the_committed_proofs() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -14957,7 +15589,7 @@ pub(crate) mod tests {
     /// of its matching audit range, the evicted sequences match the cap, and a
     /// projection marker writes no audit row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_evidence_ranges_preserve_every_class() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15473,7 +16105,7 @@ pub(crate) mod tests {
         approval: bool,
         destinations: super::super::store::StoredDestinations,
     ) -> (OperationHandle, Option<String>) {
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{ConsumeExpect, SubmissionBinding};
         const AUDIT: AuditFacts = AuditFacts {
             segment: [0; 32],
@@ -15588,7 +16220,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_mainnet_consumption_carries_destinations() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15742,7 +16374,7 @@ pub(crate) mod tests {
     /// unprojected, confirmed-failure or changed-policy successor refuses.
     /// The projected one starts the next attempt.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_retry_permission_requires_evidenced_non_inclusion_and_live_authority() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15824,7 +16456,7 @@ pub(crate) mod tests {
     /// sequence refuses as a minted one does; one under the predecessor's
     /// policy starts the next attempt.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_linked_successor_requires_the_predecessor_policy() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15992,7 +16624,7 @@ pub(crate) mod tests {
     /// and without a write. The attempt cap, the execution expiry and an
     /// open attempt keep their codes.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn successor_without_attempt_or_proof_refuses_retry() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16072,14 +16704,14 @@ pub(crate) mod tests {
                 matches!(
                     expired,
                     WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::Expired
+                        precondition: CheckedPrecondition::Expired
                     }
                 ),
                 "{case}: {expired:?}"
             );
             assert_eq!(
                 crate::operation_entry::operation_refusal(expired).code(),
-                "network.mainnet_authorization_refused",
+                "network.protected_authorization_refused",
                 "{case}"
             );
         }
@@ -16099,7 +16731,7 @@ pub(crate) mod tests {
     /// authorization, and leaves nothing to repair after a restart; with
     /// the pin unchanged the same admission starts attempt 2.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn linked_successor_refuses_a_changed_policy_pin() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16118,7 +16750,7 @@ pub(crate) mod tests {
             assert_eq!(precondition.label(), "policy_pin_mismatch");
             assert_eq!(
                 crate::operation_entry::operation_refusal(error).code(),
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             );
         };
         let mut fx = Fx::new();
@@ -16173,7 +16805,7 @@ pub(crate) mod tests {
     /// minted in the admission, while the pin names its policy; a public
     /// mint linked to it before the admission refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_successor_admits_under_an_unchanged_pin() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16200,7 +16832,7 @@ pub(crate) mod tests {
         assert!(matches!(
             fx.store.mint_authorization(&fx.profile, &reuse),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::IntentMismatch
+                precondition: CheckedPrecondition::IntentMismatch
             })
         ));
         assert_eq!(file_bytes(&fx), before);
@@ -16218,7 +16850,7 @@ pub(crate) mod tests {
         assert!(matches!(
             fx.store.mint_authorization(&fx.profile, &linked),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::IntentMismatch
+                precondition: CheckedPrecondition::IntentMismatch
             })
         ));
         assert_eq!(file_bytes(&fx), before);
@@ -16290,7 +16922,7 @@ pub(crate) mod tests {
                     matches!(
                         fx.store.mint_authorization(&fx.profile, raw),
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::IntentMismatch
+                            precondition: CheckedPrecondition::IntentMismatch
                         })
                     ),
                     "a public canonical mint refuses: {case}"
@@ -16444,7 +17076,7 @@ pub(crate) mod tests {
                     matches!(
                         refused,
                         WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::ApprovalNonceReused
+                            precondition: CheckedPrecondition::ApprovalNonceReused
                         }
                     ),
                     "{case}: {refused:?}"
@@ -16485,7 +17117,7 @@ pub(crate) mod tests {
     /// decision's evidence and ledgers once; a racing second begin refuses
     /// and writes no second row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_retry_audit_row_from_begin_attempt() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16543,9 +17175,11 @@ pub(crate) mod tests {
                 Some(400),
             )
             .unwrap();
-        fx.recorder()
-            .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
-            .unwrap();
+        if to != OperationState::Sending {
+            fx.recorder()
+                .transition(handle.id(), Some(1), to, &TransitionEvidence::default())
+                .unwrap();
+        }
         handle
     }
 
@@ -16582,7 +17216,7 @@ pub(crate) mod tests {
     /// crash after the counter reopens the complete new state: the release
     /// row and, for live x402, the `Expired` state together.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_obligation_release_crosses_the_commit_point_as_one_unit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16597,7 +17231,14 @@ pub(crate) mod tests {
             observed_at_ms: T0,
         };
         type Build = fn(&mut Fx) -> (OperationHandle, OperationState, bool);
-        let proofs: [(&str, Build); 4] = [
+        let proofs: [(&str, Build); 5] = [
+            ("sending x402", |fx| {
+                (
+                    x402_exposed(fx, 5, OperationState::Sending),
+                    OperationState::Expired,
+                    false,
+                )
+            }),
             ("live x402", |fx| {
                 (
                     x402_exposed(fx, 1, OperationState::SentOutcomeUnknown),
@@ -16666,11 +17307,11 @@ pub(crate) mod tests {
     /// proof holds strictly. An x402 needs its expiration ledger passed, a
     /// timed classic its `max_time` passed, an untimed one its acknowledged
     /// clear. Each release commits its row atomically. A live x402 also
-    /// becomes `Expired` with one transition row. Terminal states stay,
+    /// becomes `Expired` with one row per transition. Terminal states stay,
     /// obligations take no classic slot, and a repeated pass releases
     /// nothing again.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recovery_obligation_enumeration_and_release_rows_are_verified_and_atomic() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16830,7 +17471,7 @@ pub(crate) mod tests {
     /// missing or unusable run record changes nothing; due enumeration and
     /// release keep their strict proofs.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn release_candidates_are_authenticated_and_pre_due() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16946,7 +17587,7 @@ pub(crate) mod tests {
     /// A malformed authentic file refuses the candidate query with the same
     /// typed error as the due query, never with an empty success.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn release_candidates_reject_invalid_state() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -16969,8 +17610,8 @@ pub(crate) mod tests {
     /// that expires or is invalidated leaves the sum.
     mod total_budget {
         use super::*;
-        use crate::mainnet::digest::entries_digest;
-        use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+        use crate::checked::digest::entries_digest;
+        use crate::checked::types::{AuditFacts, RecomputedFacts};
         use crate::policy_state::ledger::{
             ConsumeExpect, ConsumptionBinding, SubmissionBinding, WindowReservation,
         };
@@ -17095,7 +17736,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_cancelled_clear_keeps_the_total_debit() {
             let (_guard, _home) = progress::homed();
@@ -17122,7 +17763,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn public_non_inclusion_keeps_the_total_debit() {
             let (_guard, _home) = progress::homed();
@@ -17152,7 +17793,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn release_unused_releases_a_total_hold() {
             let (_guard, _home) = progress::homed();
@@ -17176,7 +17817,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn release_linked_unused_releases_a_total_hold() {
             let (_guard, _home) = progress::homed();
@@ -17212,7 +17853,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn public_unsent_evidence_keeps_the_total() {
             let (_guard, _home) = progress::homed();
@@ -17223,10 +17864,7 @@ pub(crate) mod tests {
                     &mut fx,
                     &handle,
                     OperationState::NotSent,
-                    &TransitionEvidence {
-                        send_never_started: true,
-                        ..TransitionEvidence::default()
-                    },
+                    &TransitionEvidence::default(),
                 )
                 .unwrap();
                 assert_eq!(fx.record(handle.id()).state, OperationState::NotSent);
@@ -17337,10 +17975,11 @@ pub(crate) mod tests {
 
         fn snapshot(fx: &Fx, n: u8) -> RecoveryAttempt {
             OperationStatus::new(&fx.store, &fx.profile)
-                .outcome_snapshot(Some(&[n ^ 0x80; 32]))
+                .reporting_snapshot(Some(&[n ^ 0x80; 32]))
                 .unwrap()
                 .pop()
                 .unwrap()
+                .0
         }
 
         fn failed() -> DecidedTransition {
@@ -17351,7 +17990,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn failed_close_time_overflow_keeps_accounting() {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -17397,7 +18036,7 @@ pub(crate) mod tests {
         /// attempt's total debit: zero use, then the full allocation admits.
         /// The failure keeps its charged fee and its settled native release.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_checked_decision_releases_the_total_debit() {
             let (_guard, _home) = progress::homed();
@@ -17440,7 +18079,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn testnet_release_replay_preserves_other_epochs() {
             for setting in [
@@ -17508,7 +18147,7 @@ pub(crate) mod tests {
         /// A checked failure or non-inclusion releases each, and a total row
         /// of another authorization stays counted.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_checked_decision_releases_every_shape_of_the_attempt() {
             let (_guard, _home) = progress::homed();
@@ -17548,7 +18187,7 @@ pub(crate) mod tests {
         /// A success, a repeated decision, a stale decision, and a decision
         /// for another envelope release nothing.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn only_a_fresh_checked_failure_or_non_inclusion_releases() {
             let (_guard, _home) = progress::homed();
@@ -17596,7 +18235,7 @@ pub(crate) mod tests {
         /// The release commits with the decision: a stop before the counter
         /// keeps the debit, a stop after it keeps the release.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_release_follows_the_commit_counter() {
             let (_guard, _home) = progress::homed();
@@ -17629,7 +18268,7 @@ pub(crate) mod tests {
 
         /// Recovery steps on total-budget state read no pin.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn recovery_needs_no_pin() {
             let (_guard, _home) = progress::homed();
@@ -17659,7 +18298,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn retirement_refuses_a_total_operation_mint() {
             let (_guard, _home) = progress::homed();
@@ -17721,6 +18360,35 @@ pub(crate) mod tests {
             (linked, minted)
         }
 
+        #[test]
+        #[serial(clock)]
+        #[serial]
+        fn usage_keeps_a_live_link_and_follows_the_proven_outcome() {
+            let (_guard, _home) = progress::homed();
+            let usage = |fx: &Fx| {
+                fx.store
+                    .total_usage(&fx.profile, P7)
+                    .unwrap()
+                    .iter()
+                    .map(|u| u.used_stroops)
+                    .sum::<i128>()
+            };
+            let mut fx = Fx::new();
+            let (_, minted) = live_linked_hold(&mut fx);
+            fx.clock.set(minted.expires_at_ms);
+            assert_eq!(usage(&fx), 6, "an expired but live link still counts");
+            drop(fx);
+            for shape in ["held", "consumed"] {
+                let mut fx = Fx::new();
+                let (_, attempt, _) = decided_total_attempt(&mut fx, 1, shape);
+                assert_eq!(usage(&fx), 6, "unknown outcome, {shape}");
+                fx.recorder()
+                    .commit_decision(&decide(&attempt, failed()))
+                    .unwrap();
+                assert_eq!(usage(&fx), 0, "proven failure, {shape}");
+            }
+        }
+
         fn claim_result(
             fx: &Fx,
             request: &MintRequest,
@@ -17747,7 +18415,7 @@ pub(crate) mod tests {
         /// hold, then the clock moves back inside that hold's lifetime and
         /// the hold is claimed after a restart.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_rolled_back_clock_cannot_revive_a_reused_hold() {
             let (_guard, _home) = progress::homed();
@@ -17780,7 +18448,7 @@ pub(crate) mod tests {
         /// The reuse is a reservation written through the prepared commit:
         /// every commit seam leaves the allocation at the one hold.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_reservation_never_reuses_an_unswept_live_hold() {
             let (_guard, _home) = progress::homed();
@@ -17829,7 +18497,7 @@ pub(crate) mod tests {
         /// and an unclaimed one linked to a live operation. An unlinked
         /// unclaimed hold counts in neither once its writer sweeps.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn hydration_and_admission_agree_beside_live_and_exposed_holds() {
             let (_guard, _home) = progress::homed();
@@ -17891,7 +18559,7 @@ pub(crate) mod tests {
         /// failure of D7's attempt then releases D7's 6 and cannot reduce
         /// D8's 10, also when the decision is replayed.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_release_after_a_repin_cannot_credit_the_new_digest() {
             let (_guard, _home) = progress::homed();
@@ -17933,7 +18601,7 @@ pub(crate) mod tests {
         /// failure and projection, the reset succeeds, a fresh 10 admits,
         /// and a replay of the decision credits nothing more.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_replay_after_a_reset_cannot_credit_the_new_allocation() {
             let (_guard, _home) = progress::homed();
@@ -17997,7 +18665,7 @@ pub(crate) mod tests {
         /// acknowledgement then succeeds, and only afterwards does the
         /// released row age out.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_open_projection_survives_two_collections() {
             let (_guard, _home) = progress::homed();
@@ -18027,7 +18695,7 @@ pub(crate) mod tests {
         /// Past the retention they age out before capacity is checked: a new
         /// operation opens, and the full allocation admits.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn final_released_totals_age_out_before_capacity_is_checked() {
             let (_guard, _home) = progress::homed();
@@ -18070,7 +18738,7 @@ pub(crate) mod tests {
 
         /// A counted total row as old as a pruned released one stays counted.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_counted_total_of_the_same_age_survives_the_pruning() {
             let (_guard, _home) = progress::homed();
@@ -18112,7 +18780,7 @@ pub(crate) mod tests {
         /// unrelated pending 3: the use stays 9, and the window rows keep
         /// their exact amounts.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_checked_success_marks_only_its_own_rows_final() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18159,7 +18827,7 @@ pub(crate) mod tests {
         /// A success decided while the claim still holds keeps the hold
         /// charged; the later conversion becomes final.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_checked_success_finalizes_every_shape() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18199,7 +18867,7 @@ pub(crate) mod tests {
         /// keeps its final row of 6. A new operation opens, 2 more admit,
         /// and 1 refuses.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn capacity_reclaims_history_and_folds_final_charges() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18274,7 +18942,7 @@ pub(crate) mod tests {
         /// unrelated attempt and its proof. A checked success then refuses
         /// with the typed detail, appends no audit row, and writes nothing.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_refused_fold_keeps_reads_and_appends_nothing() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18344,7 +19012,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn intent_total_overflow_precedes_operation_audit() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18385,7 +19053,7 @@ pub(crate) mod tests {
         /// the terminal-record cap fills. Its hold converts into a final row;
         /// then the record leaves under the cap, and the row folds into 6.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn the_terminal_cap_keeps_a_success_until_its_hold_is_final() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18482,7 +19150,7 @@ pub(crate) mod tests {
         /// row, which becomes final while the success is retained. Past the
         /// cap and the age limit the row folds into 6 and the record leaves.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_late_consumption_after_a_checked_success_becomes_final() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -18585,7 +19253,7 @@ pub(crate) mod tests {
 
         /// The clock moves back before any reuse: the hold still counts.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_rollback_before_the_reuse_keeps_the_hold() {
             let (_guard, _home) = progress::homed();
@@ -18605,7 +19273,7 @@ pub(crate) mod tests {
         /// committed with the reuse, so a rolled-back claim refuses and the
         /// next reuses stop at the total.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_rollback_between_two_reuses_keeps_the_expiry() {
             let (_guard, _home) = progress::homed();
@@ -18631,7 +19299,7 @@ pub(crate) mod tests {
         /// The clock moves back while the expired live hold is claimed: the
         /// claim keeps the hold counted through every later step.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_claim_under_a_rolled_back_clock_stays_counted() {
             let (_guard, _home) = progress::homed();
@@ -18653,7 +19321,7 @@ pub(crate) mod tests {
         /// The operation's own step commits the expiry of its hold. Only then
         /// is the capacity reused, and a rolled-back claim refuses.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_operation_step_commits_the_expiry_before_reuse() {
             let (_guard, _home) = progress::homed();
@@ -18676,7 +19344,7 @@ pub(crate) mod tests {
         /// refuses while the operation is open, and an unlinked expired hold
         /// is released by the reset, after which the claim refuses.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_reset_between_expiry_and_rollback_keeps_the_total() {
             let (_guard, _home) = progress::homed();
@@ -18729,7 +19397,7 @@ pub(crate) mod tests {
         /// The operation mint refuses a malformed entry before its prechecks
         /// read the pin or the hold timestamps.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_operation_mint_checks_the_shape_before_its_prechecks() {
             let (_guard, _home) = progress::homed();
@@ -18786,7 +19454,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_operation_mint_refuses_a_total_limit_on_a_windowed_key() {
             let (_guard, _home) = progress::homed();
@@ -18805,7 +19473,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn an_operation_mint_refuses_an_amount_limit_on_a_total_key() {
             let (_guard, _home) = progress::homed();
@@ -18858,7 +19526,7 @@ pub(crate) mod tests {
             crate::submit::destination_tests::payment(to)
         }
 
-        fn canonical_pay(destination: &str) -> IntentSlot {
+        fn canonical_slot(payload: IntentPayload) -> IntentSlot {
             let intent = ClassicIntent::new(
                 IntentBase::new(
                     Caip2::Mainnet.to_string(),
@@ -18868,11 +19536,7 @@ pub(crate) mod tests {
                     MemoFact::None,
                 )
                 .unwrap(),
-                IntentPayload::Pay {
-                    destination: destination.to_owned(),
-                    asset: IntentAsset::Native,
-                    amount_stroops: 10,
-                },
+                payload,
             )
             .unwrap();
             IntentSlot::Canonical {
@@ -18935,18 +19599,40 @@ pub(crate) mod tests {
         /// of each payment operation when they differ. A non-payment record
         /// and a canonical intent that does not validate carry neither member.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_pay_replay_carries_its_destination() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let mut fx = Fx::new();
-            let canonical = open_pay(&mut fx, "canonical", canonical_pay(M_MAX), None);
-            assert!(fx.record(canonical.id()).envelope_xdr.is_none());
-            let replay = replay_json(&view_of(&fx, &fx.store, "canonical"));
-            assert_eq!(replay["destination"], M_MAX, "{replay}");
-            assert!(replay.get("destinations").is_none(), "{replay}");
+            let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+            let classic = IntentPayload::Pay {
+                destination: M_MAX.to_owned(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+            };
+            let through_contract = IntentPayload::ContractPay {
+                destination: contract.clone(),
+                asset: IntentAsset::Native,
+                amount_stroops: 10,
+                explicit_inclusion_bid_stroops: None,
+            };
+            for (id, payload, destination) in [
+                ("canonical", classic, M_MAX),
+                ("contract", through_contract, contract.as_str()),
+            ] {
+                let canonical = open_pay(&mut fx, id, canonical_slot(payload), None);
+                assert!(fx.record(canonical.id()).envelope_xdr.is_none());
+                let view = view_of(&fx, &fx.store, id);
+                assert_eq!(
+                    view.destinations,
+                    PaymentDestinations::Single(destination.to_owned())
+                );
+                let replay = replay_json(&view);
+                assert_eq!(replay["destination"], destination, "{replay}");
+                assert!(replay.get("destinations").is_none(), "{replay}");
+            }
 
             open_pay(
                 &mut fx,
@@ -19014,7 +19700,7 @@ pub(crate) mod tests {
         /// replays from a fresh store on the same file with `next` `wait` and
         /// its destination.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_pay_replay_carries_its_destination_after_a_restart() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -19040,7 +19726,7 @@ pub(crate) mod tests {
         /// A tombstone keeps only its intent digest, so its replay carries
         /// neither destination member.
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn a_pay_replay_carries_its_destination_except_a_tombstone() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -19095,13 +19781,13 @@ pub(crate) mod tests {
     /// coordinates, tagged Unsigned vs LegacySigned isolation, wire-version
     /// upgrades/floors, downgrade rejection, and malformed-index refusal.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     #[allow(
         clippy::too_many_lines,
         reason = "lifecycle test covers compaction, reset, identity and versioning"
     )]
-    fn mainnet_pair_release_survives_compaction() {
+    fn checked_pair_release_survives_compaction() {
         use stellar_agent_core::profile::receipt::{
             BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
             SequenceReleases as _,
@@ -19565,7 +20251,7 @@ pub(crate) mod tests {
     /// commits truthful decision audit and commit_ids without fabricating a transition,
     /// and projects the checked outcome while keeping the operation Cancelled.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     #[allow(
         clippy::too_many_lines,
@@ -19865,7 +20551,7 @@ pub(crate) mod tests {
     /// ordinary pruning and reset so durable proof survives, while a row whose
     /// backfill fails stays retained across both pruning and reset.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn aged_pre_v22_settled_backfills_before_pruning_and_retains_on_failure() {
         use stellar_agent_core::profile::receipt::EnvelopeIdentity;
@@ -20067,7 +20753,7 @@ pub(crate) mod tests {
     /// envelope digest disagrees with the subject's authenticated signed
     /// digest before writing any pair release or detached record.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn write_detached_recovery_rejects_mismatched_signed_envelope() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -20133,7 +20819,13 @@ pub(crate) mod tests {
         };
         let err = fx
             .recorder()
-            .write_detached_recovery(generation, subject, &run, Some(&proof))
+            .write_detached_recovery(
+                RecoverySurface::Dispatch,
+                generation,
+                subject,
+                &run,
+                Some(&proof),
+            )
             .unwrap_err();
         assert!(
             matches!(&err, WindowStoreError::Invalid { detail } if detail.contains("another signed envelope")),
@@ -20150,18 +20842,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// Non-mainnet snapshots do not backfill mainnet checked pair releases during pruning.
+    /// Protected Testnet snapshots backfill checked pair releases during pruning.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
-    fn testnet_prune_skips_pair_release_backfill() {
+    fn testnet_prune_backfills_checked_pair_release() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
 
-        let mut fx = Fx::new();
+        let mut fx = provenance::testnet_fx(
+            stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent,
+        );
         let n: u8 = 45;
-        let op = fx.open_new(&request("testnet-skip-backfill", canonical(n)));
+        let op = fx.open_new(&request("testnet-backfill", canonical(n)));
         let req = fx.operation_mint_request(&op, tx(n), fx.policy(), vec![]);
         let started = fx.begin_mint(&op, &req).unwrap();
         let minted = started.minted.as_ref().unwrap();
@@ -20231,26 +20925,16 @@ pub(crate) mod tests {
 
         let mut wire = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
         let testnet = ChainScope::for_chain(Caip2::Testnet);
-        wire.chain_scope = Some(testnet);
         wire.pair_releases.clear();
-        for auth in &mut wire.authorizations {
-            auth.chain = Caip2::Testnet;
-            if let Some(super::super::ledger::ConsumptionBinding::Transaction(sub)) =
-                &mut auth.consumption
-            {
-                sub.chain_scope = Some(testnet);
-            }
-        }
-        for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
-            row.chain_scope = Some(testnet);
-        }
         super::super::store::prune_lifecycle(
             &mut wire,
             T0 + TERMINAL_RETENTION_MS + super::super::store::RETENTION_MS + 10_000,
         );
         assert!(
-            wire.pair_releases.is_empty(),
-            "non-mainnet pruning must not backfill pair_releases: {:?}",
+            wire.pair_releases
+                .iter()
+                .any(|release| release.chain == testnet && release.outcome_checked),
+            "protected Testnet pruning backfills checked pair releases: {:?}",
             wire.pair_releases
         );
     }
@@ -20260,7 +20944,7 @@ pub(crate) mod tests {
     /// envelope cannot borrow the linked standard operation's provenance and
     /// falls back to unlinked protection evidence (`Ambiguous`).
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn linked_provenance_requires_matching_envelope() {
         use super::super::exposure_origin::ExposureOrigin;

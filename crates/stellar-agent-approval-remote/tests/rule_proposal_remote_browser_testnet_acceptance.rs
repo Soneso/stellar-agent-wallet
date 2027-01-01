@@ -150,7 +150,7 @@ const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const TESTNET_CHAIN_ID: &str = "stellar:testnet";
 
-/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.2;
+/// `"localhost"` is the correct loopback RP-ID per WebAuthn Level 2 §5.1.3 and §5.1.4;
 /// IP literals are rejected by browsers. Both the bridge (plain HTTP) and the
 /// remote-approval listener (TLS) bind `127.0.0.1`, which resolves from
 /// `localhost` on any standard host — the SAME virtual authenticator serves
@@ -469,7 +469,7 @@ async fn start_remote_serve_for_profile(
             &profile_name,
             profile,
         ),
-        audit_writer,
+        stellar_agent_approval_ui::decision::shared_writer(audit_writer),
         None,
     )
     .with_consent_recording(Arc::new(consent_record::TestConsents::new(
@@ -646,9 +646,9 @@ async fn assert_result_status_attested(page: &chromiumoxide::Page) {
         .expect("evaluate must not error")
         .into_value()
         .expect("evaluate result must deserialise as String");
-    assert!(
-        status.contains("attested"),
-        "the rendered #result status line must report 'attested'; got: {status:?}"
+    assert_eq!(
+        status, "Approved.",
+        "the rendered #result line must confirm the approval"
     );
 }
 
@@ -1523,9 +1523,8 @@ async fn toolset_gated_first_invoke_entry_is_consumed() {
         &mut store,
         &entry,
         &attestation_key,
-        &stellar_agent_core::approval::AttestationBinding::new(
+        &stellar_agent_core::approval::fixtures::standard_binding(
             &server.profile_name_for_approval(),
-            "stellar:testnet",
         ),
         stellar_agent_core::approval::Surface::Cli,
         stellar_agent_core::approval::ConsentAudit::Writer(&mut consent_writer),
@@ -1535,6 +1534,7 @@ async fn toolset_gated_first_invoke_entry_is_consumed() {
         |req, key| {
             stellar_agent_toolsets_runtime::record_first_invoke_grant(
                 &profile_name,
+                req.grant_id,
                 req.toolset_name,
                 req.install_id,
                 req.package_version,

@@ -1,77 +1,57 @@
-//! Error taxonomy for the wallet lifecycle.
-//!
-//! Provides [`WalletLifecycleError`] — the typed error surface for every
-//! failure mode that can occur during wallet unlock, memory locking, TTL
-//! enforcement, and dispose.  No error variant surfaces secret material.
+//! Error type of the wallet module.
 
 use thiserror::Error;
 
-/// Errors from the wallet lifecycle (unlock, mlock, TTL, dispose).
+/// Errors of the unlock window and of the wall clock.
 ///
-/// Every variant carries only non-secret context (reasons, errno values,
-/// profile names).  Seed material is never present in any variant.
+/// No variant holds seed material.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WalletLifecycleError {
-    /// `mlock` (or `VirtualLock` on Windows) was requested but the operating
-    /// system refused the call.
+    /// The seed's page could not be locked in RAM under `MlockRequired::True`.
     ///
-    /// Triggered when `MlockRequired::True` is in effect and `region::lock`
-    /// returns an error.  Callers must raise `RLIMIT_MEMLOCK` or set the
-    /// profile field `wallet.mlock_required = "warn"` to opt out of the
-    /// fail-closed behaviour.
+    /// Either the operating system refused, or its page size is above 64 KiB.
+    /// After a refusal the operator raises `RLIMIT_MEMLOCK` or sets
+    /// `wallet.mlock_required = "warn"`.
     #[error("mlock unavailable: {reason} (errno {errno})")]
     MlockUnavailable {
-        /// Human-readable reason string from the OS error.
+        /// The text of the lock failure.
         reason: String,
-        /// `errno` value from the failed `mlock` / `VirtualLock` syscall.
+        /// The OS error number, or `0` when the failure carries none.
         errno: i32,
     },
 
-    /// The wallet has already been disposed and the signing seed is no longer
-    /// available.
+    /// The wallet is disposed, or its window has expired.
     ///
-    /// Returned by [`super::lifecycle::Wallet::seed`] when called after
-    /// `dispose()` or after the TTL has expired.
+    /// The caller unlocks again to continue.
     #[error("wallet has been disposed; re-unlock to obtain a new signing window")]
     Disposed,
 
-    /// The TTL value is outside the permitted range `(0, 600]` seconds.
+    /// The window length is not between 1 and 600 seconds.
     ///
-    /// Zero-second TTLs are prohibited (a zero-TTL window is immediately
-    /// disposed and would be a programming error at the call site).  TTLs
-    /// greater than 600 seconds (10 minutes) are prohibited to limit the
-    /// maximum window during which signing materials reside in memory.
+    /// The upper bound limits how long a wallet gives out its seed.
     #[error(
         "wallet.unlock_ttl_seconds must be an integer from 1 through 600; update the profile and \
          retry unlocking."
     )]
     TtlInvalid,
 
-    /// A dispose operation was attempted on a wallet that has already been
-    /// disposed.
+    /// A wallet was disposed a second time.
     ///
-    /// `dispose()` is idempotent — callers may ignore this error or use it
-    /// to detect accidental double-dispose at a higher layer.
+    /// Nothing returns this variant, because a second disposal does nothing. It
+    /// stays for the public API.
     #[error("wallet was already disposed")]
     AlreadyDisposed,
 
-    /// The system clock is unavailable or returned an invalid value.
+    /// The wall clock cannot be read as milliseconds after the Unix epoch.
     ///
-    /// Returned when `SystemTime::now().duration_since(UNIX_EPOCH)` fails
-    /// (system clock is before the Unix epoch) or when the millisecond
-    /// count overflows `u64`.  Both cases are essentially impossible on
-    /// production hardware but must be handled explicitly — silently falling
-    /// back to epoch 0 would make an expiry check treat every wallet as
-    /// immediately TTL-expired.
-    ///
-    /// `is_disposed()` returns `true` (fails closed) when this error occurs
-    /// internally.  `seed()` and `unlock()` propagate the typed error.
+    /// The caller refuses. A substitute time of 0 would keep every expired
+    /// window and approval alive.
     #[error("wallet clock error: {detail}")]
     ClockError {
-        /// Non-secret diagnostic detail.
+        /// What failed, without secret data.
         detail: String,
-        /// Optional underlying system-clock error.
+        /// The system clock error, when there is one.
         #[source]
         source: Option<std::time::SystemTimeError>,
     },
@@ -140,17 +120,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_error_preserves_systemtime_source() {
-        let source = system_time_error_fixture();
-        let e = WalletLifecycleError::ClockError {
-            detail: "system clock is before UNIX_EPOCH".to_owned(),
-            source: Some(source),
-        };
-
-        assert!(e.source().is_some());
-    }
-
-    #[test]
     fn clock_error_constructs_with_none_source() {
         let e = WalletLifecycleError::ClockError {
             detail: "system clock milliseconds overflow u64".to_owned(),
@@ -193,7 +162,7 @@ mod tests {
             },
         ];
         for v in variants {
-            // Debug must not expose secret material — just verify it compiles
+            // Debug must not expose secret material: just verify it compiles
             // and produces a non-empty string.
             assert!(!format!("{v:?}").is_empty());
         }
@@ -201,10 +170,9 @@ mod tests {
 
     #[test]
     fn no_secret_material_in_display() {
-        // No variant carries seed material. Format every variant and assert
-        // that neither the word "seed" nor a 32-byte-seed-shaped run (64 hex
-        // characters) ever appears, so a future variant that formatted raw key
-        // bytes would fail this guard.
+        // Format each explicitly constructed variant and assert that neither
+        // the word "seed" nor a 32-byte-seed-shaped run (64 hex characters)
+        // appears.
         let variants: &[WalletLifecycleError] = &[
             WalletLifecycleError::MlockUnavailable {
                 reason: "kernel refused".to_owned(),

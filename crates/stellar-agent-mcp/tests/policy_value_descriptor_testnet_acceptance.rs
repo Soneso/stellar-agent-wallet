@@ -378,7 +378,6 @@ async fn value_gate_allow_per_tx_cap_commits_on_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -507,7 +506,6 @@ async fn value_gate_deny_opaque_unsizable_blocks_raw_signing() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect(
@@ -569,7 +567,6 @@ async fn value_gate_allow_opaque_signing_exemption_permits_raw_signing() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect("an over-cap payment leg must return the business-error envelope");
@@ -590,7 +587,6 @@ async fn value_gate_allow_opaque_signing_exemption_permits_raw_signing() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect("the allow_opaque_signing exemption must pass the value gate and reach signing");

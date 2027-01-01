@@ -1,12 +1,9 @@
-//! Advisory confirmed-sequence tracking for account catch-up reads.
+//! Account reads that wait for a lagging endpoint to reach a known sequence.
 //!
-//! [`SequenceFloorHook`] lets callers share confirmed sequence information
-//! without making network, smart-account or DeFi code depend on MCP's tracker.
-//!
-//! [`fetch_account_with_sequence_catchup`] bounds the number of catch-up polls
-//! and returns the last fetched account. It never fabricates a sequence number.
-//! Account reads and hook execution can add time beyond the configured sleeps.
-//! The deadline-bearing API bounds account reads; it does not time out the hook.
+//! After a send, an endpoint can still report the sequence from before it. A
+//! transaction built on that value fails with a bad sequence. The tracked floor
+//! is advisory: it only causes further reads, and no function here derives a
+//! sequence number from it.
 
 use std::time::Duration;
 
@@ -18,42 +15,43 @@ use crate::builder::Asset;
 use crate::client::StellarRpcClient;
 use crate::operational::read_within_readiness_deadline;
 
-/// Bound on catch-up polls once a build-time fetch observes a sequence below
-/// the tracked floor.
 const CATCHUP_MAX_POLLS: u32 = 5;
 
-/// Delay between catch-up polls: at most five two-second sleeps.
-/// The ten-second sleep budget excludes account reads and hook execution.
-/// See [`fetch_account_with_sequence_catchup_within`] for deadline-bounded reads.
+/// Five polls at this interval sleep for at most ten seconds. Account reads and
+/// hook calls add to that time.
 const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Advisory bookkeeping for confirmed sequence floors.
+/// Tracks, per account, the highest sequence number a submission may have
+/// consumed.
 ///
-/// Implementations must return promptly and must not fail the caller.
-/// MCP's `TrackerHook` adapts its `SequenceFloorTracker` to this trait.
+/// An implementation returns promptly and does not fail its caller. No deadline
+/// of this module bounds a hook call.
 #[async_trait::async_trait]
 pub trait SequenceFloorHook: Send + Sync {
-    /// Returns the tracked floor for `account_id`, or `None` if no confirmed
-    /// submit has been recorded for it in this process.
+    /// Returns the tracked floor for `account_id`, or `None` when none is
+    /// recorded.
     async fn floor(&self, account_id: &str) -> Option<i64>;
 
-    /// Records that `account_id`'s confirmed submit consumed
-    /// `consumed_sequence`. Implementations must only ever advance a
-    /// per-account floor, never regress it.
+    /// Raises the floor of `account_id` to `consumed_sequence`.
+    ///
+    /// An implementation never lowers a floor.
+    /// [`WalletSubmissionRecorder`](crate::WalletSubmissionRecorder) also
+    /// reports the sequence of a submission that failed, was refused or has an
+    /// unknown outcome, because the network may still have consumed it. It
+    /// leaves out a refusal that shows the sequence as unused.
     async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64);
 }
 
-/// Fetches account state and polls again when its sequence is below the hook's floor.
+/// Fetches an account and polls again while its sequence is below the hook's
+/// floor.
 ///
-/// Catch-up returns the last fetched account after at most five additional
-/// polls, even if its sequence remains below the floor.
-/// With no hook or no recorded floor, it returns the first fetched account.
-/// See `CATCHUP_POLL_INTERVAL` for the sleep budget and
-/// [`fetch_account_with_sequence_catchup_within`] for deadline-bounded account reads.
+/// After five more polls it returns the last fetched account, whose sequence
+/// may still be below the floor. Without a hook or a recorded floor it reads
+/// once. [`fetch_account_with_sequence_catchup_within`] adds a deadline.
 ///
 /// # Errors
 ///
-/// Propagates any [`WalletError`] from the initial or subsequent account reads.
+/// The errors of [`fetch_account`] from any of the reads.
 pub async fn fetch_account_with_sequence_catchup(
     hook: Option<&dyn SequenceFloorHook>,
     client: &StellarRpcClient,
@@ -71,14 +69,12 @@ pub async fn fetch_account_with_sequence_catchup(
     .await
 }
 
-/// [`fetch_account_with_sequence_catchup`] with caller-supplied poll count
-/// and interval. Production goes through the wrapper above with the module
-/// constants; tests inject millisecond-scale timing so the exhausted-window
-/// path runs without real multi-second sleeps.
+/// [`fetch_account_with_sequence_catchup`] with the caller's poll count and
+/// interval.
 ///
 /// # Errors
 ///
-/// Propagates any [`WalletError`] `fetch_account` returns.
+/// The errors of [`fetch_account`] from any of the reads.
 pub async fn fetch_account_with_sequence_catchup_using(
     hook: Option<&dyn SequenceFloorHook>,
     client: &StellarRpcClient,
@@ -99,20 +95,17 @@ pub async fn fetch_account_with_sequence_catchup_using(
     .await
 }
 
-/// [`fetch_account_with_sequence_catchup`] for the account read that
-/// follows [`crate::operational::operational_check`], under the `deadline`
-/// the check ran under.
+/// [`fetch_account_with_sequence_catchup`] under the `deadline` of the
+/// preceding [`crate::operational::operational_check`].
 ///
-/// Every account read runs under `deadline`. The catch-up window ends at
-/// `deadline` as it ends after the last catch-up poll: a poll that would
-/// start at or after `deadline` is not made, and the last-fetched value is
-/// returned as-is.
+/// The deadline bounds every account read. A poll whose wait would end at or
+/// after the deadline is not made, and the last fetched account is returned.
 ///
 /// # Errors
 ///
-/// - `network.endpoint_not_ready` when an account read is still running at
+/// - `network.endpoint_not_ready` when an account read still runs at
 ///   `deadline`.
-/// - Any other [`WalletError`] `fetch_account` returns.
+/// - The other errors of [`fetch_account`].
 pub async fn fetch_account_with_sequence_catchup_within(
     hook: Option<&dyn SequenceFloorHook>,
     client: &StellarRpcClient,
@@ -132,8 +125,6 @@ pub async fn fetch_account_with_sequence_catchup_within(
     .await
 }
 
-/// The catch-up poll, every account read and the window bounded by
-/// `deadline` when there is one.
 async fn catch_up(
     hook: Option<&dyn SequenceFloorHook>,
     client: &StellarRpcClient,
@@ -175,32 +166,41 @@ async fn catch_up(
     Ok(account)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
+        clippy::panic,
         reason = "test-only; panics acceptable in unit tests"
     )]
 
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use stellar_agent_core::StellarAmount;
+    use stellar_agent_core::profile::schema::Profile;
+    use stellar_agent_test_support::sandbox::StateSandbox;
+    use stellar_agent_test_support::xdr_fixtures::sac_payment_answer;
+    use stellar_agent_test_support::{
+        SignedTestEnvelope, StellarAgentHomeGuard, rpc_request_count,
+    };
+    use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
+
     use super::*;
+    use crate::payment::{
+        Mode, Operation, PayPreparation, Payment, PaymentSimulation, PreparationError, Transfer,
+    };
 
     /// In-memory [`SequenceFloorHook`] for tests: a plain `HashMap` behind a
     /// `std::sync::Mutex`, matching the "brief, non-blocking lock" discipline
     /// the trait's docs require of implementations.
-    struct FakeHook {
+    pub(crate) struct FakeHook {
         floors: Mutex<HashMap<String, i64>>,
     }
 
     impl FakeHook {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 floors: Mutex::new(HashMap::new()),
             }
@@ -262,6 +262,197 @@ mod tests {
     }
 
     const TEST_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+    /// The payer of the library tests below, and a ready endpoint that serves it
+    /// at sequence 41 and runs a payment to a contract address.
+    async fn contract_endpoint() -> (SignedTestEnvelope, wiremock::MockServer) {
+        fn answer(request: &wiremock::Request) -> Option<serde_json::Value> {
+            let body = request.body_json::<serde_json::Value>().ok()?;
+            let method = body["method"].as_str()?;
+            let result = sac_payment_answer(method, &body, 40_000, 100)?;
+            Some(serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+        }
+        let payer = SignedTestEnvelope::builder([1; 32]).build();
+        let rpc = wiremock::MockServer::start().await;
+        crate::operation_entry::tests::serve_chain(&payer, &rpc, None, 41, "healthy").await;
+        wiremock::Mock::given(|request: &wiremock::Request| answer(request).is_some())
+            .respond_with(|request: &wiremock::Request| {
+                wiremock::ResponseTemplate::new(200).set_body_json(answer(request))
+            })
+            .with_priority(1)
+            .mount(&rpc)
+            .await;
+        (payer, rpc)
+    }
+
+    /// A standard testnet profile whose endpoint is `rpc`.
+    fn profile_for(rpc: &wiremock::MockServer) -> Profile {
+        let mut profile = Profile::builder_testnet("s", "a", "n", "a").build();
+        profile.rpc_url = rpc.uri();
+        profile
+    }
+
+    /// Prepares `pay` from `payer`, whose record holds the envelope `winner`
+    /// makes of the prepared one. Returns the prepared envelope beside it.
+    async fn prepare(
+        payer: &str,
+        rpc: &wiremock::MockServer,
+        pay: Transfer<'_>,
+        winner: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<(String, PaymentSimulation), PreparationError> {
+        let profile = profile_for(rpc);
+        PayPreparation::<PreparationError> {
+            profile: &profile,
+            context: &crate::NetworkContext::from_profile(&profile),
+            source: payer,
+            operation: Operation::Pay(pay),
+        }
+        .prepare(
+            &StellarRpcClient::new(&rpc.uri()).unwrap(),
+            crate::operational::readiness_deadline(),
+            &FakeHook::new(),
+            None,
+            None,
+            ("fee", None),
+            |_, _, _| Ok(((), None)),
+            std::future::ready(Ok(None)),
+            async |_, _| Ok(()),
+            async |(), _, _, _, _| Ok(((), None)),
+            |_, xdr| {
+                let winner = winner(&xdr);
+                Ok((xdr, winner))
+            },
+        )
+        .await
+        .map(|(own, (), simulation)| (own, simulation))
+    }
+
+    /// The library functions a payment builds with refuse a contract address
+    /// with a memo, also for a caller that runs none of the surface checks. An
+    /// empty or malformed memo refuses as present, before any request. A
+    /// contract intent refuses every other destination.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn payment_library_functions_refuse_a_contract_memo() {
+        const MEMO: &str = "validation.contract_payment_memo_unsupported";
+        let sandbox = StateSandbox::new().unwrap();
+        let _home = StellarAgentHomeGuard::new(sandbox.path());
+        let (payer, rpc) = contract_endpoint().await;
+        let profile = profile_for(&rpc);
+        let context = crate::NetworkContext::from_profile(&profile);
+        let client = StellarRpcClient::new(&rpc.uri()).unwrap();
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let amount = StellarAmount::from_stroops(10);
+        let plain = Payment {
+            mode: Mode::Build,
+            business_id: None,
+            source: Some(payer.source()),
+            destination: &contract,
+            amount: "0.000001 XLM",
+            asset: "native",
+            fee: None,
+            memo_text: None,
+            memo_id: None,
+            memo_hash_hex: None,
+            memo_return_hex: None,
+        };
+        for payment in [
+            Payment {
+                memo_id: Some(7),
+                ..plain
+            },
+            Payment {
+                memo_text: Some(""),
+                ..plain
+            },
+            Payment {
+                memo_hash_hex: Some("not hex"),
+                ..plain
+            },
+        ] {
+            let inputs = payment.build_inputs(Asset::Native, amount);
+            assert_eq!(inputs.err().unwrap().code(), MEMO, "inputs");
+            let built = payment
+                .build_unsigned_envelope(
+                    &client,
+                    &context,
+                    &profile,
+                    plain.build_inputs(Asset::Native, amount).unwrap(),
+                    None,
+                    (None, None),
+                )
+                .await;
+            assert_eq!(built.err().unwrap().code(), MEMO, "build");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "a memo refuses before the source is read"
+        );
+
+        let transfer = |destination, memo| Transfer {
+            destination,
+            amount,
+            asset: &Asset::Native,
+            memo,
+            policy: None,
+        };
+        let intent = transfer(payer.destination(), &Memo::None).contract_intent(
+            &profile,
+            payer.source(),
+            crate::ClassicFeeChoice::ProfileDefault,
+        );
+        assert_eq!(
+            intent.unwrap_err().code(),
+            "validation.contract_payment_invalid",
+            "a G address"
+        );
+        let memo = transfer(&contract, &Memo::Id(7));
+        let prepared = prepare(payer.source(), &rpc, memo, |_| None).await;
+        let Err(PreparationError::Ledger(refusal)) = prepared else {
+            panic!("a preparation with a memo refuses");
+        };
+        assert_eq!(refusal.code(), MEMO, "prepare");
+        assert_eq!(rpc_request_count(&rpc, "simulateTransaction").await, 0);
+    }
+
+    /// When another call stored the record first, a contract payment returns
+    /// the sequence and the bytes of the stored envelope, not of its own.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_contract_preparation_returns_the_stored_winner() {
+        let sandbox = StateSandbox::new().unwrap();
+        let _home = StellarAgentHomeGuard::new(sandbox.path());
+        let (payer, rpc) = contract_endpoint().await;
+        let contract = format!("{}", stellar_strkey::Contract([2; 32]));
+        let pay = Transfer {
+            destination: &contract,
+            amount: StellarAmount::from_stroops(10),
+            asset: &Asset::Native,
+            memo: &Memo::None,
+            policy: None,
+        };
+        let later = |own: &str| {
+            let Ok(TransactionEnvelope::Tx(mut envelope)) =
+                TransactionEnvelope::from_xdr_base64(own, Limits::none())
+            else {
+                panic!("a V1 envelope");
+            };
+            assert_eq!(envelope.tx.seq_num.0, 42, "the payer's next sequence");
+            envelope.tx.seq_num.0 = 47;
+            TransactionEnvelope::Tx(envelope)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        };
+        let (own, simulation) = prepare(payer.source(), &rpc, pay, |own| Some(later(own)))
+            .await
+            .unwrap();
+        assert_eq!(simulation.facts.source_sequence, 46);
+        let returned = simulation.sac_payment.unwrap();
+        assert_eq!(returned.envelope_xdr, later(&own));
+        assert_eq!(returned.payment.transaction().seq_num.0, 47);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn no_hook_skips_catchup() {

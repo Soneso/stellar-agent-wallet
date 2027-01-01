@@ -1,39 +1,9 @@
-//! Profile configuration schema (versions 2 and 3).
-//!
-//! The [`Profile`] struct is the single source of truth for per-profile
-//! configuration. It is loaded by [`super::loader`], migrated by
-//! [`super::migrate`], and consumed by the MCP server, CLI commands, and the
-//! policy engine.
-//!
-//! # Schema versioning
-//!
-//! Every profile TOML carries a top-level `version` field. The loader
-//! dispatches on this field so binaries that know only older versions fail
-//! fast with `ProfileLoadError::VersionUnsupported` rather than silently
-//! using defaults.
-//!
-//! Supported versions:
-//! - `1`: baseline schema (must be migrated with `profile migrate`).
-//! - `2`: standard testnet profiles and mainnet profiles. Adds
-//!   `audit_log_hash_chain_key_id`, `policy_owner_key_id`,
-//!   `attestation_key_id`, `counterparty_cache_key_id`, `oracle_provider_url`,
-//!   `policy.engine`, `classic_fee_per_op_stroops`, and
-//!   `classic_max_fee_per_op_stroops`.
-//! - `3`: protected testnet profiles (`protections = "mainnet-equivalent"`).
-//!   A wallet binary that knows only version `2` refuses a version `3` file.
-//!
-//! # Secret-material discipline
-//!
-//! The profile TOML **never** holds secret material.  The nonce key, signer
-//! seed, and all HMAC keys live in the platform keyring (macOS Keychain /
-//! Linux Secret Service / Windows Credential Manager).
-//! [`KeyringEntryRef`] is an opaque reference (`service` + `account`) used to
-//! look up those entries.  The lookup itself happens in
-//! `stellar-agent-network::keyring`.
+//! The [`Profile`] schema, its keyring coordinates, endpoint and credential
+//! rules, and the wallet's state directories.
 
 use crate::cross_check::CrossCheckThresholds;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -43,37 +13,21 @@ use super::caip2::Caip2;
 use super::name::{OWNER_KEY_SERVICE_PREFIX, windows_reserved_device_refusal};
 use super::protections::{ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MINIMUM_FLOOR
-// ─────────────────────────────────────────────────────────────────────────────
+/// Lowest native cross-check threshold, in stroops: 1,000 XLM.
+///
+/// From the threshold on, a payment needs the independent witness.
+/// [`Profile::effective_cross_check_threshold_stroops`] raises a lower profile value to
+/// this constant, and the policy parser refuses a lower signed one.
+///
+/// On a protected profile, the threshold cannot exceed its signed value, or this constant
+/// when no signed value exists. A profile edit therefore cannot switch the witness off
+/// for large payments.
+pub const MINIMUM_FLOOR: u64 = 10_000_000_000;
 
-/// Native profile-threshold floor and unsigned protected fallback, in stroops.
-///
-/// Represents 1 000 XLM × 10 000 000 stroops/XLM = 10 000 000 000 stroops.
-///
-/// The profile accessor returns `max(profile.cross_check_threshold_stroops, MINIMUM_FLOOR)`.
-/// Witness selection also applies signed thresholds and effective protections.
-/// A protected native threshold cannot exceed its signed value, or this fallback
-/// when no signed value exists. A signed value below this floor still governs.
-///
-/// # Security note
-///
-/// Amount equality with the composed threshold requires an independent witness.
-/// Memo checks and unvalued operations also require one.
-/// The constant is `10_000_000_000` (10^10 stroops = 1 000 XLM).
-pub const MINIMUM_FLOOR: u64 = 10_000_000_000; // 1 000 XLM in stroops
-
-/// The submit timeout, in seconds, of a profile whose
-/// [`Profile::submit_timeout_seconds`] is unset.
-///
-/// Every surface that reads the profile field resolves it through
-/// [`Profile::submit_timeout`], so an unset field means the same budget on
-/// each of them.
+/// Submit timeout, in seconds, of a profile that sets no
+/// [`Profile::submit_timeout_seconds`].
 pub const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 60;
 
-// Compile-time assertion: locks MINIMUM_FLOOR to the correct value so that an
-// accidental change to the constant fails the build immediately rather than
-// silently raising the cross-check threshold and making it unreachable.
 const _: () = {
     assert!(
         MINIMUM_FLOOR == 10_000_000_000,
@@ -81,45 +35,26 @@ const _: () = {
     );
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// KeyringEntryRef
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Opaque reference to a platform-keyring entry.
+/// Names one platform-keyring entry by `service` and `account`.
 ///
-/// Holds the `service` + `account` pair used to look up a secret from the
-/// platform keyring (macOS Keychain, Linux Secret Service, Windows Credential
-/// Manager).  The actual lookup is performed by
-/// `stellar-agent-network::keyring::load_entry`.
-///
-/// **Never** includes the secret itself — only the addressing coordinates.
-/// This type is safe to persist in the profile TOML.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::KeyringEntryRef;
-///
-/// let entry = KeyringEntryRef::new("stellar-agent-signer", "my-profile-default");
-/// assert_eq!(entry.service, "stellar-agent-signer");
-/// ```
+/// It never holds the secret, so it is safe to store in the profile file and to
+/// show to the operator. `stellar_agent_network::keyring` reads the entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct KeyringEntryRef {
-    /// Keyring service name (e.g. `"stellar-agent-signer-my-profile"`).
+    /// Keyring service name, for example `stellar-agent-signer-my-profile`.
     pub service: String,
-    /// Keyring account name (e.g. `"default"` or a G-strkey public key).
+    /// Keyring account name, for example `default` or a G-strkey.
     pub account: String,
 }
 
-/// Account value used before signer enrollment.
+/// Signer account name before enrollment replaces it with the G-strkey.
 pub const SIGNER_PLACEHOLDER_ACCOUNT: &str = "default";
 
 /// Keyring service of the installation's toolset pin key.
 ///
-/// Every profile coordinate is `stellar-agent-<kind>-<profile>` with a
-/// non-empty profile name, so this service lies outside every profile's
-/// default coordinate space.
+/// Every default profile coordinate is `stellar-agent-<kind>-<profile>` with a
+/// non-empty profile name, so no default coordinate can equal this service.
 pub const TOOLSET_PIN_KEY_SERVICE: &str = "stellar-agent-toolsets";
 
 /// Keyring account of the installation's toolset pin key.
@@ -129,23 +64,13 @@ pub const TOOLSET_PIN_KEY_ACCOUNT: &str = "pin-key";
 pub const TOOLSET_PIN_KEY_LOCK_FILE_NAME: &str = ".toolset-pin-key.lock";
 
 impl KeyringEntryRef {
-    /// Returns whether this reference still names the enrollment placeholder.
+    /// Whether no signer is enrolled yet: the account is still the placeholder.
     #[must_use]
     pub fn is_signer_placeholder(&self) -> bool {
         self.account == SIGNER_PLACEHOLDER_ACCOUNT
     }
 
-    /// Constructs a new keyring entry reference.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::new("stellar-agent-signer", "alice");
-    /// assert_eq!(r.service, "stellar-agent-signer");
-    /// assert_eq!(r.account, "alice");
-    /// ```
+    /// Names the entry `service` / `account` without opening it.
     #[must_use]
     pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
         Self {
@@ -154,23 +79,10 @@ impl KeyringEntryRef {
         }
     }
 
-    /// Constructs the default MCP-signer keyring entry reference for a
-    /// profile.
+    /// Default signer coordinate: `stellar-agent-signer-<profile>` / `default`.
     ///
-    /// Entry name: `stellar-agent-signer-<profile>` / `default`. The
-    /// `account` is the placeholder that `profile enroll-signer` pins to the
-    /// signer's derived G-strkey at first enrollment; until then no keyring
-    /// entry exists at this coordinate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_signer("alice");
-    /// assert_eq!(r.service, "stellar-agent-signer-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// No entry exists there. The first `profile enroll-signer` replaces the account
+    /// with the signer's G-strkey.
     #[must_use]
     pub fn default_signer(profile_name: &str) -> Self {
         Self::new(
@@ -179,64 +91,22 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the default HMAC nonce-key keyring entry reference for a
-    /// profile.
-    ///
-    /// Entry name: `stellar-agent-nonce-<profile>` / `default`. The `account`
-    /// is a coordinate label only (no identity semantics).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_nonce("alice");
-    /// assert_eq!(r.service, "stellar-agent-nonce-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// Default nonce-key coordinate: `stellar-agent-nonce-<profile>` / `default`.
     #[must_use]
     pub fn default_nonce(profile_name: &str) -> Self {
         Self::new(format!("stellar-agent-nonce-{profile_name}"), "default")
     }
 
-    /// Constructs the default audit-key keyring entry reference for a profile.
-    ///
-    /// Entry name: `stellar-agent-audit-<profile>` / `default`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_audit_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-audit-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// Default audit-key coordinate: `stellar-agent-audit-<profile>` / `default`.
     #[must_use]
     pub fn default_audit_key(profile_name: &str) -> Self {
         Self::new(format!("stellar-agent-audit-{profile_name}"), "default")
     }
 
-    /// Constructs the default owner-key keyring entry reference for a profile.
+    /// Default owner-key coordinate: `stellar-agent-owner-<profile>` / `default`.
     ///
-    /// Entry name: `stellar-agent-owner-<profile>` / `default`.
-    ///
-    /// This is the only writer of the coordinate both binaries invert to
-    /// recover a profile's own name, so the prefix comes from
-    /// [`OWNER_KEY_SERVICE_PREFIX`]
-    /// rather than a local literal. The example below pins the resulting value,
-    /// so a change to the constant surfaces here as a failing doctest rather
-    /// than as profiles the reconciliation refuses.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_owner_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-owner-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// The policy engine recovers the profile name from this service by removing
+    /// [`OWNER_KEY_SERVICE_PREFIX`], so the prefix must stay in front of the name.
     #[must_use]
     pub fn default_owner_key(profile_name: &str) -> Self {
         Self::new(
@@ -245,20 +115,8 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the default attestation-key keyring entry reference for a
-    /// profile.
-    ///
-    /// Entry name: `stellar-agent-attestation-<profile>` / `default`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_attestation_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-attestation-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// Default attestation-key coordinate:
+    /// `stellar-agent-attestation-<profile>` / `default`.
     #[must_use]
     pub fn default_attestation_key(profile_name: &str) -> Self {
         Self::new(
@@ -267,44 +125,14 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the default pool-master-key keyring entry reference for a
-    /// profile.
-    ///
-    /// Entry name: `stellar-agent-pool-<profile>` / `"master"`.
-    ///
-    /// The pool master BIP-39 seed lives in the OS keyring under this entry.
-    /// Channel private keys are re-derived from it + index at runtime.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_pool_master_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-pool-alice");
-    /// assert_eq!(r.account, "master");
-    /// ```
+    /// Default pool-seed coordinate: `stellar-agent-pool-<profile>` / `master`.
     #[must_use]
     pub fn default_pool_master_key(profile_name: &str) -> Self {
         Self::new(format!("stellar-agent-pool-{profile_name}"), "master")
     }
 
-    /// Constructs the default counterparty-cache-key keyring entry reference
-    /// for a profile.
-    ///
-    /// Entry name: `stellar-agent-counterparty-<profile>` / `default`.
-    ///
-    /// Used for the `stellar.toml` cache-integrity HMAC.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_counterparty_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-counterparty-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// Default coordinate of the `stellar.toml` cache key:
+    /// `stellar-agent-counterparty-<profile>` / `default`.
     #[must_use]
     pub fn default_counterparty_key(profile_name: &str) -> Self {
         Self::new(
@@ -313,25 +141,8 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the default policy-window-state HMAC key keyring entry
-    /// reference for a profile.
-    ///
-    /// Entry name: `stellar-agent-policy-window-<profile>` / `default`.
-    ///
-    /// Used to authenticate the persisted per-profile sliding-window store
-    /// (`per_period_cap` / `rate_limit` / `bundle_per_period_cap` /
-    /// `bundle_rate_limit` accumulated history) against post-write local
-    /// tampering.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_policy_window_state_key("alice");
-    /// assert_eq!(r.service, "stellar-agent-policy-window-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// Default coordinate of the policy window-state key:
+    /// `stellar-agent-policy-window-<profile>` / `default`.
     #[must_use]
     pub fn default_policy_window_state_key(profile_name: &str) -> Self {
         Self::new(
@@ -340,9 +151,8 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the default MPP authorization-state HMAC key reference.
-    ///
-    /// Entry name: `stellar-agent-mpp-state-<profile>` / `default`.
+    /// Default coordinate of the MPP authorization-state key:
+    /// `stellar-agent-mpp-state-<profile>` / `default`.
     ///
     /// # Examples
     ///
@@ -358,24 +168,14 @@ impl KeyringEntryRef {
         Self::new(format!("stellar-agent-mpp-state-{profile_name}"), "default")
     }
 
-    /// Constructs the audit-binding keyring entry reference for a profile.
+    /// Coordinate of the profile's audit binding:
+    /// `stellar-agent-auditbinding-<profile>` / `default`.
     ///
-    /// Entry name: `stellar-agent-auditbinding-<profile>` / `default`. It
-    /// holds the [`crate::audit_log::binding::AuditBinding`] the profile's
-    /// keyed audit writer last recorded. The coordinate derives from the
-    /// selected profile name only, never from a profile field. No other
-    /// `stellar-agent-<kind>-` service prefix extends it or is extended by it,
-    /// so no profile name makes it equal another profile's coordinate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::default_audit_binding("alice");
-    /// assert_eq!(r.service, "stellar-agent-auditbinding-alice");
-    /// assert_eq!(r.account, "default");
-    /// ```
+    /// The entry holds the [`crate::audit_log::binding::AuditBinding`] that the
+    /// profile's keyed audit writer last recorded. The coordinate derives from the
+    /// selected profile name only, never from a profile field, so an edited profile
+    /// cannot redirect it. No other `stellar-agent-<kind>-` prefix extends it or is
+    /// extended by it, so it never equals another profile's default coordinate.
     #[must_use]
     pub fn default_audit_binding(profile_name: &str) -> Self {
         Self::new(
@@ -384,47 +184,21 @@ impl KeyringEntryRef {
         )
     }
 
-    /// Constructs the keyring entry reference of the installation's toolset
-    /// pin key.
+    /// Coordinate of the installation's toolset pin key.
     ///
-    /// Entry name: [`TOOLSET_PIN_KEY_SERVICE`] / [`TOOLSET_PIN_KEY_ACCOUNT`].
-    /// The toolsets directory and its commands carry no profile, so the key
-    /// is one per installation. It holds the 32-byte HMAC key that
-    /// authenticates every toolset install record; the first toolset install
-    /// mints it. A profile document naming this coordinate as one of its own
-    /// keys is a key-scope finding.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::KeyringEntryRef;
-    ///
-    /// let r = KeyringEntryRef::toolset_pin_key();
-    /// assert_eq!(r.service, "stellar-agent-toolsets");
-    /// assert_eq!(r.account, "pin-key");
-    /// ```
+    /// The key is one per installation, because toolsets belong to no profile. Its
+    /// 32 bytes authenticate every toolset install record, and the first install
+    /// creates it. A profile that names this coordinate as one of its own keys is a
+    /// [key-scope](crate::profile::key_scope) finding.
     #[must_use]
     pub fn toolset_pin_key() -> Self {
         Self::new(TOOLSET_PIN_KEY_SERVICE, TOOLSET_PIN_KEY_ACCOUNT)
     }
 
-    /// Constructs the default keyring entry reference of an RPC provider
-    /// credential for one role of a profile.
+    /// Default coordinate of one role's RPC credential:
+    /// `stellar-agent-rpc-<profile>` / `<role>`.
     ///
-    /// Entry name: `stellar-agent-rpc-<profile>` / `<role>`. The three roles
-    /// share the service and differ in the account. The `rpc` kind is no
-    /// prefix of another `stellar-agent-<kind>-` service, and no other kind is
-    /// a prefix of it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::{KeyringEntryRef, ProviderRole};
-    ///
-    /// let r = KeyringEntryRef::default_rpc_credential("alice", ProviderRole::Oracle);
-    /// assert_eq!(r.service, "stellar-agent-rpc-alice");
-    /// assert_eq!(r.account, "oracle");
-    /// ```
+    /// No other `stellar-agent-<kind>-` prefix extends `rpc` or is extended by it.
     #[must_use]
     pub fn default_rpc_credential(profile_name: &str, role: ProviderRole) -> Self {
         Self::new(
@@ -434,60 +208,30 @@ impl KeyringEntryRef {
     }
 }
 
-/// The service prefix of RPC provider credential entries.
-///
-/// A provider credential reference may name a service in the
-/// `stellar-agent-` namespace only under this prefix.
+/// The only `stellar-agent-` prefix that a provider credential reference may use.
 const RPC_CREDENTIAL_SERVICE_PREFIX: &str = "stellar-agent-rpc-";
 
-/// The namespace of the wallet's own keyring services.
-pub(crate) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
+pub(super) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PolicyEngineKind
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Selects which policy-engine implementation is active for a profile.
+/// The policy engine of a profile.
 ///
-/// Newly-minted profiles default to `V1` (the typed-criteria engine).
-/// Profiles migrated from schema version 1 have `engine = "noop"` set
-/// explicitly by `migrate_v1_to_v2` so that existing wallets retain the
-/// mainnet gate until the operator completes the `enroll-owner-key`,
-/// `rotate-attestation-key`, and `rotate-audit-key` sequence.  The asymmetry
-/// is intentional: new profiles are minted with the policy-engine
-/// infrastructure already in place; migrated profiles require an explicit
-/// operator opt-in.
+/// `V1` is the default of a new profile. Migration writes `Noop` explicitly, because a
+/// migrated profile has no enrolled owner key and no signed policy yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PolicyEngineKind {
-    /// No-op policy engine — refuses all mainnet destructive operations.
-    ///
-    /// Assigned explicitly by `migrate_v1_to_v2` so that profiles migrated
-    /// from schema v1 retain the mainnet gate until the operator opts in to V1
-    /// by completing the rotate-key ceremony.
-    ///
-    /// **This variant is NOT the `Default`.**  New profiles created via
-    /// `Profile::builder_testnet` / `Profile::builder_mainnet` receive `V1`.
+    /// Evaluates no policy rule. It allows every operation on a standard profile
+    /// and refuses destructive operations on a protected one.
     Noop,
 
-    /// V1 typed-criteria policy engine.
-    ///
-    /// Default for newly-minted profiles.  The `PolicyEngineV1` evaluates a
-    /// signed `PolicyDocument` against typed criteria before permitting any
-    /// destructive tool on mainnet.
-    ///
-    /// Operators set `[policy]\nengine = "v1"` explicitly in migrated profiles
-    /// after completing the `enroll-owner-key`, `rotate-attestation-key`, and
-    /// `rotate-audit-key` runbook steps.
+    /// Evaluates the owner-signed policy on every network. It needs an enrolled
+    /// owner key and a signed policy file.
     #[default]
     V1,
 }
 
 impl fmt::Display for PolicyEngineKind {
-    /// Renders the wire-format engine name (`"noop"` or `"v1"`) — the same
-    /// strings the TOML `[policy] engine` field and [`FromStr::from_str`]
-    /// accept.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Noop => "noop",
@@ -499,15 +243,9 @@ impl fmt::Display for PolicyEngineKind {
 impl FromStr for PolicyEngineKind {
     type Err = PolicyEngineKindParseError;
 
-    /// Parses a policy-engine name, case-insensitively.
+    /// Parses `noop` or `v1`, ignoring ASCII case.
     ///
-    /// Accepted values: `"noop"`, `"v1"`. Used by `clap` to parse the
-    /// `stellar-agent profile init --engine` flag via `#[arg(default_value_t
-    /// = ...)]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PolicyEngineKindParseError`] for any other input.
+    /// The profile file accepts only the lowercase names.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "noop" => Ok(Self::Noop),
@@ -517,82 +255,52 @@ impl FromStr for PolicyEngineKind {
     }
 }
 
-/// Error returned by [`PolicyEngineKind::from_str`] for an unrecognised
-/// engine name.
-///
-/// The error names the accepted values and never the refused text.
+/// Refusal of an unknown policy-engine name. It never repeats the given text.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PolicyEngineKindParseError {
-    /// The supplied string is not `"noop"` or `"v1"`.
+    /// The text is neither `noop` nor `v1`.
     #[error("unknown policy engine; supported values: noop, v1")]
     Unknown,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PolicyConfig
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-profile policy-engine configuration.
+/// The `[policy]` table of a profile. Only the profile file can set it.
 ///
-/// Embedded as `[policy]` in the profile TOML, this holds the engine selector.
-/// The full `PolicyEngineV1` configuration lives in a separate TOML file under
-/// [`default_policy_dir`], which honors `XDG_DATA_HOME` on Linux.
+/// The rules themselves live in the signed policy file under
+/// [`default_policy_dir`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PolicyConfig {
-    /// Active policy engine for this profile.
-    /// With an enrolled owner, this matches the verified signed policy selector.
-    /// An omitted signed selector means `v1`; explicit selectors require policy version 2.
+    /// The active engine; `V1` when the key is absent.
     ///
-    /// Default for newly-minted profiles is `V1`.  Profiles migrated from
-    /// schema v1 have `Noop` set explicitly by `migrate_v1_to_v2`; they
-    /// retain the mainnet gate until the operator opts in by completing the
-    /// rotate-key ceremony.
+    /// With an enrolled owner, a signed policy that names another engine is refused.
+    /// A signed policy without an `engine` key means `v1`.
     #[serde(default)]
     pub engine: PolicyEngineKind,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletConfig
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-profile short-in-memory-unlock-window configuration.
-///
-/// Embedded as `[wallet]` in the profile TOML.  Controls the [`Wallet`]
-/// substrate's `mlock(2)` posture and unlock-window TTL.
-///
-/// [`Wallet`]: crate::wallet::Wallet
-///
-/// # TOML shape
+/// The `[wallet]` table: memory lock and unlock window of a seed that the CLI
+/// holds. Only the profile file can set it.
 ///
 /// ```toml
 /// [wallet]
 /// mlock_required = true       # default on Linux/macOS; "warn" on Windows
-/// unlock_ttl_seconds = 30     # default; any value in (0, 600] is accepted
+/// unlock_ttl_seconds = 30     # default; 1 to 600 is accepted
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WalletConfig {
-    /// `mlock(2)` failure posture — see [`crate::wallet::MlockRequired`].
-    ///
-    /// Linux/macOS default to `True` (fail-closed); Windows defaults to
-    /// `Warn` (degraded-but-operable).  Operators opting out of memory
-    /// pinning accept the residual swap-disclosure risk.
+    /// What happens when the seed's memory page cannot be locked; see
+    /// [`crate::wallet::MlockRequired`]. With `"warn"` or `false`, the seed can
+    /// reach swap.
     #[serde(default)]
     pub mlock_required: crate::wallet::MlockRequired,
 
-    /// Unlock-window TTL in seconds.  Default: 30.
+    /// Seconds during which [`crate::wallet::Wallet`] gives access to the seed.
     ///
-    /// The clock refuses wallet seed access and transfer after this window.
-    /// The seed remains in its stable home until its wallet or signer drops.
-    /// Mainnet environment signers drop it after each signature; testnet
-    /// environment signers keep it for their command, which can outlast the TTL.
-    ///
-    /// Passed directly to [`crate::wallet::Wallet::unlock`], which enforces
-    /// `(0, MAX_TTL_SECONDS]` (`MAX_TTL_SECONDS` = 600 seconds): a value of
-    /// `0` or greater than 600 is refused at unlock time rather than
-    /// silently clamped.
+    /// [`crate::wallet::Wallet::unlock`] refuses 0 and values above 600; the loader
+    /// does not check the range. The limit stops new access only. The seed stays in
+    /// memory until its wallet or signer drops, which can be later.
     #[serde(default = "default_unlock_ttl_seconds")]
     pub unlock_ttl_seconds: u32,
 }
@@ -606,42 +314,20 @@ impl Default for WalletConfig {
     }
 }
 
-/// Default TTL for the short-in-memory-unlock window: 30 seconds.
-///
-/// The cap is enforced at handle-construction time.
 #[must_use]
 const fn default_unlock_ttl_seconds() -> u32 {
     30
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Profile
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-profile wallet configuration (schema versions 2 and 3).
+/// One profile, as the loader returns it and `profile init` writes it.
 ///
-/// Every profile maps a CAIP-2 chain ID and protection level to an RPC URL,
-/// network passphrase, signer keyring reference, nonce-key keyring reference,
-/// and behavioral thresholds.
+/// Build one with [`ProfileBuilder`]. The version, chain, and protection level
+/// belong together, see the [profile module](crate::profile#schema-versions). The
+/// loader refuses a file whose three values do not match.
 ///
-/// The struct is `#[non_exhaustive]` so fields can be added in future schema
-/// versions without breaking existing serde round-trips.
-///
-/// # Schema versioning
-///
-/// `version` MUST be `2` for a standard testnet profile or a mainnet profile,
-/// and `3` for a protected testnet profile
-/// (`protections = "mainnet-equivalent"`). A TOML file with `version = 1` is
-/// migrated via `migrate_v1_to_v2` before loading. A TOML file with any
-/// version other than `2` or `3` returns `ProfileLoadError::VersionUnsupported`,
-/// and a mismatch between `version`, `chain_id`, and `protections` returns
-/// `ProfileLoadError::ProtectionsVersionMismatch`.
-///
-/// # Secret-material note
-///
-/// No field in this struct holds a secret.  All `*_key_id` fields are
-/// [`KeyringEntryRef`] values — they name a keyring entry but never contain
-/// the secret itself.
+/// No field holds a key, but an endpoint URL can embed a credential. `Debug`
+/// therefore hides `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url`;
+/// [`Profile::redacted`] is the view to show to an operator.
 ///
 /// # Examples
 ///
@@ -650,18 +336,16 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// chain_id = "stellar:testnet"
 /// rpc_url = "https://soroban-testnet.stellar.org"
 /// cross_check_threshold_stroops = 50000000000
-/// mcp_disabled = false
-/// classic_fee_per_op_stroops = 100
-/// # Include this only when an independent RPC is configured.
+/// # Set this only for an endpoint that another operator runs.
 /// oracle_provider_url = "https://independent-rpc.example.com"
 ///
 /// [mcp_signer_default]
-/// service = "stellar-agent-signer"
-/// account = "my-profile"
+/// service = "stellar-agent-signer-my-profile"
+/// account = "default"
 ///
 /// [mcp_nonce_key_alias]
-/// service = "stellar-agent-nonce"
-/// account = "my-profile"
+/// service = "stellar-agent-nonce-my-profile"
+/// account = "default"
 ///
 /// [audit_log_hash_chain_key_id]
 /// service = "stellar-agent-audit-my-profile"
@@ -682,216 +366,146 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// [policy]
 /// engine = "v1"
 /// ```
-/// `Debug` redacts every URL-typed field: `rpc_url`, `secondary_rpc_url`,
-/// and `oracle_provider_url`. Other persisted fields use their derived `Debug` output.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Profile {
-    /// Top-level fields supplied by the loader overlay; never persisted.
+    /// Top-level keys that an overlay set at load; never written to the file.
     #[serde(skip)]
-    pub(crate) overlaid_fields: Vec<&'static str>,
+    pub(super) overlaid_fields: Vec<&'static str>,
 
-    /// Schema version: `2` for standard testnet and mainnet profiles; `3` for
-    /// protected testnet profiles (`protections = "mainnet-equivalent"`).
-    ///
-    /// A wallet binary that knows only version `2` refuses a version `3` file
-    /// rather than reading it as a standard profile.
+    /// Schema version, see the [profile module](crate::profile#schema-versions).
     pub version: u32,
 
-    /// CAIP-2 chain identifier (`stellar:testnet` or `stellar:mainnet`).
-    ///
-    /// Drives network-passphrase resolution and the mainnet write-tools gate.
+    /// CAIP-2 chain, `stellar:testnet` or `stellar:mainnet`. Mainnet is always
+    /// protected.
     pub chain_id: Caip2,
 
-    /// Stored protection setting from the profile file, if present.
-    ///
-    /// Call [`Profile::protection_requirements`] for the effective protection
-    /// rules derived from `chain_id` and this setting.
+    /// Protection setting as stored. Decisions use
+    /// [`Profile::protection_requirements`], because an absent value still means
+    /// full protection on mainnet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) protections: Option<ProtectionSetting>,
 
-    /// Soroban RPC endpoint URL.
+    /// Primary RPC endpoint.
     ///
-    /// A testnet profile that omits `rpc_url` in the TOML uses
-    /// [`Caip2::default_rpc_url`].  Mainnet has no default: a mainnet profile
-    /// file without `rpc_url` refuses to load with
+    /// A testnet file may omit it and gets [`Caip2::default_rpc_url`]. A mainnet
+    /// file without it is refused with
     /// [`ProfileLoadError::MainnetRpcUrlRequired`](crate::profile::loader::ProfileLoadError::MainnetRpcUrlRequired).
-    ///
-    /// The loader checks the value with [`check_endpoint_url_for_requirements`] and refuses a
-    /// value that breaks the endpoint rule with
-    /// [`ProfileLoadError::InvalidEndpointUrl`](crate::profile::loader::ProfileLoadError::InvalidEndpointUrl).
+    /// The loader applies [`check_endpoint_url_for_requirements`].
     pub rpc_url: String,
 
-    /// Stellar network passphrase.
+    /// Network passphrase of `chain_id`.
     ///
-    /// Resolved from `chain_id` at load time; cannot be overridden from
-    /// profile config.  Included here so callers don't need to re-derive it.
+    /// The loader derives it and ignores a value in the file, so a profile cannot
+    /// pair one chain with the passphrase of the other.
     pub network_passphrase: String,
 
-    /// Default signer keyring entry reference.
-    ///
-    /// Identifies the keyring entry for the MCP signer.  The actual
-    /// secret-key lookup is performed by
-    /// `stellar-agent-network::keyring::load_entry`.
+    /// Keyring entry of the profile's signer seed.
     pub mcp_signer_default: KeyringEntryRef,
 
-    /// Nonce-key keyring entry reference.
-    ///
-    /// The HMAC nonce key lives in the keyring, not in this TOML file.
-    /// This field names the keyring entry.  Never expose or log the
-    /// `service` / `account` pair in contexts where it could leak key
-    /// location information.
+    /// Keyring entry of the HMAC key for MCP commit nonces.
     pub mcp_nonce_key_alias: KeyringEntryRef,
 
-    /// Native cross-check threshold in stroops; the witness runs at or above the effective value.
+    /// Native cross-check threshold in stroops, as stored; `usd_threshold` is an
+    /// accepted older name.
     ///
-    /// [`Profile::effective_cross_check_threshold_stroops`] supplies the profile
-    /// threshold as `max(cross_check_threshold_stroops, MINIMUM_FLOOR)`.
-    /// Witness selection uses [`crate::cross_check::ThresholdSet::threshold_for_requirements`]
-    /// to combine it with signed thresholds and effective protections.
+    /// Read it through [`Profile::effective_cross_check_threshold_stroops`], which
+    /// applies the floor.
+    /// [`ThresholdSet::threshold_for_requirements`](crate::cross_check::ThresholdSet::threshold_for_requirements)
+    /// combines it with the signed policy.
     ///
-    /// The profile floor ([`MINIMUM_FLOOR`]) is 1 000 XLM (10^10 stroops).
-    /// A lower signed threshold still governs. MCP payment and account-creation
-    /// commits at or above the composed threshold require a witness.
-    /// Memo-less payments with an oracle require one at any value.
-    /// Standard testnet warns when a required oracle is absent.
-    /// Protected profiles refuse a required missing oracle and require its
-    /// provider attestation and a `[providers.primary]` record when consumed.
+    /// Memo checks and operations without a value need the witness whatever the threshold
+    /// is. On standard testnet without an oracle, the check is skipped; see
+    /// [`cross_check_requirement_for_requirements`](crate::cross_check::cross_check_requirement_for_requirements).
     #[serde(alias = "usd_threshold")]
     pub cross_check_threshold_stroops: u64,
 
-    /// Per-asset witness thresholds in base units.
+    /// Cross-check thresholds of non-native assets, in base units.
     #[serde(default, skip_serializing_if = "CrossCheckThresholds::is_empty")]
     pub cross_check_thresholds: CrossCheckThresholds,
 
-    /// Optional classic-operation base fee override, in stroops per operation.
+    /// Fee per classic operation, in stroops, when a command selects none.
     ///
-    /// Stellar classic transaction builders take a per-operation base fee and
-    /// multiply it by the operation count when producing `Transaction.fee`.
-    /// `None` means MCP classic tools use
-    /// [`crate::DEFAULT_CLASSIC_FEE_STROOPS`].
+    /// `None` means [`crate::DEFAULT_CLASSIC_FEE_STROOPS`], which is also the lowest
+    /// accepted value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic_fee_per_op_stroops: Option<u32>,
 
-    /// Optional classic-operation maximum fee, in stroops per operation.
+    /// Highest accepted fee per classic operation, in stroops.
     ///
-    /// When set, classic-operation tools fail before envelope construction if
-    /// the selected fee exceeds this cap. This is a guardrail, not a silent
-    /// clamp, because silent underpricing during surge can strand transactions.
+    /// A higher fee is refused and never lowered, because an underpriced transaction
+    /// can stay unconfirmed while fees surge. A signed policy cap can only tighten
+    /// it. `stellar_agent_network::fees::check_classic_fee_cap` refuses a protected
+    /// profile that sets no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classic_max_fee_per_op_stroops: Option<u32>,
 
-    /// Submit timeout in seconds.
-    ///
-    /// The wallet polls for transaction confirmation up to this duration.
-    /// Defaults to [`DEFAULT_SUBMIT_TIMEOUT_SECS`] when absent from the
-    /// profile TOML; [`Profile::submit_timeout`] resolves the effective value.
+    /// Seconds for the send and the confirmation poll; see
+    /// [`Profile::submit_timeout`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_timeout_seconds: Option<u64>,
 
-    /// Path to the structured audit-log file.
+    /// Path of the profile's audit log.
     ///
-    /// When not set explicitly, [`ProfileBuilder::build`] resolves this via
-    /// [`default_audit_log_path_for`] using the profile name, yielding
-    /// `<canonical_data_root>/audit/<profile>.jsonl` so each profile has its
-    /// own audit log.
+    /// When the file omits it, the loader uses [`default_audit_log_path_for`].
     pub audit_log_path: PathBuf,
 
-    /// Disables the MCP server when `true`.
+    /// Stops the MCP server from starting (`mcp.disabled_per_profile`).
     ///
-    /// When `true`, `stellar-agent mcp` refuses to start with typed error
-    /// `mcp.disabled_per_profile`.  Defaults to `false`.
+    /// An overlay can set it to `true` only, so it cannot turn a disabled server on.
     #[serde(default)]
     pub mcp_disabled: bool,
 
-    /// Keyring entry for the hash-chain audit-log root signature key.
+    /// Keyring entry of the audit log's 32-byte HMAC key.
     ///
-    /// A per-profile 32-byte HMAC key used to sign the first entry per audit
-    /// log file (the chain root).  Subsequent entries chain off the previous
-    /// hash without per-entry signature.  Operator rotates via
-    /// `stellar-agent profile rotate-audit-key <profile>`.
-    ///
-    /// Lazy-mint semantics: migration populates this field with a
-    /// default-derived name (`stellar-agent-audit-<profile>`).  No key
-    /// material is minted at migration time — key material is minted on the
-    /// first `rotate-audit-key` call (or on first write to the audit log if
-    /// no rotation has occurred).
+    /// The key signs the first entry of each log file and tags the entries that a
+    /// keyed writer appends. `profile init` creates the key. Migration sets only
+    /// this name, and `profile rotate-audit-key` then creates the key. No other
+    /// command creates it.
     pub audit_log_hash_chain_key_id: KeyringEntryRef,
 
-    /// Keyring entry for the policy-file owner key (ed25519 keypair).
+    /// Keyring entry of the policy owner's public key, stored as a G-strkey by
+    /// `profile enroll-owner-key`.
     ///
-    /// Every policy file carries an ed25519 signature over its canonical
-    /// form.  This field names the keyring entry for the public-key verifier
-    /// and private-key signer.  Policy files signed by a previous owner key
-    /// (after rotation) are rejected on load.
-    ///
-    /// Lazy-enrol semantics: the field is populated at migration time with
-    /// `stellar-agent-owner-<profile>`; the owner PUBLIC key is enrolled into
-    /// that entry by `enroll-owner-key`.
+    /// A policy file must verify under this key. The owner's secret key is never
+    /// stored here, so the machine of the agent cannot sign a policy.
     pub policy_owner_key_id: KeyringEntryRef,
 
-    /// Keyring entry for the wallet-owned approval spine attestation key.
+    /// Keyring entry of the 32-byte HMAC key that authenticates approvals; see
+    /// [`crate::approval::attestation`].
     ///
-    /// A per-profile 32-byte key for the versioned approval HMAC.
-    /// The input binds the profile name, CAIP-2 chain id, nonce, digest, and UID.
-    /// See [`crate::approval::compute_attestation`] for the canonical byte layout.
-    /// Rotating the key invalidates existing attestation blobs.
-    ///
-    /// Lazy-mint semantics: populated at migration time with
-    /// `stellar-agent-attestation-<profile>`; key material minted by
-    /// `rotate-attestation-key`.
+    /// After a rotation, attestations made with the old key no longer verify.
+    /// `profile init` creates the key. Migration sets only this name, and
+    /// `profile rotate-attestation-key` then creates the key.
     pub attestation_key_id: KeyringEntryRef,
 
-    /// Keyring entry for the `stellar.toml` cache-integrity HMAC key.
+    /// Keyring entry of the 32-byte HMAC key that protects the `stellar.toml` cache
+    /// against later edits of its files.
     ///
-    /// A per-profile 32-byte HMAC key used to protect the local
-    /// `stellar.toml` cache against post-fetch file-write tampering.
-    /// Rotating this key invalidates all cached `stellar.toml` entries —
-    /// operator must re-fetch after rotation.
-    ///
-    /// Lazy-mint semantics: `profile init` and migration populate this field
-    /// with `stellar-agent-counterparty-<profile>`.  When no key is stored at
-    /// the entry this field names, the first `counterparty refresh` or
-    /// `counterparty warm-up` mints one there.  `profile rotate-counterparty-key`
-    /// and `counterparty rotate-hmac-key` write a fresh key at the same entry.
+    /// The first fetch into the cache creates the key. After
+    /// `profile rotate-counterparty-key` or `counterparty rotate-hmac-key`, cached
+    /// files no longer verify and must be fetched again.
     pub counterparty_cache_key_id: KeyringEntryRef,
 
-    /// Oracle RPC endpoint for high-value native-XLM rebuilds and MCP SEP-29 reads.
-    /// Protected profiles require a matching `providers.oracle` record asserting independent
-    /// administration and a host distinct from the primary, and a
-    /// `[providers.primary]` record.
-    /// An absent URL skips these second-endpoint checks at load. Mainnet
-    /// enablement and every mainnet write refuse a profile without the URL
-    /// and its record; see
-    /// [`require_mainnet_oracle`](crate::mainnet::oracle::require_mainnet_oracle).
-    /// A high-value rebuild mismatch reports `simulation.divergence`.
+    /// Second RPC endpoint that confirms ledger facts before the wallet signs.
     ///
-    /// The loader checks a configured value with [`check_endpoint_url_for_requirements`].
-    /// Protected testnet and mainnet require HTTPS without userinfo in both builds.
-    /// Both read it from the profile file only. Debug redacts the URL.
+    /// A disagreement refuses with `simulation.divergence`. The profile loads
+    /// without it, but enablement and the writes of a protected profile then refuse;
+    /// see [`require_protected_oracle`](crate::protected::oracle::require_protected_oracle).
+    /// On a protected profile, the loader requires its `[providers.oracle]` and
+    /// `[providers.primary]` records, and only the profile file can set the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_provider_url: Option<Url>,
 
-    /// File-only provider records for the three RPC roles. Operator, host,
-    /// credential reference, and placement are public metadata. The
-    /// credential value lives only in the keyring.
+    /// Provider records of the three RPC roles. Only the profile file can set them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<Providers>,
 
-    /// Policy-engine selection and configuration.
-    ///
-    /// Newly-minted profiles default to `V1`.  Migrated profiles retain `Noop`
-    /// until the operator completes the `enroll-owner-key`,
-    /// `rotate-attestation-key`, and `rotate-audit-key` runbook.
+    /// Policy-engine selection.
     #[serde(default)]
     pub policy: PolicyConfig,
 
-    /// Short-in-memory-unlock-window configuration.
-    ///
-    /// Controls `mlock(2)` posture and unlock-window TTL for the
-    /// [`crate::wallet::Wallet`] substrate.  Default values are
-    /// platform-aware: Linux/macOS default to `mlock_required = true`;
-    /// Windows defaults to `mlock_required = "warn"`.
+    /// Memory lock and unlock window of a seed that the CLI holds.
     #[serde(default)]
     pub wallet: WalletConfig,
 
@@ -926,8 +540,8 @@ pub struct Profile {
     ///
     /// **Bounded:** values exceeding
     /// [`crate::profile::loader::MIRRORED_UPPER_BOUND_HORIZON_LEDGERS`]
-    /// (10,000 ledgers; ~13.9–15.3 hours at 5 s ledgers) are rejected at
-    /// profile-load with
+    /// (10,000 ledgers; about 13.9 hours at 5 seconds per ledger) are rejected
+    /// at profile-load with
     /// [`crate::profile::loader::ProfileLoadError::InvalidHorizonBound`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_rule_max_horizon_ledgers: Option<u32>,
@@ -945,144 +559,102 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_rpc_url: Option<String>,
 
-    /// Keyring entry for the channel-account pool master BIP-39 seed.
+    /// Keyring entry of the channel pool's 64-byte BIP-39 seed.
     ///
-    /// `None` when the channel-account pool has not been initialised for this
-    /// profile.  Set by `pool init`; used by `pool list` / `pool status` to
-    /// load the master seed for channel re-derivation.
-    ///
-    /// A per-profile reference to the OS keyring entry that holds the BIP-39
-    /// mnemonic (or equivalent 64-byte seed) used to deterministically derive
-    /// channel account keypairs via `stellar-agent-sep5`
-    /// (`Sep5Wallet::from_bip39_seed`, path `m/44'/148'/<index>'`).
-    ///
-    /// Channel private keys are never persisted individually; they are
-    /// re-derived on demand from this keyring entry + the channel index,
-    /// keeping the pool deterministically rebuildable.
-    ///
-    /// Lazy-mint semantics: populated by `pool init` when the pool is first
-    /// created.  Rotate via `pool rotate-master-key`.
+    /// `None` until `pool init` runs. Channel keys are derived from the seed and the
+    /// channel index when needed and are never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_master_key_id: Option<KeyringEntryRef>,
 
-    /// Persisted channel-account pool configuration.
+    /// The channel pool, once its channels exist.
     ///
-    /// `None` when the pool has not been initialised.  Written by `pool init`
-    /// (atomically via `loader::set_pool_state`, which patches only the pool
-    /// keys on the raw on-disk document) and read by `pool list` /
-    /// `pool status`.
-    ///
-    /// Contains only public-safe data (pool size, channel G-strkeys, BIP-44
-    /// indices).  The pool master seed lives separately in the OS keyring under
-    /// `pool_master_key_id`; no secrets are stored in this struct.
+    /// After an interrupted `pool init`, `pool_initialization` can still stand beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_config: Option<PoolConfig>,
 
-    /// Recoverable initialization state. Only public identities are stored;
-    /// the seed remains in the pool master keyring entry.
+    /// Checkpoint of an unfinished `pool init`, which `pool init --resume` continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_initialization: Option<PoolInitialization>,
 
-    /// Remote-approval HTTP surface configuration.
-    ///
-    /// `None` (the default) means remote approval is off: `approve serve`
-    /// stays bound to loopback regardless of any other flag. Configuring
-    /// this block is necessary but not sufficient to expose the surface
-    /// beyond loopback — `approve serve --remote` additionally requires an
-    /// explicit process-level consent flag at start time, matching the
-    /// `--confirm-*` pattern used for other risky-write exceptions. A
-    /// profile alone cannot silently turn on network exposure.
+    /// Settings of the remote approval listener; `None` turns it off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_approval: Option<RemoteApprovalConfig>,
 
-    /// Served-page identity for this deployment's operator-facing web pages.
+    /// Name and mark on the operator pages; `None` means neutral pages.
     ///
-    /// `None` (the default) means the pages carry no identity: a plain title,
-    /// no display name, and no project mark. The wallet is a self-hosted
-    /// runtime, so an identity default would put the project's name and mark
-    /// inside a third party's deployment.
-    ///
-    /// This block cannot change what a page SAYS about a transaction — see
-    /// [`ServedPagesConfig`].
+    /// There is no default identity, because it would put the project's name on a
+    /// third party's deployment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_pages: Option<ServedPagesConfig>,
 
-    /// Keyring entry for the persisted policy-window-state HMAC key.
+    /// Keyring entry of the HMAC key for the policy window-state file, which holds
+    /// the history that caps and rate limits count.
     ///
-    /// A per-profile 32-byte HMAC key authenticating the on-disk sliding-window
-    /// store (`<state>/policy/<profile>.window`) that backs the `per_period_cap`,
-    /// `rate_limit`, `bundle_per_period_cap`, and `bundle_rate_limit` criteria.
-    /// Rotating this key invalidates the existing store file's tag; `profile
-    /// rotate-policy-state-key` re-signs the file under the new key so
-    /// accumulated history is not lost.
-    ///
-    /// Absent from profiles written before this field existed: the loader
-    /// derives the conventional coordinate (`stellar-agent-policy-window-<profile>`)
-    /// from the profile name when the TOML omits it, so existing profile files
-    /// keep loading unchanged. Key material mints lazily on first store write.
-    ///
-    /// Resolved by the loader (mirroring `rpc_url` / `audit_log_path`), not by
-    /// a serde field default — the conventional coordinate is derived from the
-    /// profile name, which is not available to a per-field serde default.
+    /// When the file omits it, the loader derives
+    /// [`KeyringEntryRef::default_policy_window_state_key`] from the profile name.
+    /// The first write of the state creates the key.
+    /// `profile rotate-policy-state-key` signs the state again under a new key, so
+    /// no history is lost.
     pub policy_window_state_key_id: KeyringEntryRef,
 }
 
-/// Operator-facing view of a profile.
-/// URL fields carry scheme, host, and port only. Userinfo, path, query and
-/// fragment are omitted because they may contain provider credentials.
+/// View of a profile for the operator.
+///
+/// Endpoint URLs keep scheme, host, and port only, because userinfo, path, query,
+/// and fragment can hold a credential.
 #[derive(Debug, Serialize)]
 #[non_exhaustive]
 pub struct RedactedProfile {
-    /// Operator-facing value of [`Profile::version`].
+    /// See [`Profile::version`].
     pub version: u32,
-    /// Operator-facing value of [`Profile::chain_id`].
+    /// See [`Profile::chain_id`].
     pub chain_id: Caip2,
     /// Effective protection level derived from [`Profile::protection_requirements`].
     pub protections: ProtectionSetting,
     /// Scheme, host, and port of [`Profile::rpc_url`].
     pub rpc_url: String,
-    /// Operator-facing value of [`Profile::network_passphrase`].
+    /// See [`Profile::network_passphrase`].
     pub network_passphrase: String,
-    /// Operator-facing value of [`Profile::mcp_signer_default`].
+    /// See [`Profile::mcp_signer_default`].
     pub mcp_signer_default: KeyringEntryRef,
-    /// Operator-facing value of [`Profile::mcp_nonce_key_alias`].
+    /// See [`Profile::mcp_nonce_key_alias`].
     pub mcp_nonce_key_alias: KeyringEntryRef,
-    /// Operator-facing value of [`Profile::cross_check_threshold_stroops`].
+    /// See [`Profile::cross_check_threshold_stroops`].
     pub cross_check_threshold_stroops: u64,
 
     /// Per-asset witness thresholds in base units.
     #[serde(default, skip_serializing_if = "CrossCheckThresholds::is_empty")]
     pub cross_check_thresholds: CrossCheckThresholds,
-    /// Operator-facing value of [`Profile::classic_fee_per_op_stroops`].
+    /// See [`Profile::classic_fee_per_op_stroops`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic_fee_per_op_stroops: Option<u32>,
-    /// Operator-facing value of [`Profile::classic_max_fee_per_op_stroops`].
+    /// See [`Profile::classic_max_fee_per_op_stroops`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic_max_fee_per_op_stroops: Option<u32>,
-    /// Operator-facing value of [`Profile::submit_timeout_seconds`].
+    /// See [`Profile::submit_timeout_seconds`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submit_timeout_seconds: Option<u64>,
-    /// Operator-facing value of [`Profile::audit_log_path`].
+    /// See [`Profile::audit_log_path`].
     pub audit_log_path: PathBuf,
-    /// Operator-facing value of [`Profile::mcp_disabled`].
+    /// See [`Profile::mcp_disabled`].
     pub mcp_disabled: bool,
-    /// Operator-facing value of [`Profile::audit_log_hash_chain_key_id`].
+    /// See [`Profile::audit_log_hash_chain_key_id`].
     pub audit_log_hash_chain_key_id: KeyringEntryRef,
-    /// Operator-facing value of [`Profile::policy_owner_key_id`].
+    /// See [`Profile::policy_owner_key_id`].
     pub policy_owner_key_id: KeyringEntryRef,
-    /// Operator-facing value of [`Profile::attestation_key_id`].
+    /// See [`Profile::attestation_key_id`].
     pub attestation_key_id: KeyringEntryRef,
-    /// Operator-facing value of [`Profile::counterparty_cache_key_id`].
+    /// See [`Profile::counterparty_cache_key_id`].
     pub counterparty_cache_key_id: KeyringEntryRef,
     /// Scheme, host, and port of [`Profile::oracle_provider_url`], or `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle_provider_url: Option<String>,
-    /// Operator-facing value of [`Profile::providers`].
+    /// See [`Profile::providers`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub providers: Option<Providers>,
-    /// Operator-facing value of [`Profile::policy`].
+    /// See [`Profile::policy`].
     pub policy: PolicyConfig,
-    /// Operator-facing value of [`Profile::wallet`].
+    /// See [`Profile::wallet`].
     pub wallet: WalletConfig,
     /// Operator-facing value of [`Profile::smart_account_max_context_rule_scan_id`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1093,56 +665,39 @@ pub struct RedactedProfile {
     /// Scheme, host, and port of [`Profile::secondary_rpc_url`], or `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_rpc_url: Option<String>,
-    /// Operator-facing value of [`Profile::pool_master_key_id`].
+    /// See [`Profile::pool_master_key_id`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_master_key_id: Option<KeyringEntryRef>,
-    /// Operator-facing value of [`Profile::pool_config`].
+    /// See [`Profile::pool_config`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_config: Option<PoolConfig>,
-    /// Operator-facing value of [`Profile::pool_initialization`].
+    /// See [`Profile::pool_initialization`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_initialization: Option<PoolInitialization>,
-    /// Operator-facing value of [`Profile::remote_approval`].
+    /// See [`Profile::remote_approval`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_approval: Option<RemoteApprovalConfig>,
-    /// Operator-facing value of [`Profile::served_pages`].
+    /// See [`Profile::served_pages`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub served_pages: Option<ServedPagesConfig>,
-    /// Operator-facing value of [`Profile::policy_window_state_key_id`].
+    /// See [`Profile::policy_window_state_key_id`].
     pub policy_window_state_key_id: KeyringEntryRef,
 }
 
-/// A single channel record within the channel-account pool.
-///
-/// Stores the BIP-44 derivation index and the `G...` Stellar strkey.  No
-/// secret material is stored here; the channel private key is re-derived on
-/// demand from the pool master seed in the OS keyring.
+/// Public data of one pool channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PoolChannelRecord {
-    /// BIP-44 account index (`m/44'/148'/index'`).
-    ///
-    /// Pool channels occupy indices `1..=N` (index `0` is reserved for the
-    /// wallet's primary account).
+    /// Account index in the path `m/44'/148'/index'`. Channels use `1..=N`; index 0
+    /// stays reserved for the wallet's primary account.
     pub index: u32,
 
-    /// The `G...` Stellar strkey of this channel's public key.
-    ///
-    /// Persisted for display and on-chain verification.
+    /// G-strkey of the channel.
     pub public_key: String,
 }
 
 impl PoolChannelRecord {
-    /// Constructs a new `PoolChannelRecord`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::PoolChannelRecord;
-    ///
-    /// let rec = PoolChannelRecord::new(1, "GABC...XYZ");
-    /// assert_eq!(rec.index, 1);
-    /// ```
+    /// Pairs a derivation index with its G-strkey; checks neither.
     #[must_use]
     pub fn new(index: u32, public_key: impl Into<String>) -> Self {
         Self {
@@ -1152,43 +707,20 @@ impl PoolChannelRecord {
     }
 }
 
-/// Persisted channel-account pool configuration.
-///
-/// Stored as `[pool_config]` in the profile TOML via
-/// `Profile.pool_config: Option<PoolConfig>`.  Contains only public-safe data;
-/// the pool master seed lives in the OS keyring under
-/// `Profile.pool_master_key_id`.
-///
-/// # Secret discipline
-///
-/// No secrets here.  Channel private keys are re-derived on demand from the
-/// keyring master at `m/44'/148'/<index>'` via `stellar-agent-sep5`.
+/// Public data of an initialized channel pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PoolConfig {
-    /// Total number of channels in this pool (`1..=33`).
+    /// Number of channels. `stellar_agent_pool` accepts 1 to 19; the loader does not check it.
     pub pool_size: usize,
 
-    /// Per-channel public bookkeeping records (index + public key).
-    ///
-    /// Length MUST equal `pool_size`.
+    /// One record per channel. The length must equal `pool_size`.
     pub channels: Vec<PoolChannelRecord>,
 }
 
 impl PoolConfig {
-    /// Constructs a new `PoolConfig`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::{PoolChannelRecord, PoolConfig};
-    ///
-    /// let cfg = PoolConfig::new(2, vec![
-    ///     PoolChannelRecord::new(1, "GABC..."),
-    ///     PoolChannelRecord::new(2, "GDEF..."),
-    /// ]);
-    /// assert_eq!(cfg.pool_size, 2);
-    /// ```
+    /// Stores both values unchecked; the caller keeps the length rule of
+    /// [`Self::channels`].
     #[must_use]
     pub fn new(pool_size: usize, channels: Vec<PoolChannelRecord>) -> Self {
         Self {
@@ -1198,53 +730,50 @@ impl PoolConfig {
     }
 }
 
-/// Public checkpoints for a sponsored pool initialization.
+/// Checkpoint of a sponsored pool initialization.
 ///
-/// Seed preparation precedes submission. A submission with `send_started`
-/// false is durably known not to have left; true keeps its outcome unknown
-/// until the chain answers. Completion stays pending until config and audit
-/// persistence have both finished.
+/// The seed is stored before any submission. A submission with `send_started`
+/// false never left the process; with true, only the chain knows the outcome.
+/// The checkpoint stays until both the pool configuration and the audit row are
+/// written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolInitialization {
-    /// Stable identity for deduplicating the initialization audit event.
+    /// Identity that keeps a resumed run from writing the audit event twice.
     pub id: String,
-    /// Network identity to which the channel creation is bound.
+    /// Network on which the channels are created.
     pub network_passphrase: String,
-    /// Account paying the fees and sponsoring the reserves.
+    /// Account that pays the fees and sponsors the reserves.
     pub funder: String,
-    /// Public keys derived from the one persisted seed.
+    /// Channels derived from the stored seed.
     pub channels: Vec<PoolChannelRecord>,
-    /// The keyring seed has been persisted and checked against the channels.
+    /// Whether the seed is in the keyring and derives `channels`.
     pub seed_ready: bool,
-    /// Memo ID distinguishing a proven retry from its failed envelope.
+    /// Memo ID of the attempt, so a retry never repeats a failed envelope.
     pub attempt: u64,
-    /// Identity saved before the submission can leave.
+    /// The current attempt, saved before it can be sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<PoolInitSubmission>,
-    /// Ledger observation establishing that every channel exists.
+    /// Set once every channel exists: the ledger of the successful submission, or the latest
+    /// ledger that the endpoint reported after the channels were seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_ledger: Option<u32>,
 }
 
-/// The transaction associated with one pool initialization attempt.
+/// The transaction of one pool initialization attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolInitSubmission {
-    /// Hash of the signed envelope, indexing its receipt.
+    /// Hash of the signed envelope; the key of its submission receipt.
     pub envelope_hash: String,
-    /// Locally computed transaction hash used for chain lookup.
+    /// Transaction hash for the lookup on the chain.
     pub tx_hash: String,
-    /// Sequence number consumed by this attempt.
+    /// Sequence number the attempt uses.
     pub sequence: i64,
-    /// Whether bytes may have left the process.
+    /// Whether the envelope may have left the process.
     pub send_started: bool,
 }
 
-/// Configuration for the network-exposed remote-approval HTTP surface.
-///
-/// Stored as `[remote_approval]` in the profile TOML via
-/// `Profile.remote_approval: Option<RemoteApprovalConfig>`. Absent by
-/// default: remote approval is off unless the operator explicitly writes
-/// this block.
+/// The `[remote_approval]` table: the HTTPS listener for approvals from another
+/// device. Only the profile file can set it.
 ///
 /// ```toml
 /// [remote_approval]
@@ -1254,66 +783,47 @@ pub struct PoolInitSubmission {
 /// allowed_credentials = ["<credential_id_b64url>"]
 /// ```
 ///
-/// # Security
+/// The table alone opens no port. `approve serve --remote` also needs
+/// `--confirm-remote-exposure`, so a changed profile cannot expose the page.
+/// `stellar_agent_approval_remote::validate_remote_config` checks `bind` and
+/// `rp_id` at start; the loader does not.
 ///
-/// This block only carries configuration; on its own it does not expose
-/// anything to the network. `approve serve --remote` additionally requires
-/// an explicit process-level consent flag before binding beyond loopback.
-///
-/// `allowed_credentials` is the authorization allowlist
-/// `crate::approval::user_id::ApproverIdentity::is_authorized_for_entry`
-/// consults for a `PasskeyCredential` identity: an assertion for a
-/// credential ID absent from this list is refused by the in-core gate
-/// regardless of what the HTTP layer verified.
-///
-/// `rp_id` MUST be a DNS hostname, never an IP literal — WebAuthn Level 2
-/// §5.1.2 forbids IP-literal Relying Party IDs.
-///
-/// # Debug redaction
-///
-/// `Debug` is hand-implemented to redact each entry of `allowed_credentials`
-/// to first-5-last-5 form (the same discipline used for credential IDs
-/// elsewhere in the wallet); `bind` and `rp_id` are not secret and are shown
-/// verbatim.
+/// `Debug` shortens credential IDs and leaves out the certificate and key paths.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RemoteApprovalConfig {
-    /// Enables the remote-approval HTTP surface when `true`.
-    ///
-    /// `approve serve --remote` refuses to bind beyond loopback unless this
-    /// is `true` AND the operator passes the process's explicit consent
-    /// flag. Defaults to `false` when omitted, so a `[remote_approval]`
-    /// block written without this key is off by default rather than
-    /// silently enabled.
+    /// Turns the listener on; `false` when the key is absent.
     #[serde(default)]
     pub enabled: bool,
 
-    /// Socket address the remote-approval listener binds to (e.g.
-    /// `"0.0.0.0:8443"`).
+    /// IP address and port of the listener, for example `0.0.0.0:8443`.
     pub bind: String,
 
-    /// WebAuthn Relying Party ID: a DNS hostname, never an IP literal.
+    /// WebAuthn relying-party ID: a lowercase DNS name, never an IP address.
     ///
-    /// The operator must give the wallet host a resolvable name from the
-    /// approving device. Testnet uses `https://<rp_id>:<port>`.
-    /// Mainnet requires the signed origin's host and uses its public port.
+    /// The approving device must resolve it to the wallet host. On a protected
+    /// profile it must equal the host of the origin in the signed policy.
     pub rp_id: String,
 
-    /// PEM certificate chain, with the served leaf first. Mainnet requires this path.
+    /// PEM certificate chain, leaf first.
+    ///
+    /// Set both this and `key_path`, or neither. With neither, a standard testnet
+    /// listener generates a pair; a protected profile refuses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_path: Option<PathBuf>,
 
-    /// PEM private key. Mainnet requires this path and private file permissions.
+    /// PEM private key. On Unix, only its owner may have access to the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<PathBuf>,
 
-    /// Base64url WebAuthn credential IDs admitted by testnet remote approval.
-    /// An omitted list is empty and admits no testnet credentials.
-    /// Testnet reads this list and enrollment at each login, decision and commit.
-    /// Removing an ID revokes its uncommitted approvals.
-    /// Revoke here before removing enrollment with `approve operator remove`.
-    /// Signed-origin mainnet consent trusts only current policy credentials.
-    /// This list and enrollment rows neither grant nor withhold that trust.
+    /// Base64url WebAuthn credential IDs that may approve on a standard testnet
+    /// profile. An empty list admits nobody.
+    ///
+    /// The list and the enrollment are read again at each login, decision, and
+    /// commit, so removing an ID also stops its approvals that are not committed.
+    /// To revoke, remove the ID here first and then run `approve operator remove`.
+    /// A protected profile ignores the list and trusts only the credentials in its
+    /// signed policy.
     #[serde(default)]
     pub allowed_credentials: Vec<String>,
 }
@@ -1334,12 +844,8 @@ impl std::fmt::Debug for RemoteApprovalConfig {
     }
 }
 
-/// Identity for the operator-facing pages this deployment serves.
-///
-/// Stored as `[served_pages]` in the profile TOML via
-/// `Profile.served_pages: Option<ServedPagesConfig>`. Absent by default, and
-/// absent means neutral pages — never a fallback to the project's own name or
-/// mark.
+/// The `[served_pages]` table: name and mark on the operator pages. Only the
+/// profile file can set it.
 ///
 /// ```toml
 /// [served_pages]
@@ -1347,60 +853,31 @@ impl std::fmt::Debug for RemoteApprovalConfig {
 /// show_project_mark = false
 /// ```
 ///
-/// # What this can and cannot change
+/// # Security
 ///
-/// It changes the identity block only: the page title, the name above a card's
-/// heading, and the header bar's left-hand cell. It cannot change the page
-/// design, and it cannot reach the transaction-detail block — the amount, the
-/// destination, the facts grid, the approve and reject controls, the caution
-/// line, and the expiry sentence are rendered from the approval entry alone.
-///
-/// That boundary is deliberate. The approval page is a consent surface: its
-/// purpose is the faithful display of what is about to be signed. Configured
-/// CSS, markup, or asset URLs would let anything able to write this file make
-/// the page misstate the transaction without touching a signing key, which is
-/// a strictly easier bar than patching the binary. So the configurable surface
-/// is a name and a boolean, and the name is escaped and length-bounded before
-/// it renders.
-///
-/// # Bounds
-///
-/// `display_name` is limited to
-/// [`MAX_SERVED_PAGE_DISPLAY_NAME_CHARS`] characters; a longer value is
-/// refused at profile load with
-/// [`crate::profile::loader::ProfileLoadError::InvalidServedPageDisplayName`].
+/// The table holds a name and a switch, and no style, markup, or asset URL. The
+/// approval page must show faithfully what will be signed. Anyone able to write
+/// this file could otherwise make the page misstate a transaction without
+/// touching a key.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ServedPagesConfig {
-    /// The name the served pages announce.
+    /// Name in the page title and header; absent or blank means no name.
     ///
-    /// Absent, empty, or whitespace-only means the pages carry no name.
+    /// The loader refuses more than [`MAX_SERVED_PAGE_DISPLAY_NAME_CHARS`]
+    /// characters. `stellar_agent_loopback_http::brand` escapes the name before it renders
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
 
-    /// Renders the project mark on the served pages when `true`.
-    ///
-    /// Defaults to `false`. The project's own demo and documentation captures
-    /// set it; a third-party deployment has no reason to.
+    /// Shows the project's mark; off by default.
     #[serde(default)]
     pub show_project_mark: bool,
 }
 
 impl ServedPagesConfig {
-    /// Constructs a served-page identity block.
-    ///
-    /// `#[non_exhaustive]` blocks external struct-literal construction; this
-    /// is the entry point for callers outside this crate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::schema::ServedPagesConfig;
-    ///
-    /// let cfg = ServedPagesConfig::new(Some("Acme Ops".to_owned()), false);
-    /// assert_eq!(cfg.display_name.as_deref(), Some("Acme Ops"));
-    /// assert!(!cfg.show_project_mark);
-    /// ```
+    /// Builds the table without checking the length of the name; the loader checks
+    /// it.
     #[must_use]
     pub const fn new(display_name: Option<String>, show_project_mark: bool) -> Self {
         Self {
@@ -1410,20 +887,15 @@ impl ServedPagesConfig {
     }
 }
 
-/// Maximum length, in characters, of
-/// [`ServedPagesConfig::display_name`].
+/// Most characters of [`ServedPagesConfig::display_name`].
 ///
-/// Mirrors `stellar_agent_loopback_http::brand::MAX_DISPLAY_NAME_CHARS`, which
-/// is where the bound is enforced at render time. The value is duplicated
-/// rather than imported because this crate does not depend on the HTTP-surface
-/// crate; `stellar-agent-cli`'s
-/// `served_page_display_name_bound_matches_the_renderer` test asserts the two
-/// stay equal.
+/// The renderer truncates at `stellar_agent_loopback_http::brand::MAX_DISPLAY_NAME_CHARS`.
+/// This crate cannot depend on that crate, so the value is repeated here. The CLI
+/// test `served_page_display_name_bound_matches_the_renderer` keeps both equal.
 pub const MAX_SERVED_PAGE_DISPLAY_NAME_CHARS: usize = 64;
 
 impl std::fmt::Debug for Profile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Every URL-typed field is redacted: a URL may embed credentials.
         f.debug_struct("Profile")
             .field("version", &self.version)
             .field("chain_id", &self.chain_id)
@@ -1487,13 +959,12 @@ impl std::fmt::Debug for Profile {
     }
 }
 
-/// The profile fields that hold the wallet's own keyring entry references,
-/// in the order [`Profile::wallet_key_references`] yields them.
+/// Fields that name the wallet's own keyring entries, in the order of
+/// [`Profile::wallet_key_references`].
 ///
-/// The reserved-entry rule of provider credentials compares a credential
-/// reference with each of them, read from the loaded profile and, by these
-/// names, from the profile file alone.
-pub(crate) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
+/// A new field with a wallet key must be added to both. Otherwise the
+/// reserved-entry rule lets a provider credential name that key.
+pub(super) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
     "mcp_signer_default",
     "mcp_nonce_key_alias",
     "audit_log_hash_chain_key_id",
@@ -1505,31 +976,29 @@ pub(crate) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
 ];
 
 impl Profile {
-    /// Returns the effective protection requirements derived from `chain_id`
-    /// and the stored `protections` setting.
-    ///
-    /// A mainnet chain is always protected, whatever the stored field holds.
+    /// Effective protections of the profile. Mainnet is protected whatever the file
+    /// stores.
     #[must_use]
     pub fn protection_requirements(&self) -> ProtectionRequirements {
         ProtectionRequirements::effective(self.chain_id, self.protections)
     }
 
-    /// Returns the `protections` value stored in the profile file, if any.
+    /// The setting as the file stores it. For decisions, use
+    /// [`Self::protection_requirements`].
     #[must_use]
     pub fn stored_protections(&self) -> Option<ProtectionSetting> {
         self.protections
     }
 
-    /// Whether a loader overlay (environment or programmatic) set this top-level
-    /// key; an alias is reported as written.
+    /// Whether an environment or programmatic overlay set the top-level key `field`.
+    ///
+    /// An alias counts only under the name the overlay used.
     #[must_use]
     pub fn is_overlaid(&self, field: &str) -> bool {
         self.overlaid_fields.contains(&field)
     }
 
-    /// The endpoint URL of `role`: `rpc_url`, `secondary_rpc_url`, or
-    /// `oracle_provider_url`, as the profile holds it. `None` when the role
-    /// has no URL.
+    /// Endpoint URL of `role`, or `None` when the profile sets none.
     #[must_use]
     pub fn role_url(&self, role: ProviderRole) -> Option<&str> {
         match role {
@@ -1539,10 +1008,7 @@ impl Profile {
         }
     }
 
-    /// The wallet key references of the profile, one per field of
-    /// [`WALLET_KEY_REFERENCE_FIELDS`] and in that order; `None` for an unset
-    /// `pool_master_key_id`.
-    pub(crate) fn wallet_key_references(
+    pub(super) fn wallet_key_references(
         &self,
     ) -> [Option<&KeyringEntryRef>; WALLET_KEY_REFERENCE_FIELDS.len()] {
         [
@@ -1557,11 +1023,12 @@ impl Profile {
         ]
     }
 
-    /// Returns the operator-facing view with URL credentials and paths removed.
+    /// The view of this profile for the operator; see [`RedactedProfile`].
     #[must_use]
     pub fn redacted(&self) -> RedactedProfile {
         let effective_protections = self.protection_requirements().setting();
-        // Persisted fields are cloned with URL redaction. Overlay provenance stays internal.
+        // A destructuring without `..` makes a new field a compile error here, so its
+        // redaction is decided.
         let Self {
             overlaid_fields: _,
             version,
@@ -1635,14 +1102,9 @@ impl Profile {
         }
     }
 
-    /// Returns the effective cross-check threshold, enforcing the minimum floor.
+    /// Native cross-check threshold with the [`MINIMUM_FLOOR`] applied.
     ///
-    /// Returns `max(self.cross_check_threshold_stroops, MINIMUM_FLOOR)`.
-    /// Callers MUST use this method rather than reading
-    /// `cross_check_threshold_stroops` directly.
-    ///
-    /// A profile with `cross_check_threshold_stroops = 0` behaves as if the
-    /// threshold were [`MINIMUM_FLOOR`].
+    /// Use this instead of the field, which can hold a value below the floor.
     ///
     /// # Examples
     ///
@@ -1656,9 +1118,6 @@ impl Profile {
     /// let mut p = Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct").build();
     /// p.cross_check_threshold_stroops = 0;
     /// assert_eq!(p.effective_cross_check_threshold_stroops(), MINIMUM_FLOOR);
-    ///
-    /// p.cross_check_threshold_stroops = u64::MAX;
-    /// assert_eq!(p.effective_cross_check_threshold_stroops(), u64::MAX);
     /// # }
     /// ```
     #[must_use]
@@ -1666,28 +1125,9 @@ impl Profile {
         self.cross_check_threshold_stroops.max(MINIMUM_FLOOR)
     }
 
-    /// Returns the submit timeout: the configured
+    /// Time for the send and the confirmation poll:
     /// [`submit_timeout_seconds`](Self::submit_timeout_seconds), or
-    /// [`DEFAULT_SUBMIT_TIMEOUT_SECS`] when the field is unset.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use std::time::Duration;
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let mut p = Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct").build();
-    /// p.submit_timeout_seconds = None;
-    /// assert_eq!(p.submit_timeout(), Duration::from_secs(60));
-    ///
-    /// p.submit_timeout_seconds = Some(15);
-    /// assert_eq!(p.submit_timeout(), Duration::from_secs(15));
-    /// # }
-    /// ```
+    /// [`DEFAULT_SUBMIT_TIMEOUT_SECS`] when unset.
     #[must_use]
     pub fn submit_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(
@@ -1696,37 +1136,15 @@ impl Profile {
         )
     }
 
-    /// Checks the three endpoint fields against the endpoint rule of
-    /// [`check_endpoint_url_for_requirements`] for this profile: `rpc_url`, then
-    /// `secondary_rpc_url` and `oracle_provider_url` when present.
+    /// Applies [`check_endpoint_url_for_requirements`] to `rpc_url`,
+    /// `secondary_rpc_url`, and `oracle_provider_url`, in this order.
     ///
-    /// `profile init` and `profile migrate` apply this check before they write
-    /// a profile; the loader applies the same rule to the raw file values.
-    /// The builders and direct deserialization do not, so a `Profile` value
-    /// carries no guarantee that it passes.
+    /// The loader applies the same rule. The builders and direct deserialization do
+    /// not, so a caller that writes a built profile must call this first.
     ///
     /// # Errors
     ///
-    /// Returns the [`EndpointUrlError`] of the first field, in the order
-    /// above, that breaks the rule.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let mut p = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a").build();
-    /// assert!(p.validate_endpoint_urls().is_ok());
-    ///
-    /// p.secondary_rpc_url = Some("http://secondary.example".to_owned());
-    /// let err = p.validate_endpoint_urls().unwrap_err();
-    /// assert_eq!(err.field, "secondary_rpc_url");
-    /// # }
-    /// ```
+    /// Returns the [`EndpointUrlError`] of the first field that breaks the rule.
     pub fn validate_endpoint_urls(&self) -> Result<(), EndpointUrlError> {
         let requirements = self.protection_requirements();
         check_endpoint_url_for_requirements("rpc_url", &self.rpc_url, requirements)?;
@@ -1743,35 +1161,10 @@ impl Profile {
         Ok(())
     }
 
-    /// Convenience builder for testnet profiles.
+    /// Starts a testnet profile with the default testnet endpoint.
     ///
-    /// Returns a [`ProfileBuilder`] pre-configured for `stellar:testnet` with
-    /// the default testnet RPC URL.  The v2 keyring entry references are
-    /// derived from the `signer_account` value as the profile-name component
-    /// (e.g. `stellar-agent-audit-<signer_account>`).  Call
-    /// [`ProfileBuilder::with_profile_name`] to override the derivation base
-    /// if `signer_account` is not a profile name.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let p = Profile::builder_testnet(
-    ///     "stellar-agent-signer",
-    ///     "my-profile",
-    ///     "stellar-agent-nonce",
-    ///     "my-profile",
-    /// )
-    /// .build();
-    /// assert_eq!(p.chain_id.caip2_str(), "stellar:testnet");
-    /// assert_eq!(p.version, 2);
-    /// # }
-    /// ```
+    /// The other keyring references derive from `signer_account` as the profile
+    /// name. Use [`Profile::builder_testnet_named`] when the two differ.
     pub fn builder_testnet(
         signer_service: impl Into<String>,
         signer_account: impl Into<String>,
@@ -1787,12 +1180,8 @@ impl Profile {
         )
     }
 
-    /// Constructs a testnet [`ProfileBuilder`] with an explicit profile name.
-    ///
-    /// Use this when the signer account differs from the intended profile name
-    /// (common in multi-profile setups). The existing four-argument
-    /// [`Profile::builder_testnet`] derives v2 keyring entry names from
-    /// `signer_account`; this variant takes the derivation base explicitly.
+    /// [`Profile::builder_testnet`] with an explicit profile name for the derived
+    /// keyring references.
     pub fn builder_testnet_named(
         profile_name: &str,
         signer_service: &str,
@@ -1804,35 +1193,10 @@ impl Profile {
             .with_profile_name(profile_name)
     }
 
-    /// Convenience builder for mainnet profiles.
+    /// Starts a mainnet profile on `rpc_url`; mainnet has no default endpoint.
     ///
-    /// Returns a [`ProfileBuilder`] pre-configured for `stellar:mainnet` with
-    /// the supplied RPC URL: mainnet has no default endpoint, so the caller
-    /// names one.  The builder does not check the URL;
-    /// [`Profile::validate_endpoint_urls`] applies the endpoint rule.  See
-    /// [`Profile::builder_testnet`] for the v2 key-derivation note.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let p = Profile::builder_mainnet(
-    ///     "https://rpc.example",
-    ///     "stellar-agent-signer",
-    ///     "my-profile",
-    ///     "stellar-agent-nonce",
-    ///     "my-profile",
-    /// )
-    /// .build();
-    /// assert_eq!(p.chain_id.caip2_str(), "stellar:mainnet");
-    /// assert_eq!(p.rpc_url, "https://rpc.example");
-    /// # }
-    /// ```
+    /// The URL is not checked here; see [`Profile::validate_endpoint_urls`]. Keyring
+    /// references derive as in [`Profile::builder_testnet`].
     pub fn builder_mainnet(
         rpc_url: impl Into<String>,
         signer_service: impl Into<String>,
@@ -1848,8 +1212,8 @@ impl Profile {
         )
     }
 
-    /// Mainnet equivalent of [`Profile::builder_testnet_named`], taking the RPC
-    /// URL [`Profile::builder_mainnet`] requires.
+    /// [`Profile::builder_mainnet`] with an explicit profile name for the derived
+    /// keyring references.
     pub fn builder_mainnet_named(
         profile_name: &str,
         rpc_url: impl Into<String>,
@@ -1869,52 +1233,15 @@ impl Profile {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Endpoint URL rule
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks one profile endpoint URL against the endpoint rule and returns the
-/// parsed URL.
+/// Applies [`check_endpoint_url_for_requirements`] with the default protections
+/// of `chain`.
 ///
-/// The rule applies to `rpc_url`, `secondary_rpc_url`, and
-/// `oracle_provider_url`, with these checks in order:
-///
-/// 1. the value parses as an absolute URL
-///    ([`EndpointUrlRejection::Unparseable`]);
-/// 2. the scheme is `http` or `https`
-///    ([`EndpointUrlRejection::UnsupportedScheme`]);
-/// 3. on mainnet, the scheme is `https`
-///    ([`EndpointUrlRejection::MainnetRequiresHttps`]);
-/// 4. on mainnet, the URL carries no username and no password
-///    ([`EndpointUrlRejection::MainnetCredentialInUrl`]).
-///
-/// No separate host check exists: the `url` crate refuses an `http` or
-/// `https` URL with an empty host at parse time, so every URL that passes the
-/// first two checks has a host. Mainnet has no plaintext exception, loopback
-/// included. This chain-only compatibility API uses standard protections for
-/// testnet, allowing HTTP and userinfo. Profile callers use
-/// [`check_endpoint_url_for_requirements`] to enforce effective protections.
-///
-/// `field` names the profile field in the error.  The error never carries the
-/// URL or any part of it, because the URL may hold a credential.
+/// Testnet counts as standard here. A caller that has a profile must use the
+/// requirements form, because this one accepts plain HTTP on protected testnet.
 ///
 /// # Errors
 ///
-/// Returns an [`EndpointUrlError`] naming `field` and the first check the URL
-/// fails.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::caip2::Caip2;
-/// use stellar_agent_core::profile::schema::{EndpointUrlRejection, check_endpoint_url};
-///
-/// assert!(check_endpoint_url("rpc_url", "http://127.0.0.1:8000", Caip2::Testnet).is_ok());
-///
-/// let err = check_endpoint_url("rpc_url", "http://127.0.0.1:8000", Caip2::Mainnet).unwrap_err();
-/// assert_eq!(err.field, "rpc_url");
-/// assert_eq!(err.reason, EndpointUrlRejection::MainnetRequiresHttps);
-/// ```
+/// As [`check_endpoint_url_for_requirements`].
 pub fn check_endpoint_url(
     field: &'static str,
     raw: &str,
@@ -1923,13 +1250,20 @@ pub fn check_endpoint_url(
     check_endpoint_url_for_requirements(field, raw, ProtectionRequirements::effective(chain, None))
 }
 
-/// Checks a profile endpoint against its effective protection requirements.
+/// Checks one endpoint URL and returns it parsed.
 ///
-/// Protected profiles require HTTPS without userinfo. All profiles require
-/// an absolute HTTP or HTTPS URL. Errors contain no part of the URL.
+/// Every profile needs an absolute `http` or `https` URL. A protected profile
+/// also needs `https`, loopback included, and no username or password. This
+/// keeps its requests from being read or changed on the way.
+///
+/// The parser refuses an empty host for these schemes, so an accepted URL has a
+/// host. `field` names the profile field in the error. The error never contains
+/// the URL, which can hold a credential.
 ///
 /// # Errors
-/// Returns the first parse, scheme, HTTPS, or userinfo refusal, in that order.
+///
+/// Returns the first failed check, in this order: parse, scheme, HTTPS,
+/// userinfo.
 pub fn check_endpoint_url_for_requirements(
     field: &'static str,
     raw: &str,
@@ -1942,17 +1276,18 @@ pub fn check_endpoint_url_for_requirements(
     }
     if requirements.is_protected() {
         if url.scheme() != "https" {
-            return Err(reject(EndpointUrlRejection::MainnetRequiresHttps));
+            return Err(reject(EndpointUrlRejection::ProtectedRequiresHttps));
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(reject(EndpointUrlRejection::MainnetCredentialInUrl));
+            return Err(reject(EndpointUrlRejection::ProtectedCredentialInUrl));
         }
     }
     Ok(url)
 }
 
-/// Returns the URL crate's host with exactly one trailing dot removed.
-/// Invalid URLs, hostless URLs, and empty hosts have no provider host.
+/// Host of a URL as the parser normalizes it, without one trailing dot.
+///
+/// Returns `None` for an invalid URL or one without a host.
 #[must_use]
 pub fn provider_host(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
@@ -1961,9 +1296,10 @@ pub fn provider_host(raw: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_owned())
 }
 
-/// Compares normalized URL hosts, ignoring all other URL components.
-/// Subdomains remain distinct. Invalid or hostless URLs never compare equal.
-/// This naming convention does not establish independent administration.
+/// Whether two URLs have the same [`provider_host`].
+///
+/// Subdomains differ, and a URL without a host equals nothing. Different hosts
+/// do not prove different operators; the operator attests that.
 #[must_use]
 pub fn same_provider_host(left: &str, right: &str) -> bool {
     matches!(
@@ -1972,21 +1308,20 @@ pub fn same_provider_host(left: &str, right: &str) -> bool {
     )
 }
 
-/// The RPC role an endpoint and its provider record serve.
+/// The role of an RPC endpoint in a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProviderRole {
-    /// The endpoint of `rpc_url`, which every command reads and sends through.
+    /// `rpc_url`: ordinary reads and submissions.
     Primary,
-    /// The endpoint of `secondary_rpc_url`, the trust anchor of cross-RPC checks.
+    /// `secondary_rpc_url`: the second source of cross-RPC checks.
     Secondary,
-    /// The endpoint of `oracle_provider_url`, read by the high-value
-    /// cross-check and the SEP-29 memo check.
+    /// `oracle_provider_url`: the independent witness of ledger facts.
     Oracle,
 }
 
 impl ProviderRole {
-    /// The role's name: `primary`, `secondary`, or `oracle`.
+    /// The role's name, as the CLI and the default credential account use it.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -1996,7 +1331,7 @@ impl ProviderRole {
         }
     }
 
-    /// The profile field holding the role's endpoint URL.
+    /// The profile field that holds the role's URL.
     #[must_use]
     pub const fn url_field(self) -> &'static str {
         match self {
@@ -2006,7 +1341,7 @@ impl ProviderRole {
         }
     }
 
-    /// The profile table holding the role's provider record.
+    /// The profile table that holds the role's provider record.
     #[must_use]
     pub const fn record_field(self) -> &'static str {
         match self {
@@ -2016,9 +1351,8 @@ impl ProviderRole {
         }
     }
 
-    /// The record's `operator` field.
     #[must_use]
-    pub(crate) const fn operator_field(self) -> &'static str {
+    const fn operator_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.operator",
             Self::Secondary => "providers.secondary.operator",
@@ -2026,9 +1360,8 @@ impl ProviderRole {
         }
     }
 
-    /// The record's `host` field.
     #[must_use]
-    pub(crate) const fn host_field(self) -> &'static str {
+    const fn host_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.host",
             Self::Secondary => "providers.secondary.host",
@@ -2036,9 +1369,8 @@ impl ProviderRole {
         }
     }
 
-    /// The record's `independent_of_primary` field.
     #[must_use]
-    pub(crate) const fn independence_field(self) -> &'static str {
+    pub(super) const fn independence_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.independent_of_primary",
             Self::Secondary => "providers.secondary.independent_of_primary",
@@ -2046,9 +1378,8 @@ impl ProviderRole {
         }
     }
 
-    /// The record's `credential` field.
     #[must_use]
-    pub(crate) const fn credential_field(self) -> &'static str {
+    pub(super) const fn credential_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.credential",
             Self::Secondary => "providers.secondary.credential",
@@ -2056,9 +1387,8 @@ impl ProviderRole {
         }
     }
 
-    /// The record's `placement` field.
     #[must_use]
-    pub(crate) const fn placement_field(self) -> &'static str {
+    pub(super) const fn placement_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.placement",
             Self::Secondary => "providers.secondary.placement",
@@ -2066,9 +1396,8 @@ impl ProviderRole {
         }
     }
 
-    /// The `name` key of the record's `placement`.
     #[must_use]
-    pub(crate) const fn placement_name_field(self) -> &'static str {
+    pub(super) const fn placement_name_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.placement.name",
             Self::Secondary => "providers.secondary.placement.name",
@@ -2083,38 +1412,26 @@ impl fmt::Display for ProviderRole {
     }
 }
 
-/// Where an RPC request carries the provider credential.
+/// Where a request carries the provider credential.
 ///
-/// The TOML form is a table with a `kind` key:
+/// In TOML it is a table with a `kind` key:
 /// `{ kind = "header", name = "X-API-Key" }`, `{ kind = "query", name = "apikey" }`,
-/// or `{ kind = "path" }`. A key other than the ones of its kind refuses.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::RpcCredentialPlacement;
-///
-/// let placement: RpcCredentialPlacement =
-///     toml::from_str(r#"kind = "header"
-/// name = "X-API-Key""#).unwrap();
-/// assert_eq!(placement, RpcCredentialPlacement::Header { name: "X-API-Key".to_owned() });
-/// assert!(toml::from_str::<RpcCredentialPlacement>(r#"kind = "path"
-/// name = "key""#).is_err());
-/// ```
+/// or `{ kind = "path" }`. Any other key in the table is refused.
+/// [`check_rpc_credential_placement`] checks the name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum RpcCredentialPlacement {
-    /// The stored value is the value of the request header `name`, a scheme
-    /// prefix included, for example `Bearer abc` for `Authorization`.
+    /// The stored value is the whole header value, including a scheme prefix such as
+    /// `Bearer `.
     Header {
-        /// The header name.
+        /// Header name.
         name: String,
     },
-    /// The stored value is appended to the endpoint URL's query as the
-    /// parameter `name`, form-urlencoded.
+    /// The stored value is added to the URL query, form-urlencoded, as parameter
+    /// `name`.
     Query {
-        /// The query parameter name.
+        /// Query parameter name.
         name: String,
     },
     /// The stored value is appended to the endpoint URL's path as one
@@ -2127,30 +1444,33 @@ pub enum RpcCredentialPlacement {
     Path {},
 }
 
-/// An operator's statement about the organization administering an endpoint.
-/// Operator, host, credential reference, and placement are public metadata;
-/// the credential value lives only in the keyring.
+/// The operator's statement about who runs the secondary or oracle endpoint.
+///
+/// It is public metadata: `credential` names a keyring entry, never the value.
+/// The loader validates it. It cannot prove independence; the operator attests
+/// that.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ProviderRecord {
-    /// Organization administering the endpoint.
+    /// Organization that runs the endpoint.
     pub operator: String,
-    /// Endpoint host, normalized for comparison during profile loading.
+    /// Host of the endpoint. It must equal the host of the endpoint URL, so a move to
+    /// another host ends the attestation. A changed port, path, or query does not.
     pub host: String,
-    /// Whether the operator attests separate administration from the primary.
+    /// Whether the operator attests that another organization runs the primary.
+    /// A protected profile requires `true`.
     pub independent_of_primary: bool,
-    /// Keyring entry holding the credential the endpoint requires.
+    /// Keyring entry of the credential. Set it together with `placement`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<KeyringEntryRef>,
-    /// Where requests to the endpoint carry the credential.
+    /// Where requests carry the credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<RpcCredentialPlacement>,
 }
 
 impl ProviderRecord {
-    /// Constructs a provider statement without a credential. The profile
-    /// loader validates it.
+    /// Builds a record without a credential and without validation.
     #[must_use]
     pub fn new(
         operator: impl Into<String>,
@@ -2166,8 +1486,7 @@ impl ProviderRecord {
         }
     }
 
-    /// Names the keyring entry of the endpoint's credential and where
-    /// requests carry it.
+    /// Adds the credential reference and its placement, without validation.
     #[must_use]
     pub fn with_credential(
         mut self,
@@ -2180,31 +1499,28 @@ impl ProviderRecord {
     }
 }
 
-/// The operator's statement about the organization administering the
-/// primary endpoint, `rpc_url`.
+/// The operator's statement about who runs the primary endpoint.
 ///
-/// It has no independence assertion, which has no meaning for the primary.
-/// Operator, host, credential reference, and placement are public metadata;
-/// the credential value lives only in the keyring.
+/// As [`ProviderRecord`], without an independence assertion, which has no
+/// meaning for the primary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct PrimaryProviderRecord {
-    /// Organization administering the endpoint.
+    /// Organization that runs the endpoint.
     pub operator: String,
-    /// Endpoint host, normalized for comparison during profile loading.
+    /// Host of the endpoint; it must match `rpc_url`.
     pub host: String,
-    /// Keyring entry holding the credential the endpoint requires.
+    /// Keyring entry of the credential. Set it together with `placement`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<KeyringEntryRef>,
-    /// Where requests to the endpoint carry the credential.
+    /// Where requests carry the credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<RpcCredentialPlacement>,
 }
 
 impl PrimaryProviderRecord {
-    /// Constructs a primary provider statement without a credential. The
-    /// profile loader validates it.
+    /// Builds a record without a credential and without validation.
     #[must_use]
     pub fn new(operator: impl Into<String>, host: impl Into<String>) -> Self {
         Self {
@@ -2215,8 +1531,7 @@ impl PrimaryProviderRecord {
         }
     }
 
-    /// Names the keyring entry of the endpoint's credential and where
-    /// requests carry it.
+    /// Adds the credential reference and its placement, without validation.
     #[must_use]
     pub fn with_credential(
         mut self,
@@ -2229,24 +1544,25 @@ impl PrimaryProviderRecord {
     }
 }
 
-/// File-only provider records for the three RPC roles.
+/// The `[providers]` table. Only the profile file can set it, so an environment
+/// variable cannot attest an endpoint or choose a credential.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Providers {
-    /// Record for `rpc_url`.
+    /// Record of `rpc_url`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary: Option<PrimaryProviderRecord>,
-    /// Attestation for `secondary_rpc_url`.
+    /// Record of `secondary_rpc_url`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary: Option<ProviderRecord>,
-    /// Attestation for `oracle_provider_url`.
+    /// Record of `oracle_provider_url`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle: Option<ProviderRecord>,
 }
 
 impl Providers {
-    /// The record of `role`, or `None` when the profile has none.
+    /// The credential fields of the role's record, or `None` without a record.
     #[must_use]
     pub fn record_for(&self, role: ProviderRole) -> Option<ProviderRecordView<'_>> {
         match role {
@@ -2256,8 +1572,8 @@ impl Providers {
         }
     }
 
-    /// Returns the credential reference and placement the role's record
-    /// names, or `None` when the record is absent or names no credential.
+    /// The role's credential reference and placement, or `None` when either is
+    /// absent.
     #[must_use]
     pub fn credential(
         &self,
@@ -2268,14 +1584,13 @@ impl Providers {
     }
 }
 
-/// The credential fields every role's provider record holds, borrowed from
-/// a [`PrimaryProviderRecord`] or a [`ProviderRecord`].
+/// The credential fields that all provider records share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProviderRecordView<'a> {
-    /// Keyring entry holding the credential the endpoint requires.
+    /// See [`ProviderRecord::credential`].
     pub credential: Option<&'a KeyringEntryRef>,
-    /// Where requests to the endpoint carry the credential.
+    /// See [`ProviderRecord::placement`].
     pub placement: Option<&'a RpcCredentialPlacement>,
 }
 
@@ -2297,28 +1612,26 @@ impl<'a> From<&'a ProviderRecord> for ProviderRecordView<'a> {
     }
 }
 
-/// Compares two provider operator names after trimming Unicode white space
-/// and folding case.
+/// Whether two operator names are equal after [`provider_operator_fold`].
 ///
-/// The fold is an upper-case pass followed by a lower-case pass, so `ß`
-/// equals `SS` and ligatures expand. It applies no Unicode normalization and
-/// keeps internal white space and punctuation: `Example Inc.` differs from
-/// `Example`. Equal names are a strong sign of one operator; different names
-/// prove no independence, which the operator attests.
+/// Equal names are a strong sign of one operator. Different names prove nothing:
+/// `Example Inc.` and `Example` differ here.
 #[must_use]
 pub fn same_provider_operator(left: &str, right: &str) -> bool {
     provider_operator_fold(left) == provider_operator_fold(right)
 }
 
-/// Trims Unicode white space and folds a provider operator name through
-/// upper case then lower case, preserving internal spacing and punctuation.
+/// Trims an operator name and folds its case for comparison.
+///
+/// The upper-case pass comes first, so `ß` equals `SS`. Inner spacing,
+/// punctuation, and Unicode normalization stay as they are.
 #[must_use]
 pub fn provider_operator_fold(name: &str) -> String {
     name.trim().to_uppercase().to_lowercase()
 }
 
-/// Normalizes a provider record `host` string with one trailing dot removed.
-pub(crate) fn normalized_record_host(raw: &str) -> Option<String> {
+/// Normalizes a bare host as [`provider_host`] does for a URL, so both compare.
+fn normalized_record_host(raw: &str) -> Option<String> {
     let host = url::Host::parse(raw).ok()?.to_string();
     let host = host.strip_suffix('.').unwrap_or(&host);
     (!host.is_empty()).then(|| host.to_owned())
@@ -2331,8 +1644,7 @@ const fn attestation_err(
     ProviderAttestationError { field, reason }
 }
 
-/// Checks a provider record's operator and host against its endpoint URL.
-pub(crate) fn check_provider_record_operator_and_host(
+pub(super) fn check_provider_record_operator_and_host(
     role: ProviderRole,
     operator: &str,
     host: &str,
@@ -2358,8 +1670,9 @@ pub(crate) fn check_provider_record_operator_and_host(
     Ok(())
 }
 
-/// Checks independence and distinct primary host for a secondary or oracle record.
-pub(crate) fn check_provider_record_independence(
+/// Refuses a missing independence assertion on a protected profile, and an
+/// assertion for the primary's host on every profile.
+pub(super) fn check_provider_record_independence(
     role: ProviderRole,
     independent_of_primary: bool,
     url: &str,
@@ -2383,8 +1696,7 @@ pub(crate) fn check_provider_record_independence(
     Ok(())
 }
 
-/// Checks that a secondary or oracle record names an operator distinct from primary.
-pub(crate) fn check_provider_operator_distinct(
+pub(super) fn check_provider_operator_distinct(
     role: ProviderRole,
     operator: &str,
     primary_operator: &str,
@@ -2398,20 +1710,20 @@ pub(crate) fn check_provider_operator_distinct(
     Ok(())
 }
 
-/// Refusal from validating a profile's URLs and provider records for one role.
+/// Refusal of [`check_profile_role_provider`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RoleProviderValidationError {
-    /// An endpoint URL breaks the profile's endpoint rule.
+    /// A URL breaks the endpoint rule.
     #[error(transparent)]
     EndpointUrl(#[from] EndpointUrlError),
-    /// A provider record breaks the protected provider rules.
+    /// A provider record is absent or invalid.
     #[error(transparent)]
     ProviderAttestation(#[from] ProviderAttestationError),
 }
 
 impl RoleProviderValidationError {
-    /// Maps this refusal to its operator-facing [`crate::error::ValidationError`].
+    /// The refusal as the operator sees it.
     #[must_use]
     pub fn to_validation_error(&self, profile_name: &str) -> crate::error::ValidationError {
         match self {
@@ -2426,11 +1738,18 @@ impl RoleProviderValidationError {
     }
 }
 
-/// Validates endpoint URLs and protected provider records for one consumed role.
+/// Checks the endpoint and records of one role before the wallet uses it.
+///
+/// Use it for a profile value that the loader did not just validate, or for a
+/// URL that did not come from the file. `rpc_url` is always checked. For
+/// [`ProviderRole::Primary`], `role_url` is ignored and a missing record is
+/// accepted. For the other roles, a protected profile needs both the role's
+/// record and the primary record, with different hosts and operators. A standard
+/// profile gets the URL checks only.
 ///
 /// # Errors
-/// Returns [`RoleProviderValidationError::EndpointUrl`] or
-/// [`RoleProviderValidationError::ProviderAttestation`] on the first violation.
+///
+/// Returns the first violation.
 pub fn check_profile_role_provider(
     profile: &Profile,
     role: ProviderRole,
@@ -2482,52 +1801,40 @@ pub fn check_profile_role_provider(
     Ok(())
 }
 
-/// The most bytes an RPC credential value may hold.
+/// Most bytes of an RPC credential value.
 pub const MAX_RPC_CREDENTIAL_BYTES: usize = 1024;
 
-/// Why an RPC credential value, or its use with an endpoint, is refused.
-///
-/// No variant holds any part of the value.
+/// Why an RPC credential, or its use with an endpoint, is refused. It never
+/// holds a part of the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RpcCredentialDefect {
     /// The value is empty.
     #[error("is empty")]
     Empty,
-    /// The value holds more than [`MAX_RPC_CREDENTIAL_BYTES`] bytes.
+    /// The value exceeds [`MAX_RPC_CREDENTIAL_BYTES`].
     #[error("is longer than 1024 bytes")]
     TooLong,
-    /// The value holds a byte below 0x20 or the byte 0x7F.
+    /// The value has a byte below 0x20 or 0x7F.
     #[error("holds a control character")]
     ControlCharacter,
-    /// The placement breaks the name rules of
-    /// [`check_rpc_credential_placement`].
+    /// The placement fails [`check_rpc_credential_placement`].
     #[error("names an invalid placement")]
     Placement,
-    /// The endpoint URL carries a username or password.
+    /// The endpoint URL has a username or password.
     #[error("would travel with a username or password in the URL")]
     Userinfo,
+    /// The value of a path placement is `.` or `..`.
+    #[error("is only dots, which a URL path drops")]
+    DotSegment,
 }
 
-/// Checks an RPC credential value: not empty, at most
-/// [`MAX_RPC_CREDENTIAL_BYTES`] bytes, and no byte below 0x20 or equal to
-/// 0x7F, checked in that order.
+/// Checks an RPC credential value for length and control characters.
 ///
 /// # Errors
 ///
-/// Returns the first [`RpcCredentialDefect`] the value has:
-/// [`RpcCredentialDefect::Empty`], [`RpcCredentialDefect::TooLong`], or
-/// [`RpcCredentialDefect::ControlCharacter`].
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::{RpcCredentialDefect, check_rpc_credential_value};
-///
-/// assert!(check_rpc_credential_value("Bearer abc").is_ok());
-/// assert_eq!(check_rpc_credential_value(""), Err(RpcCredentialDefect::Empty));
-/// assert_eq!(check_rpc_credential_value("a\tb"), Err(RpcCredentialDefect::ControlCharacter));
-/// ```
+/// Returns the first defect in this order: [`RpcCredentialDefect::Empty`],
+/// [`RpcCredentialDefect::TooLong`], [`RpcCredentialDefect::ControlCharacter`].
 pub fn check_rpc_credential_value(value: &str) -> Result<(), RpcCredentialDefect> {
     if value.is_empty() {
         return Err(RpcCredentialDefect::Empty);
@@ -2541,12 +1848,32 @@ pub fn check_rpc_credential_value(value: &str) -> Result<(), RpcCredentialDefect
     Ok(())
 }
 
-/// Header names a credential placement may not use, compared ASCII
-/// case-insensitively.
+/// Checks an RPC credential value for the placement that carries it.
 ///
-/// The JSON-RPC transport sets `Content-Type` and `Accept` and lets an added
-/// header replace them. A `Host` header would route the request to another
-/// virtual host than the attested one. The rest frame the HTTP message.
+/// It applies [`check_rpc_credential_value`]. A path placement also refuses `.` and
+/// `..`: a URL path drops both segments, so the request would go out without the
+/// credential.
+///
+/// # Errors
+///
+/// Returns the first defect of [`check_rpc_credential_value`], or
+/// [`RpcCredentialDefect::DotSegment`].
+pub fn check_placed_rpc_credential(
+    value: &str,
+    placement: &RpcCredentialPlacement,
+) -> Result<(), RpcCredentialDefect> {
+    check_rpc_credential_value(value)?;
+    if matches!(placement, RpcCredentialPlacement::Path {}) && matches!(value, "." | "..") {
+        return Err(RpcCredentialDefect::DotSegment);
+    }
+    Ok(())
+}
+
+/// Header names a credential may not use, in any case.
+///
+/// An added `Content-Type` or `Accept` would replace the transport's own. A
+/// `Host` header would send the request to another virtual host than the attested
+/// one. The others frame the HTTP message.
 const TRANSPORT_HEADER_NAMES: [&str; 10] = [
     "host",
     "content-type",
@@ -2560,19 +1887,16 @@ const TRANSPORT_HEADER_NAMES: [&str; 10] = [
     "keep-alive",
 ];
 
-/// Whether `byte` is an RFC 9110 token character.
+/// Whether `byte` may stand in an HTTP header name (RFC 9110 token).
 fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 /// Checks the name of a credential placement.
 ///
-/// A header name is non-empty, consists of RFC 9110 token characters, and is
-/// none of the transport header names (`Host`, `Content-Type`,
-/// `Content-Length`, `Accept`, `Connection`, `Transfer-Encoding`, `TE`,
-/// `Trailer`, `Upgrade`, `Keep-Alive`, in any case). `Authorization` is
-/// allowed. A query parameter name is non-empty and consists of ASCII
-/// letters, digits, `-`, `.`, `_`, and `~`. A path placement has no name.
+/// A header name must be an HTTP token and none of the headers that the
+/// transport sets or that frame the message. `Authorization` is allowed. A query
+/// parameter name may hold ASCII letters, digits, `-`, `.`, `_`, and `~`.
 ///
 /// # Errors
 ///
@@ -2609,18 +1933,13 @@ pub fn check_rpc_credential_placement(
     }
 }
 
-/// Checks the `service` and `account` of a credential reference: each is a
-/// non-empty string of printable ASCII (bytes 0x20 to 0x7E) whose first and
-/// last byte is not a space.
+/// Refuses a credential reference that is not printable ASCII or has an outer
+/// space.
 ///
-/// A space inside is allowed, because a profile name may contain one. The
-/// rule keeps out control characters and non-ASCII letters that a credential
-/// store could fold onto an ASCII name.
-///
-/// # Errors
-///
-/// Returns [`ProviderAttestationRejection::InvalidCredential`].
-pub(crate) fn check_rpc_credential_entry(
+/// A credential store could fold a non-ASCII letter onto an ASCII name and so
+/// reach a wallet key past [`rpc_credential_entry_is_reserved`]. An inner space
+/// is allowed, because a profile name may contain one.
+pub(super) fn check_rpc_credential_entry(
     entry: &KeyringEntryRef,
 ) -> Result<(), ProviderAttestationRejection> {
     let printable = |part: &str| {
@@ -2637,58 +1956,46 @@ pub(crate) fn check_rpc_credential_entry(
     }
 }
 
-/// The case-insensitive target name used by keyring stores that join both parts.
-pub(crate) fn keyring_entry_alias(entry: &KeyringEntryRef) -> String {
+/// The lowercased `account.service` name of an entry.
+///
+/// The Windows store joins both parts with a dot and ignores case. Two
+/// references with the same alias can therefore be one entry there, so compare
+/// aliases and not the two fields.
+#[must_use]
+pub fn keyring_entry_alias(entry: &KeyringEntryRef) -> String {
     format!("{}.{}", entry.account, entry.service).to_ascii_lowercase()
 }
 
-/// Derives the generation account beside an authenticated store's HMAC entry.
+/// Account of the rollback counter beside the HMAC key at `account`.
 #[must_use]
 pub fn generation_account(account: &str) -> String {
     format!("{account}-generation")
 }
 
-/// Returns the account of the MPP generation intent counter beside the HMAC
-/// entry `account`.
+/// Account of the MPP intent counter beside the HMAC key at `account`.
 #[must_use]
 pub fn generation_intent_account(account: &str) -> String {
     intent_account(&generation_account(account))
 }
 
-/// Derives the intent counter account beside the committed counter account
-/// `generation_account`.
+/// Account of the intent counter beside the counter at `generation_account`.
 #[must_use]
 pub fn intent_account(generation_account: &str) -> String {
     format!("{generation_account}-intent")
 }
 
-/// The keyring account suffix of the policy pin beside the window-state key.
-pub(crate) const POLICY_PIN_SUFFIX: &str = "-policy-pin";
+pub(super) const POLICY_PIN_SUFFIX: &str = "-policy-pin";
 
-/// The keyring account suffix of the mainnet enablement nonce beside the
-/// window-state key.
-const MAINNET_ENABLEMENT_SUFFIX: &str = "-mainnet-enablement";
+const PROTECTIONS_ENABLEMENT_SUFFIX: &str = "-mainnet-enablement";
 
-/// The keyring account that holds the enrolled signer's identity record,
-/// under the signer's own service.
+/// Account of the enrolled signer's identity record, under the signer's service.
 pub const SIGNER_IDENTITY_ACCOUNT: &str = "enrolled-identity";
 
-/// The keyring coordinate of the policy pin: the window-state key's service
-/// and its account suffixed `-policy-pin`.
+/// Coordinate of the policy pin: the window-state key's service, with the account
+/// suffix `-policy-pin`.
 ///
-/// Derived from the coordinate itself, so an operator-overridden window-state
-/// coordinate keeps its pin beside it.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::{KeyringEntryRef, policy_pin_entry_ref};
-///
-/// let window = KeyringEntryRef::default_policy_window_state_key("alice");
-/// let pin = policy_pin_entry_ref(&window);
-/// assert_eq!(pin.service, "stellar-agent-policy-window-alice");
-/// assert_eq!(pin.account, "default-policy-pin");
-/// ```
+/// It derives from the configured coordinate, so a custom one keeps its pin
+/// beside it.
 #[must_use]
 pub fn policy_pin_entry_ref(window_key: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(
@@ -2719,66 +2026,41 @@ pub fn rule_approval_spent_entry_ref(attestation_key: &KeyringEntryRef) -> Keyri
     )
 }
 
-/// The keyring coordinate of the mainnet enablement nonce: the window-state
-/// key's service and its account suffixed `-mainnet-enablement`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::{KeyringEntryRef, mainnet_enablement_entry_ref};
-///
-/// let window = KeyringEntryRef::default_policy_window_state_key("alice");
-/// let nonce = mainnet_enablement_entry_ref(&window);
-/// assert_eq!(nonce.service, "stellar-agent-policy-window-alice");
-/// assert_eq!(nonce.account, "default-mainnet-enablement");
-/// ```
+/// Coordinate of the enablement nonce of a protected profile: the window-state
+/// key's service, with the account suffix `-mainnet-enablement`.
 #[must_use]
-pub fn mainnet_enablement_entry_ref(window_key: &KeyringEntryRef) -> KeyringEntryRef {
+pub fn protections_enablement_entry_ref(window_key: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(
         window_key.service.clone(),
-        format!("{}{MAINNET_ENABLEMENT_SUFFIX}", window_key.account),
+        format!("{}{PROTECTIONS_ENABLEMENT_SUFFIX}", window_key.account),
     )
 }
 
-/// The keyring coordinate of the enrolled signer's identity record: the
-/// signer's service and the account [`SIGNER_IDENTITY_ACCOUNT`].
+/// Coordinate of the enrolled signer's identity record: the signer's service and
+/// [`SIGNER_IDENTITY_ACCOUNT`].
 ///
-/// The record holds the enrolled public key, role, profile, chain and owner
-/// binding, never the seed. The seed stays at the signer coordinate itself.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::{KeyringEntryRef, signer_identity_entry_ref};
-///
-/// let signer = KeyringEntryRef::default_signer("alice");
-/// let identity = signer_identity_entry_ref(&signer);
-/// assert_eq!(identity.service, "stellar-agent-signer-alice");
-/// assert_eq!(identity.account, "enrolled-identity");
-/// ```
+/// The record holds the public key and its binding to profile, chain, role, and
+/// owner, never the seed.
 #[must_use]
 pub fn signer_identity_entry_ref(signer: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(signer.service.clone(), SIGNER_IDENTITY_ACCOUNT)
 }
 
-/// Whether a credential reference names a keyring entry another wallet key
-/// uses or that lies in a wallet key namespace.
+/// Whether a credential reference could reach one of the wallet's own keys.
 ///
-/// `wallet_refs` are the profile's wallet key references. The entry is
-/// reserved when any of these holds:
+/// Without this rule, an edited profile could make the wallet send a seed or an
+/// HMAC key to an RPC endpoint. An entry is reserved when one of these holds:
 ///
-/// - its ASCII-lowercased `account.service` equals that form of a wallet key
-///   reference, which covers a store that names an entry by joining account
-///   and service with a `.`;
-/// - its service equals a wallet key reference's service, ASCII
-///   case-insensitively, which covers accounts derived from that service;
-/// - a `.`-separated part of the lowercased `account.service`, trimmed of
-///   spaces, starts with `stellar-agent-` but not with `stellar-agent-rpc-`.
+/// - Its [`keyring_entry_alias`] equals that of a wallet key.
+/// - Its service equals the service of a wallet key in any case, because other
+///   secrets lie beside the key under derived accounts.
+/// - A dot-separated part of its alias starts with `stellar-agent-` but not with
+///   `stellar-agent-rpc-`.
 ///
-/// Another provider record's credential is no wallet key reference, so two
-/// roles may name the same entry.
+/// The caller passes the references of the loaded profile and of the file alone.
+/// A wallet key under a custom name is covered only while the file names it.
 #[must_use]
-pub(crate) fn rpc_credential_entry_is_reserved(
+pub(super) fn rpc_credential_entry_is_reserved(
     entry: &KeyringEntryRef,
     wallet_refs: &[&KeyringEntryRef],
 ) -> bool {
@@ -2804,8 +2086,6 @@ pub(crate) fn rpc_credential_entry_is_reserved(
         })
 }
 
-/// Whether the URL's host is a loopback address: `localhost`, an IPv4
-/// address in `127.0.0.0/8`, or `[::1]`.
 fn is_loopback_endpoint(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
@@ -2815,44 +2095,39 @@ fn is_loopback_endpoint(url: &Url) -> bool {
     }
 }
 
-/// Checks the endpoint URL of a role whose record names a credential, in
-/// this order: the URL carries no username and no password, it uses
-/// `https` unless its host is a loopback address, and a query placement's
-/// name repeats no parameter of the URL's query, compared byte for byte
-/// after decoding.
-/// This pure check accesses no wallet file, secret, client or request and runs in
-/// acceptance preflight before credential resolution.
+/// Checks that an endpoint may receive a credential.
+///
+/// The URL must have no username or password, and must use `https` unless its
+/// host is loopback, so the credential never crosses a network in the clear. A
+/// query placement must not repeat a parameter of the URL.
+///
+/// The check needs no file, secret, or client. Run it before you read the credential.
 ///
 /// # Errors
 ///
-/// Returns [`ProviderAttestationRejection::UserinfoWithCredential`] or
-/// [`ProviderAttestationRejection::InsecureCredentialEndpoint`] on the role's
-/// URL field, or [`ProviderAttestationRejection::InvalidQueryParameterName`]
-/// on the placement name. A URL that does not parse refuses as insecure.
+/// Returns [`ProviderAttestationRejection::UserinfoWithCredential`],
+/// [`ProviderAttestationRejection::InsecureCredentialEndpoint`], also for a URL
+/// that does not parse, or
+/// [`ProviderAttestationRejection::InvalidQueryParameterName`].
 pub fn check_rpc_credential_endpoint(
     role: ProviderRole,
     url: &str,
     placement: &RpcCredentialPlacement,
 ) -> Result<(), ProviderAttestationError> {
-    let reject = |field, reason| ProviderAttestationError { field, reason };
-    // Both callers parse the URL before: the loader through its endpoint
-    // checks, the write check through the loaded profile's merged URL. The
-    // branch is defensive, and it reports the insecure-endpoint reason
-    // because a URL that does not parse cannot show that it uses https.
     let Ok(parsed) = Url::parse(url) else {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::InsecureCredentialEndpoint,
         ));
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::UserinfoWithCredential,
         ));
     }
     if parsed.scheme() != "https" && !is_loopback_endpoint(&parsed) {
-        return Err(reject(
+        return Err(attestation_err(
             role.url_field(),
             ProviderAttestationRejection::InsecureCredentialEndpoint,
         ));
@@ -2860,7 +2135,7 @@ pub fn check_rpc_credential_endpoint(
     if let RpcCredentialPlacement::Query { name } = placement
         && parsed.query_pairs().any(|(key, _)| key == name.as_str())
     {
-        return Err(reject(
+        return Err(attestation_err(
             role.placement_name_field(),
             ProviderAttestationRejection::InvalidQueryParameterName,
         ));
@@ -2868,36 +2143,23 @@ pub fn check_rpc_credential_endpoint(
     Ok(())
 }
 
-/// Runs the profile loader's credential checks for a provider record of
-/// `role` that names `credential` and `placement`, against the role's
-/// endpoint URL `role_url` and the profile's wallet key references
-/// `wallet_refs`.
+/// Runs all credential checks of one provider record, in the loader's order.
 ///
-/// The checks run in the loader's order: the reference bytes
-/// ([`check_rpc_credential_entry`]), the placement name
-/// ([`check_rpc_credential_placement`]), the reserved-entry rule
-/// ([`rpc_credential_entry_is_reserved`]), and the endpoint rules
-/// ([`check_rpc_credential_endpoint`]). A command that writes a record runs
-/// this first, so it never writes a record the loader refuses.
-///
-/// # Errors
-///
-/// Returns the first refusal as a [`ProviderAttestationError`] naming the
-/// field.
-pub(crate) fn check_provider_credential(
+/// A command that writes a record must run this first, so that it never writes a
+/// credential the loader refuses.
+pub(super) fn check_provider_credential(
     role: ProviderRole,
     credential: &KeyringEntryRef,
     placement: &RpcCredentialPlacement,
     role_url: &str,
     wallet_refs: &[&KeyringEntryRef],
 ) -> Result<(), ProviderAttestationError> {
-    let reject = |field, reason| ProviderAttestationError { field, reason };
     check_rpc_credential_entry(credential)
-        .map_err(|reason| reject(role.credential_field(), reason))?;
+        .map_err(|reason| attestation_err(role.credential_field(), reason))?;
     check_rpc_credential_placement(placement)
-        .map_err(|reason| reject(role.placement_name_field(), reason))?;
+        .map_err(|reason| attestation_err(role.placement_name_field(), reason))?;
     if rpc_credential_entry_is_reserved(credential, wallet_refs) {
-        return Err(reject(
+        return Err(attestation_err(
             role.credential_field(),
             ProviderAttestationRejection::ReservedCredentialEntry,
         ));
@@ -2905,17 +2167,17 @@ pub(crate) fn check_provider_credential(
     check_rpc_credential_endpoint(role, role_url, placement)
 }
 
-/// A refused provider field and its repair, containing no rejected values.
+/// A refused provider field and why. It never holds the refused value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("profile field `{field}` {reason}")]
 pub struct ProviderAttestationError {
-    /// Static name of the refused field.
+    /// Name of the refused field.
     pub field: &'static str,
-    /// The failed check and its repair.
+    /// The failed check, with its repair in the text.
     pub reason: ProviderAttestationRejection,
 }
 
-/// Provider validation failures containing only fixed field names.
+/// Why a provider record is refused; the texts name fields only, never values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProviderAttestationRejection {
@@ -2943,7 +2205,7 @@ pub enum ProviderAttestationRejection {
         /// Static name of the absent sibling field.
         missing_field: &'static str,
     },
-    /// The credential reference is not a well-formed keyring entry name.
+    /// The credential reference fails the rules for keyring names.
     #[error(
         "must be a table with exactly the keys `service` and `account`, each a non-empty \
          string of printable ASCII without leading or trailing spaces; correct it in the \
@@ -2956,19 +2218,19 @@ pub enum ProviderAttestationRejection {
          kind = \"path\" alone; correct it in the profile file"
     )]
     InvalidPlacement,
-    /// A header placement names an invalid or transport-owned header.
+    /// The header name is invalid or belongs to the transport.
     #[error(
         "must be an HTTP header name of letters, digits, and !#$%&'*+-.^_`|~ that the \
          transport does not set itself; correct it in the profile file"
     )]
     InvalidHeaderName,
-    /// A query placement names an invalid or repeated parameter.
+    /// The query name is invalid or repeats a parameter of the URL.
     #[error(
         "must use only ASCII letters, digits, '-', '.', '_', and '~' and must not repeat a \
          parameter of the endpoint URL; correct it in the profile file"
     )]
     InvalidQueryParameterName,
-    /// The credential reference names a wallet key's keyring entry.
+    /// The credential reference could reach a wallet key.
     #[error(
         "names a keyring entry that another wallet key uses or that lies in a wallet key \
          namespace; choose a service and account of their own, for example a service \
@@ -3008,19 +2270,20 @@ pub enum ProviderAttestationRejection {
         /// Static name of the endpoint field.
         url_field: &'static str,
     },
-    /// An endpoint whose record names a credential carries userinfo.
+    /// The URL has userinfo while the record names a credential.
     #[error(
         "carries a username or password while its provider record names a credential; \
          remove one of them in the profile file or the environment overlay"
     )]
     UserinfoWithCredential,
-    /// An endpoint whose record names a credential uses plain http.
+    /// The URL of an endpoint with a credential does not parse, or uses neither `https` nor
+    /// a loopback host.
     #[error(
         "must use https while its provider record names a credential (a loopback host may \
          use http); correct the URL in the profile file or the environment overlay"
     )]
     InsecureCredentialEndpoint,
-    /// A protected profile record does not attest independence.
+    /// A record of a protected profile does not attest independence.
     #[error(
         "must be true on a protected profile; confirm separate administration from the primary, \
          then set this field in the profile file"
@@ -3035,13 +2298,13 @@ pub enum ProviderAttestationRejection {
         /// Static name of the provider table.
         record_field: &'static str,
     },
-    /// A protected profile with a second endpoint has no primary record.
+    /// A protected profile has a second endpoint and no primary record.
     #[error(
         "is required on a protected profile while `secondary_rpc_url` or `oracle_provider_url` is set; \
          add this table with operator and host in the profile file"
     )]
     PrimaryRecordRequired,
-    /// A protected profile secondary or oracle record names the primary's operator.
+    /// A second endpoint of a protected profile names the primary's operator.
     #[error(
         "names the operator of the primary endpoint; on a protected profile this endpoint needs another \
          operator: choose such an endpoint, or correct the operator, in the profile file"
@@ -3049,32 +2312,31 @@ pub enum ProviderAttestationRejection {
     SharedOperator,
 }
 
-/// A profile endpoint field that breaks the endpoint rule of
+/// An endpoint field that breaks the rule of
 /// [`check_endpoint_url_for_requirements`].
 ///
-/// Names the field and the check it failed.  Neither `Display` nor `Debug`
-/// echoes the URL or any part of it: the URL may carry a credential.
+/// Neither `Display` nor `Debug` shows any part of the URL, which can hold a
+/// credential.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("profile field `{field}` {reason}")]
 pub struct EndpointUrlError {
-    /// The profile field that holds the refused URL.
+    /// Name of the refused field.
     pub field: &'static str,
-    /// The check the URL failed.
+    /// The failed check.
     pub reason: EndpointUrlRejection,
 }
 
 impl EndpointUrlError {
-    /// Maps this URL error to `validation.config_invalid` with fixed field and
-    /// rule text, omitting the URL, userinfo, query, and parser diagnostic.
+    /// The refusal as the operator sees it (`validation.config_invalid`).
     #[must_use]
     pub fn to_validation_error(&self) -> crate::error::ValidationError {
         let summary = match self.reason {
             EndpointUrlRejection::Unparseable(_) => "is not a valid URL",
             EndpointUrlRejection::UnsupportedScheme => "must be an http or https URL",
-            EndpointUrlRejection::MainnetRequiresHttps => {
+            EndpointUrlRejection::ProtectedRequiresHttps => {
                 "must be an https URL on a protected profile"
             }
-            EndpointUrlRejection::MainnetCredentialInUrl => {
+            EndpointUrlRejection::ProtectedCredentialInUrl => {
                 "carries a username or password, which a protected profile does not accept"
             }
         };
@@ -3085,38 +2347,31 @@ impl EndpointUrlError {
     }
 }
 
-/// The check an endpoint URL failed; see [`check_endpoint_url_for_requirements`].
-///
-/// No variant holds any part of the refused URL.
+/// The check that an endpoint URL failed. It never holds any part of the URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EndpointUrlRejection {
-    /// The value does not parse as an absolute URL.  The parse error names
-    /// the syntax problem and holds no part of the input.
+    /// The value is no absolute URL.
     #[error("is not a valid URL ({0})")]
     Unparseable(url::ParseError),
     /// The scheme is neither `http` nor `https`.
     #[error("must be an http or https URL")]
     UnsupportedScheme,
-    /// A protected profile endpoint uses a scheme other than `https`.
+    /// An endpoint of a protected profile does not use `https`.
     #[error("must be an https URL on a protected profile")]
-    MainnetRequiresHttps,
-    /// A protected profile endpoint carries a username or a password.
+    ProtectedRequiresHttps,
+    /// An endpoint URL of a protected profile has a username or password.
     #[error(
         "carries a username or password, which a protected profile does not accept; \
          remove the userinfo from the URL in the profile file"
     )]
-    MainnetCredentialInUrl,
+    ProtectedCredentialInUrl,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ProfileBuilder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builder for [`Profile`] values used in tests and the loader.
+/// Builds a [`Profile`]; `profile init` and the loader's testnet fallback use it.
 ///
-/// Obtain a builder via [`Profile::builder_testnet`] or
-/// [`Profile::builder_mainnet`].
+/// No setter and not [`Self::build`] validates a value. Call
+/// [`Profile::validate_endpoint_urls`] before writing the result.
 #[must_use]
 pub struct ProfileBuilder {
     chain_id: Caip2,
@@ -3148,7 +2403,6 @@ pub struct ProfileBuilder {
 }
 
 impl ProfileBuilder {
-    /// Shared default initialization for both chain builders.
     fn for_chain(
         chain_id: Caip2,
         rpc_url: String,
@@ -3188,40 +2442,20 @@ impl ProfileBuilder {
         }
     }
 
-    /// Sets or clears the stored protection level.
+    /// Sets or clears the stored protection setting.
     ///
-    /// The builder does not validate the combination of chain and setting;
-    /// the loader and `profile init` refuse `Standard` on mainnet.
+    /// The builder accepts `Standard` on mainnet; the loader and `profile init`
+    /// refuse it.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn protections(mut self, setting: impl Into<Option<ProtectionSetting>>) -> Self {
         self.protections = setting.into();
         self
     }
 
-    /// Re-derives the v2 keyring entry references from an explicit profile name.
+    /// Derives the audit, owner, attestation, counterparty, and window-state
+    /// references, and the default audit path, from `profile_name`.
     ///
-    /// Use this when the profile name differs from the `signer_account` value
-    /// that was passed to [`Profile::builder_testnet`] or
-    /// [`Profile::builder_mainnet`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let p = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-    ///     .with_profile_name("my-named-profile")
-    ///     .build();
-    /// assert_eq!(
-    ///     p.audit_log_hash_chain_key_id.service,
-    ///     "stellar-agent-audit-my-named-profile"
-    /// );
-    /// # }
-    /// ```
+    /// The signer and nonce references keep the values given to the builder.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn with_profile_name(mut self, profile_name: impl AsRef<str>) -> Self {
         let name = profile_name.as_ref();
@@ -3234,141 +2468,81 @@ impl ProfileBuilder {
         self
     }
 
-    /// Overrides the RPC URL.
+    /// Sets the primary endpoint.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn rpc_url(mut self, url: impl Into<String>) -> Self {
         self.rpc_url = url.into();
         self
     }
 
-    /// Overrides the cross-check threshold, in stroops.
+    /// Sets the native cross-check threshold, in stroops.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn cross_check_threshold_stroops(mut self, threshold: u64) -> Self {
         self.cross_check_threshold_stroops = threshold;
         self
     }
 
-    /// Overrides the classic-operation base fee, in stroops per operation.
+    /// Sets the default fee per classic operation, in stroops.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn classic_fee_per_op_stroops(mut self, fee_per_op_stroops: Option<u32>) -> Self {
         self.classic_fee_per_op_stroops = fee_per_op_stroops;
         self
     }
 
-    /// Overrides the classic-operation maximum fee, in stroops per operation.
+    /// Sets the highest fee per classic operation, in stroops.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn classic_max_fee_per_op_stroops(mut self, cap_per_op_stroops: Option<u32>) -> Self {
         self.classic_max_fee_per_op_stroops = cap_per_op_stroops;
         self
     }
 
-    /// Overrides the audit-log path.
+    /// Sets the audit-log path.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn audit_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.audit_log_path = Some(path.into());
         self
     }
 
-    /// Sets `mcp_disabled = true`.
+    /// Turns the MCP server off.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn mcp_disabled(mut self) -> Self {
         self.mcp_disabled = true;
         self
     }
 
-    /// Overrides the oracle-provider URL (for high-value RPC cross-check).
+    /// Sets or clears the oracle endpoint.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn oracle_provider_url(mut self, url: impl Into<Option<Url>>) -> Self {
         self.oracle_provider_url = url.into();
         self
     }
 
-    /// Overrides the policy configuration.
+    /// Sets the `[policy]` table.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn policy(mut self, policy: PolicyConfig) -> Self {
         self.policy = policy;
         self
     }
 
-    /// Sets `policy.engine = Noop` on this builder.
+    /// Selects [`PolicyEngineKind::Noop`], for a profile that must run without an
+    /// owner key and a signed policy.
     ///
-    /// Use this when:
-    ///
-    /// - (a) An operator explicitly chooses the `Noop` engine for a
-    ///   freshly-built profile that has not yet completed the
-    ///   `enroll-owner-key`, `rotate-attestation-key`, and `rotate-audit-key`
-    ///   ceremony.
-    /// - (b) The loader fallback synthesises a first-run testnet profile that
-    ///   must run without an owner-key keyring entry.  Since
-    ///   `PolicyEngineKind::default()` is `V1`, `WalletServer::new` would
-    ///   otherwise fail with `BuildRegistryError::OwnerKeyAbsent` on first run
-    ///   before any profile file has been created.
-    ///
-    /// Calling this method opts the profile out of `PolicyEngineV1` rule
-    /// evaluation.  `NoopPolicyEngine` enforces only the mainnet refusal
-    /// contract (refuses destructive operations on mainnet); it does NOT
-    /// evaluate per-tx caps, per-period caps, counterparty allowlists,
-    /// oracle staleness, or owner-signature validation.  Use this method only
-    /// when the `Noop` contract is sufficient for the deployment — see
-    /// `crates/stellar-agent-core/src/policy/v1.rs` for the V1 evaluator's
-    /// typed criteria.
-    ///
-    /// Returns the builder by value to preserve the chained-builder idiom.
-    ///
-    /// This helper also avoids the `#[non_exhaustive]` struct-literal
-    /// restriction on [`PolicyConfig`] when constructing from outside the
-    /// defining crate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::{Profile, PolicyEngineKind};
-    ///
-    /// let p = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-    ///     .with_noop_engine()
-    ///     .build();
-    /// assert_eq!(p.policy.engine, PolicyEngineKind::Noop);
-    /// # }
-    /// ```
+    /// No cap, allowlist, or rate limit applies then. The loader's testnet fallback
+    /// uses it, because the default engine cannot start without an owner key.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn with_noop_engine(mut self) -> Self {
         self.policy.engine = PolicyEngineKind::Noop;
         self
     }
 
-    /// Overrides the `policy.engine` field to the supplied [`PolicyEngineKind`].
-    ///
-    /// This is the general-purpose setter that complements [`Self::with_noop_engine`]
-    /// (which is retained as a convenience).  Prefer this method when callers want
-    /// to self-document their engine choice or be explicit against future default
-    /// changes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::profile::schema::{Profile, PolicyEngineKind};
-    ///
-    /// let p = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-    ///     .policy_engine(PolicyEngineKind::V1)
-    ///     .build();
-    /// assert_eq!(p.policy.engine, PolicyEngineKind::V1);
-    /// # }
-    /// ```
+    /// Selects the policy engine.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn policy_engine(mut self, kind: PolicyEngineKind) -> Self {
         self.policy.engine = kind;
         self
     }
 
-    /// Overrides the wallet (mlock + unlock-window) configuration.
+    /// Sets the `[wallet]` table.
     #[must_use = "builder setters return the updated builder by value"]
     pub fn wallet(mut self, wallet: WalletConfig) -> Self {
         self.wallet = wallet;
@@ -3404,7 +2578,7 @@ impl ProfileBuilder {
         self
     }
 
-    /// Sets or clears the primary provider record, preserving the other roles.
+    /// Sets or clears the primary provider record.
     pub fn primary_provider(mut self, record: impl Into<Option<PrimaryProviderRecord>>) -> Self {
         let providers = self.providers.get_or_insert_with(Providers::default);
         providers.primary = record.into();
@@ -3412,7 +2586,7 @@ impl ProfileBuilder {
         self
     }
 
-    /// Sets or clears the secondary provider attestation, preserving the other roles.
+    /// Sets or clears the secondary provider record.
     pub fn secondary_provider(mut self, record: impl Into<Option<ProviderRecord>>) -> Self {
         let providers = self.providers.get_or_insert_with(Providers::default);
         providers.secondary = record.into();
@@ -3420,7 +2594,7 @@ impl ProfileBuilder {
         self
     }
 
-    /// Sets or clears the oracle provider attestation, preserving the other roles.
+    /// Sets or clears the oracle provider record.
     pub fn oracle_provider(mut self, record: impl Into<Option<ProviderRecord>>) -> Self {
         let providers = self.providers.get_or_insert_with(Providers::default);
         providers.oracle = record.into();
@@ -3428,7 +2602,6 @@ impl ProfileBuilder {
         self
     }
 
-    /// Drops the provider container once no role holds a record.
     fn clear_empty_providers(&mut self) {
         if self.providers.as_ref().is_some_and(|providers| {
             providers.primary.is_none()
@@ -3439,20 +2612,17 @@ impl ProfileBuilder {
         }
     }
 
-    /// Builds the [`Profile`], using the default audit-log path if not set.
+    /// Builds the profile, with [`default_audit_log_path_for`] as the audit path when
+    /// none is set.
     ///
-    /// If `audit_log_path` was not supplied via [`ProfileBuilder::audit_log_path`],
-    /// the method resolves the per-profile location via
-    /// [`default_audit_log_path_for`]. Production retains the relative fallback
-    /// when the OS-conventional directory cannot be determined.
+    /// A stored setting that is invalid for the chain gets the standard schema
+    /// version; the loader refuses such a file.
     ///
     /// # Panics
-    /// Isolated builds require a marked home when the audit path is not supplied.
+    ///
+    /// In isolated builds, panics without a marked `STELLAR_AGENT_HOME` when no audit
+    /// path is set.
     pub fn build(self) -> Profile {
-        // Unset audit_log_path resolves to the PER-PROFILE location the
-        // field's contract documents (`<root>/audit/<name>.jsonl`), never a
-        // host-global shared file: hash-chained logs from unrelated profiles
-        // must not interleave.
         let audit_log_path = self
             .audit_log_path
             .unwrap_or_else(|| default_audit_log_path_for(&self.profile_name));
@@ -3487,60 +2657,40 @@ impl ProfileBuilder {
             smart_account_max_context_rule_scan_id: self.smart_account_max_context_rule_scan_id,
             session_rule_max_horizon_ledgers: self.session_rule_max_horizon_ledgers,
             secondary_rpc_url: self.secondary_rpc_url,
-            // Pool not yet initialised in newly-built profiles.
             pool_master_key_id: None,
             pool_config: None,
             pool_initialization: None,
-            // Remote approval is off by default; the operator opts in by
-            // writing a `[remote_approval]` block to the profile TOML.
             remote_approval: None,
-            // Served pages are neutral by default; the operator opts in by
-            // writing a `[served_pages]` block to the profile TOML.
             served_pages: None,
             policy_window_state_key_id: self.policy_window_state_key_id,
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// OS-conventional state directory helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned when the OS-conventional state directory cannot be
-/// determined.
+/// The platform names no data directory for this user.
 #[derive(Debug, thiserror::Error)]
 #[error("could not determine OS-conventional state directory for stellar-agent")]
 pub struct StateDirError;
 
-/// Returns the canonical OS-conventional data root under which every
-/// `stellar-agent` wallet-state subsystem stores its files.
+/// The directory that holds all wallet state files.
 ///
-/// Every per-subsystem path helper below joins a subsystem-specific leaf
-/// (`profiles`, `policies`, `audit`, `policy`, `networks.toml`, ...) onto this
-/// root; none derives `directories::ProjectDirs`/`BaseDirs` independently. A
-/// crate that cannot depend on `stellar-agent-core` without introducing a
-/// dependency cycle (`stellar-agent-headless-keyring`) replicates this derivation.
-/// A source test pins the identical provider calls without resolving real directories.
+/// Every path helper below joins onto it. `stellar-agent-headless-keyring` cannot
+/// depend on this crate, so it repeats the derivation; its test
+/// compares the two provider calls.
 ///
-/// Isolated builds require an absolute, marked `STELLAR_AGENT_HOME` directory and never consult the platform resolver.
-///
-/// Platform roots (`directories` v6.0.0; verified against
-/// `directories-6.0.0/src/{lin,mac,win}.rs` — `ProjectDirs::from("", "Soneso",
-/// "stellar-agent").data_local_dir()`):
-///
-/// - Linux: `$XDG_DATA_HOME/stellar-agent` (default
-///   `~/.local/share/stellar-agent`). The `organization` qualifier
-///   (`"Soneso"`) is dropped by `directories` on Linux — only `application`
-///   (`"stellar-agent"`) appears in the path.
+/// - Linux: `$XDG_DATA_HOME/stellar-agent`, by default
+///   `~/.local/share/stellar-agent`.
 /// - macOS: `~/Library/Application Support/Soneso.stellar-agent`.
 /// - Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data`.
 ///
+/// Isolated builds (`cfg(test)` or `test-helpers`) use a marked, absolute
+/// `STELLAR_AGENT_HOME` only, so a test cannot reach a real wallet. Production
+/// builds ignore that variable.
+///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's data-local directory (rare; CI containers without
-/// `$HOME`).
-/// Isolated builds also return this error when the sandbox is missing or invalid.
+/// Returns [`StateDirError`] when the platform names no data directory, or when
+/// an isolated build has no valid sandbox.
 pub fn canonical_data_root() -> Result<PathBuf, StateDirError> {
     #[cfg(any(test, feature = "test-helpers"))]
     {
@@ -3560,20 +2710,32 @@ fn production_data_root() -> Result<PathBuf, StateDirError> {
     Ok(dirs.data_local_dir().to_path_buf())
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
-fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+/// Whether metadata describes a symbolic link or a Windows reparse point, such as
+/// a junction.
+///
+/// Pass metadata from `symlink_metadata`; metadata that followed the link never
+/// shows one.
+#[must_use]
+pub fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
-        return None;
+        return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return None;
+        // Windows File Attribute Constants: FILE_ATTRIBUTE_REPARSE_POINT.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
     }
-    Some(meta)
+    false
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn ordinary_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (!is_link(&meta)).then_some(meta)
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -3612,97 +2774,73 @@ pub fn sandboxed_override(variable: &str) -> Option<PathBuf> {
     None
 }
 
-/// Returns the OS-conventional audit-log file path for `profile_name`.
+/// Default audit log of a profile: `audit/<profile>.jsonl` under
+/// [`canonical_data_root`].
 ///
-/// `<canonical_data_root>/audit/<profile_name>.jsonl` — see
-/// [`canonical_data_root`] for the per-platform root.
+/// Characters outside ASCII letters, digits, `-`, and `_` become `_`, so two names
+/// that differ only there share a file. Entries of two profiles would break its hash
+/// chain; [`check_state_name_in_dir`](super::loader::check_state_name_in_dir) therefore
+/// refuses such a new name.
 ///
-/// Production falls back to `./stellar-agent/audit/<profile_name>.jsonl` if the
-/// canonical root cannot be determined (rare; CI containers without `$HOME`).
-/// Isolated builds panic when the marked sandbox is missing.
-///
-/// `profile_name` is normalised to a filename-safe stem before `.jsonl` is
-/// appended. ASCII letters, digits, `-`, and `_` are preserved; all other
-/// characters become `_`. Empty input uses `default`. Windows-reserved device
-/// stems such as `CON`, `PRN`, `AUX`, `NUL`, `COM1`, and `LPT1` are prefixed
-/// with `_`.
-///
-/// Used by audit-writer registry construction that needs the per-profile
-/// path convention from one public schema-level helper.
+/// Without a data root, a production build falls back to the relative path
+/// `stellar-agent/audit/<profile>.jsonl`.
 ///
 /// # Panics
-/// Isolated builds panic when the marked sandbox is missing.
+///
+/// Panics in an isolated build without a marked `STELLAR_AGENT_HOME`.
 #[must_use]
-#[allow(
-    clippy::panic,
-    reason = "isolated wallet paths require a marked sandbox"
-)]
 pub fn default_audit_log_path_for(profile_name: &str) -> PathBuf {
-    let file_name = format!("{}.jsonl", audit_log_file_stem(profile_name));
-    default_audit_log_dir()
-        .map(|dir| dir.join(&file_name))
-        .unwrap_or_else(|| {
-            #[cfg(any(test, feature = "test-helpers"))]
-            panic!("STELLAR_AGENT_TEST_STORAGE_ISOLATED: wallet state requires a marked STELLAR_AGENT_HOME");
-            #[cfg(not(any(test, feature = "test-helpers")))]
-            PathBuf::from("stellar-agent/audit").join(file_name)
-        })
+    default_profile_state_path("audit", profile_name, "jsonl")
 }
 
-fn default_audit_log_dir() -> Option<PathBuf> {
-    canonical_data_root().ok().map(|root| root.join("audit"))
-}
-
-/// Returns the OS-conventional policy-window-state file path for
-/// `profile_name`.
+/// Default policy window-state file of a profile: `policy/<profile>.window` under
+/// [`canonical_data_root`].
 ///
-/// `<canonical_data_root>/policy/<profile_name>.window` — see
-/// [`canonical_data_root`] for the per-platform root — mirroring
-/// [`default_audit_log_path_for`]'s per-profile file-naming convention (same
-/// `profile_name` sanitisation) with a sibling `policy/` leaf distinct from
-/// the `policies/` directory [`default_policy_dir`] returns for signed policy
-/// rule-set TOML files — this path holds accumulated runtime window state,
-/// not policy configuration.
-///
-/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
-/// see [`canonical_data_root`].
+/// It holds the history that caps count. The signed rules lie in
+/// [`default_policy_dir`]. File name and fallback follow
+/// [`default_audit_log_path_for`].
 ///
 /// # Panics
-/// Isolated builds panic when the marked sandbox is missing.
+///
+/// Panics in an isolated build without a marked `STELLAR_AGENT_HOME`.
 #[must_use]
+pub fn default_policy_window_state_path_for(profile_name: &str) -> PathBuf {
+    default_profile_state_path("policy", profile_name, "window")
+}
+
 #[allow(
     clippy::panic,
     reason = "isolated wallet paths require a marked sandbox"
 )]
-pub fn default_policy_window_state_path_for(profile_name: &str) -> PathBuf {
-    let file_name = format!("{}.window", audit_log_file_stem(profile_name));
-    default_policy_window_state_dir()
-        .map(|dir| dir.join(&file_name))
+fn default_profile_state_path(subdir: &str, profile_name: &str, ext: &str) -> PathBuf {
+    canonical_data_root()
+        .ok()
+        .map(|root| profile_state_path(&root, subdir, profile_name, ext))
         .unwrap_or_else(|| {
             #[cfg(any(test, feature = "test-helpers"))]
             panic!("STELLAR_AGENT_TEST_STORAGE_ISOLATED: wallet state requires a marked STELLAR_AGENT_HOME");
             #[cfg(not(any(test, feature = "test-helpers")))]
-            PathBuf::from("stellar-agent/policy").join(file_name)
+            PathBuf::from(format!("stellar-agent/{subdir}")).join(format!("{}.{ext}", audit_log_file_stem(profile_name)))
         })
 }
 
-fn default_policy_window_state_dir() -> Option<PathBuf> {
-    canonical_data_root().ok().map(|root| root.join("policy"))
+/// `<root>/<subdir>/<profile>.<ext>`, with the profile name made safe as in
+/// [`default_audit_log_path_for`].
+///
+/// `subdir` and `ext` are joined as they are, so pass fixed values only.
+#[must_use]
+pub fn profile_state_path(root: &Path, subdir: &str, profile_name: &str, ext: &str) -> PathBuf {
+    root.join(subdir)
+        .join(format!("{}.{ext}", audit_log_file_stem(profile_name)))
 }
 
-/// Reduces `profile_name` to a file stem that is safe on every platform.
+/// Makes a file stem from any profile name.
 ///
-/// Characters outside `[A-Za-z0-9_-]` become `_`, an empty result becomes
-/// `default`, and a stem naming a Windows reserved device is prefixed with `_`.
-///
-/// This sanitises where
-/// [`crate::profile::name::validate_path_component_ascii_safe`] refuses: these
-/// paths are derived for whatever name a profile was loaded under, including
-/// names read from a serialized field, so they must always yield a usable path.
-/// Both consult one reserved-name table, so the two answers can differ in
-/// disposition but never in what counts as reserved. The stem handed to the
-/// table carries no `.` and no trailing space, so the extension split and the
-/// trailing-trim inside it never fire here.
+/// It replaces characters where
+/// [`validate_path_component_ascii_safe`](crate::profile::name::validate_path_component_ascii_safe)
+/// refuses, because a name can come from a stored field and must still give a
+/// path. An empty name becomes `default`, and a Windows device name gets a
+/// leading `_`.
 fn audit_log_file_stem(profile_name: &str) -> String {
     let mut stem: String = profile_name
         .chars()
@@ -3726,69 +2864,34 @@ fn audit_log_file_stem(profile_name: &str) -> String {
     stem
 }
 
-/// Returns the OS-conventional profile directory.
-///
-/// Profile TOML files are stored as `<profile_dir>/<name>.toml`.
-///
-/// `<canonical_data_root>/profiles` — see [`canonical_data_root`] for the
-/// per-platform root.
-///
-/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
-/// see [`canonical_data_root`].
+/// Directory of the profile files, `<name>.toml`: `profiles` under
+/// [`canonical_data_root`].
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's state directory.
+/// As [`canonical_data_root`].
 pub fn default_profile_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("profiles"))
 }
 
-/// Returns the OS-conventional policy directory.
-///
-/// Owner-signed policy TOML files are stored as `<policy_dir>/<profile_name>.toml`.
-///
-/// `<canonical_data_root>/policies` — see [`canonical_data_root`] for the
-/// per-platform root.
-///
-/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
-/// see [`canonical_data_root`].
+/// Directory of the owner-signed policy files, `<profile>.toml`: `policies` under
+/// [`canonical_data_root`].
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's state directory.
+/// As [`canonical_data_root`].
 pub fn default_policy_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("policies"))
 }
 
-/// Returns the OS-conventional approvals directory.
+/// Directory of the pending-approval stores: `approvals` under
+/// [`canonical_data_root`].
 ///
-/// Pending-approval TOML files are stored as
-/// `<approvals_dir>/<profile_name>.toml`.  The sidecar lock files are stored
-/// alongside as `<profile_name>.toml.lock`.
-///
-/// `<canonical_data_root>/approvals` — see [`canonical_data_root`] for the
-/// per-platform root.
-///
-/// In test builds or with `test-helpers`, [`canonical_data_root`] honours
-/// `STELLAR_AGENT_HOME`, placing approvals under `$STELLAR_AGENT_HOME/approvals`.
+/// Each profile has `<profile>.toml` and its lock file `<profile>.toml.lock`.
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's state directory.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::default_approval_dir;
-///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
-/// if let Ok(dir) = default_approval_dir() {
-///     assert!(dir.ends_with("approvals"));
-/// }
-/// ```
+/// As [`canonical_data_root`].
 pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("approvals"))
 }
@@ -3798,7 +2901,7 @@ pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
 /// Per-profile passkey credential registries are stored as
 /// `<passkeys_dir>/<profile_name>.toml`.
 ///
-/// `<canonical_data_root>/passkeys` — see [`canonical_data_root`] for the
+/// `<canonical_data_root>/passkeys`: see [`canonical_data_root`] for the
 /// per-platform root.
 ///
 /// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
@@ -3814,92 +2917,62 @@ pub fn default_approval_dir() -> Result<PathBuf, StateDirError> {
 /// ```
 /// use stellar_agent_core::profile::schema::default_passkeys_dir;
 ///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
+/// # #[serial_test::serial]
+/// # fn main() {
+/// // Production resolves the platform data directory; isolated builds use a marked sandbox.
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+/// #[cfg(any(test, feature = "test-helpers"))]
+/// let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
 /// if let Ok(dir) = default_passkeys_dir() {
 ///     assert!(dir.ends_with("passkeys"));
 /// }
+/// # }
 /// ```
 pub fn default_passkeys_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("passkeys"))
 }
 
-/// Returns the OS-conventional toolsets root directory.
-///
-/// `<canonical_data_root>/toolsets` — see [`canonical_data_root`] for the
-/// per-platform root.
-///
-/// Toolset packages are installed as one sub-directory per package under this
-/// root.  The `stellar-agent-toolsets-install` crate resolves this path once
-/// per install/uninstall operation and never trusts caller-supplied path
-/// arguments for the root.
+/// Directory of the installed toolsets, one subdirectory each: `toolsets` under
+/// [`canonical_data_root`].
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's data-local directory.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::default_toolsets_dir;
-///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
-/// if let Ok(dir) = default_toolsets_dir() {
-///     assert!(dir.ends_with("toolsets"));
-/// }
-/// ```
+/// As [`canonical_data_root`].
 pub fn default_toolsets_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("toolsets"))
 }
 
-/// Returns the OS-conventional operator-approval credential registry
-/// directory.
+/// Directory of the credentials that may approve from another device:
+/// `operator-approval-credentials` under [`canonical_data_root`].
 ///
-/// Per-profile operator-approval credential registries are stored as
-/// `<dir>/<profile_name>.toml`. This is a distinct directory from
-/// [`default_passkeys_dir`]: the two registries hold credentials for
-/// different trust roles (smart-account transaction signing vs. consenting
-/// to a pending wallet-controlled approval from a remote device) and must
-/// never be conflated by sharing storage.
-///
-/// `<canonical_data_root>/operator-approval-credentials` — see
-/// [`canonical_data_root`] for the per-platform root.
-///
-/// In isolated builds this joins the marked `STELLAR_AGENT_HOME` root;
-/// see [`canonical_data_root`].
+/// It must stay apart from [`default_passkeys_dir`]. Those credentials sign
+/// smart-account transactions, and one kind must never count as the other.
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's data-local directory.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::schema::default_operator_approval_credentials_dir;
-///
-/// // Returns Ok on any platform where home-dir resolution succeeds.
-/// if let Ok(dir) = default_operator_approval_credentials_dir() {
-///     assert!(dir.ends_with("operator-approval-credentials"));
-/// }
-/// ```
+/// As [`canonical_data_root`].
 pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirError> {
     Ok(canonical_data_root()?.join("operator-approval-credentials"))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Compile-time assertion: MINIMUM_FLOOR must equal 1 000 XLM in stroops
-// (10^10 = 10_000_000 stroops/XLM × 1_000 XLM).  Guards against accidental
-// changes to the constant that would silently raise the cross-check threshold.
-const _: () = {
-    assert!(
-        MINIMUM_FLOOR == 10_000_000_000,
-        "MINIMUM_FLOOR must be 10_000_000_000 (1 000 XLM in stroops = 10^10)"
-    );
-};
+/// Directory of a profile's `stellar.toml` cache: `counterparty/<profile>` under
+/// [`canonical_data_root`].
+///
+/// # Errors
+///
+/// - [`ProfileLoadError::InvalidName`](super::loader::ProfileLoadError::InvalidName)
+///   when `profile_name` is not safe as a path component.
+/// - [`ProfileLoadError::NoStateDir`](super::loader::ProfileLoadError::NoStateDir) in
+///   the cases of [`canonical_data_root`].
+pub fn default_counterparty_cache_dir(
+    profile_name: &str,
+) -> Result<PathBuf, super::loader::ProfileLoadError> {
+    super::loader::guard_name_for_load(profile_name)?;
+    Ok(canonical_data_root()?
+        .join("counterparty")
+        .join(profile_name))
+}
 
 /// Sentinel URLs for the endpoint-rule tests of the profile modules.
 ///
@@ -3977,6 +3050,21 @@ mod tests {
             let _env = ScopedEnvVar::new("STELLAR_AGENT_HOME", Some(links.path().as_os_str()));
             assert!(canonical_data_root().is_err());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_counterparty_cache_name_that_leaves_the_directory_is_refused() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        assert!(matches!(
+            default_counterparty_cache_dir("../x"),
+            Err(crate::profile::loader::ProfileLoadError::InvalidName { .. })
+        ));
+        assert_eq!(
+            default_counterparty_cache_dir("x").unwrap(),
+            sandbox.path().join("counterparty").join("x")
+        );
     }
 
     #[test]
@@ -4164,14 +3252,14 @@ mod tests {
         );
     }
 
-    /// `Profile::builder_testnet` sets the expected default network identity,
-    /// version, derived keyring coordinates, policy engine, wallet unlock TTL,
-    /// and absent optional fields.
+    /// `Profile::builder_testnet` and `Profile::builder_mainnet` set the
+    /// expected default network identity, version, derived keyring coordinates,
+    /// policy engine, wallet unlock TTL, and absent optional fields.
     #[test]
     #[serial_test::serial]
-    fn testnet_builder_defaults() {
+    fn testnet_and_mainnet_builder_defaults() {
         type DefaultCheck = fn(&Profile, &str);
-        let cases: &[(&str, DefaultCheck)] = &[
+        let testnet_cases: &[(&str, DefaultCheck)] = &[
             ("chain_id", |p, case| {
                 assert_eq!(
                     p.chain_id,
@@ -4256,91 +3344,117 @@ mod tests {
                 );
             }),
         ];
+        let mainnet_cases: &[(&str, DefaultCheck)] = &[
+            ("mainnet_passphrase_and_rpc_url", |p, case| {
+                assert_eq!(
+                    p.chain_id,
+                    crate::profile::caip2::Caip2::Mainnet,
+                    "case {case}"
+                );
+                assert!(p.chain_id.is_mainnet(), "case {case}");
+                assert_eq!(p.network_passphrase, MAINNET_PASSPHRASE, "case {case}");
+                assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC, "case {case}");
+            }),
+            (
+                "policy_engine_default_v1_for_new_mainnet_profiles",
+                |p, case| {
+                    assert_eq!(
+                        p.policy.engine,
+                        PolicyEngineKind::V1,
+                        "case {case}: new mainnet profiles must also default to V1"
+                    );
+                },
+            ),
+        ];
 
-        for &(case, check) in cases {
-            let sandbox_msg = format!("case {case}: create state sandbox");
-            let storage_sandbox =
-                stellar_agent_test_support::sandbox::StateSandbox::new().expect(&sandbox_msg);
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let p = make_testnet_profile();
-            check(&p, case);
+        struct BuilderSuite<'a> {
+            name: &'static str,
+            build: fn() -> Profile,
+            cases: &'a [(&'static str, DefaultCheck)],
+        }
+        let builders = [
+            BuilderSuite {
+                name: "testnet",
+                build: make_testnet_profile,
+                cases: testnet_cases,
+            },
+            BuilderSuite {
+                name: "mainnet",
+                build: || Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build(),
+                cases: mainnet_cases,
+            },
+        ];
+
+        for suite in builders {
+            for &(case, check) in suite.cases {
+                let sandbox_msg =
+                    format!("builder {} case {case}: create state sandbox", suite.name);
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().expect(&sandbox_msg);
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                let p = (suite.build)();
+                check(&p, case);
+            }
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_builder_passphrase_derived_from_chain_id() {
+    fn named_builders_derive_v2_keys_from_explicit_name() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build();
-        assert_eq!(p.network_passphrase, MAINNET_PASSPHRASE);
-        assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn builder_testnet_named_derives_v2_keys_from_explicit_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_testnet_named(
-            "alice",
-            "stellar-agent-signer",
-            "alice-signer",
-            "stellar-agent-nonce",
-            "alice-nonce",
-        )
-        .build();
-
-        assert_eq!(p.chain_id, crate::profile::caip2::Caip2::Testnet);
-        assert_eq!(
-            p.audit_log_hash_chain_key_id.service,
-            "stellar-agent-audit-alice"
-        );
-        assert_eq!(p.policy_owner_key_id.service, "stellar-agent-owner-alice");
-        assert_eq!(
-            p.attestation_key_id.service,
-            "stellar-agent-attestation-alice"
-        );
-        assert_eq!(
-            p.counterparty_cache_key_id.service,
-            "stellar-agent-counterparty-alice"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn builder_mainnet_named_derives_v2_keys_from_explicit_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet_named(
-            "bob",
-            MAINNET_FIXTURE_RPC,
-            "stellar-agent-signer",
-            "bob-signer",
-            "stellar-agent-nonce",
-            "bob-nonce",
-        )
-        .build();
-
-        assert_eq!(p.chain_id, crate::profile::caip2::Caip2::Mainnet);
-        assert_eq!(p.rpc_url, MAINNET_FIXTURE_RPC);
-        assert_eq!(
-            p.audit_log_hash_chain_key_id.service,
-            "stellar-agent-audit-bob"
-        );
-        assert_eq!(p.policy_owner_key_id.service, "stellar-agent-owner-bob");
-        assert_eq!(
-            p.attestation_key_id.service,
-            "stellar-agent-attestation-bob"
-        );
-        assert_eq!(
-            p.counterparty_cache_key_id.service,
-            "stellar-agent-counterparty-bob"
-        );
+        for (name, expected_chain, expected_rpc, p) in [
+            (
+                "alice",
+                crate::profile::caip2::Caip2::Testnet,
+                None,
+                Profile::builder_testnet_named(
+                    "alice",
+                    "stellar-agent-signer",
+                    "alice-signer",
+                    "stellar-agent-nonce",
+                    "alice-nonce",
+                )
+                .build(),
+            ),
+            (
+                "bob",
+                crate::profile::caip2::Caip2::Mainnet,
+                Some(MAINNET_FIXTURE_RPC),
+                Profile::builder_mainnet_named(
+                    "bob",
+                    MAINNET_FIXTURE_RPC,
+                    "stellar-agent-signer",
+                    "bob-signer",
+                    "stellar-agent-nonce",
+                    "bob-nonce",
+                )
+                .build(),
+            ),
+        ] {
+            assert_eq!(p.chain_id, expected_chain, "{name}");
+            if let Some(rpc_url) = expected_rpc {
+                assert_eq!(p.rpc_url, rpc_url, "{name}");
+            }
+            assert_eq!(
+                p.audit_log_hash_chain_key_id.service,
+                format!("stellar-agent-audit-{name}")
+            );
+            assert_eq!(
+                p.policy_owner_key_id.service,
+                format!("stellar-agent-owner-{name}")
+            );
+            assert_eq!(
+                p.attestation_key_id.service,
+                format!("stellar-agent-attestation-{name}")
+            );
+            assert_eq!(
+                p.counterparty_cache_key_id.service,
+                format!("stellar-agent-counterparty-{name}")
+            );
+        }
     }
 
     #[test]
@@ -4447,13 +3561,13 @@ mod tests {
             check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Mainnet)
                 .unwrap_err()
                 .reason,
-            EndpointUrlRejection::MainnetRequiresHttps
+            EndpointUrlRejection::ProtectedRequiresHttps
         );
         assert_eq!(
             check_endpoint_url("rpc_url", "https://user@example.com", Caip2::Mainnet)
                 .unwrap_err()
                 .reason,
-            EndpointUrlRejection::MainnetCredentialInUrl
+            EndpointUrlRejection::ProtectedCredentialInUrl
         );
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
             assert!(check_endpoint_url("rpc_url", "https://example.com", chain).is_ok());
@@ -4494,7 +3608,7 @@ mod tests {
             secondary.validate_endpoint_urls(),
             Err(EndpointUrlError {
                 field: "secondary_rpc_url",
-                reason: EndpointUrlRejection::MainnetRequiresHttps,
+                reason: EndpointUrlRejection::ProtectedRequiresHttps,
             })
         );
 
@@ -4505,7 +3619,7 @@ mod tests {
             oracle.validate_endpoint_urls(),
             Err(EndpointUrlError {
                 field: "oracle_provider_url",
-                reason: EndpointUrlRejection::MainnetCredentialInUrl,
+                reason: EndpointUrlRejection::ProtectedCredentialInUrl,
             })
         );
 
@@ -4649,7 +3763,10 @@ mod tests {
         let mut p = make_testnet_profile();
         p.submit_timeout_seconds = None;
         assert_eq!(DEFAULT_SUBMIT_TIMEOUT_SECS, 60);
-        assert_eq!(p.submit_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(
+            p.submit_timeout(),
+            std::time::Duration::from_secs(DEFAULT_SUBMIT_TIMEOUT_SECS)
+        );
 
         p.submit_timeout_seconds = Some(7);
         assert_eq!(p.submit_timeout(), std::time::Duration::from_secs(7));
@@ -4715,21 +3832,6 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let path = default_audit_log_path_for("profile/fixture");
         assert_eq!(path, sandbox.path().join("audit/profile_fixture.jsonl"));
-    }
-
-    /// Both testnet and mainnet builder-produced profiles default to `V1`.
-    #[test]
-    #[serial_test::serial]
-    fn policy_engine_default_v1_for_new_mainnet_profiles() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = Profile::builder_mainnet(MAINNET_FIXTURE_RPC, "s", "a", "n", "a").build();
-        assert_eq!(
-            p.policy.engine,
-            PolicyEngineKind::V1,
-            "new mainnet profiles must also default to V1"
-        );
     }
 
     #[test]
@@ -4851,14 +3953,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_engine_kind_display_from_str_are_inverses() {
-        for kind in [PolicyEngineKind::V1, PolicyEngineKind::Noop] {
-            let s = kind.to_string();
-            assert_eq!(PolicyEngineKind::from_str(&s).unwrap(), kind);
-        }
-    }
-
-    #[test]
     fn keyring_entry_ref_default_helpers() {
         let audit = KeyringEntryRef::default_audit_key("prof");
         assert_eq!(audit.service, "stellar-agent-audit-prof");
@@ -4871,6 +3965,38 @@ mod tests {
 
         let counter = KeyringEntryRef::default_counterparty_key("prof");
         assert_eq!(counter.service, "stellar-agent-counterparty-prof");
+
+        // A changed name loses the key of an installed wallet.
+        for (entry, service, account) in [
+            (
+                KeyringEntryRef::default_signer("alice"),
+                "stellar-agent-signer-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_nonce("alice"),
+                "stellar-agent-nonce-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_mpp_state_key("alice"),
+                "stellar-agent-mpp-state-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_audit_binding("alice"),
+                "stellar-agent-auditbinding-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::toolset_pin_key(),
+                "stellar-agent-toolsets",
+                "pin-key",
+            ),
+        ] {
+            assert_eq!(entry.service, service);
+            assert_eq!(entry.account, account, "{service}");
+        }
     }
 
     /// With `STELLAR_AGENT_HOME` set, `default_profile_dir` and
@@ -4897,10 +4023,16 @@ mod tests {
 
         let policy_dir = default_policy_dir().expect("default_policy_dir must succeed");
         assert_eq!(policy_dir, dir.path().join("policies"));
+
+        let counterparty_dir = default_counterparty_cache_dir("alice")
+            .expect("default_counterparty_cache_dir must succeed");
+        assert_eq!(
+            counterparty_dir,
+            dir.path().join("counterparty").join("alice")
+        );
     }
 
-    /// `default_passkeys_dir` returns a path ending with the `passkeys`
-    /// component and uses the OS-conventional project-dirs base.
+    /// The marked sandbox supplies the root; the directory has a `passkeys` leaf.
     ///
     /// `#[serial]`: `default_passkeys_dir` honours the process-global
     /// `STELLAR_AGENT_HOME` override; serialising avoids a race against
@@ -5087,7 +4219,6 @@ mod tests {
 
         let dbg = format!("{p:?}");
 
-        // The raw credential-bearing URLs must not appear.
         assert!(
             !dbg.contains("secret-password"),
             "rpc_url credentials must be redacted from Debug output; got: {dbg}"
@@ -5100,7 +4231,7 @@ mod tests {
             !dbg.contains("SENTINEL-ORACLE"),
             "oracle URL must be redacted: {dbg}"
         );
-        // The redaction placeholder must appear.
+
         assert!(
             dbg.contains("[redacted]"),
             "Debug output must contain '[redacted]' placeholder; got: {dbg}"
@@ -5114,9 +4245,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let p = make_testnet_profile();
-        // secondary_rpc_url is None on a freshly built profile.
         let dbg = format!("{p:?}");
-        // Debug for Option<_>.map(|_| "[redacted]") when None renders as None.
         assert!(
             dbg.contains("secondary_rpc_url: None"),
             "secondary_rpc_url None must render as None in Debug; got: {dbg}"
@@ -5151,7 +4280,7 @@ mod tests {
         }
     }
 
-    // ── ProfileBuilder setters not yet tested ─────────────────────────────────
+    // ── ProfileBuilder setters ────────────────────────────────────────────────
 
     #[test]
     #[serial_test::serial]
@@ -5563,7 +4692,7 @@ mod tests {
     // ── OS-conventional directory helpers ─────────────────────────────────────
 
     /// An unset `audit_log_path` resolves to the PER-PROFILE location the
-    /// field's contract documents — never a host-global shared file whose
+    /// field's contract documents: never a host-global shared file whose
     /// hash-chained rows would interleave across profiles.
     #[test]
     #[serial_test::serial]
@@ -5604,40 +4733,6 @@ mod tests {
             .audit_log_path(explicit.clone())
             .build();
         assert_eq!(profile.audit_log_path, explicit);
-    }
-
-    /// `#[serial]`: see `default_passkeys_dir_ends_with_passkeys_component`.
-    #[test]
-    #[serial_test::serial]
-    fn default_profile_dir_ends_with_profiles() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            sandbox
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let path = default_profile_dir().unwrap();
-        assert_eq!(path, sandbox.path().join("profiles"));
-    }
-
-    /// `#[serial]`: see `default_passkeys_dir_ends_with_passkeys_component`.
-    #[test]
-    #[serial_test::serial]
-    fn default_policy_dir_ends_with_policies() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            sandbox
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let path = default_policy_dir().unwrap();
-        assert_eq!(path, sandbox.path().join("policies"));
     }
 
     #[test]
@@ -5733,7 +4828,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // Lowercase forms must also be treated as reserved.
+
         for name in &["con", "prn", "aux", "nul", "com1", "lpt9"] {
             let path = default_audit_log_path_for(name);
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -5753,7 +4848,7 @@ mod tests {
         // `$` is outside `[A-Za-z0-9_-]`, so `CONIN$` sanitises to `CONIN_`,
         // which names no device on any platform. The validator's exact-match
         // console refusal therefore has nothing to answer on this path, and
-        // this pins that the sanitiser — not that refusal — is what makes it so.
+        // this pins the sanitiser's result.
         for (name, expected) in [("CONIN$", "CONIN_"), ("CONOUT$", "CONOUT_")] {
             let path = default_audit_log_path_for(name);
             let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -5771,7 +4866,7 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // Names that look similar but are not reserved must not be prefixed.
+
         for name in &[
             "connect",
             "prolog",
@@ -5974,16 +5069,17 @@ mod tests {
     /// reference and placement through it only when the record names both.
     #[test]
     fn provider_records_are_read_per_role() {
-        let entry = |role: &str| KeyringEntryRef::new("stellar-agent-rpc-p", role);
+        let primary_entry = KeyringEntryRef::default_rpc_credential("p", ProviderRole::Primary);
+        let oracle_entry = KeyringEntryRef::default_rpc_credential("p", ProviderRole::Oracle);
         let providers = Providers {
             primary: Some(
                 PrimaryProviderRecord::new("Primary", "primary.example")
-                    .with_credential(entry("primary"), RpcCredentialPlacement::Path {}),
+                    .with_credential(primary_entry.clone(), RpcCredentialPlacement::Path {}),
             ),
             secondary: Some(ProviderRecord::new("Secondary", "secondary.example", true)),
             oracle: Some(
                 ProviderRecord::new("Oracle", "oracle.example", true).with_credential(
-                    entry("oracle"),
+                    oracle_entry.clone(),
                     RpcCredentialPlacement::Query {
                         name: "apikey".to_owned(),
                     },
@@ -5993,10 +5089,7 @@ mod tests {
         let primary = providers.record_for(ProviderRole::Primary).unwrap();
         assert_eq!(
             (primary.credential, primary.placement),
-            (
-                Some(&entry("primary")),
-                Some(&RpcCredentialPlacement::Path {})
-            )
+            (Some(&primary_entry), Some(&RpcCredentialPlacement::Path {}))
         );
         let secondary = providers.record_for(ProviderRole::Secondary).unwrap();
         assert_eq!((secondary.credential, secondary.placement), (None, None));
@@ -6004,7 +5097,7 @@ mod tests {
         assert_eq!(
             (oracle.credential, oracle.placement),
             (
-                Some(&entry("oracle")),
+                Some(&oracle_entry),
                 Some(&RpcCredentialPlacement::Query {
                     name: "apikey".to_owned()
                 })
@@ -6012,13 +5105,13 @@ mod tests {
         );
         assert_eq!(
             providers.credential(ProviderRole::Primary),
-            Some((&entry("primary"), &RpcCredentialPlacement::Path {}))
+            Some((&primary_entry, &RpcCredentialPlacement::Path {}))
         );
         assert_eq!(providers.credential(ProviderRole::Secondary), None);
         assert_eq!(
             providers.credential(ProviderRole::Oracle),
             Some((
-                &entry("oracle"),
+                &oracle_entry,
                 &RpcCredentialPlacement::Query {
                     name: "apikey".to_owned()
                 }
@@ -6221,17 +5314,21 @@ mod tests {
 
     #[test]
     fn rpc_credential_value_rules_apply_in_order() {
+        assert_eq!(MAX_RPC_CREDENTIAL_BYTES, 1024);
         assert_eq!(
             check_rpc_credential_value(""),
             Err(RpcCredentialDefect::Empty)
         );
-        assert_eq!(check_rpc_credential_value(&"a".repeat(1024)), Ok(()));
         assert_eq!(
-            check_rpc_credential_value(&"a".repeat(1025)),
+            check_rpc_credential_value(&"a".repeat(MAX_RPC_CREDENTIAL_BYTES)),
+            Ok(())
+        );
+        assert_eq!(
+            check_rpc_credential_value(&"a".repeat(MAX_RPC_CREDENTIAL_BYTES + 1)),
             Err(RpcCredentialDefect::TooLong)
         );
         assert_eq!(
-            check_rpc_credential_value(&format!("{}\n", "a".repeat(1100))),
+            check_rpc_credential_value(&format!("{}\n", "a".repeat(MAX_RPC_CREDENTIAL_BYTES + 76))),
             Err(RpcCredentialDefect::TooLong)
         );
         for value in ["a\nb", "a\tb", "\u{7f}", "a\u{0}", "\r"] {
@@ -6244,6 +5341,29 @@ mod tests {
         for value in ["Bearer abc", "k\u{e9}y", "a b+c/d%e", "~"] {
             assert_eq!(check_rpc_credential_value(value), Ok(()), "{value:?}");
         }
+    }
+
+    /// Only a path placement refuses `.` and `..`, after the value rules.
+    #[test]
+    fn a_path_placement_refuses_dot_segments() {
+        let path = RpcCredentialPlacement::Path {};
+        let query = RpcCredentialPlacement::Query {
+            name: "key".to_owned(),
+        };
+        for value in [".", ".."] {
+            assert_eq!(
+                check_placed_rpc_credential(value, &path),
+                Err(RpcCredentialDefect::DotSegment)
+            );
+            assert_eq!(check_placed_rpc_credential(value, &query), Ok(()));
+        }
+        for value in ["...", ".a", "%2e"] {
+            assert_eq!(check_placed_rpc_credential(value, &path), Ok(()), "{value}");
+        }
+        assert_eq!(
+            check_placed_rpc_credential("", &path),
+            Err(RpcCredentialDefect::Empty)
+        );
     }
 
     #[test]
@@ -6509,23 +5629,16 @@ mod tests {
         }
 
         // URL rule checks with secret sentinel scrubbed from Display and Debug.
-        let sentinel = "SECRET_SENTINEL_77";
         let url_cases = [
             (
-                format!("not a url {sentinel}"),
-                EndpointUrlRejection::Unparseable(url::ParseError::RelativeUrlWithoutBase),
+                sentinel::UNPARSEABLE,
+                EndpointUrlRejection::Unparseable(Url::parse(sentinel::UNPARSEABLE).unwrap_err()),
             ),
+            (sentinel::FTP, EndpointUrlRejection::UnsupportedScheme),
+            (sentinel::HTTP, EndpointUrlRejection::ProtectedRequiresHttps),
             (
-                format!("ftp://host.example/{sentinel}"),
-                EndpointUrlRejection::UnsupportedScheme,
-            ),
-            (
-                format!("http://host.example/{sentinel}"),
-                EndpointUrlRejection::MainnetRequiresHttps,
-            ),
-            (
-                format!("https://{sentinel}:pw@host.example/rpc?k={sentinel}"),
-                EndpointUrlRejection::MainnetCredentialInUrl,
+                sentinel::HTTPS,
+                EndpointUrlRejection::ProtectedCredentialInUrl,
             ),
         ];
         for (bad_url, expected) in &url_cases {
@@ -6534,15 +5647,6 @@ mod tests {
                 let err = check_profile_role_provider(&profile, role, bad_url).unwrap_err();
                 assert!(
                     matches!(
-                        (&err, expected),
-                        (
-                            RoleProviderValidationError::EndpointUrl(EndpointUrlError {
-                                field,
-                                reason: EndpointUrlRejection::Unparseable(_),
-                            }),
-                            EndpointUrlRejection::Unparseable(_),
-                        ) if *field == role.url_field()
-                    ) || matches!(
                         &err,
                         RoleProviderValidationError::EndpointUrl(EndpointUrlError {
                             field,
@@ -6553,12 +5657,12 @@ mod tests {
                 );
                 let validation = err.to_validation_error("prot");
                 assert_eq!(validation.code(), "validation.config_invalid");
-                assert!(!validation.to_string().contains(sentinel));
-                assert!(!format!("{validation:?}").contains(sentinel));
+                assert_no_sentinel(&validation.to_string());
+                assert_no_sentinel(&format!("{validation:?}"));
             }
             // Primary URL is also validated before provider records.
             let mut primary_bad = valid_profile(Caip2::Testnet);
-            primary_bad.rpc_url = bad_url.clone();
+            primary_bad.rpc_url = (*bad_url).to_owned();
             let err = check_profile_role_provider(
                 &primary_bad,
                 ProviderRole::Oracle,

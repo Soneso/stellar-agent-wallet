@@ -76,7 +76,7 @@ const PAYMENT_STROOPS: i64 = 10_000_000; // 1 XLM
 /// this live target.
 fn payment_recovery_policy(
     server: &WalletServer,
-) -> stellar_agent_core::mainnet::verified_policy::VerifiedPolicy {
+) -> stellar_agent_core::protected::verified_policy::VerifiedPolicy {
     use stellar_agent_core::policy::v1::{
         PolicyStateStore,
         verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
@@ -91,7 +91,7 @@ fn payment_recovery_policy(
     let owner = ed25519_dalek::SigningKey::from_bytes(&[61; 32]);
     std::fs::write(
         &path,
-        stellar_agent_core::approval::mainnet_fixtures::signed_policy_text(&body, &owner),
+        stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &owner),
     )
     .expect("signed fixture policy");
     load_verified_policy(
@@ -319,7 +319,7 @@ async fn start_serve_for_profile(
             &profile_name,
             profile,
         ),
-        audit_writer,
+        stellar_agent_approval_ui::decision::shared_writer(audit_writer),
         None,
     )
     .with_consent_recording(Arc::new(consent_record::TestConsents::new(
@@ -396,7 +396,7 @@ async fn bootstrap_session(client: &reqwest::Client, bootstrap_url: &str) -> Ses
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Simulate under `RequireApproval` → operator approves via real HTTP against
-/// `approve serve` → the surfaced attestation completes `stellar_pay_commit`
+/// `approve serve` → the approval nonce completes `stellar_pay_commit`
 /// on the live testnet ledger.
 #[tokio::test]
 #[serial]
@@ -560,21 +560,15 @@ async fn t1_serve_approve_then_commit_on_testnet() {
         .await
         .expect("approve response body must be JSON");
     assert_eq!(approve_json["status"], "attested");
-    let attestation_b64 = approve_json["attestation"]
-        .as_str()
-        .expect("payment approval surfaces an attestation blob")
-        .to_owned();
+    assert!(
+        approve_json.get("attestation").is_none(),
+        "a payment approval shows no attestation: {approve_json}"
+    );
 
-    // Independently verify the surfaced blob against the attestation key —
-    // never trust the server's own JSON without cross-checking the crypto.
+    // Independently verify the recorded blob against the attestation key.
     let sha = stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes());
     let uid = stellar_agent_core::approval::process_uid_for_attestation()
         .expect("process uid on test host");
-    let attestation_bytes: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&attestation_b64)
-        .expect("attestation decodes as base64")
-        .try_into()
-        .expect("attestation is 32 bytes");
     let stored = stellar_agent_core::approval::PendingApprovalStore::open(
         approval_dir
             .path()
@@ -584,6 +578,9 @@ async fn t1_serve_approve_then_commit_on_testnet() {
     .get(&approval_nonce)
     .expect("the approved request is persisted")
     .clone();
+    let attestation_bytes = stored
+        .decoded_attestation_blob()
+        .expect("the approval records its attestation");
     let scope = stored
         .attestation_scope()
         .expect("the approved request names a readable attestation layout");
@@ -600,7 +597,7 @@ async fn t1_serve_approve_then_commit_on_testnet() {
             &scope,
             &attestation_bytes,
         ),
-        "the HTTP-surfaced attestation must verify against the attestation key"
+        "the recorded attestation must verify against the attestation key"
     );
 
     serve_handle.shutdown().await.expect("serve shutdown");
@@ -622,7 +619,6 @@ async fn t1_serve_approve_then_commit_on_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(attestation_b64),
             business_id: None,
         })
         .await
@@ -765,9 +761,7 @@ async fn t2_serve_reject_then_commit_refused() {
     assert_eq!(reject_json["status"], "rejected");
 
     // The rejection tombstone is not expired yet (1h TTL), so the default
-    // (non-`include_expired`) pending.json listing — which filters only on
-    // expiry, not on kind — still reports it. This is the real behaviour of
-    // `routes::take_snapshot`, not an assumption.
+    // (non-`include_expired`) pending.json listing reports it as settled.
     let pending_resp = client
         .get(format!("{base}/pending.json"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -778,13 +772,13 @@ async fn t2_serve_reject_then_commit_refused() {
         .json()
         .await
         .expect("pending.json body must be JSON");
-    let tombstone = pending_json["pending"]
+    let tombstone = pending_json["settled"]
         .as_array()
-        .expect("pending.json carries a pending array")
+        .expect("pending.json carries a settled array")
         .iter()
         .find(|e| e["approval_nonce"] == approval_nonce)
         .unwrap_or_else(|| {
-            panic!("the rejected tombstone must still appear in pending.json: {pending_json}")
+            panic!("the rejected tombstone must appear as settled in pending.json: {pending_json}")
         });
     assert_eq!(tombstone["kind_name"], "Rejected");
     assert_eq!(tombstone["attested"], false);
@@ -792,9 +786,7 @@ async fn t2_serve_reject_then_commit_refused() {
     serve_handle.shutdown().await.expect("serve shutdown");
 
     // ── 3. Commit is refused: a live Rejected tombstone short-circuits the ───
-    //    attestation gate before any hash/HMAC check runs, so any well-formed
-    //    32-byte attestation blob reaches (and is refused by) that check.
-    let bogus_attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]);
+    //    attestation gate before any hash/HMAC check runs.
     let commit_result = server
         .call_stellar_pay_commit(StellarPayCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
@@ -811,7 +803,6 @@ async fn t2_serve_reject_then_commit_refused() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(bogus_attestation_b64),
             business_id: None,
         })
         .await

@@ -1,34 +1,30 @@
-//! `stellar-agent counterparty rotate-hmac-key [--profile <name>]` — rotate the
-//! per-profile counterparty cache HMAC key.
+//! `counterparty rotate-hmac-key`: replaces the key that authenticates the
+//! counterparty cache.
 //!
-//! After rotation, existing cache files will fail HMAC verification and should
-//! be refreshed with `stellar-agent counterparty warm-up` or targeted
-//! `stellar-agent counterparty refresh <home-domain>` calls.
+//! The entries stored under the old key fail verification afterwards, so rules
+//! that allow a payment by domain match again only after a refresh.
+//!
+//! `profile rotate-counterparty-key` does the same under its own name in the
+//! audit log.
 
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
+use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::profile::{loader, owner_key};
-use stellar_agent_network::keyring::{init_platform_keyring_store, rotate_keyring_secret_32};
+use stellar_agent_network::keyring::init_platform_keyring_store;
 
-use crate::commands::profile::key_ops::COUNTERPARTY_KEY_FIELD;
-use crate::common::profile_access::{
-    injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
-};
+use crate::commands::profile::key_ops::rotate_counterparty_cache_key;
+use crate::common::help;
+use crate::common::profile_access::injected_profile_load;
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty rotate-hmac-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct RotateHmacKeyArgs {
-    /// Profile name whose counterparty cache HMAC key should be rotated.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+pub(super) struct RotateHmacKeyArgs {
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,20 +46,12 @@ fn rotate_hmac_key_envelope(profile: &str) -> Envelope<RotateHmacKeyData> {
     })
 }
 
-/// Runs `stellar-agent counterparty rotate-hmac-key [--profile <name>]`.
-///
-/// Returns `0` on success, `1` when the profile cannot be loaded, the platform
-/// keyring cannot be initialized, or the keyring write fails.
-pub async fn run(args: &RotateHmacKeyArgs) -> i32 {
+/// Runs the subcommand. [`rotate_counterparty_cache_key`] does the work and
+/// names the refusals.
+pub(super) async fn run(args: &RotateHmacKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser over a mock keyring store.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateHmacKeyArgs,
     load_profile: LoadProfile,
@@ -73,59 +61,24 @@ where
     LoadProfile: FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name. The
-    // check runs in the caller of the injected loader, so a test that
-    // supplies its own loader passes through it too.
-    let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved_profile) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::debug!(error = %e, "profile access refused");
-            render::render_json(&profile_access_envelope(&e));
-            return 1;
-        }
-    };
-
-    // A coordinate in the owner key namespace refuses before the keyring
-    // opens, so the rotation never writes over an owner entry.
-    let entry_ref = &profile.counterparty_cache_key_id;
-    if let Err(e) = owner_key::refuse_installation_key_coordinate(entry_ref, COUNTERPARTY_KEY_FIELD)
-    {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-    if let Err(e) = owner_key::refuse_owner_key_coordinate(entry_ref, COUNTERPARTY_KEY_FIELD) {
-        render::render_json(&Envelope::err(&e));
+    if let Err(envelope) = rotate_counterparty_cache_key(
+        "counterparty_rotate_hmac_key",
+        &resolved_profile,
+        load_profile,
+        init_keyring,
+        |err| tracing::debug!(error = %err, "profile access refused"),
+        |err| tracing::debug!(error = %err, "counterparty HMAC key rotation failed"),
+    ) {
+        render::render_json(&envelope);
         return 1;
     }
 
-    if let Err(e) = init_keyring() {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-
-    match rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account) {
-        Ok(()) => {
-            tracing::info!(
-                "counterparty HMAC key rotated; cached stellar.toml entries must be refreshed"
-            );
-            render::render_json(&rotate_hmac_key_envelope(&profile_name));
-            0
-        }
-        Err(e) => {
-            // The shared helper classifies keyring failures — surface its
-            // error unchanged so environmental causes (a non-interactive
-            // Windows session) keep their typed code instead of collapsing
-            // into "not found".
-            tracing::debug!(error = %e, "counterparty HMAC key rotation failed");
-            render::render_json(&Envelope::err(&e));
-            1
-        }
-    }
+    tracing::info!("counterparty HMAC key rotated; cached stellar.toml entries must be refreshed");
+    render::render_json(&rotate_hmac_key_envelope(&profile_name));
+    0
 }
 
 #[cfg(test)]
@@ -172,7 +125,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let name = "counterparty-rotate-owner";
         let owner = KeyringEntryRef::default_owner_key(name);
-        let owner_value = owner_key::encode_owner_public_key(&[0x5e; 32]);
+        let owner_value =
+            stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x5e; 32]);
         keyring_core::Entry::new(&owner.service, &owner.account)
             .unwrap()
             .set_password(&owner_value)
@@ -219,5 +173,57 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// Rotating a profile's counterparty HMAC key replaces the stored keyring
+    /// value with a fresh 32-byte key, writes one audit row under this
+    /// command's tool name, and exits 0.
+    #[tokio::test]
+    #[serial]
+    async fn rotation_replaces_the_stored_key_value() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let name = "counterparty-rotate-success";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = storage_sandbox.path().join("audit.jsonl");
+        let audit_key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &audit_key.service,
+            &audit_key.account,
+        )
+        .unwrap();
+        let coord = profile.counterparty_cache_key_id.clone();
+        let prior_key = URL_SAFE_NO_PAD.encode([0x11_u8; 32]);
+        keyring_core::Entry::new(&coord.service, &coord.account)
+            .unwrap()
+            .set_password(&prior_key)
+            .unwrap();
+
+        let args = RotateHmacKeyArgs {
+            profile: Some(name.to_owned()),
+        };
+        let code = run_with_dependencies(&args, |_name| Ok(profile.clone()), || Ok(())).await;
+        assert_eq!(code, 0);
+        let rows = crate::test_rpc::audit_rows(&profile, "keyring_key_written");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["tool"], "counterparty_rotate_hmac_key");
+        assert_eq!(rows[0]["key_purpose"], "counterparty_cache_hmac");
+
+        let stored = keyring_core::Entry::new(&coord.service, &coord.account)
+            .unwrap()
+            .get_password()
+            .unwrap();
+        assert_ne!(stored, prior_key, "rotation must replace the stored key");
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(stored.as_bytes()).unwrap().len(),
+            32,
+            "rotated key must be 32 bytes"
+        );
     }
 }

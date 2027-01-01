@@ -1,47 +1,11 @@
-//! SEP-53 message signing and verification for the Stellar agent wallet.
+//! SEP-53: signing and verifying messages that are not transactions.
 //!
-//! # What this crate does
+//! A signature is ed25519 over `SHA-256("Stellar Signed Message:\n" || message)`.
+//! It proves possession of the key. It does not prove control of the account,
+//! whose signers and thresholds can differ.
 //!
-//! Implements the canonical SEP-53 prefixed message sign/verify scheme defined
-//! at [stellar-protocol `sep-0053.md`](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0053.md):
-//!
-//! - [`sign_message`] — signs an arbitrary byte slice using the SEP-53 prefix
-//!   scheme: `SHA-256("Stellar Signed Message:\n" ‖ message)` → ed25519 sign.
-//! - [`verify_message`] — verifies a SEP-53 signature: recomputes the same
-//!   digest and ed25519-verifies against the supplied public key.
-//! - [`Sep53Error`] — typed error enum covering signing and verification failure
-//!   modes.
-//!
-//! # Primary consumers
-//!
-//! - `stellar-agent-mcp`: two MCP tools — `stellar_sep53_sign_message` and
-//!   `stellar_sep53_verify_message`.
-//!
-//! # What this crate does NOT do
-//!
-//! - Does NOT submit any transaction to the network. SEP-53 is a pure
-//!   off-chain signature scheme.
-//! - Does NOT handle base64 encoding of the message — that is the caller's
-//!   responsibility (the MCP tool layer accepts a string and converts to bytes).
-//!
-//! # Byte-layout
-//!
-//! Per the SEP-53 specification (`sep-0053.md`):
-//! - Prefix: `"Stellar Signed Message:\n"` — exactly 24 UTF-8 bytes:
-//!   `53 74 65 6c 6c 61 72 20 53 69 67 6e 65 64 20 4d 65 73 73 61 67 65 3a 0a`
-//! - Preimage: `prefix_bytes ‖ message_bytes`
-//! - Digest: single-round `SHA-256(preimage)` → 32 bytes
-//! - Signature: ed25519 over the 32-byte digest → 64 bytes
-//! - Verify: recompute digest, ed25519-verify(public_key, digest, signature)
-//!
-//! # Module overview
-//!
-//! | Module | Contents |
-//! |--------|----------|
-//! | [`error`] | [`Sep53Error`] typed error enum |
-//! | Root | [`sign_message`], [`verify_message`], [`PREFIX`] |
-//!
-//! Spec authority: the SEP-53 specification (`sep-0053.md`).
+//! SEP-53 requires that the content is clearly displayed or otherwise confirmed before
+//! it is signed. That is a duty of the caller.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -60,120 +24,60 @@ use stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL;
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_network::signing::{MessagePayload, Signer};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The fixed SEP-53 message prefix.
+/// The prefix that SEP-53 hashes before the message: 24 bytes, the last one `\n`.
 ///
-/// Exactly 24 UTF-8 bytes: `"Stellar Signed Message:\n"`.
-///
-/// Hex: `53 74 65 6c 6c 61 72 20 53 69 67 6e 65 64 20 4d 65 73 73 61 67 65 3a 0a`
-///
-/// Cited from `sep-0053.md`.
-/// The trailing byte is `\n` = `0x0a`.
-///
-/// The prefix is defined once, as
-/// [`stellar_agent_network::signing::payload::SEP53_MESSAGE_PREFIX`], which
-/// [`stellar_agent_network::signing::MessagePayload::sep53`] hashes; this
-/// constant names the same bytes.
+/// It keeps a signed message from being taken for a transaction.
 pub const PREFIX: &[u8] = stellar_agent_network::signing::payload::SEP53_MESSAGE_PREFIX;
 
-/// Maximum message length in bytes accepted by [`sign_message`] and
-/// [`verify_message`] (DoS guard).
+/// Longest message that is signed or verified: 64 KiB.
 ///
-/// 64 KiB. Callers supplying messages larger than this receive
-/// [`Sep53Error::MessageTooLarge`].
+/// SEP-53 sets no limit. This one bounds the hashing work for an untrusted input.
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Digest helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the SEP-53 prefixed message digest.
+/// Returns the SEP-53 digest of `message`, of any length.
 ///
-/// Preimage = `PREFIX ‖ message_bytes`.
-/// Returns `SHA-256(preimage)` as a 32-byte array.
-///
-/// Per `sep-0053.md` ("single-round SHA256"). The bytes of
-/// [`MessagePayload::sep53`], which holds the one implementation of the
-/// digest; [`sign_message`] signs that payload and [`verify_message`]
-/// verifies against these bytes.
-///
-/// # Panics
-///
-/// Never panics.
+/// The digest names no network. See [`sign_message`] for what follows from that.
 #[must_use]
 pub fn message_digest(message: &[u8]) -> [u8; 32] {
     *MessagePayload::sep53(message).as_bytes()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs `message` using the SEP-53 prefixed scheme.
+/// Refuses a `message` longer than [`MAX_MESSAGE_BYTES`]; an empty message
+/// passes.
 ///
-/// Builds the SEP-53 payload [`MessagePayload::sep53`], the digest
-/// `SHA-256("Stellar Signed Message:\n" ‖ message)`, and calls
-/// `Signer::sign_message` on it to produce a 64-byte ed25519 signature.
-///
-/// The caller is responsible for any base64 or hex encoding of the returned
-/// signature bytes for wire transport.
-///
-/// # Implements
-///
-/// SEP-53 prefixed message
-/// signing: `SHA-256("Stellar Signed Message:\n" ‖ msg)` → ed25519.
-///
-/// # Byte-layout citation
-///
-/// `sep-0053.md`:
-///
-/// > 3. Compute `messageHash = SHA256(encodedMessage)`.
-/// > 4. Sign `messageHash` using the Stellar private key (ed25519). This
-/// >    yields a 64-byte signature.
-///
-/// # Relationship to SEP-43 signMessage
-///
-/// `stellar_agent_sep43::signing::sign_message_bytes` (the SEP-43 `signMessage`
-/// path) reuses this crate's [`message_digest`] for the same SEP-53 scheme, so
-/// signatures it produces verify with [`verify_message`].
-///
-/// # Mainnet
-///
-/// `network_passphrase` is the network of the profile the message is signed
-/// for. The mainnet passphrase is refused before any other check and before
-/// `signer` is asked for a signature: a message signature leaves the wallet
-/// for use elsewhere, so no mainnet signature is produced. The SEP-53 digest
-/// carries no network, so the refusal rests on the network the caller
-/// declares; callers pass their profile's passphrase.
+/// [`sign_message`] and [`verify_message`] run this check. A caller that loads
+/// a key or counts the call runs it earlier, so an oversized message costs
+/// neither.
 ///
 /// # Errors
 ///
-/// - [`Sep53Error::MainnetSigningForbidden`]: `network_passphrase` is the
-///   mainnet passphrase.
-/// - [`Sep53Error::MessageTooLarge`] — `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
-/// - [`Sep53Error::SigningFailed`] — the signer returned an error.
+/// [`Sep53Error::MessageTooLarge`] with the length and the limit.
+pub fn check_message_length(message: &[u8]) -> Result<(), Sep53Error> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(Sep53Error::MessageTooLarge {
+            len: message.len(),
+            max: MAX_MESSAGE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Signs `message` by SEP-53 and returns the 64 raw signature bytes.
 ///
-/// # Panics
+/// The caller encodes them for transport, for example as base64 or hex.
 ///
-/// Never panics.
+/// # Mainnet
 ///
-/// # Examples
+/// The mainnet passphrase is refused before any other check and before `signer` is
+/// called, because a message signature leaves the wallet for use elsewhere. The
+/// digest carries no network, so the refusal rests on `network_passphrase` alone.
+/// The caller passes the passphrase of the profile that owns the key.
 ///
-/// ```rust,ignore
-/// use stellar_agent_sep53::sign_message;
-/// use stellar_agent_network::signing::SoftwareSigningKey;
+/// # Errors
 ///
-/// # tokio_test::block_on(async {
-/// let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-/// let sig = sign_message(b"hello sep53", &key, "Test SDF Network ; September 2015")
-///     .await
-///     .unwrap();
-/// assert_eq!(sig.len(), 64);
-/// # });
-/// ```
+/// - [`Sep53Error::MainnetSigningForbidden`]: `network_passphrase` is that of mainnet.
+/// - [`Sep53Error::MessageTooLarge`]: `message` is longer than [`MAX_MESSAGE_BYTES`].
+/// - [`Sep53Error::SigningFailed`]: the signer returned an error.
 pub async fn sign_message(
     message: &[u8],
     signer: &(dyn Signer + Send + Sync),
@@ -184,15 +88,8 @@ pub async fn sign_message(
             detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
         });
     }
-    if message.len() > MAX_MESSAGE_BYTES {
-        return Err(Sep53Error::MessageTooLarge {
-            len: message.len(),
-            max: MAX_MESSAGE_BYTES,
-        });
-    }
+    check_message_length(message)?;
 
-    // The SEP-53 digest, SHA-256("Stellar Signed Message:\n" ‖ message)
-    // (sep-0053.md, single-round SHA256), signed in the message domain.
     signer
         .sign_message(&MessagePayload::sep53(message))
         .await
@@ -201,88 +98,33 @@ pub async fn sign_message(
         })
 }
 
-/// Verifies a SEP-53 message signature.
-///
-/// Recomputes `SHA-256("Stellar Signed Message:\n" ‖ message)` and
-/// ed25519-verifies the 64-byte `signature` against the supplied `public_key`.
-///
-/// Returns `Ok(())` on successful verification, or an error on failure.
-///
-/// # Implements
-///
-/// SEP-53 prefixed message
-/// verification: recompute digest and ed25519-verify.
-///
-/// # Byte-layout citation
-///
-/// `sep-0053.md`:
-///
-/// > 1. Convert the message to a byte array if it is a string.
-/// > 2. Reconstruct the same canonical payload.
-/// > 3. Compute `messageHash = SHA256(encodedPayload)`.
-/// > 4. Use the corresponding public key to verify the 64-byte ed25519 signature.
+/// Verifies `signature` as the SEP-53 signature of `message` under `public_key`.
 ///
 /// # Errors
 ///
-/// - [`Sep53Error::MessageTooLarge`] — `message.len()` exceeds [`MAX_MESSAGE_BYTES`].
-/// - [`Sep53Error::InvalidPublicKey`] — `public_key.0` is not a valid ed25519
-///   public key (point decompression failed).
-/// - [`Sep53Error::InvalidSignature`] — `signature` bytes do not represent a
-///   structurally valid ed25519 signature (e.g. non-canonical encoding).
-/// - [`Sep53Error::VerificationFailed`] — the signature is structurally valid
-///   but does not verify against the given public key and message.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// use stellar_agent_sep53::{sign_message, verify_message};
-/// use stellar_agent_network::signing::SoftwareSigningKey;
-/// use stellar_strkey::ed25519::PublicKey;
-///
-/// # tokio_test::block_on(async {
-/// let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-/// let pk_bytes = key.public_key().await.unwrap();
-/// let public_key = PublicKey(pk_bytes.0);
-/// let sig = sign_message(b"hello", &key, "Test SDF Network ; September 2015")
-///     .await
-///     .unwrap();
-/// verify_message(b"hello", &sig, &public_key).unwrap();
-/// # });
-/// ```
+/// - [`Sep53Error::MessageTooLarge`]: `message` is longer than [`MAX_MESSAGE_BYTES`].
+/// - [`Sep53Error::InvalidPublicKey`]: `public_key` is not a point on the curve.
+/// - [`Sep53Error::VerificationFailed`]: the signature does not fit the message and
+///   the key, is malformed, or uses a key of small order.
 pub fn verify_message(
     message: &[u8],
     signature: &[u8; 64],
     public_key: &stellar_strkey::ed25519::PublicKey,
 ) -> Result<(), Sep53Error> {
-    if message.len() > MAX_MESSAGE_BYTES {
-        return Err(Sep53Error::MessageTooLarge {
-            len: message.len(),
-            max: MAX_MESSAGE_BYTES,
-        });
-    }
+    check_message_length(message)?;
 
     let digest = message_digest(message);
 
-    // Decompress the ed25519 public key.
     let vk = ed25519_dalek::VerifyingKey::from_bytes(&public_key.0).map_err(|e| {
         Sep53Error::InvalidPublicKey {
             detail: format!("ed25519 public key point decompression failed: {e}"),
         }
     })?;
 
-    // Build the ed25519 Signature from the 64 raw bytes.
-    // from_bytes is infallible in ed25519 3.0.0, which ed25519-dalek 3.0.0
-    // re-exports as `Signature` (no Result return).
     let sig = ed25519_dalek::Signature::from_bytes(signature);
 
-    // Verify over the 32-byte digest (the SHA-256 of the prefixed preimage).
-    // verify_strict rejects the small-subgroup / non-canonical edge cases that
-    // the non-strict verify accepts for batch-verification compatibility. SEP-53
-    // is a single-signature scheme, so strict verification is the correct choice.
+    // `verify` accepts a key of small order, for which one signature can fit many
+    // messages. `verify_strict` refuses it.
     vk.verify_strict(&digest, &sig)
         .map_err(|_| Sep53Error::VerificationFailed)
 }
@@ -359,7 +201,7 @@ mod tests {
         );
     }
 
-    /// Oracle B — spec vector 1: verify the spec's published signature against
+    /// Oracle B, spec vector 1: verify the spec's published signature against
     /// the spec's published PUBLIC address.
     ///
     /// The spec test vector for "Hello, World!" (sep-0053.md "Test cases"):
@@ -367,7 +209,7 @@ mod tests {
     /// - Signature (base64):
     ///   `fO5dbYhXUhBMhe6kId/cuVq/AfEnHRHEvsP8vXh03M1uLpi5e46yO2Q8rEBzu3feXQewcQE5GArp88u6ePK6BA==`
     ///
-    /// Only the public key (G-strkey) is used here — no seed. ed25519 is
+    /// Only the public key (G-strkey) is used here, no seed. ed25519 is
     /// deterministic: if `verify_message(msg, spec_sig, spec_pubkey)` returns
     /// `Ok`, the sign path produced the spec-identical digest AND the signing
     /// primitive is correct. Combined with Oracle A's digest assertion, this
@@ -392,7 +234,7 @@ mod tests {
         );
     }
 
-    /// Oracle B — spec vector 2: Japanese message verify.
+    /// Oracle B, spec vector 2: Japanese message verify.
     ///
     /// Spec test vector (sep-0053.md test case 2):
     /// - Message: `こんにちは、世界！`
@@ -400,7 +242,7 @@ mod tests {
     /// - Signature (base64):
     ///   `CDU265Xs8y3OWbB/56H9jPgUss5G9A0qFuTqH2zs2YDgTm+++dIfmAEceFqB7bhfN3am59lCtDXrCtwH2k1GBA==`
     ///
-    /// Only the public key (G-strkey) is used — no seed.
+    /// Only the public key (G-strkey) is used, no seed.
     #[test]
     fn spec_vector_verify_japanese_message() {
         let addr_strkey = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
@@ -420,7 +262,7 @@ mod tests {
             .expect("spec test vector signature must verify (sep-0053.md test case 2 Japanese)");
     }
 
-    /// Oracle B — spec vector 3: binary message verify.
+    /// Oracle B, spec vector 3: binary message verify.
     ///
     /// Spec test vector (sep-0053.md test case 3):
     /// - Message (base64): `2zZDP1sa1BVBfLP7TeeMk3sUbaxAkUhBhDiNdrksaFo=`
@@ -428,7 +270,7 @@ mod tests {
     /// - Signature (base64):
     ///   `VA1+7hefNwv2NKScH6n+Sljj15kLAge+M2wE7fzFOf+L0MMbssA1mwfJZRyyrhBORQRle10X1Dxpx+UOI4EbDQ==`
     ///
-    /// Only the public key (G-strkey) is used — no seed.
+    /// Only the public key (G-strkey) is used, no seed.
     #[test]
     fn spec_vector_verify_binary_message() {
         let addr_strkey = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
@@ -474,7 +316,7 @@ mod tests {
 
     /// Verifies that a signature produced by sign_message verifies correctly.
     ///
-    /// Uses a locally-generated ephemeral keypair (fixed seed — no spec key committed).
+    /// Uses a locally-generated ephemeral keypair (fixed seed, no spec key committed).
     #[test]
     fn verify_roundtrip_produced_signature_verifies() {
         let key = SoftwareSigningKey::new_from_bytes([42u8; 32]);

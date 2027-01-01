@@ -1,9 +1,8 @@
-//! `stellar_rule_create` and `stellar_rule_create_commit` MCP tools
-//! (Package D, GH issue #8).
+//! `stellar_rule_create` and `stellar_rule_create_commit` MCP tools.
 //!
 //! Simulate-then-commit pair letting an MCP agent PROPOSE an OZ
-//! `add_context_rule` installation — including rules whose signer sets
-//! contain human passkeys — without ever holding rule-write authority.
+//! `add_context_rule` installation (including rules whose signer sets
+//! contain human passkeys) without ever holding rule-write authority.
 //!
 //! `stellar_rule_create` resolves the full rule definition (context, name,
 //! expiry, signers, policies, auth_rule_ids), runs the SAME wasm-hash pin
@@ -15,11 +14,10 @@
 //! reconstructs the stored request and checks its digest before
 //! `stellar_rule_create_commit` verifies the operator's HMAC
 //! attestation over that digest (via the dedicated
-//! `PendingApprovalStore::verify_rule_proposal_gate` — the shared pay/claim
-//! `verify_attestation_gate` is NOT used here and its `other =>` fallback
-//! continues to reject this kind). After consent drains and signer acquisition,
-//! the coordinator runs local preflight, persists both markers and the consumed
-//! tombstone, releases both locks, and calls the existing installation engine.
+//! `PendingApprovalStore::verify_rule_proposal_gate`). After consent drains
+//! and signer acquisition, the coordinator runs local preflight, persists both
+//! markers and the consumed tombstone, releases both locks, and calls the
+//! existing installation engine.
 //!
 //! # Why no envelope_xdr / nonce_mint
 //!
@@ -27,7 +25,7 @@
 //! handed from simulate to commit: `install_rule` re-derives and resubmits
 //! the `add_context_rule` invocation itself at commit time. The pending
 //! approval's `approval_nonce` is therefore the SOLE identifier binding a
-//! commit call to a specific proposal — `approval_nonce` is a REQUIRED
+//! commit call to a specific proposal. `approval_nonce` is a REQUIRED
 //! (never optional) field on [`StellarRuleCreateCommitArgs`], unlike
 //! pay/claim's optional `approval_nonce` (which is only present on the
 //! `RequireApproval` policy path).
@@ -37,29 +35,17 @@
 //! A `signers: [{ kind: "webauthn", credential_name }]` entry is resolved
 //! into raw bytes (`pubkey_65 || credential_id`, the OZ canonical WebAuthn
 //! verifier layout) AT PROPOSE TIME via the profile's passkey store and the
-//! `VerifierRegistry` — never at commit. This freezes exactly what the
-//! operator will see and closes the uncompletable-flow class (a credential
-//! NAME reference resolved at commit time could point at a renamed/deleted
-//! credential by then).
+//! `VerifierRegistry`, never at commit. The proposal therefore holds exactly
+//! the key bytes the operator approves, and renaming or deleting the
+//! credential after the proposal does not change what the commit installs.
 //!
-//! # Mainnet write defence
+//! # Profile and argument refusals
 //!
-//! On a direct call with an unhalted mainnet server,
-//! both tools refuse the server context before parsing with a
-//! `network.mainnet_write_forbidden` business envelope.
-//! On a direct call with a non-mainnet, unhalted server and an unprotected
-//! profile, both tools refuse a `stellar:mainnet` `chain_id` with JSON-RPC
-//! error -32602, whose message starts with `network.mainnet_write_forbidden`.
-//! On the toolset route and on a halted or protected profile, an earlier
-//! refusal can answer first. The toolset proposal route on an unhalted mainnet server
-//! can answer `policy.deny.no_matching_rule` first.
-//! These mainnet refusals match every other smart-account
-//! write surface (`stellar-agent smart-account rules create`, `add-policy`,
-//! etc.). `stellar_rule_create` refuses at propose time, before any RPC
-//! call; `stellar_rule_create_commit` refuses AGAIN at commit time as
-//! defense in depth — it does not rely solely on the propose-time refusal,
-//! since a commit call's `chain_id` is caller-supplied and independent of
-//! whatever chain_id a (possibly different) propose call used.
+//! Proposal and commit refuse mainnet with `network.mainnet_write_forbidden`
+//! and protected testnet with `profile.protected_writes_unavailable`.
+//! The toolset dispatcher checks both actions before its policy gate.
+//! On standard testnet each direct call independently rejects a caller's
+//! `stellar:mainnet` chain ID as invalid parameters (JSON-RPC -32602).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,7 +53,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -86,6 +72,7 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::keyring::enrolled_keyring_signer_sync as enrolled_keyring_signer;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::credentials::{
     CredentialsManager, webauthn_signer_key_data,
@@ -110,10 +97,7 @@ use stellar_xdr::{Limits, ReadXdr as _, ScVal, WriteXdr as _};
 
 use crate::server::WalletServer;
 use crate::tools::common::{DispatchOutcome, approval_rejected_error, load_attestation_key};
-use crate::tools::rules::{context_rule_manager_config, signers_manager_config};
-
-/// Default submission-equivalent timeout (simulate + submit) in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+use crate::tools::rules::{context_rule_manager_config, sa_error_result, signers_manager_config};
 
 /// Default `auth_rule_ids` when the caller omits the field: the
 /// constructor-installed bootstrap rule (rule ID `0`) from `accounts
@@ -304,28 +288,11 @@ fn parse_rule_context_arg(s: &str) -> Result<RuleContext, String> {
 fn context_type_to_snapshot(context: &RuleContext) -> Result<RuleProposalContextType, String> {
     match context {
         RuleContext::Default => Ok(RuleProposalContextType::Default),
-        RuleContext::CallContract { contract } => {
-            // `RuleContext::CallContract` always wraps `ScAddress::Contract`
-            // (by construction: `parse_c_strkey_to_smart_account` /
-            // `parse_rule_context_arg`'s `call-contract:<C-strkey>` arm are
-            // the only producers). A non-Contract address is structurally
-            // unreachable but handled defensively rather than panicking.
-            let stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(bytes))) =
-                contract
-            else {
-                return Err(
-                    "call-contract target is not a Contract address (structurally unreachable)"
-                        .to_owned(),
-                );
-            };
-            let strkey = stellar_strkey::Contract(*bytes)
-                .to_string()
-                .as_str()
-                .to_owned();
-            Ok(RuleProposalContextType::CallContract { contract: strkey })
-        }
+        RuleContext::CallContract { contract } => Ok(RuleProposalContextType::CallContract {
+            contract: contract.to_string(),
+        }),
         RuleContext::CreateContract { wasm_hash } => Ok(RuleProposalContextType::CreateContract {
-            wasm_hash_hex: wasm_hash.iter().map(|b| format!("{b:02x}")).collect(),
+            wasm_hash_hex: stellar_agent_core::hex::encode(wasm_hash),
         }),
         // `RuleContext` is `#[non_exhaustive]` (defined in
         // stellar-agent-smart-account); a future variant fails closed here
@@ -445,12 +412,6 @@ fn check_auth_rule_ids(ids: &[u32]) -> Result<(), rmcp::ErrorData> {
 /// Only `Delegated` signers can ever be the proposing agent's own key: the
 /// agent signs via its keyring-held ed25519 secret, never via a WebAuthn
 /// ceremony or an arbitrary raw external key.
-#[allow(
-    clippy::result_large_err,
-    reason = "SaError::SignerSetDiverged carries full diagnostic state by design \
-              (see stellar-agent-smart-account's crate-level allow); an intermediate \
-              closure result briefly holds it before mapping to rmcp::ErrorData"
-)]
 fn resolve_signers(
     signers: &[RuleCreateSignerArg],
     server: &WalletServer,
@@ -610,7 +571,7 @@ fn resolve_policies(
                         None,
                     )
                 })?;
-                // Bounded decode (depth=500, len=10 MiB) — same convention as
+                // Bounded decode (depth=500, len=10 MiB), the same convention as
                 // the CLI `rules add-policy --kind raw --install-param` path.
                 let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(install_param_xdr_b64)
@@ -709,7 +670,7 @@ fn resolve_policies(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Manager construction — REAL per-operator profile (not the fixed
+// Manager construction: REAL per-operator profile (not the fixed
 // observability profile the read-only rules.rs tools use)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -722,7 +683,7 @@ fn resolve_policies(
 fn open_rule_create_audit_writer(
     server: &WalletServer,
 ) -> Result<Arc<Mutex<AuditWriter>>, SaError> {
-    // Fail-closed, KEYED acquisition — the same (path, hmac_key) pair every
+    // Fail-closed, KEYED acquisition: the same (path, hmac_key) pair every
     // value-moving tool registers via require_value_audit_writer. The
     // AuditWriterRegistry pins (path, key) per profile name for the process
     // lifetime, so registering anything else here would brick later opens
@@ -785,18 +746,13 @@ fn build_write_context_rule_manager(server: &WalletServer) -> Result<ContextRule
     ContextRuleManager::new(config)
 }
 
-fn sa_error_result(err: &SaError) -> CallToolResult {
-    crate::tools::common::business_error_result(err.wire_code(), err.to_string())
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
-// WalletServer — approval-spine helper
+// WalletServer: approval-spine helper
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl WalletServer {
     /// Persists a [`PendingApproval`] entry for a `stellar_rule_create`
     /// propose call.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn persist_rule_create_pending_approval(
         &self,
         smart_account: &str,
@@ -853,13 +809,13 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — persists a pending-approval entry.
-    /// - `destructiveHint = false` — does NOT install anything on-chain.
+    /// - `readOnlyHint = false`: persists a pending-approval entry.
+    /// - `destructiveHint = false`: does NOT install anything on-chain.
     ///
     /// # Errors
     ///
-    /// An unhalted mainnet server returns the canonical business refusal before parsing
-    /// or other effects. Invalid account, context, signer or policy input returns
+    /// Protected profiles refuse before parsing or other effects.
+    /// Invalid account, context, signer or policy input returns
     /// invalid parameters. Manager, pin and simulation refusals retain their
     /// business envelopes; pending-store failures return an internal error.
     #[mcp_tool_item(
@@ -871,7 +827,10 @@ impl WalletServer {
     #[tool(
         name = "stellar_rule_create",
         description = "Resolve and simulate an agent-proposed add_context_rule installation (propose step). \
-                       Testnet-only; refuses chain_id=stellar:mainnet. Signers accept delegated (G-strkey \
+                       Standard testnet only. Mainnet refuses with network.mainnet_write_forbidden \
+                       and protected testnet with profile.protected_writes_unavailable. \
+                       A standard testnet server rejects chain_id=stellar:mainnet as invalid parameters. \
+                       Signers accept delegated (G-strkey \
                        account or C-strkey contract address), external (raw verifier and pubkey hex), or \
                        webauthn (passkey credential name resolved to bytes). Policies accept raw (address and \
                        XDR) or spending_limit (typed). Install and simulation refuse an invalid \
@@ -897,10 +856,11 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarRuleCreateArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_write_forbidden_result());
+        if let Some(refusal) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
         }
-        // ── Mainnet write defence (structural, before any RPC call) ───────────
         if args.chain_id == "stellar:mainnet" {
             return Err(rmcp::ErrorData::invalid_params(
                 "network.mainnet_write_forbidden: stellar_rule_create is testnet-only; \
@@ -927,14 +887,13 @@ impl WalletServer {
             build_rule_definition(&args, context, self)?;
         check_auth_rule_ids(&args.auth_rule_ids)?;
 
-        // ── Dispatch gate ──────────────────────────────────────────────────────
         let args_value = json!({
             "chain_id": &args.chain_id,
             "smart_account": &args.smart_account,
             "name": &args.name,
         });
         // ── Audit pre-flight: prove the writer is acquirable BEFORE any ──────
-        // manager construction, signing, or submit — surfacing the same
+        // manager construction, signing, or submit, surfacing the same
         // audit.chain_key_unavailable wire code the other signing tools use.
         if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
@@ -947,6 +906,7 @@ impl WalletServer {
             ));
         }
 
+        // ── Dispatch gate ──────────────────────────────────────────────────────
         let dispatch_outcome = match self
             .dispatch_gate("stellar_rule_create", &args_value, &args.chain_id)
             .await
@@ -1051,7 +1011,7 @@ impl WalletServer {
             "chain_id": chain_id,
             "expires_at_unix_ms": entry.expires_at_unix_ms,
             "requires_operator_approval": requires_operator_approval,
-            "proposal_sha256_hex": proposal_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "proposal_sha256_hex": stellar_agent_core::hex::encode(proposal_sha256),
             "latest_ledger": simulate_output.latest_ledger,
             "mutable_override": simulate_output.pin_result.mutable_override,
             "unknown_override": simulate_output.pin_result.unknown_override,
@@ -1080,7 +1040,7 @@ impl WalletServer {
         let json_out = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json_out)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
     /// Verifies the operator's attestation and installs the proposed context
@@ -1089,7 +1049,7 @@ impl WalletServer {
     /// # Security invariants
     ///
     /// 1. The pending `RuleProposalSimulated` entry (looked up by
-    ///    `approval_nonce`) is the SOLE source of the rule definition —
+    ///    `approval_nonce`) is the SOLE source of the rule definition,
     ///    never caller-supplied args.
     /// 2. The shared workflow reconstructs the stored definition and recomputes
     ///    the existing digest under either policy outcome. A mismatch against
@@ -1107,8 +1067,8 @@ impl WalletServer {
     ///
     /// # Tool annotations
     ///
-    /// - `readOnlyHint = false` — signs and submits.
-    /// - `destructiveHint = true` — installs a rule on-chain.
+    /// - `readOnlyHint = false`: signs and submits.
+    /// - `destructiveHint = true`: installs a rule on-chain.
     #[mcp_tool_item(
         name = "stellar_rule_create_commit",
         destructive_hint = true,
@@ -1118,7 +1078,10 @@ impl WalletServer {
     #[tool(
         name = "stellar_rule_create_commit",
         description = "Verify the operator's attestation and install the proposed context rule (commit \
-                       step). Testnet-only; refuses chain_id=stellar:mainnet. Always requires operator \
+                       step). Standard testnet only. Mainnet refuses with network.mainnet_write_forbidden \
+                       and protected testnet with profile.protected_writes_unavailable. \
+                       A standard testnet server rejects chain_id=stellar:mainnet as invalid parameters. \
+                       Always requires operator \
                        attestation, regardless of the policy verdict. Requires approval_nonce from \
                        stellar_rule_create and approval_attestation. The commit runs the local \
                        pre-install checks decidable from the profile, rule definition, and stored \
@@ -1140,7 +1103,7 @@ impl WalletServer {
                        rule_lock. A deadline that elapses during the baseline read or the comparison uses \
                        that code at baseline_read or signer_set_compare. Pin refusals are \
                        sa.verifier_hash_drift, sa.policy_hash_drift, sa.pinned_policy_absent, \
-                       sa.pinned_verifier_absent, sa.wasm_pin_incomplete, and sa.pin_check_unavailable. \
+                       sa.policy_pin_missing, sa.pinned_verifier_absent, sa.wasm_pin_incomplete, and sa.pin_check_unavailable. \
                        A version 1 authorizing \
                        rule compares through its projection. Its own refusals are \
                        sa.threshold_policy_not_installed, sa.threshold_policy_identification_failed, and \
@@ -1149,7 +1112,10 @@ impl WalletServer {
                        recorded as the rule's signer-set baseline. The name, context, expiry, and other \
                        policy attachments are not compared. Otherwise the rule stays on chain without a \
                        baseline, and the tool returns sa.install_state_mismatch or \
-                       sa.baseline_write_failed with the transaction hash. Returns {rule_id, tx_hash}. \
+                       sa.baseline_write_failed with the transaction hash. \
+                       sa.pin_record_write_failed means the rule is installed and the audit log did \
+                       not confirm a row of its pin record: do not install it again, and have the operator run \
+                       smart-account rules verify-pins. Returns {rule_id, tx_hash}. \
                        destructive_hint=true; read_only_hint=false.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1163,21 +1129,24 @@ impl WalletServer {
     /// Commits only an authenticated stored proposal, under either policy outcome.
     /// The shared workflow checks identity and orders preflight, spending and install.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn stellar_rule_create_commit_impl(
+    async fn stellar_rule_create_commit_impl(
         &self,
         args: StellarRuleCreateCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // Keep the large commit state machine out of enclosing routing futures.
         Box::pin(async move {
-            use crate::tools::common::approval_required_indistinguishable;
+            let required = || {
+                crate::tools::common::approval_required_indistinguishable(
+                    &self.profile_name_for_approval(),
+                    crate::tools::common::SENDS_NONCE_AND_ATTESTATION,
+                )
+            };
 
-            // Structural mainnet refusal, keyed on the server's profile context:
-            // before the argument check below, the policy gate, any key access,
-            // and any RPC request, on the tool route and the toolset route alike.
-            if self.context.chain_id.is_mainnet() {
-                return Ok(crate::tools::common::mainnet_write_forbidden_result());
+            if let Some(refusal) =
+                self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+            {
+                return Ok(refusal);
             }
-
             // ── Mainnet write defence (defense in depth) ──────────────────────────
             // Does NOT rely solely on stellar_rule_create's propose-time refusal:
             // this commit call's chain_id is caller-supplied and independent of
@@ -1190,14 +1159,13 @@ impl WalletServer {
                 ));
             }
 
-            // ── Dispatch gate ──────────────────────────────────────────────────────
             let args_value = json!({
                 "chain_id": &args.chain_id,
                 "approval_nonce": &args.approval_nonce,
             });
 
             // ── Audit pre-flight: prove the writer is acquirable BEFORE any ──────
-            // manager construction, signing, or submit — surfacing the same
+            // manager construction, signing, or submit, surfacing the same
             // audit.chain_key_unavailable wire code the other signing tools use.
             if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
                 &self.profile,
@@ -1210,6 +1178,7 @@ impl WalletServer {
                 ));
             }
 
+            // ── Dispatch gate ──────────────────────────────────────────────────────
             if let Err(e) = self
                 .dispatch_gate("stellar_rule_create_commit", &args_value, &args.chain_id)
                 .await
@@ -1232,9 +1201,7 @@ impl WalletServer {
                         tool = "stellar_rule_create_commit",
                         "approval dir resolution failed"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
             let store_path =
@@ -1247,18 +1214,14 @@ impl WalletServer {
                             tool = "stellar_rule_create_commit",
                             "approval store open failed"
                         );
-                        return Ok(approval_required_indistinguishable(
-                            &self.profile_name_for_approval(),
-                        ));
+                        return Ok(required());
                     }
                 };
 
             let entry = match store.get(&args.approval_nonce).cloned() {
                 Some(e) => e,
                 None => {
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
@@ -1269,9 +1232,7 @@ impl WalletServer {
                     tool = "stellar_rule_create_commit",
                     "approval entry expired"
                 );
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
+                return Ok(required());
             }
 
             // Preparation uses an owned snapshot. The final gate rereads the entry
@@ -1288,7 +1249,7 @@ impl WalletServer {
                 entry_summary,
             ) = match &entry.kind {
                 stellar_agent_core::approval::ApprovalKind::Rejected { .. } => {
-                    return Ok(approval_rejected_error());
+                    return Ok(approval_rejected_error(None));
                 }
                 // A consumed rule proposal carries its spent state so the caller
                 // knows the install may have reached the network. Other consumed
@@ -1315,9 +1276,7 @@ impl WalletServer {
                     summary_line.clone(),
                 ),
                 _ => {
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
@@ -1345,16 +1304,14 @@ impl WalletServer {
             let recomputed_digest = *checked.digest();
 
             // Every commit requires the dedicated proposal attestation.
-            let (nonce_str, attestation_b64) = match args.approval_attestation.as_deref() {
-                Some(a) => (args.approval_nonce.as_str(), a),
+            let attestation_b64 = match args.approval_attestation.as_deref() {
+                Some(a) => a,
                 None => {
                     tracing::debug!(
                         tool = "stellar_rule_create_commit",
                         "approval_attestation absent"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
             let attestation_bytes: [u8; 32] = match base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1368,15 +1325,13 @@ impl WalletServer {
                         tool = "stellar_rule_create_commit",
                         "attestation base64 decode failed"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
             let attestation_key = match load_attestation_key(&self.profile) {
                 Ok(k) => k,
-                Err(result) => return Ok(result),
+                Err(_) => return Ok(required()),
             };
             if entry
                 .verify_rule_proposal_gate(
@@ -1393,9 +1348,7 @@ impl WalletServer {
             {
                 // The owned snapshot's kind was checked above. Any remaining
                 // verification failure has the indistinguishable refusal code.
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
+                return Ok(required());
             }
 
             // ── Drain the audit outbox before the signing key loads ──────────────
@@ -1403,7 +1356,8 @@ impl WalletServer {
             // Acquiring the keyed writer
             // drains the outbox at open or on the cache hit, so a consent row
             // `stellar-agent approve` queued for this proposal is in the log before
-            // the key is touched. Fail closed: no drain, no signing.
+            // the key is touched, unless the drain defers the batch. Fail closed:
+            // a refused drain stops the signing.
             if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
                 &self.profile,
                 &self.profile_name_for_approval(),
@@ -1433,15 +1387,7 @@ impl WalletServer {
                 self.established_owner().as_ref(),
             ) {
                 Ok(h) => h,
-                Err(err) => {
-                    let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                    let json = envelope
-                        .to_json_pretty()
-                        .unwrap_or_else(|_| String::from("{}"));
-                    let mut result = CallToolResult::success(vec![Content::text(json)]);
-                    result.is_error = Some(true);
-                    return Ok(result);
-                }
+                Err(err) => return Ok(crate::tools::common::ledger_err_result(&err)),
             };
 
             let manager = match build_write_context_rule_manager(self) {
@@ -1481,20 +1427,14 @@ impl WalletServer {
                     ) {
                         Ok(store) => store,
                         Err(_) => {
-                            return Err(RuleCommitError::Business(
-                                approval_required_indistinguishable(
-                                    &self.profile_name_for_approval(),
-                                ),
-                            ));
+                            return Err(RuleCommitError::Business(required()));
                         }
                     };
                     // The current entry and protected floor must still admit this exact
                     // attested digest. Keep both locks through marker publication and consume.
-                    let current = store.get(nonce_str).ok_or_else(|| {
-                        RuleCommitError::Business(approval_required_indistinguishable(
-                            &self.profile_name_for_approval(),
-                        ))
-                    })?;
+                    let current = store
+                        .get(&args.approval_nonce)
+                        .ok_or_else(|| RuleCommitError::Business(required()))?;
                     let expiry = current.expires_at_unix_ms;
                     let now_ms = now_unix_ms().map_err(|e| {
                         RuleCommitError::Rpc(rmcp::ErrorData::internal_error(
@@ -1503,12 +1443,10 @@ impl WalletServer {
                         ))
                     })?;
                     if spent.check_expiry(expiry).is_err() {
-                        return Err(RuleCommitError::Business(
-                            approval_required_indistinguishable(&self.profile_name_for_approval()),
-                        ));
+                        return Err(RuleCommitError::Business(required()));
                     }
                     if let Err(error) = store.verify_rule_proposal_gate(
-                        nonce_str,
+                        &args.approval_nonce,
                         &recomputed_digest,
                         &attestation_key,
                         &stellar_agent_core::approval::AttestationBinding::new(
@@ -1519,10 +1457,8 @@ impl WalletServer {
                         now_ms,
                     ) {
                         return Err(RuleCommitError::Business(match error {
-                            RuleProposalGateError::Rejected => approval_rejected_error(),
-                            _ => approval_required_indistinguishable(
-                                &self.profile_name_for_approval(),
-                            ),
+                            RuleProposalGateError::Rejected => approval_rejected_error(None),
+                            _ => required(),
                         }));
                     }
 
@@ -1556,7 +1492,7 @@ impl WalletServer {
                     let json_out = envelope
                         .to_json_pretty()
                         .unwrap_or_else(|_| String::from("{}"));
-                    Ok(CallToolResult::success(vec![Content::text(json_out)]))
+                    Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
                 }
                 Err(error) => creation_error_result(error, &self.profile_name_for_approval()),
                 _ => Err(unexpected_creation_stage()),
@@ -1640,9 +1576,12 @@ fn creation_error_result(
         RuleCreationError::Manager(error) => Ok(sa_error_result(&error)),
         RuleCreationError::Storage(RuleCommitError::Business(result)) => Ok(result),
         RuleCreationError::Storage(RuleCommitError::Rpc(error)) => Err(error),
-        RuleCreationError::NotConsumed => Ok(
-            crate::tools::common::approval_required_indistinguishable(profile),
-        ),
+        RuleCreationError::NotConsumed => {
+            Ok(crate::tools::common::approval_required_indistinguishable(
+                profile,
+                crate::tools::common::SENDS_NONCE_AND_ATTESTATION,
+            ))
+        }
     }
 }
 
@@ -1682,35 +1621,29 @@ fn insert_executable_refs(
 impl WalletServer {
     /// Invoke `stellar_rule_create` (propose step) by value, bypassing the
     /// rmcp transport layer. Used by the toolset-invocation routing path
-    /// (`tools/toolsets.rs`) — granted by `Capability::ProposeTransaction`
+    /// (`tools/toolsets.rs`), granted by `Capability::ProposeTransaction`
     /// (ungated), mirroring `stellar_pay` / `stellar_claim`.
     ///
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_rule_create`].
-    pub(crate) async fn invoke_stellar_rule_create(
+    pub(super) async fn invoke_stellar_rule_create(
         &self,
         args: StellarRuleCreateArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         self.stellar_rule_create(Parameters(args)).await
     }
 
-    /// Routes to `stellar_rule_create_commit` with the per-action
-    /// `RuleProposalSimulated` approval required unconditionally.
-    ///
-    /// Unlike the pay/claim toolset-gated wrappers, no "synthesise a fresh
-    /// pending approval if the agent doesn't already have one" branch is
-    /// needed here: `stellar_rule_create` ALWAYS persists a
-    /// `RuleProposalSimulated` entry regardless of the propose-time policy
-    /// outcome (`approval_nonce` is a REQUIRED field with no `envelope_xdr`
-    /// fallback; see [`StellarRuleCreateCommitArgs`] docs). The supplied nonce
-    /// must identify a live stored proposal; missing and consumed entries
-    /// retain their normal refusals.
+    /// Invoke `stellar_rule_create_commit` by value, bypassing the rmcp
+    /// transport layer. Used by the toolset-invocation routing path
+    /// (`tools/toolsets.rs`). `stellar_rule_create_commit` verifies the
+    /// per-proposal `RuleProposalSimulated` attestation for the supplied
+    /// `approval_nonce`.
     ///
     /// # Errors
     ///
     /// Same as [`WalletServer::stellar_rule_create_commit`].
-    pub(crate) async fn invoke_stellar_rule_create_commit_toolset_gated(
+    pub(super) async fn invoke_stellar_rule_create_commit_toolset_gated(
         &self,
         args: StellarRuleCreateCommitArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -1745,10 +1678,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests: arg schema round-trips + grammar parsing
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn consume_refusal(error: &stellar_agent_core::approval::ApprovalError) -> CallToolResult {
     let error = stellar_agent_core::approval::attest::record_error(error);
     crate::tools::common::business_error_result(error.code(), error.to_string())
@@ -1765,6 +1694,10 @@ thread_local! {
     // Pauses a consuming thread before either store lock is released.
     static AFTER_RULE_CONSUME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests: arg schema round-trips + grammar parsing
+// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1797,6 +1730,43 @@ mod tests {
             crate::tools::common::assert_business_envelope(&result).0,
             "network.mainnet_write_forbidden"
         );
+    }
+
+    /// A confirmed install whose created row was not written reaches the
+    /// caller as `sa.pin_record_write_failed` with the transaction hash and
+    /// the repair. The signed request appears in the message and the details
+    /// when the error carries one.
+    #[test]
+    fn rule_creation_pin_record_wire_error() {
+        let hash = "a".repeat(64);
+        let failed = || SaError::PinRecordWriteFailed {
+            rule_id: 5,
+            smart_account_redacted:
+                stellar_agent_core::observability::RedactedStrkey::from_already_redacted(
+                    "CAAAA...ZZZZZ",
+                ),
+            tx_hash: Some(hash.clone()),
+            reason: "audit-log write failed: disk full".to_owned(),
+            request_id: "req-pin".to_owned(),
+        };
+        for (error, signed) in [
+            (failed(), false),
+            (failed().after_signed_request(Some(456)), true),
+        ] {
+            let result = creation_error_result(RuleCreationError::Manager(error), "test").unwrap();
+            let (code, message, text) = crate::tools::common::assert_business_envelope(&result);
+            assert_eq!(code, "sa.pin_record_write_failed");
+            assert!(message.contains(&hash), "{message}");
+            assert!(message.contains("do not repeat it"), "{message}");
+            assert!(
+                message.contains(stellar_agent_smart_account::error::PIN_RECORD_REPAIR),
+                "{message}"
+            );
+            assert_eq!(message.contains("(ledger 456)"), signed);
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let ledger = &reply["error"]["details"]["signature_expiration_ledger"];
+            assert_eq!(ledger.as_u64(), signed.then_some(456));
+        }
     }
 
     #[test]
@@ -1879,7 +1849,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn intent_total_recorder_codes_reach_mcp_adapter() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1899,8 +1869,15 @@ mod tests {
                     &error,
                 )
             {
-                let result = sa_error_result(&mapped);
-                let (actual, _, _) = crate::tools::common::assert_business_envelope(&result);
+                let result = sa_error_result(&mapped.after_signed_request(Some(456)));
+                let (actual, message, text) =
+                    crate::tools::common::assert_business_envelope(&result);
+                assert!(message.contains("(ledger 456)"));
+                let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    reply["error"]["details"]["signature_expiration_ledger"],
+                    456
+                );
                 assert_eq!(actual, code, "{case}");
             }
         }
@@ -3339,7 +3316,11 @@ mod tests {
             .call_stellar_rule_create_commit(commit_args("stellar:testnet", nonce))
             .await;
         let result = result.expect("rejected tombstone must be surfaced as Ok(is_error) envelope");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(
+            message,
+            "The owner rejected this request. Do not ask again unless the owner wants it."
+        );
         assert_eq!(
             code, "policy.approval_rejected",
             "a live Rejected tombstone must be distinguishable"
@@ -3364,8 +3345,7 @@ mod tests {
         let (server, _dir) = test_server();
 
         let nonce = insert_rule_proposal_entry(&server, "stellar:testnet", None, DEFAULT_TTL_MS);
-        // Calls the PUBLIC handler (`stellar_rule_create_commit`), not
-        // `_impl` directly — this is the exact path a real MCP client uses.
+        // Calls the MCP handler `call_stellar_rule_create_commit`, the path a real MCP client uses.
         let result = server
             .call_stellar_rule_create_commit(commit_args("stellar:testnet", nonce))
             .await;
@@ -3427,31 +3407,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn rule_proposal_mainnet_context_precedes_parsing() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let (mut server, _dir) = test_server();
-        server.context.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-        let mut args = rule_create_test_args(vec![]);
-        args.smart_account = "invalid".into();
-        let result = server
-            .call_stellar_rule_create(args)
-            .await
-            .expect("mainnet context precedes malformed input");
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            "network.mainnet_write_forbidden"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
     async fn rule_proposal_mainnet_context_refuses_before_effects() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use stellar_agent_core::approval::mainnet_fixtures::{
-            ENDPOINT_HOST, MainnetConsentFixture, ORACLE_HOST,
+        use stellar_agent_core::approval::protected_fixtures::{
+            ENDPOINT_HOST, ORACLE_HOST, ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::{
             name::ProfileNameSource, schema::signer_identity_entry_ref,
@@ -3460,7 +3420,7 @@ mod tests {
 
         let signer_reads = Arc::new(AtomicUsize::new(0));
         let audit_reads = Arc::new(AtomicUsize::new(0));
-        let fixture = MainnetConsentFixture::with_profile("rule-proposals", |profile| {
+        let fixture = ProtectedConsentFixture::with_profile("rule-proposals", |profile| {
             let hooks = [
                 (&profile.mcp_signer_default, &signer_reads),
                 (&profile.audit_log_hash_chain_key_id, &audit_reads),
@@ -3550,11 +3510,8 @@ mod tests {
                     }),
                 })
                 .await
-                .expect("toolset policy denial must return a business envelope");
-            assert_eq!(
-                crate::tools::common::assert_business_envelope(&result).0,
-                "policy.deny.no_matching_rule"
-            );
+                .expect("toolset refusal must return a business envelope");
+            crate::tools::common::assert_mainnet_write_forbidden(&result);
             assert!(!approvals.exists());
             assert_eq!(spent.load().unwrap(), None);
             assert_eq!(signer_reads.load(Ordering::SeqCst), 0);
@@ -3686,8 +3643,12 @@ mod tests {
         args.approval_attestation = Some("not valid base64!!".to_owned());
         let result = server.stellar_rule_create_commit_impl(args).await;
         let result = result.expect("malformed attestation base64 must be Err");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "policy.approval_required");
+        assert!(
+            message.ends_with("then repeat the call with approval_nonce and approval_attestation"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -3772,9 +3733,11 @@ mod tests {
             .stellar_rule_create_commit_impl(args)
             .await
             .expect("an unavailable attestation key returns a business envelope");
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            "policy.approval_required"
+        let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "policy.approval_required");
+        assert!(
+            message.ends_with("then repeat the call with approval_nonce and approval_attestation"),
+            "{message}"
         );
         assert_eq!(
             stored_kind(&path, &nonce).kind_name(),
@@ -4563,6 +4526,7 @@ mod tests {
         .unwrap();
         let now = now_unix_ms().unwrap();
         let grant = stellar_agent_core::approval::build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "rule-race".into(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             "1.0.0".into(),
@@ -4591,7 +4555,7 @@ mod tests {
             server.set_toolset_pin_key_for_test(pin_key());
             server.set_grant_store_path_for_test(grants.clone());
         }
-        let resolved = stellar_agent_toolsets_runtime::resolve_toolset_sign_payment_gated(
+        let resolved = stellar_agent_toolsets_runtime::resolve_toolset_gated(
             &stellar_agent_toolsets_runtime::GatedInvokeParams {
                 toolset_name: "rule-race",
                 action: "stellar_rule_create_commit",
@@ -5976,11 +5940,9 @@ mod tests {
     #[serial_test::serial]
     async fn rule_commit_and_sep43_share_one_lock_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
         struct ConcurrentRecord {
             inner: InMemoryRuleApprovalSpentStore,
             pending: std::path::PathBuf,
-            entered: std::sync::mpsc::Sender<()>,
             loads: AtomicUsize,
             stores: AtomicUsize,
         }
@@ -5990,10 +5952,7 @@ mod tests {
                     PendingApprovalStore::open(self.pending.clone()).is_ok(),
                     "the spent lock is acquired before the pending lock"
                 );
-                if self.loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.entered.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(30));
-                }
+                self.loads.fetch_add(1, Ordering::SeqCst);
                 self.inner.load()
             }
             fn store(&self, value: &str) -> Result<(), SpentSetError> {
@@ -6025,23 +5984,30 @@ mod tests {
             .unwrap()
             .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
             .unwrap();
-        let (entered, ready) = std::sync::mpsc::channel();
         let record = Arc::new(ConcurrentRecord {
             inner: InMemoryRuleApprovalSpentStore::default(),
             pending: path,
-            entered,
             loads: AtomicUsize::new(0),
             stores: AtomicUsize::new(0),
         });
         server.rule_approval_spent_store_override = Some(record.clone());
-        let (finished, results) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let finished_rule = finished.clone();
+            // Owned here, so a panic in either call drops its end and wakes the other.
+            let (prepared, ready) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
             let server_ref = &server;
-            scope.spawn(move || {
+            let rule = scope.spawn(move || {
                 CONSUME_REFUSAL.with(|fault| {
                     *fault.borrow_mut() =
                         Some(stellar_agent_core::approval::ApprovalError::NotFound);
+                });
+                // Between its two locked spans the rule commit waits for the
+                // whole SEP-43 call, so neither call meets a lock the other holds.
+                BEFORE_RULE_RELOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        prepared.send(()).unwrap();
+                        released.recv().expect("the SEP-43 call finishes");
+                    }));
                 });
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -6049,34 +6015,15 @@ mod tests {
                     .unwrap()
                     .block_on(server_ref.call_stellar_rule_create_commit(args))
                     .unwrap();
-                finished_rule
-                    .send((
-                        "rule",
-                        Some(crate::tools::common::assert_business_envelope(&result).0),
-                    ))
-                    .unwrap();
+                crate::tools::common::assert_business_envelope(&result).0
             });
-            ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            scope.spawn(|| {
-                let result = server.sep43_spend_approval(&nonce, &xdr);
-                finished
-                    .send((
-                        "sep43",
-                        result.err().map(|result| {
-                            crate::tools::common::assert_business_envelope(&result).0
-                        }),
-                    ))
-                    .unwrap();
-            });
-            let mut outcomes = std::collections::BTreeMap::new();
-            for _ in 0..2 {
-                let (name, result) = results
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("both calls finish within the bound");
-                outcomes.insert(name, result);
-            }
-            assert_eq!(outcomes["rule"].as_deref(), Some("approval.not_found"));
-            assert_eq!(outcomes["sep43"], None, "SEP-43 releases its signature");
+            ready.recv().expect("the rule commit prepares");
+            let sep43 = server
+                .sep43_spend_approval(&nonce, &xdr)
+                .map_err(|result| crate::tools::common::assert_business_envelope(&result).0);
+            release.send(()).unwrap();
+            assert_eq!(rule.join().unwrap(), "approval.not_found");
+            assert_eq!(sep43, Ok(()), "SEP-43 releases its signature");
         });
         assert_eq!(
             record.loads.load(Ordering::SeqCst),
@@ -6202,9 +6149,8 @@ mod tests {
             &mut store,
             &entry,
             &RULE_ATTESTATION_KEY,
-            &stellar_agent_core::approval::AttestationBinding::new(
+            &stellar_agent_core::approval::fixtures::standard_binding(
                 &server.profile_name_for_approval(),
-                "stellar:testnet",
             ),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
@@ -8191,9 +8137,6 @@ mod tests {
                 Some("network.mainnet_write_forbidden")
             );
 
-            // Toolset route on mainnet without a signed policy refuses at the
-            // dispatcher's outer policy gate before reaching rule-create
-            // context/passkey validation.
             let ts_res = server
                 .call_stellar_toolset_invoke(toolset_rule_create_invoke_args(
                     "rule-proposer",
@@ -8204,7 +8147,7 @@ mod tests {
             assert_eq!(ts_res.is_error, Some(true));
             assert_eq!(
                 tool_result_error_code(&ts_res).as_deref(),
-                Some("policy.engine_required")
+                Some("network.mainnet_write_forbidden")
             );
         }
 

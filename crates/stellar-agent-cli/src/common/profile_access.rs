@@ -1,57 +1,34 @@
 //! The CLI's profile-access choke point.
 //!
-//! Every production profile load in this crate runs through this module, so
-//! the two rules that decide whether a profile may govern a command have
-//! exactly one implementation each: when a missing file may be replaced by the
-//! synthesised zero-config profile, and whether the loaded file is the profile
-//! the operator actually named.
+//! A command that acts under a profile gets it from this module. Two rules are
+//! applied here, once for all commands: when a missing file may be replaced by
+//! the built-in testnet profile, and whether the loaded file is the profile
+//! that the operator named.
 //!
-//! `crates/stellar-agent-cli/tests/cli/profile_reconciliation_discipline.rs`
-//! enforces the routing as a source scan: outside this module, only
-//! `commands/profile/show.rs` may call the loader directly.
+//! The source scan `profile_reconciliation_discipline` in the CLI tests
+//! enforces this. Outside this module, only `commands/profile/show.rs` calls
+//! the loader directly.
 //!
 //! # A profile that names another profile is refused
 //!
-//! [`load_profile_reconciled`] loads and then reconciles: a file whose
-//! `policy_owner_key_id.service` names a different profile is refused rather
-//! than used. Without that check, `--profile alice` on a copy of `default.toml`
-//! reads `default`'s signed policy and enrols into `default`'s owner-key
-//! coordinate while every message names `alice`.
+//! The field `policy_owner_key_id.service` names the profile that a file
+//! belongs to. If `--profile alice` finds a copy of `default.toml`, the command
+//! would otherwise read the signed policy of `default` and enroll keys for it,
+//! while every message names `alice`.
 //!
-//! The refusal is rendered under [`CLI_STATE_LAYOUT`], because this binary
-//! splits per-profile state across the two names: the signed policy file and
-//! the owner-key keyring entry follow the DERIVED name, while the
-//! pending-approval store, the audit log, and the policy-window state key on
-//! the REQUESTED one. `stellar-agent-mcp` keys all of it on the derived name
-//! and renders the same refusal under its own layout.
+//! # A missing file is replaced only when no name was given
 //!
-//! # Synthesis is keyed on PROVENANCE, never on the name
+//! The built-in profile serves a first run without any setup. It is used only
+//! when neither `--profile` nor `STELLAR_AGENT_PROFILE` names a profile. The
+//! source of the name decides, not the name: `--profile default` without a
+//! `default.toml` is refused. A mistyped name thus never runs under a profile
+//! without a policy. The MCP server applies the same rule at startup.
 //!
-//! [`load_profile_or_synthesize_testnet`] synthesises only when the operator
-//! named no profile at all — [`stellar_agent_core::profile::name::ProfileNameSource::Default`], the case the
-//! zero-config quickstart exists for. A name that came from `--profile` or
-//! `STELLAR_AGENT_PROFILE` is honoured as given: if its file does not exist the
-//! loader's `NotFound` is returned as an error and the command refuses.
+//! # Injected loaders
 //!
-//! Comparing the resolved name against `"default"` is NOT equivalent and must
-//! not be substituted: `--profile default` on a host with no `default.toml` is
-//! a named profile, and a string comparison would silently replace it with the
-//! permissive testnet fallback. This is the predicate
-//! `stellar-agent-mcp`'s `load_selected_profile` already applies at startup.
-//!
-//! # The dependency-injection seam
-//!
-//! `pay`, `claim`, and `accounts create` inject their loader through a
-//! `run_with_dependencies` seam so their tests can supply an in-memory profile
-//! without touching the profile directory. The injected closure LOADS ONLY:
-//! the provenance decision lives in [`load_profile_or_synthesize_testnet_with`],
-//! which is production code on both the injected and the real path.
-//!
-//! That placement is the whole point. Several injected closures ignore the
-//! name they are handed, so a decision made inside the closure would be
-//! bypassed by every test that supplies one — the refusal would look pinned
-//! while never running. Placing it in the caller of the closure means every
-//! load, injected or real, passes through it.
+//! Some commands take their loader as a parameter, so that tests can supply a
+//! profile. Such a loader only loads. Every rule above runs on its result, in
+//! production code that the tests cannot replace.
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ValidationError, WalletError};
@@ -64,107 +41,61 @@ use stellar_agent_core::profile::name::{
 };
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
-/// Checks the current disk halt and protection state, then the loaded profile's
-/// write latch. A changed or missing file cannot weaken loaded protection.
-pub(crate) fn ensure_cli_write_admitted(profile: &Profile, name: &str) -> Result<(), WalletError> {
-    stellar_agent_core::profile::halt::ensure_not_halted(name)?;
-    stellar_agent_core::profile::protections::runtime_write_latch(
+/// Refuses a write that the profile does not admit.
+///
+/// The halt marker is checked first, so that a halted profile reports the halt
+/// and not another reason.
+pub(crate) fn ensure_cli_write_supported(profile: &Profile, name: &str) -> Result<(), WalletError> {
+    stellar_agent_core::profile::halt::ensure_write_admitted(profile, name)?;
+    stellar_agent_core::profile::protections::refuse_unsupported_write(
         name,
         profile.protection_requirements(),
     )
 }
 
-/// The wire code a name mismatch carries, on every surface and both rendering
-/// paths.
-///
-/// Owned by [`ValidationError::ProfileNameMismatch`]; named here so the
-/// `err_raw` verbs can report it without constructing a throwaway error value
-/// just to read its code. `the_mismatch_code_matches_the_typed_variant` pins
-/// the two together.
-pub(crate) const PROFILE_NAME_MISMATCH_CODE: &str = "profile.name_mismatch";
+/// The wire code of a name mismatch, for commands that render a raw code. A
+/// test keeps it equal to the code of [`ValidationError::ProfileNameMismatch`].
+const PROFILE_NAME_MISMATCH_CODE: &str = "profile.name_mismatch";
 
-/// The state layout a [`ProfileNameMismatch`] refusal is rendered under on this
-/// surface.
+/// How a name mismatch would split the state of this program.
 ///
-/// The signed policy file (`commands::policy_engine::build_v1_policy_engine`)
-/// and the owner-key keyring entry (`profile enroll-owner-key`) resolve through
-/// the name derived from `policy_owner_key_id.service`; the pending-approval
-/// store and the policy-window state FILE key on the requested name. A mismatch
-/// therefore splits this binary's state across two profiles instead of moving
-/// all of it to one, and the refusal says so.
-///
-/// The audit log is deliberately not claimed either way: `audit_log_path` is a
-/// serialized profile field, so a copied file carries the SOURCE profile's path
-/// and the rows follow the file rather than the requested name.
-pub(crate) const CLI_STATE_LAYOUT: ProfileStateLayout =
-    ProfileStateLayout::PolicyDerivedStateRequested;
+/// The message of the refusal depends on it. The CLI finds the policy file and
+/// the owner key by the name in the file. It finds approvals and window state
+/// by the requested name. The variant explains why the audit log is in neither
+/// group.
+const CLI_STATE_LAYOUT: ProfileStateLayout = ProfileStateLayout::PolicyDerivedStateRequested;
 
-/// Why a profile could not be made available to a command.
-///
-/// Load failures retain their typed cause. Name mismatches retain which rule
-/// the stored owner-key coordinate breaks, so each command can render the
-/// required recovery without repeating a profile name.
+/// Why a profile is not available to a command.
 #[derive(Debug)]
 pub(crate) enum ProfileAccessError {
-    /// The loader refused: the file is absent, malformed, carries an
-    /// unsupported schema version, or the name is not a usable path component.
-    ///
-    /// Carries the loader's own error so call sites keep the per-variant
-    /// envelopes they already emit.
+    /// The loader refused, or a protected profile was not selected with `--profile`.
     Load(profile_loader::ProfileLoadError),
-    /// The file loaded, but its `policy_owner_key_id.service` names a different
-    /// profile than the one selected.
+    /// The file belongs to a profile other than the requested one.
     NameMismatch(ProfileNameMismatch),
-    /// A mainnet profile's keyring references conflict with their host-local
-    /// scope.
+    /// A protected profile names a keyring entry outside its own scope.
     KeyScopeConflict(KeyScopeConflict),
 }
 
 impl ProfileAccessError {
-    /// The wire code for this failure on the surfaces that render a raw code.
+    /// The wire code, for commands that render a raw code.
     ///
-    /// Refused overlays, implicit protected-profile selections, a mainnet
-    /// profile without `rpc_url`, an invalid provider attestation, an
-    /// endpoint URL that breaks the endpoint rule, and a `protections` setting
-    /// or `version` that does not fit the chain keep their typed codes.
-    /// These codes come from [`ProfileLoadError::to_validation_error`], so the
-    /// raw and typed routes agree.
-    /// Other load failures keep `profile.load_failed`.
-    /// A name mismatch reports `profile.name_mismatch`.
-    /// A key-scope conflict reports `profile.key_scope_conflict`.
-    ///
-    /// [`ProfileLoadError::to_validation_error`]: profile_loader::ProfileLoadError::to_validation_error
+    /// A failure for which [`Self::requires_refusal`] is true keeps its own
+    /// code. This is the code of [`Self::to_wallet_error`], so both ways to
+    /// render the failure agree. Every other load failure is
+    /// `profile.load_failed`.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Load(
-                profile_loader::ProfileLoadError::NonOverlayableField { .. }
-                | profile_loader::ProfileLoadError::OverlayMayOnlyTighten { .. },
-            ) => "profile.non_overlayable_field",
-            Self::Load(profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
-                ..
-            }) => "profile.mainnet_requires_explicit_profile",
-            Self::Load(profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }) => {
-                "validation.mainnet_rpc_url_required"
-            }
-            Self::Load(
-                profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
-                | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
-                | profile_loader::ProfileLoadError::ProtectionsVersionMismatch { .. },
-            ) => "validation.config_invalid",
-            Self::Load(profile_loader::ProfileLoadError::InvalidProviderAttestation { .. }) => {
-                "validation.provider_attestation_invalid"
-            }
+            Self::Load(e) if self.requires_refusal() => e.to_validation_error().code(),
             Self::Load(_) => "profile.load_failed",
             Self::NameMismatch(_) => PROFILE_NAME_MISMATCH_CODE,
             Self::KeyScopeConflict(conflict) => ValidationError::from(conflict.clone()).code(),
         }
     }
 
-    /// This failure as the typed error the CLI's `Envelope::err` path renders.
+    /// The typed error, for commands that render an [`Envelope`] from it.
     ///
-    /// The mapping is the one [`profile_access_envelope`] documents; call sites
-    /// that already return a [`WalletError`] use this form so the mismatch
-    /// keeps its own wire code through their existing rendering.
+    /// A missing file and a malformed file have different codes, because the
+    /// operator repairs them differently.
     pub(crate) fn to_wallet_error(&self) -> WalletError {
         match self {
             Self::Load(load_err) => WalletError::Validation(load_err.to_validation_error()),
@@ -177,12 +108,8 @@ impl ProfileAccessError {
         }
     }
 
-    /// The operator-facing message, with any absolute path redacted.
-    ///
-    /// Callers render this string into an envelope on stdout. Neither a
-    /// loader refusal nor a name mismatch repeats the requested name or a
-    /// value from the profile file; the redaction covers any absolute path a
-    /// loader message still holds.
+    /// The message for the operator, with absolute paths redacted, because it
+    /// goes to stdout.
     pub(crate) fn message(&self) -> String {
         let rendered = match self {
             Self::Load(e) => format!("the requested profile failed to load: {e}"),
@@ -192,23 +119,22 @@ impl ProfileAccessError {
         redact_path_in_message(&rendered)
     }
 
-    /// Whether an optional profile read must preserve this refusal.
+    /// Whether a command that can continue without a profile must still stop.
     ///
-    /// These refusals reach the caller of an optional read, so a profile whose
-    /// selection, overlay, or endpoint configuration is wrong never reads as
-    /// absent or neutral. They include a mainnet profile without `rpc_url`,
-    /// an endpoint URL that breaks the endpoint rule, an invalid provider
-    /// attestation, and a `protections` setting or `version` that does not fit
-    /// the chain.
+    /// These failures mean that the profile exists but must not be used, that its
+    /// deletion is unfinished, or that the wrong profile is selected. A command
+    /// that treated them as a missing profile would run without the protections
+    /// that the operator configured.
     pub(crate) fn requires_refusal(&self) -> bool {
         matches!(
             self,
             Self::NameMismatch(_)
                 | Self::KeyScopeConflict(_)
                 | Self::Load(
-                    profile_loader::ProfileLoadError::NonOverlayableField { .. }
+                    profile_loader::ProfileLoadError::DeletionPending { .. }
+                        | profile_loader::ProfileLoadError::NonOverlayableField { .. }
                         | profile_loader::ProfileLoadError::OverlayMayOnlyTighten { .. }
-                        | profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile { .. }
+                        | profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile { .. }
                         | profile_loader::ProfileLoadError::MainnetRpcUrlRequired { .. }
                         | profile_loader::ProfileLoadError::InvalidEndpointUrl { .. }
                         | profile_loader::ProfileLoadError::MainnetRequiresProtections { .. }
@@ -231,23 +157,13 @@ impl std::fmt::Display for ProfileAccessError {
     }
 }
 
-/// Loads the resolved profile and reconciles it.
-///
-/// The owner-key coordinate must name the requested profile, and the explicit
-/// selection rule applies to protected profiles. The keyring references must
-/// stay within the profile's host-local scope. A mainnet conflict refuses, and
-/// a testnet conflict warns on target `profile.key_scope`.
-///
-/// The resolved name retains the input that selected the profile.
+/// Loads the profile that `resolved` names and applies every check of
+/// [`reconcile`].
 ///
 /// # Errors
 ///
-/// Returns [`ProfileAccessError::Load`] for any loader failure and for a
-/// refused protected-profile selection. A `NotFound` stays a load error,
-/// because this function never replaces it with a synthesised profile. Returns
-/// [`ProfileAccessError::NameMismatch`] when the file names another profile,
-/// and [`ProfileAccessError::KeyScopeConflict`] when a mainnet profile names a
-/// keyring entry outside its scope (`profile.key_scope_conflict`).
+/// A missing file is an error here, because this function never uses the
+/// built-in profile.
 pub(crate) fn load_profile_reconciled(
     resolved: &ResolvedProfileName,
 ) -> Result<Profile, ProfileAccessError> {
@@ -255,42 +171,20 @@ pub(crate) fn load_profile_reconciled(
     reconcile(profile, resolved)
 }
 
-/// The load step the `run_with_dependencies` seams inject in production.
+/// The production loader for commands that take a loader as a parameter.
 ///
-/// Performs NO reconciliation: the commands that inject it reconcile in the
-/// caller of the closure, through [`reconcile_loaded_profile`] or
-/// [`load_profile_or_synthesize_testnet_with`]. Placing the check inside the
-/// closure instead would put it behind every test-supplied substitute.
-///
-/// It exists so `profile::loader::load` keeps exactly one call site in this
-/// crate and the discipline scan stays a structural rule rather than a
-/// per-command allowlist that would have to grow with each new seam.
-///
-/// # Errors
-///
-/// The loader's error, unchanged.
+/// The result is unchecked. The caller must pass it to
+/// [`reconcile_loaded_profile`] or load through
+/// [`load_profile_or_synthesize_testnet_with`].
 pub(crate) fn injected_profile_load(
     name: &str,
 ) -> Result<Profile, profile_loader::ProfileLoadError> {
     profile_loader::load(name, None)
 }
 
-/// Reconciles a profile a caller has already loaded through an injected
-/// dependency seam.
+/// Applies the checks of [`reconcile`] to the result of an injected loader.
 ///
-/// The `run_with_dependencies` commands replace the loader in tests, and
-/// several of those substitutes ignore the name they are handed. A check
-/// placed inside the injected closure would therefore be bypassed by every one
-/// of them while still looking pinned. This function is called in the CALLER
-/// of the closure, on its result, so injected and real loads reconcile alike.
-///
-/// # Errors
-///
-/// [`ProfileAccessError::Load`] carries `loaded`'s error unchanged, or a
-/// refused protected-profile selection; [`ProfileAccessError::NameMismatch`]
-/// when the loaded file names another profile;
-/// [`ProfileAccessError::KeyScopeConflict`] when a mainnet profile names a
-/// keyring entry outside its scope.
+/// Call it outside the loader, so that a test loader cannot skip the checks.
 pub(crate) fn reconcile_loaded_profile(
     loaded: Result<Profile, profile_loader::ProfileLoadError>,
     resolved: &ResolvedProfileName,
@@ -298,19 +192,16 @@ pub(crate) fn reconcile_loaded_profile(
     reconcile(loaded.map_err(ProfileAccessError::Load)?, resolved)
 }
 
-/// Refuses `profile` when its owner-key coordinate names a profile other than
-/// `resolved.name`, or when the explicit selection rule refuses a protected
-/// profile. It also refuses when the key-scope check finds a mainnet conflict
-/// ([`ProfileAccessError::KeyScopeConflict`]). A testnet conflict is logged at
-/// `warn` on target `profile.key_scope`, and the profile loads.
+/// Refuses a loaded profile that must not govern the command.
 ///
-/// Every LOADED profile in this module funnels through here, so no caller can
-/// obtain a profile read from disk that has not been reconciled. The synthesis
-/// branch of [`load_profile_or_synthesize_testnet_with`] does not call it, and
-/// must not: that profile is built from the requested name by
-/// [`Profile::builder_testnet_named`] and is self-consistent by construction.
-/// That branch runs the key-scope check on its own, because sibling files can
-/// still name the synthesized profile's default entries.
+/// - Its owner key coordinate must name the requested profile.
+/// - A protected profile must be selected with `--profile`. The environment
+///   variable and the default do not select it.
+/// - A protected profile must not name a keyring entry outside its own scope. On
+///   a standard testnet profile this is only logged at `warn`.
+///
+/// The built-in profile needs only the last check. It is built from the
+/// requested name, but another profile file can still name its entries.
 fn reconcile(
     profile: Profile,
     resolved: &ResolvedProfileName,
@@ -324,121 +215,73 @@ fn reconcile(
     Ok(profile)
 }
 
-/// Renders a [`ProfileAccessError`] as the CLI's error envelope.
-///
-/// This is the mapping for the TYPED-envelope path, and it is uniform across
-/// every command that uses it:
-///
-/// - an absent file keeps `validation.profile_not_found`;
-/// - any other loader failure — malformed TOML, unsupported schema version, an
-///   out-of-bounds field, a name that is not a path component — is
-///   `validation.config_invalid` with the cause in the message. It is operator
-///   input, so it is not `internal.*`, and the cause is carried rather than
-///   flattened into "not found";
-/// - a name mismatch gets [`PROFILE_NAME_MISMATCH_CODE`], because its recovery
-///   is unrelated to either of the above.
-///
-/// Some verbs render a raw code instead: `pay`, `claim`, `accounts create`,
-/// `accounts deploy-c`, `trade`, `vault`, `trustline`, and the four
-/// `smart-account deploy-*` commands. They share the Load half only for the
-/// refusals [`ProfileAccessError::code`] keeps typed.
-/// These are a refused overlay, an implicit protected-profile selection, a
-/// mainnet profile without `rpc_url`, an endpoint URL that breaks the endpoint
-/// rule, an invalid provider attestation, and a `protections` setting or
-/// `version` that does not fit the chain.
-/// Every other loader failure
-/// collapses to `profile.load_failed` (`trustline` to
-/// `trustline.profile_load_failed`). The mismatch code is uniform across both
-/// paths.
+/// The error envelope of a profile that is not available.
 pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> {
     Envelope::err(&err.to_wallet_error())
 }
 
-/// Origin of a profile resolved by [`load_profile_or_synthesize_testnet`].
+/// Where a profile came from.
 ///
-/// These origin-aware behaviors key off this distinction, none engine-aware:
-/// - Platform keyring store initialisation logs a `tracing::warn!` and
-///   continues past a failed attempt for a `ProfileOrigin::Synthesized`
-///   profile. A host with no platform keyring store, such as a container
-///   without a Secret Service, therefore never blocks the zero-config
-///   quickstart's signing. The sites are `pay::init_keyring_for_origin`, the
-///   analogous helper in `claim`, and the inline attempt in
-///   `accounts create`'s sponsored path.
-/// - The smart-account signing opener
-///   ([`crate::commands::smart_account::common::open_audit_writer`]) returns a
-///   keyring store registration failure for a `ProfileOrigin::Persisted`
-///   profile and logs it at `warn` for a `ProfileOrigin::Synthesized` one. The
-///   read-only opener logs the failure at `warn` for either origin and
-///   continues.
-/// - The audit pre-flight (see
-///   [`crate::commands::value_audit::require_value_audit_writer_for_origin`])
-///   stays fail-open (warn-only) for a `ProfileOrigin::Synthesized` profile
-///   when the audit chain-root key is unavailable. A changed audit binding
-///   refuses on both origins.
-/// - The audit binding check, [`ProfileOrigin::binding_check`]: a persisted
-///   profile records an absent binding, and a synthesized one only compares.
-///
-/// A `ProfileOrigin::Persisted` profile fails closed on the first three
-/// conditions instead. An operator who authored a profile file, under either
-/// policy engine, is expected to have a working platform keyring and to have
-/// run `stellar-agent profile rotate-audit-key <name>`.
+/// The built-in profile must work on a host without a platform keyring, such as
+/// a container. A failed keyring initialization and a missing audit key are
+/// therefore only logged for it. For a profile from a file both are errors,
+/// because `profile init` created a keyring entry for the audit key.
 pub(crate) use stellar_agent_core::profile::loader::ProfileOrigin;
 
-/// Loads the resolved profile, falling back to an in-memory `Noop`-engine
-/// testnet profile only when no profile was named and no `<name>.toml` file
-/// exists.
-///
-/// `pay`, `claim`, and `accounts create` operate against testnet without
-/// requiring an authored profile file (see the "Set up a profile" section of
-/// the getting-started guide). The zero-config invariant is bounded by two
-/// conditions, both required: the permissive fallback fires ONLY on
-/// [`profile_loader::ProfileLoadError::NotFound`] AND only when
-/// `resolved.source` is not explicit. It is forced to
-/// [`PolicyEngineKind::Noop`] regardless of [`Profile::builder_testnet`]'s own
-/// default (`V1`), so an unauthored profile never triggers an
-/// owner-key/policy-file requirement the operator never opted into. Once an
-/// operator persists a real profile — `V1` or `Noop` — that file's configured
-/// engine governs instead.
-///
-/// Returns the resolved profile alongside its [`ProfileOrigin`], so callers
-/// can apply origin-aware policy to the audit pre-flight (see
-/// [`crate::commands::value_audit::require_value_audit_writer_for_origin`])
-/// without re-deriving which branch fired.
-///
-/// A loaded [`ProfileOrigin::Persisted`] profile is reconciled against the
-/// requested name exactly as [`load_profile_reconciled`] reconciles it. A
-/// [`ProfileOrigin::Synthesized`] one is not, because
-/// [`Profile::builder_testnet_named`] derives its owner coordinate from the
-/// same name it is built under and is self-consistent by construction. It
-/// runs the key-scope check alone: a sibling file that names one of its
-/// default entries is logged at `warn` on target `profile.key_scope`, as the
-/// MCP server's synthesized fallback reports it.
+/// Initializes the keyring store as strictly as `origin` requires.
 ///
 /// # Errors
 ///
-/// Returns [`ProfileAccessError::Load`] for any profile-load failure other
-/// than an unnamed-profile `NotFound`: a malformed TOML file, an unsupported
-/// schema version, and a `NotFound` for a profile the operator named through
-/// `--profile` or `STELLAR_AGENT_PROFILE`. Returns
-/// [`ProfileAccessError::NameMismatch`] for a file whose owner-key coordinate
-/// names a different profile, and [`ProfileAccessError::KeyScopeConflict`]
-/// for a mainnet profile that names a keyring entry outside its scope.
+/// Only a profile from a file reports the failure. For the built-in profile it
+/// is logged, and the command continues without a keyring.
+pub(crate) fn init_keyring_for_origin<InitKeyring>(
+    resolved: &ResolvedProfileName,
+    origin: ProfileOrigin,
+    init_keyring: InitKeyring,
+) -> Result<(), WalletError>
+where
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
+    if let Err(e) = init_keyring() {
+        match origin {
+            ProfileOrigin::Persisted => return Err(e),
+            ProfileOrigin::Synthesized => {
+                tracing::warn!(
+                    profile = %resolved.name,
+                    error = %e,
+                    "platform keyring store unavailable for the synthesized zero-config \
+                     profile; continuing warn-only — the audit pre-flight below already \
+                     tolerates this for a synthesized profile"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Loads the profile that `resolved` names, or the built-in testnet profile
+/// when no name was given and no file exists.
+///
+/// The built-in profile has the `Noop` engine. The default engine would require
+/// an owner key and a policy file that the operator never created. The returned
+/// [`ProfileOrigin`] tells the caller which case applies, and the audit check
+/// before a write depends on it.
+///
+/// # Errors
+///
+/// A deletion record for the name is refused, and so is an unknown profile
+/// directory. A file that exists is subject to [`reconcile`], and any failure
+/// to load it is an error.
 pub(crate) fn load_profile_or_synthesize_testnet(
     resolved: &ResolvedProfileName,
 ) -> Result<(Profile, ProfileOrigin), ProfileAccessError> {
     load_profile_or_synthesize_testnet_with(resolved, injected_profile_load)
 }
 
-/// [`load_profile_or_synthesize_testnet`] with the load step injected.
+/// [`load_profile_or_synthesize_testnet`] with an injected loader.
 ///
-/// The synthesis decision and the reconciliation both live HERE — outside
-/// `load`, and therefore outside every test-supplied closure — because a check
-/// placed inside the injected loader is unreachable for the tests that replace
-/// it. See the module docs.
-///
-/// # Errors
-///
-/// Identical to [`load_profile_or_synthesize_testnet`].
+/// The deletion record is checked before `load` runs. Without this check, an
+/// interrupted deletion of `default` would look like a first run.
 pub(crate) fn load_profile_or_synthesize_testnet_with<Load>(
     resolved: &ResolvedProfileName,
     load: Load,
@@ -447,27 +290,19 @@ where
     Load: FnOnce(&str) -> Result<Profile, profile_loader::ProfileLoadError>,
 {
     let name = resolved.name.as_str();
+    profile_loader::ensure_no_deletion_record(
+        name,
+        &stellar_agent_core::profile::schema::default_profile_dir().map_err(|e| {
+            ProfileAccessError::Load(profile_loader::ProfileLoadError::NoStateDir(e))
+        })?,
+    )
+    .map_err(ProfileAccessError::Load)?;
     match load(name) {
-        // A file that exists and names another profile is refused, never
-        // treated as absent: the synthesis fallback below answers only for a
-        // profile that was neither named nor authored.
+        // A file of another profile is refused here. It must never count as a
+        // missing file, because the fallback below runs without a policy.
         Ok(profile) => reconcile(profile, resolved).map(|p| (p, ProfileOrigin::Persisted)),
         Err(profile_loader::ProfileLoadError::NotFound) if !resolved.source.is_explicit() => {
-            let profile = Profile::builder_testnet_named(
-                name,
-                "stellar-agent-signer",
-                name,
-                "stellar-agent-nonce",
-                name,
-            )
-            .policy_engine(PolicyEngineKind::Noop)
-            .wallet({
-                let mut wallet = stellar_agent_core::profile::schema::WalletConfig::default();
-                wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-                wallet.unlock_ttl_seconds = stellar_agent_core::wallet::DEFAULT_TTL_SECONDS;
-                wallet
-            })
-            .build();
+            let profile = cli_first_run_profile(name);
             key_scope::enforce_key_scope(&profile, name)
                 .map_err(ProfileAccessError::KeyScopeConflict)?;
             Ok((profile, ProfileOrigin::Synthesized))
@@ -476,9 +311,45 @@ where
     }
 }
 
-/// One value per load refusal that keeps its typed code and that an optional
-/// profile read must preserve.
+/// Reads what a stored profile owns, for `profile delete`.
+///
+/// Environment overlays are left out, because the deletion must follow the
+/// file. The result is not reconciled and must not govern a command.
+pub(crate) fn read_profile_ownership(
+    name: &str,
+    dir: &std::path::Path,
+) -> Result<
+    stellar_agent_core::profile::ownership::OwnershipDocument,
+    stellar_agent_core::profile::ownership::OwnershipError,
+> {
+    use stellar_agent_core::profile::ownership as profile_ownership;
+    profile_ownership::read_ownership_document(name, dir)
+}
+
+/// The built-in testnet profile of the CLI.
+///
+/// `profile delete` uses it too, to learn which keyring entries a first run
+/// without a profile file uses.
+pub(crate) fn cli_first_run_profile(name: &str) -> Profile {
+    Profile::builder_testnet_named(
+        name,
+        "stellar-agent-signer",
+        name,
+        "stellar-agent-nonce",
+        name,
+    )
+    .policy_engine(PolicyEngineKind::Noop)
+    .wallet({
+        let mut wallet = stellar_agent_core::profile::schema::WalletConfig::default();
+        wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+        wallet.unlock_ttl_seconds = stellar_agent_core::wallet::DEFAULT_TTL_SECONDS;
+        wallet
+    })
+    .build()
+}
+
 #[cfg(test)]
+/// One value per refusal that optional profile reads must preserve.
 pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
     use stellar_agent_core::profile::schema::{
         EndpointUrlError, EndpointUrlRejection, ProviderAttestationError,
@@ -486,6 +357,9 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
     };
 
     vec![
+        ProfileAccessError::Load(profile_loader::ProfileLoadError::DeletionPending {
+            record: "default.delete.json".to_owned(),
+        }),
         ProfileAccessError::KeyScopeConflict(KeyScopeConflict {
             profile: "mainnet".to_owned(),
             kind: "shared_with_sibling",
@@ -507,7 +381,7 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
             field: "mcp_disabled",
         }),
         ProfileAccessError::Load(
-            profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+            profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                 name: "mainnet".to_owned(),
                 named_by: stellar_agent_core::profile::ProfileNameSource::Env,
             },
@@ -519,7 +393,7 @@ pub(crate) fn protected_load_errors_for_test() -> Vec<ProfileAccessError> {
             name: "mainnet".to_owned(),
             source: EndpointUrlError {
                 field: "rpc_url",
-                reason: EndpointUrlRejection::MainnetRequiresHttps,
+                reason: EndpointUrlRejection::ProtectedRequiresHttps,
             },
         }),
         ProfileAccessError::Load(
@@ -667,7 +541,7 @@ mod tests {
                 .map(|(p, _)| p),
         ] {
             let error = result.expect_err("implicit mainnet selection refuses");
-            assert_eq!(error.code(), "profile.mainnet_requires_explicit_profile");
+            assert_eq!(error.code(), "profile.protected_requires_explicit_profile");
         }
     }
 
@@ -715,7 +589,7 @@ mod tests {
         let error =
             load_profile_or_synthesize_testnet(&resolved("default", ProfileNameSource::Default))
                 .expect_err("implicit mainnet selection refuses");
-        assert_eq!(error.code(), "profile.mainnet_requires_explicit_profile");
+        assert_eq!(error.code(), "profile.protected_requires_explicit_profile");
     }
 
     fn resolved(name: &str, source: ProfileNameSource) -> ResolvedProfileName {
@@ -725,7 +599,7 @@ mod tests {
         }
     }
 
-    /// A malformed profile TOML file must return `Err` — NOT the permissive
+    /// A malformed profile TOML file must return `Err`, NOT the permissive
     /// `Noop` synthesis, which is reserved for the file-absent case only.
     #[test]
     #[serial_test::serial]
@@ -759,7 +633,7 @@ mod tests {
 
     /// No name supplied and no `default.toml`: the zero-config quickstart
     /// still synthesizes the in-memory `Noop`-engine profile tagged
-    /// [`ProfileOrigin::Synthesized`] — the tag the audit pre-flight relies on
+    /// [`ProfileOrigin::Synthesized`], the tag the audit pre-flight relies on
     /// to stay fail-open.
     #[test]
     #[serial_test::serial]
@@ -1160,8 +1034,7 @@ mod tests {
 
     /// The reconciliation runs in the CALLER of an injected loader, so a
     /// closure that returns a mismatched profile without checking anything is
-    /// still refused. A check inside the closure would be bypassed by every
-    /// test that supplies one.
+    /// still refused.
     #[test]
     #[serial_test::serial]
     fn the_injected_loader_is_not_where_the_reconciliation_lives() {
@@ -1255,7 +1128,7 @@ mod tests {
             "the CLI must not ship the MCP's state-layout claim: {message}"
         );
         assert!(
-            message.contains("profile init --profile <name>"),
+            message.contains("profile init --profile NAME"),
             "the recovery text is shared by both surfaces: {message}"
         );
     }
@@ -1361,13 +1234,13 @@ mod tests {
         assert!(matches!(
             err,
             ProfileAccessError::Load(
-                profile_loader::ProfileLoadError::MainnetRequiresExplicitProfile {
+                profile_loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
                     ref name,
                     named_by: ProfileNameSource::Env,
                 }
             ) if name == "staging"
         ));
-        assert_eq!(err.code(), "profile.mainnet_requires_explicit_profile");
+        assert_eq!(err.code(), "profile.protected_requires_explicit_profile");
 
         let ok = reconcile_loaded_profile(Ok(profile), &ResolvedProfileName::from_flag("staging"))
             .expect("flag selection must accept protected testnet profile");

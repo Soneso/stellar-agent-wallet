@@ -1,57 +1,29 @@
-//! SEP-43 `signMessage` method dispatch.
-//!
-//! Signs an arbitrary UTF-8 string message and returns the base64-encoded
-//! signature with the signer's address.
-//!
-//! Reference: SEP-43 v1.2.1 `signMessage`. Wallets-Kit canonical response shape:
-//! `{ signedMessage: string; signerAddress?: string }`.
-//!
-//! # Signing
-//!
-//! The message is treated as UTF-8 bytes and signed with the SEP-53 scheme
-//! (`SHA256("Stellar Signed Message:\n" ‖ message)`); the 64-byte ed25519
-//! signature is returned base64-encoded (matching reference SEP-43 wallets).
+//! The SEP-43 `signMessage` method.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
-use crate::signing::{refuse_mainnet, sign_message_bytes};
+use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_bytes};
 
-/// Dispatches the SEP-43 `signMessage` method.
+/// Signs the UTF-8 bytes of `message` by SEP-53 for `profile`.
 ///
-/// Signs the UTF-8 `message` with the SEP-53 scheme and returns
-/// `{ "signedMessage": "<base64>", "signerAddress": "G..." }`.
-///
-/// # Argument validation
-///
-/// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`].
-/// - If `network_passphrase` is `Some`, it must equal
-///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
-///   The passphrase is a validation gate only: it is not mixed into the signed
-///   bytes. Message signing remains network-independent per SEP-43 v1.2.1.
-/// - If `address` is `Some`, it must be a valid strkey AND must equal the
-///   signing key's G-strkey; mismatch → [`Sep43Error::InvalidAddress`].
-/// - An empty or oversized `message` → [`Sep43Error::InvalidMessage`].
+/// Returns `{ "signedMessage": "<base64 signature>", "signerAddress": "G..." }`.
+/// `network_passphrase` is only compared with that of the profile. The signed bytes
+/// carry no network.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — provided passphrase does not
-///   match the profile's.
-/// - [`Sep43Error::InvalidAddress`] — provided `address` is not a valid strkey
-///   or does not match the signing key.
-/// - [`Sep43Error::InvalidMessage`] — `message` is empty or exceeds the
-///   SEP-53 maximum length.
-/// - [`Sep43Error::UserRejected`] — signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`] — signer wallet-state error.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep43Error::MainnetSigningForbidden`] and
+///   [`Sep43Error::ProtectedSigningForbidden`]: the profile is for mainnet or has
+///   mainnet-equivalent protections. Both are checked before the signer is called.
+/// - [`Sep43Error::InvalidNetworkPassphrase`]: `network_passphrase` differs from
+///   that of the profile.
+/// - [`Sep43Error::InvalidAddress`]: `address` is malformed or does not name the
+///   signing key.
+/// - [`Sep43Error::InvalidMessage`]: `message` is empty or too long.
+/// - A failure of the signer, as [`crate::signing::wallet_error_to_sep43`] maps it.
 pub async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
@@ -60,40 +32,12 @@ pub async fn dispatch(
     address: Option<&str>,
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
+    refuse_protected(profile)?;
 
-    // Network-passphrase guard: fail-closed if the client supplies a mismatched
-    // passphrase. The passphrase is not mixed into the signed bytes; this is a
-    // caller-intent validation gate only.
-    if let Some(provided) = network_passphrase
-        && provided != profile.network_passphrase
-    {
-        return Err(Sep43Error::network_passphrase_mismatch(
-            &profile.network_passphrase,
-        ));
-    }
+    check_network_passphrase(network_passphrase, &profile.network_passphrase)?;
 
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-        let signer_pubkey =
-            signer
-                .public_key()
-                .await
-                .map_err(|e| Sep43Error::SignerUnavailable {
-                    detail: format!("public_key fetch failed: {e}"),
-                })?;
-        let signer_g = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-            .to_string()
-            .to_string();
-        if addr != signer_g {
-            return Err(Sep43Error::InvalidAddress {
-                detail: format!(
-                    "provided address does not match the signing key (expected {signer_g:?})"
-                ),
-                expected_type: "G-strkey matching the signing key",
-            });
-        }
+    if address.is_some() {
+        resolve_and_check_signer(signer, address).await?;
     }
 
     let (signature_b64, signer_address) =
@@ -327,41 +271,38 @@ mod tests {
         assert_eq!(err.sep43_code(), -3);
     }
 
-    /// A mainnet profile is refused before the signer is asked for its key.
-    /// The call passes an address, the branch that reads the key before the
-    /// message primitive's own refusal.
+    /// A mainnet profile and a protected testnet profile are refused before
+    /// the signer is asked for its key. The call passes an address, the branch
+    /// that reads the key before the message primitive's own refusal.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dispatch_refuses_a_mainnet_profile_before_any_key_access() {
+    async fn dispatch_refuses_a_protected_profile_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Profile::builder_mainnet(
-            "https://rpc.example",
-            "svc",
-            "acct",
-            "nonce-svc",
-            "nonce-acct",
-        )
-        .build();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
         let address = SoftwareSigningKey::new_from_bytes([1u8; 32])
             .public_key()
             .await
             .unwrap()
             .to_string();
-        let err = dispatch(&profile, &signer, "hello", None, Some(address.as_str()))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Sep43Error::MainnetSigningForbidden { .. }),
-            "got: {err:?}"
-        );
-        assert_eq!(signer.public_key_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
+        for (profile, expected, code) in crate::module::tests::refused_profiles() {
+            let signer =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
+            let err = dispatch(&profile, &signer, "hello", None, Some(address.as_str()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&expected),
+                "got: {err:?}"
+            );
+            assert_eq!(err.wire_code(), code);
+            assert_eq!(signer.public_key_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
     }
 
-    /// The same call on testnet signs, so the refusal above is the network's.
+    /// The same call on testnet signs, so the refusal above is the profile's.
     #[tokio::test]
     #[serial_test::serial]
     async fn dispatch_signs_on_testnet_with_an_address() {

@@ -1,33 +1,27 @@
-//! Profile protection setting, derived requirements, and the runtime write latch.
+//! Whether the mainnet protections apply to a profile.
 //!
-//! A profile file carries `protections = "standard"` or
-//! `protections = "mainnet-equivalent"`, or omits the key. The loader derives one
-//! immutable [`ProtectionRequirements`] value from the stored chain and the
-//! stored setting before any overlay is read. Later consumers read that value
-//! rather than the chain alone.
+//! Code that enforces a protection reads [`ProtectionRequirements`], not the
+//! chain alone. Otherwise a testnet profile with `mainnet-equivalent`
+//! protections would lose the check.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ValidationError, WalletError};
+use crate::error::{NetworkError, ValidationError, WalletError};
 use crate::profile::caip2::Caip2;
 
 /// Schema version for standard testnet profiles and mainnet profiles.
 pub const STANDARD_SCHEMA_VERSION: u32 = 2;
 
-/// Schema version for protected testnet profiles (`protections = "mainnet-equivalent"`).
+/// Schema version for testnet profiles with mainnet-equivalent protections.
 pub const PROTECTED_SCHEMA_VERSION: u32 = 3;
 
-/// Wire code of the refusal returned when a signing or submitting action
-/// targets a protected testnet profile.
+/// Wire code of a write route that does not support protected testnet.
 pub const PROTECTED_WRITES_UNAVAILABLE_CODE: &str = "profile.protected_writes_unavailable";
 
-/// Protection level stored in a profile file.
-///
-/// Serializes as `"standard"` or `"mainnet-equivalent"`. Any other string fails
-/// deserialization and [`FromStr`].
+/// The `protections` value of a profile file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ProtectionSetting {
@@ -40,7 +34,7 @@ pub enum ProtectionSetting {
 }
 
 impl ProtectionSetting {
-    /// Returns the canonical string spelling of this protection level.
+    /// Returns the spelling in the profile file.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -56,9 +50,9 @@ impl fmt::Display for ProtectionSetting {
     }
 }
 
-/// Failure to parse a [`ProtectionSetting`] from a string.
+/// A string is not a [`ProtectionSetting`].
 ///
-/// The error names the accepted values and never echoes the rejected input.
+/// The error never repeats the rejected input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid protection level: expected `standard` or `mainnet-equivalent`")]
 pub struct ParseProtectionSettingError;
@@ -80,11 +74,10 @@ impl FromStr for ProtectionSetting {
 #[error("a mainnet profile always carries mainnet protections")]
 pub struct MainnetRequiresProtections;
 
-/// Immutable protection requirements derived from a profile's stored chain and setting.
+/// The protections that apply to a profile, derived from its chain and setting.
 ///
-/// Construct this value through [`ProtectionRequirements::derive`]. It carries
-/// no `Default` and no serde representation so every consumer reads a derived
-/// value from stored profile identity.
+/// The type has no `Default` and no serde form, so no caller can create a value
+/// that skips the derivation. An unprotected mainnet value cannot exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectionRequirements {
     chain: Caip2,
@@ -92,16 +85,15 @@ pub struct ProtectionRequirements {
 }
 
 impl ProtectionRequirements {
-    /// Derives the effective protection requirements from a stored chain and setting.
+    /// Derives the protections from a stored chain and setting.
     ///
-    /// Mainnet is protected for `None` and `Some(ProtectionSetting::MainnetEquivalent)`,
-    /// and refuses `Some(ProtectionSetting::Standard)`. Testnet is protected only for
-    /// `Some(ProtectionSetting::MainnetEquivalent)`.
+    /// Without a setting, mainnet is protected and testnet is not. Pass the
+    /// values of the profile file: an overlay must not decide the protections.
     ///
     /// # Errors
     ///
-    /// Returns [`MainnetRequiresProtections`] when `chain` is [`Caip2::Mainnet`] and
-    /// `stored` is `Some(ProtectionSetting::Standard)`.
+    /// Returns [`MainnetRequiresProtections`] when a mainnet profile stores
+    /// [`ProtectionSetting::Standard`].
     pub const fn derive(
         chain: Caip2,
         stored: Option<ProtectionSetting>,
@@ -123,10 +115,8 @@ impl ProtectionRequirements {
         }
     }
 
-    /// Infallible derivation for an already-constructed in-memory `Profile`.
-    ///
-    /// A mainnet chain is always protected, even if an in-memory value holds
-    /// `ProtectionSetting::Standard`.
+    /// Derives the protections of a profile in memory, which no load has
+    /// checked. Mainnet with [`ProtectionSetting::Standard`] is protected.
     pub(crate) const fn effective(chain: Caip2, stored: Option<ProtectionSetting>) -> Self {
         match Self::derive(chain, stored) {
             Ok(requirements) => requirements,
@@ -137,7 +127,7 @@ impl ProtectionRequirements {
         }
     }
 
-    /// Returns the profile's stored chain.
+    /// Returns the chain of the profile.
     #[must_use]
     pub const fn chain(self) -> Caip2 {
         self.chain
@@ -149,7 +139,7 @@ impl ProtectionRequirements {
         self.protected
     }
 
-    /// Returns the effective [`ProtectionSetting`].
+    /// Returns the setting in effect, also for a profile that stores none.
     #[must_use]
     pub const fn setting(self) -> ProtectionSetting {
         if self.protected {
@@ -159,20 +149,19 @@ impl ProtectionRequirements {
         }
     }
 
-    /// Returns `true` when testnet-only profile overlays are permitted.
+    /// Returns `true` when an overlay may set a testnet-only profile field.
     ///
-    /// Only a testnet profile with standard protections permits testnet-only
-    /// overlays. Protected testnet profiles and mainnet profiles refuse them.
+    /// On a protected profile those fields come from the file, so an environment
+    /// variable cannot replace them.
     #[must_use]
     pub const fn overlay_allowed_testnet_only(self) -> bool {
         matches!(self.chain, Caip2::Testnet) && !self.protected
     }
 
-    /// Returns the required profile schema version for these requirements.
+    /// Returns the schema version that the profile file must have.
     ///
-    /// Protected testnet profiles use version `3` ([`PROTECTED_SCHEMA_VERSION`]),
-    /// so binaries that know only version `2` refuse them. All other profiles use
-    /// version `2` ([`STANDARD_SCHEMA_VERSION`]).
+    /// Protected testnet has a version of its own. A binary that knows only
+    /// version 2 then refuses the file instead of ignoring its protections.
     #[must_use]
     pub const fn schema_version(self) -> u32 {
         if matches!(self.chain, Caip2::Testnet) && self.protected {
@@ -183,21 +172,22 @@ impl ProtectionRequirements {
     }
 }
 
-/// Refuses actions that sign or submit on a protected testnet profile.
+/// Refuses a protected profile on a write route without the mainnet checks.
 ///
-/// Mainnet profiles and standard testnet profiles pass. This function is the
-/// single owner of the protected-testnet write latch.
+/// Such a route must call this before it reads a signer key or sends a request.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::ProtectedWritesUnavailable`]
-/// (`profile.protected_writes_unavailable`) when `requirements` represents a
-/// protected testnet profile.
-pub fn runtime_write_latch(
+/// Returns [`NetworkError::MainnetWriteForbidden`] on mainnet and
+/// [`ValidationError::ProtectedWritesUnavailable`] on protected testnet.
+pub fn refuse_unsupported_write(
     profile: &str,
     requirements: ProtectionRequirements,
 ) -> Result<(), WalletError> {
-    if requirements.is_protected() && !requirements.chain().is_mainnet() {
+    if requirements.chain().is_mainnet() {
+        return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
+    }
+    if requirements.is_protected() {
         return Err(WalletError::Validation(
             ValidationError::ProtectedWritesUnavailable {
                 profile: profile.to_owned(),
@@ -212,6 +202,7 @@ mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
+        clippy::panic,
         reason = "test-only assertions"
     )]
 
@@ -251,6 +242,16 @@ mod tests {
             assert_eq!(req.chain(), chain);
             assert_eq!(req.is_protected(), expected_protected);
             assert_eq!(req.setting(), expected_setting);
+            let write = refuse_unsupported_write("p", req);
+            match chain {
+                Caip2::Mainnet => assert!(matches!(
+                    write,
+                    Err(WalletError::Network(NetworkError::MainnetWriteForbidden))
+                )),
+                Caip2::Testnet if expected_protected => assert!(matches!(write,
+                    Err(WalletError::Validation(ValidationError::ProtectedWritesUnavailable { profile })) if profile == "p")),
+                Caip2::Testnet => write.unwrap(),
+            }
         }
 
         let err = ProtectionRequirements::derive(Caip2::Mainnet, Some(ProtectionSetting::Standard))
@@ -335,32 +336,6 @@ mod tests {
             .schema_version(),
             STANDARD_SCHEMA_VERSION
         );
-    }
-
-    #[test]
-    fn the_latch_refuses_protected_testnet_alone() {
-        let protected_testnet = ProtectionRequirements::derive(
-            Caip2::Testnet,
-            Some(ProtectionSetting::MainnetEquivalent),
-        )
-        .unwrap();
-        let err = runtime_write_latch("staging", protected_testnet).unwrap_err();
-        assert_eq!(err.code(), PROTECTED_WRITES_UNAVAILABLE_CODE);
-        assert!(matches!(
-            err,
-            WalletError::Validation(ValidationError::ProtectedWritesUnavailable { ref profile })
-                if profile == "staging"
-        ));
-
-        for (chain, stored) in [
-            (Caip2::Testnet, None),
-            (Caip2::Testnet, Some(ProtectionSetting::Standard)),
-            (Caip2::Mainnet, None),
-            (Caip2::Mainnet, Some(ProtectionSetting::MainnetEquivalent)),
-        ] {
-            let req = ProtectionRequirements::derive(chain, stored).unwrap();
-            assert!(runtime_write_latch("p", req).is_ok());
-        }
     }
 
     #[test]

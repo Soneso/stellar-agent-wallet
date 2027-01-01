@@ -2,13 +2,13 @@
 //!
 //! Measures sustainable submissions/sec for a channel pool against Stellar
 //! testnet, with support for **over-subscription** (more concurrent attempts
-//! than pool channels).  This is NOT a CI gate — it is a reproducible manual
+//! than pool channels).  This is NOT a CI gate; it is a reproducible manual
 //! benchmark.
 //!
 //! # Usage
 //!
 //! ```sh
-//! # Minimal — default pool_size=16, concurrency=100:
+//! # Minimal (default pool_size=16, concurrency=100):
 //! cargo run -p stellar-agent-pool --example pool_throughput \
 //!   --features testnet-acceptance
 //!
@@ -295,7 +295,8 @@ async fn run_benchmark() {
         TIMEOUT,
         &recordings.recorder(),
         |builder| {
-            let _ = builder.payment(&dest, StellarAmount::from_stroops(1), &Asset::Native);
+            builder.payment(&dest, StellarAmount::from_stroops(1), &Asset::Native)?;
+            Ok(())
         },
     )
     .await;
@@ -313,7 +314,7 @@ async fn run_benchmark() {
     }
 
     // ── Over-subscription burst ───────────────────────────────────────────────
-    // Launch total_concurrency tasks simultaneously — more than pool_size.
+    // Launch total_concurrency tasks simultaneously (more than pool_size).
     // Excess tasks receive PoolError::PoolExhausted immediately.
     let bench_start = Instant::now();
     let mut join_set: JoinSet<SubmitOutcome> = JoinSet::new();
@@ -336,25 +337,16 @@ async fn run_benchmark() {
                 TIMEOUT,
                 &recordings.recorder(),
                 |builder| {
-                    let _ = builder.payment(
-                        &dest_clone,
-                        StellarAmount::from_stroops(1),
-                        &Asset::Native,
-                    );
+                    builder.payment(&dest_clone, StellarAmount::from_stroops(1), &Asset::Native)?;
+                    Ok(())
                 },
             )
             .await
             {
                 Ok(_) => SubmitOutcome::Success,
                 Err(PoolError::PoolExhausted { .. }) => SubmitOutcome::PoolExhausted,
-                Err(e) => {
-                    let msg = e.to_string().to_lowercase();
-                    if msg.contains("tx_bad_seq") || msg.contains("txbadseq") {
-                        SubmitOutcome::TxBadSeq
-                    } else {
-                        SubmitOutcome::OtherFailure
-                    }
-                }
+                Err(e) if recording::is_stale_sequence(&e) => SubmitOutcome::TxBadSeq,
+                Err(_) => SubmitOutcome::OtherFailure,
             }
         });
     }

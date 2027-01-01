@@ -20,6 +20,7 @@
 
 mod common;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use serde_json::json;
 use stellar_agent_network::signing::Signer;
@@ -36,6 +37,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const FEE_PER_OP: u32 = 100;
+const TEST_SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The funder and channel accounts, each derived from the seed of the key that
@@ -54,34 +56,49 @@ static CHANNEL_KEY_2: LazyLock<String> = LazyLock::new(|| account_id_for_seed(CH
 // Validation errors — no RPC needed
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// N=0 is rejected with `SizeOutOfRange` before any RPC call.
+/// The mainnet check precedes the channel count check.
 #[tokio::test]
 async fn init_pool_n0_returns_size_out_of_range() {
-    // Use a dummy URL: init_pool must return before touching the network.
-    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
-    let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
+    for (url, network_passphrase, mainnet) in [
+        ("http://127.0.0.1:1", TESTNET_PASSPHRASE, false),
+        ("http://pubnet.localhost:1", TESTNET_PASSPHRASE, true),
+        (
+            "http://127.0.0.1:1",
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            true,
+        ),
+    ] {
+        let client = StellarRpcClient::new(url).expect("URL parses");
+        let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
 
-    let recording = crate::common::RecorderFixture::new();
+        let recording = crate::common::RecorderFixture::new();
 
-    let params = InitParams {
-        attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        let params = InitParams {
+            attempt: 0,
+            timeout: TEST_SUBMIT_TIMEOUT,
 
-        recorder: &recording.recorder(),
-        funder_strkey: FUNDER_KEY.as_str(),
-        funder_sequence: 100,
-        funder_signer: &funder_key as &dyn Signer,
-        channel_signers: vec![],
-        channel_strkeys: vec![],
-        channel_indices: vec![],
-        network_passphrase: TESTNET_PASSPHRASE,
-        fee_per_op: FEE_PER_OP,
-    };
+            recorder: &recording.recorder(),
+            funder_strkey: FUNDER_KEY.as_str(),
+            funder_sequence: 100,
+            funder_signer: &funder_key as &dyn Signer,
+            channel_signers: vec![],
+            channel_strkeys: vec![],
+            channel_indices: vec![],
+            network_passphrase,
+            fee_per_op: FEE_PER_OP,
+        };
 
-    match init_pool(&client, params).await {
-        Err(PoolError::SizeOutOfRange) => {}
-        Err(e) => panic!("expected SizeOutOfRange, got Err: {e}"),
-        Ok(_) => panic!("expected SizeOutOfRange, got Ok"),
+        let result = init_pool(&client, params).await;
+        if mainnet {
+            assert!(matches!(
+                result,
+                Err(PoolError::Wallet(stellar_agent_core::WalletError::Network(
+                    stellar_agent_core::error::NetworkError::MainnetWriteForbidden
+                )))
+            ));
+        } else {
+            assert!(matches!(result, Err(PoolError::SizeOutOfRange)));
+        }
     }
 }
 
@@ -106,7 +123,7 @@ async fn init_pool_n_exceeds_max_returns_size_out_of_range() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -136,7 +153,7 @@ async fn init_pool_signers_len_mismatch_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -157,6 +174,38 @@ async fn init_pool_signers_len_mismatch_returns_init_failed() {
     }
 }
 
+/// A funder sequence without a successor → `InitFailed` that names the cause.
+#[tokio::test]
+async fn init_pool_highest_funder_sequence_returns_init_failed() {
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
+    let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
+    let recording = crate::common::RecorderFixture::new();
+
+    let params = InitParams {
+        attempt: 0,
+        timeout: TEST_SUBMIT_TIMEOUT,
+
+        recorder: &recording.recorder(),
+        funder_strkey: FUNDER_KEY.as_str(),
+        funder_sequence: i64::MAX,
+        funder_signer: &funder_key as &dyn Signer,
+        channel_strkeys: vec![CHANNEL_KEY_1.clone()],
+        channel_signers: vec![SoftwareSigningKey::new_from_bytes(CHANNEL_SEED_1)],
+        channel_indices: vec![1],
+        network_passphrase: TESTNET_PASSPHRASE,
+        fee_per_op: FEE_PER_OP,
+    };
+
+    match init_pool(&client, params).await {
+        Err(PoolError::InitFailed { detail }) => assert!(
+            detail.contains("the source account's sequence has no successor"),
+            "{detail}"
+        ),
+        Err(e) => panic!("expected InitFailed for the highest sequence, got Err: {e}"),
+        Ok(_) => panic!("expected InitFailed for the highest sequence, got Ok"),
+    }
+}
+
 /// `channel_indices.len()` != `channel_strkeys.len()` → `InitFailed`.
 #[tokio::test]
 async fn init_pool_indices_len_mismatch_returns_init_failed() {
@@ -167,7 +216,7 @@ async fn init_pool_indices_len_mismatch_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -308,7 +357,7 @@ async fn init_pool_n2_success_submits_valid_sandwich() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -446,7 +495,7 @@ async fn init_pool_n1_success_single_channel() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -470,17 +519,17 @@ async fn init_pool_n1_success_single_channel() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// RPC error → InitFailed
+// RPC error after dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When the RPC rejects the send, `init_pool` must return `InitFailed`.
+/// An HTTP 500 after dispatch leaves the submission outcome unknown.
 ///
 /// The endpoint answers the identity probe and the signer-set fetch so the
 /// submission reaches the send step; the 500 lands only on `sendTransaction`,
 /// which is the network rejection this test is about. A blanket 500 would be
 /// consumed by the probe and never exercise the send path at all.
 #[tokio::test]
-async fn init_pool_rpc_error_returns_init_failed() {
+async fn init_pool_rpc_error_keeps_the_pending_submission() {
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -514,7 +563,7 @@ async fn init_pool_rpc_error_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -527,11 +576,10 @@ async fn init_pool_rpc_error_returns_init_failed() {
         fee_per_op: FEE_PER_OP,
     };
 
-    match init_pool(&client, params).await {
-        Err(PoolError::InitFailed { .. }) => {}
-        Err(e) => panic!("expected InitFailed on RPC error, got Err: {e}"),
-        Ok(_) => panic!("expected InitFailed on RPC error, got Ok"),
-    }
+    recording.assert_timeout(
+        init_pool(&client, params).await,
+        TEST_SUBMIT_TIMEOUT.as_secs(),
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -556,7 +604,7 @@ async fn init_pool_invalid_channel_strkey_returns_init_failed() {
 
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
 
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
@@ -611,7 +659,7 @@ async fn timed_out_initialization_is_recorded_and_reconcilable() {
     let client = StellarRpcClient::new(&rpc.uri()).unwrap();
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
         funder_strkey: FUNDER_KEY.as_str(),
         funder_sequence: 100,
         funder_signer: &funder,
@@ -653,7 +701,6 @@ async fn timed_out_initialization_is_recorded_and_reconcilable() {
     .reconcile_one(
         &fixture.profile,
         &client,
-        None,
         Some(&fixture.receipts),
         &records[0].envelope_hash,
         1_700_000_002_000,
@@ -750,7 +797,7 @@ async fn submitted_fee(n: u8, fee_per_op: u32) -> u32 {
     let funder_signer = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
     let params = InitParams {
         attempt: 0,
-        timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+        timeout: TEST_SUBMIT_TIMEOUT,
         recorder: &recording.recorder(),
         funder_strkey: FUNDER_KEY.as_str(),
         funder_sequence: 700,
@@ -800,7 +847,7 @@ async fn init_pool_fee_overflow_refuses_before_any_request() {
         let funder_signer = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
         let params = InitParams {
             attempt: 0,
-            timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+            timeout: TEST_SUBMIT_TIMEOUT,
             recorder: &task_recording.recorder(),
             funder_strkey: FUNDER_KEY.as_str(),
             funder_sequence: 700,

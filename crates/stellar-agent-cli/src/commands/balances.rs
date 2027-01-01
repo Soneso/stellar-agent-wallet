@@ -1,99 +1,52 @@
-//! `stellar-agent balances` subcommand.
+//! `stellar-agent balances`: shows the XLM balance and the requested trustlines of an account.
 //!
-//! Displays the native XLM balance and trustlines for a Stellar account. Uses
-//! the Stellar RPC `getLedgerEntries` via `stellar_agent_network::read_balances`.
-//! Read-only; no signing or key access.
-//!
-//! Account lookup routes through Stellar RPC.
-//!
-//! # Output
-//!
-//! With `--output json` (default): the JSON envelope wrapping an [`AccountView`].
-//! With `--output table`: a stable-column-order text table.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 on any [`WalletError`]; the
-//!   envelope's `error.code` is the diagnostic.
-//! - 1 with `validation.usage_error` when `--account` is omitted: the flag is
-//!   required by the argument parser, and no profile supplies a fallback.
+//! It reads one RPC endpoint, which [`read_endpoint`] selects, and uses no signing key. The client
+//! of a named profile can read the key of that endpoint from the keyring.
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::{
-    AccountView, Asset, BalanceReadCompositionError, BalanceReadError, ReadEndpoint, read_balances,
+    AccountView, Asset, BalanceReadCompositionError, BalanceReadError, read_balances,
 };
 
-use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
-use crate::common::render::{sanitize_for_table, write_envelope};
+use crate::common::help;
+use crate::common::network::{EndpointUrlFlag, read_endpoint};
+use crate::common::render::{exit_code_after_output, write_envelope, write_table_error};
 use crate::render::table::render_balances_table;
 
-/// Arguments for the `balances` subcommand.
 #[derive(Debug, Args)]
-pub struct BalancesArgs {
-    /// Required G-strkey or M-strkey. Reads the G base; JSON echoes the full address.
+pub(crate) struct BalancesArgs {
+    /// G or M address to look up; for an M address, its G account.
     #[arg(long, required = true, value_name = "G_OR_M_STRKEY")]
-    pub account: String,
+    account: String,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(
-        long,
-        default_value_t = OutputFormat::DEFAULT,
-        value_name = "FORMAT"
-    )]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 
-    /// Stellar RPC endpoint URL.
-    ///
-    /// Defaults to the Stellar testnet RPC.
-    /// No profile is consulted; the flag is the only source.
-    #[arg(
-        long,
-        default_value = TESTNET_RPC_URL,
-        value_name = "URL",
-        value_parser = EndpointUrlFlag
-    )]
-    pub rpc_url: String,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OF_READ)]
+    pub(crate) profile: Option<String>,
 
-    /// Assets to query alongside the native XLM balance.
-    ///
-    /// Format: `CODE:ISSUER` (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`).
-    /// At most 100 raw entries, including repeats and case-insensitive native/XLM aliases.
-    /// Native aliases use the account balance. Credit assets the account does not
-    /// currently trust are silently omitted from the output.
-    ///
-    /// Example: `--asset USDC:GA5Z...KZVN --asset EURC:GAQH...KSVN`
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL_OF_READ)]
+    rpc_url: Option<String>,
+
+    /// Asset to show next to XLM. Repeat the option for more, up to 100.
     #[arg(long = "asset", value_name = "CODE:ISSUER")]
-    pub assets: Vec<String>,
+    assets: Vec<String>,
 }
 
-/// Runs the `balances` subcommand.
-///
-/// Fetches the account state from the Stellar RPC endpoint and renders the
-/// result according to `args.output`. Writes the rendered output to stdout.
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns an `Err` variant; all errors are captured into the envelope
-/// and the exit code; the caller simply exits with the returned integer.
-///
-/// # Panics
-///
-/// Only if UUID generation or `serde_json` serialisation panics
-/// (effectively never in practice).
-pub async fn run(args: &BalancesArgs) -> i32 {
-    match read_balances(
-        ReadEndpoint::Standalone(args.rpc_url.clone()),
-        &args.account,
-        &args.assets,
-        |raw| Asset::parse(raw),
-    )
+/// Runs `balances` and returns the exit code.
+pub(crate) async fn run(args: &BalancesArgs) -> i32 {
+    let endpoint = match read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref()) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return print_error(&error, args.output),
+    };
+    match read_balances(endpoint, &args.account, &args.assets, |raw| {
+        Asset::parse(raw)
+    })
     .await
     {
-        Ok(view) => print_success(&Envelope::ok(view), args.output),
+        Ok(view) => print_success(&view, args.output),
         Err(BalanceReadCompositionError::Validation(error)) => {
             let error: WalletError = match error {
                 BalanceReadError::InvalidAccount => {
@@ -105,74 +58,41 @@ pub async fn run(args: &BalancesArgs) -> i32 {
                 }
                 .into(),
             };
-            print_error(&Envelope::err(&error), args.output)
+            print_error(&error, args.output)
         }
-        Err(BalanceReadCompositionError::Asset(error)) => {
-            print_error(&Envelope::err(&error), args.output)
+        Err(BalanceReadCompositionError::Asset(error)) => print_error(&error, args.output),
+        Err(BalanceReadCompositionError::Client(error)) => {
+            print_error(&error.into_wallet_error("--rpc-url"), args.output)
         }
-        Err(BalanceReadCompositionError::Client(error)) => print_error(
-            &Envelope::err(&error.into_wallet_error("--rpc-url")),
-            args.output,
+        Err(BalanceReadCompositionError::Fetch(error)) => print_error(&error, args.output),
+    }
+}
+
+fn print_success(view: &AccountView, format: OutputFormat) -> i32 {
+    print_success_to(&mut std::io::stdout().lock(), view, format)
+}
+
+fn print_success_to(out: &mut dyn std::io::Write, view: &AccountView, format: OutputFormat) -> i32 {
+    match format {
+        OutputFormat::Table => exit_code_after_output(
+            writeln!(out, "{}", render_balances_table(view)).and_then(|()| out.flush()),
+            0,
         ),
-        Err(BalanceReadCompositionError::Fetch(error)) => {
-            print_error(&Envelope::err(&error), args.output)
-        }
+        _ => write_envelope(out, &Envelope::ok(view), 0),
     }
 }
 
-/// Writes a success envelope and returns its output-aware exit code.
-fn print_success(envelope: &Envelope<AccountView>, format: OutputFormat) -> i32 {
-    print_success_to(&mut std::io::stdout().lock(), envelope, format)
+fn print_error(error: &WalletError, format: OutputFormat) -> i32 {
+    print_error_to(&mut std::io::stdout().lock(), error, format)
 }
 
-fn print_success_to(
-    out: &mut dyn std::io::Write,
-    envelope: &Envelope<AccountView>,
-    format: OutputFormat,
-) -> i32 {
+fn print_error_to(out: &mut dyn std::io::Write, error: &WalletError, format: OutputFormat) -> i32 {
     match format {
         OutputFormat::Table => {
-            if let Some(view) = &envelope.data {
-                return crate::common::render::exit_code_after_output(
-                    writeln!(out, "{}", render_balances_table(view)).and_then(|()| out.flush()),
-                    0,
-                );
-            }
-            0
+            exit_code_after_output(write_table_error(out, error.code(), &error.message()), 1)
         }
-        _ => write_envelope(out, envelope, 0),
+        _ => write_envelope(out, &Envelope::err(error), 1),
     }
-}
-
-/// Writes an error envelope and returns exit code 1.
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) -> i32 {
-    print_error_to(&mut std::io::stdout().lock(), envelope, format)
-}
-
-fn print_error_to(
-    out: &mut dyn std::io::Write,
-    envelope: &Envelope<()>,
-    format: OutputFormat,
-) -> i32 {
-    match format {
-        OutputFormat::Table => {
-            crate::common::render::exit_code_after_output(print_error_table(out, envelope), 1)
-        }
-        _ => write_envelope(out, envelope, 1),
-    }
-}
-
-fn print_error_table(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> std::io::Result<()> {
-    if let Some(err) = &envelope.error {
-        writeln!(
-            out,
-            "Error: {} — {}",
-            err.code,
-            sanitize_for_table(&err.message)
-        )
-        .and_then(|()| out.flush())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -180,18 +100,29 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
 
+    const G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+
+    /// Without a profile the checks of the account, the number of assets and
+    /// each asset come before the client, whose URL would be refused.
     #[tokio::test]
+    #[serial_test::serial]
     async fn validation_refusals_construct_no_client() {
-        const G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-        for (account, count) in [("rejected-account", 101), (G, 101), (G, 100)] {
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        for (account, count, code) in [
+            ("rejected-account", 101, "validation.address_invalid"),
+            (G, 101, "validation.config_invalid"),
+            (G, 100, "validation.asset_invalid"),
+        ] {
             let args = BalancesArgs {
                 account: account.into(),
                 assets: vec!["malformed-asset".into(); count],
-                rpc_url: "ftp://example.invalid".into(),
+                profile: None,
+                rpc_url: Some("ftp://example.invalid".into()),
                 output: OutputFormat::Json,
             };
             let before = stellar_agent_network::client::constructions_on_this_thread();
             assert_eq!(run(&args).await, 1);
+            assert_eq!(crate::test_rpc::last_rendered()["error"]["code"], code);
             assert_eq!(
                 stellar_agent_network::client::constructions_on_this_thread(),
                 before
@@ -199,11 +130,108 @@ mod tests {
         }
     }
 
+    /// `--profile` on a mainnet profile reads the key of its endpoint, asks
+    /// that endpoint, and prints the balance from there.
+    ///
+    /// A mainnet endpoint is `https://`, and a routed test client carries no
+    /// credential. The first read therefore goes unrouted to a listener without
+    /// TLS and shows that the key is read; the second is routed to a mock and
+    /// shows the request and the answer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_mainnet_profile_reads_its_balance_and_the_key_of_its_endpoint() {
+        use crate::test_rpc::{
+            ClassicRpc, PRIMARY_CREDENTIAL_TOKEN, credential_primary, last_rendered,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::profile::{
+            caip2::MAINNET_PASSPHRASE,
+            loader,
+            schema::{Profile, ProviderRole},
+        };
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
+        // `credential_primary` names the entry of a profile `cli-test`, and a
+        // mainnet profile loads only with entries of its own name.
+        let name = "cli-test";
+        let mut profile = Profile::builder_mainnet_named(
+            name,
+            format!("{}/private-route", endpoint.https_uri()),
+            "stellar-agent-signer-cli-test",
+            "default",
+            "stellar-agent-nonce-cli-test",
+            "default",
+        )
+        .with_noop_engine()
+        .build();
+        keyring_mock::install().unwrap();
+        credential_primary(&mut profile);
+        let (entry, _) = profile
+            .providers
+            .as_ref()
+            .unwrap()
+            .credential(ProviderRole::Primary)
+            .unwrap();
+        let key_reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&key_reads);
+        let _hooks = keyring_mock::hook_reads(vec![ReadHook::new(
+            &entry.service,
+            &entry.account,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
+        let args = BalancesArgs {
+            account: G.into(),
+            assets: vec![],
+            profile: Some(name.into()),
+            rpc_url: None,
+            output: OutputFormat::Json,
+        };
+
+        assert_eq!(run(&args).await, 1);
+        let refused = last_rendered();
+        assert_eq!(
+            refused["error"]["code"], "network.rpc_unreachable",
+            "{refused}"
+        );
+        for hidden in [PRIMARY_CREDENTIAL_TOKEN, "private-route"] {
+            assert!(!refused.to_string().contains(hidden), "{refused}");
+        }
+        assert_eq!(key_reads.load(Ordering::SeqCst), 1);
+        assert!(endpoint.accepted().unwrap() > 0);
+
+        let server = ClassicRpc::on_network(MAINNET_PASSPHRASE, &[G])
+            .serve()
+            .await;
+        let _routes =
+            crate::common::protected_write::set_test_routes(&[("127.0.0.1", &server.uri())]);
+        assert_eq!(run(&args).await, 0);
+        let answered = last_rendered();
+        assert_eq!(
+            answered["data"]["balances"][0]["balance"], "10000.0000000",
+            "{answered}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["method"], "getLedgerEntries");
+    }
+
     #[test]
     fn json_output_uses_shared_renderer() {
         use stellar_agent_network::ThresholdsView;
         let value = "value\u{202e}";
-        let success = Envelope::ok(AccountView::new(
+        let success = AccountView::new(
             value.into(),
             1,
             0,
@@ -212,8 +240,12 @@ mod tests {
             vec![],
             None,
             None,
-        ));
-        let failure = Envelope::<()>::err_raw("test.code", value);
+        );
+        let failure: WalletError = ValidationError::ConfigInvalid {
+            component: "--asset",
+            reason: value.to_owned(),
+        }
+        .into();
         let mut bytes = Vec::new();
         assert_eq!(
             print_success_to(&mut bytes, &success, OutputFormat::Json),
@@ -229,7 +261,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("\\u202e"));
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["message"],
-            value
+            failure.message()
         );
         struct FailedOutput {
             on_flush: bool,
@@ -271,26 +303,20 @@ mod tests {
             None,
         );
         let expected = format!("{}\n", render_balances_table(&view));
-        let success = Envelope::ok(view);
         let mut bytes = Vec::new();
-        assert_eq!(
-            print_success_to(&mut bytes, &success, OutputFormat::Table),
-            0
-        );
+        assert_eq!(print_success_to(&mut bytes, &view, OutputFormat::Table), 0);
         assert_eq!(bytes, expected.as_bytes());
         bytes.clear();
-        let mut no_data = success.clone();
-        no_data.data = None;
+        let failure: WalletError = ValidationError::address_argument("--account").into();
+        assert_eq!(print_error_to(&mut bytes, &failure, OutputFormat::Table), 1);
         assert_eq!(
-            print_success_to(&mut bytes, &no_data, OutputFormat::Table),
-            0
+            String::from_utf8(bytes).unwrap(),
+            format!(
+                "Error: {} — {}\n",
+                failure.code(),
+                crate::common::render::sanitize_for_table(&failure.message())
+            )
         );
-        assert!(bytes.is_empty());
-        assert_eq!(
-            print_error_to(&mut bytes, &Envelope::ok(()), OutputFormat::Table),
-            1
-        );
-        assert!(bytes.is_empty());
         struct Broken;
         impl std::io::Write for Broken {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -300,14 +326,11 @@ mod tests {
                 Ok(())
             }
         }
-        assert_eq!(
-            print_success_to(&mut Broken, &success, OutputFormat::Table),
-            1
-        );
+        assert_eq!(print_success_to(&mut Broken, &view, OutputFormat::Table), 1);
         assert_eq!(
             print_error_to(
                 &mut Broken,
-                &Envelope::err_raw("test.code", "message"),
+                &ValidationError::address_argument("--account").into(),
                 OutputFormat::Table
             ),
             1
@@ -326,7 +349,6 @@ mod tests {
             None,
             None,
         );
-        let success = Envelope::ok(view);
         struct FlushFail;
         impl std::io::Write for FlushFail {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -337,14 +359,14 @@ mod tests {
             }
         }
         assert_eq!(
-            print_success_to(&mut FlushFail, &success, OutputFormat::Table),
+            print_success_to(&mut FlushFail, &view, OutputFormat::Table),
             1
         );
     }
 
     #[test]
     fn table_error_flush_failure_returns_io_error() {
-        let failure = Envelope::<()>::err_raw("test.code", "message");
+        let failure: WalletError = ValidationError::address_argument("--account").into();
         struct FlushFail;
         impl std::io::Write for FlushFail {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -355,7 +377,7 @@ mod tests {
             }
         }
         assert_eq!(
-            print_error_table(&mut FlushFail, &failure)
+            write_table_error(&mut FlushFail, "test.code", "message")
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
@@ -367,10 +389,9 @@ mod tests {
     }
 
     #[test]
-    fn print_error_table_sanitizes_control_characters() {
-        let envelope = Envelope::<()>::err_raw("test.code", "raw\u{1b}[31m\nmessage");
+    fn write_table_error_sanitizes_control_characters() {
         let mut out = Vec::new();
-        print_error_table(&mut out, &envelope).unwrap();
+        write_table_error(&mut out, "test.code", "raw\u{1b}[31m\nmessage").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "Error: test.code — raw[31mmessage\n"

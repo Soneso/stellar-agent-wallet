@@ -20,6 +20,7 @@ if sys.version_info < (3, 11):
 
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -420,7 +421,7 @@ def check_empty_ref_dispatch(failures):
         (root / "src").mkdir()
         (root / "src/pay.rs").touch()
         matrix = root / "matrix.toml"
-        matrix.write_text(PENDING)
+        matrix.write_text(PENDING, encoding="utf-8", newline="\n")
         for workspace in (False, True):
             output = io.StringIO()
             with patch.object(module, "ROOT", root), patch.object(module, "MATRIX", matrix), \
@@ -444,13 +445,13 @@ def run_case(root, matrix, lists, configuration, extra):
     scripts = root / ".github" / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy(SCRIPT, scripts / SCRIPT.name)
-    (scripts / "proof-matrix.toml").write_text(matrix)
+    (scripts / "proof-matrix.toml").write_text(matrix, encoding="utf-8", newline="\n")
     (root / "src").mkdir()
-    (root / "src" / "pay.rs").write_text("")
-    (root / "src" / "cli_pay.rs").write_text("")
+    (root / "src" / "pay.rs").write_text("", encoding="utf-8", newline="\n")
+    (root / "src" / "cli_pay.rs").write_text("", encoding="utf-8", newline="\n")
     entries = lists(configuration)
     listing_file = root / "listing.json"
-    listing_file.write_text(entries if isinstance(entries, str) else json.dumps(entries))
+    listing_file.write_text(entries if isinstance(entries, str) else json.dumps(entries), encoding="utf-8", newline="\n")
     command = [
         sys.executable,
         str(scripts / SCRIPT.name),
@@ -460,7 +461,8 @@ def run_case(root, matrix, lists, configuration, extra):
         str(listing_file),
         *extra,
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -485,7 +487,8 @@ def check_usage(failures):
                                                        "--workspace", "--listing-file", "x.json"]),
     ):
         result = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True,
-                                text=True, check=False)
+                                text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
         if result.returncode != 2:
             failures.append(f"{label}: exit {result.returncode}, expected 2")
         else:
@@ -497,7 +500,7 @@ def check_ci_features(failures):
     spec = importlib.util.spec_from_file_location("check_proof_matrix", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    text = WORKFLOW.read_text()
+    text = WORKFLOW.read_text(encoding="utf-8")
     steps = re.findall(r"^\s*run: cargo nextest run --workspace( --no-default-features)? --features (\S+)"
                        r" --partition count:\$\{\{ matrix\.shard \}\}/3 --profile ci\s*$",
                        text, re.MULTILINE)
@@ -526,7 +529,8 @@ def main():
         check_empty_ref_dispatch(failures)
     if len(sys.argv) == 1:
         for args in (["--case"], ["--unknown"], ["--case", "unknown"], ["--case", "empty reference dispatch", "extra"]):
-            result = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True)
+            result = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
             if result.returncode != 2 or "usage:" not in result.stderr or "Traceback" in result.stderr:
                 failures.append(f"self-test usage {args}: exit {result.returncode}: {result.stderr}")
     check_cases(failures)

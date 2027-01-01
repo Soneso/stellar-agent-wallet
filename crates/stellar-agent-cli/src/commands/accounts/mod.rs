@@ -1,99 +1,106 @@
-//! `stellar-agent accounts` subcommand group.
-//!
-//! Parent module for all account-management subcommands. Currently contains:
-//!
-//! - [`create`] — create a new Stellar account on-chain via sponsored
-//!   `CreateAccount` op or via Friendbot (testnet only).
-//! - [`deploy_c`] — deploy a new OpenZeppelin smart-account (C-account)
-//!   contract instance via Soroban `CreateContractV2`.
-//!
-//! # Dispatch
-//!
-//! [`AccountsArgs`] is a `clap` [`Args`] struct with a nested [`AccountsSubcommand`]
-//! enum. The top-level [`crate::main`] function routes `Commands::Accounts(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! `stellar-agent accounts`: generates keys, creates accounts, and deploys smart accounts.
 
 pub mod create;
-pub mod deploy_c;
+mod deploy_c;
 
 use clap::{Args, Subcommand};
 
-/// Arguments for the `accounts` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct AccountsArgs {
-    /// The accounts subcommand to run.
+pub(crate) struct AccountsArgs {
     #[command(subcommand)]
-    pub subcommand: AccountsSubcommand,
+    subcommand: AccountsSubcommand,
 }
 
-/// Subcommands of `stellar-agent accounts`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum AccountsSubcommand {
-    /// Create a new Stellar account on-chain.
+enum AccountsSubcommand {
+    /// Make a key offline without opening an account or saving the secret.
     ///
-    /// Supports two mutually-exclusive modes:
+    /// Run this yourself in a private terminal and save the secret immediately.
+    /// On success, this command prints plain text instead of JSON.
+    GenerateKey,
+
+    /// Create a Stellar account and give it its first XLM.
     ///
-    /// **Sponsored mode** (`--sponsor` + signer + `--starting-balance`): submits
-    /// a `CreateAccount` op signed by the sponsor account. On mainnet it runs
-    /// under the mainnet authorization and refuses `--generate`.
+    /// Choose who pays. With `--sponsor`, an account of yours pays `--starting-balance` and
+    /// signs; on standard testnet this needs `--secret-env` or `--sign-with-ledger`. With
+    /// `--fund-with-friendbot`, testnet gives free XLM, and the options for signer, fee and
+    /// waiting have no effect. Name the new account by its G address, or let the wallet make a
+    /// key with `--generate`.
     ///
-    /// **Friendbot mode** (`--fund-with-friendbot`): funds the account via the
-    /// Stellar Friendbot HTTP endpoint. Testnet only; structurally refused on
-    /// mainnet.
+    /// A protected profile needs `--business-id`, signs with the enrolled signer unless you
+    /// choose the Ledger, and refuses `--fund-with-friendbot` and `--generate`.
     Create(Box<create::CreateArgs>),
 
-    /// Deploy a new OpenZeppelin smart-account (C-account) contract instance.
+    /// Deploy a new smart account, an account with rules and several signers.
     ///
-    /// Deploys via Soroban `CreateContractV2` using the vendored OZ
-    /// `multisig-account-example` WASM. The deployer pays the deployment fee
-    /// and signs the transaction's source-account credentials.
+    /// Works on standard testnet only. The deployer pays the fees and must hold XLM already.
+    /// Choose one first signer: `--initial-signer`, `--signer-webauthn`, `--signer-ed25519` or
+    /// `--signer-external`. The last three also need `--accept-no-delegated-fallback` and a
+    /// deployed verifier contract.
     ///
-    /// Two mutually-exclusive deployer modes:
-    /// - `--deployer-secret-env <VAR>` — deployer S-strkey from environment variable.
-    /// - `--sign-with-ledger` — Ledger hardware wallet.
-    ///
-    /// Use `--dry-run` to derive the C-strkey without network access.
-    ///
-    /// Testnet only (mainnet structurally refused).
+    /// With the same deployer and the same salt, the address of the new account is always the
+    /// same. `--dry-run` shows it without sending anything. The deployment enters the audit log
+    /// only when `--profile` names the profile.
+    #[command(after_help = super::smart_account::SMART_ACCOUNT_STATUS)]
     DeployC(Box<deploy_c::DeployCArgs>),
 }
 
-/// Runs the `accounts` subcommand group.
-///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &AccountsArgs) -> i32 {
+/// Returns the exit code: `0` on success, `1` on any error.
+pub(crate) async fn run(args: &AccountsArgs) -> i32 {
     match &args.subcommand {
+        AccountsSubcommand::GenerateKey => show_new_key(),
         AccountsSubcommand::Create(create_args) => create::run(create_args).await,
         AccountsSubcommand::DeployC(args) => deploy_c::run(args).await,
     }
 }
 
+fn show_new_key() -> i32 {
+    use crate::common::render::{exit_code_after_output, print_error};
+    use std::io::{IsTerminal as _, Write as _};
+    use stellar_agent_core::envelope::{Envelope, OutputFormat};
+    use zeroize::Zeroizing;
+
+    if !std::io::stdout().is_terminal() {
+        print_error(
+            &Envelope::err_raw(
+                "accounts.generate_key.terminal_required",
+                "the secret key is shown only in a terminal; run the command in your own terminal, without a pipe or a file",
+            ),
+            OutputFormat::DEFAULT,
+        );
+        return 1;
+    }
+    let (address, secret) = create::generate_key();
+    let parts = [
+        "Account address: ",
+        address.as_str(),
+        "\nSecret key: ",
+        secret.as_str(),
+        "\n\nSave the secret key in your password manager now. The wallet has not saved it.\n\
+         The account does not exist yet: it opens with the first XLM that you send to the address.\n",
+    ];
+    // Reserve the entire message so growing the buffer cannot leave a copy of the secret.
+    let mut text = Zeroizing::new(String::with_capacity(parts.iter().map(|s| s.len()).sum()));
+    text.extend(parts);
+    let mut out = std::io::stdout().lock();
+    exit_code_after_output(out.write_all(text.as_bytes()).and_then(|()| out.flush()), 0)
+}
+
 impl AccountsArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// Offline key generation must not read the environment profile.
+    pub(crate) fn generates_key_offline(&self) -> bool {
+        matches!(self.subcommand, AccountsSubcommand::GenerateKey)
+    }
+
+    /// The profile name that the selected subcommand was given. `None` leaves the
+    /// choice to [`resolve_profile_name`](crate::common::resolve_profile_name).
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
-    ///
-    /// `accounts create` carries a clap default on its own `--profile`, so its
-    /// arm returns that value rather than `None`.
+    /// The startup advisory uses it to scan the audit log of the same profile.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
+            AccountsSubcommand::GenerateKey => None,
             AccountsSubcommand::Create(a) => a.profile.as_deref(),
             AccountsSubcommand::DeployC(a) => a.profile.as_deref(),
         }

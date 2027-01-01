@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account rules` — context-rule lifecycle subcommands.
+//! `stellar-agent smart-account rules`: context-rule lifecycle subcommands.
 //!
 //! CLI surface for the
 //! [`stellar_agent_smart_account::managers::rules::ContextRuleManager`].
@@ -7,16 +7,16 @@
 //!
 //! # Subcommands
 //!
-//! - [`CreateArgs`] — `smart-account rules create` (OZ `add_context_rule`)
-//! - [`GetArgs`] — `smart-account rules get <id>` (OZ `get_context_rule`, read-only)
-//! - [`SetNameArgs`] — `smart-account rules set-name <id> <name>`
+//! - [`CreateArgs`]: `smart-account rules create` (OZ `add_context_rule`)
+//! - [`GetArgs`]: `smart-account rules get <id>` (OZ `get_context_rule`, read-only)
+//! - [`SetNameArgs`]: `smart-account rules set-name <id> <name>`
 //!   (OZ `update_context_rule_name`)
-//! - [`SetValidUntilArgs`] — `smart-account rules set-valid-until <id> <ledger | none>`
+//! - [`SetValidUntilArgs`]: `smart-account rules set-valid-until <id> <ledger | none>`
 //!   (OZ `update_context_rule_valid_until`; `none` clears expiry → permanent)
-//! - [`DeleteArgs`] — `smart-account rules delete <id>` (OZ `remove_context_rule`)
-//! - [`AddPolicyArgs`] — `smart-account rules add-policy` (OZ `add_policy`).
-//! - [`RemovePolicyArgs`] — `smart-account rules remove-policy` (OZ `remove_policy`).
-//! - [`ListArgs`] — **`smart-account rules list`** (canonical name;
+//! - [`DeleteArgs`]: `smart-account rules delete <id>` (OZ `remove_context_rule`)
+//! - [`AddPolicyArgs`]: `smart-account rules add-policy` (OZ `add_policy`).
+//! - [`RemovePolicyArgs`]: `smart-account rules remove-policy` (OZ `remove_policy`).
+//! - [`ListArgs`]: **`smart-account rules list`** (canonical name;
 //!   delegates to [`crate::commands::smart_account::list_rules::run`]).
 //!   `smart-account list-rules` is retained as an alias for backwards-compatibility
 //!   (no deprecation warning is emitted).
@@ -51,10 +51,9 @@
 //! simulation uses a sentinel source and fetches no account. Its Wasm-hash
 //! reads (`getLedgerEntries`) take no source account.
 //!
-//! # Mainnet write defence
+//! # Protected profiles
 //!
-//! Write subcommands structurally refuse mainnet
-//! (`network.mainnet_write_forbidden`) before any RPC or signing call.
+//! Write subcommands refuse mainnet and protected testnet before RPC or signing.
 //! Read subcommands accept mainnet: they load no signing key, sign nothing,
 //! and write nothing on chain. `verify-pins` keeps its local audit rows, so a
 //! persisted profile needs its audit key as for any audited verb.
@@ -73,15 +72,12 @@ use serde::{Deserialize, Serialize};
 use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::CapKind;
-use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::profile::{Profile, ResolvedProfileName};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::NetworkContext;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::credentials::{
-    CredentialsManager, webauthn_signer_key_data,
-};
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleDefinition, ContextRuleManager, ContextRuleManagerConfig, ContextRuleSignerInput,
     DELEGATED_SIGNER_ADDRESS_REASON, InstallRuleOutput, OZ_MAX_NAME_SIZE, OZ_MAX_POLICIES,
@@ -101,31 +97,27 @@ use stellar_agent_smart_account::verifiers::VerifierRegistry;
 use stellar_agent_smart_account::weighted_threshold_policy::{
     WeightedThresholdSignerInput, build_weighted_threshold_install_param,
 };
+use stellar_agent_xdr_limits::XDR_DECODE_MAX_DEPTH;
 use stellar_xdr::ReadXdr as _;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
     CommonArgsView, CommonHandlerContext, ReadArgsView, ReadHandlerContext, SignerSourceFlags,
-    construct_signers_manager_from_fields, impl_common_args_view, impl_read_args_view,
-    load_command_profile, map_access_error, open_audit_writer_read_only, open_verifier_registry,
-    validate_source_account,
+    WriteEntry, construct_signers_manager_from_fields, impl_common_args_view, impl_read_args_view,
+    map_access_error, open_audit_writer_read_only, open_verifier_registry, smart_account_error,
+    validate_source_account, write_entry,
 };
 use crate::commands::smart_account::list_rules as sa_list_rules;
-use crate::commands::smart_account::signers::{resolve_ed25519_source, resolve_webauthn_source};
+use crate::commands::smart_account::signers::{
+    WebAuthnSources, passkey_key_data, resolve_ed25519_source, resolve_webauthn_source,
+};
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
-use crate::common::profile_access::ProfileOrigin;
+use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::render_json;
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+use crate::common::resolve_profile_name;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Rule validation adapters and policy cap helper
@@ -164,7 +156,7 @@ fn rule_definition_error(error: RuleDefinitionError) -> ValidationError {
 /// Returns `Err(ContextRuleCapsExceeded { kind: Policy, … })` when adding one
 /// more policy to a rule that already holds `policy_count` policies would
 /// exceed `OZ_MAX_POLICIES`.  The on-chain enforcement is the authoritative
-/// last-line defence; this check produces an actionable error before any RPC
+/// last-line defense; this check produces an actionable error before any RPC
 /// call.
 fn enforce_policy_cap(policy_count: u32) -> Result<(), ValidationError> {
     let attempted = policy_count.saturating_add(1);
@@ -186,100 +178,91 @@ fn enforce_policy_cap(policy_count: u32) -> Result<(), ValidationError> {
 /// `set-valid-until`, `delete`). Flattened via `#[command(flatten)]` so the
 /// CLI surface is unchanged.
 ///
-/// `output` is included here because every write handler needs it for
-/// `emit_error` and `emit_success` calls before any async I/O.
+/// The rules verbs render JSON for both `--output` formats.
 #[derive(Debug, Args)]
-pub struct CommonRulesWriteArgs {
+struct CommonRulesWriteArgs {
     /// Smart-account C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Arguments shared by the read subcommand (`get`).
 #[derive(Debug, Args)]
-pub struct CommonRulesReadArgs {
+struct CommonRulesReadArgs {
     /// Profile name; falls back to the environment, then the default profile.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
     /// Smart-account C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Builds a [`CommonHandlerContext`] and [`ContextRuleManager`] from args that
 /// implement [`CommonArgsView`], returning an error exit code on failure.
 ///
-/// Used by the three simpler write handlers (`set_name_run`, `set_valid_until_run`,
-/// `delete_run`) to collapse the repeated boilerplate context-build block.
-/// `create_run` does not use this helper because it has substantial pre-validation
-/// before the context-build step and delegates installation to the shared workflow.
+/// Used by every write handler that installs or changes a rule through the
+/// context-rule manager, after its own pre-validation.
 ///
 /// # Errors
 ///
 /// Returns `Err(1)` with a JSON envelope emitted to stdout when context
 /// construction or manager creation fails.
 async fn prepare_write_context<A>(
-    context: &NetworkContext,
+    entry: WriteEntry,
     args: &A,
-    resolved: ResolvedProfileName,
-    profile: Profile,
-    origin: ProfileOrigin,
-    output: OutputFormat,
     request_id: &str,
 ) -> Result<(CommonHandlerContext, ContextRuleManager), i32>
 where
@@ -287,17 +270,17 @@ where
 {
     let ctx = CommonHandlerContext::new_admitted(
         args,
-        resolved,
-        profile,
-        origin,
-        context,
+        entry.resolved,
+        entry.profile,
+        entry.origin,
+        &entry.context,
         "stellar_smart_account_rules",
     )
     .await
-    .map_err(|e| emit_error(&e, output, request_id))?;
+    .map_err(|e| emit_error(&e, request_id))?;
     let manager = ctx
         .context_rule_manager()
-        .map_err(|e| emit_error(&e, output, request_id))?;
+        .map_err(|e| emit_error(&e, request_id))?;
     Ok((ctx, manager))
 }
 
@@ -308,16 +291,16 @@ where
 /// Arguments for the `smart-account rules` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct RulesArgs {
+pub(super) struct RulesArgs {
     /// The rules subcommand to run.
     #[command(subcommand)]
-    pub subcommand: RulesSubcommand,
+    subcommand: RulesSubcommand,
 }
 
 /// Subcommands of `stellar-agent smart-account rules`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum RulesSubcommand {
+enum RulesSubcommand {
     /// Install a new context rule (OZ `add_context_rule`).
     ///
     /// Builds an InvokeHostFunction op, simulates, signs the auth-entry
@@ -434,18 +417,18 @@ pub enum RulesSubcommand {
 /// parent `RulesSubcommand` context.
 ///
 /// The JSON envelope shape is identical to `smart-account list-rules`.
-pub type ListArgs = sa_list_rules::ListRulesArgs;
+type ListArgs = sa_list_rules::ListRulesArgs;
 
 /// Runs the `smart-account rules` subcommand group.
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RulesArgs) -> i32 {
+pub(super) async fn run(args: &RulesArgs) -> i32 {
     match &args.subcommand {
         RulesSubcommand::Create(a) => create_run(a).await,
         RulesSubcommand::Get(a) => get_run(a).await,
@@ -465,15 +448,9 @@ pub async fn run(args: &RulesArgs) -> i32 {
 ///
 /// Emits a structured `tracing::info!` row carrying the operator-invoked
 /// command name (`"smart-account rules list"`) before delegating to the shared
-/// `smart-account list-rules` handler.  The log row allows forensic correlation
-/// across the audit log: an operator invoking `smart-account rules list` produces
-/// `command = "smart-account rules list"`, whereas `smart-account list-rules` produces
-/// `command = "smart-account list-rules"` at its own dispatch site — both refer
-/// to the same underlying `list_active_context_rules` RPC scan.
-///
-/// Security note: without this emit the audit log cannot distinguish which
-/// surface the operator used, which makes forensic timeline reconstruction
-/// ambiguous.
+/// `smart-account list-rules` handler, so a log reader can tell the two entry
+/// points apart: `smart-account list-rules` emits no such row. Both run the
+/// same `list_active_context_rules` RPC scan.
 async fn list_rules_run(args: &ListArgs) -> i32 {
     info!(
         command = "smart-account rules list",
@@ -512,15 +489,15 @@ async fn list_rules_run(args: &ListArgs) -> i32 {
 /// The flag makes the operator explicitly acknowledge this risk.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct CreateArgs {
+struct CreateArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Operator-facing rule name. Plain UTF-8; OZ length cap enforced
     /// on-chain.
     #[arg(long, value_name = "STRING", required = true)]
-    pub name: String,
+    name: String,
 
     /// One or more delegated signers (one strkey per `--signer-delegated`;
     /// flag is repeatable): a G-strkey for an ed25519 account, or a C-strkey
@@ -531,7 +508,7 @@ pub struct CreateArgs {
     /// signer of a passkey or Ed25519 rule.
     #[arg(long = "signer-delegated", value_name = "STRKEY",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_delegated: Vec<String>,
+    signer_delegated: Vec<String>,
 
     /// One or more passkey credential names (as stored in the passkeys registry
     /// via `credentials add-passkey`). Repeatable for multi-sig rules.
@@ -551,7 +528,7 @@ pub struct CreateArgs {
     /// `--accept-no-delegated-fallback` to acknowledge the passkey-only risk.
     #[arg(long = "signer-webauthn", value_name = "CREDENTIAL_NAME",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_webauthn: Vec<String>,
+    signer_webauthn: Vec<String>,
 
     /// One or more 64-hex-character raw Ed25519 public keys (one per
     /// `--signer-ed25519`; flag is repeatable). Each decodes to exactly 32
@@ -564,7 +541,7 @@ pub struct CreateArgs {
     /// deploy-ed25519-verifier`).
     #[arg(long = "signer-ed25519", value_name = "HEX_PUBKEY_64",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub signer_ed25519: Vec<String>,
+    signer_ed25519: Vec<String>,
 
     /// Ed25519-verifier contract C-strkey override for `--signer-ed25519`.
     ///
@@ -574,7 +551,7 @@ pub struct CreateArgs {
         value_name = "C_STRKEY",
         requires = "signer_ed25519"
     )]
-    pub verifier: Option<String>,
+    verifier: Option<String>,
 
     /// Acknowledge that this rule has no delegated (ed25519 G-key) fallback
     /// signer and an External-shaped signer (passkey or first-class Ed25519)
@@ -586,7 +563,7 @@ pub struct CreateArgs {
     /// (External-only refusal). If omitted, the command is refused with
     /// `validation.passkey_only_rule_no_delegated_fallback`.
     #[arg(long)]
-    pub accept_no_delegated_fallback: bool,
+    accept_no_delegated_fallback: bool,
 
     /// Opt-in to installing a rule whose verifier or policy contract is
     /// mutable: it has an admin / owner storage key, or its executable is an
@@ -609,8 +586,9 @@ pub struct CreateArgs {
     /// multicall`, the rule and signer write verbs, and `smart-account
     /// migrate-verifier` for the rule's policies. A rule whose record holds
     /// policy pins while the rule has no policy on chain refuses with
-    /// `sa.pinned_policy_absent`. A rule holding an `External` signer while
-    /// its record pins no verifier refuses with `sa.pinned_verifier_absent`,
+    /// `sa.pinned_policy_absent`, and a rule with a live policy whose record
+    /// pins none with `sa.policy_pin_missing`. A rule holding an `External`
+    /// signer while its record pins no verifier refuses with `sa.pinned_verifier_absent`,
     /// a rule whose record holds eight-byte hash prefixes with
     /// `sa.wasm_pin_incomplete`, and a check that cannot run with
     /// `sa.pin_check_unavailable`.
@@ -630,7 +608,7 @@ pub struct CreateArgs {
     /// install writes none.
     /// The JSON envelope reflects `mutable_override: true`.
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to installing a rule whose verifier wasm-hash is not in the
     /// verifier allowlist (`VERIFIER_ALLOWLIST`) or among the policy Wasms the
@@ -648,19 +626,19 @@ pub struct CreateArgs {
     /// `SaContextRuleCreatedV2` row; a refused install writes none.
     /// The JSON envelope reflects `unknown_override: true`.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Auth rule-id(s) whose signers authorise this install. Repeatable.
     /// Default: `0` (the constructor-installed bootstrap rule from
     /// `accounts deploy-c`).
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append, default_values_t = [0_u32])]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Optional ledger sequence at which the rule expires. Omit (or pass
     /// `none`) for a permanent rule.
     #[arg(long, value_name = "LEDGER", default_value = "none")]
-    pub valid_until: String,
+    valid_until: String,
 
     /// Context the rule authorizes. Accepted forms:
     ///
@@ -670,7 +648,7 @@ pub struct CreateArgs {
     /// - `create-contract:<64-hex-wasm-hash>` — scopes the rule to creating a
     ///   contract with one specific 32-byte wasm hash.
     #[arg(long = "context", value_name = "SPEC", default_value = "default")]
-    pub context: String,
+    context: String,
 }
 
 /// Result envelope for `smart-account rules create`.
@@ -678,53 +656,53 @@ pub struct CreateArgs {
 /// Carries the wasm-pinning fields `pinned_verifier_wasm_hashes`,
 /// `pinned_policy_wasm_hashes`, `pinned_verifier_executable_refs`,
 /// `pinned_policy_executable_refs`, `mutable_override`, and
-/// `unknown_override` — all sourced from the `PinResult` returned by
+/// `unknown_override`, all sourced from the `PinResult` returned by
 /// `install_rule`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateResult {
+struct CreateResult {
     /// Smart-account C-strkey the rule was installed on.
-    pub smart_account: String,
+    smart_account: String,
     /// Newly minted `rule_id` (parsed from the simulated `ContextRule`
     /// return value).
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-facing rule name.
-    pub name: String,
+    name: String,
     /// Total number of signers attached (delegated + WebAuthn + Ed25519 combined).
-    pub signers_count: u32,
+    signers_count: u32,
     /// Number of delegated (ed25519 G-key) signers attached.
-    pub signer_delegated_count: u32,
+    signer_delegated_count: u32,
     /// Number of WebAuthn passkey (External) signers attached.
-    pub signer_webauthn_count: u32,
+    signer_webauthn_count: u32,
     /// Number of first-class Ed25519 (External) signers attached.
-    pub signer_ed25519_count: u32,
+    signer_ed25519_count: u32,
     /// Optional ledger expiry, `null` for permanent rules.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Each pinned verifier wasm hash in full, 64 lowercase hex characters
     /// (one per distinct External signer verifier contract).  Empty when no
     /// External signers are present.  Non-empty values confirm the
     /// wasm-hash pin was recorded.
-    pub pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
+    pinned_verifier_wasm_hashes: Vec<WasmHashPin>,
     /// Each pinned policy wasm hash in full (one per policy attached to the
     /// rule).  Empty when no policies are present.
-    pub pinned_policy_wasm_hashes: Vec<WasmHashPin>,
+    pinned_policy_wasm_hashes: Vec<WasmHashPin>,
     /// `true` when `--accept-mutable-verifier` was set AND at least one
     /// referenced contract had a mutable admin / owner key.
-    pub mutable_override: bool,
+    mutable_override: bool,
     /// `true` when `--accept-unknown-verifier` was set AND at least one
     /// referenced contract had a wasm hash outside the allowlist.
-    pub unknown_override: bool,
+    unknown_override: bool,
     /// Executable-reference pins aligned with
     /// `pinned_verifier_wasm_hashes`: an object (redacted owner, bounded
     /// tag, tag-key digest, full resolved hash) for a verifier whose
     /// executable is an external reference, `null` otherwise. Omitted when no
     /// verifier is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Executable-reference pins aligned with
     /// `pinned_policy_wasm_hashes`, in the same form. Omitted when no
     /// policy is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
 }
 
 /// Typed failure returned by [`build_rule_definition`] so `create_run` can
@@ -750,9 +728,8 @@ fn build_rule_definition(
         args.signer_delegated.len() + args.signer_webauthn.len() + args.signer_ed25519.len();
     check_rule_signer_count(signer_total).map_err(CreateRuleBuildError::Definition)?;
 
-    // `smart-account rules create` does not currently support --policy flags; if/when
-    // added, the policy-cap-check site lands here with
-    // `kind: CapKind::Policy, max: OZ_MAX_POLICIES`.
+    // `smart-account rules create` takes no policy flags; the rule is created
+    // with no policies.
     let mut signers: Vec<ContextRuleSignerInput> = Vec::with_capacity(signer_total);
 
     for s in &args.signer_delegated {
@@ -796,34 +773,13 @@ fn build_rule_definition(
 
 async fn create_run(args: &CreateArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.common.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+    let entry = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
 
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.common.output,
-            &request_id,
-        );
-    }
-
-    let definition = match build_rule_definition(args, &context, &resolved.name) {
+    let definition = match build_rule_definition(args, &entry.context, &entry.resolved.name) {
         Ok(definition) => definition,
         Err(CreateRuleBuildError::Definition(error)) => {
             if matches!(error, RuleDefinitionError::NoDelegatedFallback { .. }) {
@@ -850,12 +806,11 @@ async fn create_run(args: &CreateArgs) -> i32 {
             }
             return emit_error(
                 &WalletError::Validation(rule_definition_error(error)),
-                args.common.output,
                 &request_id,
             );
         }
         Err(CreateRuleBuildError::Wallet(error)) => {
-            return emit_error(&error, args.common.output, &request_id);
+            return emit_error(&error, &request_id);
         }
     };
     let delegated_count = args.signer_delegated.len() as u32;
@@ -863,27 +818,12 @@ async fn create_run(args: &CreateArgs) -> i32 {
     let ed25519_count = args.signer_ed25519.len() as u32;
     let valid_until = definition.valid_until;
 
-    // `create_run` builds its own context/manager here rather than going through
-    // `prepare_write_context` because it has substantial pre-validation above.
-    // The explicit `context_rule_manager()` call is required to wire the
-    // `SignersManager` for wasm-hash pin enforcement.
-    // Installation then enters the shared workflow with operator authority.
-    let ctx = match CommonHandlerContext::new_admitted(
-        args,
-        resolved,
-        profile,
-        origin,
-        &context,
-        "stellar_smart_account_rules",
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
-    };
-    let manager = match ctx.context_rule_manager() {
-        Ok(m) => m,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+    // The context-rule manager wires the `SignersManager` for wasm-hash pin
+    // enforcement. Installation then enters the shared workflow with operator
+    // authority.
+    let (ctx, manager) = match prepare_write_context(entry, args, &request_id).await {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     let signers_count = definition.signers_count();
@@ -920,7 +860,6 @@ async fn create_run(args: &CreateArgs) -> i32 {
                         detail: "unexpected rule creation stage".into(),
                     },
                 ),
-                args.common.output,
                 &request_id,
             );
         }
@@ -960,9 +899,9 @@ async fn create_run(args: &CreateArgs) -> i32 {
                 pinned_verifier_executable_refs: pin_result.verifier_executable_refs(),
                 pinned_policy_executable_refs: pin_result.policy_executable_refs(),
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -973,19 +912,19 @@ async fn create_run(args: &CreateArgs) -> i32 {
 /// Arguments for `smart-account rules get`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct GetArgs {
+struct GetArgs {
     /// Network, RPC, timeout, and output shared with read subcommands.
     #[command(flatten)]
-    pub common: CommonRulesReadArgs,
+    common: CommonRulesReadArgs,
 
     /// Rule index to fetch.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Source-account strkey for the simulation envelope. Any funded
     /// account on the target network works (read-only path; no signing).
     #[arg(long, value_name = "G_STRKEY", required = true)]
-    pub source_account: String,
+    source_account: String,
 }
 
 /// Result envelope for `smart-account rules get`. `present == false` means the
@@ -995,24 +934,24 @@ pub struct GetArgs {
 /// decoding (signers, policies, valid_until, name) is surfaced by the
 /// `smart-account rules list` enumerator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetResult {
+struct GetResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Queried rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// `true` when the rule was found, `false` when on-chain
     /// `ContextRuleNotFound` was raised.
-    pub present: bool,
+    present: bool,
 }
 
 async fn get_run(args: &GetArgs) -> i32 {
     let request_id = new_request_id();
     let resolved = resolve_profile_name(args.common.profile.as_deref());
-    let (profile, _origin) = match load_command_profile(&resolved) {
+    let (profile, _origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
+            return emit_error(&e, &request_id);
         }
     };
     let context = match network_context_for_command(
@@ -1025,25 +964,25 @@ async fn get_run(args: &GetArgs) -> i32 {
         },
     ) {
         Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
 
     let smart_account = match parse_c_strkey(&args.common.account) {
         Ok(addr) => addr,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     if let Err(e) = validate_source_account(&args.source_account) {
-        return emit_error(&e, args.common.output, &request_id);
+        return emit_error(&e, &request_id);
     }
 
     // Use the read-only builder (no SignersManager): get_rule is a simulation-
-    // only read path; there is nothing to authorise and no divergence check is
+    // only read path; there is nothing to authorize and no divergence check is
     // warranted.
     let manager = match build_readonly_manager(&context, args.common.timeout_seconds) {
         Ok(m) => m,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     match manager
@@ -1061,7 +1000,7 @@ async fn get_run(args: &GetArgs) -> i32 {
                 rule_id: args.rule_id,
                 present: true,
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
         Ok(None) => {
             info!(
@@ -1074,9 +1013,9 @@ async fn get_run(args: &GetArgs) -> i32 {
                 rule_id: args.rule_id,
                 present: false,
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -1087,65 +1026,44 @@ async fn get_run(args: &GetArgs) -> i32 {
 /// Arguments for `smart-account rules set-name`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetNameArgs {
+struct SetNameArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to rename.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New rule name.
     #[arg(long, value_name = "STRING", required = true)]
-    pub name: String,
+    name: String,
 
     /// Auth rule-id whose signers authorise this update (typically the same
     /// as `--rule-id`; OZ may permit a different rule's signers to authorise
     /// when scoped under a meta-rule). Default: `--rule-id`.
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules set-name`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetNameResult {
+struct SetNameResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Updated rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// New rule name.
-    pub name: String,
+    name: String,
 }
 
 async fn set_name_run(args: &SetNameArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.common.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+    let entry = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
-
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.common.output,
-            &request_id,
-        );
-    }
 
     // Name-length pre-flight: OZ `MAX_NAME_SIZE = 20` bytes.
     if args.name.len() > OZ_MAX_NAME_SIZE {
@@ -1154,22 +1072,11 @@ async fn set_name_run(args: &SetNameArgs) -> i32 {
                 name_len: args.name.len(),
                 max: OZ_MAX_NAME_SIZE,
             }),
-            args.common.output,
             &request_id,
         );
     }
 
-    let (ctx, manager) = match prepare_write_context(
-        &context,
-        args,
-        resolved,
-        profile,
-        origin,
-        args.common.output,
-        &request_id,
-    )
-    .await
-    {
+    let (ctx, manager) = match prepare_write_context(entry, args, &request_id).await {
         Ok(pair) => pair,
         Err(code) => return code,
     };
@@ -1201,9 +1108,9 @@ async fn set_name_run(args: &SetNameArgs) -> i32 {
                 rule_id: args.rule_id,
                 name: args.name.clone(),
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -1214,81 +1121,50 @@ async fn set_name_run(args: &SetNameArgs) -> i32 {
 /// Arguments for `smart-account rules set-valid-until`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetValidUntilArgs {
+struct SetValidUntilArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to update.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// New expiry: a u32 ledger sequence, or `none` to clear expiry
     /// (permanent rule).
     #[arg(long, value_name = "LEDGER|none", required = true)]
-    pub valid_until: String,
+    valid_until: String,
 
     /// Auth rule-id (default: `--rule-id`).
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules set-valid-until`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetValidUntilResult {
+struct SetValidUntilResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Updated rule index.
-    pub rule_id: u32,
+    rule_id: u32,
     /// New `valid_until`. `null` = permanent (`none` was passed).
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
 }
 
 async fn set_valid_until_run(args: &SetValidUntilArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.common.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+    let entry = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
 
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.common.output,
-            &request_id,
-        );
-    }
-
     let valid_until = match parse_valid_until(&args.valid_until) {
         Ok(v) => v,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
-    let (ctx, manager) = match prepare_write_context(
-        &context,
-        args,
-        resolved,
-        profile,
-        origin,
-        args.common.output,
-        &request_id,
-    )
-    .await
-    {
+    let (ctx, manager) = match prepare_write_context(entry, args, &request_id).await {
         Ok(pair) => pair,
         Err(code) => return code,
     };
@@ -1324,9 +1200,9 @@ async fn set_valid_until_run(args: &SetValidUntilArgs) -> i32 {
                 rule_id: args.rule_id,
                 valid_until,
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -1337,27 +1213,27 @@ async fn set_valid_until_run(args: &SetValidUntilArgs) -> i32 {
 /// Arguments for `smart-account rules delete`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct DeleteArgs {
+struct DeleteArgs {
     /// Network, RPC, signer, timeout, and output shared with all write subcommands.
     #[command(flatten)]
-    pub common: CommonRulesWriteArgs,
+    common: CommonRulesWriteArgs,
 
     /// Rule index to delete.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Auth rule-id (default: `--rule-id`).
     #[arg(long, value_name = "U32")]
-    pub auth_rule_id: Option<u32>,
+    auth_rule_id: Option<u32>,
 }
 
 /// Result envelope for `smart-account rules delete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeleteResult {
+struct DeleteResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Deleted rule index.
-    pub rule_id: u32,
+    rule_id: u32,
 }
 
 impl_common_args_view!(CreateArgs, common);
@@ -1367,44 +1243,13 @@ impl_common_args_view!(DeleteArgs, common);
 
 async fn delete_run(args: &DeleteArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.common.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+    let entry = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
 
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.common.output,
-            &request_id,
-        );
-    }
-
-    let (ctx, manager) = match prepare_write_context(
-        &context,
-        args,
-        resolved,
-        profile,
-        origin,
-        args.common.output,
-        &request_id,
-    )
-    .await
-    {
+    let (ctx, manager) = match prepare_write_context(entry, args, &request_id).await {
         Ok(pair) => pair,
         Err(code) => return code,
     };
@@ -1434,9 +1279,9 @@ async fn delete_run(args: &DeleteArgs) -> i32 {
                 smart_account: args.common.account.clone(),
                 rule_id: args.rule_id,
             };
-            emit_success(&result, args.common.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -1452,51 +1297,51 @@ async fn delete_run(args: &DeleteArgs) -> i32 {
 /// simulation; the Wasm-hash reads take no source account.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct VerifyPinsArgs {
+struct VerifyPinsArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Rule ID whose pinned wasm hashes to verify.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Optional profile override for the audit-log directory.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// An existing account to use as the source of the `get_context_rule`
     /// simulation. When absent, the simulation uses a sentinel source and no
     /// account is fetched. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Request timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_read_args_view!(VerifyPinsArgs);
@@ -1504,66 +1349,66 @@ impl_read_args_view!(VerifyPinsArgs);
 /// Result envelope for `smart-account rules verify-pins`.
 ///
 /// Each `*_pin_status` field is one of `"match"`, `"drift"`, `"unavailable"`,
-/// `"no_pin"`, or `"no_contracts"` (serialised via [`PinStatus`]).
+/// `"no_pin"`, or `"no_contracts"` (serialized via [`PinStatus`]).
 /// Mirrors `stellar_agent_smart_account::managers::rules::VerifyPinsResult`
 /// and adds CLI-specific chain metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VerifyPinsResult {
+struct VerifyPinsResult {
     /// Smart-account C-strkey checked.
-    pub smart_account: String,
+    smart_account: String,
     /// Rule ID checked.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Pin status for verifier contracts.
-    pub verifier_pin_status: PinStatus,
+    verifier_pin_status: PinStatus,
     /// Pin status for policy contracts.
-    pub policy_pin_status: PinStatus,
+    policy_pin_status: PinStatus,
     /// Pinned verifier wasm hashes in full (from audit log). Empty when the
     /// rule's pin record is incomplete.
-    pub pinned_verifier_hashes: Vec<WasmHashPin>,
+    pinned_verifier_hashes: Vec<WasmHashPin>,
     /// Pinned policy wasm hashes in full (from audit log). Empty when the
     /// rule's pin record is incomplete.
-    pub pinned_policy_hashes: Vec<WasmHashPin>,
+    pinned_policy_hashes: Vec<WasmHashPin>,
     /// Observed live verifier effective hashes in full (from chain); `null`
     /// for a verifier with no Wasm code, which has no hash.
-    pub observed_verifier_hashes: Vec<Option<WasmHashPin>>,
+    observed_verifier_hashes: Vec<Option<WasmHashPin>>,
     /// Observed live policy effective hashes in full (from chain); `null` for
     /// a policy with no Wasm code.
-    pub observed_policy_hashes: Vec<Option<WasmHashPin>>,
+    observed_policy_hashes: Vec<Option<WasmHashPin>>,
     /// Observed executable of each verifier, aligned with
     /// `observed_verifier_hashes`: the bounded summary of an external
     /// reference (owner, tag and resolved hash) or `"no code"`, and `null` for
     /// a plain Wasm executable. Omitted when no verifier was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_verifier_executable: Vec<Option<String>>,
+    observed_verifier_executable: Vec<Option<String>>,
     /// Observed executable of each policy, aligned with
     /// `observed_policy_hashes`, in the form of
     /// `observed_verifier_executable`. Omitted when no policy was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_policy_executable: Vec<Option<String>>,
+    observed_policy_executable: Vec<Option<String>>,
     /// Executable-reference pins (owner, tag, tag-key digest, full resolved
     /// hash) from the audit log, aligned with `pinned_verifier_hashes`,
     /// `null` at a position pinned by its Wasm hash. Omitted when no pinned
     /// verifier is an external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_verifier_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Executable-reference pins from the audit log, aligned with
     /// `pinned_policy_hashes`, in the form of
     /// `pinned_verifier_executable_refs`. Omitted when no pinned policy is an
     /// external reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
+    pinned_policy_executable_refs: Vec<Option<ExecutableRefPin>>,
     /// Mutable-contract override flag of the rule's pin record. `false`
     /// without a complete pin record.
-    pub mutable_override: bool,
+    mutable_override: bool,
     /// Unknown-wasm override flag of the rule's pin record. `false` without
     /// a complete pin record.
-    pub unknown_override: bool,
+    unknown_override: bool,
     /// Present when `verifier_pin_status` or `policy_pin_status` is
     /// `Unavailable`, carrying the inner `SaError` wire code.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unavailable_reason: Option<String>,
+    unavailable_reason: Option<String>,
     /// CAIP-2 chain ID of the network checked.
-    pub chain_id: String,
+    chain_id: String,
 }
 
 impl VerifyPinsResult {
@@ -1601,17 +1446,17 @@ fn verify_pins_exit_code(result: &VerifyPinsResult) -> i32 {
 async fn verify_pins_run(args: &VerifyPinsArgs) -> i32 {
     let request_id = new_request_id();
     let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
+            return emit_error(&e, &request_id);
         }
     };
     let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
     {
         Ok(context) => context,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
 
@@ -1624,12 +1469,12 @@ async fn verify_pins_run(args: &VerifyPinsArgs) -> i32 {
         &context,
     ) {
         Ok(ctx) => ctx,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     let manager = match ctx.context_rule_manager() {
         Ok(m) => m,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     info!(
@@ -1658,9 +1503,9 @@ async fn verify_pins_run(args: &VerifyPinsArgs) -> i32 {
                 "smart-account rules verify-pins: completed",
             );
             let exit = verify_pins_exit_code(&result);
-            emit_success(&result, args.output, &request_id, exit)
+            emit_success(&result, &request_id, exit)
         }
-        Err(e) => emit_error_sa(&e, args.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -1670,7 +1515,7 @@ async fn verify_pins_run(args: &VerifyPinsArgs) -> i32 {
 
 /// Selects how `smart-account rules add-policy` builds the install parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum PolicyKind {
+enum PolicyKind {
     /// Raw passthrough: the operator supplies `--policy-address` and a
     /// base64-XDR `--install-param` verbatim.
     Raw,
@@ -1703,12 +1548,12 @@ pub enum PolicyKind {
 /// Adds a policy contract to an existing context rule.  Two mutually-exclusive
 /// modes selected by `--kind`:
 ///
-/// - `--kind raw` (default) — the operator supplies `--policy-address` and a
+/// - `--kind raw` (default): the operator supplies `--policy-address` and a
 ///   base64-encoded XDR `ScVal` `--install-param` (standard base64, not
 ///   base64url).  The wallet passes the decoded `ScVal` through to the on-chain
 ///   `add_policy(rule_id, policy, install_param)` call without further validation
 ///   (raw passthrough).
-/// - `--kind spending-limit` — the wallet resolves the deployed OZ
+/// - `--kind spending-limit`: the wallet resolves the deployed OZ
 ///   spending-limit policy from the [`VerifierRegistry`] (or `--policy`
 ///   override), builds the `SpendingLimitAccountParams` install param from
 ///   `--limit` + `--period`, and refuses non-`CallContract` rules client-side
@@ -1717,20 +1562,19 @@ pub enum PolicyKind {
 /// The per-rule policy cap (`OZ_MAX_POLICIES = 5`) is enforced BEFORE the
 /// simulate cycle via a `get_context_rule` pre-fetch (shared by both modes).
 ///
-/// # Mainnet write defence
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet (`network.mainnet_write_forbidden`) before
-/// any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct AddPolicyArgs {
+struct AddPolicyArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to add the policy to.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Install-parameter mode. Default: `raw`.
     #[arg(
@@ -1739,14 +1583,14 @@ pub struct AddPolicyArgs {
         default_value_t = PolicyKind::Raw,
         value_name = "raw|spending-limit|simple-threshold|weighted-threshold"
     )]
-    pub kind: PolicyKind,
+    kind: PolicyKind,
 
     /// Policy contract C-strkey (raw mode).
     ///
     /// Required with `--kind raw`. Ignored with `--kind spending-limit` (use
     /// `--policy` for the typed override).
     #[arg(long, value_name = "C_STRKEY")]
-    pub policy_address: Option<String>,
+    policy_address: Option<String>,
 
     /// Base64-encoded XDR `ScVal` install parameter (raw mode).
     ///
@@ -1755,20 +1599,20 @@ pub struct AddPolicyArgs {
     /// unvalidated (raw passthrough). Use `stellar-xdr encode` or the MCP XDR
     /// tools to produce the correct encoding for a given policy type.
     #[arg(long, value_name = "SCVAL_BASE64")]
-    pub install_param: Option<String>,
+    install_param: Option<String>,
 
     /// Spending-limit in stroops (`--kind spending-limit`).
     ///
     /// Required with `--kind spending-limit`. The `i128` amount the rolling
     /// window admits before the policy panics `SpendingLimitExceeded`.
     #[arg(long, value_name = "STROOPS")]
-    pub limit: Option<i128>,
+    limit: Option<i128>,
 
     /// Rolling-window length in ledgers (`--kind spending-limit`).
     ///
     /// Required with `--kind spending-limit`.
     #[arg(long, value_name = "LEDGERS")]
-    pub period: Option<u32>,
+    period: Option<u32>,
 
     /// Spending-limit policy contract C-strkey override (`--kind spending-limit`).
     ///
@@ -1777,7 +1621,7 @@ pub struct AddPolicyArgs {
     /// `smart-account deploy-spending-limit-policy`). Only meaningful with
     /// `--kind spending-limit`.
     #[arg(long, value_name = "C_STRKEY")]
-    pub policy: Option<String>,
+    policy: Option<String>,
 
     /// Signer threshold (`--kind simple-threshold` / `--kind weighted-threshold`).
     ///
@@ -1785,13 +1629,13 @@ pub struct AddPolicyArgs {
     /// is the minimum number of signers; for `weighted-threshold` this is the
     /// minimum total weight.
     #[arg(long, value_name = "U32")]
-    pub threshold: Option<u32>,
+    threshold: Option<u32>,
 
     /// One weighted-threshold delegated (ed25519) signer as `<G_STRKEY>=<WEIGHT>`
     /// (`--kind weighted-threshold`). Repeatable.
     #[arg(long = "weighted-signer-delegated", value_name = "G_STRKEY=WEIGHT",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub weighted_signer_delegated: Vec<String>,
+    weighted_signer_delegated: Vec<String>,
 
     /// One weighted-threshold WebAuthn (passkey) signer as
     /// `<CREDENTIAL_NAME>=<WEIGHT>` (`--kind weighted-threshold`). Repeatable.
@@ -1801,7 +1645,7 @@ pub struct AddPolicyArgs {
     /// --signer-webauthn` resolves it.
     #[arg(long = "weighted-signer-webauthn", value_name = "CREDENTIAL_NAME=WEIGHT",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub weighted_signer_webauthn: Vec<String>,
+    weighted_signer_webauthn: Vec<String>,
 
     /// Opt-in to pinning a policy that is mutable: it has an admin / owner
     /// storage key, or its executable is an owner-managed external reference.
@@ -1814,7 +1658,7 @@ pub struct AddPolicyArgs {
     /// carrying the rule id. The flag does not admit an unpinnable instance
     /// (`sa.contract_instance_unsupported`).
     #[arg(long)]
-    pub accept_mutable_verifier: bool,
+    accept_mutable_verifier: bool,
 
     /// Opt-in to pinning a policy whose wasm hash is outside the policy
     /// allowlist.
@@ -1824,99 +1668,80 @@ pub struct AddPolicyArgs {
     /// flag is set, in which case the add proceeds and the audit log emits
     /// `SaUnknownContractOverride` carrying the rule id.
     #[arg(long)]
-    pub accept_unknown_verifier: bool,
+    accept_unknown_verifier: bool,
 
     /// Auth rule-id(s) whose signers authorise this operation. Default: the
     /// `--rule-id` value (the rule being modified is also the authorising rule).
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(AddPolicyArgs);
 
 /// Result envelope for `smart-account rules add-policy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddPolicyResult {
+struct AddPolicyResult {
     /// Smart-account C-strkey (unredacted in JSON envelope).
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID the policy was added to.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain policy ID assigned by the smart-account registry.
-    pub policy_id: u32,
+    policy_id: u32,
     /// Policy contract C-strkey (unredacted in JSON envelope).
-    pub policy_address: String,
+    policy_address: String,
 }
 
 async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
-
-    // Mainnet write defence — structurally refuse before any RPC call.
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.output,
-            &request_id,
-        );
-    }
 
     // Parse the smart-account address.
     let smart_account = match parse_c_strkey(&args.account) {
         Ok(addr) => addr,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     // Validate the flag combination for the selected mode and resolve the policy
@@ -1932,7 +1757,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind raw requires --policy-address",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -1944,7 +1768,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind raw requires --install-param",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -1955,7 +1778,19 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         "--limit / --period / --policy are only valid with \
                                 --kind spending-limit",
                     )),
-                    args.output,
+                    &request_id,
+                );
+            }
+            if args.threshold.is_some()
+                || !args.weighted_signer_delegated.is_empty()
+                || !args.weighted_signer_webauthn.is_empty()
+            {
+                return emit_error(
+                    &WalletError::Validation(ValidationError::address_check(
+                        "--threshold is only valid with --kind simple-threshold or \
+                                --kind weighted-threshold; --weighted-signer-delegated / \
+                                --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                    )),
                     &request_id,
                 );
             }
@@ -1967,25 +1802,22 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(format!(
                             "--policy-address: {e}"
                         ))),
-                        args.output,
                         &request_id,
                     );
                 }
             };
 
             // Decode `--install-param` from standard base64 XDR to ScVal.
-            // Raw passthrough — the wallet does NOT validate the param against the
+            // Raw passthrough: the wallet does NOT validate the param against the
             // target policy contract's expected shape.
             //
-            // Use explicit depth + length limits (depth=500, len=10 MiB) instead
-            // of `Limits::none()` to bound XDR-bomb resource exhaustion on
-            // operator-supplied input. `stellar_xdr::Limits` does not implement
-            // `Default`; the values here are the established XDR-decoder default
-            // (10 MB / 500 depth).
+            // Use explicit depth + length limits (the shared decode depth, and a
+            // 10 MiB length) instead of `Limits::none()` to bound XDR-bomb
+            // resource exhaustion on operator-supplied input.
             let install_param = match stellar_xdr::ScVal::from_xdr_base64(
                 raw_install,
                 stellar_xdr::Limits {
-                    depth: 500,
+                    depth: XDR_DECODE_MAX_DEPTH,
                     len: 10 * 1024 * 1024,
                 },
             ) {
@@ -1996,7 +1828,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                             arg: "install-param".to_owned(),
                             reason: stellar_agent_core::envelope_decode::SCVAL_XDR_FORM.to_owned(),
                         }),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2012,7 +1843,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind spending-limit requires --limit",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2024,7 +1854,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind spending-limit requires --period",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2035,7 +1864,19 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         "--policy-address / --install-param are only valid with \
                                 --kind raw (use --policy for the typed override)",
                     )),
-                    args.output,
+                    &request_id,
+                );
+            }
+            if args.threshold.is_some()
+                || !args.weighted_signer_delegated.is_empty()
+                || !args.weighted_signer_webauthn.is_empty()
+            {
+                return emit_error(
+                    &WalletError::Validation(ValidationError::address_check(
+                        "--threshold is only valid with --kind simple-threshold or \
+                                --kind weighted-threshold; --weighted-signer-delegated / \
+                                --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                    )),
                     &request_id,
                 );
             }
@@ -2044,40 +1885,23 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             // any registry lookup or network round-trip. Mirrors the OZ
             // `InvalidLimitOrPeriod` install-time constraint client-side.
             if let Err(e) = ensure_valid_spending_limit_params(limit, period) {
-                return emit_error(
-                    &WalletError::SmartAccount {
-                        wire_code: e.wire_code(),
-                        message: e.to_string(),
-                    },
-                    args.output,
-                    &request_id,
-                );
+                return emit_error_sa(&e, &request_id);
             }
 
             // Resolve the policy address: explicit `--policy` override, else the
             // network's registered spending-limit policy. Fail closed if neither.
-            let policy_address = if let Some(explicit) = &args.policy {
-                explicit.clone()
-            } else {
-                let registry = match open_verifier_registry() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return emit_error(&e, args.output, &request_id);
-                    }
-                };
-                let passphrase = context.network_passphrase();
-                match registry.spending_limit_policy_for(passphrase) {
-                    Some(entry) => entry.address.clone(),
-                    None => {
-                        return emit_error(
-                            &WalletError::Validation(ValidationError::address_check(
-                                "network: no spending-limit policy deployed; run: smart-account deploy-spending-limit-policy (or pass --policy)",
-                            )),
-                            args.output,
-                            &request_id,
-                        );
-                    }
-                }
+            let policy_address = match resolve_policy_address_override_or_registry(
+                &args.policy,
+                context.network_passphrase(),
+                "spending-limit",
+                |reg, net| {
+                    reg.spending_limit_policy_for(net)
+                        .map(|e| e.address.clone())
+                },
+                "smart-account deploy-spending-limit-policy",
+            ) {
+                Ok(a) => a,
+                Err(e) => return emit_error(&e, &request_id),
             };
 
             let policy_sc_address = match parse_c_strkey_to_smart_account(&policy_address) {
@@ -2087,7 +1911,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(format!(
                             "spending-limit policy address: {e}"
                         ))),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2096,16 +1919,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             // Build the typed SpendingLimitAccountParams install param.
             let install_param = match build_spending_limit_install_param(limit, period) {
                 Ok(v) => v,
-                Err(e) => {
-                    return emit_error(
-                        &WalletError::SmartAccount {
-                            wire_code: e.wire_code(),
-                            message: e.to_string(),
-                        },
-                        args.output,
-                        &request_id,
-                    );
-                }
+                Err(e) => return emit_error_sa(&e, &request_id),
             };
 
             (policy_address, policy_sc_address, install_param)
@@ -2118,7 +1932,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind simple-threshold requires --threshold",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2135,7 +1948,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         "--policy-address / --install-param / --limit / --period / \
                                 --weighted-signer-* are only valid with the matching --kind",
                     )),
-                    args.output,
                     &request_id,
                 );
             }
@@ -2151,7 +1963,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                 "smart-account deploy-policy --kind simple-threshold",
             ) {
                 Ok(a) => a,
-                Err(e) => return emit_error(&e, args.output, &request_id),
+                Err(e) => return emit_error(&e, &request_id),
             };
 
             let policy_sc_address = match parse_c_strkey_to_smart_account(&policy_address) {
@@ -2161,7 +1973,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(format!(
                             "simple-threshold policy address: {e}"
                         ))),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2169,16 +1980,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
 
             let install_param = match build_simple_threshold_install_param(threshold) {
                 Ok(v) => v,
-                Err(e) => {
-                    return emit_error(
-                        &WalletError::SmartAccount {
-                            wire_code: e.wire_code(),
-                            message: e.to_string(),
-                        },
-                        args.output,
-                        &request_id,
-                    );
-                }
+                Err(e) => return emit_error_sa(&e, &request_id),
             };
 
             (policy_address, policy_sc_address, install_param)
@@ -2191,7 +1993,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(
                             "--kind weighted-threshold requires --threshold",
                         )),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2206,7 +2007,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         "--policy-address / --install-param / --limit / --period are \
                                 only valid with the matching --kind",
                     )),
-                    args.output,
                     &request_id,
                 );
             }
@@ -2217,7 +2017,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         "--kind weighted-threshold requires at least one \
                                 --weighted-signer-delegated or --weighted-signer-webauthn",
                     )),
-                    args.output,
                     &request_id,
                 );
             }
@@ -2233,7 +2032,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                 "smart-account deploy-policy --kind weighted-threshold",
             ) {
                 Ok(a) => a,
-                Err(e) => return emit_error(&e, args.output, &request_id),
+                Err(e) => return emit_error(&e, &request_id),
             };
 
             let policy_sc_address = match parse_c_strkey_to_smart_account(&policy_address) {
@@ -2243,7 +2042,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                         &WalletError::Validation(ValidationError::address_check(format!(
                             "weighted-threshold policy address: {e}"
                         ))),
-                        args.output,
                         &request_id,
                     );
                 }
@@ -2256,78 +2054,40 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             for spec in &args.weighted_signer_delegated {
                 let (g_strkey, weight) = match parse_weighted_signer_flag(spec) {
                     Ok(pair) => pair,
-                    Err(e) => return emit_error(&e, args.output, &request_id),
+                    Err(e) => return emit_error(&e, &request_id),
                 };
                 if let Err(e) = parse_g_strkey_for_signer(&g_strkey) {
-                    return emit_error(&e, args.output, &request_id);
+                    return emit_error(&e, &request_id);
                 }
                 signer_weights.push((WeightedThresholdSignerInput::Delegated { g_strkey }, weight));
             }
 
             if !args.weighted_signer_webauthn.is_empty() {
-                let verifier_registry = match open_verifier_registry() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return emit_error(&e, args.output, &request_id);
-                    }
+                let passkeys = match WebAuthnSources::open(&context, &resolved.name, |e| {
+                    WalletError::Validation(ValidationError::address_check(format!(
+                        "--account: {e}"
+                    )))
+                }) {
+                    Ok(sources) => sources,
+                    Err(e) => return emit_error(&e, &request_id),
                 };
-                let network_passphrase = context.network_passphrase();
-                let verifier_entry = match verifier_registry
-                    .webauthn_verifier_for(network_passphrase)
-                {
-                    Some(e) => e,
-                    None => {
-                        return emit_error(
-                            &WalletError::Validation(ValidationError::address_check(
-                                "network: no WebAuthn verifier deployed; run: smart-account deploy-webauthn-verifier",
-                            )),
-                            args.output,
-                            &request_id,
-                        );
-                    }
-                };
-                let verifier_sc_addr = match parse_c_strkey(&verifier_entry.address) {
-                    Ok(addr) => addr,
-                    Err(e) => return emit_error(&e, args.output, &request_id),
-                };
-
-                let profile = resolved.name.clone();
-                if let Err(reason) = validate_path_component_ascii_safe(&profile) {
-                    return emit_error(
-                        &WalletError::Validation(ValidationError::address_check(format!(
-                            "the profile name is not a valid profile name: {reason}"
-                        ))),
-                        args.output,
-                        &request_id,
-                    );
-                }
-                let creds_mgr =
-                    match CredentialsManager::from_defaults_readonly(&profile, "localhost") {
-                        Ok(m) => m,
-                        Err(e) => {
-                            return emit_error(
-                                &WalletError::Validation(ValidationError::address_check(format!(
-                                    "could not open passkeys registry: {e}"
-                                ))),
-                                args.output,
-                                &request_id,
-                            );
-                        }
-                    };
 
                 for spec in &args.weighted_signer_webauthn {
                     let (credential_name, weight) = match parse_weighted_signer_flag(spec) {
                         Ok(pair) => pair,
-                        Err(e) => return emit_error(&e, args.output, &request_id),
+                        Err(e) => return emit_error(&e, &request_id),
                     };
-                    let key_data =
-                        match resolve_weighted_webauthn_key_data(&creds_mgr, &credential_name) {
-                            Ok(kd) => kd,
-                            Err(e) => return emit_error(&e, args.output, &request_id),
-                        };
+                    let key_data = match passkey_key_data(
+                        &passkeys.credentials,
+                        &credential_name,
+                        "--weighted-signer-webauthn",
+                    ) {
+                        Ok(kd) => kd,
+                        Err(e) => return emit_error(&e, &request_id),
+                    };
                     signer_weights.push((
                         WeightedThresholdSignerInput::External {
-                            verifier: verifier_sc_addr.clone(),
+                            verifier: passkeys.verifier.clone(),
                             key_data,
                         },
                         weight,
@@ -2338,16 +2098,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
             let install_param =
                 match build_weighted_threshold_install_param(&signer_weights, threshold) {
                     Ok(v) => v,
-                    Err(e) => {
-                        return emit_error(
-                            &WalletError::SmartAccount {
-                                wire_code: e.wire_code(),
-                                message: e.to_string(),
-                            },
-                            args.output,
-                            &request_id,
-                        );
-                    }
+                    Err(e) => return emit_error_sa(&e, &request_id),
                 };
 
             (policy_address, policy_sc_address, install_param)
@@ -2366,7 +2117,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
     .await
     {
         Ok(ctx) => ctx,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     // Derive the source-account strkey for the get_rule read call.
@@ -2377,7 +2128,6 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                 &WalletError::Validation(ValidationError::address_check(format!(
                     "signer.public_key(): {e}"
                 ))),
-                args.output,
                 &request_id,
             );
         }
@@ -2385,7 +2135,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
 
     let manager = match ctx.context_rule_manager() {
         Ok(m) => m,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     // Pre-simulate policy-cap check: fetch the current rule and take its policy
@@ -2395,7 +2145,7 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
     // the submit, the on-chain panic at discriminant 3011 (TooManyPolicies)
     // surfaces as `SaError::DeploymentFailed { phase: "simulate",
     // redacted_reason: <contains "3011" / "[OZ:TooManyPolicies]"> }`. Operators
-    // should re-fetch via `smart-account rules get` and retry — or pivot to the
+    // should re-fetch via `smart-account rules get` and retry, or pivot to the
     // rule-rotation pattern.
     let rule_scval = match manager
         .get_rule(smart_account.clone(), args.rule_id, &source_account_strkey)
@@ -2408,11 +2158,10 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                     "--rule-id must identify a rule on the smart account; run \
                      'smart-account list-rules' to list the rules",
                 )),
-                args.output,
                 &request_id,
             );
         }
-        Err(e) => return emit_error_sa(&e, args.output, &request_id),
+        Err(e) => return emit_error_sa(&e, &request_id),
     };
 
     // Typed spending-limit pre-flight: decode the rule's real context type from
@@ -2423,27 +2172,20 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
     if args.kind == PolicyKind::SpendingLimit {
         let rule_context = match decode_context_type_from_scval(&rule_scval) {
             Ok(c) => c,
-            Err(e) => return emit_error_sa(&e, args.output, &request_id),
+            Err(e) => return emit_error_sa(&e, &request_id),
         };
         if let Err(e) = ensure_call_contract_context_for_spending_limit(&rule_context) {
-            return emit_error(
-                &WalletError::SmartAccount {
-                    wire_code: e.wire_code(),
-                    message: e.to_string(),
-                },
-                args.output,
-                &request_id,
-            );
+            return emit_error_sa(&e, &request_id);
         }
     }
 
     let policy_count = match decode_policy_count_from_scval(&rule_scval) {
         Ok(n) => n,
-        Err(e) => return emit_error_sa(&e, args.output, &request_id),
+        Err(e) => return emit_error_sa(&e, &request_id),
     };
 
     if let Err(e) = enforce_policy_cap(policy_count) {
-        return emit_error(&WalletError::Validation(e), args.output, &request_id);
+        return emit_error(&WalletError::Validation(e), &request_id);
     }
 
     // Resolve auth_rule_ids: default to the rule being modified.
@@ -2482,11 +2224,11 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
                 smart_account: args.account.clone(),
                 rule_id: args.rule_id,
                 policy_id,
-                policy_address: policy_display.clone(),
+                policy_address: policy_display,
             };
-            emit_success(&result, args.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -2501,133 +2243,94 @@ async fn add_policy_run(args: &AddPolicyArgs) -> i32 {
 ///
 /// Removes a policy from an existing context rule by its on-chain `policy_id`.
 ///
-/// # Mainnet write defence
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet before any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct RemovePolicyArgs {
+struct RemovePolicyArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID to remove the policy from.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// On-chain policy ID to remove (from the rule's `policy_ids` registry).
     #[arg(long, value_name = "U32", required = true)]
-    pub policy_id: u32,
+    policy_id: u32,
 
     /// Auth rule-id(s) whose signers authorise this operation. Default: the
     /// `--rule-id` value.
     #[arg(long = "auth-rule-id", value_name = "U32",
           num_args = 1.., action = clap::ArgAction::Append)]
-    pub auth_rule_id: Vec<u32>,
+    auth_rule_id: Vec<u32>,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     /// Signer-source mode and Ledger derivation index.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(RemovePolicyArgs);
 
 /// Result envelope for `smart-account rules remove-policy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemovePolicyResult {
+struct RemovePolicyResult {
     /// Smart-account C-strkey (unredacted in JSON envelope).
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID the policy was removed from.
-    pub rule_id: u32,
+    rule_id: u32,
     /// On-chain policy ID that was removed.
-    pub policy_id: u32,
+    policy_id: u32,
 }
 
 async fn remove_policy_run(args: &RemovePolicyArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+    let entry = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
-
-    // Mainnet write defence — structurally refuse before any RPC call.
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.output,
-            &request_id,
-        );
-    }
 
     // Parse the smart-account address.
     let smart_account = match parse_c_strkey(&args.account) {
         Ok(addr) => addr,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
-    // Build CommonHandlerContext.
-    let ctx = match CommonHandlerContext::new_admitted(
-        args,
-        resolved,
-        profile,
-        origin,
-        &context,
-        "stellar_smart_account_rules",
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(e) => return emit_error(&e, args.output, &request_id),
-    };
-
-    let manager = match ctx.context_rule_manager() {
-        Ok(m) => m,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+    let (ctx, manager) = match prepare_write_context(entry, args, &request_id).await {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     // Resolve auth_rule_ids: default to the rule being modified.
@@ -2664,9 +2367,9 @@ async fn remove_policy_run(args: &RemovePolicyArgs) -> i32 {
                 rule_id: args.rule_id,
                 policy_id: args.policy_id,
             };
-            emit_success(&result, args.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -2681,19 +2384,19 @@ async fn remove_policy_run(args: &RemovePolicyArgs) -> i32 {
 /// No signing, no submission, no audit-log emission.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct GetSpendingLimitArgs {
+struct GetSpendingLimitArgs {
     /// Network, RPC, timeout, and output shared with read subcommands.
     #[command(flatten)]
-    pub common: CommonRulesReadArgs,
+    common: CommonRulesReadArgs,
 
     /// Context rule ID whose spending-limit policy to read.
     #[arg(long, value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Source-account strkey for the simulation envelope. Any funded
     /// account on the target network works (read-only path; no signing).
     #[arg(long, value_name = "G_STRKEY", required = true)]
-    pub source_account: String,
+    source_account: String,
 }
 
 /// Result envelope for `smart-account rules get-spending-limit`.
@@ -2703,57 +2406,57 @@ pub struct GetSpendingLimitArgs {
 /// `in_window_spent` and `remaining_budget` are exact only as of
 /// `as_of_ledger`. Forward ledger movement past that point only grows
 /// headroom (older entries fall out of the rolling window), but any
-/// intervening spend shrinks it — these values are an estimate, not a
+/// intervening spend shrinks it. These values are an estimate, not a
 /// guarantee for a future submission, which can still fail
 /// `SpendingLimitExceeded` (OZ error 3221).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetSpendingLimitResult {
+struct GetSpendingLimitResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID that was queried.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Spending-limit-policy contract C-strkey (unredacted; on-chain public
     /// identifier).
-    pub policy_address: String,
+    policy_address: String,
     /// The configured spending limit, in stroops, as a decimal string. A raw
-    /// JSON number is not used here — `serde_json::from_value` backs numbers
-    /// with `f64`, which cannot represent an i128 exactly above `2^53` — the
-    /// same convention as the MCP `stellar_rules_get` budget snapshot.
-    pub spending_limit: String,
+    /// JSON number is not used here: `serde_json::from_value` backs numbers
+    /// with `f64`, which cannot represent an i128 exactly above `2^53`. This
+    /// is the same convention as the MCP `stellar_rules_get` budget snapshot.
+    spending_limit: String,
     /// The rolling-window period, in ledgers.
-    pub period_ledgers: u32,
+    period_ledgers: u32,
     /// Sum of spend-history entries within the rolling window as of
     /// `as_of_ledger`, as a decimal string (see `spending_limit`). See the
     /// point-in-time caveat above.
-    pub in_window_spent: String,
+    in_window_spent: String,
     /// `max(0, spending_limit - in_window_spent)`, as a decimal string (see
     /// `spending_limit`). See the point-in-time caveat above.
-    pub remaining_budget: String,
+    remaining_budget: String,
     /// Ledger sequence the simulation observed; the "as of" ledger for
     /// `in_window_spent` / `remaining_budget`.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
     /// Ledger sequence at and before which history entries are excluded
     /// from `in_window_spent` (`as_of_ledger.saturating_sub(period_ledgers)`).
-    pub window_cutoff_ledger: u32,
+    window_cutoff_ledger: u32,
     /// Number of entries in the on-chain spend history (bounded by the OZ
     /// `MAX_HISTORY_ENTRIES = 1000` cap; not all necessarily in-window).
-    pub history_entries: u32,
+    history_entries: u32,
     /// The on-chain cached total, verbatim, for transparency, as a decimal
-    /// string (see `spending_limit`). NOT used to compute `in_window_spent`
-    /// — `get_spending_limit_data` performs no eviction on read, so this
+    /// string (see `spending_limit`). NOT used to compute `in_window_spent`:
+    /// `get_spending_limit_data` performs no eviction on read, so this
     /// total can include entries that have since fallen outside the rolling
     /// window.
-    pub cached_total_spent: String,
+    cached_total_spent: String,
 }
 
 async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
     let request_id = new_request_id();
     let resolved = resolve_profile_name(args.common.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
-            return emit_error(&e, args.common.output, &request_id);
+            return emit_error(&e, &request_id);
         }
     };
     let context = match network_context_for_command(
@@ -2766,17 +2469,17 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
         },
     ) {
         Ok(context) => context,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.common.account);
 
     let smart_account = match parse_c_strkey(&args.common.account) {
         Ok(addr) => addr,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     if let Err(e) = validate_source_account(&args.source_account) {
-        return emit_error(&e, args.common.output, &request_id);
+        return emit_error(&e, &request_id);
     }
 
     // Read-only inspection uses the loaded profile without resolving a signer.
@@ -2784,7 +2487,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
     let (audit_writer, audit_log_path) =
         match open_audit_writer_read_only(&profile, origin, &profile_name) {
             Ok(opened) => opened,
-            Err(e) => return emit_error(&e, args.common.output, &request_id),
+            Err(e) => return emit_error(&e, &request_id),
         };
     let manager = match construct_signers_manager_from_fields(
         &profile_name,
@@ -2795,7 +2498,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
         None,
     ) {
         Ok(m) => m,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     let policy_addr = match manager
@@ -2808,7 +2511,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
         .await
     {
         Ok(addr) => addr,
-        Err(e) => return emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => return emit_error_sa(&e, &request_id),
     };
 
     let (data, as_of_ledger) = match manager
@@ -2822,7 +2525,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
         .await
     {
         Ok(pair) => pair,
-        Err(e) => return emit_error_sa(&e, args.common.output, &request_id),
+        Err(e) => return emit_error_sa(&e, &request_id),
     };
 
     let window =
@@ -2833,7 +2536,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
 
     let policy_address = match contract_scaddress_to_strkey(&policy_addr) {
         Ok(s) => s,
-        Err(e) => return emit_error(&e, args.common.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     info!(
@@ -2857,7 +2560,7 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
         history_entries,
         cached_total_spent: data.cached_total_spent.to_string(),
     };
-    emit_success(&result, args.common.output, &request_id, 0)
+    emit_success(&result, &request_id, 0)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2870,19 +2573,19 @@ async fn get_spending_limit_run(args: &GetSpendingLimitArgs) -> i32 {
 /// NOT reset the rolling spend history (OZ `set_spending_limit` mutates only
 /// the limit; the period is immutable post-install).
 ///
-/// # Mainnet write defence
+/// # Protected profiles
 ///
-/// Structurally refuses mainnet before any RPC or signing call.
+/// Refuses mainnet and protected testnet before RPC or signing.
 #[non_exhaustive]
 #[derive(Debug, Args)]
-pub struct SetSpendingLimitArgs {
+struct SetSpendingLimitArgs {
     /// Smart-account contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Context rule ID whose spending-limit policy to retune.
     #[arg(long = "rule-id", value_name = "U32", required = true)]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Context rule ID that AUTHORIZES the retune (default: the genesis
     /// admin rule, 0). Must be admin-capable: the retune executes on the
@@ -2890,92 +2593,73 @@ pub struct SetSpendingLimitArgs {
     /// named by `--rule-id` always refuses on-chain (UnvalidatedContext) —
     /// the target rule can never authorize its own retune.
     #[arg(long = "auth-rule-id", value_name = "U32", default_value_t = 0)]
-    pub auth_rule_id: u32,
+    auth_rule_id: u32,
 
     /// New spending limit, in stroops. Must be positive.
     #[arg(long, value_name = "STROOPS", required = true)]
-    pub limit: i128,
+    limit: i128,
 
     /// Profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    profile: Option<String>,
 
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 impl_common_args_view!(SetSpendingLimitArgs);
 
 /// Result envelope for `smart-account rules set-spending-limit`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetSpendingLimitResult {
+struct SetSpendingLimitResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// Context rule ID whose spending-limit policy was retuned.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The new spending limit that was applied, in stroops, as a decimal
-    /// string. A raw JSON number is not used here — `serde_json::from_value`
+    /// string. A raw JSON number is not used here: `serde_json::from_value`
     /// backs numbers with `f64`, which cannot represent an i128 exactly
-    /// above `2^53` — the same convention as `GetSpendingLimitResult`.
-    pub new_limit: String,
+    /// above `2^53`. This is the same convention as `GetSpendingLimitResult`.
+    new_limit: String,
 }
 
 async fn set_spending_limit_run(args: &SetSpendingLimitArgs) -> i32 {
     let request_id = new_request_id();
-    let resolved = resolve_profile_name(args.profile());
-    let (profile, origin) = match load_command_profile(&resolved) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name) {
-        return emit_error(&e, args.output, &request_id);
-    }
-    let context = match network_context_for_command(&profile, &resolved.name, args.endpoint_flags())
-    {
-        Ok(context) => context,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(args.profile(), args.endpoint_flags()) {
+        Ok(entry) => entry,
+        Err(e) => return emit_error(&e, &request_id),
     };
     let account_redacted = redact_strkey_first5_last5(&args.account);
-
-    // Mainnet write defence — structurally refuse before any RPC call.
-    if context.chain_id.is_mainnet() {
-        return emit_error(
-            &WalletError::Network(NetworkError::MainnetWriteForbidden),
-            args.output,
-            &request_id,
-        );
-    }
 
     // Value pre-flight: refuse a non-positive limit before resolving a signer
     // or building any manager. `SignersManager::set_spending_limit` repeats
@@ -2986,7 +2670,6 @@ async fn set_spending_limit_run(args: &SetSpendingLimitArgs) -> i32 {
             &SaError::SpendingLimitInstallRefused {
                 reason: SPENDING_LIMIT_POSITIVE_REASON.to_owned(),
             },
-            args.output,
             &request_id,
         );
     }
@@ -3002,12 +2685,12 @@ async fn set_spending_limit_run(args: &SetSpendingLimitArgs) -> i32 {
     .await
     {
         Ok(ctx) => ctx,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     let manager = match ctx.signers_manager() {
         Ok(m) => m,
-        Err(e) => return emit_error(&e, args.output, &request_id),
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     // The manager checks that the rule holds a spending-limit policy after
@@ -3036,9 +2719,9 @@ async fn set_spending_limit_run(args: &SetSpendingLimitArgs) -> i32 {
                 rule_id: args.rule_id,
                 new_limit: args.limit.to_string(),
             };
-            emit_success(&result, args.output, &request_id, 0)
+            emit_success(&result, &request_id, 0)
         }
-        Err(e) => emit_error_sa(&e, args.output, &request_id),
+        Err(e) => emit_error_sa(&e, &request_id),
     }
 }
 
@@ -3057,14 +2740,13 @@ fn parse_c_strkey(s: &str) -> Result<SmartAccountAddress, WalletError> {
 /// Renders a contract [`stellar_xdr::ScAddress`] as its C-strkey form.
 ///
 /// Used for `get-spending-limit`'s `policy_address` output field.
-/// `identify_spending_limit_policy` always returns a contract address in
-/// practice (policies are on-chain contracts, never G-accounts) — the
-/// `Account` arm is a typed refusal rather than a silent placeholder, so a
-/// future decode-path change cannot surface a fabricated all-zero address.
+/// `identify_spending_limit_policy` returns a contract address (policies are
+/// on-chain contracts, never G-accounts); any other address is a typed
+/// refusal rather than a placeholder address.
 fn contract_scaddress_to_strkey(addr: &stellar_xdr::ScAddress) -> Result<String, WalletError> {
     match addr {
         stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(bytes))) => {
-            // `stellar_strkey` 0.0.18 returns `heapless::String<56>` from
+            // `stellar_strkey` returns `heapless::String<56>` from
             // `to_string()`, not `std::string::String`.
             Ok(stellar_strkey::Contract(*bytes)
                 .to_string()
@@ -3146,24 +2828,6 @@ fn parse_weighted_signer_flag(spec: &str) -> Result<(String, u32), WalletError> 
     Ok((identity.to_owned(), weight))
 }
 
-/// Resolves one `--weighted-signer-webauthn` credential name to the raw
-/// External-signer `key_data` bytes (`pubkey_65_bytes || credential_id_bytes`)
-/// through the shared [`webauthn_signer_key_data`] validator.
-fn resolve_weighted_webauthn_key_data(
-    creds_mgr: &CredentialsManager,
-    credential_name: &str,
-) -> Result<Vec<u8>, WalletError> {
-    let metadata = creds_mgr.show(credential_name).map_err(|_| {
-        WalletError::Validation(ValidationError::address_check("--weighted-signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials"))
-    })?;
-
-    webauthn_signer_key_data(&metadata).map_err(|error| {
-        WalletError::Validation(ValidationError::address_check(format!(
-            "--weighted-signer-webauthn: {error}"
-        )))
-    })
-}
-
 /// Parses a `--valid-until <LEDGER | none>` arg.
 fn parse_valid_until(s: &str) -> Result<Option<u32>, WalletError> {
     if s.eq_ignore_ascii_case("none") {
@@ -3189,8 +2853,8 @@ fn parse_rule_context(s: &str) -> Result<RuleContext, WalletError> {
 /// Builds a read-only [`ContextRuleManager`] (no signing, no divergence check).
 ///
 /// Used only by `smart-account rules get` which is a simulation-only read path.
-/// Write paths use the full `build_manager` which injects a `SignersManager`
-/// for the divergence check.
+/// Write paths use [`CommonHandlerContext::context_rule_manager`], which
+/// injects a `SignersManager` for the divergence check.
 fn build_readonly_manager(
     context: &NetworkContext,
     timeout_seconds: u64,
@@ -3222,14 +2886,8 @@ fn new_request_id() -> String {
 ///
 /// The rules surface emits JSON for both `Json` and `Table` formats; structured
 /// human-render is provided by the `smart-account rules list` enumerator.
-fn emit_success<T: Serialize>(
-    result: &T,
-    output: OutputFormat,
-    request_id: &str,
-    exit_code: i32,
-) -> i32 {
+fn emit_success<T: Serialize>(result: &T, request_id: &str, exit_code: i32) -> i32 {
     let envelope = Envelope::ok_with_request_id(result, request_id.to_owned());
-    let _ = output;
     render_json(&envelope);
     exit_code
 }
@@ -3241,9 +2899,8 @@ fn emit_success<T: Serialize>(
 /// JSON is emitted for both `Json` and `Table` to keep success / failure
 /// rendering consistent; structured Table rendering for the rules surface is
 /// provided by `smart-account rules list`.
-fn emit_error(err: &WalletError, output: OutputFormat, request_id: &str) -> i32 {
+fn emit_error(err: &WalletError, request_id: &str) -> i32 {
     let envelope = Envelope::<()>::err_with_request_id(err, request_id.to_owned());
-    let _ = output;
     render_json(&envelope);
     1
 }
@@ -3256,7 +2913,7 @@ fn emit_error(err: &WalletError, output: OutputFormat, request_id: &str) -> i32 
 /// `WalletError::Validation(ValidationError::SessionRuleHorizonExceeded)`
 /// because it is a pre-submission wallet-side refusal, not an on-chain
 /// smart-account failure.
-fn emit_error_sa(err: &SaError, output: OutputFormat, request_id: &str) -> i32 {
+fn emit_error_sa(err: &SaError, request_id: &str) -> i32 {
     // Route horizon-exceeded as a validation error so the CLI envelope `kind`
     // field matches the ValidationError wire code
     // `"validation.session_rule_horizon_exceeded"`.
@@ -3271,13 +2928,9 @@ fn emit_error_sa(err: &SaError, output: OutputFormat, request_id: &str) -> i32 {
             requested_horizon: *requested_horizon,
             max_horizon: *max_horizon,
         });
-        return emit_error(&wrapped, output, request_id);
+        return emit_error(&wrapped, request_id);
     }
-    let wrapped = WalletError::SmartAccount {
-        wire_code: err.wire_code(),
-        message: err.to_string(),
-    };
-    emit_error(&wrapped, output, request_id)
+    emit_error(&smart_account_error(err), request_id)
 }
 
 impl RulesArgs {
@@ -3286,10 +2939,10 @@ impl RulesArgs {
     ///
     /// `None` means the subcommand supplied no name, so
     /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
+    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
     /// subcommand itself performs. The startup advisory consumes this so it scans
     /// the audit log of the profile the command uses.
-    pub(crate) fn profile_flag(&self) -> Option<&str> {
+    pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             RulesSubcommand::Create(a) => a.common.profile.as_deref(),
             RulesSubcommand::Get(a) => a.common.profile.as_deref(),
@@ -3317,6 +2970,7 @@ mod tests {
 
     use super::*;
     use base64::Engine as _;
+    use stellar_agent_smart_account::managers::credentials::CredentialsManager;
     use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_refusal};
 
     const CONTEXT_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
@@ -3374,10 +3028,10 @@ mod tests {
         );
     }
 
-    /// The executable-reference lists are omitted when empty, serialised
+    /// The executable-reference lists are omitted when empty, serialized
     /// aligned with the hash lists when present, and default to empty for
     /// envelopes without them. Every hash, the resolved hash of a reference
-    /// pin included, is serialised in full and no `_first8` field appears.
+    /// pin included, is serialized in full and no `_first8` field appears.
     #[test]
     fn create_result_executable_refs_are_optional_and_aligned() {
         use stellar_xdr::{ContractId, Hash, ScAddress, ScString};
@@ -3542,9 +3196,8 @@ mod tests {
     /// `Err(ContextRuleCapsExceeded { kind: Signer, attempted: 16, max: 15 })`.
     #[test]
     fn create_16_delegated_signers_exceeds_cap() {
-        // 16 distinct G-strkeys. Using a single sentinel repeated would cause
-        // on-chain DuplicateSigner but the cap check fires before any network
-        // call, so the value doesn't matter for this test.
+        // One sentinel G-strkey repeated 16 times. On chain that would be a
+        // DuplicateSigner, but the cap check fires before any network call.
         const G: &str = SIMULATE_SENTINEL_G;
         let mut argv = vec![
             "test",
@@ -3564,10 +3217,9 @@ mod tests {
         let total = parsed.args.signer_delegated.len() + parsed.args.signer_webauthn.len();
         assert_eq!(total, 16);
 
-        // Call the real guard — NOT the predicate directly.
         let err = check_rule_signer_count(total)
             .map_err(rule_definition_error)
-            .expect_err("enforce_signer_cap must return Err for 16 signers");
+            .expect_err("check_rule_signer_count must return Err for 16 signers");
         let wallet_err = WalletError::Validation(err);
         assert_eq!(wallet_err.code(), "validation.context_rule_caps_exceeded");
         let msg = wallet_err.to_string();
@@ -3612,7 +3264,7 @@ mod tests {
         assert_eq!(total, 16);
         check_rule_signer_count(total)
             .map_err(rule_definition_error)
-            .expect_err("enforce_signer_cap must return Err for 16 webauthn signers");
+            .expect_err("check_rule_signer_count must return Err for 16 webauthn signers");
     }
 
     /// `--signer-ed25519` is repeatable and order-preserving; `--verifier`
@@ -3665,7 +3317,7 @@ mod tests {
         assert_eq!(total, 16);
         check_rule_signer_count(total)
             .map_err(rule_definition_error)
-            .expect_err("enforce_signer_cap must return Err for 16 ed25519 signers");
+            .expect_err("check_rule_signer_count must return Err for 16 ed25519 signers");
     }
 
     /// Mixed 8 delegated + 8 webauthn = 16 total exceeds cap.
@@ -3693,13 +3345,13 @@ mod tests {
         assert_eq!(total, 16, "8 + 8 = 16 total signers");
         check_rule_signer_count(total)
             .map_err(rule_definition_error)
-            .expect_err("enforce_signer_cap must return Err for 16 total signers");
+            .expect_err("check_rule_signer_count must return Err for 16 total signers");
     }
 
     /// Exactly 15 `--signer-delegated` does NOT trigger cap.
     ///
     /// Boundary condition: `OZ_MAX_SIGNERS` exactly is allowed.
-    /// `check_rule_signer_count` must return `Ok(())` for 15 signers — if the
+    /// `check_rule_signer_count` must return `Ok(())` for 15 signers; if the
     /// predicate were `>=` instead of `>`, this assertion would fail.
     #[test]
     fn create_exactly_15_signers_does_not_exceed_cap() {
@@ -3719,10 +3371,10 @@ mod tests {
         let parsed = CreateArgsHarness::parse_from(argv);
         let total = parsed.args.signer_delegated.len() + parsed.args.signer_webauthn.len();
         assert_eq!(total, 15, "exactly 15 signers at boundary");
-        // Must be Ok — the guard allows exactly OZ_MAX_SIGNERS signers.
+        // The guard allows exactly OZ_MAX_SIGNERS signers.
         check_rule_signer_count(total)
             .map_err(rule_definition_error)
-            .expect("enforce_signer_cap must return Ok(()) for exactly 15 signers");
+            .expect("check_rule_signer_count must return Ok(()) for exactly 15 signers");
     }
 
     /// Asserts that the wire code for `ContextRuleCapsExceeded` is stable.
@@ -4503,7 +4155,7 @@ mod tests {
         assert_eq!(round_trip.observed_policy_hashes, vec![None]);
     }
 
-    /// An envelope without the executable fields deserialises with them empty.
+    /// An envelope without the executable fields deserializes with them empty.
     #[test]
     fn verify_pins_result_without_executable_fields_deserialises_empty() {
         let json = serde_json::json!({
@@ -4599,7 +4251,7 @@ mod tests {
     //
     // Strategy: the full `add_policy_run` is async and calls the network (via
     // `manager.get_rule`), so we test the cap-check predicate directly on a
-    // synthetic `ScVal::Map` fixture — the same approach used for the signer
+    // synthetic `ScVal::Map` fixture, the same approach used for the signer
     // cap.  The fixture is built by `make_rule_scval_with_policies(n)`, which
     // constructs a decoder-valid `ContextRule` ScVal with `n` policies.
     //
@@ -4669,7 +4321,6 @@ mod tests {
             decode_policy_count_from_scval(&scval).expect("decode_policy_count_from_scval");
         assert_eq!(policy_count, 5, "5-element policy_ids must yield count=5");
 
-        // Call the real guard — NOT the predicate directly.
         let err = enforce_policy_cap(policy_count)
             .expect_err("enforce_policy_cap must return Err for policy_count=5 (attempted=6)");
         let wallet_err = WalletError::Validation(err);
@@ -4697,7 +4348,7 @@ mod tests {
             decode_policy_count_from_scval(&scval).expect("decode_policy_count_from_scval");
         assert_eq!(policy_count, 4, "4-element policy_ids must yield count=4");
 
-        // Must be Ok — adding a 5th policy to a 4-policy rule is within cap.
+        // Adding a 5th policy to a 4-policy rule is within the cap.
         enforce_policy_cap(policy_count)
             .expect("enforce_policy_cap must return Ok(()) for policy_count=4 (attempted=5)");
     }
@@ -4771,9 +4422,6 @@ mod tests {
         );
     }
 
-    /// An unrecognised `--kind` value is a clap grammar error, not a runtime
-    /// refusal — the four valid values are `raw`, `spending-limit`,
-    /// `simple-threshold`, `weighted-threshold`.
     /// The two pin overrides default to `false` on `rules add-policy`, and
     /// each flag sets only its own field.
     #[test]
@@ -4808,6 +4456,9 @@ mod tests {
         assert!(parsed.args.accept_unknown_verifier);
     }
 
+    /// An unrecognized `--kind` value is a clap grammar error, not a runtime
+    /// refusal. The four valid values are `raw`, `spending-limit`,
+    /// `simple-threshold`, and `weighted-threshold`.
     #[test]
     fn add_policy_args_unknown_kind_is_grammar_error() {
         let result = AddPolicyArgsHarness::try_parse_from([
@@ -4967,7 +4618,7 @@ mod tests {
 
     /// Verifies that `unknown_override: true` appears in the JSON envelope
     /// when a rule was installed with `--accept-unknown-verifier`: the
-    /// install-time override flags are sourced from the `SaContextRuleCreated`
+    /// install-time override flags are sourced from the `SaContextRuleCreatedV2`
     /// audit row and must be surfaced in the CLI output.
     #[test]
     fn verify_pins_result_unknown_override_appears_in_json() {
@@ -5017,33 +4668,16 @@ mod tests {
     // `smart-account rules list` and `smart-account list-rules` produce identical JSON
     // envelopes against the same inputs.
     //
-    // The dispatch-site log must carry the operator-invoked command name
-    // verbatim so forensic audit-log correlation is unambiguous.
-    //
-    // Three properties are verified:
-    //
-    // Compile-time identity: `ListArgs` is a type alias for
-    // `sa_list_rules::ListRulesArgs`. The alias identity is enforced at compile
-    // time; assigning one type where the other is expected proves they are the
-    // same type.
-    //
-    // JSON envelope byte-identity: `ListRulesResult` from `sa::list_rules` is the
-    // shared wire type; both surfaces delegate to the same `run` function and
-    // produce the same `ListRulesResult`. Structural identity is asserted by
-    // serialising a fixed `ListRulesResult` value twice and comparing the strings.
-    //
-    // Dispatch-site log: `list_rules_run` emits a `tracing::info!` row with
-    // `command = "smart-account rules list"` BEFORE delegating to `sa_list_rules::run`.
-    // The row is captured via `CaptureWriter` + `tracing_subscriber::fmt()` by
-    // invoking only the info! call directly (not the full async handler, which
-    // would require a live RPC endpoint).
+    // `ListArgs` is a type alias for `sa_list_rules::ListRulesArgs`, so the
+    // alias identity holds at compile time. `ListRulesResult` from
+    // `sa::list_rules` is the shared wire type; both surfaces delegate to the
+    // same `run` function.
 
     /// JSON envelope byte-identity by construction.
     ///
     /// Both `smart-account rules list` and `smart-account list-rules` share the same
     /// `ListRulesResult` wire type from `sa::list_rules`.  A fixed value is
-    /// serialised twice and the byte strings must be identical, confirming that
-    /// there is no divergent serialisation path.
+    /// serialized twice and the byte strings must be identical.
     #[test]
     fn wallet_rules_list_and_sa_list_rules_emit_byte_identical_json() {
         // Construct a representative ListRulesResult value (same struct type
@@ -5065,8 +4699,8 @@ mod tests {
             audit_log_missing: vec![],
         };
 
-        // Serialise via the `smart-account rules list` path (delegates to sa_list_rules).
-        // Both surfaces use the same function and the same type; the serialised
+        // Serialize via the `smart-account rules list` path (delegates to sa_list_rules).
+        // Both surfaces use the same function and the same type; the serialized
         // bytes must be identical.
         let json_via_rules_list = serde_json::to_string(&result).unwrap();
 
@@ -5117,7 +4751,7 @@ mod tests {
     /// - `--auth-rule-id` defaults to `[0]` and is repeatable
     /// - `--valid-until none` parses as the string "none"
     /// - `--valid-until 12345` parses as the string "12345"
-    /// - Signer-source flags are mutually exclusive (three-way group)
+    /// - Signer-source flags are mutually exclusive (two-way group)
     #[test]
     fn create_args_signer_delegated_repeatable_and_auth_rule_id_defaults() {
         // Multi-delegated and repeated --auth-rule-id.
@@ -5641,6 +5275,127 @@ mod tests {
         );
     }
 
+    // ── add-policy unused threshold and weighted-signer flags ─────────────────
+
+    /// `--kind raw` with --threshold is refused before any network call.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_raw_rejects_threshold() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut args = add_policy_args(PolicyKind::Raw);
+        args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+        args.install_param = Some("AAAAAA==".to_owned());
+        args.threshold = Some(2);
+        args.rpc_url = Some(fixture.rpc.https_uri());
+        args.account = contract_strkey(7);
+        let code = add_policy_run(&args).await;
+        assert_eq!(code, 1, "raw mode must reject --threshold");
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &[
+                "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+            ],
+        );
+    }
+
+    /// `--kind spending-limit` with --threshold is refused before any network
+    /// call.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_spending_limit_rejects_threshold() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut args = add_policy_args(PolicyKind::SpendingLimit);
+        args.limit = Some(10_000_000);
+        args.period = Some(17_280);
+        args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+        args.threshold = Some(2);
+        args.rpc_url = Some(fixture.rpc.https_uri());
+        args.account = contract_strkey(7);
+        let code = add_policy_run(&args).await;
+        assert_eq!(code, 1, "spending-limit mode must reject --threshold");
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &[
+                "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+            ],
+        );
+    }
+
+    /// `--kind raw` with a weighted signer flag is refused before any network
+    /// call, exercising each flag independently.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_raw_rejects_weighted_signer_flags() {
+        for (flag, delegated) in [
+            ("--weighted-signer-delegated", true),
+            ("--weighted-signer-webauthn", false),
+        ] {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            let mut args = add_policy_args(PolicyKind::Raw);
+            args.policy_address = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+            args.install_param = Some("AAAAAA==".to_owned());
+            args.rpc_url = Some(fixture.rpc.https_uri());
+            args.account = contract_strkey(7);
+            if delegated {
+                args.weighted_signer_delegated =
+                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
+            } else {
+                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
+            }
+            let code = add_policy_run(&args).await;
+            assert_eq!(
+                code, 1,
+                "raw mode must reject the {flag} weighted-signer flag"
+            );
+            fixture.assert_refusal(
+                Some("validation.address_invalid"),
+                &[
+                    "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                    "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                ],
+            );
+        }
+    }
+
+    /// `--kind spending-limit` with a weighted signer flag is refused before any
+    /// network call, exercising each flag independently.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_spending_limit_rejects_weighted_signer_flags() {
+        for (flag, delegated) in [
+            ("--weighted-signer-delegated", true),
+            ("--weighted-signer-webauthn", false),
+        ] {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            let mut args = add_policy_args(PolicyKind::SpendingLimit);
+            args.limit = Some(10_000_000);
+            args.period = Some(17_280);
+            args.policy = Some(ADD_POLICY_TEST_ACCOUNT.to_owned());
+            args.rpc_url = Some(fixture.rpc.https_uri());
+            args.account = contract_strkey(7);
+            if delegated {
+                args.weighted_signer_delegated =
+                    vec![format!("{}=1", stellar_strkey::ed25519::PublicKey([9; 32]))];
+            } else {
+                args.weighted_signer_webauthn = vec!["credential=1".to_owned()];
+            }
+            let code = add_policy_run(&args).await;
+            assert_eq!(
+                code, 1,
+                "spending-limit mode must reject the {flag} weighted-signer flag"
+            );
+            fixture.assert_refusal(
+                Some("validation.address_invalid"),
+                &[
+                    "--threshold is only valid with --kind simple-threshold or --kind weighted-threshold",
+                    "--weighted-signer-delegated / --weighted-signer-webauthn are only valid with --kind weighted-threshold",
+                ],
+            );
+        }
+    }
+
     // ── add-policy --kind weighted-threshold pre-flight tests ─────────────────
 
     /// `--kind weighted-threshold` without `--threshold` is refused before any
@@ -5797,6 +5552,41 @@ mod tests {
         );
     }
 
+    /// A registry WebAuthn verifier address that does not parse refuses
+    /// `--weighted-signer-webauthn` as `validation.address_invalid` under
+    /// `--account`, before any network call.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn add_policy_weighted_threshold_refuses_an_unparsable_webauthn_verifier() {
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let registry_path = fixture.sandbox.path().join("bad-networks.toml");
+        let mut registry = VerifierRegistry::open_at(registry_path.clone()).unwrap();
+        registry
+            .record_webauthn_verifier(
+                testnet_net_ctx("default").network_passphrase(),
+                "NOT_A_CONTRACT".to_owned(),
+                "h".into(),
+            )
+            .unwrap();
+        registry.persist().unwrap();
+        let _registry = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            stellar_agent_smart_account::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV,
+            Some(registry_path.as_os_str()),
+        );
+
+        let mut args = add_policy_args(PolicyKind::WeightedThreshold);
+        args.threshold = Some(1);
+        args.weighted_signer_webauthn = vec!["pk=1".to_owned()];
+        args.policy = Some(contract_strkey(8));
+        args.rpc_url = Some(fixture.rpc.https_uri());
+        args.account = contract_strkey(7);
+        let code = add_policy_run(&args).await;
+
+        assert_eq!(code, 1, "an unparsable WebAuthn verifier must be refused");
+        fixture.assert_refusal(Some("validation.address_invalid"), &["--account: "]);
+    }
+
     // ── parse_weighted_signer_flag ─────────────────────────────────────────────
 
     /// A well-formed `<identity>=<weight>` flag parses to the expected pair.
@@ -5945,7 +5735,7 @@ mod tests {
         assert_eq!(parsed.args.rule_id, 4);
         assert_eq!(parsed.args.limit, 10_000_000_i128);
         // --auth-rule-id omitted: MUST default to 0 (the genesis admin rule),
-        // never to --rule-id — the CallContract rule being retuned can never
+        // never to --rule-id: the CallContract rule being retuned can never
         // authorize its own retune (on-chain UnvalidatedContext, 3002).
         assert_eq!(parsed.args.auth_rule_id, 0);
     }
@@ -6678,8 +6468,9 @@ mod tests {
 
             let creds_mgr = CredentialsManager::from_defaults_readonly(profile, "localhost")
                 .expect("passkeys registry opens");
-            let weighted_bytes = resolve_weighted_webauthn_key_data(&creds_mgr, "passkey")
-                .expect("weighted add-policy must accept 1-byte and 191-byte credential ids");
+            let weighted_bytes =
+                passkey_key_data(&creds_mgr, "passkey", "--weighted-signer-webauthn")
+                    .expect("weighted add-policy must accept 1-byte and 191-byte credential ids");
             assert_eq!(
                 weighted_bytes, expected_bytes,
                 "weighted add-policy id_len={id_len}"
@@ -6783,8 +6574,9 @@ mod tests {
 
             let creds_mgr = CredentialsManager::from_defaults_readonly(profile, "localhost")
                 .expect("passkeys registry opens");
-            let weighted_err = resolve_weighted_webauthn_key_data(&creds_mgr, "passkey")
-                .expect_err("weighted add-policy must refuse malformed passkey");
+            let weighted_err =
+                passkey_key_data(&creds_mgr, "passkey", "--weighted-signer-webauthn")
+                    .expect_err("weighted add-policy must refuse malformed passkey");
             assert_eq!(weighted_err.code(), "validation.address_invalid", "{label}");
             assert_eq!(
                 weighted_err.to_string(),
@@ -6859,14 +6651,14 @@ mod tests {
         expected_valid.extend_from_slice(&valid_pubkey);
         expected_valid.extend_from_slice(&id_valid);
         assert_eq!(
-            resolve_weighted_webauthn_key_data(&mgr, "valid").unwrap(),
+            passkey_key_data(&mgr, "valid", "--weighted-signer-webauthn").unwrap(),
             expected_valid
         );
 
         let mut expected_191 = Vec::with_capacity(65 + id_191.len());
         expected_191.extend_from_slice(&valid_pubkey);
         expected_191.extend_from_slice(&id_191);
-        let decoded_191 = resolve_weighted_webauthn_key_data(&mgr, "max-191").unwrap();
+        let decoded_191 = passkey_key_data(&mgr, "max-191", "--weighted-signer-webauthn").unwrap();
         assert_eq!(decoded_191.len(), 256);
         assert_eq!(decoded_191, expected_191);
 
@@ -6876,7 +6668,7 @@ mod tests {
             ("over-192", "resolved pubkey_data is 257 bytes, max is 256"),
             ("missing", "names a passkey credential that cannot be read"),
         ] {
-            let err = resolve_weighted_webauthn_key_data(&mgr, name).unwrap_err();
+            let err = passkey_key_data(&mgr, name, "--weighted-signer-webauthn").unwrap_err();
             let msg = err.to_string();
             assert!(
                 msg.contains("--weighted-signer-webauthn"),

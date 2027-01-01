@@ -1,27 +1,14 @@
-//! Typed, XDR-free claim preview and pure guard functions.
+//! The claim preview and the guards that turn it into refusals.
 //!
-//! [`ClaimPreview::build`] projects a fetched `ClaimableBalanceEntry` plus
-//! the claiming account's identity and the current time into a
-//! JSON-serialisable preview. Building the preview does not itself submit
-//! anything on-chain; it also does not refuse on "not a claimant" or
-//! "predicate not satisfied" — those are informational fields on the
-//! preview. [`require_claimant`], [`require_predicate_satisfied`], and
-//! [`check_trustline`] are the pure guard functions a driver (CLI/MCP verb)
-//! calls to turn that informational state into the fail-closed
-//! `claim.not_claimant` / `claim.predicate_not_satisfied` /
-//! `claim.trustline_*` refusals documented in the crate's guard surface.
-//!
-//! `ClaimPreview::build` DOES fail closed on
-//! [`crate::error::ClaimError::PredicateUnsupported`]: a claimant predicate
-//! the evaluator refuses to interpret (see [`crate::predicate`]) is a
-//! malformed-input condition, not an informational state to display.
+//! A preview of an account that is not a claimant, or whose predicate is not
+//! satisfied, is still built, so that the operator can see why. The caller
+//! must run the guards before it signs. [`crate::entry::guard_claim`] runs them in
+//! order, the trustline guard only when the claimant needs a trustline.
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload};
-use stellar_agent_network::mainnet::canonical::{
-    CanonicalPart, CanonicalRefusal, exact_asset, require_exact_claim_asset,
-};
+use stellar_agent_core::approval::IntentAsset;
+use stellar_agent_network::checked::canonical::require_exact_claim_asset;
 use stellar_xdr::{ClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant};
 
 use crate::entry::TrustlineState;
@@ -29,109 +16,74 @@ use crate::error::ClaimError;
 use crate::id::BalanceId;
 use crate::predicate::{self, ClaimabilityWindow};
 
-/// The `CLAIMABLE_BALANCE_CLAWBACK_ENABLED_FLAG` bit (`0x1`) of
-/// `ClaimableBalanceEntryExtensionV1.flags`, per CAP-35 ("Asset Clawback").
-/// `stellar-xdr` does not generate a named enum for this flag — the field is
-/// a raw `u32` — so the bit value is asserted here directly.
+/// `CLAIMABLE_BALANCE_CLAWBACK_ENABLED_FLAG` of CAP-35. `stellar-xdr` types
+/// the flags as a plain `u32` here.
 const CLAWBACK_ENABLED_FLAG: u32 = 1;
 
-/// A single claimant entry, as shown to the operator.
+/// One claimant of the balance, for display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimantView {
     /// The claimant's G-strkey.
     pub destination: String,
-    /// The top-level discriminant name of the claimant's predicate (e.g.
-    /// `"Unconditional"`, `"And"`, `"BeforeAbsoluteTime"`) — a display hint,
-    /// not a full predicate rendering.
+    /// The name of the outermost predicate form, such as `"And"`. It does not
+    /// show the conditions inside.
     pub predicate_kind: String,
 }
 
-/// A typed, JSON-serialisable, XDR-free preview of a proposed
-/// `ClaimClaimableBalance` operation.
+/// What the operator sees of a claim, as JSON without XDR.
 ///
-/// # No `sponsor` field
-///
-/// `getLedgerEntries` (this crate's only RPC read path — see
-/// [`crate::entry`]) returns `LedgerEntryData`, which does not carry the
-/// sponsorship information stored on the enclosing `LedgerEntry.ext`. This
-/// preview therefore cannot report who (if anyone) sponsors the balance's
-/// base reserve. This is not a gap in the claim guard surface: the claiming
-/// account itself never pays or reclaims a reserve for a claimable balance
-/// it claims; the crate root docs carry the "no claimant reserve check"
-/// rationale.
+/// It names no sponsor: the `LedgerEntryData` that the wallet reads does not
+/// carry one.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimPreview {
-    /// The canonical 72-hex-character balance id.
+    /// The balance id as 72 hex characters.
     pub balance_id_hex72: String,
-    /// The `B...` strkey rendering of the balance id.
+    /// The balance id as a `B...` strkey.
     pub balance_id_strkey: String,
-    /// The asset code, or `None` for the native XLM asset.
+    /// The asset code, or `None` for XLM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_code: Option<String>,
-    /// The asset issuer G-strkey, or `None` for the native XLM asset.
+    /// The G-strkey of the asset issuer, or `None` for XLM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_issuer: Option<String>,
-    /// The balance amount, in stroops.
-    ///
-    /// Encoded as a decimal string on the wire (`serde(with =
-    /// "stellar_agent_core::wire_stroops::i64")`): a JSON number backed by
-    /// `f64` cannot represent an `i64` stroop amount exactly once it exceeds
-    /// `2^53`. The field's Rust type stays `i64` for internal arithmetic
-    /// (`check_trustline`, headroom checks); only the wire encoding changes.
+    /// The amount in stroops. It is a decimal string in JSON, because a JSON
+    /// number loses precision above `2^53`.
     #[serde(with = "stellar_agent_core::wire_stroops::i64")]
     pub amount_stroops: i64,
-    /// The balance amount, formatted as a fixed-point decimal string at the
-    /// Stellar protocol's 7-decimal-place unit (e.g. `"12.5000000"`).
+    /// The amount in whole units with seven decimals, such as `"12.5000000"`.
     pub amount_display: String,
-    /// All claimants on the entry, in on-ledger order (the order that
-    /// determines first-match precedence).
+    /// All claimants in ledger order.
     pub claimants: Vec<ClaimantView>,
-    /// Whether `claimant_account` (the account passed to
-    /// [`ClaimPreview::build`]) is a claimant on this entry.
-    ///
-    /// Determined by **first-matching-claimant order**: the first claimant
-    /// entry whose destination equals `claimant_account`, matching
-    /// stellar-core's own claim-authorization semantics (not "any claimant
-    /// entry with that destination is satisfied").
+    /// Whether the account passed to [`ClaimPreview::build`] is a claimant.
     pub is_claimant: bool,
-    /// The matched claimant's predicate verdict at `now`, when
-    /// `is_claimant` is `true`. `None` when `is_claimant` is `false`.
+    /// Whether the predicate holds at the evaluated time. `None` when the
+    /// account is not a claimant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicate_satisfied: Option<bool>,
-    /// The claimability window derivable from the matched claimant's
-    /// predicate structure, when `is_claimant` is `true`. Both bounds are
-    /// `None` when not exactly derivable (see [`crate::predicate::derive_window`]);
-    /// defaulted when `is_claimant` is `false`.
+    /// The known time bounds of the matched claimant's predicate. Both are
+    /// `None` when the account is not a claimant.
     pub window: ClaimabilityWindow,
-    /// Whether the balance's `ClaimableBalanceEntryExtensionV1` clawback
-    /// flag is set.
-    ///
-    /// Informational only — not a guard. For a non-native asset the
-    /// clawback posture was already disclosed and accepted when the
-    /// trustline was created (see the `trustline` verb's clawback gate);
-    /// the native asset can never carry clawback.
+    /// Whether the issuer can claw the balance back. The guards ignore it: it
+    /// is shown to the operator and refuses nothing.
     pub clawback_enabled: bool,
 }
 
 impl ClaimPreview {
-    /// Builds a [`ClaimPreview`] from a fetched entry.
+    /// Builds the preview of `entry` for `claimant_account`, a G-strkey, at
+    /// `now` in Unix seconds.
     ///
-    /// `claimant_account` is the wallet's own G-strkey; `now` is a Unix
-    /// timestamp (wall-clock time at preview build — see the crate-level
-    /// documentation for why on-chain evaluation at apply-ledger close time
-    /// can still diverge from this preview near a predicate boundary).
+    /// Like stellar-core, it uses only the first claimant with that account. A
+    /// later one with a satisfied predicate does not help.
     ///
     /// # Errors
     ///
-    /// Returns `protocol.xdr_codec_failed` for an asset with invalid alphabet,
-    /// padding or width, before callers can query its trustline or witness it.
-    /// Returns [`ClaimError::PredicateUnsupported`] when `claimant_account`
-    /// is a claimant (first match) and that claimant's predicate is one of
-    /// the fail-closed forms documented in [`crate::predicate`]. An
-    /// unsupported predicate on a claimant OTHER than `claimant_account` does
-    /// not affect this call — only the first-matching claimant's predicate
-    /// is evaluated.
+    /// - [`ClaimError::Wallet`] with `protocol.xdr_codec_failed` when the asset
+    ///   code has an invalid character, padding or width. The caller then never
+    ///   looks up or signs for an asset whose name it would show wrongly.
+    /// - [`ClaimError::PredicateUnsupported`] when evaluating the predicate of
+    ///   the matched claimant reaches a refused form of [`crate::predicate`].
+    ///   The predicates of other claimants are not evaluated.
     pub fn build(
         entry: &ClaimableBalanceEntry,
         claimant_account: &str,
@@ -194,62 +146,11 @@ impl ClaimPreview {
     }
 }
 
-/// A claim a canonical intent no longer authorizes.
-#[derive(Debug, thiserror::Error)]
-pub enum IntentClaimRefusal {
-    /// The balance read now differs from the intent's balance id, asset or
-    /// amount, or the intent is not a claim.
-    #[error(transparent)]
-    Changed(#[from] CanonicalRefusal),
-    /// The claimant or predicate guard refuses.
-    #[error(transparent)]
-    Claim(#[from] ClaimError),
-}
-
-/// The preview of `entry` for the claim `intent` names, at `now`, once the
-/// guards of a rebuilt claim pass.
-///
-/// The entry read now must hold the intent's balance id, asset and amount.
-/// The asset compares in its canonical width, as the envelope matcher reads
-/// it, so a four-character code in the twelve-byte form refuses. The
-/// intent's claimant must appear on it, and the predicate of its first
-/// matching claimant must hold at `now`; a later claimant entry for the same
-/// account does not count.
+/// Refuses when the account of the preview is not a claimant.
 ///
 /// # Errors
 ///
-/// [`IntentClaimRefusal::Changed`] for another intent kind, balance, asset or
-/// amount; [`IntentClaimRefusal::Claim`] with the errors of
-/// [`ClaimPreview::build`], [`require_claimant`] and
-/// [`require_predicate_satisfied`].
-pub fn require_intent_claim(
-    entry: &ClaimableBalanceEntry,
-    intent: &ClassicIntent,
-    now: u64,
-) -> Result<ClaimPreview, IntentClaimRefusal> {
-    let changed = |part| IntentClaimRefusal::Changed(CanonicalRefusal::Mismatch(part));
-    let IntentPayload::Claim { claimant, .. } = intent.payload() else {
-        return Err(changed(CanonicalPart::Operation));
-    };
-    exact_asset(&entry.asset).ok_or_else(|| changed(CanonicalPart::ClaimFacts))?;
-    let preview = ClaimPreview::build(entry, claimant, now)?;
-    require_claimant(&preview)?;
-    require_predicate_satisfied(&preview)?;
-    let payload = stellar_agent_network::mainnet::canonical::claim_payload(
-        &entry.balance_id,
-        claimant,
-        entry,
-    )?;
-    stellar_agent_network::mainnet::canonical::require_claim_payload(intent, &payload)?;
-    Ok(preview)
-}
-
-/// Refuses unless `preview.is_claimant` is `true`.
-///
-/// # Errors
-///
-/// Returns [`ClaimError::NotClaimant`] when the account is not a claimant on
-/// the entry.
+/// Returns [`ClaimError::NotClaimant`].
 pub fn require_claimant(preview: &ClaimPreview) -> Result<(), ClaimError> {
     if preview.is_claimant {
         Ok(())
@@ -258,14 +159,12 @@ pub fn require_claimant(preview: &ClaimPreview) -> Result<(), ClaimError> {
     }
 }
 
-/// Refuses unless the matched claimant's predicate is currently satisfied.
+/// Refuses when the predicate did not hold at the time of the preview.
 ///
 /// # Errors
 ///
-/// Returns [`ClaimError::PredicateNotSatisfied`] when
-/// `preview.predicate_satisfied` is `Some(false)` or `None` (the latter
-/// meaning the account is not even a claimant — callers should call
-/// [`require_claimant`] first for a more specific error in that case).
+/// Returns [`ClaimError::PredicateNotSatisfied`], also when the account is not
+/// a claimant. Call [`require_claimant`] first to get the precise code.
 pub fn require_predicate_satisfied(preview: &ClaimPreview) -> Result<(), ClaimError> {
     match preview.predicate_satisfied {
         Some(true) => Ok(()),
@@ -278,30 +177,33 @@ pub fn require_predicate_satisfied(preview: &ClaimPreview) -> Result<(), ClaimEr
     }
 }
 
-/// Builds a human-readable hint from a claimability window.
+/// The window holds only the outer bounds of the predicate, so each text names a
+/// necessary condition and never promises that a claim succeeds.
 fn window_hint(window: &ClaimabilityWindow) -> String {
     match (window.valid_from, window.valid_until) {
-        (Some(from), Some(until)) => {
-            format!("claimable between unix time {from} and {until}")
+        (Some(from), Some(until)) if from >= until => {
+            "the conditions of this claimant can never be met".to_owned()
         }
-        (Some(from), None) => format!("claimable once unix time reaches {from}"),
+        (Some(from), Some(until)) => {
+            format!("claimable only between unix time {from} and {until}")
+        }
+        (Some(from), None) => format!("not claimable before unix time {from}"),
         (None, Some(until)) => format!("claimable only before unix time {until}"),
         (None, None) => "this balance is not currently claimable".to_owned(),
     }
 }
 
-/// Guards a non-native claim against the claiming account's trustline state.
+/// Refuses when the trustline cannot receive the amount.
 ///
-/// The native asset short-circuits `Ok(())` — a native claim never requires
-/// a trustline.
+/// XLM needs no trustline: without an asset code or issuer the check passes. The
+/// issuer of an asset needs none either; do not run the check for it.
 ///
 /// # Errors
 ///
-/// - [`ClaimError::TrustlineMissing`] when `state.exists` is `false`.
-/// - [`ClaimError::TrustlineNotAuthorized`] when the trustline exists but
-///   `state.authorized` is `false`.
-/// - [`ClaimError::TrustlineLimit`] when `state.limit - state.balance <
-///   amount_stroops`.
+/// - [`ClaimError::TrustlineMissing`] when there is no trustline.
+/// - [`ClaimError::TrustlineNotAuthorized`] when it is not fully authorized.
+/// - [`ClaimError::TrustlineLimit`] when the amount exceeds the limit minus the
+///   balance and the buying liabilities.
 pub fn check_trustline(
     state: &TrustlineState,
     asset_code: Option<&str>,
@@ -309,7 +211,6 @@ pub fn check_trustline(
     amount_stroops: i64,
 ) -> Result<(), ClaimError> {
     let (Some(code), Some(issuer)) = (asset_code, asset_issuer) else {
-        // Native asset: no trustline is required.
         return Ok(());
     };
 
@@ -325,7 +226,10 @@ pub fn check_trustline(
             issuer: issuer.to_owned(),
         });
     }
-    let headroom = state.limit.saturating_sub(state.balance);
+    let headroom = state
+        .limit
+        .saturating_sub(state.balance)
+        .saturating_sub(state.buying_liabilities);
     if headroom < amount_stroops {
         return Err(ClaimError::TrustlineLimit {
             code: code.to_owned(),
@@ -337,14 +241,6 @@ pub fn check_trustline(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Small local helpers (XDR → display types)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolves a `stellar_xdr::AccountId` to a G-strkey.
-///
-/// Infallible for XDR-decoded keys (the only ed25519-keyed `PublicKey`
-/// variant the protocol currently defines).
 fn account_id_to_strkey(account_id: &stellar_xdr::AccountId) -> String {
     let stellar_xdr::AccountId(ref pk) = *account_id;
     match pk {
@@ -371,7 +267,6 @@ mod tests {
     };
 
     use super::*;
-    use stellar_agent_core::approval::IntentAsset;
 
     const CLAIMANT_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
     const OTHER_G: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
@@ -636,16 +531,39 @@ mod tests {
 
     #[test]
     fn require_predicate_satisfied_errs_with_window_hint() {
-        let entry = entry_with_claimants(
-            Asset::Native,
-            10_000_000,
-            vec![(CLAIMANT_G, ClaimPredicate::BeforeAbsoluteTime(500))],
-            ClaimableBalanceEntryExt::V0,
-        );
-        let preview = ClaimPreview::build(&entry, CLAIMANT_G, 1_000).unwrap();
-        let err = require_predicate_satisfied(&preview).expect_err("must refuse");
-        assert_eq!(err.code(), "claim.predicate_not_satisfied");
-        assert!(format!("{err}").contains("500"));
+        let before = ClaimPredicate::BeforeAbsoluteTime;
+        let from = |time| ClaimPredicate::Not(Some(Box::new(before(time))));
+        let both = |first, second| ClaimPredicate::And(vec![first, second].try_into().unwrap());
+        for (predicate, hint) in [
+            (before(500), "claimable only before unix time 500"),
+            (from(2_000), "not claimable before unix time 2000"),
+            (
+                both(from(2_000), before(3_000)),
+                "claimable only between unix time 2000 and 3000",
+            ),
+            (
+                both(from(500), before(500)),
+                "the conditions of this claimant can never be met",
+            ),
+            (
+                both(from(2_000), before(500)),
+                "the conditions of this claimant can never be met",
+            ),
+        ] {
+            let entry = entry_with_claimants(
+                Asset::Native,
+                10_000_000,
+                vec![(CLAIMANT_G, predicate)],
+                ClaimableBalanceEntryExt::V0,
+            );
+            let preview = ClaimPreview::build(&entry, CLAIMANT_G, 1_000).unwrap();
+            let err = require_predicate_satisfied(&preview).expect_err("must refuse");
+            assert_eq!(err.code(), "claim.predicate_not_satisfied");
+            assert_eq!(
+                err.to_string(),
+                format!("claim.predicate_not_satisfied: {hint}")
+            );
+        }
     }
 
     #[test]
@@ -666,6 +584,7 @@ mod tests {
     #[test]
     fn check_trustline_native_short_circuits_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: false,
             authorized: false,
             limit: 0,
@@ -677,6 +596,7 @@ mod tests {
     #[test]
     fn check_trustline_missing_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: false,
             authorized: false,
             limit: 0,
@@ -690,6 +610,7 @@ mod tests {
     #[test]
     fn check_trustline_not_authorized_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: false,
             limit: 1_000,
@@ -703,6 +624,7 @@ mod tests {
     #[test]
     fn check_trustline_limit_exceeded_errs() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,
@@ -717,6 +639,7 @@ mod tests {
     #[test]
     fn check_trustline_within_headroom_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,
@@ -729,6 +652,7 @@ mod tests {
     #[test]
     fn check_trustline_exact_headroom_boundary_ok() {
         let state = TrustlineState {
+            buying_liabilities: 0,
             exists: true,
             authorized: true,
             limit: 1_000,
@@ -764,48 +688,12 @@ mod tests {
         );
     }
 
-    /// The claim intent of balance `[7; 32]` holding `asset` and `amount`,
-    /// claimed by `CLAIMANT_G`.
-    fn claim_intent(asset: IntentAsset, amount: i64) -> ClassicIntent {
-        stellar_agent_network::operation_entry::classic_intent(
-            stellar_agent_network::operation_entry::IntentBaseFacts {
-                chain_id: "stellar:mainnet",
-                source: CLAIMANT_G,
-                policy_digest: [0x11; 32],
-                signed_fee_cap: Some(1_000),
-                profile_fee_cap: None,
-                fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
-                memo: stellar_agent_core::approval::MemoFact::None,
-            },
-            IntentPayload::Claim {
-                balance_id: format!("00000000{}", "07".repeat(32)),
-                asset,
-                amount_stroops: amount,
-                claimant: CLAIMANT_G.to_owned(),
-            },
-        )
-        .unwrap()
-    }
-
-    /// A rebuilt claim passes only on an entry with the intent's balance,
-    /// asset and amount, on which the claimant's first entry has a predicate
-    /// that holds now. A later entry for the same account whose predicate
-    /// holds does not admit the claim. A four-character code in the
-    /// twelve-byte form refuses before its predicate is read.
     #[test]
-    fn claim_rebuild_checks_facts_and_first_predicate() {
-        let usdc = IntentAsset::Issued {
-            code: "USDC".to_owned(),
-            issuer: ISSUER_G.to_owned(),
-        };
-        let intent = claim_intent(usdc.clone(), 70);
+    fn build_validates_asset_alphabet_padding_and_width() {
         let entry = |asset: Asset, amount: i64, claimants| {
             entry_with_claimants(asset, amount, claimants, ClaimableBalanceEntryExt::V0)
         };
         let open = || vec![(CLAIMANT_G, ClaimPredicate::Unconditional)];
-        let preview =
-            require_intent_claim(&entry(usdc_asset(), 70, open()), &intent, 1_000).unwrap();
-        assert_eq!(preview.amount_stroops, 70);
 
         let mut wide_code = [0u8; 12];
         wide_code[..4].copy_from_slice(b"USDC");
@@ -814,7 +702,7 @@ mod tests {
             issuer: g_account_id(ISSUER_G),
         });
         for (name, invalid) in [
-            ("four-char alphanum12", wide.clone()),
+            ("four-char alphanum12", wide),
             (
                 "empty alphanum4",
                 Asset::CreditAlphanum4(AlphaNum4 {
@@ -899,95 +787,5 @@ mod tests {
                 ClaimPreview::build(&entry(valid, 70, open()), CLAIMANT_G, 1_000).unwrap();
             assert_eq!(preview.asset_code.as_deref(), Some(code), "{name}");
         }
-
-        let changed = |part| CanonicalRefusal::Mismatch(part);
-        let mut other_balance = entry(usdc_asset(), 70, open());
-        other_balance.balance_id =
-            stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([8; 32]));
-        for (name, read, expected) in [
-            (
-                "amount",
-                entry(usdc_asset(), 71, open()),
-                CanonicalPart::ClaimFacts,
-            ),
-            (
-                "asset",
-                entry(Asset::Native, 70, open()),
-                CanonicalPart::ClaimFacts,
-            ),
-            (
-                "twelve-byte form",
-                entry(wide.clone(), 70, open()),
-                CanonicalPart::ClaimFacts,
-            ),
-            (
-                "twelve-byte form before the predicate",
-                entry(
-                    wide,
-                    70,
-                    vec![(CLAIMANT_G, ClaimPredicate::BeforeRelativeTime(1))],
-                ),
-                CanonicalPart::ClaimFacts,
-            ),
-            ("balance", other_balance, CanonicalPart::BalanceId),
-        ] {
-            match require_intent_claim(&read, &intent, 1_000) {
-                Err(IntentClaimRefusal::Changed(refusal)) => {
-                    assert_eq!(refusal, changed(expected), "{name}");
-                }
-                other => panic!("{name}: {other:?}"),
-            }
-        }
-        let native = claim_intent(IntentAsset::Native, 70);
-        assert!(require_intent_claim(&entry(Asset::Native, 70, open()), &native, 1_000).is_ok());
-
-        let first_expired = entry(
-            usdc_asset(),
-            70,
-            vec![
-                (CLAIMANT_G, ClaimPredicate::BeforeAbsoluteTime(500)),
-                (CLAIMANT_G, ClaimPredicate::Unconditional),
-            ],
-        );
-        assert!(matches!(
-            require_intent_claim(&first_expired, &intent, 1_000),
-            Err(IntentClaimRefusal::Claim(
-                ClaimError::PredicateNotSatisfied { .. }
-            ))
-        ));
-        assert!(require_intent_claim(&first_expired, &intent, 499).is_ok());
-        let other_claimant = entry(
-            usdc_asset(),
-            70,
-            vec![(OTHER_G, ClaimPredicate::Unconditional)],
-        );
-        assert!(matches!(
-            require_intent_claim(&other_claimant, &intent, 1_000),
-            Err(IntentClaimRefusal::Claim(ClaimError::NotClaimant))
-        ));
-
-        let payment = stellar_agent_network::operation_entry::classic_intent(
-            stellar_agent_network::operation_entry::IntentBaseFacts {
-                chain_id: "stellar:mainnet",
-                source: CLAIMANT_G,
-                policy_digest: [0x11; 32],
-                signed_fee_cap: Some(1_000),
-                profile_fee_cap: None,
-                fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
-                memo: stellar_agent_core::approval::MemoFact::None,
-            },
-            IntentPayload::Pay {
-                destination: OTHER_G.to_owned(),
-                asset: IntentAsset::Native,
-                amount_stroops: 70,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            require_intent_claim(&entry(Asset::Native, 70, open()), &payment, 1_000),
-            Err(IntentClaimRefusal::Changed(CanonicalRefusal::Mismatch(
-                CanonicalPart::Operation
-            )))
-        ));
     }
 }

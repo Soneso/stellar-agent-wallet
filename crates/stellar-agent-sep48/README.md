@@ -1,17 +1,8 @@
 # stellar-agent-sep48
 
-SEP-48 contract-interface typed preview and SEP-47 Contract Interface Discovery for the stellar-agent-wallet.
+Shows a Stellar contract call with the names and types from the contract's own interface (SEP-48), and lists the SEPs that a contract claims to support (SEP-47).
 
-This crate fetches a contract's WASM and parses its SEP-48 spec section to render a typed argument preview of an `InvokeHostFunction` call, and it discovers SEP-47 interface claims from the contract's metadata. The typed preview is non-authoritative display only and does not gate signing; upstream contract specs are treated as trusted. RPC ledger entries, the invocation envelope, and the SEP-47 metadata section decode under bounded XDR limits; the spec section is parsed by `soroban-spec-tools`. The crate submits no transactions and modifies no chain state.
+You can use this crate on its own; it is also a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet). Its results are for display: the contract describes itself, so do not decide about a signature by them. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-It is part of the stellar-agent-wallet workspace. Most users interact with it through the `stellar_sep48_preview_invocation` and `stellar_sep47_discover` tools in `stellar-agent-mcp` rather than directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-sep48)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

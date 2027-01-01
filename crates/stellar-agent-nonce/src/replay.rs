@@ -1,81 +1,37 @@
-//! In-memory replay-window for single-use nonce enforcement.
-//!
-//! The [`ReplayWindow`] tracks 48-byte nonces (salt + HMAC tag) that have been
-//! consumed, with TTL-based eviction.  It is in-memory only — a process restart
-//! wipes it, which is the fail-closed-on-restart property (combined with
-//! the `boot_nonce` HMAC input in [`crate::NonceMint`]).
-//!
-//! Every byte of the 48-byte key is covered by the HMAC tag: the tag is
-//! computed over the salt and the request.  A nonce with a changed byte
-//! therefore fails verification before it is recorded in the window, so one
-//! minted nonce yields exactly one key the window can accept.
-//!
-//! # Thread safety
-//!
-//! `ReplayWindow` is `Send + Sync` (no internal mutability), but its mutating
-//! methods take `&mut self`.  Concurrent access from multiple async tasks
-//! requires wrapping in `tokio::sync::Mutex<ReplayWindow>` or
-//! `parking_lot::Mutex<ReplayWindow>`.
-//!
-//! # Memory bound
-//!
-//! Each entry is `48 (full nonce) + 8 (expiry u64) = 56 bytes` plus `HashMap`
-//! overhead (~72 bytes per entry on a 64-bit host).  At a burst rate of
-//! 1 000 nonces/second with a 5-minute TTL the window holds at most 300 000
-//! entries (~38 MiB).  Operators sustaining higher rates should call
-//! [`evict_expired`][ReplayWindow::evict_expired] more frequently.
-//!
-//! ## Full 48-byte key
-//!
-//! The HashMap key is the full 48-byte nonce (16-byte salt + 32-byte HMAC tag)
-//! rather than the salt alone.  The tag authenticates the salt, so neither half
-//! of the key can be changed without failing verification: a holder of a
-//! consumed nonce cannot derive a second key that verifies, and two genuine
-//! nonces that share a salt but bind different requests still occupy distinct
-//! entries because their tags differ.
+//! The record of consumed nonces.
 
 use std::collections::HashMap;
 
 use crate::error::NonceError;
+use crate::mint::NONCE_LEN;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ReplayWindow
-// ─────────────────────────────────────────────────────────────────────────────
+/// How long the window keeps a consumed nonce after its expiry: one day.
+///
+/// An expired nonce can pass the expiry check again when the clock steps back. A
+/// consumed nonce stays refused while the clock is at most this time behind the
+/// highest time passed to [`ReplayWindow::evict_expired`], across all steps. A day
+/// is meant to cover the clock corrections of a running system, and it bounds the
+/// memory to about a day of commits.
+pub const CONSUMED_NONCE_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// In-memory single-use nonce tracker with TTL eviction.
+/// The consumed nonces, each with its expiry.
 ///
-/// Each consumed nonce's full 48-byte value (salt + HMAC tag) is stored with
-/// its expiry timestamp.  The internal record path rejects a nonce that already
-/// exists (replay detected). [`evict_expired`] removes entries whose expiry is
-/// in the past.
+/// The key is the whole nonce, not the salt alone. Two nonces that share a salt
+/// but were minted for different requests have different tags and stay apart.
 ///
-/// # Fail-closed on process restart
+/// Keep one window for all nonces of a profile in a process. The
+/// [`crate::NonceMint`] values of that profile verify each other's nonces, so a
+/// second window would accept a consumed one again.
 ///
-/// The HashMap is in-memory only.  After a process restart the window is empty,
-/// but pre-restart nonces fail HMAC verification because the `boot_nonce` in
-/// [`crate::NonceMint`] changes.  This is the fail-closed-on-restart property.
-///
-/// [`evict_expired`]: ReplayWindow::evict_expired
+/// Mutation needs `&mut self`; concurrent callers share the window behind a
+/// mutex.
 pub struct ReplayWindow {
-    /// Map from full 48-byte nonce (salt || tag) to expiry unix-milliseconds.
-    inner: HashMap<[u8; 48], u64>,
+    /// Nonce to expiry, in Unix milliseconds.
+    inner: HashMap<[u8; NONCE_LEN], u64>,
 }
 
 impl ReplayWindow {
-    /// Creates a new, empty replay window.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_nonce::ReplayWindow;
-    ///
-    /// let w = ReplayWindow::new();
-    /// assert_eq!(w.len(), 0);
-    /// ```
+    /// Creates an empty window.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -83,66 +39,33 @@ impl ReplayWindow {
         }
     }
 
-    /// Returns the number of entries currently in the window.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// Returns the number of recorded nonces.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.len()
     }
 
-    /// Returns `true` if the window contains no entries.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// Returns `true` when no nonce is recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
-    /// Checks that `nonce` is not already in the replay window.
-    ///
-    /// Does NOT insert the nonce.  Used by [`crate::NonceMint::verify`] to
-    /// separate the check (before HMAC) from the record (after HMAC).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NonceError::Replayed`] if `nonce` is already present.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    pub(crate) fn check_not_replayed(&self, nonce: &[u8; 48]) -> Result<(), NonceError> {
+    /// Refuses a recorded nonce, without recording an absent one.
+    pub(crate) fn check_not_replayed(&self, nonce: &[u8; NONCE_LEN]) -> Result<(), NonceError> {
         if self.inner.contains_key(nonce) {
             return Err(NonceError::Replayed);
         }
         Ok(())
     }
 
-    /// Records a consumed nonce in the replay window.
+    /// Records `nonce` as consumed, or refuses it when it is already recorded.
     ///
-    /// If `nonce` is already present, returns [`NonceError::Replayed`].
-    /// Otherwise, inserts `nonce → expiry_unix_ms`.
-    ///
-    /// In the production path this is called only by [`crate::NonceMint::verify`]
-    /// after successful HMAC verification.  It is also accessible to integration
-    /// tests that need to pre-populate the window must use the test-helper
-    /// wrapper.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NonceError::Replayed`] if `nonce` is already present.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
+    /// Callers verify the tag first. Otherwise anyone could fill the window with
+    /// made-up nonces.
     pub(crate) fn record(
         &mut self,
-        nonce: [u8; 48],
+        nonce: [u8; NONCE_LEN],
         expiry_unix_ms: u64,
     ) -> Result<(), NonceError> {
         use std::collections::hash_map::Entry;
@@ -168,25 +91,27 @@ impl ReplayWindow {
     #[doc(hidden)]
     pub fn record_for_test(
         &mut self,
-        nonce: [u8; 48],
+        nonce: [u8; NONCE_LEN],
         expiry_unix_ms: u64,
     ) -> Result<(), NonceError> {
         self.record(nonce, expiry_unix_ms)
     }
 
-    /// Removes all entries whose expiry is ≤ `now_unix_ms`.
+    /// Drops every nonce that expired [`CONSUMED_NONCE_RETENTION_MS`] or more before
+    /// `now_unix_ms`.
     ///
-    /// Call this periodically (e.g. before or after each verify) to bound
-    /// memory usage.  It is safe to skip eviction if nonce throughput is low.
+    /// Call it before each record to bound the memory. A nonce of
+    /// [`crate::NonceMint::mint`] expires at most
+    /// [`crate::NonceMint::MAX_TTL_MS`] after it was minted.
     ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// A dropped nonce can be recorded again. A caller must therefore refuse a nonce
+    /// that expired at `now_unix_ms` before it records one; see
+    /// [`crate::NonceMint::verify_hmac_only`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use stellar_agent_nonce::ReplayWindow;
+    /// use stellar_agent_nonce::{CONSUMED_NONCE_RETENTION_MS, ReplayWindow};
     ///
     /// let mut w = ReplayWindow::new();
     /// # #[cfg(feature = "test-helpers")]
@@ -194,11 +119,14 @@ impl ReplayWindow {
     /// w.record_for_test([1u8; 48], 1000).expect("insert");
     /// w.record_for_test([2u8; 48], 5000).expect("insert");
     /// w.evict_expired(2000);
-    /// assert_eq!(w.len(), 1);  // nonce [1u8;48] expired at 1000, now = 2000
+    /// assert_eq!(w.len(), 2);
+    /// w.evict_expired(2000 + CONSUMED_NONCE_RETENTION_MS);
+    /// assert_eq!(w.len(), 1);
     /// # }
     /// ```
     pub fn evict_expired(&mut self, now_unix_ms: u64) {
-        self.inner.retain(|_, expiry| *expiry > now_unix_ms);
+        self.inner
+            .retain(|_, expiry| expiry.saturating_add(CONSUMED_NONCE_RETENTION_MS) > now_unix_ms);
     }
 }
 
@@ -207,10 +135,6 @@ impl Default for ReplayWindow {
         Self::new()
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -253,7 +177,7 @@ mod tests {
     #[test]
     fn check_not_replayed_before_record() {
         let mut w = ReplayWindow::new();
-        // Not yet recorded — should pass.
+        // Not yet recorded; should pass.
         w.check_not_replayed(&[3u8; 48]).unwrap();
         // Record it.
         w.record([3u8; 48], 9_999_000).unwrap();
@@ -273,8 +197,12 @@ mod tests {
         n3[0] = 0xBB;
         w.record(n3, 5000).unwrap();
 
-        w.evict_expired(2000);
-        // expiry 1000 <= 2000 → evicted; expiry 2000 <= 2000 → evicted; expiry 5000 > 2000 → kept.
+        // The day is a number here, so a changed retention fails this test.
+        w.evict_expired(2000 + 86_399_999);
+        // Expiry 1000 lies more than a day back → evicted; 2000 and 5000 → kept.
+        assert_eq!(w.len(), 2);
+        w.evict_expired(2000 + 86_400_000);
+        // Expiry 2000 lies a day back → evicted; 5000 → kept.
         assert_eq!(w.len(), 1);
     }
 

@@ -1,31 +1,50 @@
-// An eligible inbox page revokes only the nonce its data island names.
+// Blocks the request that the data island names: it revokes the durable record.
+// At a signed origin the revocation carries a fresh passkey assertion.
+//
+// Once the server answers that the request is blocked or no longer open, the page
+// is finished: every button goes, and only the answer stays.
+//
+// A revocation whose answer is lost may be recorded, so the button stays
+// disabled until a reload. Every other failure enables it again.
 (function () {
   'use strict';
   var data = JSON.parse(document.getElementById('revoke-data').textContent);
   var button = document.getElementById('revoke-btn');
   var result = document.getElementById('revoke-result');
   var busy = false;
-  function decode(value) {
-    return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), function (c) { return c.charCodeAt(0); });
-  }
-  function encode(value) {
-    var text = '';
-    new Uint8Array(value).forEach(function (byte) { text += String.fromCharCode(byte); });
-    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
+  var lost = false;
+  var shared = stellarAgentApproval;
+  var decode = shared.b64urlDecode;
+  var encode = shared.b64urlEncode;
+  var REFUSED = 'The revocation request is refused.';
+  // On a finished page it sends nothing and drops the answer.
   async function post(action, body) {
+    shared.requireOpen();
     var headers = { 'Content-Type': 'application/json', 'X-Stellar-Approval-CSRF': data.csrf };
     if (!data.signed_origin) {
       headers['X-Session-Proof'] = window.sessionStorage.getItem(data.storageKey) || '';
     }
-    var response = await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, {
-      method: 'POST', credentials: 'same-origin', headers: headers, body: JSON.stringify(body)
-    });
-    var value = await response.json();
-    if (!response.ok || value.error) {
-      throw new Error(value.message || 'The revocation request is refused.');
+    var reply;
+    try {
+      reply = await shared.readReply(
+        await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, {
+          method: 'POST', credentials: 'same-origin', headers: headers, body: JSON.stringify(body)
+        }));
+    } catch (error) {
+      if (action !== 'revoke') { throw error; }
+      lost = true;
+      throw new Error(shared.NO_ANSWER, { cause: error });
     }
-    return value;
+    shared.requireOpen();
+    if (!reply.data) { throw new Error('The revocation request is refused: HTTP ' + reply.status); }
+    if (!reply.ok || reply.data.error) {
+      throw new Error(reply.data.message || REFUSED);
+    }
+    return reply.data;
+  }
+  function end(reply) {
+    result.textContent = reply.message;
+    shared.finish(reply.status);
   }
   button.addEventListener('click', async function (event) {
     if (!event.isTrusted || busy || button.disabled) { return; }
@@ -35,6 +54,8 @@
       var body = {};
       if (data.signed_origin) {
         var options = await post('challenge', { consent_view_digest: data.consent_view_digest });
+        if (shared.isFinal(options)) { end(options); return; }
+        if (typeof options.challenge !== 'string') { throw new Error(REFUSED); }
         var credential = await navigator.credentials.get({ publicKey: {
           challenge: decode(options.challenge), rpId: options.rp_id,
           allowCredentials: options.allow_credentials.map(function (id) { return { type: 'public-key', id: decode(id) }; }),
@@ -49,13 +70,12 @@
         };
       }
       var reply = await post('revoke', body);
-      if (!reply.view) { throw new Error('The revocation request is refused.'); }
-      result.textContent = Object.keys(reply.view).map(function (key) {
-        return key + ': ' + String(reply.view[key]);
-      }).join('\n');
+      if (!reply.view && !shared.isFinal(reply)) { throw new Error(REFUSED); }
+      end(reply);
     } catch (error) {
+      if (shared.isFinished()) { return; }
       result.textContent = error.message || 'The revocation request cannot complete. Reload the page.';
-      button.disabled = false;
+      button.disabled = lost;
     } finally {
       busy = false;
     }

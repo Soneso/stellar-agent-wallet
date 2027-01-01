@@ -1,42 +1,13 @@
-//! XDR and JSON-RPC fixtures shared by integration tests.
+//! Ledger entries, ledger keys, and `getLedgerEntries` answers for mocked RPC
+//! endpoints.
 //!
-//! Available only when the `test-helpers` cargo feature is enabled (see the
-//! crate front-door doc).
+//! The functions `*_ledger_entries_json` return a complete JSON-RPC answer with
+//! the fixed ID 1. The RPC client counts its requests from 0 and rejects another
+//! ID, so such an answer fits its second request alone. For a flow, pass the
+//! answer through [`ledger_entry_from_response_json`] and serve it with
+//! `KeyedLedgerEntriesResponder`.
 //!
-//! # Inventory
-//!
-//! - [`EchoIdResponder`] — wiremock JSON-RPC responder that echoes the
-//!   request `id` field and returns a fixed `result` payload.
-//! - [`account_entry_xdr`] — synthetic `LedgerEntry` for an account with a
-//!   given native-balance and `numSubEntries`.
-//! - [`account_entry_xdr_with_balance`] — backward-compat 2-arg form passing
-//!   `numSubEntries = 0`.
-//! - [`account_entry_xdr_with_seq`] — synthetic account entry with explicit
-//!   sequence number for cross-RPC divergence fixtures.
-//! - [`account_ledger_key_xdr`] — `LedgerKey::Account` for the supplied
-//!   account ID.
-//! - [`trustline_entry_xdr`] — synthetic `LedgerEntry` for a credit-asset
-//!   trustline (Alphanum4 only; Alphanum12 not supported).
-//! - [`trustline_ledger_key_xdr`] — `LedgerKey::Trustline` for an
-//!   Alphanum4 asset.
-//! - [`contract_instance_ledger_entries_json`] — synthetic `getLedgerEntries`
-//!   response for a WASM contract instance (`ContractExecutable::Wasm`).
-//! - [`sac_instance_ledger_entries_json`] — same shape but with
-//!   `ContractExecutable::StellarAsset` (SAC), for cross-parser parity tests.
-//! - [`external_ref_instance_ledger_entries_json`] — same shape but with
-//!   `ContractExecutable::ExternalRef` naming an owner and a tag.
-//! - [`executable_tag_ledger_entries_json`] — the owner's persistent
-//!   `ScVal::ExecutableTag` entry holding a 32-byte Wasm hash;
-//!   [`executable_tag_ledger_entries_json_with_value`] takes any value.
-//! - [`contract_code_ledger_entries_json`]: a `ContractCode` entry holding
-//!   given bytes under a given code hash key.
-//! - [`ledger_entry_from_response_json`] — extracts the single entry object
-//!   from one of the response bodies above, for a keyed responder.
-//!
-//! All helpers are test-only; they panic on malformed inputs (account-ID
-//! decode failure, asset-code length > 4) per the documented `# Panics`
-//! section on each function. Production code MUST NOT depend on them — the
-//! `test-helpers` feature is a dev-only opt-in per dep-discipline.
+//! Addresses are strkeys: `G...` for an account, `C...` for a contract.
 
 #![allow(
     clippy::panic,
@@ -44,8 +15,39 @@
 )]
 
 pub use crate::echo_id_responder::EchoIdResponder;
+use crate::echo_id_responder::KeyedLedgerEntriesResponder;
 
-/// A CAP-84 destination with a fixed contract and mux id.
+/// The result of a transaction whose only operation failed with an invalid trustline limit.
+///
+/// # Panics
+///
+/// Panics if the XDR library cannot encode a single operation result.
+#[must_use]
+pub fn invalid_trustline_limit_xdr() -> String {
+    use stellar_xdr::{
+        ChangeTrustResult, OperationResult, OperationResultTr, TransactionResult,
+        TransactionResultExt, TransactionResultResult, WriteXdr as _,
+    };
+    // One classic operation at the minimum base fee, in stroops.
+    const FEE_CHARGED: i64 = 100;
+    let failed = OperationResult::OpInner(OperationResultTr::ChangeTrust(
+        ChangeTrustResult::InvalidLimit,
+    ));
+    TransactionResult {
+        fee_charged: FEE_CHARGED,
+        result: TransactionResultResult::TxFailed(
+            vec![failed]
+                .try_into()
+                .unwrap_or_else(|_| panic!("one operation fits")),
+        ),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .unwrap_or_else(|e| panic!("encode transaction result: {e}"))
+}
+
+/// Returns a muxed contract address (`W...`, CAP-84), which the wallet has to
+/// recognize as a destination.
 #[must_use]
 pub fn muxed_contract_address() -> stellar_xdr::ScAddress {
     stellar_xdr::ScAddress::MuxedContract(stellar_xdr::MuxedContract {
@@ -54,26 +56,30 @@ pub fn muxed_contract_address() -> stellar_xdr::ScAddress {
     })
 }
 
-/// A token transfer to the supplied destination.
+/// Returns the authorized call `function_name(source, destination, amount)` on a
+/// contract.
 ///
 /// # Panics
-/// Panics if the fixed fixture fields cannot be encoded.
+///
+/// Panics if `function_name` is too long for a symbol.
 #[must_use]
 #[allow(clippy::unwrap_used, reason = "fixed test fixture fields")]
-pub fn destination_transfer(
+pub fn token_invocation(
+    contract_id: [u8; 32],
+    function_name: &str,
+    source: stellar_xdr::ScAddress,
     destination: stellar_xdr::ScAddress,
+    amount: i128,
 ) -> stellar_xdr::SorobanAuthorizedInvocation {
     use stellar_xdr::*;
     SorobanAuthorizedInvocation {
         function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-            contract_address: ScAddress::Contract(ContractId(Hash([8; 32]))),
-            function_name: "transfer".try_into().unwrap(),
+            contract_address: ScAddress::Contract(ContractId(Hash(contract_id))),
+            function_name: function_name.try_into().unwrap(),
             args: vec![
-                ScVal::Address(ScAddress::Account(AccountId(
-                    PublicKey::PublicKeyTypeEd25519(Uint256([1; 32])),
-                ))),
+                ScVal::Address(source),
                 ScVal::Address(destination),
-                ScVal::from(6_i128),
+                ScVal::from(amount),
             ]
             .try_into()
             .unwrap(),
@@ -82,10 +88,32 @@ pub fn destination_transfer(
     }
 }
 
-/// An envelope whose transfer argument contains a W address.
+/// Returns the authorized transfer of 6 units from a fixed account to
+/// `destination`.
 ///
 /// # Panics
-/// Panics if the fixed fixture fields cannot be encoded.
+///
+/// Panics if a value cannot be encoded.
+#[must_use]
+pub fn destination_transfer(
+    destination: stellar_xdr::ScAddress,
+) -> stellar_xdr::SorobanAuthorizedInvocation {
+    use stellar_xdr::*;
+    token_invocation(
+        [8; 32],
+        "transfer",
+        ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([1; 32])))),
+        destination,
+        6_i128,
+    )
+}
+
+/// Returns an unsigned envelope with a transfer to [`muxed_contract_address`], as
+/// base64 XDR.
+///
+/// # Panics
+///
+/// Panics if a value cannot be encoded.
 #[must_use]
 #[allow(clippy::unwrap_used, reason = "fixed test fixture fields")]
 pub fn muxed_contract_envelope() -> String {
@@ -121,22 +149,23 @@ fn public_key_bytes(label: &str, value: &str) -> [u8; 32] {
     }
 }
 
-/// Builds a `LedgerEntryData::Account` XDR base64 string.
+/// Returns an account entry with sequence number 100, as base64 XDR.
+///
+/// `num_sub_entries` raises the minimum balance of the account.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` is not a valid G-strkey or if XDR encoding fails.
+/// Panics if `account_id` is not a valid address.
 #[must_use]
 pub fn account_entry_xdr(account_id: &str, balance_stroops: i64, num_sub_entries: u32) -> String {
     account_entry_xdr_with_seq(account_id, balance_stroops, num_sub_entries, 100)
 }
 
-/// Builds a `LedgerEntryData::Account` XDR base64 string with an explicit
-/// sequence number.
+/// [`account_entry_xdr`] with a chosen sequence number.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` is not a valid G-strkey or if XDR encoding fails.
+/// Panics if `account_id` is not a valid address.
 #[must_use]
 pub fn account_entry_xdr_with_seq(
     account_id: &str,
@@ -169,21 +198,21 @@ pub fn account_entry_xdr_with_seq(
         .unwrap_or_else(|err| panic!("AccountEntry XDR encoding failed: {err}"))
 }
 
-/// Builds a `LedgerEntryData::Account` XDR base64 string with zero subentries.
+/// [`account_entry_xdr`] without subentries.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` is not a valid G-strkey or if XDR encoding fails.
+/// Panics if `account_id` is not a valid address.
 #[must_use]
 pub fn account_entry_xdr_with_balance(account_id: &str, balance_stroops: i64) -> String {
     account_entry_xdr(account_id, balance_stroops, 0)
 }
 
-/// Builds a `LedgerKey::Account` XDR base64 string.
+/// Returns the ledger key of an account, as base64 XDR.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` is not a valid G-strkey or if XDR encoding fails.
+/// Panics if `account_id` is not a valid address.
 #[must_use]
 pub fn account_ledger_key_xdr(account_id: &str) -> String {
     use stellar_xdr::{
@@ -198,12 +227,36 @@ pub fn account_ledger_key_xdr(account_id: &str) -> String {
         .unwrap_or_else(|err| panic!("account key XDR encoding failed: {err}"))
 }
 
-/// Builds a `LedgerEntryData::Trustline` XDR base64 string.
+/// The length of the code selects the form with 4 or 12 characters.
+fn trustline_asset(asset_code: &str, issuer: &str) -> stellar_xdr::TrustLineAsset {
+    use stellar_xdr::{
+        AccountId, AlphaNum4, AlphaNum12, AssetCode, PublicKey, TrustLineAsset, Uint256,
+    };
+
+    let issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(public_key_bytes(
+        "issuer", issuer,
+    ))));
+    match asset_code
+        .parse()
+        .unwrap_or_else(|err| panic!("asset code {asset_code} is invalid: {err}"))
+    {
+        AssetCode::CreditAlphanum4(asset_code) => {
+            TrustLineAsset::CreditAlphanum4(AlphaNum4 { asset_code, issuer })
+        }
+        AssetCode::CreditAlphanum12(asset_code) => {
+            TrustLineAsset::CreditAlphanum12(AlphaNum12 { asset_code, issuer })
+        }
+    }
+}
+
+/// Returns a trustline entry with the highest possible limit, as base64 XDR.
+///
+/// The entry has flags 0, so the issuer has not authorized the trustline.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` or `issuer` is not a valid G-strkey, or if XDR
-/// encoding fails.
+/// Panics if an address is not valid, if `asset_code` has an invalid backslash
+/// escape, or if it is longer than 12 bytes once its escapes are decoded.
 #[must_use]
 pub fn trustline_entry_xdr(
     account_id: &str,
@@ -212,24 +265,15 @@ pub fn trustline_entry_xdr(
     balance: i64,
 ) -> String {
     use stellar_xdr::{
-        AccountId, AlphaNum4, AssetCode4, LedgerEntryData, Limits, PublicKey, TrustLineAsset,
-        TrustLineEntry, TrustLineEntryExt, Uint256, WriteXdr,
+        AccountId, LedgerEntryData, Limits, PublicKey, TrustLineEntry, TrustLineEntryExt, Uint256,
+        WriteXdr,
     };
 
     let pk_bytes = public_key_bytes("account_id", account_id);
-    let issuer_bytes = public_key_bytes("issuer", issuer);
-
-    let mut code = [0u8; 4];
-    let b = asset_code.as_bytes();
-    let copy_len = b.len().min(4);
-    code[..copy_len].copy_from_slice(&b[..copy_len]);
 
     let entry = TrustLineEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-        asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(code),
-            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(issuer_bytes))),
-        }),
+        asset: trustline_asset(asset_code, issuer),
         balance,
         limit: i64::MAX,
         flags: 0,
@@ -240,12 +284,23 @@ pub fn trustline_entry_xdr(
         .unwrap_or_else(|err| panic!("TrustLine XDR encoding failed: {err}"))
 }
 
-/// Builds a base64-encoded `LedgerKey::Data` XDR for `account_address` and `data_key`.
+/// Returns the trustline extension with the amounts that open buy and sell offers
+/// reserve.
+#[must_use]
+pub fn trustline_liabilities(buying: i64, selling: i64) -> stellar_xdr::TrustLineEntryExt {
+    use stellar_xdr::{Liabilities, TrustLineEntryExt, TrustLineEntryV1, TrustLineEntryV1Ext};
+    TrustLineEntryExt::V1(TrustLineEntryV1 {
+        liabilities: Liabilities { buying, selling },
+        ext: TrustLineEntryV1Ext::V0,
+    })
+}
+
+/// Returns the ledger key of an account's data entry, as base64 XDR.
 ///
 /// # Panics
 ///
-/// Panics if `account_address` is not a valid G-strkey, `data_key` exceeds 64
-/// bytes, or XDR encoding fails.
+/// Panics if `account_address` is not a valid address or `data_key` is longer than
+/// 64 bytes.
 #[must_use]
 pub fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
     use stellar_xdr::{
@@ -269,13 +324,12 @@ pub fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
     .unwrap_or_else(|err| panic!("LedgerKey::Data XDR encoding failed: {err}"))
 }
 
-/// Builds a base64-encoded `LedgerEntryData::Data` XDR for `account_address`,
-/// `data_key`, and `value`.
+/// Returns a data entry of an account, as base64 XDR.
 ///
 /// # Panics
 ///
-/// Panics if `account_address` is not a valid G-strkey, `data_key` or `value`
-/// exceeds 64 bytes, or XDR encoding fails.
+/// Panics if `account_address` is not a valid address, or if `data_key` or
+/// `value` is longer than 64 bytes.
 #[must_use]
 pub fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> String {
     use stellar_xdr::{
@@ -306,85 +360,197 @@ pub fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> St
         .unwrap_or_else(|err| panic!("LedgerEntryData::Data XDR encoding failed: {err}"))
 }
 
-/// Builds a JSON-RPC `getLedgerEntries` response body containing a single
-/// `ContractData` entry for a WASM contract instance.
-///
-/// The returned string is a JSON object suitable as a wiremock response body
-/// for testing `fetch_contract_wasm_hash`.
+/// Returns the answer for a contract instance that runs the WASM with
+/// `wasm_hash`.
 ///
 /// # Panics
 ///
-/// Panics if `contract_address` is not a valid C-strkey or if XDR encoding
-/// fails.
+/// Panics if `contract_address` is not a valid address.
 #[must_use]
 pub fn contract_instance_ledger_entries_json(
     contract_address: &str,
     wasm_hash: [u8; 32],
 ) -> String {
-    use stellar_xdr::{
-        ContractDataDurability, ContractDataEntry, ContractExecutable, ContractId, ExtensionPoint,
-        Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, Limits, ScAddress,
-        ScContractInstance, ScMap, ScVal, WriteXdr,
-    };
-
-    let contract = stellar_strkey::Contract::from_string(contract_address)
-        .unwrap_or_else(|e| panic!("invalid contract address: {e}"));
-
-    let sc_addr = ScAddress::Contract(ContractId(Hash(contract.0)));
-    let key = LedgerKey::ContractData(LedgerKeyContractData {
-        contract: sc_addr.clone(),
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-    });
-
-    let instance = ScContractInstance {
-        executable: ContractExecutable::Wasm(Hash(wasm_hash)),
-        storage: Some(ScMap(
-            vec![]
-                .try_into()
-                .unwrap_or_else(|_| panic!("empty ScMap must fit")),
-        )),
-    };
-
-    let entry_data = LedgerEntryData::ContractData(ContractDataEntry {
-        ext: ExtensionPoint::V0,
-        contract: sc_addr,
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-        val: ScVal::ContractInstance(instance),
-    });
-
-    let key_b64 = key
-        .to_xdr_base64(Limits::none())
-        .unwrap_or_else(|e| panic!("key XDR encode failed: {e}"));
-    let val_b64 = entry_data
-        .to_xdr_base64(Limits::none())
-        .unwrap_or_else(|e| panic!("entry XDR encode failed: {e}"));
-
-    format!(
-        r#"{{"jsonrpc":"2.0","id":1,"result":{{"entries":[{{"key":"{key_b64}","xdr":"{val_b64}","lastModifiedLedgerSeq":100,"liveUntilLedgerSeq":999999}}],"latestLedger":100}}}}"#
+    contract_instance_ledger_entries_json_with_storage(
+        contract_address,
+        wasm_hash,
+        stellar_xdr::ScMap::default(),
     )
 }
 
-/// Builds a JSON-RPC `getLedgerEntries` response body containing a single
-/// `ContractData` entry for a Stellar Asset Contract (SAC) instance.
-///
-/// The entry's `executable` field is `ContractExecutable::StellarAsset`, which
-/// is the on-chain XDR variant that indicates a SAC rather than an ordinary
-/// WASM contract.  Parsers that look only for `ContractExecutable::Wasm` must
-/// produce `None` / no hash for this entry, while parsers with an explicit SAC
-/// arm must return their SAC variant.
-///
-/// The returned string is a JSON object suitable as a wiremock response body
-/// for parity-testing both `stellar_agent_network::fetch_contract_wasm_hash`
-/// (which maps `ContractExecutable::StellarAsset` → `WasmHashFetch::Sac`) and
-/// `fetch_contract_wasm_hashes` (which maps SAC → `None` via the Wasm-only
-/// match arm in `signers.rs`).
+/// Returns a responder that knows one contract instance with `storage`, and no
+/// other entry.
 ///
 /// # Panics
 ///
-/// Panics if `contract_address` is not a valid C-strkey or if XDR encoding
-/// fails.
+/// Panics if `contract_address` is not a valid address.
+#[must_use]
+pub fn contract_instance_responder(
+    contract_address: &str,
+    wasm_hash: [u8; 32],
+    storage: stellar_xdr::ScMap,
+) -> KeyedLedgerEntriesResponder {
+    KeyedLedgerEntriesResponder::new().with_entry(ledger_entry_from_response_json(
+        &contract_instance_ledger_entries_json_with_storage(contract_address, wasm_hash, storage),
+    ))
+}
+
+fn contract_instance_ledger_entries_json_with_storage(
+    contract_address: &str,
+    wasm_hash: [u8; 32],
+    storage: stellar_xdr::ScMap,
+) -> String {
+    use stellar_xdr::{
+        ContractDataDurability, ContractDataEntry, ContractExecutable, ExtensionPoint, Hash,
+        LedgerEntryData, LedgerKey, LedgerKeyContractData, ScContractInstance, ScVal,
+    };
+
+    let contract = contract_sc_address(contract_address);
+    let key = LedgerKey::ContractData(LedgerKeyContractData {
+        contract: contract.clone(),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+    });
+    let entry_data = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract,
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::ContractInstance(ScContractInstance {
+            executable: ContractExecutable::Wasm(Hash(wasm_hash)),
+            storage: Some(storage),
+        }),
+    });
+    single_entry_response_json(&key, &entry_data)
+}
+
+/// Returns the instance storage of a DeFindex vault without roles.
+///
+/// Each asset comes with its strategies, which have empty names and are not
+/// paused. `None` for `upgradable` leaves the flag out. The layout is that of
+/// `DataKey` in the DeFindex contracts.
+///
+/// # Panics
+///
+/// Panics if an address is not valid.
+#[must_use]
+pub fn defindex_vault_storage(
+    upgradable: Option<bool>,
+    assets: &[(&str, &[&str])],
+) -> stellar_xdr::ScMap {
+    use stellar_xdr::{ScMap, ScMapEntry, ScVal};
+
+    let mut entries = vec![ScMapEntry {
+        key: sc_vec(vec![sc_symbol("TotalAssets")]),
+        val: ScVal::U32(u32::try_from(assets.len()).unwrap_or(u32::MAX)),
+    }];
+    entries.extend(upgradable.map(|flag| ScMapEntry {
+        key: sc_vec(vec![sc_symbol("Upgradable")]),
+        val: ScVal::Bool(flag),
+    }));
+    for (index, (asset, strategies)) in (0_u32..).zip(assets) {
+        let strategies = strategies
+            .iter()
+            .map(|strategy| defindex_strategy_scval(strategy, "", false))
+            .collect();
+        entries.push(ScMapEntry {
+            key: sc_vec(vec![sc_symbol("AssetStrategySet"), ScVal::U32(index)]),
+            val: defindex_asset_scval(asset, strategies),
+        });
+    }
+    ScMap(bounded(entries))
+}
+
+/// Sets the value under the key `name` of a DeFindex vault, such as a role or the
+/// asset count. `None` removes the key.
+///
+/// # Panics
+///
+/// Panics if `name` is too long for a symbol.
+#[must_use]
+pub fn with_defindex_value(
+    storage: stellar_xdr::ScMap,
+    name: &str,
+    value: Option<stellar_xdr::ScVal>,
+) -> stellar_xdr::ScMap {
+    let key = sc_vec(vec![sc_symbol(name)]);
+    let mut entries = storage.0.into_vec();
+    entries.retain(|entry| entry.key != key);
+    entries.extend(value.map(|val| stellar_xdr::ScMapEntry { key, val }));
+    stellar_xdr::ScMap(bounded(entries))
+}
+
+/// Returns an asset of a DeFindex vault with its strategies.
+///
+/// # Panics
+///
+/// Panics if `asset` is not a valid address.
+#[must_use]
+pub fn defindex_asset_scval(
+    asset: &str,
+    strategies: Vec<stellar_xdr::ScVal>,
+) -> stellar_xdr::ScVal {
+    sc_struct(vec![
+        (
+            "address",
+            stellar_xdr::ScVal::Address(contract_sc_address(asset)),
+        ),
+        ("strategies", sc_vec(strategies)),
+    ])
+}
+
+/// Returns a strategy of a DeFindex vault.
+///
+/// # Panics
+///
+/// Panics if `strategy` is not a valid address.
+#[must_use]
+pub fn defindex_strategy_scval(strategy: &str, name: &str, paused: bool) -> stellar_xdr::ScVal {
+    use stellar_xdr::ScVal;
+    sc_struct(vec![
+        ("address", ScVal::Address(contract_sc_address(strategy))),
+        ("name", ScVal::String(sc_string(name.as_bytes()))),
+        ("paused", ScVal::Bool(paused)),
+    ])
+}
+
+fn bounded<T, const N: u32>(items: Vec<T>) -> stellar_xdr::VecM<T, N> {
+    items
+        .try_into()
+        .unwrap_or_else(|_| panic!("the fixture exceeds an XDR length bound"))
+}
+
+fn sc_symbol(name: &str) -> stellar_xdr::ScVal {
+    stellar_xdr::ScVal::Symbol(stellar_xdr::ScSymbol(
+        name.try_into()
+            .unwrap_or_else(|_| panic!("{name} exceeds the ScSymbol length bound")),
+    ))
+}
+
+fn sc_vec(items: Vec<stellar_xdr::ScVal>) -> stellar_xdr::ScVal {
+    stellar_xdr::ScVal::Vec(Some(stellar_xdr::ScVec(bounded(items))))
+}
+
+fn sc_struct(fields: Vec<(&str, stellar_xdr::ScVal)>) -> stellar_xdr::ScVal {
+    let entries = fields
+        .into_iter()
+        .map(|(name, val)| stellar_xdr::ScMapEntry {
+            key: sc_symbol(name),
+            val,
+        })
+        .collect();
+    stellar_xdr::ScVal::Map(Some(stellar_xdr::ScMap(bounded(entries))))
+}
+
+/// Returns the answer for the instance of a Stellar Asset Contract.
+///
+/// Such a contract has no WASM hash. `fetch_contract_wasm_hash` of
+/// `stellar-agent-network` reports it as `WasmHashFetch::Sac`, and
+/// `fetch_contract_wasm_hashes` reports `None`.
+///
+/// # Panics
+///
+/// Panics if `contract_address` is not a valid address.
 #[must_use]
 pub fn sac_instance_ledger_entries_json(contract_address: &str) -> String {
     use stellar_xdr::{
@@ -403,8 +569,6 @@ pub fn sac_instance_ledger_entries_json(contract_address: &str) -> String {
         durability: ContractDataDurability::Persistent,
     });
 
-    // ContractExecutable::StellarAsset — the SAC variant
-    // (`pub enum ContractExecutable { Wasm(Hash), StellarAsset }`).
     let instance = ScContractInstance {
         executable: ContractExecutable::StellarAsset,
         storage: None,
@@ -430,19 +594,122 @@ pub fn sac_instance_ledger_entries_json(contract_address: &str) -> String {
     )
 }
 
-/// Builds a JSON-RPC `getLedgerEntries` response body containing a single
-/// `ContractData` entry for a contract instance whose executable is a CAP-85
-/// external reference (`ContractExecutable::ExternalRef`).
+/// Returns the results of the two requests that a payment through an asset
+/// contract adds, or `None` for any other request.
 ///
-/// `owner_address` is the executable owner as a G- or C-strkey; `tag` is the
-/// owner-chosen tag bytes. The instance carries no Wasm hash: the executable
-/// is whatever the owner stores under its `ScVal::ExecutableTag(tag)` entry
-/// (see [`executable_tag_ledger_entries_json`]).
+/// These are the read of the contract instance and the simulation of `transfer`.
+/// Only the first requested key and the first operation are looked at. Every
+/// contract counts as an asset contract, so a test of a wrong contract needs
+/// another answer.
 ///
 /// # Panics
 ///
-/// Panics if `contract_address` is not a valid C-strkey, if `owner_address`
-/// is neither a valid G- nor C-strkey, or if XDR encoding fails.
+/// Panics if a simulated transaction is not a v1 envelope whose first operation
+/// is a contract call with at least two arguments.
+#[must_use]
+pub fn sac_payment_answer(
+    rpc_method: &str,
+    body: &serde_json::Value,
+    resource_fee: u32,
+    latest_ledger: u32,
+) -> Option<serde_json::Value> {
+    use stellar_xdr::{
+        ContractDataDurability, HostFunction, LedgerFootprint, LedgerKey, LedgerKeyContractData,
+        Limits, OperationBody, ReadXdr, ScAddress, ScVal, SorobanAuthorizationEntry,
+        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+        SorobanResources, SorobanTransactionData, SorobanTransactionDataExt, TransactionEnvelope,
+        VecM, WriteXdr,
+    };
+    fn xdr(value: &impl WriteXdr) -> String {
+        value
+            .to_xdr_base64(Limits::none())
+            .unwrap_or_else(|err| panic!("XDR encoding failed: {err}"))
+    }
+    match rpc_method {
+        "getLedgerEntries" => {
+            let key = body["params"]["keys"][0].as_str()?;
+            let Ok(LedgerKey::ContractData(LedgerKeyContractData {
+                contract: ScAddress::Contract(contract),
+                key: ScVal::LedgerKeyContractInstance,
+                ..
+            })) = LedgerKey::from_xdr_base64(key, Limits::none())
+            else {
+                return None;
+            };
+            let address = stellar_strkey::Contract(contract.0.0).to_string();
+            Some(serde_json::json!({
+                "entries": [ledger_entry_from_response_json(
+                    &sac_instance_ledger_entries_json(address.as_str())
+                )],
+                "latestLedger": latest_ledger,
+            }))
+        }
+        "simulateTransaction" => {
+            let envelope = TransactionEnvelope::from_xdr_base64(
+                body["params"]["transaction"].as_str()?,
+                Limits::none(),
+            );
+            let Ok(TransactionEnvelope::Tx(envelope)) = envelope else {
+                panic!("the simulated envelope is not a V1 transaction");
+            };
+            let Some(OperationBody::InvokeHostFunction(host)) =
+                envelope.tx.operations.first().map(|op| &op.body)
+            else {
+                panic!("the simulated envelope invokes no host function");
+            };
+            let HostFunction::InvokeContract(invoke) = &host.host_function else {
+                panic!("the simulated envelope invokes no contract");
+            };
+            let data_key = |key| {
+                bounded(vec![LedgerKey::ContractData(LedgerKeyContractData {
+                    contract: invoke.contract_address.clone(),
+                    key,
+                    durability: ContractDataDurability::Persistent,
+                })])
+            };
+            let data = SorobanTransactionData {
+                ext: SorobanTransactionDataExt::V0,
+                resources: SorobanResources {
+                    footprint: LedgerFootprint {
+                        read_only: data_key(ScVal::LedgerKeyContractInstance),
+                        read_write: data_key(sc_vec(vec![
+                            sc_symbol("Balance"),
+                            invoke.args[1].clone(),
+                        ])),
+                    },
+                    instructions: 1_000_000,
+                    disk_read_bytes: 1_000,
+                    write_bytes: 1_000,
+                },
+                resource_fee: i64::from(resource_fee),
+            };
+            let authorization = SorobanAuthorizationEntry {
+                credentials: SorobanCredentials::SourceAccount,
+                root_invocation: SorobanAuthorizedInvocation {
+                    function: SorobanAuthorizedFunction::ContractFn(invoke.clone()),
+                    sub_invocations: VecM::default(),
+                },
+            };
+            Some(serde_json::json!({
+                "latestLedger": latest_ledger,
+                "minResourceFee": resource_fee.to_string(),
+                "transactionData": xdr(&data),
+                "results": [{ "xdr": xdr(&ScVal::Void), "auth": [xdr(&authorization)] }],
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the answer for a contract instance that names its code by reference
+/// (CAP-85).
+///
+/// The code is what `owner_address` stores under `tag`; see
+/// [`executable_tag_ledger_entries_json`]. The owner is an account or a contract.
+///
+/// # Panics
+///
+/// Panics if an address is not valid.
 #[must_use]
 pub fn external_ref_instance_ledger_entries_json(
     contract_address: &str,
@@ -482,17 +749,12 @@ pub fn external_ref_instance_ledger_entries_json(
     single_entry_response_json(&key, &entry_data)
 }
 
-/// Builds a JSON-RPC `getLedgerEntries` response body containing the owner's
-/// persistent `ContractData` entry keyed by `ScVal::ExecutableTag(tag)`,
-/// holding `wasm_hash` as `ScVal::Bytes`.
-///
-/// This is the entry an external-reference instance built by
-/// [`external_ref_instance_ledger_entries_json`] resolves through.
+/// Returns the answer for the entry that names the WASM hash of
+/// [`external_ref_instance_ledger_entries_json`].
 ///
 /// # Panics
 ///
-/// Panics if `owner_address` is neither a valid G- nor C-strkey, or if XDR
-/// encoding fails.
+/// Panics if `owner_address` is not a valid address.
 #[must_use]
 pub fn executable_tag_ledger_entries_json(
     owner_address: &str,
@@ -512,13 +774,11 @@ pub fn executable_tag_ledger_entries_json(
     )
 }
 
-/// Same as [`executable_tag_ledger_entries_json`] with an arbitrary `value`
-/// stored under the tag key, for malformed-entry fixtures.
+/// [`executable_tag_ledger_entries_json`] with any `value`, for a malformed entry.
 ///
 /// # Panics
 ///
-/// Panics if `owner_address` is neither a valid G- nor C-strkey, or if XDR
-/// encoding fails.
+/// Panics if `owner_address` is not a valid address.
 #[must_use]
 pub fn executable_tag_ledger_entries_json_with_value(
     owner_address: &str,
@@ -547,17 +807,14 @@ pub fn executable_tag_ledger_entries_json_with_value(
     single_entry_response_json(&key, &entry_data)
 }
 
-/// Builds a JSON-RPC `getLedgerEntries` response body containing a single
-/// `ContractCode` entry holding `code`, under the key
-/// `LedgerKey::ContractCode { hash: key_hash }`.
+/// Returns the answer for a contract's code under the hash `key_hash`.
 ///
-/// The entry's own `hash` field is `key_hash` too. A caller passes the
-/// SHA-256 of `code` for a well-formed entry, or any other hash for an entry
-/// whose bytes do not match its key.
+/// The hash is not checked. Pass the SHA-256 digest of `code` for a valid entry,
+/// or another hash for an endpoint that returns the wrong code.
 ///
 /// # Panics
 ///
-/// Panics if XDR encoding fails.
+/// Panics if `code` cannot be encoded.
 #[must_use]
 pub fn contract_code_ledger_entries_json(key_hash: [u8; 32], code: &[u8]) -> String {
     use stellar_xdr::{
@@ -595,13 +852,12 @@ pub fn contract_code_ledger_entries_json(key_hash: [u8; 32], code: &[u8]) -> Str
     single_entry_response_json(&key, &entry_data)
 }
 
-/// Extracts the single `entries[0]` object from a response body built by one
-/// of the `*_ledger_entries_json` fixtures, for registration with
-/// [`crate::echo_id_responder::KeyedLedgerEntriesResponder::with_entry`].
+/// Returns the entry of a `*_ledger_entries_json` answer, for
+/// [`KeyedLedgerEntriesResponder::with_entry`].
 ///
 /// # Panics
 ///
-/// Panics if `response_json` is not valid JSON or carries no `entries[0]`.
+/// Panics if `response_json` is not JSON or has no entry.
 #[must_use]
 pub fn ledger_entry_from_response_json(response_json: &str) -> serde_json::Value {
     let parsed: serde_json::Value = serde_json::from_str(response_json)
@@ -611,6 +867,12 @@ pub fn ledger_entry_from_response_json(response_json: &str) -> serde_json::Value
         panic!("fixture response carries no entries[0]");
     }
     entry
+}
+
+fn contract_sc_address(value: &str) -> stellar_xdr::ScAddress {
+    let contract = stellar_strkey::Contract::from_string(value)
+        .unwrap_or_else(|e| panic!("invalid contract address: {e}"));
+    stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(contract.0)))
 }
 
 fn sc_address_from_strkey(label: &str, value: &str) -> stellar_xdr::ScAddress {
@@ -649,33 +911,22 @@ fn single_entry_response_json(
     )
 }
 
-/// Builds a `LedgerKey::Trustline` XDR base64 string.
+/// Returns the ledger key of a trustline, as base64 XDR.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` or `issuer` is not a valid G-strkey, or if XDR
-/// encoding fails.
+/// Panics as [`trustline_entry_xdr`] does.
 #[must_use]
 pub fn trustline_ledger_key_xdr(account_id: &str, asset_code: &str, issuer: &str) -> String {
     use stellar_xdr::{
-        AccountId, AlphaNum4, AssetCode4, LedgerKey, LedgerKeyTrustLine, Limits, PublicKey,
-        TrustLineAsset, Uint256, WriteXdr,
+        AccountId, LedgerKey, LedgerKeyTrustLine, Limits, PublicKey, Uint256, WriteXdr,
     };
 
     let pk_bytes = public_key_bytes("account_id", account_id);
-    let issuer_bytes = public_key_bytes("issuer", issuer);
-
-    let mut code = [0u8; 4];
-    let b = asset_code.as_bytes();
-    let copy_len = b.len().min(4);
-    code[..copy_len].copy_from_slice(&b[..copy_len]);
 
     let key = LedgerKey::Trustline(LedgerKeyTrustLine {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-        asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(code),
-            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(issuer_bytes))),
-        }),
+        asset: trustline_asset(asset_code, issuer),
     });
     key.to_xdr_base64(Limits::none())
         .unwrap_or_else(|err| panic!("trustline key XDR encoding failed: {err}"))
@@ -740,6 +991,20 @@ mod tests {
         let xdr = account_ledger_key_xdr(&g(4));
         let key = stellar_xdr::LedgerKey::from_xdr_base64(&xdr, Limits::none()).unwrap();
         assert!(matches!(key, stellar_xdr::LedgerKey::Account(_)));
+    }
+
+    #[test]
+    fn a_long_trustline_code_is_not_cut() {
+        let xdr = trustline_ledger_key_xdr(&g(5), "EURAU", &g(6));
+        let stellar_xdr::LedgerKey::Trustline(key) =
+            stellar_xdr::LedgerKey::from_xdr_base64(&xdr, Limits::none()).unwrap()
+        else {
+            panic!("expected Trustline");
+        };
+        let stellar_xdr::TrustLineAsset::CreditAlphanum12(asset) = key.asset else {
+            panic!("expected a 12-character code");
+        };
+        assert_eq!(asset.asset_code.to_string(), "EURAU");
     }
 
     #[test]

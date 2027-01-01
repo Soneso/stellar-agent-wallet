@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account timelock schedule` — schedule a timelock operation.
+//! `stellar-agent smart-account timelock schedule`: schedule a timelock operation.
 //!
 //! Builds and submits a `Timelock::schedule` transaction to the OZ timelock contract,
 //! then cross-confirms the emitted `OperationScheduled` event before returning.
@@ -11,8 +11,8 @@
 //! | `--target <C_STRKEY>` | yes | Target contract C-strkey for the scheduled call. |
 //! | `--function <NAME>` | yes | Function name on the target contract. |
 //! | `--delay-ledgers <N>` | yes | Minimum delay in ledgers before execution. |
-//! | `--rpc-url <URL>` | no | Primary Soroban RPC; the profile endpoint when absent; refused on mainnet. |
-//! | `--secondary-rpc-url <URL>` | yes, unless the profile sets it | Ledger witness and cross-RPC validation, on a host other than the primary's; refused on mainnet. |
+//! | `--rpc-url <URL>` | no | Primary Soroban RPC; the profile endpoint when absent. |
+//! | `--secondary-rpc-url <URL>` | yes, unless the profile sets it | Ledger witness and cross-RPC validation, on a host other than the primary's. |
 //! | `--network {testnet\|mainnet}` | no | Must equal the profile's chain when given. |
 //! | `--signer-secret-env <VAR>` | no | Env var holding the proposer S-strkey. |
 //! | `--profile <NAME>` | no | Profile name. |
@@ -32,27 +32,25 @@
 //! }
 //! ```
 //!
+//! Once a signed request has left the wallet, an error carries
+//! `operation_id_full_hex` and `salt` in `details`.
+//!
 //! Enforces proposer authorisation, derives a non-deterministic operation salt,
 //! and cross-confirms the emitted on-chain event before returning success.
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use tracing::info;
 use uuid::Uuid;
 
+use super::{SigningEntry, signing_entry};
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, emit_sa_error, load_command_profile, map_access_error, open_audit_writer,
-    resolve_signer, signing_secondary_rpc_url,
+    SignerSourceFlags, WriteEntry, schedule_error_envelope,
 };
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, mainnet_write_refusal,
-    network_context_for_command,
-};
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
-use crate::common::signer_ceremony::record_mlock_degradation;
 
 /// Arguments for `smart-account timelock schedule`.
 #[derive(Debug, Args)]
@@ -69,79 +67,78 @@ use crate::common::signer_ceremony::record_mlock_degradation;
                   JSON output as `salt`. Record it — it is required by the matching \
                   `execute` and `cancel` calls and cannot be recomputed later."
 )]
-pub struct ScheduleArgs {
+pub(super) struct ScheduleArgs {
     /// Timelock contract C-strkey.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub timelock: String,
+    timelock: String,
 
     /// Target contract C-strkey for the scheduled operation.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub target: String,
+    target: String,
 
     /// Function name on the target contract to call on execute.
     #[arg(long, value_name = "NAME", required = true)]
-    pub function: String,
+    function: String,
 
     /// Minimum delay in ledgers before the operation can be executed.
     ///
     /// OZ timelock minimum delay is configured at contract deployment time.
     /// This value must be >= the contract's `min_delay`.
     #[arg(long, value_name = "N", required = true)]
-    pub delay_ledgers: u32,
+    delay_ledgers: u32,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Profile name for audit-log lookup.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer source flags (proposer key).
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 }
 
 /// JSON envelope for a successful `schedule` invocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
-pub struct ScheduleResult {
+struct ScheduleResult {
     /// Redacted operation identifier (first-8-last-8 hex).
-    pub operation_id: String,
+    operation_id: String,
     /// Full 64-char lowercase hex operation identifier.
     ///
     /// Required for the corresponding `cancel` or `execute` calls.
-    pub operation_id_full_hex: String,
+    operation_id_full_hex: String,
     /// 64-char lowercase hex salt required by the matching `execute` or `cancel`.
     ///
     /// The salt is derived non-deterministically at schedule time and is not
-    /// stored on-chain — record it now, as it cannot be recomputed later.
-    pub salt: String,
+    /// stored on-chain; record it now, as it cannot be recomputed later.
+    salt: String,
     /// Minimum ledger delay before the operation can be executed.
-    pub delay_ledgers: u32,
+    delay_ledgers: u32,
     /// Redacted timelock contract address.
-    pub timelock_contract_redacted: String,
+    timelock_contract_redacted: String,
     /// Redacted target contract address.
-    pub target_redacted: String,
+    target_redacted: String,
     /// Function name on the target contract.
-    pub function: String,
+    function: String,
     /// Per-request correlation identifier.
-    pub request_id: String,
+    request_id: String,
 }
 
 /// Runs `smart-account timelock schedule`.
@@ -150,95 +147,44 @@ pub struct ScheduleResult {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ScheduleArgs) -> i32 {
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name) {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &resolved_profile.name,
+pub(super) async fn run(args: &ScheduleArgs) -> i32 {
+    let request_id = Uuid::new_v4().to_string();
+    let (
+        SigningEntry {
+            entry:
+                WriteEntry {
+                    resolved,
+                    profile,
+                    origin,
+                    context,
+                },
+            audit_writer,
+            secondary_rpc_url,
+            signer,
+        },
+        (),
+    ) = match signing_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
-    ) {
-        Ok(context) => context,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    // Structural mainnet pre-reject: refuse before loading any signer key.
-    // The downstream submit_transaction_and_wait passphrase check also
-    // blocks mainnet writes, but rejecting here avoids key access for a
-    // doomed submission and makes the refusal explicit at the CLI layer.
-    if let Some(err) = mainnet_write_refusal(context.chain_id) {
-        let envelope: Envelope<()> = Envelope::err(&err);
-        render_json(&envelope);
-        return 1;
-    }
-
-    let profile_name = resolved_profile.name.clone();
-    let request_id = Uuid::new_v4().to_string();
-
-    let (audit_writer, _audit_log_path) =
-        match open_audit_writer(&profile, origin, &resolved_profile.name) {
-            Ok(opened) => opened,
-            Err(e) => {
-                let envelope: Envelope<()> = Envelope::err(&e);
-                render_json(&envelope);
-                return 1;
-            }
-        };
-
-    // The signature rests on a second endpoint's ledger observation; a command
-    // without one refuses before any key access.
-    let secondary_rpc_url = match signing_secondary_rpc_url(&context) {
-        Ok(url) => url.to_owned(),
-        Err(e) => return emit_sa_error(&e),
-    };
-
-    let (signer, mlock_degradation) = match resolve_signer(
         &args.signer_source,
-        &profile,
-        &resolved_profile.name,
-        "smart-account-write",
+        &request_id,
+        || Ok(()),
     )
     .await
     {
-        Ok(pair) => pair,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
+        Ok(setup) => setup,
+        Err(code) => return code,
     };
-
-    record_mlock_degradation(
-        &audit_writer,
-        mlock_degradation.as_ref(),
-        &profile_name,
-        &request_id,
-    );
+    let profile_name = resolved.name;
 
     tracing::debug!(
         rpc_url = %stellar_agent_core::redact::redact_url_authority(&context.rpc_url),
@@ -290,7 +236,9 @@ pub async fn run(args: &ScheduleArgs) -> i32 {
             chain_id,
             effects: None,
             audit: Some(std::sync::Arc::clone(&audit_writer)),
+            request_id: request_id.clone(),
             now_ms,
+            sac_payment: None,
         },
     ) {
         Ok(recorder) => recorder,
@@ -310,7 +258,7 @@ pub async fn run(args: &ScheduleArgs) -> i32 {
             .timelock_contract_strkey(&args.timelock)
             .target_strkey(&args.target)
             .function(&args.function)
-            // No target-function args at CLI level; advanced users extend via JSON.
+            // The CLI passes no target-function args.
             .delay_ledgers(args.delay_ledgers)
             .signer(signer.as_ref())
             .primary_rpc_url(&context.rpc_url)
@@ -323,9 +271,10 @@ pub async fn run(args: &ScheduleArgs) -> i32 {
     .await
     {
         Ok(o) => o,
-        // Route through emit_sa_error to apply redact_path_in_message before
-        // JSON emission (path-leak guard).
-        Err(e) => return emit_sa_error(&e),
+        Err(e) => {
+            render_json(&schedule_error_envelope(&e));
+            return 1;
+        }
     };
 
     info!(
@@ -334,7 +283,7 @@ pub async fn run(args: &ScheduleArgs) -> i32 {
         "smart-account timelock schedule: confirmed on-chain"
     );
 
-    let salt_hex: String = outcome.salt.iter().map(|b| format!("{b:02x}")).collect();
+    let salt_hex = stellar_agent_core::hex::encode(&outcome.salt);
 
     let result = ScheduleResult {
         operation_id: outcome.operation_id.redacted(),
@@ -444,6 +393,63 @@ mod tests {
                 .expect("requests")
                 .is_empty()
         );
+    }
+
+    /// An error after the signature reports the operation ID and the salt
+    /// beside its own details, for an ordinary error and for an unknown
+    /// outcome, and its message holds neither.
+    #[test]
+    fn an_error_after_the_signature_reports_the_operation_in_details() {
+        use stellar_agent_smart_account::error::TimelockScheduleFailureReason;
+        use stellar_agent_smart_account::timelock::{
+            ScheduledTimelockOperation, TimelockOperationId, TimelockScheduleError,
+        };
+        use stellar_agent_smart_account::{SaError, SubmissionUnresolvedKind};
+        let (operation_id, salt) = ("a1".repeat(32), "b2".repeat(32));
+        for (error, code, mut details) in [
+            (
+                SaError::TimelockScheduleFailed {
+                    failure_reason: TimelockScheduleFailureReason::EventConfirmationMissing,
+                    redacted_reason: "event not found".to_owned(),
+                    request_id: "req-id-000".to_owned(),
+                },
+                "sa.timelock_schedule_failed",
+                serde_json::json!({}),
+            ),
+            (
+                SaError::SubmissionUnresolved {
+                    kind: SubmissionUnresolvedKind::Timeout,
+                    message: "the transaction was not confirmed in time".to_owned(),
+                    tx_hash: Some("c3".repeat(32)),
+                    envelope_hash: Some("d4".repeat(32)),
+                    timeout_seconds: Some(60),
+                },
+                "submission.tx_timeout",
+                serde_json::json!({
+                    "tx_hash": "c3".repeat(32),
+                    "envelope_hash": "d4".repeat(32),
+                    "timeout_seconds": 60,
+                    "outcome": "unknown",
+                    "reconcile_with": "stellar-agent tx status",
+                }),
+            ),
+        ] {
+            let envelope = schedule_error_envelope(&TimelockScheduleError {
+                error: error.after_signed_request(Some(1_100)),
+                operation: Some(ScheduledTimelockOperation {
+                    operation_id: TimelockOperationId::from_bytes([0xa1; 32]),
+                    salt: [0xb2; 32],
+                }),
+            });
+            let error = envelope.error.unwrap();
+            assert_eq!(error.code, code);
+            details["signature_expiration_ledger"] = 1_100.into();
+            details["operation_id_full_hex"] = operation_id.clone().into();
+            details["salt"] = salt.clone().into();
+            assert_eq!(error.details, Some(details), "{code}");
+            assert!(!error.message.contains(&operation_id), "{code}");
+            assert!(!error.message.contains(&salt), "{code}");
+        }
     }
 
     #[test]

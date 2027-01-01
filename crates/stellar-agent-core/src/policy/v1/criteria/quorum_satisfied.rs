@@ -34,9 +34,9 @@
 //! rather than directly consuming `AuthorizationInfo` from
 //! `stellar-agent-smart-account`.  This avoids a circular dependency:
 //! `stellar-agent-smart-account` depends on `stellar-agent-core`, so
-//! `stellar-agent-core` cannot depend on `stellar-agent-smart-account`.  The
-//! concrete adapter that impls `QuorumView` lives in `stellar-agent-mcp`'s
-//! `policy_adapter` module where both crates are in scope.
+//! `stellar-agent-core` cannot depend on `stellar-agent-smart-account`.
+//! Dispatch must inject a concrete `QuorumView` where both crates are in scope;
+//! shipped CLI and MCP paths do not supply one today.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
@@ -55,7 +55,7 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing quorum view (fail-closed)
 ///
 /// When `ctx.quorum` is `None`, the criterion returns
-/// `Err(PolicyError::CriterionEvaluationFailed)` — it does NOT silently pass.
+/// `Err(PolicyError::CriterionEvaluationFailed)`; it does NOT silently pass.
 /// The dispatch site MUST inject a `QuorumView` via
 /// [`crate::policy::v1::EvalContext::with_quorum`] when this criterion is
 /// configured.
@@ -112,7 +112,7 @@ impl Criterion for QuorumSatisfiedCriterion {
     /// # Errors
     ///
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.quorum` is
-    ///   `None` — the criterion is configured but the dispatch site has not
+    ///   `None`: the criterion is configured but the dispatch site has not
     ///   injected a [`crate::policy::v1::QuorumView`] via
     ///   [`crate::policy::v1::EvalContext::with_quorum`].
     ///   **Fail-closed**: a missing quorum view does not silently bypass the
@@ -158,55 +158,27 @@ mod tests {
     )]
 
     use super::*;
-    use crate::policy::v1::{EvalContext, PolicyStateStore, QuorumView};
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_base_ctx, make_profile, make_tool as make_named_tool,
+    };
+    use crate::policy::v1::{PolicyStateStore, QuorumView};
+    use crate::policy::{DenyReason, ToolDescriptor};
 
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_smart_account_invoke",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
+        make_named_tool("stellar_smart_account_invoke")
     }
 
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+    struct MockQuorumView {
+        groups_short_by: Vec<String>,
+        combinator: &'static str,
     }
 
-    struct SatisfiedQuorum;
-    impl QuorumView for SatisfiedQuorum {
+    impl QuorumView for MockQuorumView {
         fn groups_short_by(&self) -> Vec<String> {
-            vec![]
+            self.groups_short_by.clone()
         }
         fn combinator_label(&self) -> &str {
-            "And"
-        }
-    }
-
-    struct UnsatisfiedAndQuorum {
-        short_groups: Vec<String>,
-    }
-    impl QuorumView for UnsatisfiedAndQuorum {
-        fn groups_short_by(&self) -> Vec<String> {
-            self.short_groups.clone()
-        }
-        fn combinator_label(&self) -> &str {
-            "And"
-        }
-    }
-
-    struct UnsatisfiedOrQuorum {
-        all_groups: Vec<String>,
-    }
-    impl QuorumView for UnsatisfiedOrQuorum {
-        fn groups_short_by(&self) -> Vec<String> {
-            self.all_groups.clone()
-        }
-        fn combinator_label(&self) -> &str {
-            "Or"
+            self.combinator
         }
     }
 
@@ -222,9 +194,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = SatisfiedQuorum;
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let view = MockQuorumView {
+            groups_short_by: vec![],
+            combinator: "And",
+        };
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         assert!(result.is_none(), "expected pass, got: {result:?}");
@@ -243,11 +217,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = UnsatisfiedAndQuorum {
-            short_groups: vec!["admins".to_owned(), "ops".to_owned()],
+        let view = MockQuorumView {
+            groups_short_by: vec!["admins".to_owned(), "ops".to_owned()],
+            combinator: "And",
         };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         match result {
@@ -275,11 +249,11 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        let view = UnsatisfiedOrQuorum {
-            all_groups: vec!["g1".to_owned(), "g2".to_owned()],
+        let view = MockQuorumView {
+            groups_short_by: vec!["g1".to_owned(), "g2".to_owned()],
+            combinator: "Or",
         };
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-            .with_quorum(&view);
+        let ctx = make_base_ctx(&tool, &profile, &args, &store).with_quorum(&view);
 
         let result = criterion.evaluate(&ctx).unwrap();
         match result {
@@ -307,8 +281,8 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        // No .with_quorum() call — ctx.quorum is None.
-        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000);
+        // No .with_quorum() call: ctx.quorum is None.
+        let ctx = make_base_ctx(&tool, &profile, &args, &store);
 
         let result = criterion.evaluate(&ctx);
         match result {
@@ -330,9 +304,6 @@ mod tests {
     #[test]
     fn default_impl_matches_new() {
         let c1 = QuorumSatisfiedCriterion::new();
-        // QuorumSatisfiedCriterion is a unit struct; Default produces the same
-        // value as new() — use From to avoid the default_constructed_unit_structs
-        // clippy lint.
         let c2 = QuorumSatisfiedCriterion;
         assert_eq!(c1.kind(), c2.kind());
     }

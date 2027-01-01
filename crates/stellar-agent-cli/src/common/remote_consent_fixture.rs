@@ -10,7 +10,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use stellar_agent_core::approval::mainnet_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
+use stellar_agent_core::approval::protected_fixtures::{SIGNED_ORIGIN, SIGNED_RP_ID};
 
 pub(crate) struct Browser {
     client: reqwest::Client,

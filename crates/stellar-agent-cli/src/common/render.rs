@@ -1,51 +1,24 @@
-//! Shared CLI output helpers.
+//! Writes the results and errors of the commands.
 //!
-//! Single canonical implementation of the shared CLI output helpers;
-//! `pay.rs` and `accounts/create.rs` delegate here.
+//! Write every JSON result through [`render_json_to`]. It escapes the characters that can change
+//! how a terminal shows text. In a table, untrusted text goes through [`sanitize_for_table`], which
+//! removes such characters, or [`escape_for_terminal`], which shows them.
 //!
-//! # Invariants
-//!
-//! - `render_json_to` is the sole call site for `Envelope<T>::to_json_compact`.
-//!   `render_json` and every `print_success` / `print_error` fallback arm
-//!   delegate to it, so every envelope it writes carries no raw character
-//!   [`escape_json_format_characters`] escapes.
-//! - `sanitize_for_table` is the sole call site for stripping terminal-escape
-//!   sequences from user-facing table output (N6).
-//! - A command that computes a typed preview before its later stages reports
-//!   one envelope: the preview rides in the success data or, through
-//!   [`with_preview_detail`], in the failure's `error.details.preview`.
-//! - A command whose output cannot be written exits `1`: [`render_json`] ends
-//!   the process through [`exit_on_output_failure`], and [`write_envelope`]
-//!   and [`exit_code_after_output`] map a write or flush failure to that code.
+//! A command that cannot deliver its result must exit with code 1, also after a success.
 
 use std::io::Write;
 
-use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::error::insert_detail;
 
-/// Renders an `Envelope<T>` as compact JSON to stdout.
-///
-/// Used as the fallback for all non-table output formats so the JSON rendering
-/// logic has a single implementation (M13).
-///
-/// Rendering is the last step of every command that calls this function. An
-/// envelope that cannot be serialized, written, or flushed ends the process
-/// through [`exit_on_output_failure`], so the command exits `1`.
-///
-/// # Panics
-///
-/// Never panics.
-pub fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
-    #[cfg(all(test, feature = "mainnet-write"))]
-    BEFORE_RENDER.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
-    #[cfg(test)]
-    if let Ok(json) = envelope.to_json_compact() {
-        RENDERED.with(|rendered| rendered.borrow_mut().push(json));
-    }
-    if let Err(e) = render_json_to(&mut std::io::stdout().lock(), envelope) {
+/// Separates the code from the message in the error line of a table. Messages contain `: ` and
+/// ` - ` themselves, so neither would mark where the message starts.
+pub(crate) const TABLE_ERROR_SEPARATOR: &str = " — ";
+
+/// Writes `value`, normally an [`Envelope`], to stdout. If that fails, the process ends with exit
+/// code 1, so call it as the last step of a command.
+pub(crate) fn render_json(value: &impl serde::Serialize) {
+    if let Err(e) = render_json_to(&mut std::io::stdout().lock(), value) {
         exit_on_output_failure(&e);
     }
 }
@@ -54,7 +27,7 @@ pub fn render_json<T: serde::Serialize>(envelope: &Envelope<T>) {
 thread_local! {
     #[cfg(feature = "mainnet-write")]
     static BEFORE_RENDER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    /// Every envelope [`render_json`] printed on this thread, oldest first.
+    /// Every text [`write_line`] delivered on this thread, oldest first.
     static RENDERED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -65,7 +38,36 @@ pub(crate) fn before_render_for_test(hook: impl FnOnce() + 'static) {
     BEFORE_RENDER.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// Drains and returns the envelopes [`render_json`] printed on the calling
+#[cfg(test)]
+fn run_before_render() {
+    #[cfg(feature = "mainnet-write")]
+    BEFORE_RENDER.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+/// A writer that reaches the interruption point of
+/// [`before_render_for_test`] on its first write, for output that does not go
+/// through [`render_json_to`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ResponseCapture(pub(crate) Vec<u8>);
+
+#[cfg(test)]
+impl Write for ResponseCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        run_before_render();
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Drains and returns the values [`render_json_to`] wrote on the calling
 /// thread, parsed, oldest first.
 ///
 /// A command test on a current-thread runtime reads the envelope a command
@@ -78,59 +80,54 @@ pub(crate) fn take_rendered_for_test() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Drains and returns every text the calling thread delivered, tables and
+/// error lines included, as written and without the final line break.
 #[cfg(test)]
 pub(crate) fn take_rendered_raw_for_test() -> Vec<String> {
     RENDERED.with(|rendered| rendered.borrow_mut().drain(..).collect())
 }
 
-/// Reports an output failure on stderr and ends the process with exit code
-/// `1`.
+/// Reports the failed output on stderr and ends the process with exit code 1.
 ///
-/// Invariant: a command never exits `0` without delivering its envelope. A
-/// failed write or flush of stdout leaves the caller without the result, and
-/// an error envelope cannot reach it either, so stderr carries the failure.
-/// The standard library treats a write to a closed or read-only stdout
-/// descriptor (`EBADF`) as successful, so that case never reaches this
-/// function.
+/// The error envelope could not reach the caller either. The standard library treats a write to a
+/// closed stdout descriptor (`EBADF`) as a success, so that case never gets here.
 pub(crate) fn exit_on_output_failure(error: &std::io::Error) -> ! {
     report_output_failure_to(&mut std::io::stderr(), error);
     std::process::exit(1)
 }
 
-/// Renders an `Envelope<T>` as one line of compact JSON to `out` and flushes
-/// it.
-///
-/// Production output goes through [`render_json`], which supplies stdout; a
-/// command that takes its writer as a parameter passes it here so a test can
-/// read exactly what the command prints.
+/// Writes `value` to `out` as one line of compact JSON and flushes it.
 ///
 /// # Errors
 ///
-/// Returns the I/O error when the envelope cannot be serialized, written, or
-/// flushed. The output is then incomplete, so the caller must not report
-/// success; [`write_envelope`] maps the failure to exit code `1`.
-pub(crate) fn render_json_to<T: serde::Serialize>(
+/// Returns an error when `value` cannot be serialized, written or flushed. The output may then be
+/// incomplete, and the caller must not report success.
+pub(crate) fn render_json_to(
     out: &mut dyn Write,
-    envelope: &Envelope<T>,
+    value: &impl serde::Serialize,
 ) -> std::io::Result<()> {
-    let json = envelope
-        .to_json_compact()
+    #[cfg(test)]
+    run_before_render();
+    let json = serde_json::to_string(value)
         .map_err(|e| std::io::Error::other(format!("JSON serialization failed: {e}")))?;
-    writeln!(out, "{}", escape_json_format_characters(&json))?;
-    out.flush()
+    write_line(out, &escape_json_format_characters(&json))
 }
 
-/// Rewrites every character of `json` that
-/// [`stellar_agent_core::observability::redact::is_untrusted_format_character`]
-/// names as a JSON `\uXXXX` escape, a surrogate pair above U+FFFF.
+fn write_line(out: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    #[cfg(test)]
+    RENDERED.with(|rendered| rendered.borrow_mut().push(text.to_owned()));
+    Ok(())
+}
+
+/// Escapes every character that
+/// [`stellar_agent_core::observability::redact::is_untrusted_format_character`] names, as `\uXXXX`.
 ///
-/// The result parses to the same value: the characters can occur only inside
-/// JSON strings, where the escape stands for the character itself. A terminal
-/// that prints the envelope therefore receives no character that moves the
-/// cursor, recolors, reorders or hides text, while every consumer that parses
-/// the JSON reads the original value.
+/// Such a character can move the cursor or reorder and hide text in a terminal. They occur only
+/// inside JSON strings, so a parser still reads the original value.
 #[must_use]
-pub(crate) fn escape_json_format_characters(json: &str) -> String {
+pub(super) fn escape_json_format_characters(json: &str) -> String {
     use std::fmt::Write as _;
     let mut escaped = String::with_capacity(json.len());
     for c in json.chars() {
@@ -145,60 +142,34 @@ pub(crate) fn escape_json_format_characters(json: &str) -> String {
     escaped
 }
 
-/// Writes `envelope` to `out` and returns `exit_code`, or reports the output
-/// failure on stderr and returns `1`.
-///
-/// A command whose result envelope cannot reach its writer has not reported
-/// that result, so it exits `1` even when the result was a success. An error
-/// envelope cannot be written either, so the failure goes to stderr.
+/// Writes `envelope` and returns `exit_code`, or 1 when the output fails.
 #[must_use]
 pub(crate) fn write_envelope<T: serde::Serialize>(
     out: &mut dyn Write,
     envelope: &Envelope<T>,
     exit_code: i32,
 ) -> i32 {
-    write_envelope_reporting_to(out, &mut std::io::stderr(), envelope, exit_code)
+    exit_code_after_output(render_json_to(out, envelope), exit_code)
 }
 
-/// [`write_envelope`] with the diagnostic stream injected, so a test can read
-/// the failure line.
-fn write_envelope_reporting_to<T: serde::Serialize>(
-    out: &mut dyn Write,
-    diagnostics: &mut dyn Write,
-    envelope: &Envelope<T>,
-    exit_code: i32,
-) -> i32 {
-    exit_code_reporting_to(diagnostics, render_json_to(out, envelope), exit_code)
-}
-
-/// Returns `exit_code` when the output reached its writer, and otherwise
-/// reports the failure on stderr and returns `1`.
+/// Returns `exit_code`. If the output failed, it reports that on stderr and returns 1.
 #[must_use]
 pub(crate) fn exit_code_after_output(written: std::io::Result<()>, exit_code: i32) -> i32 {
-    exit_code_reporting_to(&mut std::io::stderr(), written, exit_code)
-}
-
-/// [`exit_code_after_output`] with the diagnostic stream injected, so a test
-/// can read the failure line.
-fn exit_code_reporting_to(
-    diagnostics: &mut dyn Write,
-    written: std::io::Result<()>,
-    exit_code: i32,
-) -> i32 {
     match written {
         Ok(()) => exit_code,
         Err(e) => {
-            report_output_failure_to(diagnostics, &e);
+            #[cfg(test)]
+            if tests::capture_output_failure(&e) {
+                return 1;
+            }
+            report_output_failure_to(&mut std::io::stderr(), &e);
             1
         }
     }
 }
 
-/// Writes the output-failure line to `diagnostics`, normally stderr, the one
-/// stream left to carry it.
-///
-/// A failure to write this line leaves nothing further to report to, so it
-/// is ignored; the exit code still records the failure.
+/// A failure to write this line is ignored, because no stream is left to report it. The exit code
+/// still shows the failed output.
 fn report_output_failure_to(diagnostics: &mut dyn Write, error: &std::io::Error) {
     let _ = writeln!(
         diagnostics,
@@ -206,85 +177,183 @@ fn report_output_failure_to(diagnostics: &mut dyn Write, error: &std::io::Error)
     );
 }
 
-/// A success payload with the command's typed preview beside its fields.
+/// Writes `data` in the selected format and returns 0, or 1 when the output fails. An error of
+/// `render_table` counts as failed output.
+#[must_use]
+pub(crate) fn print_success<T: serde::Serialize>(
+    out: &mut dyn Write,
+    data: T,
+    format: OutputFormat,
+    render_table: impl FnOnce(&T) -> std::io::Result<String>,
+) -> i32 {
+    match format {
+        OutputFormat::Table => exit_code_after_output(
+            render_table(&data).and_then(|table| write_line(out, &table)),
+            0,
+        ),
+        // `OutputFormat` is non-exhaustive. A new format prints JSON.
+        _ => write_envelope(out, &Envelope::ok(data), 0),
+    }
+}
+
+/// Renders `data` as [`field_lines`], for [`print_success`].
 ///
-/// Serializes as the fields of `result` followed by `preview`; an absent
-/// preview is omitted.
+/// # Errors
+///
+/// Returns an error when `data` cannot be serialized, for example a path that is not UTF-8.
+pub(crate) fn render_field_lines<T: serde::Serialize>(data: &T) -> std::io::Result<String> {
+    Ok(field_lines("", &serde_json::to_value(data)?).join("\n"))
+}
+
+/// Renders `value` as one `name: value` line per field, in the order of its maps.
+///
+/// Nested names are joined with dots and list elements are counted from 0, as in `per_file.0.path`.
+/// Null, an empty map and an empty list print `-`. Names and texts are escaped for the terminal,
+/// but `prefix` is not: the caller must pass a safe one.
+pub(crate) fn field_lines(prefix: &str, value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let nested = |name: &str, value: &Value| {
+        if prefix.is_empty() {
+            field_lines(name, value)
+        } else {
+            field_lines(&format!("{prefix}.{name}"), value)
+        }
+    };
+    match value {
+        Value::Object(fields) if !fields.is_empty() => fields
+            .iter()
+            .flat_map(|(name, value)| nested(&escape_for_terminal(name), value))
+            .collect(),
+        Value::Array(elements) if !elements.is_empty() => elements
+            .iter()
+            .enumerate()
+            .flat_map(|(index, value)| nested(&index.to_string(), value))
+            .collect(),
+        Value::Null | Value::Object(_) | Value::Array(_) => vec![format!("{prefix}: -")],
+        Value::String(text) => vec![format!("{prefix}: {}", escape_for_terminal(text))],
+        Value::Bool(_) | Value::Number(_) => vec![format!("{prefix}: {value}")],
+    }
+}
+
+/// A success payload together with the preview that the command computed earlier.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct WithPreview<T: serde::Serialize, P: serde::Serialize> {
-    /// The command's success payload.
     #[serde(flatten)]
     pub(crate) result: T,
-    /// The typed preview the command computed before its later stages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<P>,
 }
 
-/// Places `preview` at `error.details.preview` of a failure envelope.
+/// Puts `preview` at `error.details.preview`, so that the operator of a failed command still sees
+/// what it was about to sign.
 ///
-/// A failure after a command's preview stage still reports the preview, so
-/// the operator sees what the command was about to sign. Every field the
-/// failure's `details` object already carries is kept beside it. A `details`
-/// value that is not an object, such as a string, is kept under
-/// `details.detail` so the preview can sit beside it. An envelope without an
-/// error is returned unchanged.
+/// Other fields of `details` stay, as [`insert_detail`] describes, and an existing `preview` is
+/// replaced. An envelope without an error stays as it is.
 #[must_use]
 pub(crate) fn with_preview_detail(
     mut envelope: Envelope<()>,
     preview: serde_json::Value,
 ) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
-        let mut details = match error.details.take() {
-            Some(serde_json::Value::Object(map)) => map,
-            Some(other) => {
-                let mut map = serde_json::Map::new();
-                map.insert("detail".to_owned(), other);
-                map
-            }
-            None => serde_json::Map::new(),
-        };
-        details.insert("preview".to_owned(), preview);
-        error.details = Some(serde_json::Value::Object(details));
+        insert_detail(&mut error.details, "preview", preview);
     }
     envelope
 }
 
-/// Strips non-ASCII-printable characters from a string for safe table rendering.
-///
-/// Filters out any character that is not `is_ascii_graphic()` or a plain space,
-/// preventing terminal-escape injection in `--output table` output (N6).
-///
-/// # Examples
-///
-/// ```text
-/// // sanitize_for_table("hello\x1b[1mworld\x07") strips ESC and BEL,
-/// // leaving "hello[1mworld" (only non-graphic ASCII is stripped).
-/// ```
+/// Appends `sentence`, with a period before it unless `message` is already punctuated.
+pub(crate) fn push_sentence(message: &mut String, sentence: &str) {
+    message.push_str(if message.ends_with(['.', '!', '?']) {
+        " "
+    } else {
+        ". "
+    });
+    message.push_str(sentence);
+}
+
+/// Removes every character except printable ASCII and the space, so that `s` cannot send escape
+/// sequences to the terminal.
 #[must_use]
-pub fn sanitize_for_table(s: &str) -> String {
+pub(crate) fn sanitize_for_table(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .collect()
 }
 
-/// Renders untrusted text for a terminal with every control character shown
-/// as a visible escape.
+/// Writes the error line of a table, with `message` through [`sanitize_for_table`].
+pub(crate) fn write_table_error(
+    out: &mut dyn Write,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    write_table_error_line(out, code, &sanitize_for_table(message))
+}
+
+/// Writes the error line of a table with `message` as given. The caller must sanitize or escape it.
+pub(crate) fn write_table_error_line(
+    out: &mut dyn Write,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    write_line(
+        out,
+        &format!("Error: {code}{TABLE_ERROR_SEPARATOR}{message}"),
+    )
+}
+
+/// Prints the error line of a table to stdout. The caller must sanitize or escape `message`. If the
+/// output fails, the process ends with exit code 1.
+pub(crate) fn print_table_error(code: &str, message: &str) {
+    if let Err(e) = write_table_error_line(&mut std::io::stdout().lock(), code, message) {
+        exit_on_output_failure(&e);
+    }
+}
+
+/// Prints a failure in the selected format. If the output fails, the process ends with exit code 1.
+pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
+    match format {
+        OutputFormat::Table => {
+            let Some(err) = &envelope.error else {
+                return;
+            };
+            print_table_error(&err.code, &sanitize_for_table(&err.message));
+        }
+        _ => render_json(envelope),
+    }
+}
+
+/// Shows control and format characters of untrusted text as visible escapes such as `\u{1b}`.
+/// Nothing is removed, so the operator sees that the value held such a character.
 ///
-/// Backslash, C0, DEL, C1, U+2028, U+2029 and every Unicode format character
-/// (category Cf) become escape sequences such as `\u{1b}` and `\u{202e}`;
-/// every other character, non-ASCII letters included, is kept. Nothing is removed,
-/// so the operator sees that a value held such a character. The rule is
-/// [`stellar_agent_core::observability::redact::escape_untrusted_text`], the
-/// one the approval inbox pages apply before HTML escaping.
-///
-/// # Examples
-///
-/// ```text
-/// // escape_for_terminal("a\x1b[1Ab") renders "a\\u{1b}[1Ab".
-/// ```
+/// The approval pages use the same rule,
+/// [`stellar_agent_core::observability::redact::escape_untrusted_text`].
 #[must_use]
-pub fn escape_for_terminal(s: &str) -> String {
+pub(crate) fn escape_for_terminal(s: &str) -> String {
     stellar_agent_core::observability::redact::escape_untrusted_text(s)
+}
+
+/// Keep one physical line per detail, even for text from a rules file.
+pub(crate) fn preview_lines(lines: &[String], escape: fn(&str) -> String) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&escape(line));
+        text.push('\n');
+    }
+    text
+}
+
+/// Make look-alike letters visible without changing the signed text or the JSON preview.
+#[must_use]
+pub(crate) fn signing_detail_for_terminal(line: &str) -> String {
+    let escaped = escape_for_terminal(line);
+    let mut visible = String::with_capacity(escaped.len());
+    for c in escaped.chars() {
+        if c.is_ascii() {
+            visible.push(c);
+        } else {
+            visible.extend(c.escape_unicode());
+        }
+    }
+    visible
 }
 
 /// Parses `bytes` as exactly one JSON document and panics on anything else,
@@ -342,15 +411,53 @@ impl Write for FailingWriter {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, reason = "test-only assertions")]
 
+    use std::cell::RefCell;
+
     use super::*;
+
+    thread_local! {
+        /// The output-failure lines [`exit_code_after_output`] reports on this
+        /// thread while a [`DiagnosticsCapture`] is held.
+        static DIAGNOSTICS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    /// Routes this thread's output-failure lines into a buffer until dropped.
+    struct DiagnosticsCapture;
+
+    impl DiagnosticsCapture {
+        fn start() -> Self {
+            DIAGNOSTICS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+            Self
+        }
+
+        fn text(&self) -> String {
+            DIAGNOSTICS.with(|slot| {
+                String::from_utf8_lossy(slot.borrow().as_deref().unwrap_or_default()).into_owned()
+            })
+        }
+    }
+
+    impl Drop for DiagnosticsCapture {
+        fn drop(&mut self) {
+            DIAGNOSTICS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Writes the output-failure line for `error` into the held capture and
+    /// returns `true`, or returns `false` when no capture is held.
+    pub(super) fn capture_output_failure(error: &std::io::Error) -> bool {
+        DIAGNOSTICS.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(buffer) => {
+                report_output_failure_to(buffer, error);
+                true
+            }
+            None => false,
+        })
+    }
 
     /// A rule name holding bidirectional, zero-width, C1 and tag characters
     /// reaches the terminal as JSON escapes and parses back to itself.
@@ -404,16 +511,24 @@ mod tests {
     }
 
     /// A write failure and a flush failure each surface as an error, and a
-    /// success envelope that cannot be written exits `1`.
+    /// success envelope that cannot be written exits `1`. The test capture
+    /// holds only what was delivered: nothing after a failure, and a delivered
+    /// envelope once.
     #[test]
     fn an_output_failure_is_an_error_and_exits_one() {
-        let envelope = Envelope::ok(serde_json::json!({ "a": 1 }));
+        let envelope = Envelope::ok_with_request_id(serde_json::json!({ "a": 1 }), "id".to_owned());
+        take_rendered_raw_for_test();
         for mut writer in [FailingWriter::Write, FailingWriter::Flush] {
             let error = render_json_to(&mut writer, &envelope).expect_err("output must fail");
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{writer:?}");
             assert_eq!(write_envelope(&mut writer, &envelope, 0), 1, "{writer:?}");
+            assert!(take_rendered_raw_for_test().is_empty(), "{writer:?}");
         }
         assert_eq!(write_envelope(&mut Vec::new(), &envelope, 0), 0);
+        assert_eq!(
+            take_rendered_raw_for_test(),
+            [r#"{"ok":true,"data":{"a":1},"request_id":"id"}"#]
+        );
     }
 
     /// An error envelope that cannot be written or flushed exits `1` and
@@ -425,11 +540,11 @@ mod tests {
             (FailingWriter::Write, "write refused"),
             (FailingWriter::Flush, "flush refused"),
         ] {
-            let mut diagnostics = Vec::new();
-            let code = write_envelope_reporting_to(&mut writer, &mut diagnostics, &envelope, 1);
+            let diagnostics = DiagnosticsCapture::start();
+            let code = write_envelope(&mut writer, &envelope, 1);
             assert_eq!(code, 1, "{writer:?}");
             assert_eq!(
-                String::from_utf8_lossy(&diagnostics),
+                diagnostics.text(),
                 format!("stellar-agent: writing the command output failed: {cause}\n"),
                 "{writer:?}"
             );
@@ -442,19 +557,72 @@ mod tests {
     fn a_delivered_envelope_keeps_the_callers_code() {
         let envelope = Envelope::<()>::err_raw("network.rpc_unreachable", "unreachable");
         let mut out = Vec::new();
-        let mut diagnostics = Vec::new();
-        assert_eq!(
-            write_envelope_reporting_to(&mut out, &mut diagnostics, &envelope, 7),
-            7
-        );
+        let diagnostics = DiagnosticsCapture::start();
+        assert_eq!(write_envelope(&mut out, &envelope, 7), 7);
         assert_eq!(
             single_json_document(&out)["error"]["code"],
             "network.rpc_unreachable"
         );
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(exit_code_reporting_to(&mut diagnostics, Ok(()), 7), 7);
+        assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
         assert_eq!(exit_code_after_output(Ok(()), 7), 7);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(diagnostics.text().is_empty(), "{}", diagnostics.text());
+    }
+
+    #[test]
+    fn field_lines_name_every_field_and_escape_names_and_texts() {
+        let value = serde_json::json!({
+            "anchor": { "reason": null, "status": "ok" },
+            "empty_list": [],
+            "empty_object": {},
+            "files": [{ "path": "a" }, { "path": "b" }],
+            "flag": true,
+            "number": 7,
+            "z\u{1b}[1m": "x\u{1b}[2J",
+        });
+        assert_eq!(
+            field_lines("", &value),
+            [
+                "anchor.reason: -",
+                "anchor.status: ok",
+                "empty_list: -",
+                "empty_object: -",
+                "files.0.path: a",
+                "files.1.path: b",
+                "flag: true",
+                "number: 7",
+                "z\\u{1b}[1m: x\\u{1b}[2J",
+            ]
+        );
+        assert_eq!(
+            field_lines("pending", &serde_json::json!({ "tx_hash": null })),
+            ["pending.tx_hash: -"]
+        );
+    }
+
+    /// A field that cannot be serialized fails the table: nothing is printed,
+    /// the cause reaches stderr, and the exit code is `1`.
+    #[test]
+    fn a_table_that_cannot_be_serialized_exits_one_with_its_cause() {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("the path is not UTF-8"))
+            }
+        }
+        let mut out = Vec::new();
+        let diagnostics = DiagnosticsCapture::start();
+        let code = print_success(
+            &mut out,
+            Unserializable,
+            OutputFormat::Table,
+            render_field_lines,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            diagnostics.text(),
+            "stellar-agent: writing the command output failed: the path is not UTF-8\n"
+        );
     }
 
     /// The helper the single-envelope tests rely on refuses a second

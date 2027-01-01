@@ -27,7 +27,7 @@
 //!
 //! ## Commit step (`stellar_pay_commit`)
 //!
-//! 12. Mainnet profile rejects commit with `network.mainnet_write_forbidden`.
+//! 12. Mainnet profile rejects commit at entry.
 //! 13. Replayed nonce returns `nonce.replayed`.
 //! 14. Expired/malformed nonce returns `nonce.expired`.
 //! 15. Envelope divergence returns `simulation.divergence`.
@@ -720,10 +720,12 @@ async fn simulate_rejects_bad_asset_format() {
     let result = server.call_stellar_pay(args).await;
     assert!(result.is_err(), "invalid asset must return Err");
     let err = result.unwrap_err();
+    assert!(err.message.contains("validation.asset_invalid"));
     assert!(
-        err.to_string().contains("invalid asset"),
-        "error must mention invalid asset, got: {err}"
+        err.message
+            .ends_with(stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT)
     );
+    assert!(!err.message.contains("INVALID_ASSET_FORMAT"));
 }
 
 /// Simulate step rejects when multiple memo variants are provided.
@@ -903,9 +905,8 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
     }
 }
 
-/// A mainnet simulate refuses with `network.mainnet_write_forbidden` in an
-/// `is_error` envelope. Without `mainnet-write`, entry admission sends no
-/// request. With the feature, this fixture probes the endpoint before refusing.
+/// Mainnet admission refuses this unconfigured profile before RPC in both builds.
+/// Standard testnet probes the same endpoint and refuses its mainnet identity.
 #[tokio::test]
 #[serial]
 async fn simulate_refuses_an_endpoint_reporting_mainnet() {
@@ -932,10 +933,16 @@ async fn simulate_refuses_an_endpoint_reporting_mainnet() {
         .await
         .expect("the refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
-    #[cfg(not(feature = "mainnet-write"))]
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     assert!(crate::common::received_methods(&endpoint).await.is_empty());
-    #[cfg(feature = "mainnet-write")]
+
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let result = server
+        .call_stellar_pay(simulate_args_on("stellar:testnet", None))
+        .await
+        .unwrap();
+    let (code, _, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
     assert_eq!(
         crate::common::received_methods(&endpoint).await,
         ["getNetwork"],
@@ -1171,6 +1178,65 @@ async fn payment_amount_errors_name_the_amount_before_rpc() {
             assert!(!error.message.contains(raw.trim()), "{}", error.message);
         }
     }
+}
+
+/// A payment of zero or less refuses at both steps with the code of a
+/// malformed amount. Neither step sends a request, and the commit nonce stays
+/// usable.
+#[tokio::test]
+#[serial]
+async fn an_amount_below_one_stroop_prepares_nothing_and_spends_no_nonce() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    install_test_nonce_key(232);
+    let seed = [0x57_u8; 32];
+    let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let args = pay_args(&gstrkey_for_seed(seed), "1000000000");
+    let prepared = server.call_stellar_pay(args.clone()).await.unwrap();
+    let commit = simulated_commit_args(&prepared, &args);
+    let requests = crate::common::received_methods(&endpoint).await;
+
+    for (field, value) in [
+        ("amount", "0 XLM"),
+        ("amount", "-1 XLM"),
+        ("amount_in_stroops", "0"),
+    ] {
+        let amount = (field == "amount").then(|| value.to_owned());
+        let amount_in_stroops = (field == "amount_in_stroops").then(|| value.to_owned());
+        let simulated = server
+            .call_stellar_pay(StellarPayArgs {
+                amount: amount.clone(),
+                amount_in_stroops: amount_in_stroops.clone(),
+                ..args.clone()
+            })
+            .await;
+        let committed = server
+            .call_stellar_pay_commit(StellarPayCommitArgs {
+                amount,
+                amount_in_stroops,
+                ..commit.clone()
+            })
+            .await;
+        for result in [simulated, committed] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(error.data.unwrap()["code"], "validation.amount_malformed");
+            assert_eq!(
+                error.message,
+                format!("validation.amount_malformed: {field} is below the minimum of 1 stroops")
+            );
+        }
+    }
+    assert_eq!(crate::common::received_methods(&endpoint).await, requests);
+
+    let committed = server.call_stellar_pay_commit(commit).await.unwrap();
+    assert_ne!(
+        committed.is_error,
+        Some(true),
+        "{}",
+        call_result_text(&committed)
+    );
 }
 
 /// Simulate step rejects a non-native asset with an invalid issuer G-strkey.
@@ -1565,6 +1631,50 @@ async fn simulate_fee_explicit_above_profile_cap_fails() {
     );
 }
 
+/// An unreadable fee and a fee below the minimum are protocol errors with
+/// `data.code`. For a C address the minimum belongs to the preparation of the
+/// contract payment, whose refusal is an `ok:false` envelope.
+#[tokio::test]
+#[serial]
+async fn a_refused_simulate_fee_names_the_argument_and_the_code() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    let seed = [0x58_u8; 32];
+    let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&endpoint.uri())).unwrap();
+    let contract = stellar_strkey::Contract([2; 32]).to_string();
+    let simulate = async |destination: &str, fee: &str| {
+        server
+            .call_stellar_pay(StellarPayArgs {
+                destination: destination.to_owned(),
+                classic_base: Some(fee.to_owned()),
+                ..pay_args(&gstrkey_for_seed(seed), "1000000000")
+            })
+            .await
+    };
+    let below = "fee is below the minimum of 100 stroops";
+    let unreadable = "fee could not be parsed as a valid amount";
+    for (destination, fee, text) in [
+        (DEST_G, "99", below),
+        (DEST_G, "abc", unreadable),
+        (contract.as_str(), "abc", unreadable),
+    ] {
+        let error = simulate(destination, fee).await.unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("invalid fee: validation.amount_malformed: {text}")
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({ "code": "validation.amount_malformed" }))
+        );
+    }
+    let refused = simulate(&contract, "99").await.unwrap();
+    let (code, message, _text) = crate::common::assert_business_envelope(&refused);
+    assert_eq!(code, "validation.amount_malformed");
+    assert_eq!(message, below);
+}
+
 /// An auto-selected fee above the cap names the percentile it was selected
 /// at.
 #[tokio::test]
@@ -1615,8 +1725,8 @@ async fn simulate_fee_auto_above_profile_cap_names_the_percentile() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Commit step: mainnet refusal and policy gate (four-property suite)
 //
-// Property A: a mainnet profile is refused at entry with
-//   network.mainnet_write_forbidden, before the policy gate and any request.
+// Property A: a mainnet profile is refused at entry,
+//   before the policy gate and any request.
 // Property B: V1 engine + matching allow rule → commit proceeds past the gate.
 // Property C: V1 engine + no matching rule → policy.deny.no_matching_rule.
 // Property D: V1 engine + explicit deny rule → policy.deny.explicit_rule_deny.
@@ -1624,14 +1734,14 @@ async fn simulate_fee_auto_above_profile_cap_names_the_percentile() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Property A: on a mainnet profile with the Noop engine, the commit step
-/// answers `network.mainnet_write_forbidden` and sends no request.
+/// answers the entry refusal of the build and sends no request.
 ///
 /// The Noop engine's own mainnet verdict (`policy.engine_required`) stays
 /// pinned in core and through the friendbot tool; the commit refusal precedes
 /// it.
 #[tokio::test]
 #[serial]
-async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
+async fn mainnet_profile_commit_refuses_at_entry() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     let mock_server = MockServer::start().await;
@@ -1663,18 +1773,14 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
         // call before the policy gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
         .call_stellar_pay_commit(args)
         .await
         .expect("mainnet commit must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(
-        code, "network.mainnet_write_forbidden",
-        "error must be network.mainnet_write_forbidden, got: {code}"
-    );
+    let (code, _message, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     let received = mock_server
         .received_requests()
         .await
@@ -1690,11 +1796,10 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
 /// `Decision::Allow`, `dispatch_gate` returns `Ok(DispatchOutcome::Allow)`
 /// and the commit step proceeds past the policy gate.
 ///
-/// The commit step is expected to fail at the nonce gate — the nonce `"dGVzdA"`
-/// is too short to verify as a valid HMAC-minted 48-byte blob, so `nonce.expired`
-/// is the expected post-policy-gate error.  The key assertion is the absence of
+/// The commit step then refuses with `audit.chain_key_unavailable`, because the
+/// fixture stores no audit chain key.  The key assertion is the absence of
 /// `policy.engine_required`, which proves the V1 engine was consulted and
-/// returned Allow before the nonce gate was reached.
+/// returned Allow before the audit pre-flight was reached.
 #[tokio::test]
 #[serial]
 async fn policy_v1_engine_allow_rule_passes_gate() {
@@ -1725,21 +1830,20 @@ async fn policy_v1_engine_allow_rule_passes_gate() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
         .call_stellar_pay_commit(args)
         .await
-        .expect("commit reaches the nonce gate, surfaced as Ok(is_error) envelope");
+        .expect("commit reaches the audit pre-flight, surfaced as Ok(is_error) envelope");
     let (code, _message, _text) = crate::common::assert_business_envelope(&result);
     assert_ne!(
         code, "policy.engine_required",
         "V1 Allow path must NOT emit policy.engine_required"
     );
     assert_eq!(
-        code, "nonce.expired",
-        "V1 Allow path must reach the nonce gate (proof of gate-pass)"
+        code, "audit.chain_key_unavailable",
+        "V1 Allow path must reach the audit pre-flight (proof of gate-pass)"
     );
 }
 
@@ -1779,7 +1883,6 @@ async fn policy_v1_engine_no_matching_rule_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1830,7 +1933,6 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1876,7 +1978,6 @@ async fn commit_returns_nonce_expired_on_bad_nonce() {
         // and the call reaches the nonce parse gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1920,7 +2021,6 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
         // and the call reaches the nonce parse gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1935,32 +2035,16 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Commit step: divergence check
+// Commit step: account read failure
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Commit step with a tampered `envelope_xdr` that doesn't match the presented
-/// nonce returns `simulation.divergence`.
+/// Commit step whose source read fails refuses with that read's code.
 ///
-/// This test uses a validly-encoded 48-byte nonce (all zeros) so the handler
-/// reaches the divergence check after the nonce parse step.  The HMAC check
-/// will fail before divergence for a real nonce — but the divergence check
-/// fires before the HMAC in the handler's new-account divergence check order.
-///
-/// For the pay commit handler the order is:
-///   1. policy gate
-///   2. chain_id
-///   3. strkeys
-///   4. nonce parse
-///   5. asset parse
-///   6. memo parse
-///   7. source account fetch + re-build
-///   8. divergence check
-///   9. HMAC
-///
-/// This test exercises the path up to step 7/8. Its mock RPC passes the
-/// endpoint check and then answers the account fetch with a JSON-RPC error,
-/// so the divergence check is NOT reached here. The test confirms the commit
-/// passes validation and the endpoint check and fails on the account fetch.
+/// The handler verifies the endpoint, reads the accounts, runs the policy gate,
+/// rebuilds the envelope and obtains the witness before it parses the nonce.
+/// Here the mock RPC passes the endpoint check and answers the first account
+/// read with a JSON-RPC error. The commit reaches neither the divergence check
+/// nor the nonce.
 #[tokio::test]
 #[serial]
 async fn commit_handles_rpc_error_during_rebuild() {
@@ -2000,7 +2084,7 @@ async fn commit_handles_rpc_error_during_rebuild() {
     let profile = testnet_profile_with_rpc(&mock_server.uri());
     let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    // Use a validly-encoded 48-byte zero nonce so the parse step succeeds.
+    // A well-formed nonce, so only the account read can refuse.
     use base64::Engine;
     let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
 
@@ -2021,7 +2105,6 @@ async fn commit_handles_rpc_error_during_rebuild() {
         // and the call reaches the account-fetch step (which uses the mock RPC).
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -2079,7 +2162,6 @@ async fn indistinguishability_expired_and_parse_fail_produce_same_wire_code() {
         // parse gate that this test exercises.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2116,20 +2198,33 @@ async fn indistinguishability_expired_and_parse_fail_produce_same_wire_code() {
 }
 
 /// Commit-path memo parsing failures must collapse to the same wire response as
-/// nonce HMAC/expiry failures.  The operator-visible cause is debug-only; the
-/// agent-facing recovery is always "re-simulate".
+/// nonce HMAC/expiry failures.  The cause stays in the debug log. The caller
+/// must check any earlier commit before preparing again.
 #[tokio::test]
 #[serial]
 async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     install_test_nonce_key(46);
+    // The signer loads before the nonce is verified, so the key must exist.
+    let seed = [0x46_u8; 32];
+    keyring_core::Entry::new("svc", "acct")
+        .expect("Entry::new")
+        .set_password(&sstrkey_for_seed(seed))
+        .expect("set_password");
+    crate::common::store_signer_identity("svc", "acct", seed);
+    let source = gstrkey_for_seed(seed);
+    let envelope = stellar_agent_test_support::SignedTestEnvelope::builder(seed)
+        .unsigned()
+        .sequence(101)
+        .amount_stroops(100_000_000)
+        .build();
 
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(AccountOnlyResponder {
-            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
-            account_xdr: account_entry_xdr_with_seq(SOURCE_G, 100_000_000_000, 0, 100),
+            account_key_xdr: account_ledger_key_xdr(&source),
+            account_xdr: account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
         })
         .mount(&mock_server)
         .await;
@@ -2141,8 +2236,8 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
     let zero_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 48]);
     let base_args = StellarPayCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
-        destination: DEST_G.to_owned(),
+        source,
+        destination: envelope.destination().to_owned(),
         amount: Some(serde_json::from_str(r#""10 XLM""#).unwrap()),
         amount_in_stroops: None,
         asset: "native".to_owned(),
@@ -2152,9 +2247,8 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
         memo_return_hex: None,
         nonce: Some(zero_nonce),
         expires_at_unix_ms: Some(3_000_000_000_000),
-        envelope_xdr: Some(valid_payment_envelope_b64()),
+        envelope_xdr: Some(envelope.envelope_xdr().to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2256,7 +2350,7 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
 /// the handler boundary.  That finding should be escalated; the structural wire-collapse
 /// defence (`commit_invalid_memo_parse_matches_nonce_hmac_wire_response`) is unaffected.
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 #[ignore = "timing measurement; run on demand — use `cargo test -- --ignored timing_expired_rebuild_vs_hmac_mismatch_rebuild`"]
 async fn timing_expired_rebuild_vs_hmac_mismatch_rebuild() {
@@ -2310,7 +2404,6 @@ async fn timing_expired_rebuild_vs_hmac_mismatch_rebuild() {
             expires_at_unix_ms: Some(3_000_000_000_000), // far future: expiry check passes
             envelope_xdr: Some(valid_payment_envelope_b64()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let t0 = Instant::now();
@@ -2338,7 +2431,6 @@ async fn timing_expired_rebuild_vs_hmac_mismatch_rebuild() {
             expires_at_unix_ms: Some(1), // past epoch: expiry check fires immediately
             envelope_xdr: Some(valid_payment_envelope_b64()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let t0 = Instant::now();
@@ -2711,7 +2803,6 @@ async fn pay_commit_full_round_trip_succeeds_with_string_encoded_amounts() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -2854,7 +2945,6 @@ async fn pay_two_phase_round_trip_succeeds_under_satisfied_minimum_reserve_rule(
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -2930,7 +3020,6 @@ async fn pay_commit_denies_under_unsatisfied_minimum_reserve_rule() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -3058,7 +3147,7 @@ fn per_period_cap_engine(
 }
 
 #[tokio::test]
-async fn dispatch_observes_stored_endpoints_before_refresh() {
+async fn dispatch_observes_stored_endpoints_and_leaves_the_engine_image() {
     let primary = MockServer::start().await;
     let secondary = MockServer::start().await;
     for endpoint in [&primary, &secondary] {
@@ -3112,7 +3201,7 @@ async fn dispatch_observes_stored_endpoints_before_refresh() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn dispatch_stored_endpoints_environment_child() {
     if std::env::var_os("DISPATCH_STORED_ENDPOINTS_CHILD").is_none() {
@@ -3375,8 +3464,8 @@ async fn dispatch_stored_endpoints_environment_child() {
             .state_store()
             .query_window(&count_key, 2001 + retention)
             .unwrap(),
-        (0, 0),
-        "dispatch refreshes the shared engine's exposure image"
+        (1, 1),
+        "a dispatch leaves the engine's own image as it is"
     );
     let fresh = stellar_agent_core::policy::v1::PolicyStateStore::new();
     store
@@ -3533,7 +3622,6 @@ async fn pay_two_phase_per_period_cap_second_call_denied_by_persisted_window() {
             expires_at_unix_ms: Some(expires1),
             envelope_xdr: Some(envelope1),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -3674,7 +3762,6 @@ async fn pay_commit_refuses_with_audit_chain_key_unavailable_when_key_unminted()
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -3890,7 +3977,6 @@ async fn commit_once(
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -4006,7 +4092,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -4204,7 +4289,6 @@ async fn simulate_then_commit(
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -4664,9 +4748,9 @@ impl Respond for PayReconcileRpcResponder {
     }
 }
 
-/// Reconciling a timed-out submission the chain did confirm records the
-/// success on the receipt and sends nothing. No submitted row is written, and
-/// the pending row stands.
+/// Repeating the commit after a timeout sends nothing. A status lookup
+/// records the confirmed success on the receipt. The pending row stands
+/// without a submitted row.
 #[tokio::test]
 #[serial]
 async fn transaction_status_confirms_a_timed_out_submission() {
@@ -4683,6 +4767,7 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     crate::common::store_signer_identity("svc", "acct-f2-status", seed);
 
     let responder = PayReconcileRpcResponder::new(&source_g, 100_000_000_000_000, 41);
+    let advance = Arc::clone(&responder.advance_sequence);
     let confirm = Arc::clone(&responder.confirm);
     let sends = Arc::clone(&responder.sends);
     let mock_server = MockServer::start().await;
@@ -4696,14 +4781,21 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     let server = WalletServer::new(profile).expect("WalletServer::new");
     let profile_name = server.profile_name_for_approval();
 
-    let commit = simulate_then_commit(&server, &pay_args(&source_g, "600000000")).await;
+    let args = pay_args(&source_g, "600000000");
+    let prepared = server.call_stellar_pay(args.clone()).await.unwrap();
+    let request = simulated_commit_args(&prepared, &args);
+    let commit = server
+        .call_stellar_pay_commit(request.clone())
+        .await
+        .unwrap();
     let json = call_result_json(&commit);
     assert_eq!(json["error"]["code"], "submission.tx_timeout");
     let message = json["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.ends_with(
-            "; its outcome is unknown: settle it by its transaction hash and do not resubmit"
-        ),
+        message.ends_with(&format!(
+            "; its outcome is unknown: settle it by its transaction hash and do not resubmit. {}",
+            stellar_agent_core::error::signed_retry(None)
+        )),
         "the agent-facing message names the recovery: {json}"
     );
     assert_eq!(
@@ -4723,6 +4815,16 @@ async fn transaction_status_confirms_a_timed_out_submission() {
 
     // The chain had it all along.
     confirm.store(true, std::sync::atomic::Ordering::Release);
+
+    // The same commit arrives again after the account sequence advances.
+    advance.store(true, std::sync::atomic::Ordering::Release);
+    let retry = server.call_stellar_pay_commit(request).await.unwrap();
+    let retry = call_result_json(&retry);
+    assert_eq!(retry["error"]["code"], "simulation.divergence", "{retry}");
+    assert_eq!(
+        retry["error"]["message"],
+        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+    );
 
     let status = server
         .call_stellar_transaction_status(stellar_agent_mcp::server::StellarTransactionStatusArgs {
@@ -5266,7 +5368,6 @@ async fn pay_commit_refused_at_the_reservation_reports_the_gate_code_and_sends_n
             expires_at_unix_ms: Some(expires),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -5360,7 +5461,6 @@ fn simulated_commit_args(
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
         envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
@@ -5509,7 +5609,7 @@ async fn the_gate_reconcile_client_is_the_only_other_client_a_v1_round_trip_buil
 /// simulate builds two clients, its own and the reconcile's, and each reads
 /// the credential once.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn the_gate_reconcile_client_reads_the_primary_credential() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5541,7 +5641,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     install_test_nonce_key(236);
     let seed = [0x5b_u8; 32];
     let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
-    crate::common::require_rpc_credential(&endpoint).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&endpoint).await;
     let mut profile = testnet_profile_with_rpc(&endpoint.uri());
     crate::common::bind_rpc_credential(&mut profile, ProviderRole::Primary, true);
     let mut server = WalletServer::new(profile.clone()).expect("WalletServer::new");
@@ -5573,7 +5673,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     let stored_secondary = MockServer::start().await;
     let caller_secondary = MockServer::start().await;
     for witness in [&stored_primary, &stored_secondary] {
-        crate::common::require_rpc_credential(witness).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(witness).await;
         Mock::given(method("POST")).respond_with(|request: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let result = match body["method"].as_str().unwrap() {
@@ -5722,7 +5822,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(PaySubmitSuccessRpcResponder {
             account_key_xdr: account_ledger_key_xdr(&source_g),
@@ -5780,7 +5880,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -5825,7 +5924,6 @@ fn unverifiable_commit() -> StellarPayCommitArgs {
         expires_at_unix_ms: Some(3_000_000_000_000),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
@@ -6218,11 +6316,17 @@ async fn witness_payment_case(
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
-    if mode == "primary_memo" {
-        let memo_entry = witness_memo_entry_for(label);
+    if matches!(mode, "primary_memo" | "foreign_memo") {
+        let mut memo_entry = witness_memo_entry_for(label);
+        if mode == "foreign_memo" {
+            memo_entry.1 = stellar_agent_test_support::xdr_fixtures::data_entry_xdr(
+                &source,
+                "config.memo_required",
+                b"0",
+            );
+        }
         Mock::given(method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "method": "getLedgerEntries", "params": {"keys": [memo_entry.0.clone()]}})))
@@ -6307,6 +6411,21 @@ async fn witness_payment_case(
             .iter()
             .any(|m| m == "sendTransaction"),
         "case {label}: admitted commit must send"
+    );
+    // The prepare reads the trustline beside the source, the commit alone.
+    let trustline_key = witness_trustline_entry(label, &source).0;
+    let trustline_reads = primary
+        .received_requests()
+        .await
+        .unwrap_or_else(|| panic!("case {label}: request recording is enabled"))
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter(|body| body["params"]["keys"] == serde_json::json!([trustline_key]))
+        .count();
+    assert_eq!(
+        trustline_reads,
+        usize::from(credit),
+        "case {label}: the commit reads the send trustline once"
     );
     let rows = crate::common::audit_rows_for(&profile, label);
     for kind in ["value_action_pending", "value_action_submitted"] {
@@ -6465,7 +6584,7 @@ async fn pay_prepare_makes_no_oracle_request() {
 #[tokio::test]
 #[serial]
 async fn pay_commit_witness_cases() {
-    const CASES: [(&str, &str, bool, bool, bool, &str, &str); 16] = [
+    const CASES: [(&str, &str, bool, bool, bool, &str, &str); 17] = [
         (
             "commit_rows_carry_witness",
             "20000000000",
@@ -6555,6 +6674,15 @@ async fn pay_commit_witness_cases() {
             false,
             "primary_memo",
             "validation.memo_required",
+        ),
+        (
+            "foreign_memo_entry_refuses_at_commit",
+            "10000000",
+            false,
+            false,
+            false,
+            "foreign_memo",
+            "protocol.xdr_codec_failed",
         ),
         (
             "oracle_identity_refusal_is_witness_unavailable",

@@ -1,95 +1,44 @@
-//! `stellar_sep43_sign_message` MCP tool — SEP-43 `signMessage`.
+//! `stellar_sep43_sign_message` MCP tool: SEP-43 `signMessage`.
 //!
-//! Signs an arbitrary UTF-8 message string and returns the signature as
-//! standard base64 with the signer's address.
-//!
-//! Per `sep-0043.md` lines :90-100.
+//! The signature is the one `stellar_sep53_sign_message` gives for the same
+//! message. This tool takes text only and refuses an empty message.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_sign_message` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id` — CAIP-2 chain identifier.
-/// - `message` — UTF-8 message to sign (must be non-empty).
-/// - `network_passphrase` — optional network passphrase; if provided, must match the active profile.
-/// - `address` — optional signer address; if provided must match active signer.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignMessageArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+    #[doc = help::testnet_chain_id!()]
+    chain_id: String,
 
-    /// UTF-8 message string to sign.
-    ///
-    /// Must be non-empty. Signed with the SEP-53 prefixed digest
-    /// `SHA-256("Stellar Signed Message:\n" ‖ message)`.
-    pub message: String,
+    /// Text to sign, not empty.
+    message: String,
 
-    /// Optional network passphrase; if provided, must match the active profile.
-    ///
-    /// Acts as a caller-intent validation gate. The passphrase is not mixed into
-    /// the signed bytes; message signing is network-independent per SEP-43 v1.2.1.
+    // The passphrase is no part of what is signed: message signatures are the same on every
+    // network.
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_passphrase: Option<String>,
+    network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// If provided, must match the active signer enrolled in the profile.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
+    address: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs an arbitrary message string (SEP-43 `signMessage`).
+/// Router of the `stellar_sep43_sign_message` tool.
 ///
-/// Signs the SEP-53 prefixed digest `SHA-256("Stellar Signed Message:\n" ‖ message)`
-/// with the active signer. Produces the same signature bytes as
-/// `stellar_sep53_sign_message`; the tools differ only in response field naming
-/// and in that the SEP-53 tool additionally accepts base64 binary input (this
-/// tool signs the UTF-8 message string only).
-///
-/// Returns `{ "signedMessage": "<base64>", "signerAddress": "G..." }` on success.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false` — creates a signature over the message.
-/// - `destructiveHint = false` — signing does not submit a transaction.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :90-100 — `signMessage(message, opts?)`.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile.
-/// - `message` is empty.
-/// - The signer is overlaid, conflicts with local scope, or belongs to a sibling with mainnet protections.
-/// - The profiles directory or a sibling cannot be read, or a sibling carries an invalid `protections` value.
-/// - The audit writer or signer keyring entry cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// { "chain_id": "stellar:testnet", "message": "hello stellar" }
-/// ```
+/// A mismatched `chain_id` is a JSON-RPC error. A refusal of the profile, the
+/// policy or the message is a tool error.
 #[mcp_tool_router]
 #[tool_router(router = sep43_sign_message_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -101,32 +50,31 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_message",
-        description = "Sign an arbitrary UTF-8 message (SEP-43 signMessage). \
-                       Signs the SEP-53 prefixed digest SHA-256('Stellar Signed Message:\\n' + message). \
-                       Returns { signedMessage: string (base64), signerAddress: string }. \
-                       Testnet only. A mainnet profile refuses with \
-                       network.mainnet_write_forbidden before signing. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign a text for an app that uses SEP-43, for example to prove who owns the wallet's \
+            account. signedMessage is the signature in base64. For binary data use \
+            stellar_sep53_sign_message; the signature of a text is the same there. Moves no money, \
+            but others can rely on the signature: sign only what the owner ordered. Works only on \
+            a testnet profile without protections. ",
+            help::no_approval_route!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep43_sign_message(
         &self,
         Parameters(args): Parameters<Sep43SignMessageArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Mainnet structural refusal — before any key access or signing.
-        // This tool returns a signature the caller can use externally; refuse on
-        // a mainnet profile so no mainnet signature is ever produced. Wire code:
-        // network.mainnet_write_forbidden.
-        if self.context.chain_id.is_mainnet() {
-            return Ok(crate::tools::common::mainnet_signing_forbidden_result());
+        if let Some(refusal) =
+            self.unsupported_write_refusal(crate::tools::common::mainnet_signing_forbidden_result)
+        {
+            return Ok(refusal);
         }
 
         let args_value = json!({
             "chain_id": &args.chain_id,
             "message_len": args.message.len(),
         });
-        // Single-shot sign tool: a RequireApproval verdict is fail-closed.
-        // The two-phase approval flow is not supported on this path.
+        // No approval surface shows a message, so an approval requirement refuses.
         let dispatch_outcome = match self
             .dispatch_gate("stellar_sep43_sign_message", &args_value, &args.chain_id)
             .await
@@ -141,57 +89,32 @@ impl WalletServer {
             }
         }
 
+        // A refusal of the call alone comes before the count and the key load.
+        if let Err(error) = self
+            .sep43_check_caller(args.address.as_deref(), args.network_passphrase.as_deref())
+            .and_then(|()| stellar_agent_sep43::signing::check_message(args.message.as_bytes()))
+        {
+            return Ok(crate::tools::common::business_error_result(
+                error.wire_code(),
+                error.to_string(),
+            ));
+        }
+
         let audit_writer = match self.message_signing_preflight() {
             Ok(writer) => writer,
             Err(refusal) => return Ok(refusal),
         };
 
-        use std::sync::Arc;
-        use stellar_agent_network::keyring::enrolled_keyring_signer;
-        use stellar_agent_sep43::StellarAgentModule;
+        if let Err(error) = self.admit_own_rule("stellar_sep43_sign_message") {
+            return error.into_result();
+        }
+
         use stellar_agent_sep43::module::ModuleAdapter;
 
-        let account = self.profile.mcp_signer_default.account.as_str();
-
-        let signer_handle = match enrolled_keyring_signer(
-            &self.profile_name_for_approval(),
-            &self.profile,
-            account,
-            self.established_owner().as_ref(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                if matches!(
-                    &err,
-                    stellar_agent_core::error::WalletError::Auth(
-                        stellar_agent_core::error::AuthError::EnrolledSignerUnpinned { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledSignerMismatch { .. }
-                            | stellar_agent_core::error::AuthError::EnrolledIdentityUnusable { .. }
-                    )
-                ) {
-                    return Ok(crate::tools::common::business_error_result(
-                        err.code(),
-                        err.to_string(),
-                    ));
-                }
-
-                let sep43_err = stellar_agent_sep43::Sep43Error::WalletUnlockFailed {
-                    detail: format!("keyring load failed: {err}"),
-                };
-                return Ok(crate::tools::common::business_error_result(
-                    sep43_err.wire_code(),
-                    sep43_err.to_string(),
-                ));
-            }
+        let module = match self.load_sep43_module().await {
+            Ok(module) => module,
+            Err(refusal) => return Ok(refusal),
         };
-
-        let signer_g = account.to_owned();
-        let profile = Arc::clone(&self.profile);
-        let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
-            Arc::new(signer_handle);
-        let module = StellarAgentModule::new(profile, signer);
 
         match module
             .sign_message(
@@ -202,7 +125,7 @@ impl WalletServer {
             .await
         {
             Ok(value) => {
-                // The signature exists; audit append failures warn and preserve the result.
+                // The signature exists, so a failed audit append warns and keeps the result.
                 crate::tools::value_audit::emit_value_audit_row_with_writer(
                     &audit_writer,
                     &self.profile_name_for_approval(),
@@ -210,7 +133,7 @@ impl WalletServer {
                         "stellar_sep43_sign_message",
                         args.chain_id.as_str(),
                         args.message.as_bytes(),
-                        &signer_g,
+                        &self.profile.mcp_signer_default.account,
                     ),
                 );
 
@@ -218,7 +141,7 @@ impl WalletServer {
                 let json_str = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_str)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
             }
             Err(err) => Ok(crate::tools::common::business_error_result(
                 err.wire_code(),
@@ -227,10 +150,6 @@ impl WalletServer {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
@@ -262,10 +181,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -342,9 +257,8 @@ mod tests {
     /// envelope carrying the canonical `network.mainnet_write_forbidden` wire
     /// code, and it MUST NOT contain a `signedMessage`.
     ///
-    /// The keyring mock is intentionally NOT installed, and the message asserts
-    /// the refusal did not reach the keyring (no `keyring`/`unlock` string), so a
-    /// regressed guard that let signing proceed via a leaked key path fails here.
+    /// The mock keyring is empty, so a call that passes the guard reports a
+    /// keyring fault. The answer names none (no `keyring`/`unlock` string).
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -378,41 +292,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
-    async fn sign_message_mainnet_refusal_reads_context() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::tools::common::{assert_business_envelope, mainnet_signing_forbidden_result};
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let profile = Profile::builder_testnet_named("context", "s", "a", "n", "a")
-            .with_noop_engine()
-            .build();
-        let mut server = crate::server::WalletServer::new(profile).unwrap();
-        server.context = stellar_agent_network::NetworkContext::new(
-            stellar_agent_core::profile::caip2::Caip2::Mainnet,
-            server.profile.rpc_url.clone(),
-        );
-        let result = server
-            .stellar_sep43_sign_message(rmcp::handler::server::wrapper::Parameters(
-                crate::tools::sep43_sign_message::Sep43SignMessageArgs {
-                    chain_id: "stellar:testnet".to_owned(),
-                    message: "context pin".to_owned(),
-                    network_passphrase: None,
-                    address: None,
-                },
-            ))
-            .await
-            .unwrap();
-        let (code, message, _) = assert_business_envelope(&result);
-        let (expected_code, expected_message, _) =
-            assert_business_envelope(&mainnet_signing_forbidden_result());
-        assert_eq!(code, expected_code);
-        assert_eq!(message, expected_message);
-    }
-
     /// A `RequireApproval` policy verdict on `stellar_sep43_sign_message` must
     /// fail closed with the normalised business-error envelope carrying wire code
     /// `policy.approval_required_unsupported`, and MUST NOT produce a signature.
@@ -440,8 +319,8 @@ mod tests {
             "wire code must be policy.approval_required_unsupported"
         );
         assert!(
-            message.contains("single-shot"),
-            "error message must mention single-shot; got: {message}"
+            message.contains("no approval route"),
+            "error message must name the missing approval route; got: {message}"
         );
         assert!(
             !text.contains("\"signature\""),
@@ -601,5 +480,40 @@ mod tests {
             .await
             .unwrap();
         crate::tools::message_signing_tests::assert_refusal(&result, "audit.chain_key_unavailable");
+    }
+
+    /// With `max_calls = 1` one message is signed and counted; the next call
+    /// refuses without a signature.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_rate_limit_admits_one_signature() {
+        use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep43_sign_message",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
+        let first = fx
+            .server
+            .call_stellar_sep43_sign_message(message_args())
+            .await
+            .unwrap();
+        let text = &first.content[0].as_text().unwrap().text;
+        assert!(text.contains("\"signedMessage\""), "{text}");
+        assert_eq!(fx.usage("rate_limit").1, 1);
+        let second = fx
+            .server
+            .call_stellar_sep43_sign_message(message_args())
+            .await
+            .unwrap();
+        crate::tools::message_signing_tests::assert_refusal(
+            &second,
+            "policy.deny.rate_limit_exceeded",
+        );
+        assert_eq!(fx.rows("opaque_payload_signed").len(), 1);
+        assert_eq!(fx.usage("rate_limit").1, 1);
     }
 }

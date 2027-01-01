@@ -1,24 +1,27 @@
-//! Canonical lasting facts for transaction approvals.
+//! The canonical facts of a classic transaction that an approval can bind.
 //!
-//! [`ClassicIntent`] holds an [`IntentBase`] and an [`IntentPayload`]. The base
-//! binds the CAIP-2 chain, effective source, BLAKE3 policy digest, fee bound,
-//! and [`MemoFact`]. [`IntentAsset`] preserves native or issuer-pinned identity.
+//! A protected approval can name a [`ClassicIntent`] instead of one envelope.
+//! An envelope rebuilt later from the same facts then keeps the consent.
 //!
 //! # Canonical layout
 //!
-//! The base precedes the payload; fields follow declaration order. Enum tags
-//! occupy one byte, starting at zero in declaration order. Payload tags are
-//! Pay 0, CreateAccount 1, Trustline 2, Claim 3, ContractPay 4. Asset tags are
-//! Native 0 and Issued 1. Memo tags are None 0, Text 1, Id 2, Hash 3, Return 4.
-//! Integers occupy eight big-endian bytes, with signed values in two's
-//! complement and each u32 (the fee bound and an explicit inclusion bid)
-//! zero-extended. UTF-8 strings and byte arrays carry a four-byte big-endian
-//! byte length followed by their bytes.
-//! An option carries tag 0 for absence or tag 1 followed by its value.
-//!
 //! [`IntentDigest`] is SHA-256 of [`CLASSIC_INTENT_DIGEST_LABEL`] followed by
-//! the canonical bytes, with no length prefix on either part. JSON is a
-//! transport representation; deserialization validates the complete intent.
+//! the canonical bytes, with no length prefix on either part. Stored approvals
+//! hold this digest, so a changed layout invalidates them.
+//!
+//! - The base precedes the payload, and fields follow declaration order.
+//! - Enum tags are one byte. Payload tags are Pay 0, CreateAccount 1, Trustline
+//!   2, Claim 3, ContractPay 4.
+//! - Asset tags are Native 0 and Issued 1. Memo tags are None 0, Text 1, Id 2,
+//!   Hash 3, Return 4.
+//! - Integers are eight big-endian bytes. Signed values use two's complement;
+//!   the `u32` fee bound and inclusion bid are zero-extended.
+//! - UTF-8 strings and byte arrays carry their four-byte big-endian byte
+//!   length.
+//! - An option is tag 0 for absence, or tag 1 and its value.
+//!
+//! The JSON form only transports an intent. Decoding it runs the same
+//! validation as [`ClassicIntent::new`].
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,10 +31,10 @@ use super::witness::ApprovedKind;
 use crate::policy::v1::{ActionKind, ValueLeg};
 use crate::profile::caip2::Caip2;
 
-/// Domain label for the canonical classic intent digest.
+/// Domain label of the classic intent digest.
 pub const CLASSIC_INTENT_DIGEST_LABEL: &[u8] = b"stellar-agent-wallet/classic-intent/v1";
 
-/// Validated lasting facts of one classic operation or contract payment.
+/// The validated facts of one classic operation or contract payment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawClassicIntent")]
 pub struct ClassicIntent {
@@ -39,7 +42,8 @@ pub struct ClassicIntent {
     payload: IntentPayload,
 }
 
-/// Network, source, policy, fee bound, and memo shared by transaction intents.
+/// The facts every classic intent shares: network, source, policy, fee bound
+/// and memo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawIntentBase")]
 pub struct IntentBase {
@@ -52,13 +56,13 @@ pub struct IntentBase {
     memo: MemoFact,
 }
 
-/// Operation facts, validated when constructing a [`ClassicIntent`].
+/// The facts of one operation. [`ClassicIntent::new`] validates them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentPayload {
     /// A classic payment to a G or M account.
     Pay {
-        /// Destination in its supplied canonical form.
+        /// Destination G or M strkey as supplied.
         destination: String,
         /// Asset being sent.
         asset: IntentAsset,
@@ -93,9 +97,9 @@ pub enum IntentPayload {
         )]
         limit_stroops: i64,
     },
-    /// An inbound claim with its ledger asset and amount.
+    /// A claim of a claimable balance.
     Claim {
-        /// Lowercase hexadecimal XDR ClaimableBalanceId, 72 characters.
+        /// XDR `ClaimableBalanceId` as 72 lowercase hexadecimal characters.
         balance_id: String,
         /// Asset being claimed.
         asset: IntentAsset,
@@ -108,10 +112,10 @@ pub enum IntentPayload {
         /// Claimant G account, equal to the effective source.
         claimant: String,
     },
-    /// A classic-asset transfer to a C contract through the asset's contract.
-    /// The base fee bound is the total fee cap.
+    /// A transfer of a classic asset to a C contract through the asset's
+    /// contract. The fee bound of the base caps the total fee.
     ContractPay {
-        /// Canonical C contract recipient.
+        /// Recipient C strkey.
         destination: String,
         /// Asset whose contract the transfer invokes.
         asset: IntentAsset,
@@ -121,7 +125,8 @@ pub enum IntentPayload {
             deserialize_with = "deserialize_decimal"
         )]
         amount_stroops: i64,
-        /// Inclusion bid the caller chose; `None` when the wallet selects it.
+        /// Inclusion bid the caller chose, or `None` when the wallet selects
+        /// it.
         #[serde(
             serialize_with = "crate::wire_stroops::u32_opt::serialize",
             deserialize_with = "deserialize_optional_decimal"
@@ -130,7 +135,7 @@ pub enum IntentPayload {
     },
 }
 
-/// A native or issuer-pinned classic asset.
+/// Native XLM or a classic asset with its issuer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentAsset {
@@ -145,13 +150,13 @@ pub enum IntentAsset {
     },
 }
 
-/// Exact typed memo facts, validated by [`IntentBase::new`].
+/// The memo of the transaction. [`IntentBase::new`] validates it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoFact {
     /// No memo.
     None,
-    /// At most 28 UTF-8 bytes.
+    /// Text of at most 28 UTF-8 bytes.
     Text(String),
     /// Unsigned identifier.
     Id(
@@ -167,19 +172,19 @@ pub enum MemoFact {
     Return(#[serde(with = "wire_hex32")] [u8; 32]),
 }
 
-/// SHA-256 digest of a canonical classic intent and its domain label.
+/// The digest of a canonical intent, as the module documentation defines it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentDigest([u8; 32]);
 
 impl IntentDigest {
-    /// Returns the digest bytes.
+    /// The digest bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
-/// A malformed intent fact. Errors carry no input text or wire code.
+/// Why intent facts are refused. No message repeats the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IntentError {
     /// The chain is not a supported CAIP-2 string.
@@ -203,7 +208,8 @@ pub enum IntentError {
     /// The contract payment destination is not a canonical C contract.
     #[error("contract payment destination must be a C strkey")]
     InvalidContractPayDestination,
-    /// A decoded strkey re-encodes differently.
+    /// Never returned: decoding a strkey already refuses text that is not
+    /// canonical.
     #[error("strkey must re-encode to the same text")]
     NonCanonicalStrkey,
     /// The asset code violates its length or character rules.
@@ -314,10 +320,11 @@ mod wire_hex32 {
 }
 
 impl IntentBase {
-    /// Constructs validated shared facts.
+    /// Validates and builds the shared facts.
     ///
     /// # Errors
-    /// Refuses an unsupported chain, malformed source, or oversized text memo.
+    /// Returns the [`IntentError`] of an unsupported chain, a source that is no
+    /// G strkey, or a text memo over 28 bytes.
     pub fn new(
         chain_id: String,
         source: String,
@@ -329,7 +336,8 @@ impl IntentBase {
             .parse::<Caip2>()
             .map_err(|_| IntentError::InvalidChainId)?;
         check_g(&source, IntentError::InvalidSource)?;
-        if matches!(&memo, MemoFact::Text(text) if text.len() > 28) {
+        if matches!(&memo, MemoFact::Text(text) if text.len() > crate::amount::MCP_MEMO_TEXT_MAX_BYTES)
+        {
             return Err(IntentError::MemoTextTooLong);
         }
         Ok(Self {
@@ -340,27 +348,27 @@ impl IntentBase {
             memo,
         })
     }
-    /// Returns the CAIP-2 chain string.
+    /// The CAIP-2 chain id.
     #[must_use]
     pub fn chain_id(&self) -> &str {
         &self.chain_id
     }
-    /// Returns the effective source G strkey.
+    /// The G strkey of the effective source account.
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
     }
-    /// Returns the verified policy's BLAKE3 digest.
+    /// BLAKE3 digest of the policy the intent was built under.
     #[must_use]
     pub fn policy_digest(&self) -> &[u8; 32] {
         &self.policy_digest
     }
-    /// Returns the largest approved fee in stroops.
+    /// The largest approved fee in stroops.
     #[must_use]
     pub fn fee_bound_stroops(&self) -> u32 {
         self.fee_bound_stroops
     }
-    /// Returns the typed memo.
+    /// The memo.
     #[must_use]
     pub fn memo(&self) -> &MemoFact {
         &self.memo
@@ -368,7 +376,8 @@ impl IntentBase {
 }
 
 impl IntentPayload {
-    /// Derives the operation kind from its sole stored discriminator.
+    /// The policy action kind of the operation. A contract payment counts as a
+    /// payment.
     #[must_use]
     pub fn kind(&self) -> ActionKind {
         match self {
@@ -381,11 +390,12 @@ impl IntentPayload {
 }
 
 impl ClassicIntent {
-    /// Validates operation facts against their shared base.
+    /// Validates `payload` and joins it to `base`.
     ///
     /// # Errors
-    /// Refuses malformed addresses, assets, amounts, limits, or balance ids,
-    /// and a claimant that differs from the effective source.
+    /// Returns the [`IntentError`] of the first malformed address, asset,
+    /// amount, limit or balance id. A claimant that differs from the source
+    /// also refuses.
     pub fn new(base: IntentBase, payload: IntentPayload) -> Result<Self, IntentError> {
         match &payload {
             IntentPayload::Pay {
@@ -424,7 +434,8 @@ impl ClassicIntent {
                 amount_stroops,
                 claimant,
             } => {
-                // The XDR union has discriminator zero and a 32-byte hash.
+                // A v0 balance id: a four-byte zero discriminator and a 32-byte
+                // hash.
                 if balance_id.len() != 72
                     || !balance_id.starts_with("00000000")
                     || !balance_id
@@ -455,17 +466,18 @@ impl ClassicIntent {
         }
         Ok(Self { base, payload })
     }
-    /// Returns the shared facts.
+    /// The shared facts.
     #[must_use]
     pub fn base(&self) -> &IntentBase {
         &self.base
     }
-    /// Returns the operation facts.
+    /// The operation facts.
     #[must_use]
     pub fn payload(&self) -> &IntentPayload {
         &self.payload
     }
-    /// Maps classic facts to the approval record kind.
+    /// The approval kind that covers this operation. Account creation and
+    /// contract payment are approved as payments.
     #[must_use]
     pub fn approved_kind(&self) -> ApprovedKind {
         match self.payload {
@@ -476,7 +488,7 @@ impl ClassicIntent {
             IntentPayload::Claim { .. } => ApprovedKind::Claim,
         }
     }
-    /// Encodes the canonical layout described by this module.
+    /// Encodes the canonical layout of this module.
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -565,7 +577,7 @@ impl ClassicIntent {
         }
         out
     }
-    /// Hashes the domain label followed directly by the canonical bytes.
+    /// The digest an approval of this intent binds.
     #[must_use]
     pub fn digest(&self) -> IntentDigest {
         let mut hash = Sha256::new();
@@ -573,8 +585,11 @@ impl ClassicIntent {
         hash.update(self.canonical_bytes());
         IntentDigest(hash.finalize().into())
     }
-    /// Returns the claim's inbound value leg, or `None` for other operations.
-    /// Pass this leg to `evaluate_with_value_full` with the caller's tool and chain.
+    /// The inbound value leg of a claim, or `None` for other operations.
+    ///
+    /// The caller must evaluate a claim with this leg, its tool and its chain
+    /// through `evaluate_with_value_full`. Without the leg the policy does not
+    /// see what the claim brings in.
     #[must_use]
     pub fn claim_value_leg(&self) -> Option<ValueLeg> {
         let IntentPayload::Claim {
@@ -598,24 +613,11 @@ impl ClassicIntent {
     }
 }
 
-fn check_canonical(input: &str, encoded: &str) -> Result<(), IntentError> {
-    // Re-encoding pins canonical text against a laxer strkey decoder.
-    if input == encoded {
-        Ok(())
-    } else {
-        Err(IntentError::NonCanonicalStrkey)
-    }
-}
 fn check_g(input: &str, error: IntentError) -> Result<(), IntentError> {
-    let key = PublicKey::from_string(input).map_err(|_| error)?;
-    check_canonical(input, &key.to_string())
+    PublicKey::from_string(input).map(|_| ()).map_err(|_| error)
 }
 fn check_code(code: &str) -> Result<(), IntentError> {
-    if code.is_empty() || code.len() > 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        Err(IntentError::InvalidAssetCode)
-    } else {
-        Ok(())
-    }
+    crate::asset_id::validate_classic_code(code).map_err(|_| IntentError::InvalidAssetCode)
 }
 fn check_asset(asset: &IntentAsset) -> Result<(), IntentError> {
     if let IntentAsset::Issued { code, issuer } = asset {
@@ -632,7 +634,7 @@ fn check_amount(amount: i64) -> Result<(), IntentError> {
     }
 }
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    // Validated strings are bounded by protocol limits, at most 72 bytes.
+    // The cast cannot truncate: validated text is at most 72 bytes long.
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }
@@ -1050,10 +1052,6 @@ mod tests {
             *raw.pointer_mut(path).unwrap() = value;
             assert_eq!(build(&raw), Err(error), "{path}");
         }
-        assert_eq!(
-            check_canonical("noncanonical", OTHER),
-            Err(IntentError::NonCanonicalStrkey)
-        );
     }
 
     #[test]
@@ -1316,7 +1314,7 @@ mod tests {
     /// The vector bytes and digests were computed outside this crate from the
     /// canonical layout in the module documentation.
     #[test]
-    fn b1_contract_intent_vectors_and_identity() {
+    fn contract_intent_vectors_and_identity() {
         let text = include_str!("intent/vectors/contract_pay_issued_bid.json");
         let v: super::super::fixtures::intent::Vector = serde_json::from_str(text).unwrap();
         let hex = |intent: &ClassicIntent| crate::hex::encode(intent.digest().as_bytes());

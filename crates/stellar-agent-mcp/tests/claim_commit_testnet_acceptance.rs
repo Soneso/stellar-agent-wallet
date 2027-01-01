@@ -5,9 +5,8 @@
 //! 1. Fund a fresh creator and a fresh claimant via Friendbot and wait until
 //!    both are RPC-queryable.
 //! 2. The creator submits a `CreateClaimableBalance` transaction (native XLM,
-//!    unconditional predicate, single claimant) built directly with
-//!    `stellar-baselib` (production code has no balance-creation path by
-//!    design; only a claim-side spine).
+//!    unconditional predicate, single claimant) built by
+//!    `stellar_agent_test_support::testnet_helpers::create_claimable_balance`.
 //! 3. Derive the created balance's canonical 72-hex id per CAP-23 from the
 //!    creator's account id, the transaction's sequence number, and the
 //!    operation index — no RPC result-XDR fetch is needed or available (the
@@ -16,8 +15,8 @@
 //! 4. Poll until the entry is fetchable (RPC propagation), then simulate
 //!    `stellar_claim` under a `RequireApproval` policy engine so the tool's
 //!    own approval-persist path runs, extract the surfaced approval nonce,
-//!    recompute the attestation blob exactly as `stellar-agent approve`
-//!    would, and call `stellar_claim_commit`.
+//!    record the attestation exactly as `stellar-agent approve` would, and
+//!    call `stellar_claim_commit` with the nonce.
 //! 5. Assert the claim reaches ledger inclusion, the claimant's native balance
 //!    increased, and the balance entry no longer exists.
 //!
@@ -27,17 +26,10 @@
 //!
 //! # Approval-store note
 //!
-//! `WalletServer::claim_pending_entry` and
-//! `WalletServer::insert_classic_pending` (the internal helpers
-//! `stellar_claim` calls when the policy engine requires approval) resolve
-//! the approval-store directory via `default_approval_dir()` unconditionally
-//! — it does not consult the `approval_dir_override` test hook that
-//! `verify_attestation_gate` honours. Driving the real persist path therefore
-//! means the pending-approval entry lands in the OS-conventional approval
-//! directory, not a per-test `tempfile::TempDir`. The happy-path commit
-//! removes its own entry on successful submission
-//! (`stellar_claim_commit_impl`'s pre-send cleanup), so no state survives
-//! a passing run.
+//! The happy path sets no approval directory override, so `stellar_claim`, the
+//! recorded approval, and the commit gate all use `default_approval_dir()`,
+//! which `StellarAgentHomeGuard` places in the test's `StateSandbox`. The commit
+//! leaves a consumed approval record there, and the sandbox removes it on drop.
 //!
 //! Gated behind the `testnet-acceptance` feature flag:
 //!
@@ -387,6 +379,7 @@ async fn t1_claim_two_phase_happy_path() {
     // ── 1. Simulate: build the envelope, run the claim guards, persist approval ──
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             balance_id: balance_id_hex72.clone(),
             source_account: Some(claimant_g.clone()),
@@ -469,10 +462,9 @@ async fn t1_claim_two_phase_happy_path() {
         &stored.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
-    let blob_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
     // `approve` records the blob with its approver; the commit gate verifies
-    // the presented blob against that record. The store drops at the end of
-    // the statement, so the commit gate can open it.
+    // that record. The store drops at the end of the statement, so the commit
+    // gate can open it.
     stellar_agent_core::approval::PendingApprovalStore::open(
         stellar_agent_core::profile::schema::default_approval_dir()
             .expect("approval dir")
@@ -486,17 +478,16 @@ async fn t1_claim_two_phase_happy_path() {
     )
     .expect("record the local approval");
 
-    // ── 3. Commit: gate verifies the attestation, signs, and submits on-chain ──
+    // ── 3. Commit: verify the recorded approval, then sign and submit on-chain ─
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
-            balance_id: balance_id_hex72.clone(),
+            balance_id: Some(balance_id_hex72.clone()),
             source_account: Some(claimant_g.clone()),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(blob_b64),
             business_id: None,
         })
         .await
@@ -627,6 +618,7 @@ async fn t2_predicate_expired_refused() {
 
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             balance_id: balance_id_hex72,
             source_account: Some(claimant_g.clone()),

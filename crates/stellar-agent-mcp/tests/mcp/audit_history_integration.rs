@@ -124,14 +124,7 @@ async fn settle_then_rotate(seed: [u8; 32]) -> RotatedSettlement {
     receipts.mark_submitted(&envelope_hash).unwrap();
     let client = stellar_agent_network::StellarRpcClient::new(&rpc.uri()).unwrap();
     let report = window
-        .reconcile_due(
-            &profile,
-            &client,
-            None,
-            Some(&receipts),
-            now,
-            RECONCILE_BUDGET,
-        )
+        .reconcile_due(&profile, &client, Some(&receipts), now, RECONCILE_BUDGET)
         .await
         .unwrap();
     let [settled] = report.settled.as_slice() else {

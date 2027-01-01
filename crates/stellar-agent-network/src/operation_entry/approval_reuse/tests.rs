@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::policy_state::PersistedWindowStore;
-use stellar_agent_core::approval::{PendingApproval, mainnet_fixtures::MainnetConsentFixture};
+use stellar_agent_core::approval::{PendingApproval, protected_fixtures::ProtectedConsentFixture};
 
 struct Rows;
 
@@ -18,7 +18,7 @@ impl crate::policy_state::OperationAudit for Rows {
 }
 
 struct WinnerFixture {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     profile: stellar_agent_core::profile::Profile,
     window: PersistedWindowStore,
     handle: OperationHandle,
@@ -36,7 +36,7 @@ impl WinnerFixture {
             ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationKind,
             OperationRecorder, OperationTool,
         };
-        let fixture = MainnetConsentFixture::new("producer");
+        let fixture = ProtectedConsentFixture::new("producer");
         let profile = if testnet {
             stellar_agent_core::profile::Profile::builder_testnet_named(
                 "producer",
@@ -87,9 +87,10 @@ impl WinnerFixture {
                 intent: crate::policy_state::operations::X402Intent {
                     network: "stellar:mainnet".into(),
                     asset: asset.clone(),
-                    payer: MainnetConsentFixture::x402_payer(),
+                    payer: ProtectedConsentFixture::x402_payer(),
                     pay_to: payee.clone(),
                     amount: amount.clone(),
+                    home_domain: None,
                 },
             }
         } else {
@@ -155,31 +156,6 @@ impl WinnerFixture {
         inbox.insert(entry, self.entry.created_at_unix_ms).unwrap();
     }
 
-    fn change_record(&self, change: impl FnOnce(&mut serde_json::Value)) {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        const TAG_BYTES: usize = 32;
-        let bytes = std::fs::read(self.window.path()).unwrap();
-        let mut wire: serde_json::Value = serde_json::from_slice(&bytes[TAG_BYTES..]).unwrap();
-        change(&mut wire);
-        let mut changed = vec![0; TAG_BYTES];
-        changed.extend(serde_json::to_vec(&wire).unwrap());
-        std::fs::write(self.window.path(), changed).unwrap();
-        // Seal the edited fixture with a mock key and a supported numeric generation.
-        let coordinate = &self.profile.policy_window_state_key_id;
-        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
-            .unwrap()
-            .set_password(&URL_SAFE_NO_PAD.encode([8_u8; 32]))
-            .unwrap();
-        keyring_core::Entry::new(
-            &coordinate.service,
-            &format!("{}-generation", coordinate.account),
-        )
-        .unwrap()
-        .set_password(&wire["generation"].as_u64().unwrap().to_string())
-        .unwrap();
-        self.window.resign(&self.profile, &[8; 32]).unwrap();
-    }
-
     fn validate(
         &self,
         now: u64,
@@ -198,7 +174,7 @@ impl WinnerFixture {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn missing_payload_expired_record_refuses_after_restart() {
     for (kind, canonical) in [
@@ -258,7 +234,7 @@ fn reconcile_case(case: &str) {
     let mut fx = WinnerFixture::on_chain(kind, false, kind != ApprovedKind::X402Payment);
     if case == "wrong-kind" {
         fx.expected.kind = ApprovedKind::Claim;
-        fx.change_record(|wire| {
+        fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
         });
     }
@@ -635,7 +611,11 @@ fn reconcile_persistence_failure(case: &str) {
         std::io::ErrorKind::NotFound,
     );
     let failure = inbox.insert(candidate.clone(), now).unwrap_err();
-    assert!(matches!(failure, ApprovalError::Io { .. }));
+    if matches!(case, "after-rename" | "matching-write") {
+        assert!(matches!(failure, ApprovalError::UnconfirmedWrite { .. }));
+    } else {
+        assert!(matches!(failure, ApprovalError::Io { .. }));
+    }
     let original = record_error(&failure).to_string();
     drop(inbox);
     if case == "reopen-fails" {
@@ -726,7 +706,7 @@ fn reconcile_persistence_failure(case: &str) {
 macro_rules! reconciliation {
     ($name:ident, $case:literal) => {
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn $name() {
             reconcile_case($case);
@@ -891,14 +871,14 @@ fn winner_comparison(field: &str) {
     match field {
         "kind" => {
             fx.expected.kind = ApprovedKind::Claim;
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
             });
         }
-        "record_kind" => fx.change_record(|wire| {
+        "record_kind" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
         }),
-        "record_convention" => fx.change_record(|wire| {
+        "record_convention" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["subject_kind"] =
                 serde_json::json!(SubjectKind::IntentDigest);
         }),
@@ -917,22 +897,22 @@ fn winner_comparison(field: &str) {
                 stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr_b64);
             *envelope_sha256_hex = stellar_agent_core::hex::encode(&fx.expected.subject);
             fx.replace(changed);
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["subject"] =
                     serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
             });
         }
         "subject" => {
             fx.expected.subject = [7; 32];
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["subject"] =
                     serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
             });
         }
-        "record_subject" => fx.change_record(|wire| {
+        "record_subject" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["subject"] = serde_json::json!("07".repeat(32));
         }),
-        "intent" => fx.change_record(|wire| {
+        "intent" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["intent_digest"] = serde_json::json!("07".repeat(32));
             wire["operations"]["records"][0]["intent"]["envelope"]["intent_digest"] =
                 serde_json::json!("07".repeat(32));
@@ -1117,7 +1097,7 @@ fn winner_caller_start() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn winner_uses_caller_clock_for_all_interval_checks() {
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
@@ -1146,7 +1126,7 @@ fn winner_uses_caller_clock_for_all_interval_checks() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
     use crate::policy_state::ApprovalRecorder;
@@ -1317,7 +1297,9 @@ fn winner_terminal_payloads_keep_typed_refusals() {
         } else {
             matches!(
                 result,
-                Err(ApprovalWinnerError::Inbox(ApprovalError::Rejected))
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Rejected(Some(
+                    PaymentRejection::Operation
+                ))))
             )
         });
         assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
@@ -1400,7 +1382,7 @@ fn missing_payload_refusal(case: &str) {
                 (case, &recovery),
                 ("unbound-expired", Ok(()))
                     | ("expired" | "collected", Err(ApprovalError::Expired))
-                    | ("rejected", Err(ApprovalError::Rejected))
+                    | ("rejected", Err(ApprovalError::Rejected(None)))
                     | ("consumed", Err(ApprovalError::Consumed))
                     | (
                         "active" | "foreign",
@@ -1440,7 +1422,7 @@ fn missing_payload_refusal(case: &str) {
 macro_rules! missing_payload_test {
     ($name:ident, $case:literal) => {
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn $name() {
             missing_payload_refusal($case);
@@ -1760,7 +1742,7 @@ fn winner_refuses_non_value_payload() {
     entry.kind = PendingApproval::new_trustline_clawback_opt_in_pending(
         "stellar:mainnet".into(),
         "USD".into(),
-        stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER.into(),
+        stellar_agent_core::approval::protected_fixtures::TRUSTLINE_ISSUER.into(),
         "1000".into(),
         300_000,
     )
@@ -1830,12 +1812,12 @@ fn binding() -> AttestationBinding<'static> {
 fn expectation(entry: &PendingApproval, kind: ApprovedKind) -> ApprovalExpectation {
     ApprovalExpectation {
         kind,
-        subject: mainnet_consent_subject(entry, &binding()).unwrap(),
+        subject: presence_consent_subject(entry, &binding()).unwrap(),
     }
 }
 
 fn cleanup(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     entry: &PendingApproval,
     expected: ApprovalExpectation,
     convention: SubjectKind,
@@ -1870,7 +1852,7 @@ macro_rules! disposable {
         #[test]
         #[serial_test::serial]
         fn $name() {
-            let fixture = MainnetConsentFixture::new("producer");
+            let fixture = ProtectedConsentFixture::new("producer");
             let entry = fixture.entry(ApprovedKind::$kind, 300_000);
             let store = cleanup(
                 &fixture,
@@ -1906,7 +1888,7 @@ macro_rules! retained {
         #[test]
         #[serial_test::serial]
         fn $name() {
-            let fixture = MainnetConsentFixture::new("producer");
+            let fixture = ProtectedConsentFixture::new("producer");
             let mut entry = fixture.payment(300_000);
             let mut expected = expectation(&entry, ApprovedKind::Payment);
             let mut convention = SubjectKind::EnvelopeText;
@@ -1989,7 +1971,7 @@ retained!(
 #[test]
 #[serial_test::serial]
 fn losing_nonce_scope_preserves_other_orphans() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let store = cleanup(
         &fixture,
@@ -2022,8 +2004,8 @@ fn x402_domain_and_protocol_are_exact() {
         approval_subject_x402, approval_subject_x402_authenticated,
     };
     for authenticated in [false, true] {
-        let fixture = MainnetConsentFixture::new("producer");
-        let mut entry = MainnetConsentFixture::x402(300_000);
+        let fixture = ProtectedConsentFixture::new("producer");
+        let mut entry = ProtectedConsentFixture::x402(300_000);
         let ApprovalKind::X402Payment {
             home_domain,
             intent_digest,
@@ -2061,7 +2043,7 @@ fn x402_domain_and_protocol_are_exact() {
 fn bound_payloads_preserve_origin_clocks_and_terminal_metadata() {
     use stellar_agent_core::approval::store::PaymentRecoveryContext;
     use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2};
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let policy = fixture.current_policy();
     for (chain, setting) in [
         (Caip2::Mainnet, ProtectionSetting::MainnetEquivalent),
@@ -2257,7 +2239,7 @@ fn authenticated_references_and_unreadable_status_preserve_payloads() {
         OperationTool,
     };
     use stellar_agent_core::audit_log::PolicyDecision;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let expected = expectation(&entry, ApprovedKind::Payment);
     let window = PersistedWindowStore::at_path(fixture.home().join("producer.window"));
@@ -2361,7 +2343,7 @@ fn authenticated_references_and_unreadable_status_preserve_payloads() {
 fn terminal_payloads_are_not_orphans() {
     use stellar_agent_core::approval::ConsumedOutcome;
     for consumed in [false, true] {
-        let fixture = MainnetConsentFixture::new("producer");
+        let fixture = ProtectedConsentFixture::new("producer");
         let entry = fixture.payment(300_000);
         let expected = expectation(&entry, ApprovedKind::Payment);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -2402,11 +2384,11 @@ fn terminal_payloads_are_not_orphans() {
 #[test]
 #[serial_test::serial]
 fn clawback_opt_in_is_not_a_value_orphan() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
         "stellar:mainnet".into(),
         "USD".into(),
-        stellar_agent_core::approval::mainnet_fixtures::TRUSTLINE_ISSUER.into(),
+        stellar_agent_core::approval::protected_fixtures::TRUSTLINE_ISSUER.into(),
         "1000".into(),
         300_000,
     )
@@ -2430,7 +2412,7 @@ fn persistence_failure(
     removed: bool,
 ) {
     use stellar_agent_core::approval::store::persist_test_seam;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let path = fixture.home().join("failure").join("producer.toml");
     let entry = fixture.payment(300_000);
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
@@ -2485,7 +2467,7 @@ fn cleanup_failure_after_rename_discards_store() {
 #[test]
 #[serial_test::serial]
 fn duplicate_nonce_payloads_survive() {
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store
@@ -2557,7 +2539,7 @@ fn producer_creates_and_preserves_lock_file() {
 fn admitted_credit_muxed_and_contextual_payments_use_existing_subjects() {
     use stellar_agent_core::approval::{IntentAsset, fixtures};
     use stellar_agent_core::profile::caip2::Caip2;
-    let fixture = MainnetConsentFixture::new("producer");
+    let fixture = ProtectedConsentFixture::new("producer");
     let issuer = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
     let destination = stellar_strkey::ed25519::MuxedAccount {
         ed25519: [1; 32],

@@ -17,7 +17,7 @@
         "type": "create_account"
       },
       "selected_fee_per_op_stroops": "100",
-      "selected_fee_percentile": "profile_default",
+      "selected_fee_percentile": "built_in_default",
       "source_account_id": "GBHGACFQDN2OJHRY3CYRHEV7VTGHWW77Q3FCASGLWD3YGYZ2MHRN3EJ4",
       "source_native_balance_stroops": "500000000000",
       "source_sequence": "42"

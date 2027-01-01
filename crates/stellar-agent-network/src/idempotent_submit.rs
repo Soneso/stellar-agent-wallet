@@ -1,43 +1,28 @@
-//! Idempotent transaction submission with profile-local receipt tracking.
+//! Submits a signed transaction under one receipt per envelope, so that callers
+//! of the same envelope share one outcome.
 //!
-//! [`submit_transaction_idempotent`] coordinates callers through a
-//! [`ReceiptStore`]. A terminal receipt supplies the cached outcome.
-//! A Pending receipt found by the initial store read waits for a concurrent sender;
-//! expiry triggers stale recovery using the stored transaction hash.
-//! A Pending receipt found when claiming the receipt waits but returns `RpcUnreachable` on expiry.
+//! A recovery after a crash can send the same bytes again. They carry one
+//! sequence number, so the transaction still applies at most once.
 //!
-//! The receipt winner and eligible stale recovery use an owned send and
-//! retention-poll path. That path shares ordinary submission's mainnet guards,
-//! endpoint identity probe and signature-network binding checks.
-//! See [`submit_transaction_idempotent`] for inputs, outcomes and errors.
+//! The receipt key is [`crate::submit::envelope_hash_hex`] of the envelope
+//! string. The hash covers surrounding whitespace, although decoding trims it,
+//! so the same envelope with other whitespace is another key.
 //!
-//! # Receipt identity
-//!
-//! [`crate::submit::envelope_hash_hex`] defines the exact receipt key.
-//! Decoding trims surrounding whitespace; receipt-key hashing does not.
-//!
-//! # V1-only scope
-//!
-//! Only `TransactionEnvelope::Tx` envelopes are accepted.
-//! `TxV0` and `TxFeeBump` return [`ProtocolError::XdrCodecFailed`]
-//! before receipt creation or RPC. A fee-bump envelope is recorded and sent by
-//! [`crate::submit::submit_transaction_and_wait`] through its submission
-//! recorder.
+//! Only [`stellar_xdr::TransactionEnvelope::Tx`] envelopes are accepted. A
+//! fee-bump envelope goes through
+//! [`crate::submit::submit_transaction_and_wait`] and its recorder.
 //!
 //! # Retention-aware polling
 //!
-//! Each `NOT_FOUND` poll reads `getHealth` so retention loss is detected
-//! on that iteration. If `recorded_at_ledger` predates the reported retention
-//! floor, the loop attempts to finalize `Ambiguous` and returns an error.
-//! Failed or implausible health reads keep polling until settlement or timeout.
+//! An endpoint forgets old transactions, so `NOT_FOUND` alone does not prove
+//! that a transaction is absent. After such an answer the confirmation poll also
+//! reads `getHealth`, as long as its deadline allows. When the submission ledger
+//! is older than the endpoint's oldest ledger, the call tries to record
+//! `Ambiguous` and returns an error. A failed or implausible health answer proves
+//! nothing, so the poll continues. The lookup of a stale receipt reads no health.
 //!
-//! [`reconcile_receipt`] checks previously successful receipts when requested
-//! by the caller.
-//!
-//! # Lock discipline
-//!
-//! Synchronous [`ReceiptStore`] methods own locking; RPC calls and sleeps
-//! run outside those locks.
+//! [`ReceiptStore`] takes its lock per call. No lock is held across a request
+//! or a sleep.
 
 use std::time::Duration;
 
@@ -50,81 +35,73 @@ use stellar_rpc_client::GetHealthResponse;
 use stellar_xdr::{Preconditions, ReadXdr, TransactionEnvelope};
 
 use crate::StellarRpcClient;
-use crate::client::{RpcEndpoint, STALE_PENDING_RECOVERY, rpc_unreachable, unexpected_status};
+use crate::client::{RpcEndpoint, STALE_PENDING_RECOVERY, rpc_call_error, unexpected_status};
 use crate::retry::{
     RetryPolicy, is_retryable_poll_error, is_retryable_send_error, retry_with_backoff,
 };
 use crate::submit::{SubmissionResult, map_failed_record, redact_tx_hash};
 use crate::transaction_record::TransactionRecord;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Poll configuration
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// How long to wait between polls when the loser task is waiting for the winner
-/// to produce a terminal receipt.
+/// The wait between two reads of the receipt while another caller may still
+/// settle it.
 pub(crate) const LOSER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Maximum number of loser polls before giving up and returning an error.
+/// The most reads before a waiting caller gives up.
 pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Submits a signed V1 transaction using profile-local receipt coordination.
+/// Submits a signed transaction, or returns the outcome its receipt already
+/// records.
 ///
-/// `envelope_xdr` must contain an already-signed, base64-encoded
-/// `TransactionEnvelope::Tx`. Receipt identity is defined by
-/// [`crate::submit::envelope_hash_hex`].
+/// - A settled receipt answers without a request.
+/// - A `Pending` receipt is waited on for 60 seconds. If it is still pending,
+///   the call looks the transaction up and sends the same bytes again only when
+///   the endpoint does not know it and its `max_time` has not passed.
+/// - When another caller claims the receipt at the same moment, this call only
+///   waits and never sends.
 ///
-/// `recorded_at_ledger` must be the current ledger sequence at submission.
-/// A `NOT_FOUND` response outside that retention window produces an
-/// ambiguous outcome; a zero anchor predates any valid retention floor.
+/// `client` must serve the network of `network_passphrase`. A send checks that
+/// first, but the lookup of a pending receipt does not. An endpoint of another
+/// network can then settle the receipt wrongly.
 ///
-/// Confirmation or cached Success returns [`SubmissionResult`].
-/// See the [module overview](index.html) for receipt coordination and retention polling.
+/// `envelope_xdr` is a signed base64 `TransactionEnvelope::Tx`.
+/// `recorded_at_ledger` must be the current ledger. An older value can turn a
+/// missing transaction into an ambiguous outcome, because it is compared with
+/// the endpoint's oldest ledger.
+///
+/// `timeout` bounds the sends and the confirmation poll, not the reads before
+/// them.
 ///
 /// # Errors
 ///
-/// Decode and non-V1 input failures return [`ProtocolError::XdrCodecFailed`].
-/// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
-/// Mainnet guards, endpoint identity and signature checks can refuse before send.
-/// Receipt-store operations can return [`WalletError::Internal`].
-/// Sending can return [`SubmissionError::HashMismatch`]. Newly observed on-chain
-/// failures use the shared typed submission or ledger mapping.
+/// Match an error after a send through [`WalletError::inner`].
 ///
-/// Send or transaction-read failures, ambiguous outcomes and an exhausted concurrent-winner wait
-/// return [`NetworkError::RpcUnreachable`]. The retention-poll deadline also
-/// returns that error after attempting to finalize `Ambiguous`.
-/// Receipt finalization failures in that poll are logged.
+/// - [`NetworkError::MainnetWriteForbidden`] for a mainnet passphrase or URL,
+///   before any receipt or request.
+/// - [`ProtocolError::XdrCodecFailed`] for an envelope that does not decode, is
+///   not V1 or holds a muxed contract address, and for a malformed stored
+///   transaction hash.
+/// - The refusals of the endpoint identity and signature checks. This call sent
+///   nothing then. It withdraws a receipt that was never marked as sent; when
+///   that fails, the pending receipt may stay.
+/// - [`WalletError::Internal`] when a receipt cannot be read or written. A
+///   receipt that cannot be marked as sent prevents the send. A success that
+///   cannot be recorded returns it as well, although the transaction landed.
+/// - [`SubmissionError::HashMismatch`] when the endpoint reports another
+///   transaction hash.
+/// - [`NetworkError::RpcUnreachable`] when the outcome is unknown: a failed
+///   send or read, a deadline, lost retention, a caller that waited in vain, or
+///   a receipt that already records an ambiguous or reorganized outcome.
+/// - [`NetworkError::RpcCredentialRejected`] when the lookup of a pending
+///   receipt gets HTTP 401 or 403.
+/// - [`SubmissionError::TxAlreadySubmitted`] when an operator cleared the
+///   receipt. The envelope is not sent again.
+/// - The typed error of a transaction that failed on-chain. A stored failure
+///   returns [`SubmissionError::OnChainFailed`] with the stored code.
 ///
 /// # Panics
 ///
-/// Panics if adding `timeout` to the current instant overflows during submission.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::time::Duration;
-/// use stellar_agent_network::{StellarRpcClient, idempotent_submit::submit_transaction_idempotent};
-/// use stellar_agent_core::profile::receipt::ReceiptStore;
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// let store = ReceiptStore::open("default").unwrap();
-/// let recorded_at_ledger = client.get_health().await?.latest_ledger;
-/// let result = submit_transaction_idempotent(
-///     &client,
-///     "AAAAAA...",
-///     Duration::from_secs(60),
-///     "Test SDF Network ; September 2015",
-///     &store,
-///     recorded_at_ledger,
-/// ).await?;
-/// println!("confirmed in ledger {}", result.ledger);
-/// # Ok(()) }
-/// ```
+/// Panics when `timeout` is too large to add to the current instant. The
+/// receipt is already marked as sent then.
 pub async fn submit_transaction_idempotent(
     client: &StellarRpcClient,
     envelope_xdr: &str,
@@ -133,25 +110,16 @@ pub async fn submit_transaction_idempotent(
     store: &ReceiptStore,
     recorded_at_ledger: u32,
 ) -> Result<SubmissionResult, WalletError> {
-    // ── Step 0: structural mainnet refusal ─────────────────────────────────
-    //
-    // Both guard layers, same as `submit_transaction_and_wait`. Refusing
-    // before the decode, the receipt-store read, and `try_begin` keeps a
-    // refused mainnet submission from writing a Pending receipt or issuing
-    // any RPC read; the inner write paths repeat the guards defence-in-depth.
+    // Runs before the receipt is touched, so a refused mainnet submission
+    // leaves no `Pending` receipt.
     crate::submit::refuse_mainnet_write(network_passphrase, client.url.as_str())
         .map_err(WalletError::Network)?;
 
-    // ── Step 1: decode XDR and compute idempotency key ─────────────────────
     let (envelope, envelope_hash) = decode_and_hash_envelope(envelope_xdr)?;
     crate::signing::envelope_signing::refuse_muxed_contract(&envelope)?;
 
-    // ── Step 2: reject non-V1 envelopes fail-closed ────────────────────────
-    //
-    // Only TransactionEnvelope::Tx (V1) is accepted; TxV0 is a legacy
-    // format that ClassicOpBuilder never emits, and a fee-bump goes through
-    // the submit workflow's recorder instead. The refusal is fail-closed,
-    // before any receipt is written or any RPC call is made.
+    // A fee bump needs the submit workflow's recorder. The builder never emits
+    // `TxV0`.
     if !matches!(envelope, TransactionEnvelope::Tx(_)) {
         let envelope_type = match &envelope {
             TransactionEnvelope::TxV0(_) => "TxV0",
@@ -165,7 +133,6 @@ pub async fn submit_transaction_idempotent(
         }));
     }
 
-    // ── Step 3: extract tx_hash, replay identity and max_time ──────────────
     let tx_hash_hex = crate::submit::compute_local_tx_hash_hex(&envelope, network_passphrase)?;
     let (source, sequence) = crate::submit::replay_identity(&envelope)?;
     let max_time = extract_max_time(&envelope);
@@ -177,7 +144,6 @@ pub async fn submit_transaction_idempotent(
         "submit_transaction_idempotent: entry"
     );
 
-    // ── Step 4: check for an existing receipt ──────────────────────────────
     let existing = store.get(&envelope_hash).map_err(|e| {
         WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
             detail: format!("receipt store get failed: {e}"),
@@ -193,8 +159,8 @@ pub async fn submit_transaction_idempotent(
             return receipt_to_result(receipt, &envelope_hash);
         }
 
-        // Waiting on the store gives an active sender time to finish before
-        // stale recovery considers another send.
+        // An active sender gets time to finish before this caller considers
+        // another send.
         tracing::info!(
             envelope_hash = %redacted,
             tx_hash = %redact_tx_hash(&receipt.tx_hash),
@@ -205,7 +171,8 @@ pub async fn submit_transaction_idempotent(
             return receipt_to_result(terminal, &envelope_hash);
         }
 
-        // Re-read after the wait so recovery uses the latest stored receipt.
+        // Another caller can still settle or withdraw the receipt. The mark
+        // before a send then refuses, so a settled receipt is not sent again.
         let stale_receipt = store
             .get(&envelope_hash)
             .map_err(|e| {
@@ -225,6 +192,7 @@ pub async fn submit_transaction_idempotent(
             stale_receipt,
             &envelope_hash,
             envelope_xdr,
+            Some(&envelope),
             timeout,
             network_passphrase,
             max_time,
@@ -234,7 +202,6 @@ pub async fn submit_transaction_idempotent(
         .await;
     }
 
-    // ── Step 5: atomic winner/loser gate ───────────────────────────────────
     let outcome = store
         .try_begin_to(
             &envelope_hash,
@@ -288,8 +255,6 @@ pub async fn submit_transaction_idempotent(
             }
             wait_for_winner(store, &envelope_hash).await
         }
-        // BeginOutcome is #[non_exhaustive]; future variants (if any) are
-        // treated as unexpected states.
         _ => Err(WalletError::Internal(
             stellar_agent_core::error::InternalError::UnexpectedState {
                 detail: "unknown BeginOutcome variant".to_owned(),
@@ -298,29 +263,19 @@ pub async fn submit_transaction_idempotent(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes the base64-encoded envelope XDR and computes the idempotency key.
+/// Decodes the envelope and computes its receipt key.
 ///
-/// The key is [`crate::submit::envelope_hash_hex`]: `SHA-256` over the base64
-/// string. One definition keys the receipt store, because both this path and
-/// the recorded submit path write receipts into it, and the same envelope
-/// reaching the store by two routes has to answer as one record. The string
-/// form is the wallet's convention elsewhere too: the approval store hashes
-/// the same bytes.
+/// [`crate::submit::submit_transaction_and_wait`] keys its receipts the same
+/// way, so one envelope has one receipt on both routes.
 fn decode_and_hash_envelope(
     envelope_xdr: &str,
 ) -> Result<(TransactionEnvelope, String), WalletError> {
-    // Decode base64 → raw XDR bytes.
     let xdr_bytes = base64_decode(envelope_xdr)?;
 
     let envelope_hash = crate::submit::envelope_hash_hex(envelope_xdr);
 
-    // Decode from XDR for structural access. The envelope is caller-supplied and
-    // untrusted; bounded limits prevent a deeply nested auth-invocation tree from
-    // exhausting the stack.
+    // The envelope is untrusted. The limits stop a deeply nested authorization
+    // tree from exhausting the stack.
     let envelope = TransactionEnvelope::from_xdr(
         &xdr_bytes,
         stellar_agent_xdr_limits::untrusted_decode_limits(xdr_bytes.len()),
@@ -334,7 +289,6 @@ fn decode_and_hash_envelope(
     Ok((envelope, envelope_hash))
 }
 
-/// Decodes a base64 string to raw bytes.
 fn base64_decode(s: &str) -> Result<Vec<u8>, WalletError> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD
@@ -346,18 +300,14 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, WalletError> {
         })
 }
 
-/// Extracts `max_time` from the envelope's `Preconditions`.
+/// The `max_time` of the envelope in Unix seconds, or `0` when it has none.
 ///
-/// Returns `0` if the envelope has no time bounds or an unbounded max time.
-///
-/// For `TransactionEnvelope::TxFeeBump`, descends into the inner tx's
-/// preconditions: a fee-bump has no `cond` of its own (CAP-15); the inner
-/// tx's `TimeBounds.maxTime` is the correct value.
+/// A fee bump has no time bounds of its own (CAP-15), so its inner transaction
+/// supplies them.
 pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
     let cond = match envelope {
         TransactionEnvelope::Tx(v1) => &v1.tx.cond,
         TransactionEnvelope::TxV0(v0) => {
-            // TxV0 uses time_bounds directly.
             return v0
                 .tx
                 .time_bounds
@@ -366,8 +316,6 @@ pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
                 .unwrap_or(0);
         }
         TransactionEnvelope::TxFeeBump(fb) => {
-            // Fee-bump: inspect the inner transaction's preconditions.
-            // Only FeeBumpTransactionInnerTx::Tx is valid (CAP-15).
             use stellar_xdr::FeeBumpTransactionInnerTx;
             return match &fb.tx.inner_tx {
                 FeeBumpTransactionInnerTx::Tx(inner) => match &inner.tx.cond {
@@ -388,20 +336,13 @@ pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
     }
 }
 
-/// Handles a stale Pending receipt (crash-recovery path).
+/// Settles a receipt whose sender did not finish, for example after a crash.
+/// `envelope` is the decoded `envelope_xdr`.
 ///
-/// Polls `getTransaction` once to determine if the previous submission landed.
-/// If terminal → finalises and returns.
-/// If NOT_FOUND and `max_time` not yet elapsed → resubmits.
-/// If NOT_FOUND and `max_time` elapsed → finalises as Ambiguous.
-///
-/// Belt-and-braces: if the stored `tx_hash` is the all-zeros sentinel value,
-/// the true hash is unknown and a `getTransaction` lookup would always return
-/// NOT_FOUND, potentially triggering a resubmit that could double-apply.  In
-/// this case Ambiguous is returned immediately without any RPC call or resubmit.
-/// This sentinel is unreachable in practice when the V1 guard in
-/// `submit_transaction_idempotent` is in force, but the check is retained as
-/// an independent safety layer.
+/// One `getTransaction` read decides. A final status is recorded and returned.
+/// After `NOT_FOUND` the same signed bytes are sent again, unless `max_time`
+/// has passed; the receipt then becomes `Ambiguous`. A second send cannot pay
+/// twice, because both carry the same sequence number.
 #[allow(clippy::too_many_arguments)]
 async fn handle_stale_pending(
     client: &StellarRpcClient,
@@ -409,13 +350,15 @@ async fn handle_stale_pending(
     receipt: SubmissionReceipt,
     envelope_hash: &str,
     envelope_xdr: &str,
+    envelope: Option<&TransactionEnvelope>,
     timeout: Duration,
     network_passphrase: &str,
     max_time: u64,
     recorded_at_ledger: u32,
     destinations: &PaymentDestinations,
 ) -> Result<SubmissionResult, WalletError> {
-    // An unknown stored transaction hash cannot support a safe recovery lookup.
+    // A lookup of an unknown hash always answers `NOT_FOUND`, which would allow
+    // a resend without evidence.
     const ZERO_HASH_SENTINEL: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
     if receipt.tx_hash == ZERO_HASH_SENTINEL || receipt.tx_hash.is_empty() {
@@ -441,9 +384,6 @@ async fn handle_stale_pending(
         }));
     }
 
-    // Parse the stored tx_hash as bytes for getTransaction. The answer is
-    // read raw: status and ledger as received, the result XDR decoded only
-    // for a FAILED transaction.
     let tx_hash_bytes = hex_to_hash32(&receipt.tx_hash)?;
     let tx_hash_obj = stellar_xdr::Hash(tx_hash_bytes);
 
@@ -454,14 +394,9 @@ async fn handle_stale_pending(
 
     match record.status() {
         "SUCCESS" => {
-            let ledger = record.ledger().unwrap_or(0);
+            let ledger = record.ledger();
             store
-                .finalize_to(
-                    envelope_hash,
-                    ReceiptStatus::Success,
-                    Some(ledger),
-                    destinations,
-                )
+                .finalize_to(envelope_hash, ReceiptStatus::Success, ledger, destinations)
                 .map_err(|e| {
                     WalletError::Internal(
                         stellar_agent_core::error::InternalError::UnexpectedState {
@@ -471,21 +406,14 @@ async fn handle_stale_pending(
                 })?;
             Ok(SubmissionResult {
                 tx_hash: receipt.tx_hash.clone(),
-                ledger,
+                ledger: ledger.unwrap_or(0),
                 signer_kind: None,
             })
         }
         "FAILED" => {
-            // Decode the on-chain TransactionResult XDR to produce an accurate
-            // `Failed { code }` receipt.  The RPC definitively reported FAILED,
-            // so the receipt is always Failed: when the result field is absent
-            // or does not decode, `map_failed_record` yields the generic
-            // `ledger.op_failed` code.
-            //
-            // The resulting `WalletError::code()` is the stable wire code
-            // stored in `Failed { code }`, the same path as the winner path in
-            // `submit_with_retention_poll`, keeping both paths consistent.
-            let err = map_failed_record(&record);
+            // The endpoint reported the failure, so the receipt becomes `Failed` also
+            // when the result does not decode.
+            let err = map_failed_record(&record, envelope);
             let code = err.code().to_owned();
             tracing::warn!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
@@ -506,10 +434,13 @@ async fn handle_stale_pending(
                         },
                     )
                 })?;
-            Err(err)
+            Err(crate::submit::mark_signed_material(
+                err,
+                envelope_hash,
+                Some(&receipt.tx_hash),
+            ))
         }
         "NOT_FOUND" => {
-            // Check whether max_time has already elapsed.
             let now_unix = current_unix_secs();
             if max_time > 0 && now_unix >= max_time {
                 tracing::warn!(
@@ -532,12 +463,8 @@ async fn handle_stale_pending(
                 }));
             }
 
-            // max_time has not elapsed, so resubmitting cannot double-apply while
-            // the transaction is NOT_FOUND within its time window.
-            //
-            // Pass the caller's current `recorded_at_ledger` as the retention-poll
-            // anchor for this resubmit. The stored Pending receipt keeps its
-            // original anchor.
+            // The retention check uses the caller's current ledger. The stored
+            // receipt keeps its own.
             tracing::info!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
                 "submit_transaction_idempotent: stale Pending + NOT_FOUND; resubmitting"
@@ -564,10 +491,8 @@ async fn handle_stale_pending(
     }
 }
 
-/// Polls the receipt store for a terminal outcome up to `LOSER_MAX_POLLS` times.
-///
-/// Returns `Ok(Some(receipt))` on a terminal receipt and `Ok(None)` on exhaustion.
-/// Sleeps use `LOSER_POLL_INTERVAL`; store access adds to elapsed time.
+/// Reads the receipt until it is settled. `None` after [`LOSER_MAX_POLLS`]
+/// reads.
 async fn poll_store_for_terminal(
     store: &ReceiptStore,
     envelope_hash: &str,
@@ -592,11 +517,8 @@ async fn poll_store_for_terminal(
     Ok(None)
 }
 
-/// Waits for the winner to finalise the receipt, then returns the result.
-///
-/// Polls the in-memory store every [`LOSER_POLL_INTERVAL`] up to
-/// [`LOSER_MAX_POLLS`] times.  The caller has already confirmed the current
-/// receipt is non-terminal.
+/// Waits for the caller that claimed the receipt. It never sends, also when the
+/// wait ends without an outcome.
 async fn wait_for_winner(
     store: &ReceiptStore,
     envelope_hash: &str,
@@ -614,8 +536,6 @@ async fn wait_for_winner(
     }
 }
 
-/// Converts a terminal [`SubmissionReceipt`] to a [`SubmissionResult`] or
-/// the appropriate [`WalletError`].
 fn receipt_to_result(
     receipt: SubmissionReceipt,
     envelope_hash: &str,
@@ -626,10 +546,8 @@ fn receipt_to_result(
             ledger: receipt.ledger.unwrap_or(0),
             signer_kind: None,
         }),
-        // A failed receipt is a recorded outcome, not a transport failure;
-        // surface it under the Submission category (preserving the recorded
-        // wire code) so a cached replay is not mistaken for a retryable
-        // network error.
+        // A recorded on-chain failure is not a transport error, so a caller
+        // must not retry it as one.
         ReceiptStatus::Failed { code } => {
             Err(WalletError::Submission(SubmissionError::OnChainFailed {
                 code,
@@ -643,8 +561,14 @@ fn receipt_to_result(
             url: "(cached)".to_owned(),
             reason: "cached reorged receipt: transaction was rewound".to_owned(),
         })),
+        // An operator clear does not permit another send of the same envelope.
+        ReceiptStatus::ClearedByOperator => Err(WalletError::Submission(
+            SubmissionError::TxAlreadySubmitted {
+                hash: receipt.tx_hash,
+            },
+        )),
         ReceiptStatus::Pending => {
-            // A Pending receipt cannot supply a terminal submission result.
+            // Both callers pass only settled receipts.
             Err(WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: format!(
@@ -655,8 +579,6 @@ fn receipt_to_result(
                 },
             ))
         }
-        // ReceiptStatus is #[non_exhaustive]; future variants are treated as
-        // unknown terminal states.
         _ => Err(WalletError::Internal(
             stellar_agent_core::error::InternalError::UnexpectedState {
                 detail: "unknown ReceiptStatus variant in receipt_to_result".to_owned(),
@@ -665,7 +587,6 @@ fn receipt_to_result(
     }
 }
 
-/// Returns the current time as unix seconds.
 fn current_unix_secs() -> u64 {
     use std::time::SystemTime;
     SystemTime::now()
@@ -674,40 +595,23 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Retention-aware poll
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs every refusal that must precede the send, and returns the decoded
-/// envelope when all of them pass.
+/// Runs every check that must pass before the send and returns the decoded
+/// envelope.
 ///
-/// The endpoint identity probe and the signer-set fetch run under `budget`,
-/// the [`PRE_SEND_BUDGET`](crate::submit::PRE_SEND_BUDGET) of the
-/// submission, never under its timeout, which bounds only the send and the
-/// confirmation poll. A read the budget cuts refuses with
-/// `network.pre_send_timeout`.
-///
-/// Grouped into one fallible step so the caller has a single place to withdraw
-/// the receipt it was reached with: each of these refusals means nothing was
-/// sent.
-///
-/// The order matches `submit_transaction_and_wait`: the declared-mainnet
-/// passphrase and the mainnet URL heuristic first, at no network cost, then
-/// the local decode, then the legacy-V0 rejection, then the endpoint identity
-/// probe, then signature-network binding.
+/// The checks without a request come first: mainnet, decoding and the envelope
+/// form. Then the endpoint proves its network, and every signature is checked
+/// for that network. The reads run under `budget`, never under the submission
+/// timeout, and a read it cuts refuses with `network.pre_send_timeout`.
 async fn pre_send_checks(
     client: &StellarRpcClient,
     envelope_xdr: &str,
     network_passphrase: &str,
     budget: &crate::submit::UnboundedPreSendBudget,
 ) -> Result<TransactionEnvelope, WalletError> {
-    // This idempotent path checks the declared passphrase and mainnet URL
-    // before decoding or RPC, matching ordinary submission's guards.
     crate::submit::refuse_mainnet_write(network_passphrase, client.url.as_str())
         .map_err(WalletError::Network)?;
 
-    // The envelope is caller-supplied and untrusted; bounded limits prevent a
-    // deeply nested auth-invocation tree from exhausting the stack.
+    // Untrusted input: the limits stop deep nesting from exhausting the stack.
     let envelope = {
         use base64::Engine as _;
         let xdr_bytes = base64::engine::general_purpose::STANDARD
@@ -728,19 +632,16 @@ async fn pre_send_checks(
         })?
     };
 
-    // A legacy V0 envelope has no SEP-23 tagged-transaction form; refused
-    // before any round trip.
     crate::signing::verify_binding::reject_v0_envelope(&envelope)?;
 
-    // The endpoint decides which network this lands on, so it is asked, on the
-    // client instance that will send, together with the protocol it runs.
+    // The client that will send is probed, because its endpoint decides which
+    // network the transaction reaches.
     budget
         .read(crate::submit::IDENTITY_PROBE_READ, |deadline| {
             client.endpoint_identity(network_passphrase, deadline)
         })
         .await?;
 
-    // Every signature must have been produced for that network.
     budget
         .read(crate::submit::SIGNER_SET_READ, |deadline| {
             crate::signing::verify_binding::verify_signature_network_binding(
@@ -755,23 +656,21 @@ async fn pre_send_checks(
     Ok(envelope)
 }
 
-/// Sends the signed envelope and owns its retention-aware confirmation poll.
+/// Checks and sends the signed envelope, then polls until its receipt is
+/// settled.
 ///
-/// Pre-send identity and signer reads share [`crate::submit::PRE_SEND_BUDGET`].
-/// The send deadline starts after the receipt-marking attempt.
-/// `timeout` bounds sends and polls; a final health read may add up to
-/// `FINAL_RETENTION_CHECK_TIMEOUT`. See `poll_with_retention`.
-///
-/// See [retention-aware polling](index.html#retention-aware-polling) for
-/// retention loss and degraded-health behavior.
+/// The caller must have written a `Pending` receipt under `envelope_hash`;
+/// without one, the mark before the send refuses. `timeout` starts after the
+/// receipt is marked as sent.
 ///
 /// # Errors
 ///
-/// Returns pre-send refusals, send errors, hash mismatch and nonretryable
-/// transaction-read errors. Receipt marking and retention-poll finalization
-/// failures are logged.
-/// Retention loss and deadline expiry attempt to finalize Ambiguous and
-/// return [`NetworkError::RpcUnreachable`].
+/// Match an error after the send through [`WalletError::inner`].
+///
+/// A failure to mark the receipt, which prevents the send, or to record a
+/// confirmed success returns [`WalletError::Internal`]. A failure to record any
+/// other outcome is only logged. Lost retention and the deadline return
+/// [`NetworkError::RpcUnreachable`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_with_retention_poll(
     client: &StellarRpcClient,
@@ -786,13 +685,8 @@ pub(crate) async fn submit_with_retention_poll(
 ) -> Result<SubmissionResult, WalletError> {
     use stellar_xdr::Hash;
 
-    // This function sends via send_transaction directly (rather than through
-    // submit_transaction_and_wait) because it owns a retention-aware poll
-    // loop: NOT_FOUND iterations are intercepted to call get_health so ledger
-    // retention can be checked, which submit_transaction_and_wait's poll does
-    // not do. Owning the send step is why both mainnet guard layers, the
-    // endpoint identity probe, and signature-network binding are enforced
-    // explicitly here.
+    // The poll of `submit_transaction_and_wait` checks no retention, so this
+    // path owns its send and must run the pre-send checks itself.
     retention_submission(
         store,
         envelope_hash,
@@ -800,9 +694,8 @@ pub(crate) async fn submit_with_retention_poll(
         |budget| async move {
             let envelope =
                 pre_send_checks(client, envelope_xdr, network_passphrase, &budget).await?;
-            // The transaction hash is a property of the envelope: computing it
-            // here means the poll handle, the receipt and every diagnostic name
-            // the transaction the wallet signed.
+            // Computed locally, so the poll and the receipt name the
+            // transaction that the wallet signed.
             let tx_hash_hex =
                 crate::submit::compute_local_tx_hash_hex(&envelope, network_passphrase)?;
             let local_tx_hash_bytes =
@@ -816,10 +709,8 @@ pub(crate) async fn submit_with_retention_poll(
             Ok((envelope, tx_hash_hex, local_tx_hash_bytes))
         },
         |(envelope, tx_hash_hex, local_tx_hash_bytes), send_deadline| async move {
-            // Reuse the captured signed envelope under retry_with_backoff's
-            // network-idempotency contract. Receipt coordination chooses the
-            // sender; each retry stays inside this send closure.
-            // TransactionSubmissionFailed is not retried.
+            // Each retry sends the same signed bytes, so the retries can apply
+            // at most once.
             let retry_policy = RetryPolicy::default();
             let server_tx_hash = {
                 let inner = &client.inner;
@@ -834,11 +725,8 @@ pub(crate) async fn submit_with_retention_poll(
                 .map_err(|e| transport_failure(url, &e))?
             };
 
-            // The hash polled and recorded is the one computed from the bytes
-            // that were sent. An endpoint reporting a different one is not
-            // describing this transaction; the receipt stays keyed on the local
-            // hash and stays pending, because what the endpoint did with the
-            // bytes is unknown.
+            // The receipt stays pending, because it is unknown what the
+            // endpoint did with the bytes.
             let server_tx_hash_hex = crate::submit::bytes_to_hex(&server_tx_hash.0);
             if server_tx_hash_hex != tx_hash_hex {
                 return Err(WalletError::Submission(SubmissionError::HashMismatch {
@@ -861,6 +749,7 @@ pub(crate) async fn submit_with_retention_poll(
                 || client.get_health(),
                 RetentionPoll {
                     destinations,
+                    envelope: Some(&envelope),
                     store,
                     url: &client.url,
                     envelope_hash,
@@ -877,16 +766,11 @@ pub(crate) async fn submit_with_retention_poll(
     .await
 }
 
-/// Runs one idempotent submission around its send: `pre_send` takes the reads
-/// under an [`UnboundedPreSendBudget`](crate::submit::UnboundedPreSendBudget)
-/// and prepares the send, the receipt is marked submitted, and `send_phase`
-/// then sends and polls under the send deadline.
+/// Orders one submission around its send: checks, then the mark in the receipt,
+/// then the send phase.
 ///
-/// The caller reaches this with a Pending receipt written for
-/// `envelope_hash`. A `pre_send` refusal means nothing was sent, so the
-/// receipt is withdrawn. The send deadline is armed after the receipt is
-/// marked, so `timeout` bounds exactly the send and the confirmation poll:
-/// neither the reads nor the record spend it.
+/// `timeout` starts after the mark, so neither the reads nor the receipt write
+/// use it up.
 async fn retention_submission<T, Pre, PreFut, Phase, PhaseFut>(
     store: &ReceiptStore,
     envelope_hash: &str,
@@ -900,14 +784,9 @@ where
     Phase: FnOnce(T, tokio::time::Instant) -> PhaseFut,
     PhaseFut: std::future::Future<Output = Result<SubmissionResult, WalletError>>,
 {
-    // `pre_send` only reads, so its refusal means the transaction was never
-    // sent and the receipt must be withdrawn: leaving it would make every
-    // later attempt on the same envelope wait out the loser poll and then
-    // fail, for a transaction that does not exist.
-    // `abandon_pre_submit` is a no-op when no receipt exists, which is how a
-    // direct caller with no store entry stays unaffected, and it refuses to
-    // withdraw a receipt already marked submitted, so it can never drop one
-    // for a transaction that may have reached the network.
+    // This call sent nothing. A receipt left behind would make the next attempt
+    // wait for a sender that does not exist. The store keeps a receipt that an
+    // earlier call marked as sent.
     let prepared = match pre_send(crate::submit::UnboundedPreSendBudget::new()).await {
         Ok(prepared) => prepared,
         Err(refusal) => {
@@ -923,85 +802,62 @@ where
         }
     };
 
-    // Mark the receipt as submitted before the send so `abandon_pre_submit`
-    // refuses to withdraw it once `send_transaction` may reach the network.
-    //
-    // A persist failure here is logged at warn and does not abort the send.
-    // `try_begin` persists `submitted = false`, so if `mark_submitted` fails to
-    // persist, the on-disk receipt can retain `submitted = false` across a
-    // restart while the Pending entry itself remains in the store.
-    if let Err(e) = store.mark_submitted(envelope_hash) {
-        tracing::warn!(
-            envelope_hash = %redact_tx_hash(envelope_hash),
-            error = %e,
-            "submit_with_retention_poll: mark_submitted failed (non-fatal; \
-             crash-recovery submitted flag not persisted)"
-        );
-    }
+    // Marked before the send. Otherwise a restart would read a transaction that
+    // may have reached the network as never sent. The mark also refuses a receipt
+    // that was withdrawn, settled or cleared during the checks.
+    store.mark_submitted(envelope_hash).map_err(|e| {
+        WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
+            detail: format!("receipt store mark_submitted failed; send refused: {e}"),
+        })
+    })?;
 
-    // The send phase begins here: `timeout` bounds the send and the
-    // confirmation poll, and nothing before them.
     let send_deadline = tokio::time::Instant::now() + timeout;
-    send_phase(prepared, send_deadline).await
+    send_phase(prepared, send_deadline)
+        .await
+        .map_err(|error| crate::submit::after_signed_material(error, envelope_hash))
 }
 
-/// The bound on the one retention check that runs after the submission
-/// deadline.
+/// The bound of the one retention check after the submission deadline.
 ///
-/// That check decides between the two ambiguous outcomes a timeout can have,
-/// and it is the only request the retention poll makes past the deadline. An
-/// endpoint that does not answer within this bound is treated as a failed
-/// health check, which keeps the within-window outcome.
+/// The check only selects the reason in the error, so an endpoint that does not
+/// answer cannot hold the caller longer.
 const FINAL_RETENTION_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What [`poll_with_retention`] needs besides its two reads.
 struct RetentionPoll<'a> {
     destinations: &'a PaymentDestinations,
-    /// The store holding the submission's receipt.
+    /// The envelope of the sent transaction, which names the account and asset
+    /// of a failed payment.
+    envelope: Option<&'a TransactionEnvelope>,
     store: &'a ReceiptStore,
-    /// The endpoint, for error construction; redacted before use.
     url: &'a RpcEndpoint,
-    /// The idempotency key of the receipt.
     envelope_hash: &'a str,
-    /// The locally computed transaction hash, 64 lowercase hex characters.
     tx_hash_hex: String,
-    /// The ledger the submission is recorded against.
+    /// The ledger at submission, compared with the endpoint's oldest ledger.
     recorded_at_ledger: u32,
-    /// `TimeBounds.maxTime` of the transaction, for the resubmission hint.
+    /// The time after which the transaction cannot apply, or zero for none, for
+    /// the error text.
     max_time: u64,
-    /// The submission deadline.
     send_deadline: tokio::time::Instant,
-    /// The submission timeout the deadline was built from, for messages.
+    /// The duration behind `send_deadline`, for messages.
     timeout: Duration,
 }
 
-/// Polls `getTransaction` through `poll`, with a `getHealth` retention check
-/// through `health` on every `NOT_FOUND`, until the transaction settles, the
-/// retention window closes, or the submission deadline passes. Finalises the
-/// receipt to match.
+/// Polls until the transaction settles, the endpoint no longer retains its
+/// ledger, or the deadline passes, and records the outcome in the receipt.
 ///
-/// Each poll reads the raw `getTransaction` answer: status and ledger are
-/// read as received, and the result XDR is decoded only for a `FAILED`
-/// transaction, so an answer whose meta the wallet cannot decode still
-/// confirms.
+/// `poll` reads the transaction and `health` the retention range. A transaction
+/// status or health answer that completes after its deadline is not accepted.
+/// Tokio can still return one, so the deadline is checked again. The only request
+/// that starts after the deadline is the check of
+/// [`FINAL_RETENTION_CHECK_TIMEOUT`].
 ///
-/// The deadline bounds every step. No poll request starts at or past it, an
-/// in-flight `getTransaction` or in-loop `getHealth` is cut at it, and each
-/// sleep between polls ends at it at the latest. Tokio polls a request before
-/// its deadline timer, so an answer can complete after the deadline; the
-/// deadline is therefore checked again before the answer is read or the
-/// receipt changes. A deadline exit finalises `Ambiguous`, as described at
-/// [`DeadlineExit::settle`]. The final retention check is the one request past
-/// the deadline, bounded by [`FINAL_RETENTION_CHECK_TIMEOUT`], so the poll
-/// returns within the deadline plus that bound.
+/// A transient `getTransaction` error counts as a missing answer. The meta of
+/// an answer is not decoded, so a success confirms even when the wallet cannot
+/// read its meta.
 ///
-/// Transient `JsonRpc(_)` errors from `getTransaction` are treated like
-/// `NOT_FOUND`: logged at debug and followed by the next poll, so a transient
-/// 429 does not abort the submission. `getHealth` errors map to
-/// `HealthCheckFailed` (keep polling) in [`check_retention_window`].
-///
-/// Keep in sync with the poll loop in submit.rs: any change to the deadline
-/// or retryable-error treatment here must be mirrored there.
+/// Keep the deadline and the retry rules in step with the poll loop in
+/// `submit.rs`.
 async fn poll_with_retention<P, PF, H, HF>(
     mut poll: P,
     mut health: H,
@@ -1015,6 +871,7 @@ where
 {
     let RetentionPoll {
         destinations,
+        envelope,
         store,
         url,
         envelope_hash,
@@ -1038,23 +895,19 @@ where
         timeout,
     };
 
-    // Whether the last poll answer was a transient error, which selects the
-    // deadline exit that answer leads to.
+    // Selects the reason that the deadline exit reports.
     let mut after_transient_error = false;
     loop {
-        // A sleep that reached the deadline ends the loop here, before another
-        // request starts.
+        // The sleep below can end at the deadline.
         if tokio::time::Instant::now() >= send_deadline {
             return Err(at_deadline.settle(&mut health, after_transient_error).await);
         }
-        // A request the endpoint holds open is cut at the deadline rather than
-        // left to the transport's own 60 s bound. A cut request has no answer,
-        // as at a NOT_FOUND.
+        // The transport's own limit is 60 seconds, so the deadline must cut the
+        // request.
         let Ok(poll_result) = tokio::time::timeout_at(send_deadline, poll()).await else {
             return Err(at_deadline.settle(&mut health, false).await);
         };
         after_transient_error = matches!(&poll_result, Err(e) if is_retryable_poll_error(e));
-        // An answer that completed at or after the deadline is not read.
         if tokio::time::Instant::now() >= send_deadline {
             return Err(at_deadline.settle(&mut health, after_transient_error).await);
         }
@@ -1062,9 +915,8 @@ where
         let record = match poll_result {
             Ok(r) => r,
             Err(ref e) if is_retryable_poll_error(e) => {
-                // Treat transient transport error as NOT_FOUND: log at debug
-                // and poll again after the interval. The scrub bounds the error
-                // display, which limits log volume from a hostile endpoint.
+                // The scrub also bounds the text, so a hostile endpoint cannot
+                // flood the log.
                 let url_authority = url.authority();
                 tracing::debug!(
                     envelope_hash = %redacted,
@@ -1085,42 +937,37 @@ where
 
         match record.status() {
             "SUCCESS" => {
-                let ledger = record.ledger().unwrap_or(0);
+                let ledger = record.ledger();
                 tracing::info!(
                     envelope_hash = %redacted,
                     tx_hash = %redacted_tx,
                     ledger,
                     "submit_with_retention_poll: confirmed SUCCESS"
                 );
-                if let Err(e) = store.finalize_to(
-                    envelope_hash,
-                    ReceiptStatus::Success,
-                    Some(ledger),
-                    destinations,
-                ) {
-                    tracing::warn!(
-                        envelope_hash = %redacted,
-                        error = %e,
-                        "submit_with_retention_poll: finalize(Success) failed"
-                    );
-                }
+                store
+                    .finalize_to(envelope_hash, ReceiptStatus::Success, ledger, destinations)
+                    .map_err(|e| {
+                        let confirmed = ledger
+                            .map(|ledger| format!(" in ledger {ledger}"))
+                            .unwrap_or_default();
+                        WalletError::Internal(
+                            stellar_agent_core::error::InternalError::UnexpectedState {
+                                detail: format!(
+                                    "transaction confirmed{confirmed}, but receipt \
+                                     finalize failed: {e}"
+                                ),
+                            },
+                        )
+                    })?;
                 return Ok(SubmissionResult {
                     tx_hash: tx_hash_hex,
-                    ledger,
+                    ledger: ledger.unwrap_or(0),
                     signer_kind: None,
                 });
             }
 
             "FAILED" => {
-                // Map the FAILED answer via the shared map_failed_record (same
-                // path as submit_transaction_and_wait in submit.rs), which
-                // decodes the answer's result XDR to the real on-chain failure
-                // code.
-                //
-                // Both this path and the stale-Pending recovery path in
-                // handle_stale_pending call map_failed_record, ensuring
-                // consistent Failed{code} receipts.
-                let err = map_failed_record(&record);
+                let err = map_failed_record(&record, envelope);
                 let code = err.code().to_owned();
                 tracing::warn!(
                     envelope_hash = %redacted,
@@ -1140,11 +987,13 @@ where
                         "submit_with_retention_poll: finalize(Failed) failed"
                     );
                 }
-                return Err(err);
+                return Err(crate::submit::mark_signed_material(
+                    err,
+                    envelope_hash,
+                    Some(&tx_hash_hex),
+                ));
             }
 
-            // NOT_FOUND: check retention window before continuing. The check
-            // is cut at the submission deadline like the poll request.
             "NOT_FOUND" => {
                 match check_retention_window(&mut health, recorded_at_ledger, send_deadline).await {
                     RetentionCheck::OutsideWindow { oldest_ledger } => {
@@ -1178,7 +1027,8 @@ where
                         }));
                     }
                     RetentionCheck::WithinWindow | RetentionCheck::HealthCheckFailed => {
-                        // Neither result establishes retention loss.
+                        // Neither answer proves that the endpoint dropped the
+                        // transaction.
                     }
                 }
             }
@@ -1192,7 +1042,6 @@ where
     }
 }
 
-/// What a retention poll needs to settle at its deadline.
 struct DeadlineExit<'a> {
     destinations: &'a PaymentDestinations,
     store: &'a ReceiptStore,
@@ -1206,16 +1055,14 @@ struct DeadlineExit<'a> {
 }
 
 impl DeadlineExit<'_> {
-    /// Finalises `Ambiguous` for a retention poll the submission deadline
-    /// ended, and builds the error the caller returns.
+    /// Records `Ambiguous` for a poll that the deadline ended and builds the
+    /// error.
     ///
-    /// After a transient poll error, nothing is known about the transaction
-    /// and the exit says so. Otherwise one last retention check, bounded by
-    /// [`FINAL_RETENTION_CHECK_TIMEOUT`], picks the reason: a submission that
-    /// predates the retention floor, or one still within the window. A check
-    /// that does not answer keeps the within-window reason. Either way the
-    /// transaction may still land, so the receipt is `Ambiguous` and never
-    /// `Failed`, and a caller resubmits safely after `max_time`.
+    /// The transaction can have landed or still land, so the receipt is never
+    /// `Failed`. The passing of `max_time` excludes only a later inclusion. A
+    /// caller must look the transaction up before it replaces the payment.
+    /// Unless the last poll failed transiently, one more retention check selects
+    /// the reason in the error.
     async fn settle<H, HF>(&self, health: &mut H, after_transient_error: bool) -> WalletError
     where
         H: FnMut() -> HF,
@@ -1288,13 +1135,6 @@ impl DeadlineExit<'_> {
                 })
             }
             RetentionCheck::WithinWindow | RetentionCheck::HealthCheckFailed => {
-                // Timed out while still within the retention window.
-                //
-                // A NOT_FOUND timeout is NOT a terminal on-chain failure
-                // (the tx may still land after our polling window closes).
-                // Finalise as Ambiguous, not Failed{tx_timeout}, to match
-                // the honest-non-masking stance and the stale-Pending
-                // max_time path.  A caller resubmits safely after max_time.
                 tracing::warn!(
                     envelope_hash = %redacted,
                     timeout_secs = timeout.as_secs(),
@@ -1324,35 +1164,24 @@ impl DeadlineExit<'_> {
     }
 }
 
-/// The outcome of a single `getHealth` retention window check.
+/// The result of one retention check.
 #[derive(Debug)]
 enum RetentionCheck {
-    /// A valid health response places the submission below the retention floor.
+    /// The submission ledger is older than the endpoint's oldest ledger.
     OutsideWindow {
-        /// The `oldest_ledger` value returned by `getHealth`.
         oldest_ledger: u32,
     },
-    /// A valid health response places the submission at or above the retention floor.
     WithinWindow,
-    /// Health is unavailable, implausible or outside the check's deadline.
-    ///
-    /// This result cannot establish retention loss.
+    /// The endpoint did not answer in time or its answer is implausible, which
+    /// proves nothing.
     HealthCheckFailed,
 }
 
-/// Checks the submission ledger against the endpoint's reported retention floor.
+/// Compares the submission ledger with the oldest ledger the endpoint reports.
 ///
-/// Returns `RetentionCheck::HealthCheckFailed` on a health error, deadline
-/// expiry or an implausible range. Valid ranges require `oldest_ledger > 0`
-/// and `oldest_ledger <= latest_ledger`.
-/// RPC and range failures log warnings so persistent degradation is visible.
-///
-/// The poll checks health on each `NOT_FOUND` iteration to detect retention
-/// loss promptly. A deadline exit after `NOT_FOUND` makes one final check
-/// under `FINAL_RETENTION_CHECK_TIMEOUT`.
-///
-/// The range checks reject obvious inconsistencies; the retention decision
-/// still relies on the endpoint's reported floor.
+/// The range check catches only an inconsistent answer. A consistent wrong
+/// answer is believed, and it can only make the outcome `Ambiguous`. Failures
+/// are logged as warnings, because a lasting failure disables the check.
 async fn check_retention_window<H, HF>(
     health: &mut H,
     recorded_at_ledger: u32,
@@ -1378,10 +1207,6 @@ where
     }
     match answer {
         Ok(health) => {
-            // Sanity-bound the response before trusting it.
-            // oldest_ledger == 0 with latest_ledger > 0 is structurally
-            // impossible on a healthy node; oldest_ledger > latest_ledger
-            // is also impossible.  Either indicates a misconfigured endpoint.
             let health_plausible =
                 health.oldest_ledger > 0 && health.oldest_ledger <= health.latest_ledger;
 
@@ -1407,10 +1232,6 @@ where
             }
         }
         Err(e) => {
-            // Log at warn (not debug) so persistent health-probe failures are
-            // visible in production.  The fallback to within-window is
-            // intentional (fail-safe) but a persistent blip silently disables
-            // retention-awareness and warrants operator attention.
             tracing::warn!(
                 error = %e,
                 "check_retention_window: getHealth failed; treating as within-window \
@@ -1422,65 +1243,42 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Re-org reconciliation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Revalidates a stored Success receipt when the caller requests it.
+/// Checks a stored `Success` against the chain again and returns the resulting
+/// status.
 ///
-/// A missing receipt returns `Pending`; any non-Success status is returned
-/// unchanged. The caller supplies the envelope key; the stored transaction
-/// hash selects the RPC lookup.
+/// A receipt with another status is returned unchanged, and a missing one gives
+/// `Pending`.
 ///
-/// `SUCCESS` clears the first-miss anchor and returns `Success`.
-/// After `NOT_FOUND`, health determines whether the confirmation ledger
-/// remains within the endpoint's retention window.
-/// Retention loss, implausible health or a confirmation ledger beyond the
-/// reported latest ledger returns advisory `Ambiguous`, preserving stored Success.
+/// One `NOT_FOUND` can come from a lagging replica. So the first one, inside
+/// the retention window, only stores the endpoint's latest ledger and still
+/// returns `Success`. A later one marks the receipt as `Reorged` when that
+/// ledger has advanced. A `SUCCESS` in between starts the count again.
 ///
-/// The first within-window miss records the latest ledger and returns Success.
-/// A later within-window miss demotes to `Reorged` when the latest ledger reaches
-/// the first-miss ledger plus one, saturating at `u32::MAX`.
-/// `ReceiptStore::finalize_reorged` preserves the prior confirmation ledger.
-/// A subsequent `SUCCESS` clears the anchor so a later miss starts a new check.
-/// `FAILED` and unexpected statuses leave Success unchanged.
+/// `Ambiguous` is returned but not stored when the endpoint cannot tell: its
+/// health is unknown or implausible, or the confirmation ledger is unknown or
+/// outside its range. `FAILED` and unknown statuses change nothing.
 ///
-/// Callers must honor `receipt.max_time` before replacing a transaction with
-/// an unknown outcome. Reorged is a plausible reorganization, not proof that
-/// another submission is safe.
+/// `Reorged` does not prove that a replacement is safe. The caller must wait
+/// for `receipt.max_time` and look the transaction up again before it replaces
+/// it. A `max_time` of zero never passes.
+///
+/// The endpoint is not asked which network it serves. The caller must pass a
+/// client of the network on which the receipt was submitted.
 ///
 /// # Errors
 ///
-/// A `getTransaction` failure returns [`NetworkError::RpcUnreachable`].
-/// A `getHealth` failure returns `Ok(ReceiptStatus::Ambiguous)` without
-/// changing stored Success. Receipt-store failures return [`WalletError::Internal`].
-/// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::{StellarRpcClient, idempotent_submit::reconcile_receipt};
-/// use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// let store = ReceiptStore::open("default").unwrap();
-/// let envelope_hash = "aabbcc...";
-/// let status = reconcile_receipt(&client, &store, envelope_hash).await?;
-/// match status {
-///     ReceiptStatus::Success => println!("still confirmed"),
-///     ReceiptStatus::Reorged => println!("plausible re-org; check prior_ledger and max_time"),
-///     ReceiptStatus::Ambiguous => println!("unknown (retention-drop or degraded RPC)"),
-///     _ => println!("other: {status:?}"),
-/// }
-/// # Ok(()) }
-/// ```
+/// - [`NetworkError::MainnetWriteForbidden`] for a recognized mainnet URL,
+///   before any receipt or request.
+/// - [`NetworkError::RpcCredentialRejected`] when `getTransaction` gets HTTP 401
+///   or 403, and [`NetworkError::RpcUnreachable`] when it fails otherwise.
+/// - [`WalletError::Internal`] when a receipt cannot be read or written.
+/// - [`ProtocolError::XdrCodecFailed`] for a malformed stored transaction hash.
 pub async fn reconcile_receipt(
     client: &StellarRpcClient,
     store: &ReceiptStore,
     envelope_hash: &str,
 ) -> Result<ReceiptStatus, WalletError> {
-    // Look up the receipt.
+    crate::submit::refuse_mainnet_write("", client.url.as_str()).map_err(WalletError::Network)?;
     let receipt = store.get(envelope_hash).map_err(|e| {
         WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
             detail: format!("receipt store get failed in reconcile_receipt: {e}"),
@@ -1498,7 +1296,6 @@ pub async fn reconcile_receipt(
         }
     };
 
-    // Only Success receipts are re-org candidates.
     if receipt.status != ReceiptStatus::Success {
         tracing::debug!(
             envelope_hash = %redact_tx_hash(envelope_hash),
@@ -1508,7 +1305,6 @@ pub async fn reconcile_receipt(
         return Ok(receipt.status);
     }
 
-    // Poll getTransaction for the stored tx_hash.
     let tx_hash_bytes = hex_to_hash32(&receipt.tx_hash)?;
     let tx_hash_obj = stellar_xdr::Hash(tx_hash_bytes);
 
@@ -1519,7 +1315,6 @@ pub async fn reconcile_receipt(
 
     match record.status() {
         "SUCCESS" => {
-            // Clear the first-miss anchor so a later miss starts a fresh check.
             store.clear_reorg_pending(envelope_hash).map_err(|e| {
                 WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: format!("receipt store clear_reorg_pending failed: {e}"),
@@ -1532,15 +1327,17 @@ pub async fn reconcile_receipt(
             Ok(ReceiptStatus::Success)
         }
         "NOT_FOUND" => {
-            // A miss alone cannot distinguish replica lag from a reorganization.
-            // Reconciliation requires a within-window first-miss anchor and
-            // a later within-window miss after the reported ledger advances.
-            let prior_ledger = receipt.ledger; // the former Success confirmation ledger
+            let Some(prior) = receipt.ledger else {
+                tracing::warn!(
+                    envelope_hash = %redact_tx_hash(envelope_hash),
+                    "reconcile_receipt: NOT_FOUND and the receipt names no confirmation \
+                     ledger; retention cannot be judged; returning Ambiguous"
+                );
+                return Ok(ReceiptStatus::Ambiguous);
+            };
             let first_miss = receipt.reorg_pending_at_ledger; // None on first visit
             match client.get_health().await {
                 Ok(health) => {
-                    // Sanity-bound the health response before trusting it.
-                    // A misconfigured RPC could return nonsense ledger values.
                     let health_ok =
                         health.oldest_ledger > 0 && health.oldest_ledger <= health.latest_ledger;
 
@@ -1555,11 +1352,7 @@ pub async fn reconcile_receipt(
                         return Ok(ReceiptStatus::Ambiguous);
                     }
 
-                    let prior = prior_ledger.unwrap_or(0);
-
-                    // ── Retention-drop check ────────────────────────────────
                     if prior < health.oldest_ledger {
-                        // Retention loss cannot establish a reorganization.
                         tracing::warn!(
                             envelope_hash = %redact_tx_hash(envelope_hash),
                             prior_ledger = prior,
@@ -1570,10 +1363,7 @@ pub async fn reconcile_receipt(
                         return Ok(ReceiptStatus::Ambiguous);
                     }
 
-                    // ── Impossible ledger case ──────────────────────────────
                     if prior > health.latest_ledger {
-                        // prior > latest_ledger: impossible for a confirmed tx.
-                        // Treat as degraded/untrustworthy.
                         tracing::warn!(
                             envelope_hash = %redact_tx_hash(envelope_hash),
                             prior_ledger = prior,
@@ -1584,11 +1374,8 @@ pub async fn reconcile_receipt(
                         return Ok(ReceiptStatus::Ambiguous);
                     }
 
-                    // ── Within-window: apply 2-poll confirmation rule ───────
-                    // prior_ledger is within [oldest_ledger, latest_ledger].
                     match first_miss {
                         None => {
-                            // A first miss records an anchor without demoting Success.
                             tracing::info!(
                                 envelope_hash = %redact_tx_hash(envelope_hash),
                                 prior_ledger = prior,
@@ -1613,10 +1400,7 @@ pub async fn reconcile_receipt(
                         }
 
                         Some(first_miss_ledger) => {
-                            // Second (or later) NOT_FOUND.  Check whether at
-                            // least one ledger has closed since the first miss.
-                            if health.latest_ledger >= first_miss_ledger.saturating_add(1) {
-                                // Ledger advance makes the repeated miss a plausible reorganization.
+                            if health.latest_ledger > first_miss_ledger {
                                 tracing::warn!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),
                                     tx_hash = %redact_tx_hash(&receipt.tx_hash),
@@ -1639,7 +1423,6 @@ pub async fn reconcile_receipt(
                                 })?;
                                 Ok(ReceiptStatus::Reorged)
                             } else {
-                                // The unchanged ledger does not satisfy the demotion rule.
                                 tracing::info!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),
                                     prior_ledger = prior,
@@ -1655,8 +1438,8 @@ pub async fn reconcile_receipt(
                     }
                 }
                 Err(e) => {
-                    // Health failure leaves the classification advisory.
-                    // Preserve stored Success so a later call can check it again.
+                    // The stored `Success` stays, so a later call can check it
+                    // again.
                     tracing::warn!(
                         envelope_hash = %redact_tx_hash(envelope_hash),
                         error = %e,
@@ -1668,7 +1451,6 @@ pub async fn reconcile_receipt(
             }
         }
         other => {
-            // This answer does not justify changing the stored Success status.
             tracing::warn!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
                 status = %client.url.scrub(other),
@@ -1680,17 +1462,10 @@ pub async fn reconcile_receipt(
     }
 }
 
-/// Maps an RPC call that failed against `endpoint` to
-/// [`NetworkError::RpcUnreachable`], with the server text scrubbed.
-///
-/// The stale-Pending recovery read, the send, the non-retryable confirmation
-/// poll, and the reconciliation read all report their transport failures this
-/// way.
 fn transport_failure(endpoint: &RpcEndpoint, e: &stellar_rpc_client::Error) -> WalletError {
-    WalletError::Network(rpc_unreachable(endpoint, "", e))
+    WalletError::Network(rpc_call_error(endpoint, "", e))
 }
 
-/// Decodes a 64-character ASCII hex string to a 32-byte array.
 fn hex_to_hash32(hex: &str) -> Result<[u8; 32], WalletError> {
     stellar_agent_core::hex::decode_hex32(hex).map_err(|e| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -1698,10 +1473,6 @@ fn hex_to_hash32(hex: &str) -> Result<[u8; 32], WalletError> {
         })
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 thread_local! {
@@ -1723,6 +1494,8 @@ mod tests {
         ECHOED_URL, ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_error,
         xdr_error,
     };
+    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    use stellar_agent_core::error::InternalError;
     use stellar_agent_core::profile::receipt::ReceiptStore;
     use stellar_xdr::Limits;
 
@@ -2140,6 +1913,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
+            None,
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2195,6 +1969,8 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer};
 
+        use crate::submit::destination_tests::{ISSUER, envelope_for_destinations, issued_payment};
+
         const FAKE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let (xdr, envelope_hash, _dir, store) = stale_pending_fixture(FAKE_HASH);
 
@@ -2215,7 +1991,8 @@ mod tests {
             .and(path("/"))
             .respond_with(EchoIdResponder::new(json!({
                 "status": "FAILED",
-                "txHash": FAKE_HASH,
+                // The lookup must use the receipt even when the answer names another hash.
+                "txHash": envelope_hash,
                 "ledger": null,
                 "createdAt": "1700000000",
                 "envelopeXdr": null,
@@ -2227,12 +2004,14 @@ mod tests {
         let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
 
         let receipt = store.get(&envelope_hash).unwrap().unwrap();
+        let envelope = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
         let result = handle_stale_pending(
             &client,
             &store,
             receipt,
             &envelope_hash,
             &xdr,
+            Some(&envelope),
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2247,6 +2026,17 @@ mod tests {
             "ledger.insufficient_balance",
             "TxFailed([Payment(Underfunded)]) must map to insufficient_balance; got: {err:?}"
         );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "insufficient balance of USDC:{}. {}",
+                stellar_strkey::ed25519::PublicKey(ISSUER),
+                stellar_agent_core::error::signed_retry(None)
+            )
+        );
+        let request = err.signed_request().unwrap();
+        assert_eq!(request.tx_hash.as_deref(), Some(FAKE_HASH));
+        assert_eq!(request.envelope_hash.as_ref(), Some(&envelope_hash));
         let finalised = store.get(&envelope_hash).unwrap().unwrap();
         assert!(
             matches!(
@@ -2296,6 +2086,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
+            None,
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2321,9 +2112,95 @@ mod tests {
         );
     }
 
+    /// A receipt that another process withdraws or an operator clears while
+    /// the pre-send reads run refuses the send: no `sendTransaction` reaches
+    /// the endpoint, and the receipt stays as the other party left it.
+    #[tokio::test]
+    async fn receipt_changed_during_the_pre_send_reads_prevents_send() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, TESTNET_PASSPHRASE};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, Request, Respond as _};
+
+        type Change = fn(&ReceiptStore, &str);
+        let changes: [(&str, Change, Option<ReceiptStatus>); 2] = [
+            (
+                "'absent'",
+                |store, hash| store.abandon_pre_submit(hash).unwrap(),
+                None,
+            ),
+            (
+                "'cleared_by_operator'",
+                |store, hash| {
+                    store.clear_by_operator(hash).unwrap();
+                },
+                Some(ReceiptStatus::ClearedByOperator),
+            ),
+        ];
+        let signed = SignedTestEnvelope::builder([0x46; 32]).build();
+        let xdr = signed.envelope_xdr();
+        let (_, envelope_hash) = decode_and_hash_envelope(xdr).unwrap();
+        for (refused_from, change, expected) in changes {
+            let (_dir, store) = open_temp_store();
+            store
+                .try_begin(&envelope_hash, signed.tx_hash_hex(), "", 0, 0, 100)
+                .unwrap();
+            let server = crate::signing::test_support::mock_testnet_server(&signed).await;
+            // The signer read is the last read before the mark, so its answer
+            // is where the other party changes the receipt.
+            let signer_read = EchoIdResponder::new(signed.ledger_entries_result());
+            let (changed_store, changed_hash) = (store.clone(), envelope_hash.clone());
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    serde_json::json!({"method": "getLedgerEntries"}),
+                ))
+                .respond_with(move |request: &Request| {
+                    change(&changed_store, &changed_hash);
+                    signer_read.respond(request)
+                })
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
+            let result = submit_with_retention_poll(
+                &client,
+                &store,
+                xdr,
+                Duration::from_secs(1),
+                TESTNET_PASSPHRASE,
+                &envelope_hash,
+                100,
+                0,
+                &PaymentDestinations::None,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                        if detail.contains("send refused") && detail.contains(refused_from)
+                ),
+                "expected a refused send from {refused_from}, got {result:?}"
+            );
+            let requests = stellar_agent_test_support::rpc_requests(&server).await;
+            assert_eq!(
+                stellar_agent_test_support::sent_envelopes(&requests).count(),
+                0,
+                "{refused_from}"
+            );
+            let stored = store.get(&envelope_hash).unwrap();
+            assert_eq!(stored.map(|receipt| receipt.status), expected);
+        }
+    }
+
     /// `handle_stale_pending` NOT_FOUND arm while `max_time` has not elapsed:
-    /// resubmits through `submit_with_retention_poll`, returns the confirmed
-    /// ledger, and finalizes the receipt as `Success`.
+    /// resubmits the caller's envelope unchanged through
+    /// `submit_with_retention_poll`, returns the confirmed ledger, and
+    /// finalizes the receipt as `Success`. The envelope carries an `Address`
+    /// entry, the form a new plan refuses.
     #[tokio::test]
     async fn handle_stale_pending_not_found_resubmits_via_retention_poll() {
         use serde_json::json;
@@ -2334,7 +2211,9 @@ mod tests {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer};
 
-        let signed = SignedTestEnvelope::for_source([0x45; 32]);
+        let signed = SignedTestEnvelope::builder([0x45; 32])
+            .invoke_host_function(crate::signed_intent::test_helpers::address_form_invocation())
+            .build();
         let xdr = signed.envelope_xdr();
         let (_, envelope_hash) = decode_and_hash_envelope(xdr).unwrap();
         let (_dir, store) = open_temp_store();
@@ -2394,6 +2273,7 @@ mod tests {
             receipt,
             &envelope_hash,
             xdr,
+            None,
             Duration::from_secs(5),
             TESTNET_PASSPHRASE,
             0,
@@ -2406,6 +2286,12 @@ mod tests {
         assert_eq!(
             store.get(&envelope_hash).unwrap().unwrap().status,
             ReceiptStatus::Success
+        );
+        let requests = stellar_agent_test_support::rpc_requests(&server).await;
+        assert_eq!(
+            stellar_agent_test_support::sent_envelopes(&requests).collect::<Vec<_>>(),
+            [xdr],
+            "the resubmission sends the caller's envelope once, unchanged"
         );
     }
 
@@ -2511,13 +2397,13 @@ mod tests {
 
     /// A pending receipt recorded against ledger 100, in a store of its own.
     ///
-    /// `store` is declared before `_dir` so the store drops before its
+    /// `store` is declared before `dir` so the store drops before its
     /// directory is removed.
     struct PendingReceipt {
         store: ReceiptStore,
         envelope_hash: String,
         endpoint: RpcEndpoint,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl PendingReceipt {
@@ -2532,7 +2418,7 @@ mod tests {
                 store,
                 envelope_hash,
                 endpoint: RpcEndpoint::plain(ENDPOINT),
-                _dir: dir,
+                dir,
             }
         }
 
@@ -2541,6 +2427,7 @@ mod tests {
         fn poll(&self, deadline: tokio::time::Instant) -> RetentionPoll<'_> {
             RetentionPoll {
                 destinations: &PaymentDestinations::None,
+                envelope: None,
                 store: &self.store,
                 url: &self.endpoint,
                 envelope_hash: &self.envelope_hash,
@@ -2556,10 +2443,62 @@ mod tests {
         fn status(&self) -> ReceiptStatus {
             self.store.get(&self.envelope_hash).unwrap().unwrap().status
         }
+
+        /// The receipt a new store reads from disk.
+        fn reopened(&self) -> SubmissionReceipt {
+            ReceiptStore::open_at(self.dir.path(), "test")
+                .unwrap()
+                .get(&self.envelope_hash)
+                .unwrap()
+                .unwrap()
+        }
+
+        /// Fails the store's next write: a directory takes the place of the
+        /// receipt file just before the rename onto it.
+        /// [`Self::restore_file`] puts the file back.
+        fn fail_next_write(&self) {
+            let path = self.store.file_path().unwrap();
+            let aside = path.with_extension("aside");
+            persist_test_seam::on_step(&path.clone(), Step::TemporarySynced, move || {
+                std::fs::rename(&path, aside).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            });
+        }
+
+        /// Undoes [`Self::fail_next_write`] after the write has failed.
+        fn restore_file(&self) {
+            let path = self.store.file_path().unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("aside"), &path).unwrap();
+        }
+
+        /// Submits with a send that is confirmed at once. `before_poll` runs
+        /// after the marker write and before the confirmation is read.
+        async fn submit_confirmed(
+            &self,
+            before_poll: impl FnOnce(),
+        ) -> Result<SubmissionResult, WalletError> {
+            retention_submission(
+                &self.store,
+                &self.envelope_hash,
+                Duration::from_secs(1),
+                |_| async { Ok(()) },
+                |(), send_deadline| async move {
+                    before_poll();
+                    poll_with_retention(
+                        || async { Ok(answer("SUCCESS")) },
+                        || async { Ok(within_window_health()) },
+                        self.poll(send_deadline),
+                    )
+                    .await
+                },
+            )
+            .await
+        }
     }
 
     /// Asserts the within-window deadline outcome: the one-second timeout
-    /// reason, and the receipt finalised `Ambiguous`.
+    /// reason, and the receipt finalized `Ambiguous`.
     fn assert_within_window_timeout(
         result: Result<SubmissionResult, WalletError>,
         receipt: &PendingReceipt,
@@ -2577,7 +2516,7 @@ mod tests {
     }
 
     /// A retention-poll answer that becomes ready only at the deadline is not
-    /// accepted: the receipt is finalised `Ambiguous`, never `Success` or
+    /// accepted: the receipt is finalized `Ambiguous`, never `Success` or
     /// `Failed`, and the caller gets the within-window timeout.
     ///
     /// Deterministic through the poll seam and a paused clock: the scripted
@@ -2871,5 +2810,73 @@ mod tests {
             store.get(ENVELOPE_HASH).unwrap().unwrap().status,
             ReceiptStatus::Pending
         );
+    }
+
+    /// A submitted marker that cannot be stored refuses the send.
+    #[tokio::test]
+    async fn failed_submitted_marker_prevents_send() {
+        let receipt = PendingReceipt::new();
+        let sent = std::cell::Cell::new(false);
+        receipt.fail_next_write();
+
+        let result = receipt.submit_confirmed(|| sent.set(true)).await;
+
+        receipt.restore_file();
+        assert!(
+            matches!(
+                &result,
+                Err(WalletError::Internal(InternalError::UnexpectedState { detail }))
+                    if detail.contains("mark_submitted failed")
+            ),
+            "expected a storage error, got {result:?}"
+        );
+        assert!(!sent.get(), "nothing is sent without a durable marker");
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Pending);
+        assert!(!stored.submitted);
+    }
+
+    /// A confirmed success whose receipt cannot be finalized is an error, and
+    /// the stored marker keeps the receipt recoverable.
+    #[tokio::test]
+    async fn failed_success_finalization_returns_storage_error() {
+        let receipt = PendingReceipt::new();
+
+        let result = receipt.submit_confirmed(|| receipt.fail_next_write()).await;
+
+        receipt.restore_file();
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.signed_request(),
+            Some(&stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                tx_hash: None,
+                envelope_hash: Some(receipt.envelope_hash.clone()),
+            })
+        );
+        assert!(
+            matches!(
+                error.inner(),
+                WalletError::Internal(InternalError::UnexpectedState { detail })
+                    if detail.contains("receipt finalize failed")
+            ),
+            "expected a storage error, got {error:?}"
+        );
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Pending);
+        assert!(stored.submitted);
+    }
+
+    /// A confirmed success is stored with its ledger before it is returned.
+    #[tokio::test]
+    async fn successful_submission_persists_its_result() {
+        let receipt = PendingReceipt::new();
+
+        let result = receipt.submit_confirmed(|| ()).await.unwrap();
+
+        let stored = receipt.reopened();
+        assert_eq!(stored.status, ReceiptStatus::Success);
+        assert_eq!(stored.ledger, Some(result.ledger));
+        assert!(stored.submitted);
     }
 }

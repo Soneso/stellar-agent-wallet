@@ -1,8 +1,8 @@
 //! Deployed-contract registry (`<canonical_data_root>/networks.toml`).
 //!
 //! Maps Stellar network passphrases to the wallet's per-network deployed
-//! contracts — the WebAuthn verifier, the Ed25519 verifier, and the
-//! spending-limit policy — together with their vendored WASM SHA-256
+//! contracts (the WebAuthn verifier, the Ed25519 verifier, and the
+//! spending-limit policy) together with their vendored WASM SHA-256
 //! fingerprints.  Backed by a TOML file at the OS-conventional data root (see
 //! [`stellar_agent_core::profile::schema::canonical_data_root`]),
 //! overridable via `STELLAR_AGENT_NETWORKS_TOML` for tests and non-standard
@@ -15,8 +15,8 @@
 //! TOML fields are all optional with `#[serde(default, skip_serializing_if =
 //! "Option::is_none")]`, so:
 //!
-//! - TOML written before the schema was widened (WebAuthn-only, carrying the
-//!   three `webauthn_verifier_*` fields) parses unchanged.
+//! - A WebAuthn-only TOML entry carrying only the three `webauthn_verifier_*`
+//!   fields parses unchanged.
 //! - A network entry with only an Ed25519 verifier, only a spending-limit
 //!   policy, or any subset is representable; absent slots are omitted from the
 //!   serialised output rather than written as explicit nulls.
@@ -24,11 +24,11 @@
 //!
 //! # Key types
 //!
-//! - [`VerifierRegistry`] — the registry itself; load with [`VerifierRegistry::open`],
+//! - [`VerifierRegistry`]: the registry itself; load with [`VerifierRegistry::open`],
 //!   mutate with the `record_*` methods, persist with [`VerifierRegistry::persist`].
 //! - [`WebAuthnVerifierEntry`] / [`Ed25519VerifierEntry`] /
-//!   [`SpendingLimitPolicyEntry`] — the three per-network contract records.
-//! - [`RecordOutcome`] — result of a `record_*` call.
+//!   [`SpendingLimitPolicyEntry`]: the three per-network contract records.
+//! - [`RecordOutcome`]: result of a `record_*` call.
 //!
 //! # Invariants enforced
 //!
@@ -59,7 +59,7 @@
 //! Network passphrase is the TOML table key and is the canonical source of truth for
 //! network identity.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -242,7 +242,7 @@ pub struct WeightedThresholdPolicyEntry {
 /// Each contract slot is independently optional: a network may have only a
 /// WebAuthn verifier, only an Ed25519 verifier, only a spending-limit policy,
 /// any combination, or none.  This is the load-bearing part of the additive
-/// schema — a network entry is representable with any subset present.
+/// schema: a network entry is representable with any subset present.
 #[derive(Debug, Clone, Default)]
 struct NetworkRecord {
     /// Deployed WebAuthn verifier, if any.
@@ -284,8 +284,8 @@ struct RegistryFile {
 /// contract fields at the same TOML level).  Every field is optional with
 /// `#[serde(default, skip_serializing_if = "Option::is_none")]`, so:
 ///
-/// - TOML written before the schema widening (WebAuthn-only, with the three
-///   `webauthn_verifier_*` fields present) parses unchanged.
+/// - A WebAuthn-only TOML entry with only the three `webauthn_verifier_*`
+///   fields present parses unchanged.
 /// - A network entry with only an Ed25519 verifier, only a spending-limit
 ///   policy, or any subset is representable, and absent contract slots are
 ///   omitted from the serialised output rather than written as explicit nulls.
@@ -470,7 +470,7 @@ impl From<NetworkEntry> for NetworkRecord {
 ///
 /// # Thread safety
 ///
-/// `VerifierRegistry` is not `Sync` — it is intended for use from a single operator
+/// `VerifierRegistry` is not `Sync`; it is intended for use from a single operator
 /// CLI invocation.  Concurrent mutation across threads or processes is not supported;
 /// the TOML file is NOT protected by an advisory lock.
 ///
@@ -501,16 +501,16 @@ impl VerifierRegistry {
     ///
     /// # Default path resolution
     ///
-    /// `<canonical_data_root>/networks.toml` — see
+    /// `<canonical_data_root>/networks.toml` (see
     /// [`stellar_agent_core::profile::schema::canonical_data_root`] for the
-    /// per-platform root. The env-var `STELLAR_AGENT_NETWORKS_TOML` overrides
+    /// per-platform root). The env-var `STELLAR_AGENT_NETWORKS_TOML` overrides
     /// the platform default when set to a non-empty value.
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — the file exists but cannot be read.
-    /// - [`SaError::NetworksTomlParse`] — the file exists but contains invalid TOML.
-    /// - [`SaError::NetworksTomlIo`] — the default data directory cannot be
+    /// - [`SaError::NetworksTomlIo`]: the file exists but cannot be read.
+    /// - [`SaError::NetworksTomlParse`]: the file exists but contains invalid TOML.
+    /// - [`SaError::NetworksTomlIo`]: the default data directory cannot be
     ///   determined (home-dir resolution failure).
     ///
     /// # Panics
@@ -539,8 +539,8 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — the file exists but cannot be read.
-    /// - [`SaError::NetworksTomlParse`] — the file exists but contains invalid TOML.
+    /// - [`SaError::NetworksTomlIo`]: the file exists but cannot be read.
+    /// - [`SaError::NetworksTomlParse`]: the file exists but contains invalid TOML.
     ///
     /// # Panics
     ///
@@ -712,7 +712,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::WebAuthnVerifierSha256Drift`] — existing entry for this network uses a
+    /// - [`SaError::WebAuthnVerifierSha256Drift`]: existing entry for this network uses a
     ///   different `wasm_sha256`.
     ///
     /// # Panics
@@ -774,7 +774,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::Ed25519VerifierSha256Drift`] — existing Ed25519-verifier
+    /// - [`SaError::Ed25519VerifierSha256Drift`]: existing Ed25519-verifier
     ///   entry for this network uses a different `wasm_sha256`.
     ///
     /// # Panics
@@ -834,7 +834,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::SpendingLimitPolicySha256Drift`] — existing
+    /// - [`SaError::SpendingLimitPolicySha256Drift`] when an existing
     ///   spending-limit-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -895,7 +895,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::SimpleThresholdPolicySha256Drift`] — existing
+    /// - [`SaError::SimpleThresholdPolicySha256Drift`] when an existing
     ///   simple-threshold-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -941,7 +941,7 @@ impl VerifierRegistry {
     ///
     /// # Errors
     ///
-    /// - [`SaError::WeightedThresholdPolicySha256Drift`] — existing
+    /// - [`SaError::WeightedThresholdPolicySha256Drift`] when an existing
     ///   weighted-threshold-policy entry for this network uses a different
     ///   `wasm_sha256`.
     ///
@@ -976,17 +976,20 @@ impl VerifierRegistry {
         Ok(RecordOutcome::Recorded)
     }
 
-    /// Persists the registry to disk.
+    /// Persists the registry to disk atomically.
     ///
-    /// Uses an atomic write: the TOML is written to a sibling temp file in the same
-    /// parent directory, then renamed into place.  The temp file (and final file) are
-    /// created with mode `0600` on POSIX.  The parent directory is created (recursively)
-    /// with mode `0700` on POSIX if it does not already exist.
+    /// Reads `networks.toml` at save time and replaces only `[networks]`, omitting
+    /// empty records. Other tables retain their content, comments and order.
+    /// A comment directly above a replaced table is removed with it.
+    /// A missing file starts with only this registry. On POSIX, the parent
+    /// directory is created with mode `0700` if absent. The file is written
+    /// with mode `0600` and atomically renamed into place.
     ///
     /// # Errors
     ///
-    /// - [`SaError::NetworksTomlIo`] — any I/O failure during directory creation,
-    ///   temp-file write, `fsync`, or rename.
+    /// Returns [`SaError::NetworksTomlIo`] if directory creation, reading,
+    /// serialization, writing, syncing or renaming fails. Invalid UTF-8 or
+    /// TOML returns [`SaError::NetworksTomlParse`] and leaves the file unchanged.
     ///
     /// # Panics
     ///
@@ -1008,42 +1011,13 @@ impl VerifierRegistry {
     /// assert!(path.exists());
     /// ```
     pub fn persist(&self) -> Result<(), SaError> {
-        let path = &self.path;
-
-        // Ensure parent directory exists with restricted permissions.
-        let parent = path.parent().ok_or_else(|| SaError::NetworksTomlIo {
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "registry path has no parent directory",
-            ),
-        })?;
-
-        create_dir_0700(parent).map_err(|e| SaError::NetworksTomlIo { source: e })?;
-
-        // Build the TOML file contents.  Fully-empty records (no contract slot
-        // populated) are omitted so a transiently-created-then-emptied entry
-        // does not persist an all-null network table.
-        let file = RegistryFile {
-            networks: self
-                .entries
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| (k.clone(), NetworkEntry::from(v)))
-                .collect(),
-        };
-
-        let toml_str = toml::to_string_pretty(&file).map_err(|e| {
-            // toml::ser::Error does not implement std::io::Error; wrap as io::Error.
-            SaError::NetworksTomlIo {
-                source: std::io::Error::other(e.to_string()),
-            }
-        })?;
-
-        // Atomic write: write to temp file, fsync, rename.
-        atomic_write_0600(path, toml_str.as_bytes())
-            .map_err(|e| SaError::NetworksTomlIo { source: e })?;
-
-        Ok(())
+        let networks_map: BTreeMap<String, NetworkEntry> = self
+            .entries
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.clone(), NetworkEntry::from(v)))
+            .collect();
+        save_merged_toml_section(&self.path, "networks", &networks_map)
     }
 }
 
@@ -1051,8 +1025,7 @@ impl VerifierRegistry {
 
 /// Returns the current wall-clock time as Unix milliseconds.
 ///
-/// Falls back to `0` if `SystemTime::now()` predates the Unix epoch (impossible in
-/// practice; guarded for forward-compat with no-std / mocked time environments).
+/// Falls back to `0` if the system clock predates the Unix epoch.
 fn unix_now_ms() -> u64 {
     unix_duration_to_ms(SystemTime::now().duration_since(UNIX_EPOCH))
 }
@@ -1076,7 +1049,7 @@ fn unix_duration_to_ms(duration: Result<Duration, std::time::SystemTimeError>) -
 ///
 /// A build with `test` or the `test-helpers` feature reads it through
 /// `sandboxed::read_override`, which accepts only a path inside a marked
-/// sandbox. Every other build reads it through [`read_override`].
+/// sandbox. Every other build reads it through `read_override`.
 pub(crate) fn networks_toml_override() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-helpers"))]
     use sandboxed::read_override;
@@ -1085,6 +1058,10 @@ pub(crate) fn networks_toml_override() -> Option<PathBuf> {
 
 /// Returns the non-empty value of [`STELLAR_AGENT_NETWORKS_TOML_ENV`] as a
 /// path, or `None` when the variable is unset, empty, or not valid Unicode.
+///
+/// Compiled in every build so the unit tests can reach it; a non-test build
+/// with the `test-helpers` feature reads through `sandboxed::read_override`
+/// instead and leaves this function unused.
 #[cfg_attr(feature = "test-helpers", allow(dead_code))]
 fn read_override() -> Option<PathBuf> {
     std::env::var(STELLAR_AGENT_NETWORKS_TOML_ENV)
@@ -1118,33 +1095,28 @@ mod sandboxed {
 ///
 /// 1. `STELLAR_AGENT_NETWORKS_TOML`, if set to a non-empty value, is used
 ///    verbatim in production; isolated builds honor it only inside a marked sandbox.
-/// 2. Otherwise, `<canonical_data_root>/networks.toml` — see
+/// 2. Otherwise, `<canonical_data_root>/networks.toml` (see
 ///    [`stellar_agent_core::profile::schema::canonical_data_root`] for the
-///    per-platform root.
+///    per-platform root).
 ///
 /// # Errors
 ///
 /// Returns [`SaError::NetworksTomlIo`] if the env-var override is unset (or
 /// empty) and the canonical data root cannot be determined.
 pub fn default_networks_toml_path() -> Result<PathBuf, SaError> {
-    let env_override =
-        networks_toml_override().and_then(|path| path.into_os_string().into_string().ok());
-    default_networks_toml_path_with_override(env_override.as_deref())
+    default_networks_toml_path_with_override(networks_toml_override())
 }
 
-/// Inner helper for [`default_networks_toml_path`] that takes the override
-/// as a pure parameter.
+/// Inner helper for [`default_networks_toml_path`] that takes the resolved
+/// override path directly.
 ///
-/// The override branch is unit-testable here without process-global env-var
-/// mutation, which is `unsafe fn` in Rust 2024 and incompatible with the
-/// crate's `#![forbid(unsafe_code)]`. The outer function reads the override
-/// through [`networks_toml_override`], which never returns an empty path,
-/// and forwards it.
+/// Returns `env_override` when present; otherwise resolves
+/// `<canonical_data_root>/networks.toml`.
 fn default_networks_toml_path_with_override(
-    env_override: Option<&str>,
+    env_override: Option<PathBuf>,
 ) -> Result<PathBuf, SaError> {
     if let Some(val) = env_override {
-        return Ok(PathBuf::from(val));
+        return Ok(val);
     }
 
     let root = stellar_agent_core::profile::schema::canonical_data_root().map_err(|_| {
@@ -1165,7 +1137,7 @@ fn default_networks_toml_path_with_override(
 /// # Errors
 ///
 /// Returns `io::Error` on any filesystem failure.
-fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
+pub(crate) fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -1182,8 +1154,9 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
 
 /// Writes `contents` to `path` atomically via a sibling temp file.
 ///
-/// 1. Create a named temp file in the same directory as `path` (avoids cross-device
-///    rename issues; the rename is then intra-filesystem and atomic on POSIX).
+/// 1. Create a named temp file in `parent`, the existing directory of `path`
+///    (avoids cross-device rename issues; the rename is then intra-filesystem
+///    and atomic on POSIX).
 /// 2. Set the temp file to mode `0600` on POSIX before writing.
 /// 3. Write + `sync_data`.
 /// 4. Rename the temp file over `path`.
@@ -1193,16 +1166,12 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<(), std::io::Error> {
 /// # Errors
 ///
 /// Returns `io::Error` on any filesystem failure.
-fn atomic_write_0600(path: &std::path::Path, contents: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_0600(
+    parent: &std::path::Path,
+    path: &std::path::Path,
+    contents: &[u8],
+) -> Result<(), std::io::Error> {
     use std::io::Write as _;
-
-    // The parent directory must exist before creating the temp file.
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "registry path has no parent directory",
-        )
-    })?;
 
     // Create a named temp file in the same directory.
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -1224,10 +1193,66 @@ fn atomic_write_0600(path: &std::path::Path, contents: &[u8]) -> Result<(), std:
     Ok(())
 }
 
+/// Replaces one registry table in the current document using the save
+/// guarantees of [`VerifierRegistry::persist`].
+pub(crate) fn save_merged_toml_section(
+    path: &std::path::Path,
+    key: &str,
+    section: &impl Serialize,
+) -> Result<(), SaError> {
+    let parent = path.parent().ok_or_else(|| SaError::NetworksTomlIo {
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "registry path has no parent directory",
+        ),
+    })?;
+
+    create_dir_0700(parent).map_err(|e| SaError::NetworksTomlIo { source: e })?;
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => return Err(SaError::NetworksTomlIo { source }),
+    };
+    let parse_error = |text: &str, start| SaError::NetworksTomlParse {
+        position: stellar_agent_core::profile::toml_diagnostic::toml_error_position(text, start),
+        path: path.to_path_buf(),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        let start = e.valid_up_to();
+        parse_error(&String::from_utf8_lossy(&bytes[..start]), Some(start))
+    })?;
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| parse_error(text, e.span().map(|span| span.start)))?;
+
+    let serialized = toml::to_string_pretty(section).map_err(|e| SaError::NetworksTomlIo {
+        source: std::io::Error::other(e),
+    })?;
+    let mut table = serialized
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| SaError::NetworksTomlIo {
+            source: std::io::Error::other(e),
+        })?
+        .into_table();
+    // Child tables inherit the parent's position, after even interleaved foreign tables.
+    table.set_position(Some(isize::MAX));
+    table.set_implicit(!table.is_empty());
+    for (_, child) in table.iter_mut() {
+        if let Some(entry) = child.as_table_mut() {
+            entry.set_position(None);
+            entry.decor_mut().clear();
+        }
+    }
+    doc.insert(key, toml_edit::Item::Table(table));
+    atomic_write_0600(parent, path, doc.to_string().as_bytes())
+        .map_err(|source| SaError::NetworksTomlIo { source })
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only")]
     #![allow(clippy::expect_used, reason = "test-only")]
     #![allow(
@@ -1241,8 +1266,36 @@ mod tests {
 
     use super::*;
     use crate::SaError;
+    use crate::ed25519_verifier::ED25519_VERIFIER_WASM_SHA256;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    pub(crate) fn append_foreign_table(path: &std::path::Path) -> String {
+        use std::io::Write as _;
+
+        let foreign = r#"# foreign header
+[foreign]
+# keep this comment
+keep = 1
+"$__toml_private_datetime" = "2000-01-01"
+# end of file
+"#;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(foreign.as_bytes())
+            .unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    pub(crate) fn assert_saved_layout(path: &std::path::Path, before: &str, header: &str) {
+        let saved = std::fs::read_to_string(path).unwrap();
+        let (prefix, trailing) = before.split_at(before.rfind('#').unwrap());
+        assert!(saved.starts_with(prefix));
+        assert!(saved[prefix.len()..].starts_with(&format!("\n{header}\n")));
+        assert!(saved.ends_with(trailing));
+    }
 
     fn testnet() -> &'static str {
         "Test SDF Network ; September 2015"
@@ -1277,7 +1330,7 @@ mod tests {
     }
 
     /// `open_at()` on a non-existent path returns an empty registry; `persist()`
-    /// creates the file and sets the parent directory to mode `0700` on Unix.
+    /// creates the file with mode `0600` on Unix.
     #[test]
     fn open_creates_empty_registry_when_file_absent() {
         let (_guard, path) = temp_registry();
@@ -1295,23 +1348,18 @@ mod tests {
         reg.persist().expect("persist empty registry");
         assert!(path.exists(), "persist must create the file");
 
-        // Check parent dir permissions on Unix.
+        // Check persisted file permissions on Unix; newly-created parent
+        // directory mode `0700` is asserted by
+        // `persist_creates_parent_dir_with_mode_0700`.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let parent_meta = std::fs::metadata(path.parent().unwrap()).unwrap();
-            // The temp dir itself is created by `tempfile::tempdir()` with 0700;
-            // our `create_dir_0700` is called on the parent but the dir already exists.
-            // We assert the FILE permissions are 0600.
             let file_meta = std::fs::metadata(&path).unwrap();
             assert_eq!(
                 file_meta.permissions().mode() & 0o777,
                 0o600,
                 "persisted file must have mode 0600"
             );
-            // parent dir is the tempdir; mode may not be exactly 0700 due to tempfile
-            // crate defaults; we check ours at persist_file_perms_0600 instead.
-            let _ = parent_meta;
         }
     }
 
@@ -1445,15 +1493,15 @@ mod tests {
     }
 
     fn ed25519_sha256() -> String {
-        "ea13b07083a8275e7bade954e4ccc1827495f253c18dc06edcc49104c11fb725".to_owned()
+        ED25519_VERIFIER_WASM_SHA256.to_owned()
     }
 
     fn spending_limit_sha256() -> String {
         "0e8da0ccff5c444520085ac1973d3c8023fdd04f727ee11ae7290a49dffbbaf5".to_owned()
     }
 
-    /// A pre-widening on-disk TOML fixture (WebAuthn-only, using the three
-    /// `webauthn_verifier_*` fields) still parses unchanged, and the WebAuthn
+    /// A WebAuthn-only TOML fixture carrying only the three
+    /// `webauthn_verifier_*` fields parses unchanged, and the WebAuthn
     /// entry is materialised while the Ed25519 / spending-limit slots are absent.
     #[test]
     fn legacy_webauthn_only_toml_parses_unchanged() {
@@ -1671,18 +1719,11 @@ mod tests {
 
     /// `default_networks_toml_path_with_override(Some(path))` returns the
     /// env-supplied path verbatim, bypassing canonical-root resolution.
-    ///
-    /// Tested via the inner `default_networks_toml_path_with_override(env_override)`
-    /// helper rather than `default_networks_toml_path()` directly so the test
-    /// does not need to mutate process-global env state — env-var mutation is
-    /// `unsafe fn` in Rust 2024 and incompatible with the crate's
-    /// `#![forbid(unsafe_code)]`.
     #[test]
     fn default_networks_toml_path_honours_env_override() {
         let (_guard, override_path) = temp_registry();
-        let override_str = override_path.to_str().expect("path must be utf-8");
 
-        let resolved = default_networks_toml_path_with_override(Some(override_str))
+        let resolved = default_networks_toml_path_with_override(Some(override_path.clone()))
             .expect("override path must resolve");
         assert_eq!(
             resolved, override_path,
@@ -1803,7 +1844,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        // Nested subdir does NOT exist yet — `persist()` must create it.
+        // Nested subdir does not exist yet; `persist()` must create it.
         let subdir = dir.path().join("nested-config");
         let path = subdir.join("networks.toml");
         assert!(!subdir.exists(), "pre-condition: subdir must not exist");
@@ -2003,5 +2044,79 @@ mod tests {
             .expect("second record");
         assert_eq!(first, RecordOutcome::Recorded);
         assert_eq!(second, RecordOutcome::AlreadyRecorded);
+    }
+
+    /// `VerifierRegistry::persist` keeps the `[multicall.*]` tables written by
+    /// `MulticallRegistry` when it writes its own `[networks.*]` table to the
+    /// same `networks.toml`.
+    #[test]
+    fn persist_keeps_multicall_tables() {
+        use crate::multicall::{MULTICALL_WASM_SHA256, MulticallRegistry, MulticallRegistryEntry};
+
+        let (_dir, path) = temp_registry();
+        let passphrase = testnet();
+        let address = fake_address();
+
+        let mut reg = MulticallRegistry::load(&path).expect("load");
+        reg.register(MulticallRegistryEntry {
+            network_passphrase: passphrase.to_owned(),
+            address: address.clone(),
+            wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
+        })
+        .expect("register");
+        reg.save().expect("save");
+
+        let mut verifier_reg = VerifierRegistry::open_at(path.clone()).expect("open");
+        verifier_reg
+            .record_ed25519_verifier(passphrase, address.clone(), ed25519_sha256())
+            .expect("record");
+        let before = append_foreign_table(&path);
+        std::fs::write(&path, format!("[networks]\n{before}")).unwrap();
+        verifier_reg.persist().expect("persist");
+
+        assert_saved_layout(&path, &before, &format!(r#"[networks."{passphrase}"]"#));
+        let reg2 = MulticallRegistry::load(&path).expect("re-load");
+        let entry = reg2
+            .lookup(passphrase)
+            .expect("lookup")
+            .expect("router entry must survive verifier persist");
+        assert_eq!(entry.network_passphrase, passphrase);
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.wasm_sha256, MULTICALL_WASM_SHA256);
+
+        let verifier_reg2 = VerifierRegistry::open_at(path).expect("re-open");
+        let entry = verifier_reg2
+            .ed25519_verifier_for(passphrase)
+            .expect("verifier entry must survive persist");
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.wasm_sha256, ed25519_sha256());
+    }
+
+    /// `persist` and `save` each return `NetworksTomlParse` when the file
+    /// exists but is not valid TOML, and leave the file bytes unchanged.
+    #[test]
+    fn registry_writes_refuse_unparsable_file() {
+        use crate::multicall::MulticallRegistry;
+
+        let (_dir, path) = temp_registry();
+        let verifier_reg = VerifierRegistry::open_at(path.clone()).expect("open");
+        let multi_reg = MulticallRegistry::load(&path).expect("load");
+
+        for invalid in [b"[[[invalid toml\n".as_slice(), &[0xff]] {
+            std::fs::write(&path, invalid).unwrap();
+            let check = |writer: &str, result: Result<(), SaError>| {
+                assert!(
+                    matches!(result, Err(SaError::NetworksTomlParse { .. })),
+                    "{writer}: {result:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    invalid,
+                    "{writer} changed bytes"
+                );
+            };
+            check("persist", verifier_reg.persist());
+            check("save", multi_reg.save());
+        }
     }
 }

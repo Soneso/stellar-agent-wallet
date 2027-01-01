@@ -1,4 +1,5 @@
-//! Tests for error paths in `NonceMint::load_key` and `rotate_nonce_key`.
+//! Tests for error paths in `NonceMint::load_key` and `rotate_nonce_key`, and
+//! for what `NonceMint::has_usable_key` makes of them.
 //!
 //! Covered paths:
 //!
@@ -8,6 +9,8 @@
 //!   and the error propagates as `NonceError::KeyringError` with the failure
 //!   classified (a backend `NoStorageAccess` is `KeyringPlatformError`, not
 //!   "not found").
+//! - `load_key` → a held lock of the headless store: the read that rewrites a
+//!   DPAPI entry returns the retry text, not a damaged store.
 //! - `load_key` → base64 decode failure: keyring entry contains invalid base64,
 //!   propagated as `NonceError::SerialiseFailed`.
 //! - `rotate_nonce_key` → `set_password` failure: mock `set_error` sentinel on
@@ -128,6 +131,63 @@ fn load_key_returns_keyring_error_on_get_password_no_storage_access() {
     );
 }
 
+// ─── load_key: held headless store lock ──────────────────────────────────────
+
+/// `load_key` keeps the text of a held headless store lock. A DPAPI entry with
+/// no coordinate binding is the one read that takes the lock, to rewrite it.
+#[test]
+#[serial]
+fn load_key_names_the_retry_for_a_held_headless_store_lock() {
+    use stellar_agent_headless_keyring::{
+        crypto::{ProtectionMode, with_legacy_dpapi_open},
+        store::HeadlessStore,
+    };
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyring.json");
+    let profile = make_profile("load-key-held-lock");
+    let entry_ref = &profile.mcp_nonce_key_alias;
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"version":1,"entries":{{"{}\u0000{}":{{"ciphertext_b64":"bGVnYWN5"}}}}}}"#,
+            entry_ref.service, entry_ref.account
+        ),
+    )
+    .unwrap();
+    let lock = std::fs::File::create(dir.path().join("keyring.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let _store = stellar_agent_test_support::keyring_mock::DefaultStoreGuard::install(
+        std::sync::Arc::new(HeadlessStore::new(path, ProtectionMode::Dpapi)),
+    );
+
+    let mint = NonceMint::from_profile(&profile, "nonce-test").expect("from_profile");
+    let error = with_legacy_dpapi_open(b"legacy".to_vec(), || {
+        mint.mint(
+            &StaticCatalogue(&["stellar_pay"]),
+            b"xdr",
+            now_before_expiry(),
+            far_future_expiry(),
+            "stellar_pay",
+            "stellar:testnet",
+        )
+    })
+    .expect_err("a held lock refuses the read");
+
+    let NonceError::KeyringError(auth) = error else {
+        panic!("expected KeyringError, got: {error:?}");
+    };
+    let error = WalletError::Auth(auth);
+    assert_eq!(error.code(), "auth.keyring_platform_error");
+    assert_eq!(
+        error.message(),
+        "keyring operation failed: read headless-dpapi: another process holds the headless \
+         keyring store; try again when it has finished"
+    );
+}
+
 // ─── load_key: invalid base64 in keyring ─────────────────────────────────────
 
 /// `load_key` returns `NonceError::SerialiseFailed` when the keyring entry
@@ -173,6 +233,44 @@ fn load_key_returns_serialise_failed_on_invalid_base64() {
         matches!(err, NonceError::SerialiseFailed { .. }),
         "expected SerialiseFailed, got: {err:?}"
     );
+}
+
+// ─── has_usable_key ──────────────────────────────────────────────────────────
+
+/// Only an absent entry answers `false`: a caller that creates a missing key
+/// must never take a damaged key or a refused read for one.
+#[test]
+#[serial]
+fn has_usable_key_answers_false_only_for_an_absent_entry() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    init_mock();
+
+    let profile = make_profile("has-usable-key");
+    let mint = NonceMint::from_profile(&profile, "nonce-test").expect("from_profile");
+    assert!(!mint.has_usable_key().unwrap());
+
+    seed_key(&profile, &[7; 32]);
+    assert!(mint.has_usable_key().unwrap());
+
+    let entry_ref = &profile.mcp_nonce_key_alias;
+    let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).unwrap();
+    entry.set_password("c2hvcnQ").unwrap();
+    assert!(matches!(
+        mint.has_usable_key(),
+        Err(NonceError::KeyTooShort { actual: 5 })
+    ));
+
+    entry
+        .as_any()
+        .downcast_ref::<mock::Cred>()
+        .unwrap()
+        .set_error(keyring_core::Error::NoDefaultStore);
+    assert!(matches!(
+        mint.has_usable_key(),
+        Err(NonceError::KeyringError(AuthError::KeyringNotFound { .. }))
+    ));
 }
 
 // ─── rotate_nonce_key: set_password failure ───────────────────────────────────

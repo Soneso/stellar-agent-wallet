@@ -1,108 +1,43 @@
-//! In-memory mock keyring store for unit tests.
+//! In-memory keyring for tests, in place of the keyring of the platform.
 //!
-//! # What this module does
+//! Without an installed store, a normally built wallet opens the real keyring of
+//! the account, which can prompt for a password. [`install`] makes the mock store
+//! of `keyring_core` the default of the process.
 //!
-//! Installs `keyring_core`'s built-in in-memory `mock::Store` as the
-//! process-global default credential store.  Once installed, every
-//! `keyring_core::Entry::new` call in the same process resolves to the
-//! in-memory store instead of the platform keyring (macOS Keychain, Linux
-//! Secret Service, Windows Credential Manager).  This eliminates OS-level
-//! password-dialog prompts and makes keyring-touching tests repeatable,
-//! deterministic, and non-interactive.
+//! The default store is process-global. A test that installs or uses a store
+//! holds the same `serial_test` key as every test of its binary that touches the
+//! store or `STELLAR_AGENT_HOME`. Call the installer in each test, not once per
+//! process, so that no test reads what another one stored.
 //!
-//! # When to call
+//! A store applies to the entries that are built while it is the default. An
+//! older entry keeps its own store. A test that wraps the store after its setup
+//! therefore lets the code under test build new entries.
 //!
-//! Call [`install`] at the start of each unit test that creates a
-//! `keyring_core::Entry`.  `set_default_store` is process-global: each call
-//! to [`install`] or [`install_with_read_hooks`] replaces the process-global
-//! store and discards every credential already seeded in this process.  A
-//! test that installs or reads the mock keyring store therefore holds the
-//! same `serial_test` key as every other test in its binary that touches the
-//! store or the process environment (`STELLAR_AGENT_HOME`).
-//!
-//! A test that supplies a store of its own, such as a file-backed one, installs
-//! it through [`DefaultStoreGuard`], which restores the previous default store
-//! when it drops.
-//!
-//! # Per-test call vs process-wide setup
-//!
-//! A per-test call (rather than a `#[ctor]` hook or `Once`-guarded global) is
-//! the recommended pattern here for two reasons:
-//!
-//! 1. **Isolation**: each test that holds its binary's serial key gets a
-//!    fresh, empty store.  Credentials written by one test do not bleed into
-//!    another.
-//! 2. **Explicit contract**: the test function body makes the mock dependency
-//!    visible at the call site.  A hidden process-wide hook would silently affect
-//!    tests that never call [`install`], making debugging harder when a test
-//!    unexpectedly finds a credential left by a different test.
-//!
-//! # Why `keyring-core`'s mock store
-//!
-//! `keyring-core`'s `mock` module is always compiled (no feature flag) and is
-//! byte-compatible with the real `keyring_core::Entry` API, so reusing it keeps
-//! tests faithful to production behaviour without a hand-rolled stub.
+//! [`DefaultStoreGuard`] restores the previous store when it drops.
+//! [`record_mutations`], [`inject_delete_error`], and [`after_delete`] return no
+//! guard. Their wrapper stays until the default store is replaced.
 
 use std::sync::Arc;
 
-/// Installs the in-memory mock keyring store as the process-global default.
+/// Makes a new, empty in-memory store the default of the process.
 ///
-/// After this call, every subsequent `keyring_core::Entry::new` in the same
-/// process resolves to the mock store instead of the platform keyring.  The
-/// mock store is not persisted; credentials exist only for the lifetime of the
-/// `Arc<CredentialStore>` held internally by `keyring_core`'s global state.
-///
-/// Each call replaces the process-global store and discards every credential
-/// already seeded in this process, so a test that installs or reads the mock
-/// keyring store holds the same `serial_test` key as every other test in its
-/// binary that touches the store or the process environment
-/// (`STELLAR_AGENT_HOME`).
+/// While it is the default, a new entry does not see the credentials of an earlier
+/// store.
 ///
 /// # Errors
 ///
-/// Returns `Err(keyring_core::Error)` if `keyring_core::mock::Store::new()`
-/// fails.  The current upstream mock implementation is infallible; the
-/// `Result` is propagated for forward compatibility in case future
-/// `keyring-core` versions introduce fallible mock construction.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```rust,no_run
-/// use stellar_agent_test_support::keyring_mock;
-/// use keyring_core::Entry;
-///
-/// keyring_mock::install().expect("mock store init");
-///
-/// let entry = Entry::new("my-service", "my-user").unwrap();
-/// entry.set_password("hunter2").unwrap();
-/// assert_eq!(entry.get_password().unwrap(), "hunter2");
-/// ```
+/// Returns an error if `keyring_core` cannot create its mock store.
 pub fn install() -> Result<(), keyring_core::Error> {
-    // The annotation forces the `Arc<mock::Store>` returned by `mock::Store::new()`
-    // to coerce to `Arc<dyn CredentialStoreApi + Send + Sync>` (the type alias
-    // `keyring_core::CredentialStore` resolves to that trait object), which is the
-    // signature `set_default_store` expects.
     let store: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new()?;
     keyring_core::set_default_store(store);
     Ok(())
 }
 
-/// Makes a supplied store the process-global default for the guard's
-/// lifetime.
+/// Makes a store the default of the process until the guard drops.
 ///
-/// [`DefaultStoreGuard::install`] saves the current default store, or its
-/// absence, and installs the supplied one. Dropping the guard restores the
-/// saved store, or clears the default when none was set, including during an
-/// unwind. Guards nest: each restores the store that was the default when it
-/// was created, so they drop in reverse creation order.
-///
-/// The guard changes process-global state, as [`install`] does. A test that
-/// holds it holds the same `serial_test` key as every other test in its
-/// binary that touches the store.
+/// The drop restores the store that was the default before, or its absence, also
+/// in a panic. Drop nested guards in reverse order of creation; otherwise the
+/// wrong store stays installed.
 #[must_use = "dropping the guard restores the previous default store at once"]
 pub struct DefaultStoreGuard {
     previous: Option<Arc<keyring_core::CredentialStore>>,
@@ -116,8 +51,7 @@ impl DefaultStoreGuard {
         }
     }
 
-    /// Installs `store` as the process-global default and returns the guard
-    /// that restores the previous default.
+    /// Makes `store` the default until the guard drops.
     pub fn install(store: Arc<keyring_core::CredentialStore>) -> Self {
         let previous = keyring_core::unset_default_store();
         keyring_core::set_default_store(store);
@@ -142,12 +76,100 @@ impl Drop for DefaultStoreGuard {
     }
 }
 
-/// Counts construction of one entry while preserving the installed store.
-/// Install after fixture writes and retain the guard across the operation.
+/// Installs a mock that stores passwords as UTF-16LE like Windows Credential Manager.
+///
+/// Wrapping its entries with the other mocks bypasses this password encoding.
+///
+/// # Errors
+///
+/// Fails as [`install`] does.
+pub fn install_utf16() -> keyring_core::Result<DefaultStoreGuard> {
+    let store = Utf16Store(keyring_core::mock::Store::new()?);
+    Ok(DefaultStoreGuard::install(Arc::new(store)))
+}
+
+#[derive(Debug)]
+struct Utf16Store(Arc<keyring_core::mock::Store>);
+
+impl keyring_core::api::CredentialStoreApi for Utf16Store {
+    fn vendor(&self) -> String {
+        self.0.vendor()
+    }
+
+    fn id(&self) -> String {
+        self.0.id()
+    }
+
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&std::collections::HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        let entry = self.0.build(service, user, modifiers)?;
+        Ok(keyring_core::Entry::new_with_credential(Arc::new(
+            Utf16Cred(entry),
+        )))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct Utf16Cred(keyring_core::Entry);
+
+impl keyring_core::api::CredentialApi for Utf16Cred {
+    fn set_password(&self, password: &str) -> keyring_core::Result<()> {
+        let bytes: Vec<_> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        self.0.set_secret(&bytes)
+    }
+
+    fn get_password(&self) -> keyring_core::Result<String> {
+        let bytes = self.0.get_secret()?;
+        let (units, remainder) = bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(keyring_core::Error::BadEncoding(bytes));
+        }
+        char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>()
+            .map_err(|_| keyring_core::Error::BadEncoding(bytes))
+    }
+
+    fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+        self.0.set_secret(secret)
+    }
+
+    fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+        self.0.get_secret()
+    }
+
+    fn delete_credential(&self) -> keyring_core::Result<()> {
+        self.0.delete_credential()
+    }
+
+    fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+        self.0.get_credential().map(|_| None)
+    }
+
+    fn get_specifiers(&self) -> Option<(String, String)> {
+        self.0.get_specifiers()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Counts the attempts to build an entry for `service` and `account`, until the
+/// returned guard drops.
+///
+/// The installed store and its credentials stay in use. Call this after the
+/// setup of the fixture, so that its own entries do not count.
 ///
 /// # Panics
 ///
-/// Panics if the fixture has not installed a store.
+/// Panics if no store is installed.
 #[allow(
     clippy::expect_used,
     reason = "a missing fixture store fails the calling test"
@@ -199,11 +221,12 @@ impl keyring_core::api::CredentialStoreApi for ConstructionStore {
     }
 }
 
-/// A callback the hooked mock store runs before a secret read at one keyring
-/// coordinate.
+/// A callback that runs right before each secret read of one keyring entry.
 ///
-/// Lets a test act at the exact moment code under test reads a key, for
-/// example to observe the audit log when a signing key loads.
+/// It lets a test look at other state, such as the audit log, at the moment the
+/// code under test loads a key. Reads of the test itself run it too. The callback
+/// must not read that entry through the hooked store: the read would run it again,
+/// without end.
 #[derive(Clone)]
 pub struct ReadHook {
     service: String,
@@ -212,7 +235,7 @@ pub struct ReadHook {
 }
 
 impl ReadHook {
-    /// A hook that runs `hook` before every secret read at `service`/`account`.
+    /// Creates a hook for the entry at `service` and `account`.
     #[must_use]
     pub fn new(service: &str, account: &str, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
@@ -232,23 +255,12 @@ impl std::fmt::Debug for ReadHook {
     }
 }
 
-/// Installs a fresh in-memory mock store, as [`install`] does, whose secret
-/// reads at each hook's coordinate run that hook first.
-///
-/// Writes, deletes, and reads at every other coordinate behave exactly as the
-/// plain mock store. A hook runs on every read at its coordinate, including
-/// the reads a test performs itself.
-///
-/// Each call replaces the process-global store and discards every credential
-/// already seeded in this process, so a test that installs or reads the mock
-/// keyring store holds the same `serial_test` key as every other test in its
-/// binary that touches the store or the process environment
-/// (`STELLAR_AGENT_HOME`).
+/// Makes a new, empty in-memory store with read hooks the default of the
+/// process.
 ///
 /// # Errors
 ///
-/// Returns `Err(keyring_core::Error)` if `keyring_core::mock::Store::new()`
-/// fails.
+/// Fails as [`install`] does.
 pub fn install_with_read_hooks(hooks: Vec<ReadHook>) -> Result<(), keyring_core::Error> {
     let store: Arc<keyring_core::CredentialStore> = Arc::new(HookedStore {
         inner: keyring_core::mock::Store::new()?,
@@ -258,9 +270,46 @@ pub fn install_with_read_hooks(hooks: Vec<ReadHook>) -> Result<(), keyring_core:
     Ok(())
 }
 
-/// The mock store with read hooks; see [`install_with_read_hooks`].
+/// Adds read hooks to the installed store until the returned guard drops, and
+/// keeps its credentials.
+///
+/// # Errors
+///
+/// Returns [`keyring_core::Error::NoDefaultStore`] when no store is
+/// installed.
+pub fn hook_reads(hooks: Vec<ReadHook>) -> Result<DefaultStoreGuard, keyring_core::Error> {
+    let inner = keyring_core::get_default_store().ok_or(keyring_core::Error::NoDefaultStore)?;
+    Ok(DefaultStoreGuard::install(Arc::new(HookedStore {
+        inner,
+        hooks,
+    })))
+}
+
+/// Counts the secret reads of the entry at `service` and `account` in `count`.
+///
+/// The returned guard decides which new entries count: those created while it
+/// lives. Reads through such an entry still count after the guard drops. Reads
+/// of the test itself count too.
+///
+/// # Errors
+///
+/// Fails as [`hook_reads`] does.
+pub fn count_reads(
+    service: &str,
+    account: &str,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<DefaultStoreGuard, keyring_core::Error> {
+    hook_reads(vec![ReadHook::new(
+        service,
+        account,
+        Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    )])
+}
+
 struct HookedStore {
-    inner: Arc<keyring_core::mock::Store>,
+    inner: Arc<keyring_core::CredentialStore>,
     hooks: Vec<ReadHook>,
 }
 
@@ -278,7 +327,7 @@ impl keyring_core::api::CredentialStoreApi for HookedStore {
     }
 
     fn id(&self) -> String {
-        keyring_core::api::CredentialStoreApi::id(self.inner.as_ref())
+        self.inner.id()
     }
 
     fn build(
@@ -287,12 +336,7 @@ impl keyring_core::api::CredentialStoreApi for HookedStore {
         user: &str,
         modifiers: Option<&std::collections::HashMap<&str, &str>>,
     ) -> keyring_core::Result<keyring_core::Entry> {
-        let entry = keyring_core::api::CredentialStoreApi::build(
-            self.inner.as_ref(),
-            service,
-            user,
-            modifiers,
-        )?;
+        let entry = self.inner.build(service, user, modifiers)?;
         let hooks = self
             .hooks
             .iter()
@@ -312,7 +356,6 @@ impl keyring_core::api::CredentialStoreApi for HookedStore {
     }
 }
 
-/// A mock credential whose secret reads run hooks first.
 struct HookedCred {
     entry: keyring_core::Entry,
     hooks: Vec<Arc<dyn Fn() + Send + Sync>>,
@@ -353,7 +396,7 @@ impl keyring_core::api::CredentialApi for HookedCred {
     }
 }
 
-/// One keyring write, deletion or attribute update in a [`MutationLog`].
+/// One attempt to change a keyring entry, in a [`MutationLog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyringMutation {
     /// `set`, `delete` or `update_attributes`.
@@ -364,17 +407,17 @@ pub struct KeyringMutation {
     pub account: String,
 }
 
-/// The keyring mutations made through entries built after
-/// [`record_mutations`].
+/// The attempts to change the keyring since [`record_mutations`].
 #[derive(Clone, Debug, Default)]
 pub struct MutationLog(Arc<std::sync::Mutex<Vec<KeyringMutation>>>);
 
 impl MutationLog {
-    /// Every mutation recorded so far, in order.
+    /// Returns every attempt so far, in order. An attempt that failed in the
+    /// store is in the list too.
     ///
     /// # Panics
     ///
-    /// Panics when the log is poisoned by a panic in a recording thread.
+    /// Panics if another thread panicked while it held the log.
     #[must_use]
     pub fn mutations(&self) -> Vec<KeyringMutation> {
         #[allow(
@@ -395,11 +438,12 @@ impl MutationLog {
     }
 }
 
-/// Wraps the installed default store so that every write, deletion and
-/// attribute update through an entry built from now on is recorded.
+/// Wraps the installed store and records each write, deletion, and attribute update
+/// that reaches the wrapper.
 ///
-/// The credentials already in the store stay; reads behave as before. A test
-/// calls this after its fixture setup and asserts on the log it returns.
+/// The installed store stays in use with its credentials. An entry that was built
+/// before this call is not recorded, so a log without entries is evidence only
+/// for code that builds its own.
 ///
 /// # Errors
 ///
@@ -416,7 +460,6 @@ pub fn record_mutations() -> Result<MutationLog, keyring_core::Error> {
     Ok(log)
 }
 
-/// The store [`record_mutations`] installs.
 struct RecordingStore {
     inner: Arc<keyring_core::CredentialStore>,
     log: MutationLog,
@@ -459,7 +502,6 @@ impl keyring_core::api::CredentialStoreApi for RecordingStore {
     }
 }
 
-/// A credential whose mutations land in a [`MutationLog`].
 struct RecordingCred {
     entry: keyring_core::Entry,
     service: String,
@@ -510,35 +552,27 @@ impl keyring_core::api::CredentialApi for RecordingCred {
     }
 }
 
-/// Canonical `Display` text of the `windows-native-keyring-store` platform
-/// error for Win32 `ERROR_NO_SUCH_LOGON_SESSION` (1312), as rendered inside
-/// `keyring_core::Error::NoStorageAccess`.
+/// The text of the error that the Windows keyring store returns in a session
+/// without a logon, Win32 error 1312.
 ///
-/// Tests inject this text to exercise the non-interactive-session
-/// classification on every platform; the production detector matches on the
-/// `Display` text because the platform crate's concrete error type is
-/// private.
+/// The wallet recognizes that failure by this text, because the error type of
+/// `windows-native-keyring-store` is private. Injecting it tests the
+/// classification on every platform.
 pub const WINDOWS_NO_LOGON_SESSION_TEXT: &str = "Windows ERROR_NO_SUCH_LOGON_SESSION";
 
-/// Injects a single-shot error into the mock credential at the given
-/// coordinates, creating the credential if absent.
+/// Makes the next read, write, or deletion of one entry fail with `err`.
 ///
-/// The next keyring operation performed through ANY `keyring_core::Entry`
-/// resolving to `service`/`account` returns `err`; operations after that
-/// behave normally (the mock removes an injected error once it has been
-/// returned). The mock store reuses one credential per coordinate pair, so
-/// an injection placed here reaches entries constructed later by production
-/// code under test.
-///
-/// Under [`install_with_read_hooks`] the injection reaches the mock
-/// credential behind a hooked coordinate too; a read there runs its hooks
-/// and then returns the injected error.
+/// The error is returned once. The injection also reaches an entry that the code
+/// under test builds afterward. At a coordinate with read hooks, the hooks run
+/// before the failing read.
 ///
 /// # Errors
 ///
-/// - Any error from `keyring_core::Entry::new`.
-/// - `keyring_core::Error::NotSupportedByStore` when the process-global
-///   default store is not the keyring-core mock — call [`install`] first.
+/// - The error of `keyring_core::Entry::new`, such as a missing default store.
+/// - [`keyring_core::Error::NotSupportedByStore`] when another store wraps the
+///   credential. That is any entry after [`record_mutations`], and the entry that
+///   a write-error or deletion hook names. Inject before such a wrapper is
+///   installed.
 pub fn inject_error(
     service: &str,
     account: &str,
@@ -561,20 +595,16 @@ pub fn inject_error(
     Ok(())
 }
 
-/// Installs a fresh in-memory mock store whose credential at
-/// `service`/`account` holds `initial` and fails its next WRITE with `err`.
+/// Makes a new in-memory store the default, whose first write to one entry fails
+/// with `err`.
 ///
-/// [`inject_error`] fails the next operation of any kind, so a read that
-/// precedes a write consumes it. This store leaves reads, deletions, and every
-/// other coordinate as [`install`] does and fails only the first write at the
-/// named coordinate, so a test can drive a read-then-write sequence to the
-/// write. `initial`, when given, is stored before the failure is armed.
-/// [`inject_error`] does not reach the named coordinate under this store.
+/// [`inject_error`] would fail a read that comes before the write; here reads and
+/// deletions behave as in the plain mock. `initial` is the value that the entry
+/// holds from the start.
 ///
 /// # Errors
 ///
-/// Returns `Err(keyring_core::Error)` if `keyring_core::mock::Store::new()`
-/// fails or `initial` cannot be stored.
+/// Fails as [`install`] does, or when `initial` cannot be stored.
 pub fn install_with_write_error(
     service: &str,
     account: &str,
@@ -591,15 +621,21 @@ pub fn install_with_write_error(
         target: (service.to_owned(), account.to_owned()),
         error: Arc::new(std::sync::Mutex::new(Some(err))),
         failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        refused: Arc::default(),
     });
     keyring_core::set_default_store(store);
     Ok(())
 }
 
-/// Installs a mock whose writes at one coordinate fail while the returned switch is set.
+/// Makes a new in-memory store the default, whose writes to one entry fail while
+/// the returned switch is `true`.
+///
+/// The switch starts as `false`. A failing write returns
+/// [`keyring_core::Error::NoEntry`].
 ///
 /// # Errors
-/// Returns the error from creating the mock store.
+///
+/// Fails as [`install`] does.
 pub fn install_with_write_failure_switch(
     service: &str,
     account: &str,
@@ -610,17 +646,29 @@ pub fn install_with_write_failure_switch(
         target: (service.to_owned(), account.to_owned()),
         error: Arc::new(std::sync::Mutex::new(None)),
         failing: Arc::clone(&failing),
+        refused: Arc::default(),
     };
     keyring_core::set_default_store(Arc::new(store));
     Ok(failing)
 }
 
-/// The mock store of [`install_with_write_error`].
+/// Takes the last value refused by [`install_with_write_failure_switch`]
+/// so the test can check that the error did not disclose it.
+pub fn take_refused_write() -> Option<Vec<u8>> {
+    let store = keyring_core::get_default_store()?;
+    let mock = store.as_any().downcast_ref::<WriteErrorStore>()?;
+    mock.refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
 struct WriteErrorStore {
     inner: Arc<keyring_core::mock::Store>,
     target: (String, String),
     error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
     failing: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl keyring_core::api::CredentialStoreApi for WriteErrorStore {
@@ -645,6 +693,7 @@ impl keyring_core::api::CredentialStoreApi for WriteErrorStore {
                     inner: entry,
                     error: Arc::clone(&self.error),
                     failing: Arc::clone(&self.failing),
+                    refused: Arc::clone(&self.refused),
                 },
             )));
         }
@@ -656,16 +705,20 @@ impl keyring_core::api::CredentialStoreApi for WriteErrorStore {
     }
 }
 
-/// A mock credential that fails its first write with the store's error.
 struct WriteErrorCred {
     inner: keyring_core::Entry,
     error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
     failing: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl keyring_core::api::CredentialApi for WriteErrorCred {
     fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secret.to_vec());
             return Err(keyring_core::Error::NoEntry);
         }
         let pending = match self.error.lock() {
@@ -700,17 +753,12 @@ impl keyring_core::api::CredentialApi for WriteErrorCred {
     }
 }
 
-/// Injects the Windows no-logon-session failure shape at the given
-/// coordinates: `keyring_core::Error::NoStorageAccess` wrapping
-/// [`WINDOWS_NO_LOGON_SESSION_TEXT`].
-///
-/// This is the error a `windows-native-keyring-store` backend returns for
-/// every Credential Manager operation (read or write) in a non-interactive
-/// Windows session (service, SSH, scheduled task).
+/// Injects, as [`inject_error`] does, the failure of the Windows Credential Manager
+/// in a session without a logon, such as a service or an SSH login.
 ///
 /// # Errors
 ///
-/// See [`inject_error`].
+/// Fails as [`inject_error`] does.
 pub fn inject_no_logon_session(service: &str, account: &str) -> Result<(), keyring_core::Error> {
     inject_error(
         service,
@@ -721,7 +769,7 @@ pub fn inject_no_logon_session(service: &str, account: &str) -> Result<(), keyri
     )
 }
 
-/// Derives the G-strkey for a 32-byte Ed25519 seed.
+/// Returns the `G...` address of an Ed25519 seed.
 #[cfg(feature = "test-helpers")]
 #[must_use]
 pub fn gstrkey_for_seed(seed: [u8; 32]) -> String {
@@ -731,7 +779,7 @@ pub fn gstrkey_for_seed(seed: [u8; 32]) -> String {
         .to_string()
 }
 
-/// Encodes a 32-byte Ed25519 seed as an unredacted S-strkey.
+/// Returns the `S...` strkey of an Ed25519 seed, unmasked.
 #[cfg(feature = "test-helpers")]
 #[must_use]
 pub fn sstrkey_for_seed(seed: [u8; 32]) -> String {
@@ -741,12 +789,14 @@ pub fn sstrkey_for_seed(seed: [u8; 32]) -> String {
         .to_string()
 }
 
-/// Stores an S-strkey password in the active mock keyring store at
-/// `(service, account)`.
+/// Stores a secret seed in the keyring at `service` and `account`.
+///
+/// Install a mock store first. Without one, this panics, unless the process set
+/// up the keyring of the platform; the seed would then go there.
 ///
 /// # Panics
 ///
-/// Panics if constructing the keyring entry or setting its password fails.
+/// Panics if the entry cannot be built or written.
 #[allow(
     clippy::expect_used,
     reason = "test fixture write failure fails the calling test"
@@ -757,6 +807,134 @@ pub fn store_sstrkey(service: &str, account: &str, sstrkey: &str) {
     entry
         .set_password(sstrkey)
         .expect("mock store set_password must succeed");
+}
+
+/// Makes the next deletion of one entry fail with `error`.
+///
+/// The installed store stays in use with its credentials. Call this before
+/// [`record_mutations`]; an outer deletion hook would keep the failed attempt
+/// from the log.
+///
+/// # Errors
+///
+/// Returns [`keyring_core::Error::NotSupportedByStore`] if no store is
+/// installed.
+pub fn inject_delete_error(
+    service: &str,
+    account: &str,
+    error: keyring_core::Error,
+) -> Result<(), keyring_core::Error> {
+    install_delete_hook(service, account, Some(error), None)
+}
+
+/// Runs `hook` after each successful deletion of one entry.
+///
+/// The hook can put the entry back between two steps of the code under test. It
+/// has to use an entry that was built before this call if it deletes, because its
+/// own deletion would run the hook again.
+///
+/// # Errors
+///
+/// Returns [`keyring_core::Error::NotSupportedByStore`] if no store is
+/// installed.
+pub fn after_delete(
+    service: &str,
+    account: &str,
+    hook: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), keyring_core::Error> {
+    install_delete_hook(service, account, None, Some(hook))
+}
+
+fn install_delete_hook(
+    service: &str,
+    account: &str,
+    error: Option<keyring_core::Error>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), keyring_core::Error> {
+    let inner = keyring_core::get_default_store().ok_or_else(|| {
+        keyring_core::Error::NotSupportedByStore("install the mock first".to_owned())
+    })?;
+    keyring_core::set_default_store(Arc::new(DeleteHookStore {
+        inner,
+        service: service.to_owned(),
+        account: account.to_owned(),
+        error: Arc::new(std::sync::Mutex::new(error)),
+        hook,
+    }));
+    Ok(())
+}
+
+struct DeleteHookStore {
+    inner: Arc<keyring_core::CredentialStore>,
+    service: String,
+    account: String,
+    error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl keyring_core::api::CredentialStoreApi for DeleteHookStore {
+    fn vendor(&self) -> String {
+        self.inner.vendor()
+    }
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&std::collections::HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        let entry = self.inner.build(service, user, modifiers)?;
+        if service != self.service || user != self.account {
+            return Ok(entry);
+        }
+        Ok(keyring_core::Entry::new_with_credential(Arc::new(
+            DeleteHookCred {
+                entry,
+                error: self.error.clone(),
+                hook: self.hook.clone(),
+            },
+        )))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+struct DeleteHookCred {
+    entry: keyring_core::Entry,
+    error: Arc<std::sync::Mutex<Option<keyring_core::Error>>>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl keyring_core::api::CredentialApi for DeleteHookCred {
+    fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+        self.entry.set_secret(secret)
+    }
+    fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+        self.entry.get_secret()
+    }
+    fn delete_credential(&self) -> keyring_core::Result<()> {
+        let error = match self.error.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        self.entry.delete_credential()?;
+        if let Some(hook) = &self.hook {
+            hook();
+        }
+        Ok(())
+    }
+    fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::api::Credential>>> {
+        Ok(None)
+    }
+    fn get_specifiers(&self) -> Option<(String, String)> {
+        self.entry.get_specifiers()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]
@@ -790,10 +968,6 @@ mod tests {
         );
     }
 
-    /// An injected error surfaces on the next operation of an Entry
-    /// constructed AFTER the injection (the mock store shares one credential
-    /// per coordinate pair), and is single-shot: the operation after it
-    /// succeeds.
     #[test]
     #[serial]
     fn injected_error_reaches_a_later_entry_and_is_single_shot() {
@@ -813,8 +987,6 @@ mod tests {
             .expect("the injection is single-shot; the retry must succeed");
     }
 
-    /// An injection at a hooked coordinate fails the next read after its
-    /// hook runs, once.
     #[test]
     #[serial]
     fn injected_error_reaches_a_hooked_coordinate() {
@@ -848,20 +1020,15 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
-    /// A fresh mock store as the store type the default holds.
     fn mock_store() -> std::sync::Arc<keyring_core::CredentialStore> {
         keyring_core::mock::Store::new().expect("mock store")
     }
 
-    /// Whether the current default store is `store` itself.
     fn default_is(store: &std::sync::Arc<keyring_core::CredentialStore>) -> bool {
         keyring_core::get_default_store()
             .is_some_and(|current| std::sync::Arc::ptr_eq(&current, store))
     }
 
-    /// The guard restores the store that was the default before it, with the
-    /// credentials that store holds, and the supplied store is the default
-    /// only while the guard lives.
     #[test]
     #[serial]
     fn default_store_guard_restores_the_previous_store() {
@@ -895,9 +1062,6 @@ mod tests {
         keyring_core::unset_default_store();
     }
 
-    /// With no default store set, the guard clears the default again on drop.
-    /// Nested guards restore in reverse order, and an unwind through a guard
-    /// restores as a normal drop does.
     #[test]
     #[serial]
     fn default_store_guard_restores_absence_and_unwinds() {
@@ -933,7 +1097,6 @@ mod tests {
         );
     }
 
-    /// Puts back the default store a test found, also when it panics.
     struct RestoreDefaultStore(Option<std::sync::Arc<keyring_core::CredentialStore>>);
 
     impl RestoreDefaultStore {
@@ -961,7 +1124,6 @@ mod tests {
         }
     }
 
-    /// Without an installed store there is nothing to wrap.
     #[test]
     #[serial]
     fn record_mutations_requires_an_installed_store() {
@@ -973,9 +1135,6 @@ mod tests {
         ));
     }
 
-    /// A write, an attribute update and a deletion through entries built
-    /// after the call each record one mutation with their coordinates, in
-    /// order. Reads pass through and record nothing.
     #[test]
     #[serial]
     fn record_mutations_logs_writes_updates_and_deletions_in_order() {
@@ -1012,8 +1171,6 @@ mod tests {
         assert_eq!(clone.mutations().len(), 4, "clones share one log");
     }
 
-    /// Credentials stored before the call stay readable through entries
-    /// built afterwards, and reading them records nothing.
     #[test]
     #[serial]
     fn record_mutations_keeps_earlier_credentials_readable() {
@@ -1029,8 +1186,6 @@ mod tests {
         assert_eq!(log.mutations(), []);
     }
 
-    /// The recording store and its credentials name themselves and keep
-    /// the inner store's identity and the entry's coordinates.
     #[test]
     #[serial]
     fn record_mutations_store_and_credential_identify_themselves() {

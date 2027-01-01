@@ -1,7 +1,8 @@
-//! The authenticated record of one protected approval on its actual chain.
+//! The authenticated record of each protected approval.
 //!
-//! Consent fixes an execution window. Minting consumes the record in the
-//! authorization's generation commit, and only its operation can reuse it.
+//! A record waits for the owner's consent, and the consent fixes an execution
+//! window. The mint consumes the record in the same commit that stores the
+//! authorization, and afterwards only the linked operation can use it again.
 
 use std::collections::HashSet;
 
@@ -11,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::WalletError;
 use stellar_agent_core::approval::{
-    AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, load_attestation_key,
-    mainnet_attestation_version,
-    presence::MainnetPresenceReceipt,
+    AttestationBinding, AttestationScope, AttestedApprover, AttestedLifetime, PendingApprovalView,
+    load_attestation_key,
+    presence::PresenceReceipt,
+    protected_attestation_version,
     subject::{SubjectKind, length_prefixed},
     verify_attestation,
     witness::{
@@ -42,34 +44,36 @@ use super::operations::{
 use super::store::{
     ChainScope, PersistedWindowStore, RETENTION_MS, WIRE_VERSION_OPERATIONS, WireFile, now_ms,
 };
-use crate::mainnet::{MainnetPrecondition, types::hex32};
+use crate::checked::{CheckedPrecondition, types::hex32};
 
-/// The longest execution window after consent, in milliseconds: the
-/// witness's own bound, so the record and the witness agree on it.
+/// The longest execution window after consent, in milliseconds. The witness enforces
+/// the same bound.
 const APPROVAL_EXECUTION_MAX_MS: u64 =
     stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
 /// The longest approval rule lifetime, in milliseconds.
 const APPROVAL_RULE_TTL_MAX_MS: u64 = 86_400_000;
-/// The closed-record cap; records inside either window remain protected.
+/// The most approvals kept after both windows ended, not counting those whose
+/// operation has an open attempt. The oldest go first.
 const APPROVAL_CLOSED_MAX: usize = 256;
-/// The serialized record allowance, including a receipt at its decoded bounds.
+/// The largest serialized record in bytes, with a receipt at its decoded bounds.
 const APPROVAL_RECORD_MAX: usize = 16_384;
 const PROCESS_UID_MAX: usize = 256;
 const ID_DOMAIN: &[u8] = b"stellar-agent-wallet/approval-record/v1";
 
-/// The stored disposition of an approval. Expiry is derived from its clocks.
+/// The stored disposition of an approval. Expiry is not stored; readers derive it
+/// from the record's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalState {
-    /// Consent or execution can still occur within the applicable window.
+    /// Neither used nor revoked. Its window may have ended.
     Pending,
-    /// The linked operation consumes the approval at its first mint.
+    /// The linked operation used the approval at its first mint.
     Consumed,
-    /// Every later mint refuses.
+    /// Revoked. Every later mint refuses.
     Revoked,
 }
 
-/// The signed pending facts and the operation's intent digest.
+/// The signed facts of a pending approval and its operation's intent digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApprovalFacts {
     /// The inbox nonce.
@@ -82,39 +86,38 @@ pub struct PendingApprovalFacts {
     pub subject: [u8; 32],
     /// The linked operation's intent digest.
     pub intent_digest: [u8; 32],
-    /// The inbox's signed creation time.
+    /// The inbox's signed creation time, in Unix milliseconds.
     pub created_at_ms: u64,
-    /// The inbox's signed waiting expiry.
+    /// The signed end of the waiting window, in Unix milliseconds.
     pub waiting_expires_at_ms: u64,
-    /// The governing rule's lifetime.
+    /// The governing rule's approval lifetime, in milliseconds.
     pub rule_ttl_ms: u64,
 }
 
-/// The retained inputs for reconstructing the consent attestation, under the
-/// version the record's subject kind selects.
-// The other inputs are the record's identity, subject, kind and signed times.
+/// The inputs that let a reader verify the consent attestation again. The record
+/// holds the others: its identity, subject, kind and signed times.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentPayload {
-    /// The authenticated attestation bytes.
+    /// The attestation bytes.
     #[serde(with = "hex32")]
     pub attestation: [u8; 32],
-    /// The receipt containing the approver credential and verified time.
-    pub receipt: MainnetPresenceReceipt,
-    /// The signed inbox process identifier.
+    /// The presence receipt with the approver's credential and the verified time.
+    pub receipt: PresenceReceipt,
+    /// The signed identifier of the inbox process.
     pub process_uid: String,
-    /// The retained queued consent reference for delivery enforcement.
+    /// The queued consent row whose delivery the mint checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_row: Option<OutboxRowRef>,
-    /// The original consent challenge subject, required for intent payloads.
+    /// The subject of the original consent challenge. An intent record requires it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "super::ledger::opt_hex32"
     )]
     pub challenge_subject: Option<[u8; 32]>,
-    /// Why no queued reference is retained. New payloads set this field
-    /// exactly when `outbox_row` is absent; stored payloads may omit both.
+    /// Where the consent row went when none is queued. A new payload sets this field
+    /// exactly when `outbox_row` is absent. A stored payload may omit both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_provenance: Option<RowProvenance>,
 }
@@ -125,12 +128,12 @@ pub struct ConsentPayload {
 pub enum RowProvenance {
     /// The consenting process wrote the row to the audit log directly.
     Written,
-    /// The consent was recovered from an attested inbox entry, and the
-    /// row's queue reference, if any, was not retained.
+    /// The consent was recovered from an attested inbox entry. A queue reference, if
+    /// any, was not retained.
     Recovered,
 }
 
-/// The consent audit row of one consent, as its producer knows it.
+/// Where the producer of a consent put its audit row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentRow {
     /// The row went to the audit log directly.
@@ -142,13 +145,12 @@ pub enum ConsentRow {
 }
 
 impl ConsentPayload {
-    /// The payload of `attestation` and `receipt`, stating where its row went.
-    /// The challenge subject stays empty; `record_consent` fills it for an
-    /// intent record.
+    /// The payload of `attestation` and `receipt`. Its challenge subject is empty; for
+    /// an intent record, the recorder fills it from the witness.
     #[must_use]
     pub fn new(
         attestation: [u8; 32],
-        receipt: MainnetPresenceReceipt,
+        receipt: PresenceReceipt,
         process_uid: String,
         row: ConsentRow,
     ) -> Self {
@@ -171,8 +173,8 @@ impl ConsentPayload {
         self.outbox_row.is_some() != self.row_provenance.is_some()
     }
 
-    /// A stored payload names at most one of a reference and a provenance;
-    /// a payload with neither reads as stored.
+    /// Whether a stored payload names at most one of a reference and a provenance. An
+    /// older payload names neither.
     fn row_readable(&self) -> bool {
         self.outbox_row.is_none() || self.row_provenance.is_none()
     }
@@ -184,17 +186,17 @@ impl std::fmt::Debug for ConsentPayload {
     }
 }
 
-/// The successful sink that produced a consent row.
+/// Where the consent row was accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ConsentProvenance {
-    /// The direct writer anchored the row before returning success.
+    /// The audit log anchored the row before the write returned.
     DirectAnchored,
-    /// The outbox returned a reference whose delivery must be checked.
+    /// The outbox queued the row. Its delivery must still be checked.
     Queued,
 }
 
-/// Delivery metadata authenticated by the enclosing window commitment.
+/// Where the consent row of one approval record went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentDeliveryV1 {
@@ -216,7 +218,8 @@ fn delivery_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Err
 }
 
 impl ConsentDeliveryV1 {
-    /// Records successful strict direct anchoring for an authenticated identity.
+    /// The consent row of record `identity` was written to and anchored in the audit
+    /// log.
     #[must_use]
     pub fn direct_anchored(identity: [u8; 32]) -> Self {
         Self {
@@ -226,7 +229,7 @@ impl ConsentDeliveryV1 {
         }
     }
 
-    /// Records a queued sink for an authenticated identity.
+    /// The consent row of record `identity` was queued.
     #[must_use]
     pub fn queued(identity: [u8; 32]) -> Self {
         Self {
@@ -241,26 +244,27 @@ impl ConsentDeliveryV1 {
     }
 }
 
-/// The immutable consent clock and receipt identity.
+/// The write-once consent of a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consent {
-    /// The receipt's verified time.
+    /// The receipt's verified time, in Unix milliseconds.
     pub consent_at_ms: u64,
-    /// The exclusive execution boundary.
+    /// The end of the execution window, exclusive.
     pub execution_expires_at_ms: u64,
-    /// The receipt digest, retained after payload release.
+    /// The receipt digest, kept after the payload is released.
     #[serde(with = "hex32")]
     receipt_sha256: [u8; 32],
-    /// Reconstruction inputs, released when execution ends or the operation ends.
+    /// The inputs to verify the attestation again. They are released when the execution
+    /// window or the operation ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<ConsentPayload>,
-    /// Authenticated sink provenance, retained after payload release.
+    /// Where the consent row went, kept after the payload is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<ConsentDeliveryV1>,
 }
 
-/// One approval in the authenticated profile and chain scope.
+/// One stored approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireApproval {
@@ -282,14 +286,15 @@ pub struct WireApproval {
     pub intent_digest: [u8; 32],
     /// The only operation this approval authorizes.
     pub operation_id: OperationId,
-    /// Opening chain and protected setting, retained after operation collection; grants no authority.
+    /// The chain and protection setting the operation opened under, kept after the
+    /// operation is removed. It grants no authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<OperationProvenance>,
     /// The stored disposition.
     pub state: ApprovalState,
-    /// The signed inbox creation time.
+    /// The signed creation time.
     pub created_at_ms: u64,
-    /// The exclusive signed waiting boundary.
+    /// The signed end of the waiting window, exclusive.
     pub waiting_expires_at_ms: u64,
     /// The governing rule's lifetime.
     pub rule_ttl_ms: u64,
@@ -301,30 +306,37 @@ pub struct WireApproval {
     /// The revocation time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at_ms: Option<u64>,
-    /// The operation closure, revocation or end of both clocks.
+    /// When the operation ended, the record was revoked, or both windows ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
 }
 
 impl WireApproval {
-    fn expiry(&self) -> u64 {
+    pub(super) fn linked_to(&self, op: &super::operations::WireOperation) -> bool {
+        op.id == self.operation_id && op.approval_record_id == Some(self.id)
+    }
+
+    pub(super) fn expiry(&self) -> u64 {
         self.consent
             .as_ref()
             .map_or(self.waiting_expires_at_ms, |c| c.execution_expires_at_ms)
     }
 
-    fn both_ended(&self, now: u64) -> bool {
-        now >= self.waiting_expires_at_ms && now >= self.expiry()
-    }
-
-    pub(super) fn view(&self, now: u64) -> ApprovalView {
+    pub(super) fn view(
+        &self,
+        now: u64,
+        operations: Option<&super::operations::OperationsSection>,
+    ) -> ApprovalView {
         ApprovalView {
             record: self.clone(),
+            business_id: operations
+                .and_then(|section| section.records.iter().find(|op| self.linked_to(op)))
+                .and_then(|op| op.business_id.clone()),
             expired: now >= self.expiry(),
         }
     }
 
-    /// The immutable pending facts authenticated by this record's store.
+    /// The facts the record was opened with.
     #[must_use]
     pub fn facts(&self) -> PendingApprovalFacts {
         PendingApprovalFacts {
@@ -340,12 +352,14 @@ impl WireApproval {
     }
 }
 
-/// A record and its expiry at the store clock.
+/// A record and whether it had expired at the store clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalView {
-    /// The authenticated record, with any released payload omitted.
+    /// The record. A released payload is absent.
     pub record: WireApproval,
-    /// Whether the applicable exclusive boundary passes.
+    /// The agent's reference from the linked operation in the same authenticated image.
+    pub business_id: Option<super::operations::BusinessId>,
+    /// Whether the waiting window ended or, after consent, the execution window.
     pub expired: bool,
 }
 
@@ -451,7 +465,6 @@ mod approved_kind {
     }
 }
 
-/// The approval section's validation, reset and retention hooks.
 pub(super) struct Approvals;
 
 impl WindowSection for Approvals {
@@ -576,6 +589,8 @@ impl WindowSection for Approvals {
         Ok(())
     }
 
+    /// Refuses while a pending approval is inside its waiting window. The successor
+    /// keeps the other records.
     fn on_reset(wire: Option<&WireFile>, now: u64) -> Result<Self::Survivors, WindowStoreError> {
         let Some(wire) = wire else { return Ok(None) };
         let pending = records(wire)
@@ -588,57 +603,50 @@ impl WindowSection for Approvals {
         Ok(wire.approvals.clone())
     }
 
+    /// Clears the consent payload once the operation or the execution window ended,
+    /// sets the closing time, and removes old approvals. An approval stays while
+    /// its operation has an open attempt, so that the status can name that attempt.
     fn prune(wire: &mut WireFile, now: u64) {
         let Some(section) = &mut wire.approvals else {
             return;
         };
-        for record in &mut section.records {
-            let terminal = wire.operations.as_ref().and_then(|s| {
-                s.records
-                    .iter()
-                    .find(|op| op.id == record.operation_id)
-                    .filter(|op| op.state.is_terminal())
-                    .and_then(|op| op.closed_at_ms)
-                    .or_else(|| {
-                        s.tombstones
-                            .iter()
-                            .find(|op| op.id == record.operation_id)
-                            .map(|op| op.closed_at_ms)
-                    })
-            });
+        let mut closed = Vec::new();
+        section.records.retain_mut(|record| {
+            let operations = wire.operations.as_ref();
+            let operation =
+                operations.and_then(|s| s.records.iter().find(|op| op.id == record.operation_id));
+            let terminal = operation
+                .filter(|op| op.state.is_terminal())
+                .and_then(|op| op.closed_at_ms)
+                .or_else(|| {
+                    operations?
+                        .tombstones
+                        .iter()
+                        .find(|op| op.id == record.operation_id)
+                        .map(|op| op.closed_at_ms)
+                });
             if let Some(consent) = &mut record.consent
                 && (terminal.is_some() || now >= consent.execution_expires_at_ms)
             {
                 consent.payload = None;
             }
+            let windows_end = record.waiting_expires_at_ms.max(record.expiry());
             if record.closed_at_ms.is_none() {
-                record.closed_at_ms = terminal.or_else(|| {
-                    record
-                        .both_ended(now)
-                        .then_some(record.waiting_expires_at_ms.max(record.expiry()))
-                });
+                record.closed_at_ms =
+                    terminal.or_else(|| (now >= windows_end).then_some(windows_end));
             }
-        }
-        section.records.retain(|r| {
-            !r.both_ended(now)
-                || now.saturating_sub(
-                    r.waiting_expires_at_ms
-                        .max(r.expiry())
-                        .max(r.closed_at_ms.unwrap_or(0)),
-                ) < RETENTION_MS
+            if now < windows_end || operation.is_some_and(|op| op.state.has_open_attempt()) {
+                return true;
+            }
+            let end = windows_end
+                .max(record.closed_at_ms.unwrap_or_default())
+                .max(terminal.unwrap_or_default());
+            if now.saturating_sub(end) >= RETENTION_MS {
+                return false;
+            }
+            closed.push((end, record.id));
+            true
         });
-        let mut closed: Vec<_> = section
-            .records
-            .iter()
-            .filter(|r| r.both_ended(now))
-            .map(|r| {
-                (
-                    r.closed_at_ms
-                        .unwrap_or_else(|| r.waiting_expires_at_ms.max(r.expiry())),
-                    r.id,
-                )
-            })
-            .collect();
         closed.sort_unstable();
         let evict: HashSet<_> = closed
             .iter()
@@ -684,6 +692,7 @@ pub mod facade_calls {
     }
 }
 
+/// Refuses a standard profile, for which no approval record exists.
 fn require_protected(profile: &Profile) -> Result<(), WindowStoreError> {
     if profile.protection_requirements().is_protected() {
         Ok(())
@@ -721,6 +730,8 @@ pub(super) fn check_records_profile(
     Ok(())
 }
 
+/// Checks that the profile still has the chain and protection setting the approval
+/// opened under.
 fn check_origin(
     wire: &WireFile,
     record: &WireApproval,
@@ -737,6 +748,8 @@ fn check_origin(
     Ok(())
 }
 
+/// Checks that the record is not closed and that its operation is retained, open and
+/// linked back to it.
 fn check_live(
     wire: &WireFile,
     record: &WireApproval,
@@ -757,7 +770,8 @@ fn check_live(
     Ok(())
 }
 
-/// Checks current origin, terminal state, live linkage and the authenticated interval.
+/// Refuses an approval that is revoked, used, expired or no longer linked to an open
+/// operation, or whose profile changed since it opened.
 fn check_reusable(
     wire: &WireFile,
     record: &WireApproval,
@@ -768,9 +782,7 @@ fn check_reusable(
     check_origin(wire, record, profile).map_err(refusal)?;
     match record.state {
         ApprovalState::Revoked => {
-            return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                detail: "the operation's approval has been revoked".to_owned(),
-            }));
+            return Err(WalletError::Approval(ApprovalFailure::revoked()));
         }
         ApprovalState::Consumed => {
             return Err(WalletError::Approval(ApprovalFailure::Consumed {
@@ -801,7 +813,7 @@ pub struct ApprovalRecorder<'a> {
 }
 
 impl<'a> ApprovalRecorder<'a> {
-    /// Uses the operation recorder's audit ordering and commit boundary.
+    /// A recorder that shares the operation recorder's audit order and commit.
     #[must_use]
     pub fn new(
         store: &'a PersistedWindowStore,
@@ -816,7 +828,8 @@ impl<'a> ApprovalRecorder<'a> {
         }
     }
 
-    /// Approval changes require an existing authenticated operation store.
+    /// Runs `step` under the window lock. An absent window refuses, so no approval step
+    /// creates one.
     fn run<T>(
         &mut self,
         step: impl FnOnce(&mut Session<'_>) -> Result<T, WindowStoreError>,
@@ -846,25 +859,27 @@ impl<'a> ApprovalRecorder<'a> {
         self.recorder.run_held(lock, None, Some(original), step)
     }
 
-    /// Notes one facade call for the test observer.
     fn observed(&self) {
         #[cfg(any(test, feature = "test-helpers"))]
         facade_calls::note(self.store.path());
     }
 
-    /// Opens a pending record, links its operation and records the waiting edge.
+    /// Opens a pending record, links its operation and moves the operation to
+    /// `AwaitingApproval`.
     ///
-    /// The same commit stores `decision` as the operation's prepare decision
-    /// and ends its waiting window at the earlier of the signed waiting expiry
-    /// and the envelope end.
+    /// The same commit stores `decision` as the operation's prepare decision. The
+    /// operation waits until the earlier of the signed waiting expiry and the envelope
+    /// end. Repeating the call with the same facts returns the stored record.
     ///
     /// # Errors
     ///
-    /// Refuses inconsistent facts, conflicting identities, capacity, audit failures and store errors.
-    /// Standard current requirements or a changed setting return `BusinessIdConflict`;
-    /// chain disagreement returns `ChainMismatch`. Malformed retained origin returns
-    /// `MainnetStateUnverifiable { Malformed }`.
-    /// An operation already linked to another approval returns `UnexpectedState`.
+    /// - `BusinessIdConflict` for a standard profile or a changed protection setting,
+    ///   and `ChainMismatch` for another chain.
+    /// - `UnexpectedState` for inconsistent facts, an absent operation, or an operation
+    ///   or nonce that already names another record.
+    /// - `OperationCapacity` when the window file is full.
+    /// - `ProtectedStateUnverifiable` for a malformed stored origin, and the audit and
+    ///   store errors.
     pub fn open_pending(
         &mut self,
         operation_id: OperationId,
@@ -918,10 +933,10 @@ impl<'a> ApprovalRecorder<'a> {
                     && existing.operation_id == operation_id
                     && existing.facts() == *facts
                 {
-                    return Ok(existing.view(session.now));
+                    return Ok(existing.view(session.now, session.wire.operations.as_ref()));
                 }
                 return Err(unexpected(
-                    "the approval nonce or operation already names another record",
+                    "the approval ID or operation already names another record",
                 ));
             }
             if serialized_len(session.original) >= FILE_THRESHOLD {
@@ -950,7 +965,7 @@ impl<'a> ApprovalRecorder<'a> {
                 revoked_at_ms: None,
                 closed_at_ms: None,
             };
-            let view = record.view(session.now);
+            let view = record.view(session.now, session.wire.operations.as_ref());
             session
                 .wire
                 .approvals
@@ -962,15 +977,16 @@ impl<'a> ApprovalRecorder<'a> {
         })
     }
 
-    /// Stores verified consent once, retaining the signed attestation reconstruction inputs.
+    /// Stores a verified consent once, with the inputs to verify its attestation again.
+    /// Repeating the call with the same receipt returns the stored record.
     ///
     /// # Errors
     ///
-    /// Refuses a revoked record, also for a repeat of the receipt it holds,
-    /// a mismatched witness, receipt or attestation, a second consent,
-    /// invalid clocks and store errors.
-    /// Standard current requirements or changed protection return `BusinessIdConflict`.
-    /// A closed record or ended operation returns `UnexpectedState`, including on a repeat.
+    /// Refuses a mismatched witness, receipt or attestation, another consent, and a
+    /// verified time outside the waiting window. A revoked or closed record and an
+    /// ended operation refuse, also on a repeat. A standard profile or a changed
+    /// protection setting returns `BusinessIdConflict`. Store errors return
+    /// unchanged.
     pub fn record_consent(
         &mut self,
         id: [u8; 32],
@@ -980,20 +996,17 @@ impl<'a> ApprovalRecorder<'a> {
         self.record_consent_inner(id, witness, payload, None)
     }
 
-    /// [`Self::record_consent`] with the authenticated sink `delivery` of
-    /// `payload`'s row.
+    /// [`Self::record_consent`] that also stores where the payload's row went.
     ///
-    /// A repeated commit returns the stored record only when its receipt,
-    /// delivery and queued reference equal these. After payload release it
-    /// refuses, as does a revoked record. After successful validation, a
-    /// failed commit stands unless an authenticated reread shows this exact
-    /// record committed.
+    /// A repeat returns the stored record only when its receipt, delivery and queued
+    /// reference are equal, and refuses once the payload is released. When the commit
+    /// fails, the store is read again, because the commit may still have become
+    /// durable. The call succeeds only when that read shows this exact record.
     ///
     /// # Errors
     ///
-    /// The refusals of [`Self::record_consent`], a delivery that does not
-    /// match the record identity or the payload's sink, and stored consent
-    /// with other delivery facts.
+    /// The refusals of [`Self::record_consent`], and a delivery that does not match the
+    /// record, the payload's row or the stored consent.
     pub(crate) fn record_consent_with_delivery(
         &mut self,
         id: [u8; 32],
@@ -1004,24 +1017,23 @@ impl<'a> ApprovalRecorder<'a> {
         self.record_consent_inner(id, witness, payload, Some(delivery))
     }
 
-    /// Reserves consent evidence for the committed pending record of
-    /// `operation`, after its window transaction ends.
+    /// Reserves capacity for the consent evidence of `operation`'s pending record, after
+    /// the commit that opened it.
     ///
-    /// The authenticated record must hold `facts` exactly, link `operation`,
-    /// and be live. Its signed waiting expiry and rule lifetime fix the
-    /// deadline. The read takes no window lock.
+    /// The stored record must hold exactly `facts`, link `operation` and be usable. Its
+    /// signed waiting expiry and rule lifetime fix the deadline of the reservation. The
+    /// read takes no window lock.
     ///
     /// # Errors
     ///
-    /// `internal.unexpected_state` for an absent, unlinked or
-    /// different record, `submission.record_unavailable` for store
-    /// failures, and the evidence refusals of
-    /// [`AuditOutbox::reserve_evidence`], including
-    /// `approval.evidence_capacity`.
-    /// Revoked, consumed and expired records return their approval refusal
-    /// before evidence changes, including when the caller holds an older view.
-    /// Current requirements must match the protected opening origin;
-    /// standard or changed protection returns `operation.business_id_conflict`.
+    /// - `internal.unexpected_state` for an absent, unlinked or different record.
+    /// - The approval refusal of a revoked, used or expired record, before the evidence
+    ///   changes.
+    /// - `operation.business_id_conflict` for a standard profile or a changed protection
+    ///   setting.
+    /// - `submission.record_unavailable` for a store failure.
+    /// - The refusals of [`AuditOutbox::reserve_evidence`], such as
+    ///   `approval.evidence_capacity`.
     pub fn reserve_consent_evidence(
         &mut self,
         operation: OperationId,
@@ -1088,8 +1100,6 @@ impl<'a> ApprovalRecorder<'a> {
                 .as_mut()
                 .and_then(|s| s.records.iter_mut().find(|r| r.id == id))
                 .ok_or_else(|| unexpected("the approval record is absent"))?;
-            // A revoked record refuses every commit, also a repeat of the
-            // receipt it already holds.
             if record.state == ApprovalState::Revoked {
                 return Err(unexpected("the approval record is revoked"));
             }
@@ -1133,7 +1143,7 @@ impl<'a> ApprovalRecorder<'a> {
                     ));
                 }
                 if consent.receipt_sha256 == digest {
-                    return Ok(record.view(session.now));
+                    return Ok(record.view(session.now, session.wire.operations.as_ref()));
                 }
                 return Err(unexpected("the approval already holds another consent"));
             }
@@ -1161,7 +1171,7 @@ impl<'a> ApprovalRecorder<'a> {
                 expected = Some(record.clone());
             }
             session.changed = true;
-            Ok(record.view(session.now))
+            Ok(record.view(session.now, session.wire.operations.as_ref()))
         });
         result.or_else(|error| {
             let Some(expected) = expected else {
@@ -1176,26 +1186,29 @@ impl<'a> ApprovalRecorder<'a> {
         })
     }
 
-    /// Revokes an approval without an operation transition or audit row: a
-    /// pending record at any time, a consumed record before its window ends.
+    /// Revokes a pending record at any time, and a used one before its window ends. It
+    /// changes no operation and writes no audit row.
+    ///
+    /// The profile's current protection setting is not checked, because a revocation only
+    /// removes authority. A revoked record, and a used one whose window ended, return
+    /// unchanged.
     ///
     /// # Errors
     ///
-    /// Refuses an absent record, a clock before creation and store errors.
-    /// Retained protected origin remains revocable after switching testnet to standard.
-    /// Absent state returns `UnexpectedState` without creating a key or generation.
+    /// Refuses an absent record, a clock before the record's creation or use, and store
+    /// errors. An absent window refuses and is not created.
     pub fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, WindowStoreError> {
         self.observed();
         self.run(|session| revoke_step(session, id))
     }
 
-    /// [`Self::revoke`] under `lock`, the exclusive policy-state guard the
-    /// caller holds across its whole request. The write takes no lock.
+    /// [`Self::revoke`] under `lock`, for a caller that holds the window lock across its
+    /// whole request.
     ///
     /// # Errors
     ///
-    /// As [`Self::revoke`]; a guard of another window-state entry refuses
-    /// and changes nothing.
+    /// The errors of [`Self::revoke`]. A lock of another window refuses, and nothing is
+    /// written.
     pub fn revoke_held(
         &mut self,
         lock: &WindowStoreLock,
@@ -1269,15 +1282,12 @@ pub fn seed_existing_consent_delivery_for_test(
         payload.row_provenance = outbox_row.is_none().then_some(RowProvenance::Written);
         consent.delivery = Some(delivery);
         session.changed = true;
-        Ok(record.view(session.now))
+        Ok(record.view(session.now, session.wire.operations.as_ref()))
     })
 }
 
-/// Revokes the record `id` in `session`. A pending record is revoked at any
-/// time, including after its waiting expiry or operation closure. A consumed
-/// record is revoked inside its window whatever the state of its operation.
-/// A revoked record, and a consumed one whose window ended, return their view
-/// without a write.
+/// Revokes the record `id` in `session`, as [`ApprovalRecorder::revoke`] states. The
+/// waiting expiry and the state of the operation do not matter.
 fn revoke_step(session: &mut Session<'_>, id: [u8; 32]) -> Result<ApprovalView, WindowStoreError> {
     let record = session
         .wire
@@ -1288,7 +1298,7 @@ fn revoke_step(session: &mut Session<'_>, id: [u8; 32]) -> Result<ApprovalView, 
     if record.state == ApprovalState::Revoked
         || (record.state != ApprovalState::Pending && session.now >= record.expiry())
     {
-        return Ok(record.view(session.now));
+        return Ok(record.view(session.now, session.wire.operations.as_ref()));
     }
     if session.now < record.created_at_ms
         || record.consumed_at_ms.is_some_and(|at| session.now < at)
@@ -1299,9 +1309,11 @@ fn revoke_step(session: &mut Session<'_>, id: [u8; 32]) -> Result<ApprovalView, 
     record.revoked_at_ms = Some(session.now);
     record.closed_at_ms = Some(session.now);
     session.changed = true;
-    Ok(record.view(session.now))
+    Ok(record.view(session.now, session.wire.operations.as_ref()))
 }
 
+/// Verifies the consent attestation over the record's own facts, so a payload made for
+/// another approval refuses.
 fn verify_payload(
     profile: &Profile,
     record: &WireApproval,
@@ -1331,7 +1343,7 @@ fn verify_payload(
         credential_id_b64url: payload.receipt.credential_id_b64url(),
     };
     let scope = AttestationScope::pending_for_subject(
-        mainnet_attestation_version(record.subject_kind),
+        protected_attestation_version(record.subject_kind),
         AttestedLifetime::new(
             inbox_kind(record.kind)?,
             record.created_at_ms,
@@ -1358,39 +1370,40 @@ fn verify_payload(
     Ok(())
 }
 
-/// Reads authenticated approvals without writing or reconciliation.
+/// Reads authenticated approvals. It writes nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalStatus<'a> {
     store: &'a PersistedWindowStore,
     profile: &'a Profile,
 }
 
-/// Delivery classification after binding an authenticated record to a verified witness.
+/// Where the consent row of a verified approval went, for the check the mint makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedConsentDelivery {
-    /// The compiled kind capability does not require delivery enforcement.
+    /// The approval kind needs no delivery check.
     Unenforced,
-    /// Strict direct anchoring succeeded for this identity.
+    /// The audit log anchored the row.
     DirectAnchored {
-        /// The full approval identity.
+        /// The approval record id.
         identity: [u8; 32],
     },
-    /// This exact queued reference needs Delivered membership.
+    /// The row was queued. The caller must check that exactly this row was delivered.
     Queued {
-        /// The full approval identity.
+        /// The approval record id.
         identity: [u8; 32],
-        /// The successful append's reference.
+        /// The queued row.
         reference: OutboxRowRef,
     },
-    /// Authenticated expiry, revocation or operation termination ends authority.
+    /// The approval expired or was revoked, or its operation ended. It grants no
+    /// authority.
     Ended {
-        /// The full approval identity.
+        /// The approval record id.
         identity: [u8; 32],
     },
 }
 
-/// The approval kinds whose production paths all enforce consent delivery.
-/// The capability and the floor and maintenance gates read only this list.
+/// The approval kinds whose mint requires a delivered consent row. A kind belongs here
+/// only when each of its production paths enforces that.
 const ENFORCED_KINDS: &[ApprovedKind] = &[
     ApprovedKind::Claim,
     ApprovedKind::Trustline,
@@ -1398,32 +1411,30 @@ const ENFORCED_KINDS: &[ApprovedKind] = &[
     ApprovedKind::X402Payment,
 ];
 
-/// Whether all production paths of this kind enforce consent delivery.
+/// Whether the approval `kind` requires a delivered consent row before the mint.
 #[must_use]
 pub fn consent_evidence_enforced(kind: ApprovedKind) -> bool {
     ENFORCED_KINDS.contains(&kind)
 }
 
-/// Requires stored proof that the owner scope of `profile`'s consent
-/// evidence holds no grant the evidence cannot account for, before an
-/// integrated request is admitted. The proof takes no window lock and
-/// writes nothing to the window.
+/// Refuses unless the consent evidence of `profile` accounts for each live grant. The
+/// caller runs it before it admits a new approval request.
 ///
-/// The scope is proven from the profiles directory and the profile's
-/// authenticated window. It refuses when a sibling profile names one of the
-/// scope's audit coordinates, or when a profile file or the directory cannot
-/// be read. It also refuses while the window holds a live consented record
-/// of an enforced kind without delivery facts. Such a record is live while
-/// it is not revoked, its operation has not ended, and its execution expiry
-/// exceeds the greater of wall time and the evidence floor of `outbox`. The
-/// floor is read only when a record is live by wall time.
+/// It refuses in two cases:
+///
+/// - A sibling profile names one of the audit coordinates of the evidence, or a
+///   profile file or the directory cannot be read.
+/// - The window holds a live consent of an enforced kind without a stored delivery.
+///   A consent is live until it is revoked, its operation ends or its execution
+///   window ends. That end is compared with the greater of the wall time and the
+///   evidence floor of `outbox`, so a clock set back revives no grant.
+///
+/// It takes no window lock and writes nothing to the window.
 ///
 /// # Errors
 ///
-/// `audit.outbox_evidence_unusable` naming the unproven scope or the
-/// undelivered grant, the window refusals of
-/// [`crate::operation_entry::operation_refusal`], and the refusals of
-/// [`AuditOutbox::evidence_time_floor`].
+/// `audit.outbox_evidence_unusable` for either case, the window refusals, and the
+/// refusals of [`AuditOutbox::evidence_time_floor`].
 pub(crate) fn require_consent_evidence_inventory(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1493,8 +1504,8 @@ impl Drop for UnreadableSiblingProfile {
     }
 }
 
-/// Whether `record` holds consent that neither revocation, the end of its
-/// operation nor its execution expiry at or before `at` has ended.
+/// Whether `record` holds a consent that is still usable at `at`: not revoked, not
+/// expired, and with an operation that has not ended.
 fn live_consent(wire: &WireFile, record: &WireApproval, at: u64) -> bool {
     record
         .consent
@@ -1503,18 +1514,18 @@ fn live_consent(wire: &WireFile, record: &WireApproval, at: u64) -> bool {
         && !record_ended(wire, record)
 }
 
-/// Adopts each migration pin of `outbox` whose full digest equals the queued
-/// reference of a live consented record of an enforced kind in `profile`'s
-/// authenticated window. The record's identity and its checked conservative
-/// deadline become the Delivered record's facts, so occupancy stays the same.
-/// Every other pin stays and keeps blocking admission. Liveness uses the
-/// greater of wall time and the evidence floor.
+/// Turns each migration pin of `outbox` that belongs to a live consent into an
+/// evidence record with that approval's identity and deadline.
+///
+/// A pin belongs to a consent when its digest equals the consent's queued row. The
+/// number of occupied slots does not change. Any other pin stays and keeps blocking
+/// admission.
 ///
 /// # Errors
-/// The refusals of [`AuditOutbox::evidence`], the window refusals of
-/// [`crate::operation_entry::operation_refusal`],
-/// `audit.outbox_evidence_unusable` with `expiry overflow` for a deadline
-/// that overflows, and the refusals of [`AuditOutbox::adopt_evidence_pin`].
+///
+/// The refusals of [`AuditOutbox::evidence`] and
+/// [`AuditOutbox::adopt_evidence_pin`], the window refusals, and
+/// `audit.outbox_evidence_unusable` for a deadline that overflows.
 pub(crate) fn adopt_consent_evidence_pins(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1554,8 +1565,8 @@ pub(crate) fn adopt_consent_evidence_pins(
     Ok(())
 }
 
-/// Whether this profile's producers and consumers use integrated consent
-/// for `kind`. A kind's production capability opens only once all its routes are ready.
+/// [`consent_evidence_enforced`] for `profile`. Only a test build can answer
+/// differently for one profile.
 #[must_use]
 pub fn delivery_enforced(profile: &str, kind: ApprovedKind) -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
@@ -1566,26 +1577,27 @@ pub fn delivery_enforced(profile: &str, kind: ApprovedKind) -> bool {
     consent_evidence_enforced(kind)
 }
 
-/// Requires the verified consent window at the greater of wall time and evidence floor.
+/// Requires the witness's execution window at the greater of the wall time and the
+/// evidence floor `floor_ms`.
 ///
 /// # Errors
-/// Returns clock errors or the exclusive `ApprovalExpired` refusal.
+///
+/// `ApprovalExpired` outside the window, and the clock errors.
 pub(crate) fn require_consent_evidence_time(
     witness: &ApprovalWitness,
     floor_ms: u64,
 ) -> Result<(), WalletError> {
     let now = crate::clock::now_ms()?.max(floor_ms);
     if now < witness.consent_at_ms() || now >= witness.execution_expires_at_ms() {
-        return Err(crate::mainnet::MainnetAuthorizationError::Refused(
-            MainnetPrecondition::ApprovalExpired,
+        return Err(crate::checked::CheckedAuthorizationError::Refused(
+            CheckedPrecondition::ApprovalExpired,
         )
         .into());
     }
     Ok(())
 }
 
-/// Whether `profile` enforces delivery for any approval kind: a kind of
-/// [`ENFORCED_KINDS`], or one a fixture enables.
+/// Whether any approval kind of `profile` requires a delivered consent row.
 fn enforces_any_kind(profile: &str) -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
     if delivery_test_override::enables_any(profile) {
@@ -1599,6 +1611,7 @@ fn enforces_any_kind(profile: &str) -> bool {
 /// The keyed outbox of `profile`'s audit log, which holds its consent evidence.
 ///
 /// # Errors
+///
 /// The refusals of [`crate::keyring::keyed_audit_access`].
 pub fn consent_evidence_outbox(
     profile: &Profile,
@@ -1614,15 +1627,16 @@ pub fn consent_evidence_outbox(
     ))
 }
 
-/// Reads the persistent evidence floor of `profile`'s owner scope through a
-/// keyed outbox built for this call. An absent owner reads as zero.
+/// Reads the evidence floor: the latest time the consent evidence of `profile` has
+/// recorded. It is zero when no evidence exists.
 ///
-/// The read takes the outbox carrier, no audit writer and no window lock,
-/// and nothing caches its result.
+/// The value is read fresh for each call, because another process can raise it. The
+/// read takes neither the audit writer nor the window lock.
 ///
 /// # Errors
-/// The refusals of [`consent_evidence_outbox`] and of
-/// [`AuditOutbox::evidence_time_floor`], including orphan slots and a rotation fence.
+///
+/// The refusals of [`consent_evidence_outbox`] and
+/// [`AuditOutbox::evidence_time_floor`].
 pub fn consent_evidence_time_floor(
     profile: &Profile,
     profile_name: &str,
@@ -1632,15 +1646,13 @@ pub fn consent_evidence_time_floor(
         .map_err(|error| audit_writer_refusal(profile_name, &error))
 }
 
-/// The time an Approval decision on `nonce` uses on the authenticated
-/// `wire`: the greater of `now` and a fresh evidence floor when the record's
-/// kind enforces delivery, and `now` otherwise.
+/// The time a decision about the approval `nonce` uses: the greater of `now` and the
+/// evidence floor when the record's kind requires delivery, and `now` otherwise. A
+/// clock set back therefore does not revive an ended approval.
 ///
-/// A floor that cannot be read refuses as a storage error, never as expiry.
-/// It reuses [`WindowStoreError::Keyring`], whose documented subject is the
-/// window key, because the authorization interface maps that variant to
-/// `StoreUnavailable`; the detail names the evidence floor. It logs a
-/// warning with the evidence failure's code first.
+/// A floor that cannot be read refuses as a storage error and never as expiry. It
+/// returns [`WindowStoreError::Keyring`], because the authorization interface maps
+/// that variant to `StoreUnavailable`.
 pub(super) fn decision_time(
     wire: &WireFile,
     profile: &Profile,
@@ -1671,8 +1683,7 @@ pub(super) fn decision_time(
 }
 
 impl PersistedWindowStore {
-    /// [`decision_time`] on the authenticated image of `profile`. The image
-    /// is read only when one of the profile's kinds enforces delivery.
+    /// [`decision_time`] on the verified window of `profile`.
     pub(crate) fn approval_decision_time(
         &self,
         profile: &Profile,
@@ -1690,8 +1701,8 @@ impl PersistedWindowStore {
     }
 }
 
-/// Whether the authenticated `wire` holds the operation `id` in a terminal
-/// state or as a tombstone. NotIncluded is not terminal.
+/// Whether the operation `id` is terminal or a tombstone. `NotIncluded` is not
+/// terminal, since a successor attempt can still use the approval.
 fn operation_ended(wire: &WireFile, id: OperationId) -> bool {
     wire.operations.as_ref().is_some_and(|s| {
         s.records
@@ -1701,23 +1712,21 @@ fn operation_ended(wire: &WireFile, id: OperationId) -> bool {
     })
 }
 
-/// Whether committed revocation or the end of the linked operation ends
-/// `record` on `wire`. Consumption alone never ends it.
+/// Whether `record` was revoked or its operation ended. Its use alone does not end
+/// it.
 fn record_ended(wire: &WireFile, record: &WireApproval) -> bool {
     record.state == ApprovalState::Revoked || operation_ended(wire, record.operation_id)
 }
 
-/// Releases the consent evidence of the approval record `id` of `profile`.
+/// Releases the consent evidence of the approval record `id`, once the record is
+/// revoked or its operation ended.
 ///
-/// The raw authenticated image, read without pruning, must hold the record
-/// with committed revocation, or with its linked operation terminal or
-/// tombstoned. Consumption, NotIncluded and a missing record never release.
-/// Call this after the window transaction ends: a failed
-/// release leaves the committed revocation or outcome in place, and a later
-/// call retries it.
+/// Call it after the window commit. A failed release leaves the committed revocation or
+/// outcome in place, and a later call can repeat it.
 ///
 /// # Errors
-/// `internal.unexpected_state` for an absent or live record,
+///
+/// `internal.unexpected_state` for an absent record or one that has not ended,
 /// `submission.record_unavailable` for store failures, and the refusals of
 /// [`AuditOutbox::release_evidence`].
 pub fn release_ended_consent_evidence(
@@ -1742,17 +1751,16 @@ pub fn release_ended_consent_evidence(
         .map_err(|error| audit_writer_refusal(&profile_name_for_approval(profile), &error))
 }
 
-/// Releases the evidence of every retained record of `profile` that has
-/// ended, as [`release_ended_consent_evidence`] decides, and that `outbox`
-/// holds. Returns the number released.
+/// Releases the evidence of each retained record that has ended, as
+/// [`release_ended_consent_evidence`] decides. Returns the number released.
 ///
-/// The window image and the evidence are each read once, and no carrier is
-/// held while the records are enumerated. Evidence without a retained
-/// record stays until the persistent floor passes its deadline.
+/// Evidence without a retained record stays until the evidence floor passes its
+/// deadline.
 ///
 /// # Errors
-/// The store refusals of [`release_ended_consent_evidence`] and the evidence
-/// refusals of [`AuditOutbox::evidence`] and [`AuditOutbox::release_evidence`].
+///
+/// The window refusals, and those of [`AuditOutbox::evidence`] and
+/// [`AuditOutbox::release_evidence`].
 pub fn sweep_ended_consent_evidence(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1778,11 +1786,11 @@ pub fn sweep_ended_consent_evidence(
     Ok(ended.len())
 }
 
-/// Runs [`sweep_ended_consent_evidence`] over `profile`'s keyed outbox when
-/// one of its kinds enforces delivery. Otherwise it reads nothing and
-/// returns zero.
+/// Runs [`sweep_ended_consent_evidence`] over `profile`'s keyed outbox. Returns zero
+/// when none of its approval kinds requires delivery.
 ///
 /// # Errors
+///
 /// The refusals of [`consent_evidence_outbox`] and
 /// [`sweep_ended_consent_evidence`].
 pub fn consent_evidence_maintenance(
@@ -1798,19 +1806,21 @@ pub fn consent_evidence_maintenance(
 }
 
 impl<'a> ApprovalStatus<'a> {
-    /// Creates an approval reader for this store and profile.
+    /// A reader for this store and profile.
     #[must_use]
     pub fn new(store: &'a PersistedWindowStore, profile: &'a Profile) -> Self {
         Self { store, profile }
     }
 
-    /// Rereads a selected record before approval reuse or evidence effects.
-    /// Immutable identity must agree; current state, origin, linkage and expiry govern use.
-    /// `now` is the caller's clock reading, shared with its interval and expiry checks.
+    /// Checks a selected record again before its approval is reused or its evidence
+    /// changes. The identity must be unchanged, and the current state decides.
+    ///
+    /// `now` is the clock value the caller also uses for its own expiry checks.
     ///
     /// # Errors
-    /// Returns typed revoked, consumed and expired refusals, or authenticated
-    /// storage, origin and live-link refusals through the operation error channel.
+    ///
+    /// The typed refusals of a revoked, used or expired approval, and the storage, origin
+    /// and link refusals.
     pub(crate) fn check_reuse(&self, selected: &WireApproval, now: u64) -> Result<(), WalletError> {
         let refusal = crate::operation_entry::operation_refusal;
         let wire = self
@@ -1843,52 +1853,85 @@ impl<'a> ApprovalStatus<'a> {
         Ok(records(&wire)
             .iter()
             .find(|r| predicate(r))
-            .map(|r| r.view(now)))
+            .map(|r| r.view(now, wire.operations.as_ref())))
     }
 
-    /// Reads approval states by nonce from one authenticated snapshot.
+    /// The state for display and collection from one verified read. A record with
+    /// `consumed_at_ms` reports `Consumed` even after revocation. An expired
+    /// pending record still reports `Pending`. Use the record itself for authorization.
     ///
     /// # Errors
     ///
-    /// Returns integrity, keyring and I/O errors from inspection.
+    /// Returns integrity, keyring and I/O errors.
     pub fn states_by_nonce(
         &self,
     ) -> Result<std::collections::BTreeMap<String, ApprovalState>, WindowStoreError> {
-        Ok(self
-            .store
-            .read_for_inspection(self.profile)?
-            .map(|wire| {
-                records(&wire)
-                    .iter()
-                    .map(|record| (record.nonce.clone(), record.state))
-                    .collect()
-            })
-            .unwrap_or_default())
+        self.inbox_states(&mut [])
     }
 
-    /// Looks up a record identity.
+    /// Reads the durable states and marks the displayed entries from the same
+    /// image. Only the views carry invalidations, never the states used for collection.
     ///
     /// # Errors
     ///
-    /// Returns integrity, clock, keyring and I/O errors from inspection.
+    /// Returns integrity, keyring and I/O errors from the window. An unavailable
+    /// policy, signer, or clock cannot establish an invalidation.
+    pub fn inbox_states(
+        &self,
+        views: &mut [PendingApprovalView],
+    ) -> Result<std::collections::BTreeMap<String, ApprovalState>, WindowStoreError> {
+        let Some(wire) = self.store.read_for_inspection(self.profile)? else {
+            return Ok(Default::default());
+        };
+        let mut displayed: std::collections::HashMap<_, _> = views
+            .iter_mut()
+            .filter(|view| !view.is_tombstone())
+            .map(|view| (view.approval_nonce.clone(), view))
+            .collect();
+        let check = status::InvalidationCheck::new(self.profile);
+        let now = std::cell::LazyCell::new(|| now_ms().ok());
+        let mut states = std::collections::BTreeMap::new();
+        for record in records(&wire) {
+            let state = if record.consumed_at_ms.is_some() {
+                ApprovalState::Consumed
+            } else {
+                record.state
+            };
+            states.insert(record.nonce.clone(), state);
+            if let Some(view) = displayed.remove(&record.nonce) {
+                view.revoked = state == ApprovalState::Revoked;
+                view.invalidated_reason = super::operations::records(&wire)
+                    .iter()
+                    .find(|op| record.linked_to(op))
+                    .and_then(|op| check.reason(record, op, (*now)?));
+            }
+        }
+        Ok(states)
+    }
+
+    /// The record with this id.
+    ///
+    /// # Errors
+    ///
+    /// Returns integrity, clock, keyring and I/O errors.
     pub(crate) fn view(&self, id: [u8; 32]) -> Result<Option<ApprovalView>, WindowStoreError> {
         self.find(|r| r.id == id)
     }
 
-    /// Looks up an inbox nonce.
+    /// The record with this inbox nonce.
     ///
     /// # Errors
     ///
-    /// Returns integrity, clock, keyring and I/O errors from inspection.
+    /// Returns integrity, clock, keyring and I/O errors.
     pub fn find_by_nonce(&self, nonce: &str) -> Result<Option<ApprovalView>, WindowStoreError> {
         self.find(|r| r.nonce == nonce)
     }
 
-    /// Looks up the record linked to an operation.
+    /// The record linked to an operation.
     ///
     /// # Errors
     ///
-    /// Returns integrity, clock, keyring and I/O errors from inspection.
+    /// Returns integrity, clock, keyring and I/O errors.
     pub fn find_by_operation(
         &self,
         operation_id: OperationId,
@@ -1896,12 +1939,12 @@ impl<'a> ApprovalStatus<'a> {
         self.find(|r| r.operation_id == operation_id)
     }
 
-    /// Projects authenticated durable proof facts without writing or opening the inbox.
-    /// Released payloads remain absent; consent clocks and receipt digests survive.
+    /// The stored proof facts of an approval, without opening the inbox. A released
+    /// payload is absent; the consent times and the receipt digest remain.
     ///
     /// # Errors
     ///
-    /// Returns integrity, clock, keyring and I/O errors from inspection.
+    /// Returns integrity, clock, keyring and I/O errors.
     pub fn facts_by_nonce(&self, nonce: &str) -> Result<Option<ApprovalFacts>, WindowStoreError> {
         Ok(self
             .find_by_nonce(nonce)?
@@ -1946,11 +1989,15 @@ impl<'a> ApprovalStatus<'a> {
         )
     }
 
-    /// Binds retained delivery facts to a verified witness without pruning the inspected image.
-    /// Ended classification supplies no authority and does not release evidence.
+    /// Where the consent row of the verified `witness` went.
+    ///
+    /// The record must match the witness in every signed fact. An `Ended` answer grants no
+    /// authority and releases no evidence.
     ///
     /// # Errors
-    /// Returns store errors or `ApprovalConsentMissing` for incomplete or inconsistent bindings.
+    ///
+    /// `ApprovalConsentMissing` for an absent, incomplete or mismatched record, and the
+    /// store errors.
     pub fn consent_delivery(
         &self,
         witness: &ApprovalWitness,
@@ -1960,7 +2007,7 @@ impl<'a> ApprovalStatus<'a> {
             return Ok(VerifiedConsentDelivery::Unenforced);
         }
         let missing = || WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::ApprovalConsentMissing,
+            precondition: CheckedPrecondition::ApprovalConsentMissing,
         };
         let wire = self
             .store
@@ -2130,7 +2177,7 @@ mod delivery_test_override {
 #[cfg(any(test, feature = "test-helpers"))]
 pub use delivery_test_override::{ConsentEvidenceDisableGuard, ConsentEvidenceEnforcementGuard};
 
-/// Whether retained intent consent keeps a linked operation waiting.
+/// Whether a live intent consent keeps `operation` waiting past its waiting window.
 pub(super) fn keeps_waiting(
     wire: &WireFile,
     operation: OperationId,
@@ -2150,7 +2197,7 @@ pub(super) fn keeps_waiting(
     })
 }
 
-/// The consent bound, including the signed expiry for an envelope approval.
+/// [`cap_of`] for the approval `nonce`.
 pub(super) fn record_cap(section: &Option<ApprovalsSection>, nonce: &str) -> Option<u64> {
     cap_of(
         section
@@ -2161,7 +2208,8 @@ pub(super) fn record_cap(section: &Option<ApprovalsSection>, nonce: &str) -> Opt
     )
 }
 
-/// The consent bound of `record`; `None` without consent.
+/// The end of the authority `record` grants, exclusive. `None` without consent. An
+/// envelope approval also ends with its signed waiting expiry.
 fn cap_of(record: &WireApproval) -> Option<u64> {
     let end = record.consent.as_ref()?.execution_expires_at_ms;
     Some(if record.subject_kind == SubjectKind::EnvelopeText {
@@ -2171,10 +2219,10 @@ fn cap_of(record: &WireApproval) -> Option<u64> {
     })
 }
 
-/// The consent bound of a continuation under the approval `nonce`.
-/// A missing record refuses `ApprovalNotFound`, as for every approval mint,
-/// and a revoked record refuses `ApprovalRevoked`; a used parent skips the
-/// other state checks of [`check_record`].
+/// The end of the authority a continuation has under the approval `nonce`.
+///
+/// A missing record refuses `ApprovalNotFound` and a revoked one `ApprovalRevoked`.
+/// The other checks of [`check_record`] passed when the parent was minted.
 pub(super) fn continuation_cap(
     wire: &WireFile,
     profile: &Profile,
@@ -2182,26 +2230,27 @@ pub(super) fn continuation_cap(
 ) -> Result<Option<u64>, WindowStoreError> {
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     let Some(record) = records(wire).iter().find(|r| r.nonce == nonce) else {
-        return Err(refuse(MainnetPrecondition::ApprovalNotFound));
+        return Err(refuse(CheckedPrecondition::ApprovalNotFound));
     };
     if record.state == ApprovalState::Revoked {
-        return Err(refuse(MainnetPrecondition::ApprovalRevoked));
+        return Err(refuse(CheckedPrecondition::ApprovalRevoked));
     }
     check_origin(wire, record, profile)?;
     Ok(cap_of(record))
 }
 
-/// Whether the retained record of the approval `nonce` is revoked on the
-/// caller's authenticated image.
-pub(super) fn is_revoked(wire: &WireFile, nonce: &str) -> bool {
+/// Authorizations link by nonce and operations by record ID.
+pub(super) fn is_revoked(wire: &WireFile, linked: impl Fn(&WireApproval) -> bool) -> bool {
     records(wire)
         .iter()
-        .any(|r| r.nonce == nonce && r.state == ApprovalState::Revoked)
+        .any(|r| r.state == ApprovalState::Revoked && linked(r))
 }
 
-/// Checks retained approval state on the caller's authenticated image.
-/// A missing record refuses `ApprovalNotFound`: no mint admits an approval
-/// on inbox material alone.
+/// Checks that the approval `nonce` authorizes `operation` at `now`, and returns the
+/// end of its authority.
+///
+/// A missing record refuses `ApprovalNotFound`, so inbox material alone authorizes no
+/// mint. A record of another operation refuses `ApprovalNonceReused`.
 pub(super) fn check_record(
     wire: &WireFile,
     profile: &Profile,
@@ -2211,10 +2260,10 @@ pub(super) fn check_record(
 ) -> Result<Option<u64>, WindowStoreError> {
     let refuse = |precondition| WindowStoreError::AuthorizationRefused { precondition };
     let Some(record) = records(wire).iter().find(|r| r.nonce == nonce) else {
-        return Err(refuse(MainnetPrecondition::ApprovalNotFound));
+        return Err(refuse(CheckedPrecondition::ApprovalNotFound));
     };
     if record.state == ApprovalState::Revoked {
-        return Err(refuse(MainnetPrecondition::ApprovalRevoked));
+        return Err(refuse(CheckedPrecondition::ApprovalRevoked));
     }
     if record.state == ApprovalState::Consumed
         && !stellar_agent_core::approval::witness::approval_operation_matches(
@@ -2222,31 +2271,32 @@ pub(super) fn check_record(
             operation.as_ref().map(OperationId::as_bytes),
         )
     {
-        return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
+        return Err(refuse(CheckedPrecondition::ApprovalNonceReused));
     }
     let Some(consent) = &record.consent else {
         return Err(refuse(if now < record.waiting_expires_at_ms {
-            MainnetPrecondition::ApprovalConsentMissing
+            CheckedPrecondition::ApprovalConsentMissing
         } else {
-            MainnetPrecondition::ApprovalExpired
+            CheckedPrecondition::ApprovalExpired
         }));
     };
     let cap = cap_of(record);
     if consent.payload.is_none() || now < consent.consent_at_ms || cap.is_some_and(|end| now >= end)
     {
-        return Err(refuse(MainnetPrecondition::ApprovalExpired));
+        return Err(refuse(CheckedPrecondition::ApprovalExpired));
     }
     if !stellar_agent_core::approval::witness::approval_operation_matches(
         record.operation_id.as_bytes(),
         operation.as_ref().map(OperationId::as_bytes),
     ) {
-        return Err(refuse(MainnetPrecondition::ApprovalNonceReused));
+        return Err(refuse(CheckedPrecondition::ApprovalNonceReused));
     }
     check_origin(wire, record, profile)?;
     Ok(cap)
 }
 
-/// Consumes on the caller's successor image; its mint commits this change.
+/// Marks the approval as used on the caller's successor image. The mint commits both
+/// together, so an approval is never used without its authorization.
 pub(super) fn consume(
     wire: &mut WireFile,
     profile: &Profile,
@@ -2293,13 +2343,13 @@ pub(in crate::policy_state) mod tests {
         OperationState, OperationTool,
     };
     use super::*;
+    use crate::checked::{CheckedConsumer, digest::BindingFacts};
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::mainnet::{MainnetConsumer, digest::BindingFacts};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serial_test::serial;
     use stellar_agent_core::approval::{
         ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
-        mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture},
+        protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture},
         store::{PendingApproval, PendingApprovalStore},
         subject::approval_subject_classic,
         witness::{ApprovalExpectation, verify_approval, verify_intent_approval},
@@ -2329,7 +2379,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     pub(in crate::policy_state) struct Fx {
-        pub(in crate::policy_state) fixture: MainnetConsentFixture,
+        pub(in crate::policy_state) fixture: ProtectedConsentFixture,
         pub(in crate::policy_state) store: PersistedWindowStore,
         pub(in crate::policy_state) clock: TestClockGuard,
         pub(in crate::policy_state) rows: Rows,
@@ -2348,7 +2398,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     pub(in crate::policy_state) fn proof(
-        fixture: &MainnetConsentFixture,
+        fixture: &ProtectedConsentFixture,
         entry: &PendingApproval,
         name: &str,
     ) -> (ApprovalWitness, ConsentPayload) {
@@ -2359,23 +2409,22 @@ pub(in crate::policy_state) mod tests {
             .unwrap();
         let presence = fixture.presence(entry, &policy);
         let mut audit = fixture.audit_writer();
-        let blob = attest_and_persist(
+        attest_and_persist(
             &mut inbox,
             entry,
             &ATTESTATION_KEY,
             &fixture.binding(),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
-            ConsentAuthorization::Mainnet {
+            ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             },
             |_, _| Err("unsupported test grant".to_owned()),
         )
-        .unwrap()
         .unwrap();
-        let attestation = URL_SAFE_NO_PAD.decode(blob).unwrap().try_into().unwrap();
         let approved = inbox.get(&entry.approval_nonce).unwrap();
+        let attestation = approved.decoded_attestation_blob().unwrap();
         let receipt = approved.mainnet_presence.as_ref().unwrap().clone();
         let (kind, subject) = match &entry.kind {
             stellar_agent_core::approval::store::ApprovalKind::PaymentSimulated {
@@ -2438,7 +2487,7 @@ pub(in crate::policy_state) mod tests {
                 "generic-consent-{}",
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             );
-            let fixture = MainnetConsentFixture::on_chain(
+            let fixture = ProtectedConsentFixture::on_chain(
                 &name,
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
             );
@@ -2462,6 +2511,7 @@ pub(in crate::policy_state) mod tests {
                         payer: address(4),
                         pay_to: address(5),
                         amount: "10".into(),
+                        home_domain: None,
                     },
                 }
             } else {
@@ -2493,7 +2543,7 @@ pub(in crate::policy_state) mod tests {
         /// An entry of lifetime `ttl` and an operation over `intent` opened
         /// with `rule_ttl_ms`.
         fn with_intent(ttl: u64, intent: IntentSlot, rule_ttl_ms: Option<u64>) -> Self {
-            let fixture = MainnetConsentFixture::new("approvals");
+            let fixture = ProtectedConsentFixture::new("approvals");
             let entry = fixture.payment(ttl);
             Self::with_entry(fixture, entry, ttl, intent, rule_ttl_ms)
         }
@@ -2503,7 +2553,7 @@ pub(in crate::policy_state) mod tests {
                 ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScVal,
                 SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
             };
-            let fixture = MainnetConsentFixture::new("approvals");
+            let fixture = ProtectedConsentFixture::new("approvals");
             let asset = ScAddress::Contract(ContractId(Hash([3; 32])));
             let payer = ScAddress::Contract(ContractId(Hash([4; 32])));
             let pay_to = ScAddress::Contract(ContractId(Hash([5; 32])));
@@ -2550,6 +2600,7 @@ pub(in crate::policy_state) mod tests {
                     payer: payer.to_string(),
                     pay_to: pay_to.to_string(),
                     amount: "10".to_owned(),
+                    home_domain: None,
                 },
             };
             let unenforced =
@@ -2561,7 +2612,7 @@ pub(in crate::policy_state) mod tests {
         }
 
         pub(super) fn with_entry(
-            fixture: MainnetConsentFixture,
+            fixture: ProtectedConsentFixture,
             mut entry: PendingApproval,
             ttl: u64,
             intent: IntentSlot,
@@ -2678,6 +2729,22 @@ pub(in crate::policy_state) mod tests {
                 .unwrap()
         }
 
+        /// Classic authority under the fixture policy without spending an approval.
+        pub(super) fn policy_authority(
+            &self,
+            request: &MintRequest,
+            governing_until_ms: u64,
+        ) -> MintAuthority {
+            MintAuthority::Policy(crate::policy_state::PolicyAuthorityBinding {
+                policy_digest: request.policy_digest,
+                policy_sequence: request.policy_sequence,
+                rule_index: 0,
+                evaluated_at_ms: self.witness.consent_at_ms(),
+                governing_until_ms,
+                scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
+            })
+        }
+
         pub(in crate::policy_state) fn mint_request(&self) -> MintRequest {
             let policy = self.fixture.current_policy();
             MintRequest {
@@ -2686,7 +2753,7 @@ pub(in crate::policy_state) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.fixture.profile().chain_id,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: [1; 32],
                     tx_hash: [2; 32],
@@ -2839,7 +2906,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn delivery_classifier_binds_witness() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2937,7 +3004,7 @@ pub(in crate::policy_state) mod tests {
                 matches!(
                     &classified,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalConsentMissing
+                        precondition: CheckedPrecondition::ApprovalConsentMissing
                     })
                 ),
                 "binding {field}: {classified:?}"
@@ -2955,7 +3022,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumed_winner_keeps_the_inbox_error_channel() {
         use crate::operation_entry::{ApprovalWinnerError, validate_approval_winner};
@@ -2999,7 +3066,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn stale_winner_refuses_before_evidence_and_reservation() {
         use crate::operation_entry::ConsentAdmission;
@@ -3106,7 +3173,7 @@ pub(in crate::policy_state) mod tests {
     macro_rules! selected_view_test {
         ($name:ident, $field:literal) => {
             #[test]
-            #[serial(mainnet_clock)]
+            #[serial(clock)]
             #[serial]
             fn $name() {
                 selected_view_identity($field);
@@ -3118,7 +3185,7 @@ pub(in crate::policy_state) mod tests {
     selected_view_test!(selected_view_checks_facts, "facts");
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revoked_precheck_precedes_evidence_initialization_and_adoption() {
         use crate::operation_entry::ConsentAdmission;
@@ -3174,7 +3241,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn enforcement_activation_requires_complete_producers() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3198,7 +3265,7 @@ pub(in crate::policy_state) mod tests {
             matches!(
                 fx.classify(),
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalConsentMissing
+                    precondition: CheckedPrecondition::ApprovalConsentMissing
                 })
             ),
             "enabled absence refuses"
@@ -3264,7 +3331,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn effective_floor_prevents_expired_use() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3289,12 +3356,12 @@ pub(in crate::policy_state) mod tests {
         ] {
             fx.clock.set(wall);
             let error = require_consent_evidence_time(&fx.witness, floor).unwrap_err();
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert!(
                 matches!(
                     error,
                     WalletError::Network(
-                        stellar_agent_core::error::NetworkError::MainnetAuthorizationRefused
+                        stellar_agent_core::error::NetworkError::ProtectedAuthorizationRefused
                     )
                 ),
                 "expired wall {wall}, floor {floor}"
@@ -3303,7 +3370,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn same_receipt_cannot_replace_delivery() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -3388,7 +3455,35 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
+    #[serial]
+    fn usage_does_not_charge_a_preparation_or_an_approval_request() {
+        let mut fx = Fx::new(300_000);
+        let policy = fx.fixture.current_policy();
+        let unused = |fx: &Fx| {
+            let view = crate::policy_state::usage::UsageSnapshot::read(
+                &fx.store,
+                fx.fixture.profile(),
+                fx.fixture.name(),
+                fx.facts.created_at_ms,
+            )
+            .unwrap()
+            .report(crate::policy_state::usage::UsagePolicy::Signed(&policy))
+            .unwrap();
+            let rows = view["limits"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter()
+                    .all(|row| row["used"] == 0 || row["used"] == "0")
+            );
+        };
+        unused(&fx);
+        fx.open();
+        unused(&fx);
+    }
+
+    #[test]
+    #[serial(clock)]
     #[serial]
     fn open_pending_links_and_awaits_in_one_commit() {
         let mut fx = Fx::new(300_000);
@@ -3420,7 +3515,7 @@ pub(in crate::policy_state) mod tests {
     /// the operation's identity, business id, history time and the durable
     /// record id `find_by_nonce` reports.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn recorder_drains_once_including_approval() {
         let mut fx = Fx::new(300_000);
@@ -3466,7 +3561,7 @@ pub(in crate::policy_state) mod tests {
     /// Over the consent commit's sink, consent commits without an audit
     /// writer, and a step that appends a row fails as `audit.append_failed`.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_commit_needs_no_audit_writer() {
         use crate::operation_entry::ConsentOnlyAudit;
@@ -3492,7 +3587,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn find_by_operation_reads_without_writing() {
         let mut fx = Fx::new(300_000);
@@ -3514,7 +3609,7 @@ pub(in crate::policy_state) mod tests {
     /// expiry from the open's 600-second default to the signed waiting
     /// expiry, capped at the envelope's end.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_stores_the_prepare_decision_and_the_earlier_waiting_end() {
         for ttl in [300_000, 3_600_000] {
@@ -3559,7 +3654,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_pending_refuses_a_non_prepared_or_linked_operation() {
         for linked in [false, true] {
@@ -3591,7 +3686,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_pending_with_the_same_facts_returns_the_record() {
         let mut fx = Fx::new(300_000);
@@ -3621,7 +3716,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn open_pending_refuses_a_waiting_expiry_other_than_created_plus_ttl() {
         let mut fx = Fx::new(300_000);
@@ -3654,7 +3749,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_sets_both_clocks_once() {
         for (ttl, execution) in [
@@ -3698,7 +3793,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_requires_the_matching_witness() {
         for field in 0..6 {
@@ -3764,11 +3859,11 @@ pub(in crate::policy_state) mod tests {
     /// version 6: the intent witness's genuine consent verifies and stores,
     /// and a version 5 blob over the same facts refuses.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn durable_consent_selects_the_layout_by_subject_kind() {
         let ttl = 300_000;
-        let fixture = MainnetConsentFixture::new("approvals");
+        let fixture = ProtectedConsentFixture::new("approvals");
         let policy = fixture.current_policy();
         let (mut entry, intent) = fixture.intent_payment(ttl);
         entry.process_uid = "1000".to_owned();
@@ -3884,7 +3979,7 @@ pub(in crate::policy_state) mod tests {
             consent.execution_expires_at_ms,
             witness.execution_expires_at_ms()
         );
-        let challenge = stellar_agent_core::approval::presence::mainnet_consent_subject(
+        let challenge = stellar_agent_core::approval::presence::presence_consent_subject(
             &entry,
             &fixture.binding(),
         )
@@ -3897,7 +3992,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_at_or_after_the_waiting_expiry_refuses() {
         let mut fx = Fx::new(300_000);
@@ -3914,7 +4009,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn record_consent_refuses_revocation_and_witness_mismatch() {
         for revoked in [true, false] {
@@ -3954,7 +4049,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn restart_keeps_state_and_both_windows() {
         let mut fx = Fx::new(300_000);
@@ -3982,7 +4077,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn payload_drops_when_the_operation_ends_or_the_window_closes() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4044,7 +4139,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consumed_evidence_survives_same_operation_retry() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4162,7 +4257,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn collection_snapshot_preserves_each_approval_state() {
         for expected in [
@@ -4203,7 +4298,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn status_reads_write_nothing() {
         let mut fx = Fx::new(300_000);
@@ -4220,7 +4315,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn revoke_is_idempotent_and_writes_nothing_for_a_used_record_after_the_window() {
         // A pending record revokes inside and after its window; a consumed
@@ -4286,7 +4381,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn validate_refuses_every_inconsistent_record() {
         let mut fx = Fx::new(300_000);
@@ -4318,8 +4413,24 @@ pub(in crate::policy_state) mod tests {
         }
     }
 
+    /// One more closed record than the cap, ordered by close time.
+    pub(super) fn add_closed(
+        records: &mut Vec<WireApproval>,
+        template: &WireApproval,
+        first_close: u64,
+    ) {
+        for n in 0..=APPROVAL_CLOSED_MAX {
+            let mut r = template.clone();
+            r.id = Sha256::digest(n.to_be_bytes()).into();
+            r.nonce = format!("closed-{n}");
+            r.operation_id = OperationId::random();
+            r.closed_at_ms = Some(first_close + u64::try_from(n).unwrap());
+            records.push(r);
+        }
+    }
+
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn retention_keeps_live_records_and_evicts_the_oldest_closed() {
         let mut fx = Fx::new(300_000);
@@ -4328,12 +4439,11 @@ pub(in crate::policy_state) mod tests {
         let mut wire = fx.wire();
         let section = wire.approvals.as_mut().unwrap();
         section.records.clear();
-        for n in 0..=APPROVAL_CLOSED_MAX {
-            let mut r = template.clone();
-            r.id = Sha256::digest(n.to_be_bytes()).into();
-            r.closed_at_ms = Some(template.waiting_expires_at_ms + u64::try_from(n).unwrap());
-            section.records.push(r);
-        }
+        add_closed(
+            &mut section.records,
+            &template,
+            template.waiting_expires_at_ms,
+        );
         let oldest = section.records[0].id;
         let mut live = template.clone();
         live.id = [0xee; 32];
@@ -4349,7 +4459,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn largest_approval_record_fits_its_bound() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4450,7 +4560,7 @@ pub(in crate::policy_state) mod tests {
     /// write refuses a payload that states both or neither, and the
     /// validation refuses one that states both.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn missing_reference_states_its_provenance() {
         let mut fx = Fx::new(300_000);
@@ -4512,7 +4622,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_delivery_codec_and_legacy_bytes() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4576,7 +4686,7 @@ pub(in crate::policy_state) mod tests {
     /// nor a provenance reads with that payload as stored, writes nothing on
     /// the read, and its record still mints.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_stored_payload_without_reference_or_provenance_reads_unchanged() {
         let mut fx = Fx::new(300_000);
@@ -4620,7 +4730,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn queued_consent_stores_its_reference() {
         let mut fx = Fx::new(300_000);
@@ -4687,7 +4797,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn a_second_consent_keeps_its_receipt_rule() {
         let mut fx = Fx::new(300_000);
@@ -4715,7 +4825,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn older_inbox_cannot_restore_consumed_window_authority() {
         use stellar_agent_core::approval::store::{ConsumedOutcome, PaymentRecoveryContext};
@@ -4769,7 +4879,7 @@ pub(in crate::policy_state) mod tests {
                 fx.witness.consent_at_ms(),
             ),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalNonceReused,
+                precondition: CheckedPrecondition::ApprovalNonceReused,
             })
         ));
         assert_eq!(
@@ -4782,7 +4892,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_scope_refuses_before_directory_and_lock() {
         let fx = Fx::new(300_000);
@@ -4802,7 +4912,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn evidence_scope_precedes_standard_setting_admission() {
         let fx = Fx::new(300_000);
@@ -4837,7 +4947,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn protected_approval_storage_admission_and_retained_revocation() {
         use stellar_agent_core::profile::ProtectionSetting;
@@ -4997,7 +5107,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn durable_approval_origin_survives_version_and_link_migration() {
         let mut fx = Fx::new(300_000);
@@ -5156,49 +5266,49 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_revoked_precedes_origin() {
         assert_public_mint_retained_refusal("revoked");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_consumed_precedes_origin() {
         assert_public_mint_retained_refusal("consumed");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_unconsented_precedes_origin() {
         assert_public_mint_retained_refusal("missing consent");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_waiting_expired_precedes_origin() {
         assert_public_mint_retained_refusal("expired waiting");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_released_precedes_origin() {
         assert_public_mint_retained_refusal("released");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_retained_continuation_revoked_precedes_origin() {
         assert_public_mint_retained_refusal("continuation revoked");
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_pending_operation_mismatch_precedes_origin() {
         let (fx, profile) = live_approval_with_changed_setting();
@@ -5211,7 +5321,7 @@ pub(in crate::policy_state) mod tests {
             matches!(
                 result,
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalNonceReused,
+                    precondition: CheckedPrecondition::ApprovalNonceReused,
                 })
             ),
             "{result:?}"
@@ -5220,7 +5330,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_live_approval_refuses_changed_setting() {
         let (fx, profile) = live_approval_with_changed_setting();
@@ -5236,13 +5346,13 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn public_mint_live_continuation_refuses_changed_setting() {
         let (fx, profile) = live_approval_with_changed_setting();
         let mut request = fx.mint_request();
         request.chain = profile.chain_id;
-        request.parent = Some(crate::mainnet::AuthorizationId::random());
+        request.parent = Some(crate::checked::AuthorizationId::random());
         let before = fx.bytes();
         let result = fx.store.mint_authorization(&profile, &request);
         assert!(
@@ -5321,15 +5431,15 @@ pub(in crate::policy_state) mod tests {
             .unwrap(),
         );
         for (case, expected) in [
-            ("revoked", MainnetPrecondition::ApprovalRevoked),
-            ("consumed", MainnetPrecondition::ApprovalNonceReused),
+            ("revoked", CheckedPrecondition::ApprovalRevoked),
+            ("consumed", CheckedPrecondition::ApprovalNonceReused),
             (
                 "missing consent",
-                MainnetPrecondition::ApprovalConsentMissing,
+                CheckedPrecondition::ApprovalConsentMissing,
             ),
-            ("expired waiting", MainnetPrecondition::ApprovalExpired),
-            ("released", MainnetPrecondition::ApprovalExpired),
-            ("continuation revoked", MainnetPrecondition::ApprovalRevoked),
+            ("expired waiting", CheckedPrecondition::ApprovalExpired),
+            ("released", CheckedPrecondition::ApprovalExpired),
+            ("continuation revoked", CheckedPrecondition::ApprovalRevoked),
         ]
         .into_iter()
         .filter(|(case, _)| *case == selected)
@@ -5367,7 +5477,7 @@ pub(in crate::policy_state) mod tests {
                 request.operation.as_mut().unwrap().operation_id = OperationId::random();
             }
             if case == "continuation revoked" {
-                request.parent = Some(crate::mainnet::AuthorizationId::random());
+                request.parent = Some(crate::checked::AuthorizationId::random());
             }
             let before = fx.bytes();
             let result = fx.store.mint_authorization(&profile, &request);
@@ -5380,7 +5490,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn consent_requires_live_operation_and_use_requires_current_origin() {
         use stellar_agent_core::profile::{
@@ -5582,7 +5692,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_pruning_precedes_final_operation_eviction() {
         let mut fx = Fx::new(300_000);
@@ -5658,7 +5768,7 @@ pub(in crate::policy_state) mod tests {
     }
 
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn approval_opening_uses_authenticated_operation_origin() {
         use stellar_agent_core::profile::ProtectionSetting;
@@ -5723,7 +5833,7 @@ pub(in crate::policy_state) mod tests {
 
     /// Absent approval state refuses without a key, generation or audit row.
     #[test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     fn testnet_approval_writes_refuse_before_effects() {
         use stellar_agent_core::profile::ProtectionSetting;
@@ -5856,7 +5966,7 @@ pub(in crate::policy_state) mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(WindowStoreError::MainnetStateUnverifiable {
+                    Err(WindowStoreError::ProtectedStateUnverifiable {
                         defect: super::super::store::StateDefect::MissingFileWithGeneration,
                     })
                 ),

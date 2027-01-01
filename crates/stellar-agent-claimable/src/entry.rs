@@ -1,45 +1,29 @@
-//! Fetching `ClaimableBalanceEntry` and trustline state from Stellar RPC.
+//! Reads a claimable balance and the trustline that a claim credits.
 //!
-//! Both fetches go through [`stellar_agent_network::StellarRpcClient::get_ledger_entries`],
-//! the wallet's single RPC read boundary — there is no dedicated
-//! `getClaimableBalance` or `getTrustline` endpoint. The reads delegate to
-//! [`stellar_agent_network::fetch_claimable_balance_entry`] and
-//! [`stellar_agent_network::fetch_trustline_entry`]. All entry XDR returned
-//! by `getLedgerEntries` is decoded in `stellar-agent-network` with
-//! `stellar_agent_xdr_limits::untrusted_decode_limits`, bounding both
-//! recursion depth and allocation size against a malformed or adversarial
-//! RPC response.
-//!
-//! # `getLedgerEntries` returns `LedgerEntryData`, not `LedgerEntry`
-//!
-//! The `xdr` field of each `getLedgerEntries` result decodes to
-//! `LedgerEntryData`, not the enclosing `LedgerEntry` (which additionally
-//! carries `last_modified_ledger_seq` and an `ext` union). Sponsorship
-//! (`LedgerEntryExtensionV1.sponsoring_id`) lives on that outer `ext`, so it
-//! is not observable through this RPC call — see the crate-level
-//! documentation for why [`crate::preview::ClaimPreview`] carries no
-//! `sponsor` field.
+//! [`stellar_agent_network`] decodes the answers within the limits of
+//! `stellar_agent_xdr_limits::untrusted_decode_limits` and refuses an answer
+//! for another key.
 
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::account::extract_trustline_liabilities;
+use stellar_agent_network::{Asset, payment::payer_line};
 use stellar_xdr::{
-    AccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, ClaimableBalanceEntry,
-    ClaimableBalanceId, Hash, PublicKey, TrustLineAsset, TrustLineEntry, Uint256,
+    ClaimableBalanceEntry, ClaimableBalanceId, Hash, TrustLineAsset, TrustLineEntry,
 };
 
 use crate::error::ClaimError;
 use crate::id::BalanceId;
 
-/// Fetches the `ClaimableBalanceEntry` for `id` via `getLedgerEntries`.
+/// Fetches the claimable balance `id`.
 ///
 /// # Errors
 ///
-/// - [`ClaimError::BalanceNotFound`] when no entry exists for `id`. This is
-///   the expected outcome when the balance has already been claimed — the
-///   entry is deleted from the ledger on claim, not marked claimed.
-/// - [`ClaimError::Wallet`] wrapping the network error on RPC failure, or a
-///   `protocol.xdr_codec_failed` for malformed XDR, wrong response keys,
-///   internal IDs, data kinds or extra entries.
+/// - [`ClaimError::BalanceNotFound`] when the ledger holds no such entry. A
+///   claim deletes the entry, so a claimed balance looks like an unknown id.
+/// - [`ClaimError::Wallet`] with the network error when the read fails, or
+///   with `protocol.xdr_codec_failed` when the answer does not decode or is
+///   not exactly the requested balance.
 pub async fn fetch_claimable_balance_entry(
     client: &StellarRpcClient,
     id: &BalanceId,
@@ -53,58 +37,54 @@ pub async fn fetch_claimable_balance_entry(
     .ok_or(ClaimError::BalanceNotFound)
 }
 
-/// The claiming account's trustline state for a non-native asset, as needed
-/// by [`crate::preview::check_trustline`].
+/// The trustline facts that [`crate::preview::check_trustline`] needs.
+///
+/// Without a trustline, `exists` is `false` and the other fields are zero or
+/// `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustlineState {
-    /// Whether a trustline exists at all.
+    /// Whether the account has the trustline.
     pub exists: bool,
-    /// Whether the issuer has authorized this trustline
-    /// (`AUTHORIZED_FLAG`). Meaningless when `exists` is `false`.
+    /// Whether the issuer has fully authorized it.
     pub authorized: bool,
-    /// The trustline's limit, in stroops. Meaningless when `exists` is
-    /// `false`.
+    /// The limit, in stroops.
     pub limit: i64,
-    /// The trustline's current balance, in stroops. Meaningless when
-    /// `exists` is `false`.
+    /// The balance, in stroops.
     pub balance: i64,
+    /// The amount reserved for open buy offers, in stroops.
+    pub buying_liabilities: i64,
 }
 
 impl TrustlineState {
-    /// The state representing no trustline at all.
     const ABSENT: Self = Self {
         exists: false,
         authorized: false,
         limit: 0,
         balance: 0,
+        buying_liabilities: 0,
     };
 }
 
-/// The `AUTHORIZED_FLAG` bit (`1`) of the `TrustLineFlags` XDR enum, applied
-/// to `TrustLineEntry.flags`.
+/// `AUTHORIZED_FLAG` of the XDR enum `TrustLineFlags`.
 const AUTHORIZED_FLAG: u32 = 1;
 
-/// Fetches the trustline state for `(code, issuer)` on `account` via
-/// `getLedgerEntries`, beside the raw entry it was projected from.
+/// Fetches the trustline of `account` for `(code, issuer)`.
 ///
-/// Returns a [`TrustlineState`] with `exists: false` and no entry (not an
-/// error) when no trustline exists; callers combine the state with
-/// [`crate::preview::check_trustline`] to produce the specific
-/// `claim.trustline_*` refusal. The raw [`TrustLineEntry`] carries the fields
-/// a cross-check witness compares (balance, limit, and the raw flags).
-///
-/// The read goes through [`stellar_agent_network::fetch_trustline_entry`],
-/// which matches the answer by the requested key.
+/// A missing trustline is not an error: the state has `exists: false` and the
+/// entry is `None`. The caller refuses it with
+/// [`crate::preview::check_trustline`]. The raw entry carries what the
+/// comparison with a second endpoint needs.
 ///
 /// # Errors
 ///
-/// - [`ClaimError::Wallet`] wrapping [`ValidationError::AddressInvalid`] if
-///   `account` or `issuer` is not a valid G-strkey, or
-///   [`ValidationError::AssetInvalid`] if `code` is empty or exceeds 12
-///   bytes.
-/// - [`ClaimError::Wallet`] wrapping the network error on RPC failure, or a
-///   `protocol.xdr_codec_failed` error if the answer carries another key or
-///   an entry that does not decode to the requested trustline.
+/// Returns [`ClaimError::Wallet`] with:
+/// - [`ValidationError::AddressInvalid`] when `account` or `issuer` is not a
+///   G-strkey
+/// - [`ValidationError::AssetInvalid`] when `code` is empty or longer than 12
+///   bytes
+/// - the network error when the read fails
+/// - `protocol.xdr_codec_failed` when the answer does not decode or is not
+///   exactly the requested trustline
 pub async fn fetch_trustline_state(
     client: &StellarRpcClient,
     account: &str,
@@ -122,29 +102,65 @@ pub async fn fetch_trustline_state(
 }
 
 impl TrustlineState {
-    /// Projects a present trustline entry to the claim guard's state.
     fn from_entry(entry: &TrustLineEntry) -> Self {
         Self {
             exists: true,
             authorized: entry.flags & AUTHORIZED_FLAG != 0,
             limit: entry.limit,
             balance: entry.balance,
+            buying_liabilities: extract_trustline_liabilities(entry).0,
         }
     }
 }
 
-/// Converts a `(code, issuer)` pair to a `stellar_xdr::TrustLineAsset` for
-/// `LedgerKey::Trustline` construction.
+/// Runs the guards of [`crate::preview`], and returns the trustline of an issued
+/// asset for the comparison with a second endpoint.
 ///
-/// Duplicates the code-length-based `AlphaNum4` / `AlphaNum12` discrimination
-/// that `stellar_agent_network::builder::Asset::to_xdr_trust_line_asset`
-/// applies; that method is `pub(crate)` to the network crate and not
-/// reusable here, so this crate constructs the XDR asset directly rather
-/// than adding a cross-crate dependency for one small conversion.
+/// For XLM, and when `source` issues the asset, it reads no trustline and
+/// returns `None`: an issuer receives its own asset without one.
+///
+/// Build `preview` for the same `source`: the claimant and predicate checks
+/// read only the preview. Check the network and the readiness of `client`
+/// first, because this function does not.
+///
+/// # Errors
+///
+/// Returns the first refusal in this order: claimant, predicate, trustline
+/// read, trustline state. The first two need no request.
+pub async fn guard_claim(
+    client: &StellarRpcClient,
+    source: &str,
+    preview: &crate::preview::ClaimPreview,
+) -> Result<Option<TrustLineEntry>, ClaimError> {
+    use crate::preview::{check_trustline, require_claimant, require_predicate_satisfied};
+    require_claimant(preview)?;
+    require_predicate_satisfied(preview)?;
+    if let (Some(code), Some(issuer)) = (
+        preview.asset_code.as_deref(),
+        preview.asset_issuer.as_deref(),
+    ) {
+        let asset = Asset::Credit {
+            code: code.to_owned(),
+            issuer: issuer.to_owned(),
+        };
+        if payer_line(&asset, source).is_none() {
+            return Ok(None);
+        }
+        let (state, entry) = fetch_trustline_state(client, source, code, issuer).await?;
+        check_trustline(&state, Some(code), Some(issuer), preview.amount_stroops)?;
+        Ok(entry)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Builds the asset of the trustline key.
+///
+/// It checks `issuer` and `code` itself, so that bad input gets a
+/// `validation.*` code.
 fn code_issuer_to_trust_line_asset(code: &str, issuer: &str) -> Result<TrustLineAsset, ClaimError> {
-    let pk = stellar_strkey::ed25519::PublicKey::from_string(issuer)
+    stellar_strkey::ed25519::PublicKey::from_string(issuer)
         .map_err(|_| WalletError::Validation(ValidationError::address_argument("issuer")))?;
-    let xdr_issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
 
     let code_bytes = code.as_bytes();
     if code_bytes.is_empty() || code_bytes.len() > 12 {
@@ -155,21 +171,11 @@ fn code_issuer_to_trust_line_asset(code: &str, issuer: &str) -> Result<TrustLine
         )));
     }
 
-    if code_bytes.len() <= 4 {
-        let mut arr = [0u8; 4];
-        arr[..code_bytes.len()].copy_from_slice(code_bytes);
-        Ok(TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(arr),
-            issuer: xdr_issuer,
-        }))
-    } else {
-        let mut arr = [0u8; 12];
-        arr[..code_bytes.len()].copy_from_slice(code_bytes);
-        Ok(TrustLineAsset::CreditAlphanum12(AlphaNum12 {
-            asset_code: AssetCode12(arr),
-            issuer: xdr_issuer,
-        }))
-    }
+    let asset = Asset::Credit {
+        code: code.to_owned(),
+        issuer: issuer.to_owned(),
+    };
+    Ok(asset.to_xdr_trust_line_asset()?)
 }
 
 #[cfg(test)]
@@ -184,7 +190,7 @@ mod tests {
     use serde_json::json;
     use stellar_agent_test_support::EchoIdResponder;
     use stellar_xdr::{
-        AccountId as XdrAccountId, Asset, ClaimPredicate,
+        AccountId as XdrAccountId, AlphaNum4, Asset, AssetCode4, ClaimPredicate,
         ClaimableBalanceEntry as XdrClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant,
         ClaimantV0, LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance, LedgerKeyTrustLine,
         Limits, PublicKey as XdrPublicKey, TrustLineEntryExt, Uint256 as XdrUint256, VecM,
@@ -383,6 +389,11 @@ mod tests {
         // The raw entry is the one the state was projected from.
         let entry = entry.expect("a present trustline returns its raw entry");
         assert_eq!(entry, tl);
+        assert!(matches!(entry.asset, TrustLineAsset::CreditAlphanum4(_)));
+        assert!(matches!(
+            code_issuer_to_trust_line_asset("LONGASSET123", ISSUER_G).unwrap(),
+            TrustLineAsset::CreditAlphanum12(_)
+        ));
         assert_eq!(TrustlineState::from_entry(&entry), state);
     }
 
@@ -463,6 +474,10 @@ mod tests {
             .await
             .expect_err("invalid account must be rejected");
         assert_eq!(err.code(), "validation.address_invalid");
+        let issuer_err = fetch_trustline_state(&client, CLAIMANT_G, "USDC", "not-an-issuer")
+            .await
+            .expect_err("invalid issuer must be rejected");
+        assert_eq!(issuer_err.code(), "validation.address_invalid");
     }
 
     #[tokio::test]

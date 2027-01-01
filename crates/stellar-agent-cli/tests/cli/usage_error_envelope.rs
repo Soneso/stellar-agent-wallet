@@ -39,7 +39,7 @@ fn run(args: &[&str]) -> Output {
 /// Asserts `output` is a usage refusal: exit `1`, empty stderr, and stdout
 /// holding exactly one `validation.usage_error` envelope. Returns the
 /// envelope's message.
-fn assert_usage_error(output: &Output) -> String {
+pub(super) fn assert_usage_error(output: &Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(
@@ -89,19 +89,50 @@ fn balances_without_account_is_a_usage_error() {
 
 #[test]
 fn help_and_version_print_their_text_and_exit_zero() {
-    for (flag, expected) in [
-        ("--help", "Usage: stellar-agent"),
-        ("--version", "stellar-agent "),
+    for (args, expected) in [
+        (&["--help"][..], "Usage: stellar-agent"),
+        (&["--version"], "stellar-agent "),
+        (&["approve", "--help"], "--id <APPROVAL_ID>"),
+        (&["approve", "revoke", "--help"], "--id <APPROVAL_ID>"),
+        (&["approve", "status", "--help"], "<APPROVAL_ID>"),
+        (
+            &["mpp", "charge", "authorize", "--help"],
+            "--approval-id <APPROVAL_ID>",
+        ),
     ] {
-        let output = run(&[flag]);
+        let output = run(args);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.code(), Some(0), "{flag}: {stdout}");
-        assert!(stdout.contains(expected), "{flag}: {stdout}");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}");
+        assert!(stdout.contains(expected), "{args:?}: {stdout}");
         assert!(
             serde_json::from_str::<Value>(stdout.trim()).is_err(),
-            "{flag} prints text, not an envelope: {stdout}"
+            "{args:?} prints text, not an envelope: {stdout}"
         );
-        assert!(output.stderr.is_empty(), "{flag}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn smart_account_help_names_the_status_of_smart_accounts() {
+    for command in [
+        &["smart-account"][..],
+        &["sa"],
+        &["credentials"],
+        &["accounts", "deploy-c"],
+    ] {
+        for flag in ["-h", "--help"] {
+            let args = [command, &[flag]].concat();
+            let output = run(&args);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}");
+            assert!(
+                stdout.ends_with(
+                    "\nSmart accounts are experimental, sign on standard testnet only, and will \
+                     be rebuilt.\n"
+                ),
+                "{args:?}: {stdout}"
+            );
+        }
     }
 }
 
@@ -135,6 +166,30 @@ fn usage_diagnostic_marker_is_not_echoed() {
             }
         }
     }
+}
+
+#[test]
+fn a_wrong_choice_lists_the_accepted_values() {
+    for (args, expected) in [
+        (
+            &["profile", "enroll-rpc-credential", "--role", "tertiary"][..],
+            "the argument value is not valid: --role; accepted values: primary, secondary, oracle",
+        ),
+        (
+            &["fees", "stats", "--output", "yaml"],
+            "--output: the output format is not recognised; accepted values are 'json' and 'table'",
+        ),
+    ] {
+        assert_eq!(assert_usage_error(&run(args)), expected, "{args:?}");
+    }
+}
+
+#[test]
+fn output_without_a_value_keeps_the_help_hint() {
+    assert_eq!(
+        assert_usage_error(&run(&["fees", "stats", "--output"])),
+        "the argument value is not valid: --output; run the command with --help for the accepted arguments"
+    );
 }
 
 #[test]
@@ -245,12 +300,12 @@ fn profile_migration_refusal_omits_the_requested_name() {
     .expect("binary runs");
     assert_eq!(output.status.code(), Some(1));
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    assert_eq!(envelope["error"]["code"], "internal.unexpected_state");
+    assert_eq!(envelope["error"]["code"], "validation.config_invalid");
     assert!(
         envelope["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("migration failed:")
+            .contains("this wallet reads profile versions 2 and 3")
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("CREDMARKER7"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("CREDMARKER7"));

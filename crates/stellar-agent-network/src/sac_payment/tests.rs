@@ -7,6 +7,7 @@
 use super::*;
 use crate::fees::{FeeDistribution, FeePercentile};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::cell::RefCell;
 use stellar_agent_core::approval::{IntentBase, fixtures::sac_transfer};
 use stellar_agent_core::profile::caip2::Caip2;
@@ -106,6 +107,18 @@ impl Fixture {
             default_inclusion_bid: 100,
             policy: None,
         }
+    }
+
+    /// The unsigned envelope of this call and its data at fee `total`.
+    fn presented(&self, total: u32) -> String {
+        xdr(&envelope(
+            self.intent.base().source(),
+            (77, &Preconditions::None),
+            &self.invoke,
+            total,
+            TransactionExt::V1(self.data.clone()),
+        )
+        .unwrap())
     }
 
     fn response(&self) -> Value {
@@ -331,13 +344,7 @@ async fn sac_prepare_rebuild_refusal_precedence() {
     let mut f = Fixture::new(IntentAsset::Native, Some(100), 1);
     f.data.resources.footprint.read_only = vec![account_key(9)].try_into().unwrap();
     f.data.resource_fee = 1_000_000;
-    let presented = xdr(&envelope(
-        &f.request(),
-        &f.invoke,
-        1_000_100,
-        TransactionExt::V1(f.data.clone()),
-    )
-    .unwrap());
+    let presented = f.presented(1_000_100);
     assert_eq!(
         prepare_with(&f.rpc(), &f.request())
             .await
@@ -392,13 +399,7 @@ async fn sac_restoration_index_precedes_archived_key() {
         f.data.ext = SorobanTransactionDataExt::V1(SorobanResourcesExtV0 {
             archived_soroban_entries: indices.try_into().unwrap(),
         });
-        let presented = xdr(&envelope(
-            &f.request(),
-            &f.invoke,
-            500_100,
-            TransactionExt::V1(f.data.clone()),
-        )
-        .unwrap());
+        let presented = f.presented(500_100);
         assert_eq!(
             prepare_with(&f.rpc(), &f.request())
                 .await
@@ -428,9 +429,10 @@ async fn sac_absent_bid_disagrees_with_explicit_zero() {
             prepare_with(&f.rpc(), &request).await.unwrap_err().code(),
             INVALID
         );
-        let prepared = prepare_with(&f.rpc(), &f.request()).await.unwrap();
+        let presented = f.presented(500_000 + bid.unwrap_or(100));
+        rebuild_sac_payment(&f.request(), &presented, &caller(&f)).unwrap();
         assert_eq!(
-            rebuild_sac_payment(&request, &prepared.envelope_xdr, &caller(&f))
+            rebuild_sac_payment(&request, &presented, &caller(&f))
                 .unwrap_err()
                 .code(),
             INVALID
@@ -438,7 +440,7 @@ async fn sac_absent_bid_disagrees_with_explicit_zero() {
         let mut args = caller(&f);
         args.explicit_inclusion_bid_stroops = if bid.is_none() { Some(0) } else { None };
         assert_eq!(
-            rebuild_sac_payment(&f.request(), &prepared.envelope_xdr, &args)
+            rebuild_sac_payment(&f.request(), &presented, &args)
                 .unwrap_err()
                 .code(),
             INVALID
@@ -528,13 +530,38 @@ async fn sac_context_and_intent_disagreement() {
 
 #[tokio::test]
 async fn sac_fee_selection_and_arithmetic() {
-    for bid in [None, Some(0), Some(100)] {
+    for (bid, default) in [(None, 100), (Some(100), 99), (Some(101), 100)] {
         let f = Fixture::new(IntentAsset::Native, bid, 1_000_000);
-        let prepared = prepare_with(&f.rpc(), &f.request()).await.unwrap();
+        let mut request = f.request();
+        request.default_inclusion_bid = default;
+        let prepared = prepare_with(&f.rpc(), &request).await.unwrap();
         assert_eq!(prepared.fee.inclusion_bid_stroops, bid.unwrap_or(100));
         assert_eq!(prepared.fee.total_stroops, 500_000 + bid.unwrap_or(100));
     }
+    for (bid, default, text) in [
+        (Some(99), 100, "fee is below the minimum of 100 stroops"),
+        (
+            None,
+            99,
+            "classic_fee_per_op_stroops is below the minimum of 100 stroops",
+        ),
+    ] {
+        let f = Fixture::new(IntentAsset::Native, bid, 1_000_000);
+        let mut request = f.request();
+        request.default_inclusion_bid = default;
+        let rpc = f.rpc();
+        let error = prepare_with(&rpc, &request).await.unwrap_err();
+        assert_eq!(error.code(), "validation.amount_malformed");
+        assert_eq!(error.to_string(), text);
+        assert!(rpc.calls.borrow().is_empty());
+    }
     let f = Fixture::new(IntentAsset::Native, None, 1_000_000);
+    let mut request = f.request();
+    request.fee_choice = ClassicFeeChoice::Auto(FeePercentile::P95);
+    let mut rpc = f.rpc();
+    rpc.soroban = 0;
+    let prepared = prepare_with(&rpc, &request).await.unwrap();
+    assert_eq!(prepared.fee.inclusion_bid_stroops, 100);
     for (percentile, expected) in [
         (FeePercentile::P10, 787),
         (FeePercentile::P20, 797),
@@ -570,12 +597,12 @@ async fn sac_fee_selection_and_arithmetic() {
     for (resource, bid, cap, expected) in [
         (500_000, 100, 500_100, None),
         (500_000, 101, 500_100, Some(CAP)),
-        (1_000_000, 1, u32::MAX, Some(CAP)),
-        (u32::MAX as i64, 1, u32::MAX, Some(INVALID)),
-        (u32::MAX as i64 + 1, 0, u32::MAX, Some(INVALID)),
-        (-1, 0, u32::MAX, Some(INVALID)),
-        (0, 0, 0, None),
-        (0, 1, 0, Some(CAP)),
+        (1_000_000, 100, u32::MAX, Some(CAP)),
+        (u32::MAX as i64, 100, u32::MAX, Some(INVALID)),
+        (u32::MAX as i64 + 1, 100, u32::MAX, Some(INVALID)),
+        (-1, 100, u32::MAX, Some(INVALID)),
+        (0, 100, 100, None),
+        (0, 101, 100, Some(CAP)),
     ] {
         let mut f = Fixture::new(IntentAsset::Native, Some(bid), cap);
         f.data.resource_fee = resource;
@@ -1125,7 +1152,7 @@ async fn sac_signed_cap_maximum() {
         PinMode::CompareOnly,
     )
     .unwrap();
-    for (resource, bid) in [(u32::MAX, 0), (0, u32::MAX)] {
+    for (resource, bid) in [(u32::MAX - 100, 100), (0, u32::MAX)] {
         let mut f = Fixture::new(IntentAsset::Native, Some(bid), u32::MAX);
         f.data.resource_fee = i64::from(resource);
         let mut request = f.request();
@@ -1472,13 +1499,7 @@ async fn sac_archived_key_digest_and_retained_fees() {
     f.data.ext = SorobanTransactionDataExt::V1(SorobanResourcesExtV0 {
         archived_soroban_entries: vec![0].try_into().unwrap(),
     });
-    let presented = xdr(&envelope(
-        &f.request(),
-        &f.invoke,
-        500_100,
-        TransactionExt::V1(f.data.clone()),
-    )
-    .unwrap());
+    let presented = f.presented(500_100);
     for error in [
         prepare_with(&f.rpc(), &f.request()).await.unwrap_err(),
         rebuild_sac_payment(&f.request(), &presented, &caller(&f)).unwrap_err(),
@@ -1505,13 +1526,7 @@ async fn sac_archived_key_digest_and_retained_fees() {
         (500_001, 500_101, CAP),
     ] {
         f.data.resource_fee = resource;
-        let presented = xdr(&envelope(
-            &f.request(),
-            &f.invoke,
-            total,
-            TransactionExt::V1(f.data.clone()),
-        )
-        .unwrap());
+        let presented = f.presented(total);
         assert_eq!(
             rebuild_sac_payment(&f.request(), &presented, &caller(&f))
                 .unwrap_err()
@@ -1526,6 +1541,9 @@ async fn sac_archived_key_digest_and_retained_fees() {
 #[serial_test::serial]
 async fn sac_preparation_requires_protected_fee_evidence() {
     use ed25519_dalek::SigningKey;
+    use stellar_agent_core::approval::protected_fixtures::{
+        ProtectedConsentFixture, with_contract_payments,
+    };
     use stellar_agent_core::policy::v1::{
         canonical::canonical_bytes,
         criteria::state_store::PolicyStateStore,
@@ -1534,6 +1552,7 @@ async fn sac_preparation_requires_protected_fee_evidence() {
     };
     use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting, schema::Profile};
     use stellar_agent_test_support::EchoIdResponder;
+    use stellar_agent_test_support::webauthn::fixture_authenticator;
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer};
 
@@ -1647,7 +1666,16 @@ async fn sac_preparation_requires_protected_fee_evidence() {
 
         // Verified signed cap at exact total (500_100) passes public prepare_sac_payment & rebuild;
         // signed cap 1 stroop below (500_099) refuses even when intent cap is looser (600_000).
-        let exact_policy = build_policy(chain, Some(500_100));
+        // The exact policy also signs a classic cap below the total, which does not apply.
+        let fixture = ProtectedConsentFixture::on_chain("sac-caps", chain);
+        let body = fixture.policy_body(2, &[&fixture_authenticator()]);
+        fixture.write_signed(&with_contract_payments(&body, "unlisted", 500_100));
+        let exact_policy = fixture.current_policy();
+        let classic_cap = exact_policy
+            .protections()
+            .unwrap()
+            .classic_max_fee_per_op_stroops;
+        assert!(classic_cap < 500_100);
         let tight_policy = build_policy(chain, Some(500_099));
         let ok_srv = MockServer::start().await;
         Mock::given(method("POST"))

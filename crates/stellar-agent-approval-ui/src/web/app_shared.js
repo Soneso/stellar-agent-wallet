@@ -1,50 +1,28 @@
-// Approval-surface rendering shared by the loopback and remote inboxes.
+// Approval rendering and the inbox page, shared by the loopback and the remote
+// approval server.
 //
-// Same-origin, no build step, no external dependency. Both approval servers
-// serve THESE bytes at GET /static/app-shared.js: the loopback one from its own
-// `web::APP_SHARED_JS`, the remote one from that same const via the
-// `stellar-agent-approval-ui` dependency. There is one copy of this file, so
-// the two surfaces cannot render an approval differently.
+// Both serve these bytes at /static/app-shared.js (`web::APP_SHARED_JS`), so
+// they render an approval the same way. A page loads this file before its own
+// script, which reads the one global `stellarAgentApproval`.
 //
-// Each page loads this file first and its server-specific glue second: a
-// script element sourcing /static/app-shared.js, then one sourcing
-// /static/app.js. Two same-origin script sources, which `script-src 'self'`
-// permits; no inline script and no bundler.
+// No server-supplied value is inserted as markup, so none can become an
+// element. Build nodes with createElement and fill them with textContent.
 //
-// This file carries no literal closing script tag, in a comment or anywhere
-// else. It is always served as its own resource, so one would be harmless
-// there — but it would silently truncate any tool that inlines these bytes
-// into a page.
-//
-// # The one global
-//
-// This file publishes exactly one name, `stellarAgentApproval`, because two
-// separate <script> files cannot otherwise share a scope. Everything else stays
-// inside the IIFE. The consuming glue reads the namespace once and never adds
-// to it.
-//
-// # DOM discipline
-//
-// Every node is built with createElement and filled with textContent. Nothing
-// here assigns innerHTML or inserts markup, so no server-supplied value can
-// become an element regardless of what it contains.
-//
-// # What this file may and may not decide
-//
-// It composes readable summaries out of fields the server already rendered, and
-// converts the two absolute timestamps into readable text. It never derives a
-// value the operator consents to: the detail page's amount and destination are
-// server-rendered, and a stroop count reaching this file is shifted as a digit
-// string rather than divided, so no float rounding can move a displayed value.
+// The server renders the terms that the operator consents to. This file formats
+// only the inbox rows, the timestamps and the decision results, and it ends the
+// buttons of a decided request.
 
 var stellarAgentApproval = (function () {
   "use strict";
 
   var TEN_MINUTES_MS = 10 * 60 * 1000;
-  // Non-ASCII literals are written as escapes so the file stays reviewable
-  // in any editor and diffable byte-for-byte.
+  // Decimal places of a Stellar amount: one unit is 10^7 stroops.
+  var STROOP_DECIMALS = 7;
   var MIDDOT = "\u00B7";
   var CHEVRON = "\u203A";
+  var POLL_INTERVAL_MS = 2000;
+  var SETTLED_HEADING = "Settled or expired";
+  var SESSION_ENDED = "This session has ended. Open the approvals again.";
 
   function readIsland(id) {
     var el = document.getElementById(id);
@@ -58,14 +36,10 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  // ── Value formatting ───────────────────────────────────────────────────
-
-  // Renders a stroop count in its 7-decimal denomination. The wire carries
-  // stroops as a decimal string precisely so values above 2^53 survive; the
-  // decimal point is inserted by shifting digits, never by dividing, so the
-  // rendered value is exactly the value received. Returns null for anything
-  // that is not a plain integer, so callers can fall back rather than print a
-  // guess.
+  // A stroop count with its seven decimals. The count is a decimal string,
+  // because it can exceed 2^53. Shifting its digits keeps it exact, which a
+  // division would not. Returns null for anything but an integer, so a caller
+  // can fall back instead of showing a guess.
   function stroopsToDecimal(stroops) {
     var digits = String(stroops === null || stroops === undefined ? "" : stroops).trim();
     var negative = digits.charAt(0) === "-";
@@ -75,11 +49,11 @@ var stellarAgentApproval = (function () {
     if (!/^[0-9]+$/.test(digits)) {
       return null;
     }
-    while (digits.length <= 7) {
+    while (digits.length <= STROOP_DECIMALS) {
       digits = "0" + digits;
     }
-    var whole = digits.slice(0, digits.length - 7);
-    var fraction = digits.slice(digits.length - 7);
+    var whole = digits.slice(0, digits.length - STROOP_DECIMALS);
+    var fraction = digits.slice(digits.length - STROOP_DECIMALS);
     return (negative ? "-" : "") + whole + "." + fraction;
   }
 
@@ -90,9 +64,9 @@ var stellarAgentApproval = (function () {
     return colon === -1 ? text : text.slice(0, colon);
   }
 
-  // Returns null rather than a rendering when the amount is absent or is not a
-  // plain integer: a headline reading "null stroops" would state an amount the
-  // request does not carry, and the caller has a kind label to fall back on.
+  // Returns null when the amount is absent or not an integer, because a
+  // headline "null stroops" would state an amount that the request does not
+  // carry.
   function amountText(stroops, asset) {
     var decimal = stroopsToDecimal(stroops);
     if (decimal === null) {
@@ -159,8 +133,8 @@ var stellarAgentApproval = (function () {
     );
   }
 
-  // "today" / "yesterday" / "tomorrow" for the neighbouring local days, and the
-  // ISO date otherwise: a bare clock time is ambiguous across a day boundary.
+  // "today", "yesterday", "tomorrow" or the ISO date, because a bare clock time
+  // is ambiguous across a day boundary.
   function dayLabel(date, now) {
     var dayMs = 24 * 60 * 60 * 1000;
     var today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -184,18 +158,15 @@ var stellarAgentApproval = (function () {
 
   // The approval deadline and remaining time for a live request.
   function remainingText(unixMs) {
-    // A bare clock time is ambiguous once the expiry is not today, so the day
-    // label comes along in that case.
     var date = new Date(unixMs);
     var day = dayLabel(date, new Date());
     var when = day === "today" ? clockText(date) : day + " " + clockText(date);
     return when + " (in " + longDuration(unixMs - Date.now()) + ")";
   }
 
-  // ── Approval summaries ─────────────────────────────────────────────────
-
   var KIND_LABELS = {
     payment: "PAYMENT",
+    x402_payment: "X402 PAYMENT",
     trustline: "TRUSTLINE",
     claim: "CLAIM",
     mpp_charge: "CHARGE",
@@ -206,11 +177,11 @@ var stellarAgentApproval = (function () {
     trustline_clawback_opt_in: "CLAWBACK OPT-IN",
     inconsistent: "INCONSISTENT",
     rejected: "REJECTED",
+    consumed: "SPENT",
   };
 
-  // The two passkey kinds take the amber pill: their ceremony runs in the
-  // browser bridge, so they are the kinds an inbox cannot approve. An
-  // inconsistent entry takes it too: no surface can approve it.
+  // A passkey request runs in the browser bridge and an inconsistent entry
+  // cannot be approved, so their pill is amber.
   function isWarnKind(view) {
     var kind = (view.summary || {}).kind;
     return kind === "sign_with_passkey" || kind === "register_passkey" ||
@@ -236,8 +207,7 @@ var stellarAgentApproval = (function () {
     return memo.kind + " " + memo.value;
   }
 
-  // The row's headline: what this request is, in one line. Total over the eleven
-  // kinds, with a plain fallback for a kind this build does not know.
+  // The default is for a kind that this build does not know.
   function headlineText(view) {
     var s = view.summary || {};
     switch (s.kind) {
@@ -249,6 +219,7 @@ var stellarAgentApproval = (function () {
       case "claim":
         return "Claim balance " + s.balance_id_strkey;
       case "mpp_charge":
+      case "x402_payment":
         // Base units of an arbitrary token contract, whose decimal scale the
         // wallet does not have here.
         return /^[0-9]+$/.test(String(s.amount))
@@ -265,24 +236,21 @@ var stellarAgentApproval = (function () {
       case "trustline_clawback_opt_in":
         return "Clawback opt-in for " + s.code;
       case "inconsistent":
-        return "Inconsistent " + s.original_kind_name;
+        return "Inconsistent " + s.original_kind_text;
       case "rejected":
-        return "Rejected " + s.original_kind_name;
+        return "Rejected " + s.original_kind_text;
+      case "consumed":
+        return "Spent " + s.original_kind_text;
       default:
         return String(view.kind_name || "Approval") + " request";
     }
   }
 
-  // The row's identifying detail: toolset gates and muxed destinations wrap;
-  // other kinds truncate.
   function metaText(view) {
     var s = view.summary || {};
     switch (s.kind) {
       case "trustline":
-        var limit = s.limit_stroops == null ? "unlimited"
-          : s.limit_stroops === "0" ? "0 stroops (remove)"
-          : s.limit_stroops + " stroops";
-        return "limit " + limit + " for " + s.holder + " · memo " + memoText(s.memo);
+        return "limit " + s.limit_text + " for " + s.holder + " · memo " + memoText(s.memo);
       case "payment":
         return "to " + s.to + (s.dest_asset
           ? " · destination receives at least " + amountText(s.dest_amount_stroops, s.dest_asset) : "") +
@@ -292,10 +260,11 @@ var stellarAgentApproval = (function () {
           " stroops · sequence " + s.seq_num +
           " · asset and amount: not part of the signed claim transaction · memo " + memoText(s.memo);
       case "mpp_charge":
-        // authority and target are separate bound fields (an HTTPS authority
-        // and a path, or an MCP server and an operation name); concatenating
-        // them would read as one value.
+        // Authority and target are separate bound fields; without a separator
+        // they would read as one value.
         return s.authority + " " + MIDDOT + " " + s.target + " " + MIDDOT + " " + s.currency;
+      case "x402_payment":
+        return "to " + s.payee + " " + MIDDOT + " asset " + s.asset;
       case "rule_proposal":
         return s.smart_account_redacted + " " + MIDDOT + " " + s.chain_id;
       case "sign_with_passkey":
@@ -307,11 +276,13 @@ var stellarAgentApproval = (function () {
           " install " + s.install_id + " " + MIDDOT + " requests " + s.capability +
           " " + MIDDOT + " to " + s.destination;
       case "trustline_clawback_opt_in":
-        return s.code + " " + MIDDOT + " " + s.issuer_redacted;
+        return s.code + " " + MIDDOT + " " + s.asset_issuer;
       case "inconsistent":
         return "cannot be approved";
       case "rejected":
         return "no action required";
+      case "consumed":
+        return "outcome " + s.outcome + " " + MIDDOT + " reference " + s.tx_hash_redacted;
       default:
         return String(view.kind_name || "");
     }
@@ -325,16 +296,50 @@ var stellarAgentApproval = (function () {
     return typeof base === "string" && base !== "" ? base : null;
   }
 
-  // ── Inbox ──────────────────────────────────────────────────────────────
+  var RULES_CHANGED = "rules changed";
+  var SIGNER_CHANGED = "signer changed";
+
+  // The word a row shows in place of a deadline once no decision is open, or
+  // null while the entry still waits for one.
+  function settledWord(view, remaining) {
+    if (view.revoked) {
+      return "revoked";
+    }
+    if (view.invalidated_reason === "policy_resigned") {
+      return RULES_CHANGED;
+    }
+    if (view.invalidated_reason === "enrolled_signer_mismatch") {
+      return SIGNER_CHANGED;
+    }
+    var kind = (view.summary || {}).kind;
+    if (view.expired || !isFinite(remaining) || remaining <= 0) {
+      return "expired";
+    }
+    if (kind === "rejected") {
+      return "rejected";
+    }
+    if (kind === "consumed") {
+      return "spent";
+    }
+    return view.attested ? "approved" : null;
+  }
 
   function appendExpiry(el, view) {
     el.textContent = "";
     var remaining = Number(view.expires_at_unix_ms) - Date.now();
-    if (view.expired || !isFinite(remaining) || remaining <= 0) {
-      var gone = document.createElement("b");
-      gone.className = "soon";
-      gone.textContent = "expired";
-      el.appendChild(gone);
+    var settled = settledWord(view, remaining);
+    if (settled !== null) {
+      var word = document.createElement("b");
+      if (settled === "expired") {
+        word.className = "soon";
+      }
+      word.textContent = settled;
+      el.appendChild(word);
+      return;
+    }
+    if (view.summary && view.summary.kind === "inconsistent") {
+      // It waits for its owner but cannot be approved, so it has no deadline to
+      // approve by.
       return;
     }
     el.appendChild(document.createTextNode("approve within"));
@@ -364,9 +369,12 @@ var stellarAgentApproval = (function () {
     title.textContent = headlineText(view);
     main.appendChild(title);
     var meta = document.createElement("div");
-    var gate = view.summary && view.summary.kind === "toolset_first_invoke_gate";
+    var kindName = (view.summary || {}).kind;
     var base = muxedBase(view);
-    meta.className = "ap-meta" + (gate ? " toolset-gate" : base ? " muxed" : "");
+    meta.className = "ap-meta" + (kindName === "toolset_first_invoke_gate" ? " toolset-gate"
+      : kindName === "trustline_clawback_opt_in" ? " clawback-opt-in"
+      : kindName === "x402_payment" ? " x402-payment"
+      : base ? " muxed" : "");
     meta.textContent = metaText(view);
     main.appendChild(meta);
     if (base) {
@@ -391,18 +399,21 @@ var stellarAgentApproval = (function () {
     return row;
   }
 
-  function renderInbox(container, pending) {
+  // The rows replace the content of `container`. `heading` shows only above at
+  // least one row.
+  function renderRows(container, views, heading) {
     container.textContent = "";
-    pending.forEach(function (view) {
+    if (heading && views.length > 0) {
+      var title = document.createElement("h2");
+      title.textContent = heading;
+      container.appendChild(title);
+    }
+    views.forEach(function (view) {
       container.appendChild(approvalRow(view));
     });
-    var empty = document.getElementById("empty-state");
-    if (empty) {
-      empty.hidden = pending.length !== 0;
-    }
   }
 
-  function subtitleText(count, expiredCount) {
+  function subtitleText(count, expiredCount, expiredShown) {
     var base =
       count === 0
         ? "No requests are waiting for your decision."
@@ -410,20 +421,104 @@ var stellarAgentApproval = (function () {
           ? "1 request is waiting for your decision."
           : count + " requests are waiting for your decision.";
     if (expiredCount > 0) {
-      return base + " " + expiredCount + " expired and not shown.";
+      return base + " " + expiredCount + (expiredShown ? " expired." : " expired and not shown.");
     }
     return base;
   }
 
-  // ── Detail ─────────────────────────────────────────────────────────────
-
-  // Replaces the server-rendered raw unix-millisecond values with readable
-  // text. The raw values stay in the data- attributes, so this can re-run on a
-  // timer without losing the source of truth.
+  // Renders the inbox from its data island and polls `pollUrl` to keep it
+  // current.
   //
-  // The server chooses the surrounding sentence and marks it with
-  // `data-expiry-form`: "remaining" for a live request, "absolute" for one that
-  // can no longer be approved. Execution window text is final server text.
+  // When the list cannot be read, the page keeps what it showed and its status
+  // says that the list cannot be read. A 404 means that the session
+  // has ended, so the polling stops.
+  //
+  // A poll does not wait for the one before it, because a hanging request would
+  // then stop the inbox. Answers can arrive out of order, so one is dropped
+  // once a newer poll has brought an answer or an error. Dropping it as soon as
+  // a newer poll is sent would freeze the inbox whenever answers take longer
+  // than POLL_INTERVAL_MS.
+  function startInbox(island, pollUrl) {
+    var inbox = document.getElementById("inbox");
+    var settled = document.getElementById("settled");
+    var empty = document.getElementById("empty-state");
+    var status = document.getElementById("status");
+    var baseTitle = document.title;
+    var ended = false;
+    var newestSent = 0;
+    // The number of the newest poll that has brought an answer or an error.
+    var newestArrived = 0;
+
+    function apply(data) {
+      var count = data.pending.length;
+      renderRows(inbox, data.pending);
+      renderRows(settled, data.settled, SETTLED_HEADING);
+      empty.hidden = count !== 0;
+      document.title = count > 0 ? "(" + count + ") " + baseTitle : baseTitle;
+      // Only the loopback server counts expired entries.
+      status.textContent = subtitleText(count, data.expired_count || 0, island.include_expired);
+    }
+
+    function showUnavailable() {
+      status.textContent = status.getAttribute("data-unavailable");
+    }
+
+    // Whether what poll `number` brought still counts; if so, it is the newest
+    // arrival. Nothing counts after the session ended or after a newer poll
+    // arrived. A poll arrives twice: with its answer and with its body.
+    function arrives(number) {
+      if (ended || number < newestArrived) {
+        return false;
+      }
+      newestArrived = number;
+      return true;
+    }
+
+    function poll() {
+      newestSent += 1;
+      var number = newestSent;
+      fetch(pollUrl, { headers: { Accept: "application/json" } })
+        .then(function (r) {
+          if (!arrives(number)) {
+            return undefined;
+          }
+          if (r.status === 200) {
+            return r.json().then(function (data) {
+              if (arrives(number)) {
+                apply(data);
+              }
+            });
+          }
+          if (r.status === 404) {
+            ended = true;
+            clearInterval(timer);
+            status.textContent = SESSION_ENDED;
+            return undefined;
+          }
+          showUnavailable();
+          return undefined;
+        })
+        .catch(function (e) {
+          if (!arrives(number)) {
+            return;
+          }
+          console.error("stellar-agent approval: inbox poll failed", e);
+          showUnavailable();
+        });
+    }
+
+    if (!island.unavailable) {
+      apply(island);
+    }
+    var timer = setInterval(poll, POLL_INTERVAL_MS);
+  }
+
+  // Replaces the raw timestamps with readable text. The raw values stay in the
+  // data attributes, so a timer can run this again.
+  //
+  // `data-expiry-form` is "remaining" for an entry that was pending and
+  // consistent when the page was rendered, and "absolute" for any other. It
+  // stays the same after the expiry.
   function refreshTimestamps() {
     var line = document.getElementById("expiry-line");
     if (!line) {
@@ -444,19 +539,81 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  // Renders a decision the server accepted: its status line and, when the
-  // decision produced one, the attestation blob to hand to the commit tool.
+  var TIMESTAMP_REFRESH_MS = 1000;
+
+  // A one-shot ceremony handles its own success message outside isFinal.
+  var PRESENCE_VERIFIED = "presence_verified";
+  var APPROVED_STATUSES = ["attested", "grant_active"];
+  var FINAL_STATUSES = APPROVED_STATUSES.concat([
+    "rejected", "already_resolved", "expired", "not_found", "revoked",
+  ]);
+
+  function isFinal(data) {
+    return FINAL_STATUSES.indexOf(data.status) !== -1;
+  }
+
+  // What only an open request shows: the buttons of the standard page, of the
+  // protected consent page and of /static/revoke.js, the notes, and the deadline.
+  var OPEN_REQUEST_ELEMENTS = [
+    "approve-btn", "reject-btn", "presence-approve", "presence-reject", "presence-cancel",
+    "revoke-btn", "approve-note", "revoke-note", "expiry-line",
+  ];
+
+  // Whether the page has its final answer. All scripts of the page share it.
+  var finished = false;
+
+  // Ends the page after a final answer, a block or a canceled ceremony. The
+  // buttons go, because nothing is left to decide. The caller shows the final
+  // sentence, and no script writes another one after it.
+  // The deadline goes too, and the time for the action stays only if status
+  // names an approval, so a missing status removes both.
+  function finish(status) {
+    finished = true;
+    var approved = status === PRESENCE_VERIFIED || APPROVED_STATUSES.indexOf(status) !== -1;
+    var elements = approved ? OPEN_REQUEST_ELEMENTS : OPEN_REQUEST_ELEMENTS.concat("execution-minutes");
+    elements.forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) {
+        el.remove();
+      }
+    });
+    // A block can end the page while a decision of the standard page waits. The
+    // answer of that decision is dropped, so its progress text goes now.
+    if (document.documentElement.getAttribute("data-state") === "busy") {
+      document.getElementById("result").textContent = "";
+      setPageState("ok");
+    }
+  }
+
+  function isFinished() {
+    return finished;
+  }
+
+  // Throws on a finished page. A handler calls it before it sends and after each
+  // wait, so a late answer changes nothing. Its error handler then shows nothing
+  // either, because isFinished() is true.
+  function requireOpen() {
+    if (finished) {
+      throw new Error("This page has its final answer.");
+    }
+  }
+
+  // Renders the answer to a decision that the server did not refuse. A rule
+  // proposal also shows its attestation, which the operator gives to the agent.
+  // The remote server answers `user_mismatch` without a message, so the page
+  // shows that status itself.
   function renderResult(result, data) {
     result.textContent = "";
     result.className = "result";
     var line = document.createElement("p");
-    line.textContent = data.message || "Status: " + (data.status || "unknown");
+    line.textContent = data.message || "Status: " + data.status;
     result.appendChild(line);
 
     var blob = data.attestation;
     if (blob) {
       var note = document.createElement("p");
-      note.textContent = "Present this attestation to the matching commit tool:";
+      note.textContent =
+        "Give this attestation to your agent, which needs it to finish the request:";
       result.appendChild(note);
 
       var area = document.createElement("textarea");
@@ -488,12 +645,33 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  // Renders a decision the server REFUSED. A refusal is not a status to read
-  // past: a rejected passkey assertion, a stale CSRF value, a page whose request
-  // changed, or an entry that resolved elsewhere all mean nothing was signed,
-  // and the panel has to say so in its own treatment rather than as "Status:
-  // unknown". The server's fixed message, when it sends one, follows the code
-  // as its own paragraph.
+  // The text for a decision whose answer is lost (see readReply). The wallet may
+  // have recorded the decision, so the text does not call it refused.
+  var NO_ANSWER =
+    "No answer from the wallet, so the decision may be recorded. Reload this page to check.";
+
+  // Resolves to { ok, status, data }. `data` is null for a refusal whose
+  // complete body is not JSON. Rejects when the answer is lost: the connection
+  // breaks inside the body, or a success has a body that is not JSON. A request
+  // without any response is lost too, and its fetch rejects before this runs.
+  function readReply(response) {
+    return response
+      .json()
+      .catch(function (error) {
+        // A SyntaxError is a complete body that is not JSON; any other error
+        // is a broken connection.
+        if (response.ok || error.name !== "SyntaxError") {
+          throw error;
+        }
+        return null;
+      })
+      .then(function (data) {
+        return { ok: response.ok, status: response.status, data: data };
+      });
+  }
+
+  // Renders a refused decision in its own style, so the operator cannot read it
+  // as a success. `fallback` stands in for a body without a code.
   function renderRefusal(result, data, fallback) {
     result.textContent = "";
     result.className = "result refused";
@@ -510,32 +688,49 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  // The ceremony state the brand mark reads. "ok" / "error" / "busy".
+  // `state` is "ok", "error" or "busy"; the brand mark shows it.
   function setPageState(state) {
     document.documentElement.setAttribute("data-state", state);
   }
 
+  // WebAuthn fields travel as unpadded base64url.
+  function b64urlDecode(value) {
+    return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), function (c) {
+      return c.charCodeAt(0);
+    });
+  }
+
+  function b64urlEncode(value) {
+    var text = "";
+    new Uint8Array(value).forEach(function (byte) {
+      text += String.fromCharCode(byte);
+    });
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
   return {
+    b64urlDecode: b64urlDecode,
+    b64urlEncode: b64urlEncode,
     readIsland: readIsland,
-    stroopsToDecimal: stroopsToDecimal,
-    assetCode: assetCode,
-    amountText: amountText,
-    absoluteText: absoluteText,
-    remainingText: remainingText,
-    kindLabel: kindLabel,
-    headlineText: headlineText,
-    metaText: metaText,
-    approvalRow: approvalRow,
-    renderInbox: renderInbox,
+    renderRows: renderRows,
     subtitleText: subtitleText,
+    startInbox: startInbox,
     refreshTimestamps: refreshTimestamps,
+    TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,
     renderRefusal: renderRefusal,
+    PRESENCE_VERIFIED: PRESENCE_VERIFIED,
+    isFinal: isFinal,
+    finish: finish,
+    isFinished: isFinished,
+    requireOpen: requireOpen,
+    NO_ANSWER: NO_ANSWER,
+    readReply: readReply,
     setPageState: setPageState,
   };
 })();
 
-// Node loads the same renderers that both browser inboxes ship.
+// The Node tests load this file as a module.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = stellarAgentApproval;
 }

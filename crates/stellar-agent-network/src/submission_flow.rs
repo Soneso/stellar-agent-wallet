@@ -1,5 +1,8 @@
-//! The submission flow after the policy gate shared by the CLI and MCP server.
-//! Each binary renders the results in its own wire form.
+//! The submission steps after the policy gate that the command line and the MCP
+//! server share.
+//!
+//! They cover building the recorder, signing and sending under an
+//! authorization, settling earlier submissions, and answering a status lookup.
 
 pub(crate) mod recovery;
 mod selection;
@@ -12,48 +15,329 @@ use selection::{Subject, settlement_selection};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::{AuditWriter, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::error::{SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::{CheckedSizing, SizingOutcome};
-use stellar_agent_core::profile::receipt::{ReceiptStore, ReceiptStoreError, SubmissionReceipt};
+use stellar_agent_core::profile::receipt::{
+    ReceiptStatus, ReceiptStore, ReceiptStoreError, ReleaseEvidence, SubmissionReceipt,
+};
 use stellar_agent_core::profile::schema::{Profile, StateDirError};
+use stellar_agent_core::protected::decision::ProtectedProvenance;
+use stellar_agent_core::sac_payment::VerifiedSacPayment;
 use stellar_agent_core::wallet::WalletLifecycleError;
 
-use crate::mainnet::consumed::AuthorizationConsumed;
+use crate::checked::CheckedConsumer;
+use crate::checked::authorization::{Authorization, Transaction};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::resolve::{InvalidationStage, invalidate_unconsumed};
+use crate::cross_check::CrossCheckWitness;
 use crate::policy_state::{
     CommittedBatch, DeliveryReport, OperationRecorder, PersistedWindowStore, RECONCILE_BUDGET,
-    ReconcileReport, SubmissionHold, WindowStoreError, drain_accounting_obligations,
+    ReconcileReport, RecoverySurface, SubmissionHold, SubmissionObservation, WindowStoreError,
+    drain_accounting_obligations,
 };
+use crate::signing::envelope_signing::attach_signature_authorized;
 use crate::submission_record::repair_approval_consumption;
 use crate::{
-    IntentBinding, IntentProof, NetworkContext, OperationAttempt, SignedIntentPlan,
-    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
-    WalletSubmissionRecorder, envelope_hash_hex,
+    ApprovalTombstone, AuditWriterHandle, CheckedChain, CheckedWriteContext, IntentBinding,
+    IntentProof, Mainnet, NetworkContext, RecorderSubmitGrant, SequenceFloorHook, SignedIntentPlan,
+    Signer, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    SubmissionResult, SubmissionSignerKind, SubmitGrant, WalletSubmissionRecorder,
+    envelope_hash_hex, submit_authorized_transaction_and_wait,
 };
 
-/// Opens the submission receipt store for a profile.
+use crate::submission_record::record_unavailable;
+use stellar_agent_core::{
+    policy::{
+        ToolValueKind,
+        v1::{ValueClass, ValueEffects},
+    },
+    profile::loader::ProfileOrigin,
+};
+
+/// Observes the chain for retained signed intents before the caller builds its
+/// policy engine.
+///
+/// The observation is optional and reports no failure. A window that cannot be
+/// verified is refused by the policy gate's own state read. An endpoint that does
+/// not answer is not reported, and the intents then stay charged.
+pub async fn observe_intents(profile: &Profile, profile_name: &str) {
+    PersistedWindowStore::for_profile(profile_name)
+        .observe_before_policy(profile)
+        .await;
+}
+
+/// Observes retained signed intents, then reloads the window state of an
+/// existing policy engine.
 ///
 /// # Errors
-/// Returns a recording refusal when the store cannot be opened.
+///
+/// The refusal of the state clear or of the verified reload. The engine's state
+/// is then incomplete, so the caller must not gate on it.
+pub async fn observe_and_refresh_intents(
+    profile: &Profile,
+    profile_name: &str,
+    engine: &dyn stellar_agent_core::policy::PolicyEngine,
+) -> Result<(), crate::policy_state::WindowStoreError> {
+    let Some(state) = engine.window_state_store() else {
+        return Ok(());
+    };
+    let window = PersistedWindowStore::for_profile(profile_name);
+    window.observe_before_policy(profile).await;
+    state
+        .clear()
+        .map_err(|error| crate::policy_state::WindowStoreError::Invalid {
+            detail: error.to_string(),
+        })?;
+    window.load_into(profile_name, profile, state)
+}
+
+/// What a value verb knows about the submission it is about to make.
+pub struct SubmitRecord<'a> {
+    /// The profile the submission is made under.
+    pub profile: &'a Profile,
+    /// The profile's resolved name, which selects its stores.
+    pub profile_name: String,
+    /// The verb as it appears in `policy.toml` diagnostics.
+    pub verb: &'static str,
+    /// The registered tool name, as it appears in the audit log.
+    pub tool: &'static str,
+    /// The policy decision that admitted this submission.
+    pub policy_decision: stellar_agent_core::audit_log::PolicyDecision,
+    /// The CAIP-2 chain identifier.
+    pub chain_id: &'a str,
+    /// The value effects that the policy gate sizes.
+    pub effects: Option<&'a ValueEffects>,
+    /// Why the call or envelope has no measurable effects. Read only without
+    /// `effects`; it then sizes the call by count.
+    pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
+    /// The audit writer the caller acquired, or `None` for a synthesized
+    /// profile whose key or writer is unavailable.
+    pub audit: Option<Arc<Mutex<AuditWriter>>>,
+    /// The request ID that joins the recorder's audit rows with the caller's
+    /// other rows.
+    pub request_id: String,
+    /// The caller's clock in Unix milliseconds.
+    pub now_ms: u64,
+    /// The contract payment of the envelope being sent, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
+}
+
+/// Converts `effects` into audit legs for a submission of `tool`.
+///
+/// The destination legs of `stellar_pay` and `stellar_pay_commit` also record
+/// the SHA-256 of the complete destination, because the redacted form does not
+/// identify an address.
+///
+/// # Errors
+///
+/// `validation.address_invalid` when such a destination is not a canonical G, M
+/// or C address.
+pub fn audit_legs(
+    tool: &str,
+    effects: Option<&ValueEffects>,
+) -> Result<Vec<ValueLegRecord>, WalletError> {
+    let pay = matches!(tool, "stellar_pay" | "stellar_pay_commit");
+    effects
+        .map_or(&[][..], ValueEffects::legs)
+        .iter()
+        .map(|leg| {
+            if pay && leg.destination.is_some() {
+                ValueLegRecord::from_payment_leg(leg)
+            } else {
+                Ok(leg.into())
+            }
+        })
+        .collect()
+}
+
+/// Opens the receipt store and sizes the effects under a fresh engine, then
+/// builds the recorder.
+///
+/// The store opens first, so an unavailable store refuses before policy
+/// accounting.
+///
+/// # Errors
+///
+/// A refusal of the receipt store, of an audit leg or of policy accounting.
+pub fn build_recorder<'a>(
+    record: SubmitRecord<'a>,
+    engine: impl FnOnce(
+        &SubmitRecord<'_>,
+    ) -> Result<Arc<dyn stellar_agent_core::policy::PolicyEngine>, WalletError>,
+) -> Result<WalletSubmissionRecorder<'a>, WalletError> {
+    let receipts = open_receipts(&record.profile_name)?;
+
+    let legs = audit_legs(record.tool, record.effects)?;
+
+    let sizing = match (record.effects, record.unvalued) {
+        (Some(effects), _) => Some(engine(&record)?.record_confirmed_checked(
+            &crate::policy_view::tool_descriptor(
+                record.tool,
+                ToolValueKind::MovesValue,
+                record.chain_id,
+            ),
+            record.profile,
+            &ValueClass::Value(effects.clone()),
+        )),
+        (None, Some(reason)) => Some(engine(&record)?.size_unvalued_call(
+            &crate::policy_view::tool_descriptor(
+                record.tool,
+                ToolValueKind::OpaqueSign,
+                record.chain_id,
+            ),
+            record.profile,
+            reason,
+            record.now_ms,
+        )),
+        (None, None) => None,
+    }
+    .map(|outcome| {
+        let outcome = outcome.map_err(|error| {
+            record_unavailable(format!(
+                "the policy engine cannot account for this action: {error}"
+            ))
+        })?;
+        checked_sizing(outcome, || record_unavailable("unsupported sizing outcome"))
+    })
+    .transpose()?;
+    Ok(assemble_recorder(
+        RecorderInputs {
+            profile: record.profile,
+            profile_name: record.profile_name,
+            tool: record.tool,
+            chain_id: record.chain_id.to_owned(),
+            policy_decision: record.policy_decision,
+            legs,
+            audit: record.audit,
+            nonce_id: None,
+            request_id: record.request_id,
+            now_ms: record.now_ms,
+            provenance: None,
+            pre_exposure_ledger: None,
+            observation: None,
+            sac_payment: record.sac_payment,
+        },
+        receipts,
+        sizing,
+    ))
+}
+
+/// Builds the oracle client for checked recovery from the profile's own name.
+///
+/// `None` also when the profile yields no name. See [`settlement_oracle`].
+pub fn settlement_oracle_in(
+    profile: &Profile,
+    context: &NetworkContext,
+) -> Option<StellarRpcClient> {
+    let name = stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)?;
+    settlement_oracle(&PersistedWindowStore::for_profile(name), profile, context)
+}
+
+/// Settles the oldest due reservations before the policy gate counts them.
+///
+/// An open reservation counts against the operator's caps, so a verb asks the
+/// chain about the oldest ones first. This is not a gate. When the endpoint is
+/// unreachable, the reservations stand and the verb continues, because counting
+/// a payment that may still apply is the safe direction. A reservation past its
+/// accounting horizon expires without a chain answer.
+///
+/// `business_id` is the id the invocation names. [`reconcile_dispatch`] selects
+/// the stages from it.
+///
+/// Owed accounting obligations are delivered after every pass, also after a
+/// refused one. The writer follows the audit binding check of `origin`, so a
+/// synthesized profile records no binding.
+///
+/// The caller must verify the enablement of a protected profile first and pass
+/// clients of its verified hosts.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the reconciliation arguments plus the run's business id"
+)]
+pub async fn reconcile_open_reservations(
+    profile: &Profile,
+    profile_name: &str,
+    origin: ProfileOrigin,
+    client: &StellarRpcClient,
+    oracle: Option<&StellarRpcClient>,
+    now_ms: u64,
+    business_id: Option<&str>,
+) {
+    let receipts = match open_receipts(profile_name) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::debug!(
+                profile = %profile_name,
+                error = %e,
+                "window reconcile: receipt store unavailable; receipts are not updated by this pass"
+            );
+            None
+        }
+    };
+    let window = PersistedWindowStore::for_profile(profile_name);
+    let pass = reconcile_dispatch(
+        profile,
+        &window,
+        client,
+        oracle,
+        receipts.as_ref(),
+        now_ms,
+        business_id,
+        || accounting_audit_writer(profile, profile_name, origin),
+    )
+    .await;
+    let _ = finish_reconciliation(
+        profile,
+        profile_name,
+        &window,
+        receipts.as_ref(),
+        &pass,
+        || accounting_audit_writer(profile, profile_name, origin),
+    );
+}
+
+/// Acquires the audit writer that accounting delivery appends through.
+///
+/// # Errors
+///
+/// The refusal of [`crate::audit_acquisition::for_origin`], and
+/// `submission.record_unavailable` when a synthesized profile gets no writer.
+/// The obligations then stay owed.
+pub fn accounting_audit_writer(
+    profile: &Profile,
+    profile_name: &str,
+    origin: ProfileOrigin,
+) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
+    crate::audit_acquisition::for_origin(profile, profile_name, origin)?
+        .ok_or_else(|| record_unavailable("no audit writer is available for accounting delivery"))
+}
+
+/// Opens the submission receipt store of a profile.
+///
+/// # Errors
+///
+/// `submission.record_unavailable` when the store cannot be opened.
 pub fn open_receipts(profile_name: &str) -> Result<ReceiptStore, WalletError> {
     open_receipt_store(profile_name)
         .map_err(|detail| WalletError::Submission(SubmissionError::RecordUnavailable { detail }))
 }
 
-/// Opens the receipt store; a failure is the recording refusal text both
-/// binaries render.
 fn open_receipt_store(profile_name: &str) -> Result<ReceiptStore, String> {
     ReceiptStore::open(profile_name)
         .map_err(|e| format!("the submission receipt store could not be opened: {e}"))
 }
 
-/// Extracts certified sizing or preserves the policy refusal.
+/// Extracts the certified sizing from a policy outcome.
 ///
 /// # Errors
-/// Returns the policy denial or the caller's unsupported-outcome error.
+///
+/// The policy denial, or `unsupported()` for an outcome this version does not
+/// know.
 pub fn checked_sizing(
     outcome: SizingOutcome,
     unsupported: impl FnOnce() -> WalletError,
@@ -67,7 +351,7 @@ pub fn checked_sizing(
     }
 }
 
-/// Inputs the policy gate supplies to a submission recorder.
+/// What [`assemble_recorder`] needs besides the receipt store and the sizing.
 pub struct RecorderInputs<'a> {
     /// The governing profile.
     pub profile: &'a Profile,
@@ -77,29 +361,33 @@ pub struct RecorderInputs<'a> {
     pub tool: &'static str,
     /// The CAIP-2 chain identifier.
     pub chain_id: String,
-    /// The decision admitting the submission.
+    /// The policy decision that admitted the submission.
     pub policy_decision: PolicyDecision,
     /// The sized value legs in audit form.
     pub legs: Vec<ValueLegRecord>,
-    /// The writer acquired by the audit preflight.
+    /// The audit writer the caller acquired.
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The commit nonce prefix for audit rows.
     pub nonce_id: Option<String>,
-    /// The caller's Unix clock in milliseconds.
+    /// The request ID of the recorder's audit rows.
+    pub request_id: String,
+    /// The caller's clock in Unix milliseconds.
     pub now_ms: u64,
-    /// The mainnet policy provenance the pending row records, when the
-    /// submission proceeds under a mainnet decision.
-    pub provenance: Option<stellar_agent_core::mainnet::decision::MainnetProvenance>,
-    /// The operation attempt the submission sends, opened before the
-    /// signature; `None` for a submission without an operation record.
-    pub operation: Option<OperationAttempt>,
-    /// The independently observed lower bound before exposure.
+    /// The provenance of the protected policy decision, which the pending audit
+    /// row records.
+    pub provenance: Option<ProtectedProvenance>,
+    /// A lower bound on the ledger that can include the transaction, observed
+    /// before its signatures are exposed.
     pub pre_exposure_ledger: Option<u32>,
-    /// The primary readiness observation persisted by the recorder.
+    /// The ledger observation that the recorder stores with the submission.
     pub observation: Option<crate::policy_state::WindowObservation>,
+    /// The contract payment of the envelope being sent, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
 }
 
-/// Assembles the stores, window entries and signing sizing for a recorder.
+/// Builds a recorder for a submission without a checked authorization.
+///
+/// Without `sizing` the recorder reserves no window entries.
 pub fn assemble_recorder(
     inputs: RecorderInputs<'_>,
     receipts: ReceiptStore,
@@ -122,50 +410,161 @@ pub fn assemble_recorder(
         window,
         inputs.audit,
         inputs.nonce_id,
-        uuid::Uuid::new_v4().to_string(),
+        inputs.request_id,
         inputs.now_ms,
     );
-    let recorder = match inputs.provenance {
-        Some(provenance) => recorder.with_provenance(provenance),
-        None => recorder,
-    }
-    .with_operation(inputs.operation)
-    .with_pre_exposure_ledger(inputs.pre_exposure_ledger)
-    .with_observation(inputs.observation);
+    let recorder = attach_submission(
+        recorder,
+        inputs.provenance,
+        SubmissionObservation {
+            pre_exposure_ledger: inputs.pre_exposure_ledger,
+            observation: inputs.observation,
+        },
+        inputs.sac_payment,
+    );
     match sizing {
         Some(sizing) => recorder.with_signing_sizing(sizing),
         None => recorder,
     }
 }
 
-/// The recorder of a mainnet write, marking entry into the authorized pre-send hook.
+fn attach_submission(
+    recorder: WalletSubmissionRecorder<'_>,
+    provenance: Option<ProtectedProvenance>,
+    observation: SubmissionObservation,
+    sac_payment: Option<VerifiedSacPayment>,
+) -> WalletSubmissionRecorder<'_> {
+    let recorder = match sac_payment {
+        Some(payment) => recorder.with_sac_payment(payment),
+        None => recorder,
+    };
+    match provenance {
+        Some(provenance) => recorder.with_provenance(provenance),
+        None => recorder,
+    }
+    .with_pre_exposure_ledger(observation.pre_exposure_ledger)
+    .with_observation(observation.observation)
+}
+
+/// The recorder inputs of a checked submission, collected before its
+/// authorization is minted.
 ///
-/// The mark separates the two refusals of the submit that share a code: a
-/// refusal of the submit gate before the hook, and a refusal inside it.
+/// Every step that can fail happens before this value exists, so no failure can
+/// follow the mint while binding the recorder.
+pub struct PreparedRecorder<'a> {
+    /// The profile that the authorization is minted under.
+    pub profile: &'a Profile,
+    /// The profile's store name.
+    pub profile_name: String,
+    /// The registered tool name in audit rows.
+    pub tool: &'static str,
+    /// The CAIP-2 chain identifier.
+    pub chain_id: String,
+    /// The policy decision that admitted the submission.
+    pub policy_decision: PolicyDecision,
+    /// The sized value legs in audit form.
+    pub legs: Vec<ValueLegRecord>,
+    /// The provenance of the policy decision, which the pending audit row
+    /// records.
+    pub provenance: Option<ProtectedProvenance>,
+    /// The commit nonce prefix for audit rows.
+    pub nonce_id: Option<String>,
+    /// The caller's clock in Unix milliseconds.
+    pub now_ms: u64,
+    /// The profile's open receipt store.
+    pub receipts: ReceiptStore,
+    /// The profile's spending-window store.
+    pub window: PersistedWindowStore,
+    /// The writer of the recorder's rows and of the operation attempt's rows.
+    pub audit: AuditWriterHandle,
+    /// The request ID of those rows.
+    pub request_id: String,
+    /// The completed oracle comparison.
+    pub witness: Option<&'a CrossCheckWitness>,
+    /// The approval entry that the submission spends.
+    pub tombstone: Option<ApprovalTombstone>,
+    /// The process-local sequence floor to advance.
+    pub sequence_floor: Option<&'a dyn SequenceFloorHook>,
+    /// Whether the approval is consumed only after a toolset lease on the grant
+    /// drops. The caller must then call
+    /// [`StageMarkedRecorder::complete_owed_approval`].
+    pub deferred_approval: bool,
+    /// The contract payment of the final envelope, when it is one.
+    pub sac_payment: Option<VerifiedSacPayment>,
+}
+
+impl<'a> PreparedRecorder<'a> {
+    /// Binds the prepared inputs to the minted `authorization`.
+    ///
+    /// The recorder takes its window entries and operation attempt from the
+    /// authorization. `observation` exists only after the mint. The profile
+    /// must be the one the authorization was minted under;
+    /// [`sign_and_submit_authorized`] and the authorized pre-send hook refuse
+    /// another one.
+    #[must_use]
+    pub fn bind_authorized<C: CheckedChain>(
+        self,
+        authorization: &Authorization<C, Transaction>,
+        observation: SubmissionObservation,
+    ) -> StageMarkedRecorder<'a> {
+        let recorder = WalletSubmissionRecorder::new_authorized(
+            self.profile,
+            self.profile_name,
+            self.tool,
+            Some(self.chain_id),
+            self.policy_decision,
+            self.legs,
+            authorization,
+            self.receipts,
+            self.window,
+            Some(self.audit),
+            self.nonce_id,
+            self.request_id,
+            self.now_ms,
+        )
+        .with_witness(self.witness)
+        .with_approval(self.tombstone)
+        .with_sequence_floor(self.sequence_floor)
+        .with_deferred_approval(self.deferred_approval);
+        StageMarkedRecorder::new(attach_submission(
+            recorder,
+            self.provenance,
+            observation,
+            self.sac_payment,
+        ))
+    }
+}
+
+/// A recorder that marks when a submission enters its authorized pre-send hook.
+///
+/// A refusal before the hook and one inside it can share a wire code. The mark
+/// tells them apart, so the operation attempt is ended exactly once.
 pub struct StageMarkedRecorder<'a> {
-    inner: WalletSubmissionRecorder<'a>,
+    pub(crate) inner: WalletSubmissionRecorder<'a>,
     pre_send_entered: AtomicBool,
 }
 
 impl<'a> StageMarkedRecorder<'a> {
-    /// Wraps a recorder with an unset authorized pre-send mark.
-    pub fn new(inner: WalletSubmissionRecorder<'a>) -> Self {
+    pub(crate) fn new(inner: WalletSubmissionRecorder<'a>) -> Self {
         Self {
             inner,
             pre_send_entered: AtomicBool::new(false),
         }
     }
 
-    /// Whether submission enters [`SubmissionRecorder::pre_send_authorized`].
+    /// Whether the submission entered
+    /// [`SubmissionRecorder::pre_send_authorized`].
     #[must_use]
     pub fn pre_send_entered(&self) -> bool {
         self.pre_send_entered.load(Ordering::SeqCst)
     }
 
-    /// Ends the operation attempt as `NotSent` after a refusal with wire
-    /// code `code` that came before the authorized pre-send hook: a signer,
-    /// attach or submit refusal. Inside the hook the recorder ends the
-    /// attempt itself.
+    /// Ends the operation attempt as not sent after a refusal before the
+    /// authorized pre-send hook, with the refusal's wire `code`.
+    ///
+    /// Does nothing once the hook was entered, because the recorder then ends
+    /// the attempt itself. The store rejects this end when another recorder
+    /// already committed an exposure.
     pub fn end_refused_attempt(&self, code: &str) {
         if !self.pre_send_entered() {
             self.inner.end_unsent_attempt(code);
@@ -224,22 +623,156 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
     }
 }
 
-/// Structured recovery details for a submission with an unknown outcome.
+/// The inputs of [`sign_and_submit_authorized`].
+pub struct AuthorizedSubmissionRequest<'a, 'r, C: CheckedChain = Mainnet> {
+    /// The checked write context of the authorization's chain.
+    pub context: &'a CheckedWriteContext<C>,
+    /// The primary RPC client bound to the authorization.
+    pub client: &'a StellarRpcClient,
+    /// The bound oracle client that confirms a failure reported by the primary.
+    pub oracle: Option<&'a StellarRpcClient>,
+    /// The verb that spends the authorization.
+    pub consumer: CheckedConsumer,
+    /// Bounds the sends, their retries and the confirmation wait together.
+    pub timeout: Duration,
+    /// The unsigned transaction envelope as base64 XDR.
+    pub unsigned_xdr: &'a str,
+    /// The signer of the transaction.
+    pub signer: &'a dyn Signer,
+    /// The signer kind that the submission result reports.
+    pub signer_kind: SubmissionSignerKind,
+    /// The recorder bound to the authorization.
+    pub recorder: &'a StageMarkedRecorder<'r>,
+    /// The verb or tool that resolves an unknown outcome, named in the error
+    /// details.
+    pub reconcile_with: &'a str,
+}
+
+impl<C: CheckedChain> std::fmt::Debug for AuthorizedSubmissionRequest<'_, '_, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedSubmissionRequest")
+            .field("consumer", &self.consumer)
+            .field("timeout", &self.timeout)
+            .field("signer_kind", &self.signer_kind)
+            .field("recorder", &self.recorder)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A refusal or failure of [`sign_and_submit_authorized`].
+#[derive(Debug)]
+pub struct AuthorizedSubmissionError {
+    /// The original error.
+    pub error: WalletError,
+    /// The wire envelope of the error, with recovery details when they exist.
+    pub envelope: Envelope<()>,
+    /// Whether the failure came after the envelope was signed. With `false`, no
+    /// signed envelope exists.
+    pub signed: bool,
+}
+
+/// Signs `request.unsigned_xdr` under `authorization` and submits it through
+/// `request.recorder`.
 ///
-/// Returns `None` for every error other than a submission timeout, an
-/// already-submitted transaction and a hash mismatch: those are the
-/// submissions whose outcome the wallet does not know. For
-/// `TxAlreadySubmitted`, `envelope_hash` and the retry bound are populated
-/// only when `signed_xdr` is a signed envelope whose local transaction hash
-/// matches the blocking hash; sequence conflicts emit only `tx_hash` and
-/// `MissingBound`. `reconcile_with` names the tool or verb that resolves the
-/// outcome.
+/// 1. The recorder and the context must belong to `authorization`. Otherwise
+///    the call refuses, signs nothing and changes no record.
+/// 2. After a later refusal before the authorized pre-send hook, the call tries
+///    to invalidate the open authorization and then to end the operation attempt
+///    as not sent. A failed invalidation does not skip the second step.
+/// 3. After the hook is entered, the recorder tries to end the attempt.
+///    Invalidation is still tried, and the store refuses it once the authorization
+///    is spent.
+///
+/// `sign_stage` names the invalidation stage of a signing refusal. The caller
+/// observes the ledger before this call and completes an owed approval after
+/// it. Without the `mainnet-write` feature no mainnet authorization can exist,
+/// so only protected testnet reaches this function.
+///
+/// # Errors
+///
+/// [`AuthorizedSubmissionError`]. It never carries the signed envelope: the
+/// spend of a failed call can be released, and those bytes could still pay.
+pub async fn sign_and_submit_authorized<C: CheckedChain>(
+    request: AuthorizedSubmissionRequest<'_, '_, C>,
+    authorization: Authorization<C, Transaction>,
+    sign_stage: impl FnOnce(&WalletError) -> InvalidationStage,
+) -> Result<(String, SubmissionResult), Box<AuthorizedSubmissionError>>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
+    let failed = |error: WalletError, signed_xdr: Option<&str>| {
+        Box::new(AuthorizedSubmissionError {
+            envelope: submission_error_envelope(
+                &error,
+                signed_xdr.unwrap_or_default(),
+                request.reconcile_with,
+            ),
+            signed: signed_xdr.is_some(),
+            error,
+        })
+    };
+    let recorder = &request.recorder.inner;
+    authorization
+        .check_submission(recorder, request.context)
+        .map_err(|error| failed(error.report("sign_and_submit_authorized"), None))?;
+    let id = authorization.id();
+    let signed_xdr = match attach_signature_authorized(
+        request.unsigned_xdr,
+        request.signer,
+        request.context.network_passphrase(),
+        request.consumer,
+        &authorization,
+    )
+    .await
+    {
+        Ok(signed) => signed,
+        Err(error) => {
+            let _ =
+                invalidate_unconsumed(&recorder.window, request.context, id, sign_stage(&error));
+            request.recorder.end_refused_attempt(error.code());
+            return Err(failed(error, None));
+        }
+    };
+    match submit_authorized_transaction_and_wait(
+        request.client,
+        request.oracle,
+        &signed_xdr,
+        request.timeout,
+        request.context.network_passphrase(),
+        Some(request.signer_kind),
+        request.recorder,
+        request.consumer,
+        SubmitGrant::Tx(authorization),
+    )
+    .await
+    {
+        Ok(result) => Ok((signed_xdr, result)),
+        Err(error) => {
+            let stage = if request.recorder.pre_send_entered() {
+                InvalidationStage::PreSendRefused
+            } else {
+                InvalidationStage::SubmitGateRefused
+            };
+            let _ = invalidate_unconsumed(&recorder.window, request.context, id, stage);
+            request.recorder.end_refused_attempt(error.code());
+            Err(failed(error, Some(&signed_xdr)))
+        }
+    }
+}
+
+/// Builds the recovery details of a submission whose outcome is unknown.
+///
+/// `None` for any other error. A timeout, an already submitted transaction and
+/// a hash mismatch carry the transaction hash and recovery advice. A recording
+/// refusal carries only the envelope hash, because it does not say that the
+/// outcome is unknown. `reconcile_with` names the tool or verb that resolves
+/// the outcome.
 pub fn submission_details(
     err: &WalletError,
     signed_xdr: &str,
     reconcile_with: &str,
 ) -> Option<serde_json::Value> {
-    let WalletError::Submission(submission) = err else {
+    let WalletError::Submission(submission) = err.inner() else {
         return None;
     };
     let mut details = serde_json::Map::new();
@@ -255,12 +788,14 @@ pub fn submission_details(
             details.insert("tx_hash".to_owned(), local.clone().into());
             details.insert("server_tx_hash".to_owned(), server.clone().into());
         }
+        SubmissionError::RecordUnavailable { .. } if !signed_xdr.is_empty() => {
+            return Some(serde_json::json!({"envelope_hash":envelope_hash_hex(signed_xdr)}));
+        }
         _ => return None,
     }
-    // The envelope hash names the submission record the operator verbs
-    // address. A caller that does not hold the blocking transaction's own
-    // signed bytes reports the transaction hash alone rather than metadata
-    // derived from an unsigned envelope or another conflicting transaction.
+    // The operator verbs address a record by its envelope hash. The blocking
+    // transaction can be another one, so its hash is reported alone unless
+    // these signed bytes match it.
     let signed_xdr = match submission {
         SubmissionError::TxAlreadySubmitted { hash }
             if !signed_envelope_matches_tx_hash(signed_xdr, hash) =>
@@ -316,31 +851,58 @@ enum RetryTimeUnavailable {
     Overflow,
 }
 
-fn initial_recovery(signed_xdr: &str) -> serde_json::Value {
-    let bound = crate::operation_entry::envelope_max_time(signed_xdr)
+/// When a status check can first find that a transaction expired, in Unix
+/// milliseconds. It comes from the time limit of the envelope.
+fn retry_time_ms(envelope_xdr: &str) -> Result<u64, RetryTimeUnavailable> {
+    let bound = crate::operation_entry::envelope_max_time(envelope_xdr)
         .ok()
-        .filter(|m| *m > 0 && *m != u64::MAX);
-    let retry = bound.and_then(crate::policy_state::recovery_expiry);
+        .filter(|m| *m > 0 && *m != u64::MAX)
+        .ok_or(RetryTimeUnavailable::MissingBound)?;
+    crate::policy_state::recovery_expiry(bound).ok_or(RetryTimeUnavailable::Overflow)
+}
+
+fn initial_recovery(signed_xdr: &str) -> serde_json::Value {
     let mut result = serde_json::json!({
         "result": "NeedsEvidence",
         "reason": "RecoveryRequired",
         "next_action": "TargetedStatus",
     });
-    if let Some(retry) = retry {
-        result["earliest_retry_ms"] = retry.into();
-    } else {
-        result["retry_time_unavailable"] = serde_json::json!(if bound.is_some() {
-            RetryTimeUnavailable::Overflow
-        } else {
-            RetryTimeUnavailable::MissingBound
-        });
+    match retry_time_ms(signed_xdr) {
+        Ok(retry) => result["earliest_retry_ms"] = retry.into(),
+        Err(unavailable) => {
+            result["retry_time_unavailable"] = serde_json::json!(unavailable);
+        }
     }
     result
 }
 
-/// Renders a wallet error with submission recovery details when available.
+/// Tells the caller of a fresh protected submission what to do after the first
+/// provider reported success for `tx_hash`.
 ///
-/// An error without [`submission_details`] renders as a plain error envelope.
+/// `envelope_xdr` is the envelope that was submitted, signed or not. Its time
+/// limit gives the wait. `check_with` names the command or tool that shows the
+/// status.
+///
+/// The transaction is sent, so nothing here fails: without a usable time limit
+/// or clock the text says `later` instead of the seconds. Once the status check
+/// can find an expired transaction, it says `now`.
+#[must_use]
+pub fn sent_transaction_guidance(tx_hash: &str, envelope_xdr: &str, check_with: &str) -> String {
+    let when = match (retry_time_ms(envelope_xdr), crate::clock::now_ms()) {
+        (Ok(retry_ms), Ok(now_ms)) if now_ms >= retry_ms => "now".to_owned(),
+        (Ok(retry_ms), Ok(now_ms)) => {
+            format!("in about {} seconds", (retry_ms - now_ms).div_ceil(1_000))
+        }
+        _ => "later".to_owned(),
+    };
+    format!(
+        "The first provider reports success for transaction {tx_hash}. Do not send it again. The \
+         second provider has not confirmed it yet, so its status can be UNKNOWN. Check it {when} \
+         with {check_with}."
+    )
+}
+
+/// Renders a wallet error with its [`submission_details`], when it has any.
 pub fn submission_error_envelope(
     err: &WalletError,
     signed_xdr: &str,
@@ -352,25 +914,109 @@ pub fn submission_error_envelope(
     }
 }
 
-/// Builds the oracle client for mainnet outcome recovery, logging a construction refusal.
+const RECORD_UNAVAILABLE_CODE: &str = "submission.record_unavailable";
+
+/// An unresolved submission that reaches the surface as a typed DeFi or
+/// smart-account error instead of a [`WalletError`].
 ///
-/// Returns `None` off mainnet, when the window store cannot name the chain
-/// scope of `profile`, when the profile configures no oracle, and when the
-/// oracle client cannot be built. The recovery driver requires checked
-/// evidence from both the primary and the oracle. On testnet the paired
-/// recovery engine does not run and the legacy pass reads no oracle, so an
-/// ordinary target settles on the primary alone, while a target with
-/// protected opening provenance keeps its evidence unavailable: its status is
-/// the cached result or `UNKNOWN`, never an ordinary primary answer.
+/// A generic failure would give the caller a redacted message and no hash to
+/// reconcile.
+pub struct UnresolvedSubmission<'a> {
+    /// The stable `submission.*` code.
+    pub wire_code: &'static str,
+    /// The evidence of an earlier signed request, which the envelope reports
+    /// too.
+    pub request: Option<&'a stellar_agent_core::error::SignedRequest>,
+    /// The redacted message for the operator.
+    pub message: &'a dyn std::fmt::Display,
+    /// The complete hash of the transaction to reconcile.
+    pub tx_hash: Option<&'a str>,
+    /// The envelope hash of the submission record, when the surface has it.
+    pub envelope_hash: Option<&'a str>,
+    /// The submission timeout in seconds, for a timeout.
+    pub timeout_seconds: Option<u64>,
+}
+
+impl<'a> UnresolvedSubmission<'a> {
+    /// Reads an unresolved submission from a DeFi adapter error. `None` for any
+    /// other error.
+    #[must_use]
+    pub fn from_defi(error: &'a stellar_agent_core::error::DefiAdapterError) -> Option<Self> {
+        match error {
+            stellar_agent_core::error::DefiAdapterError::SubmissionUnresolved {
+                wire_code,
+                message,
+                tx_hash,
+                envelope_hash,
+                timeout_seconds,
+            } => Some(Self {
+                request: None,
+                wire_code,
+                message,
+                tx_hash: tx_hash.as_deref(),
+                envelope_hash: envelope_hash.as_deref(),
+                timeout_seconds: *timeout_seconds,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl UnresolvedSubmission<'_> {
+    /// A recording refusal reports only the envelope hash, because it does not
+    /// say that the outcome is unknown.
+    fn details(&self, reconcile_with: &str) -> Option<serde_json::Value> {
+        if self.wire_code == RECORD_UNAVAILABLE_CODE {
+            return self
+                .envelope_hash
+                .map(|hash| serde_json::json!({"envelope_hash":hash}));
+        }
+        let mut details = serde_json::Map::new();
+        if let Some(tx_hash) = self.tx_hash {
+            details.insert("tx_hash".to_owned(), tx_hash.into());
+        }
+        if let Some(envelope_hash) = self.envelope_hash {
+            details.insert("envelope_hash".to_owned(), envelope_hash.into());
+        }
+        if let Some(seconds) = self.timeout_seconds {
+            details.insert("timeout_seconds".to_owned(), seconds.into());
+        }
+        details.insert("outcome".to_owned(), "unknown".into());
+        details.insert("reconcile_with".to_owned(), reconcile_with.into());
+        Some(serde_json::Value::Object(details))
+    }
+
+    /// Renders the error envelope. `reconcile_with` names the tool or verb that
+    /// resolves the outcome.
+    #[must_use]
+    pub fn envelope(&self, reconcile_with: &str) -> Envelope<()> {
+        let envelope = match self.details(reconcile_with) {
+            Some(details) => {
+                Envelope::err_raw_with_details(self.wire_code, self.message.to_string(), details)
+            }
+            None => Envelope::err_raw(self.wire_code, self.message.to_string()),
+        };
+        envelope.after_signed_request(self.request)
+    }
+}
+
+/// Builds the oracle client that checked recovery compares the primary with.
+///
+/// `None` when the profile is not protected, no obligation needs recovery, the
+/// window cannot be verified, no oracle is configured, or the client cannot be
+/// built. The last case is logged. Without the oracle, checked recovery decides
+/// nothing and the reservations stand.
 pub fn settlement_oracle(
     window: &PersistedWindowStore,
     profile: &Profile,
     context: &NetworkContext,
 ) -> Option<StellarRpcClient> {
-    let scope = window.chain_scope(profile).ok()?;
-    if !scope.chain().is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return None;
     }
+    crate::policy_state::OperationStatus::new(window, profile)
+        .recovery_requirements(None)
+        .ok()??;
     match context.oracle_client(profile) {
         Ok(oracle) => oracle,
         Err(error) => {
@@ -384,53 +1030,49 @@ pub fn settlement_oracle(
     }
 }
 
-/// The outcome of a dispatch-time reconciliation pass.
+/// The outcome of a reconciliation pass.
 #[derive(Debug)]
 pub enum ReconcilePass {
-    /// The pass completes over the due reservations.
+    /// The legacy stage completed and no recovery stage ran.
     Completed(ReconcileReport),
-    /// Legacy accounting and bounded recovery completed.
+    /// The legacy stage and the recovery stage completed.
     Recovered {
-        /// Legacy accounting counts.
+        /// The counts of the legacy stage.
         legacy: ReconcileReport,
-        /// Verified recovery results, retained through the finisher.
+        /// The results of the recovery stage.
         recovery: crate::policy_state::RecoveryReport,
     },
-    /// The system clock is unavailable, so the pass is skipped.
+    /// The system clock is unavailable, so no pass ran.
     ClockUnavailable,
-    /// The primary RPC client is unavailable, so the pass is skipped.
+    /// The primary client is unavailable, so no pass ran.
     ClientUnavailable,
-    /// The pass refuses; every open reservation stands.
+    /// The legacy stage refused.
     Failed(WindowStoreError),
-    /// The legacy stage completes and the recovery stage then refuses.
+    /// The legacy stage completed and the recovery stage did not.
     ///
-    /// The refusal can follow committed sequence work and other completed
-    /// receipt projections. Sequence store and identity refusals take
-    /// precedence; a repair refusal precedes missing sequence evidence.
-    /// A checked receipt repair refusal is a store refusal. Its detail
-    /// states the sequence stage's result and names the repaired and refused
-    /// decisions, each refusal with its code and detail.
+    /// Decisions and receipts committed before the refusal stand. A refusal of
+    /// the recovery driver takes precedence over a repair refusal, and a repair
+    /// refusal over missing evidence.
     RecoveryFailed {
-        /// The completed legacy report.
+        /// The counts of the legacy stage.
         legacy: ReconcileReport,
-        /// The first recovery refusal; only validated evidence can commit,
-        /// and completed commits stand.
+        /// The refusal, or the evidence that is missing. For a repair refusal
+        /// the detail starts with the result of the driver.
         error: crate::policy_state::RecoveryError,
-        /// Readable results even when recovery or projection refuses.
+        /// The results that were readable despite the refusal.
         recovery: crate::policy_state::RecoveryReport,
     },
 }
 
-/// Logs the outcome of a dispatch-time reconciliation pass, then drains every
-/// owed accounting obligation.
+/// Logs the outcome of a reconciliation pass, then delivers every owed
+/// accounting obligation.
 ///
-/// The drain runs for every pass outcome: a skipped or refused pass leaves
-/// the durable obligations of earlier passes in place, and they are
-/// delivered here. The writer is the keyed one every value verb uses,
-/// acquired only when an audit event is owed.
+/// Delivery runs for a skipped or refused pass too, because earlier passes can
+/// have left obligations. `writer` is called only when an audit event is owed.
 ///
 /// # Errors
-/// Returns a refusal from accounting delivery or writer acquisition.
+///
+/// A refusal of the delivery or of `writer`. The obligations then stay owed.
 pub fn finish_reconciliation(
     profile: &Profile,
     profile_name: &str,
@@ -536,34 +1178,32 @@ pub fn finish_reconciliation(
     drain_accounting_obligations(window, profile, profile_name, receipts, writer)
 }
 
-/// The prefix of a recovery refusal detail whose sequence stage completed
-/// before checked receipt repair refused.
+/// Starts the detail of a repair refusal after a completed recovery driver.
 const SEQUENCES_RECOVERED: &str = "sequence recovery completed; ";
 
-/// The prefix when checked receipt repair refuses after an incomplete sequence pass.
+/// Starts the detail of a repair refusal after a driver that lacks evidence.
 const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 
-/// Runs the bounded dispatch-time reconciliation pass.
+/// Settles due reservations and recovers retained protected obligations.
 ///
-/// On a mainnet profile the pass first applies the operation store's expiry
-/// edges once, through the writer `operations_writer` acquires. A record
-/// past its window ends before any work reads it. A failure there is logged
-/// and the pass continues.
+/// The stages run in this order:
 ///
-/// Successful recovery returns [`ReconcilePass::Recovered`]. A legacy-only pass
-/// returns [`ReconcilePass::Completed`], or [`ReconcilePass::Failed`] on refusal.
-/// Earlier committed work remains committed.
+/// 1. When obligations need recovery, the operation store's expiry edges are
+///    applied, so a record past its window ends before any later stage reads
+///    it. A failure is logged and the pass continues.
+/// 2. The legacy stage settles ordinary testnet reservations on the primary's
+///    answer and expires accounting past its horizon. It keeps every other
+///    reservation pending.
+/// 3. For a protected profile the recovery driver runs once, on matching
+///    evidence of the primary and the oracle.
+/// 4. The receipts of all retained committed decisions are repaired, when
+///    `receipts` is given. A driver refusal does not prevent this.
 ///
-/// After a completed legacy stage on mainnet, the recovery stage runs the
-/// bounded recovery driver `recover_outcomes_committed` once,
-/// then repairs the receipt of every retained committed recovery decision
-/// when `receipts` and the writer are available. Idle passes repair too. On
-/// testnet the paired recovery engine does not run, so the pass returns the
-/// legacy stage's result. Accounting obligations drain in
-/// [`finish_reconciliation`].
+/// The driver and the repair need a completed legacy stage and the writer from
+/// `operations_writer`. Owed accounting is left to [`finish_reconciliation`].
 ///
-/// The pass binds no host. On mainnet the caller passes clients whose hosts
-/// the enablement verified in the same process.
+/// The pass verifies no host. For a protected profile the caller must pass
+/// clients whose hosts the enablement verified in this process.
 pub async fn reconcile_pass(
     profile: &Profile,
     window: &PersistedWindowStore,
@@ -586,8 +1226,8 @@ pub async fn reconcile_pass(
     .await
 }
 
-/// [`reconcile_pass`], appending the transitions its expiry edges and its
-/// recovery driver commit to `committed`, also when a later stage refuses.
+/// Runs [`reconcile_pass`] and appends the operation transitions it commits to
+/// `committed`, also when a later stage refuses.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the caller's batch"
@@ -617,12 +1257,10 @@ pub async fn reconcile_pass_committed(
     .await
 }
 
-/// Runs [`reconcile_pass`] without its recovery stage.
+/// Runs [`reconcile_pass`] without its recovery driver and receipt repair.
 ///
-/// An invocation whose business id is already stored replays or conflicts
-/// before it builds anything, so it sends no recovery request, changes no
-/// recovery state and repairs no checked receipt. The expiry edges and the
-/// legacy stage run unchanged.
+/// An invocation whose business id is already stored builds nothing, so it
+/// needs no recovery first.
 pub async fn reconcile_legacy_pass(
     profile: &Profile,
     window: &PersistedWindowStore,
@@ -645,8 +1283,8 @@ pub async fn reconcile_legacy_pass(
     .await
 }
 
-/// [`reconcile_legacy_pass`], appending the transitions its expiry edges
-/// commit to `committed`.
+/// Runs [`reconcile_legacy_pass`] and appends the operation transitions it
+/// commits to `committed`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the caller's batch"
@@ -676,17 +1314,13 @@ pub async fn reconcile_legacy_pass_committed(
     .await
 }
 
-/// Runs the dispatch-time pass for an invocation naming `business_id`, with
-/// the stages the shared security selection admits.
+/// Runs [`reconcile_pass`] for an invocation that names `business_id`.
 ///
-/// The full pass runs on mainnet when the business id is absent, unparsable
-/// or not stored. An invocation whose business id is already stored replays
-/// or conflicts before it builds anything, so its pass runs the legacy stage
-/// alone, as [`reconcile_legacy_pass`] does. When the stored-id read fails,
-/// the pass also runs the legacy stage alone and logs the read error once; it
-/// never fails the dispatch. On testnet the paired recovery engine does not
-/// run, so the pass is the legacy stage's. The stored-id read sends no
-/// request, so the caller's request order stays as it is.
+/// An id that is already stored replays or conflicts before anything is built.
+/// Its pass skips the recovery driver and the receipt repair, as
+/// [`reconcile_legacy_pass`] does. The same holds when the stored-id read
+/// fails, which is logged and does not fail the dispatch. An absent or
+/// unparsable id runs the full pass.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the invocation's business id"
@@ -716,9 +1350,8 @@ pub async fn reconcile_dispatch(
     .await
 }
 
-/// The pass stages: the expiry edges and the legacy stage, then the recovery
-/// stage when the caller requests it (`requested`) and the shared security
-/// selection admits it for the invocation's business id (`business_id`).
+/// `requested` permits the recovery stage; the security selection for
+/// `business_id` can still withhold it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the stage selection and the caller's batch"
@@ -749,7 +1382,10 @@ async fn reconcile_stages(
         };
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("expire"));
-    let writer = if profile.chain_id.is_mainnet() {
+    let writer = if crate::policy_state::OperationStatus::new(window, profile)
+        .recovery_requirements(None)
+        .is_ok_and(|requirements| requirements.is_some())
+    {
         Some(expire_due_operations(
             profile,
             window,
@@ -763,7 +1399,7 @@ async fn reconcile_stages(
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("legacy"));
     let legacy = match window
-        .reconcile_due(profile, client, oracle, receipts, now_ms, RECONCILE_BUDGET)
+        .reconcile_due(profile, client, receipts, now_ms, RECONCILE_BUDGET)
         .await
     {
         Ok(report) => ReconcilePass::Completed(report),
@@ -784,6 +1420,7 @@ async fn reconcile_stages(
                 &crate::policy_state::OperationStatus::new(window, profile),
                 None,
                 error.code(),
+                None,
             );
             return ReconcilePass::RecoveryFailed {
                 legacy: report.clone(),
@@ -792,7 +1429,8 @@ async fn reconcile_stages(
             };
         }
     };
-    // The one recovery driver runs first; a projection refusal never starves it.
+    // The driver runs before the receipt repair, so a repair refusal never
+    // delays recovery.
     let sequences = crate::policy_state::recovery::recover_outcomes_committed(
         window,
         profile,
@@ -800,6 +1438,7 @@ async fn reconcile_stages(
         &writer,
         None,
         false,
+        RecoverySurface::Dispatch,
         committed,
     )
     .await;
@@ -811,6 +1450,7 @@ async fn reconcile_stages(
                 &crate::policy_state::OperationStatus::new(window, profile),
                 None,
                 error.code(),
+                None,
             )
         }),
     };
@@ -827,6 +1467,7 @@ async fn reconcile_stages(
                 .refusal
                 .as_ref()
                 .is_some_and(|r| r.state_unavailable),
+            message: None,
         });
     }
     recovery_report.refresh_settlements(
@@ -839,6 +1480,7 @@ async fn reconcile_stages(
             .get_or_insert(crate::policy_state::RecoveryRefusal {
                 code: error.code(),
                 state_unavailable: false,
+                message: None,
             });
     }
     match (sequences, repaired) {
@@ -887,7 +1529,6 @@ thread_local! {
     pub(crate) static STATUS_RECOVERY_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the status lookup runs its recovery stage; always outside tests.
 fn status_recovery_enabled() -> bool {
     #[cfg(test)]
     {
@@ -899,12 +1540,12 @@ fn status_recovery_enabled() -> bool {
     }
 }
 
-/// Applies the operation store's expiry edges at `now_ms` and appends the
-/// transitions they commit to `committed`.
+/// Applies the operation store's expiry edges at `now_ms` and returns the
+/// writer for the later stages.
 ///
 /// The writer is acquired before the window lock, the order every operation
-/// step takes. Every refusal is logged: the records stay as they are, and the
-/// next pass or step applies the same edges.
+/// step takes. A refused expiry is logged only, and a later pass applies the
+/// same edges.
 fn expire_due_operations(
     profile: &Profile,
     window: &PersistedWindowStore,
@@ -945,9 +1586,10 @@ fn expire_due_operations(
     Ok(writer)
 }
 
-/// Releases the consent evidence of records a recovery pass ended, after the
-/// pass returns and outside the window lock. A failure leaves the evidence
-/// for the next admission, recovery or revocation and changes no outcome.
+/// Releases the consent evidence of records that recovery ended.
+///
+/// It runs outside the window lock. A failure changes no outcome and leaves the
+/// evidence for a later sweep.
 fn release_ended_after_recovery(window: &PersistedWindowStore, profile: &Profile) {
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("release"));
@@ -961,81 +1603,178 @@ fn release_ended_after_recovery(window: &PersistedWindowStore, profile: &Profile
     }
 }
 
-/// Inputs for reconciling and displaying one transaction.
+/// The inputs of one status lookup.
 pub struct StatusRequest<'a> {
     /// The governing profile.
     pub profile: &'a Profile,
     /// The profile's store name.
     pub profile_name: &'a str,
-    /// The validated transaction hash.
+    /// The transaction hash in lowercase hexadecimal.
     pub tx_hash: &'a str,
-    /// The authenticated spending-window store.
+    /// The profile's spending-window store.
     pub window: &'a PersistedWindowStore,
     /// The primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// The mainnet settlement oracle, when available; the testnet lookup reads none.
+    /// The oracle for checked recovery, when one is available.
     pub oracle: Option<&'a StellarRpcClient>,
-    /// Starts one fresh bounded evidence run for this hash's stopped attempt,
-    /// before its retry time or after its runs are exhausted. The run resets
-    /// the attempt's run count to one, signs and sends nothing, and refuses a
-    /// live lease, an earlier clock and unusable metadata. Defaults to false.
+    /// Starts one new bounded evidence run for a stopped attempt of this hash,
+    /// before its retry time or after its runs are used up. The run count
+    /// starts again at one.
+    ///
+    /// The run signs and sends nothing. It is refused while another run holds
+    /// the lease, when the clock went back, and when the metadata is unusable.
     pub retry_recovery: bool,
+    /// The surface that runs the lookup, which the audit row of a checked
+    /// recovery subject names.
+    pub surface: RecoverySurface,
 }
 
-/// The chain observation and the records after reconciliation and delivery.
+/// What a status lookup reports after its settlement and repair steps.
 #[derive(Debug)]
 pub struct StatusOutcome {
-    /// Recovery results for authenticated mainnet classic attempts and
-    /// detached subjects, and the cached results of a protected testnet
-    /// target.
+    /// The recovery results of the transaction. Empty for a hash that the
+    /// primary endpoint answers for.
     pub recovery: crate::policy_state::RecoveryReport,
-    /// Authenticated progress after repair, with any current repair failure marked pending.
+    /// The authenticated progress of the submission. A receipt that could not
+    /// be repaired is marked as pending.
     pub progress: Option<crate::policy_state::operations::SubmissionProgress>,
-    /// Checked recovery status or UNKNOWN for a wallet-owned mainnet subject
-    /// and a protected testnet target; otherwise the endpoint's status.
+    /// The status from checked recovery, or `UNKNOWN` when the wallet manages
+    /// the transaction and holds no decision. For any other hash, the primary
+    /// endpoint's status.
     pub chain_status: String,
-    /// The including ledger, when known.
+    /// The ledger that includes the transaction, when known.
     pub ledger: Option<u32>,
-    /// The resulting submission receipt.
+    /// The receipt after the lookup's steps.
     pub record: Option<SubmissionReceipt>,
-    /// The resulting open reservation.
+    /// The reservation still open after the lookup's steps.
     pub reservation: Option<SubmissionHold>,
-    /// Whether the reservation belongs to the receipt.
+    /// Whether the open reservation belongs to `record`. `false` without a
+    /// receipt.
     pub reservation_open: bool,
 }
 
-/// A status failure whose wire rendering belongs to the caller.
+/// Why a status lookup failed. The caller renders the wire form.
 #[derive(Debug)]
 pub enum StatusFailure {
-    /// The authenticated window cannot be read.
+    /// The window could not be read or verified.
     WindowUnreadable(WindowStoreError),
-    /// Opening the receipt store fails; `detail` is the recording refusal text.
+    /// The receipt store could not be opened.
     ReceiptStoreOpen {
-        /// The refusal text the caller renders as `submission.record_unavailable`.
+        /// The refusal text.
         detail: String,
     },
-    /// Reading a receipt fails.
+    /// A receipt could not be read.
     ReceiptStoreRead(ReceiptStoreError),
-    /// The system clock cannot be read.
+    /// The system clock could not be read.
     ClockUnavailable(WalletLifecycleError),
-    /// Reconciliation refuses after accounting delivery is attempted.
+    /// Reconciliation refused. Owed accounting was offered for delivery first.
     ReconcileRefused(WindowStoreError),
-    /// Resolving the approval store directory fails.
+    /// The approval store directory could not be resolved.
     ApprovalDirUnavailable(StateDirError),
-    /// Repairing approval consumption, or the receipt acknowledgement of that
-    /// consumption, refuses. A checked outcome projection refusal is logged
-    /// and refuses no status lookup.
+    /// The approval of the transaction could not be marked as consumed. A
+    /// refused receipt repair is logged instead and fails no lookup.
     RepairRefused(WalletError),
-    /// Querying the chain fails.
-    ChainQueryFailed(NetworkError),
-    /// The selectors name no retained operation or two different ones.
+    /// The status query of the primary endpoint failed.
+    ChainQueryFailed(WalletError),
+    /// The selectors name no retained operation, or two different ones.
     SelectorRefused(WalletError),
 }
 
-/// Resolves a status call's selectors from the authenticated window, on
-/// either network, before any settlement readiness, client or
-/// reconciliation. The read uses window authentication keys only and sends
-/// no request.
+impl StatusFailure {
+    /// Maps the failure to its wire code and message.
+    ///
+    /// The caller supplies the message of a clock failure and the whole pair of
+    /// a chain query failure, because the surfaces differ there.
+    pub fn to_wire_error(
+        self,
+        clock_message: impl FnOnce(WalletLifecycleError) -> String,
+        chain_error: impl FnOnce(WalletError) -> (&'static str, String),
+    ) -> (&'static str, String) {
+        match self {
+            Self::WindowUnreadable(e) => (
+                e.submission_code(),
+                format!("the spending-window file could not be read: {e}"),
+            ),
+            Self::ReceiptStoreOpen { detail } => ("submission.record_unavailable", detail),
+            Self::ApprovalDirUnavailable(e) => ("submission.record_unavailable", e.to_string()),
+            Self::ReceiptStoreRead(e) => (
+                "submission.record_unavailable",
+                format!("the submission receipt store could not be read: {e}"),
+            ),
+            Self::ClockUnavailable(e) => ("wallet.clock_error", clock_message(e)),
+            Self::ReconcileRefused(e) => (e.submission_code(), e.to_string()),
+            Self::RepairRefused(e) | Self::SelectorRefused(e) => (e.code(), e.message()),
+            Self::ChainQueryFailed(e) => chain_error(e),
+        }
+    }
+}
+
+/// The receipt fields that `tx status` and `stellar_transaction_status` both
+/// display.
+///
+/// The caller adds any destination field.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReceiptStatusProjection {
+    /// The envelope hash the record is stored under.
+    pub envelope_hash: String,
+    /// The label of the receipt's status.
+    pub status: &'static str,
+    /// The wire code of a failed submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    /// The ledger the receipt records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<u32>,
+    /// The source account, reduced to its first five and last five characters.
+    pub source_redacted: String,
+    /// The sequence number the transaction uses.
+    pub sequence: i64,
+    /// Whether the transaction, or other signed material of its operation, may
+    /// have left the wallet.
+    pub submitted: bool,
+    /// Whether its spending-window reservation is still open.
+    pub reservation_open: bool,
+    /// The code of the release or accounting expiry that the receipt records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_code: Option<&'static str>,
+    /// The fixed text `"unavailable"`, because no receipt field proves a
+    /// settlement.
+    pub settlement_evidence: &'static str,
+    /// The identifier of the accounting decision that the receipt was written
+    /// from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement_decision_id: Option<String>,
+}
+
+impl ReceiptStatusProjection {
+    /// Projects the display fields of `receipt`.
+    #[must_use]
+    pub fn from_receipt(receipt: &SubmissionReceipt, reservation_open: bool) -> Self {
+        Self {
+            envelope_hash: receipt.envelope_hash.clone(),
+            status: receipt.status.label(),
+            failure_code: match &receipt.status {
+                ReceiptStatus::Failed { code } => Some(code.clone()),
+                _ => None,
+            },
+            ledger: receipt.ledger,
+            source_redacted: stellar_agent_core::observability::redact_strkey_first5_last5(
+                &receipt.source,
+            ),
+            sequence: receipt.sequence,
+            submitted: receipt.submitted,
+            reservation_open,
+            release_code: receipt.release_code.map(ReleaseEvidence::code),
+            settlement_evidence: "unavailable",
+            settlement_decision_id: receipt.settlement_decision_id.clone(),
+        }
+    }
+}
+
+/// Resolves the selectors of a status call from the verified window.
+///
+/// It sends no request and needs no settlement readiness, so the caller can
+/// learn from the target which readiness to verify.
 ///
 /// # Errors
 ///
@@ -1052,7 +1791,8 @@ pub fn select_status(
         .map_err(StatusFailure::SelectorRefused)
 }
 
-/// Projects the targeted operation from the window as the status call left it.
+/// Projects the target's operation from the current window. `None` when the
+/// target names no operation or the window no longer holds it.
 ///
 /// # Errors
 ///
@@ -1070,7 +1810,6 @@ pub fn operation_projection(
         .map_err(StatusFailure::WindowUnreadable)
 }
 
-/// Logs the refusal without inferring release state from the failed call.
 pub(crate) fn warn_status_recovery_refusal(
     profile_name: &str,
     error: &crate::policy_state::RecoveryError,
@@ -1083,18 +1822,23 @@ pub(crate) fn warn_status_recovery_refusal(
     );
 }
 
-/// One audit-writer acquisition shared by the status steps after
-/// reconciliation. The first step that needs the writer acquires it, and a
-/// refusal is cached too, so no later step acquires again.
+/// Acquires the audit writer at most once for the steps of one status lookup.
+///
+/// A refusal is kept too, so no later step tries again.
 struct OnceWriter<F> {
     acquire: F,
     state: WriterState,
+    writer_locked: bool,
 }
 
 enum WriterState {
     Unacquired,
     Acquired(Arc<Mutex<AuditWriter>>),
-    Refused(Option<WalletError>),
+    Refused {
+        error: Option<WalletError>,
+        // The drain takes the error before the receipt repair reports it.
+        refusal: crate::policy_state::RecoveryRefusal,
+    },
 }
 
 impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
@@ -1102,13 +1846,27 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
         if matches!(self.state, WriterState::Unacquired) {
             self.state = match (self.acquire)() {
                 Ok(writer) => WriterState::Acquired(writer),
-                Err(error) => WriterState::Refused(Some(error)),
+                Err(error) => {
+                    self.writer_locked = matches!(
+                        error,
+                        WalletError::Validation(
+                            stellar_agent_core::ValidationError::AuditWriterLocked { .. }
+                        )
+                    );
+                    WriterState::Refused {
+                        refusal: crate::policy_state::RecoveryRefusal {
+                            code: error.code(),
+                            state_unavailable: false,
+                            message: Some(error.message()),
+                        },
+                        error: Some(error),
+                    }
+                }
             };
         }
         &mut self.state
     }
 
-    /// The acquired writer, or `None` after a refusal.
     fn handle(&mut self) -> Option<Arc<Mutex<AuditWriter>>> {
         match self.result() {
             WriterState::Acquired(writer) => Some(Arc::clone(writer)),
@@ -1116,7 +1874,7 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
         }
     }
 
-    /// The acquired writer, or the cached refusal for the drain to report.
+    /// The writer or the kept refusal. A refusal can be taken only once.
     #[expect(
         clippy::expect_used,
         reason = "the drain's FnOnce consumes a refusal once"
@@ -1124,39 +1882,37 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
     fn for_drain(&mut self) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
         let result = match self.result() {
             WriterState::Acquired(writer) => Some(Ok(Arc::clone(writer))),
-            WriterState::Refused(refusal) => refusal.take().map(Err),
+            WriterState::Refused { error, .. } => error.take().map(Err),
             WriterState::Unacquired => None,
         };
-        // result acquires first, and only the drain's FnOnce takes the error.
+        // The drain takes its writer at most once, so the refusal is still
+        // here.
         result.expect("the status drain consumes its writer result once")
     }
 }
 
-/// Reconciles one transaction and reads its resulting receipt and reservation.
+/// Settles and reads one transaction by its hash.
 ///
-/// One shared security selection decides the lookup's steps from the
-/// authenticated window. Wallet-owned mainnet hashes use checked recovery
-/// evidence or UNKNOWN without a primary lookup. A testnet hash that selects
-/// an operation or tombstone with protected opening provenance does the
-/// same from its cached results: its paired recovery engine does not run
-/// here, an attempt without a checked decision reports `NeedsEvidence` with
-/// its stored reason, and `retry_recovery` changes nothing. A selected
-/// tombstone without a checked decision reports UNKNOWN with no recovery
-/// object. Every other hash, ordinary testnet included, retains the primary
-/// lookup, whose answer settles only an ordinary exposure.
+/// The security selection of the verified window decides who answers:
 ///
-/// Mainnet recovery and accounting delivery use the caller's audit writer.
-/// After reconciliation, recovery, the drain and receipt repair share one
-/// writer acquisition, made by the first of them that needs it.
+/// - For a transaction that the wallet manages under protection, only a checked
+///   decision counts. Without one the status is `UNKNOWN`. Checked recovery
+///   can read both endpoints, but the primary's own status never replaces it.
+/// - Every other hash gets the primary endpoint's status. That answer settles
+///   only an ordinary testnet exposure.
 ///
-/// For a mainnet hash and a protected testnet target, after accounting
-/// delivery, the lookup repairs the checked receipt of the transaction's
-/// committed recovery decision. A repair refusal is logged with its code and
-/// detail, and the lookup continues. Approval repair then reads the receipt
-/// again.
+/// Checked recovery runs only while the profile is protected. After it, owed
+/// accounting is delivered, and the receipts of committed decisions and the
+/// approval's consumption are repaired. A refusal of recovery, of the delivery
+/// or of a receipt repair is logged and fails no lookup.
+///
+/// For a protected profile the caller must pass clients whose hosts the
+/// enablement verified in this process. Without that, it calls
+/// [`transaction_status_unsettled`].
 ///
 /// # Errors
-/// Returns the typed failure at the step that refuses the status lookup.
+///
+/// The [`StatusFailure`] of the first step that refuses the lookup.
 pub async fn transaction_status(
     request: StatusRequest<'_>,
     approval_dir: impl FnOnce() -> Result<PathBuf, StateDirError>,
@@ -1171,14 +1927,8 @@ pub async fn transaction_status(
     .await
 }
 
-/// [`transaction_status`], appending the transitions its recovery driver
-/// commits to `committed`, also when a later step refuses the lookup.
-///
-/// On mainnet the caller passes clients whose hosts the enablement verified
-/// in the same process.
-///
-/// # Errors
-/// The errors of [`transaction_status`].
+/// Runs [`transaction_status`] and appends the transitions its recovery driver
+/// commits to `committed`, also when a later step refuses.
 pub(crate) async fn transaction_status_committed(
     request: StatusRequest<'_>,
     approval_dir: impl FnOnce() -> Result<PathBuf, StateDirError>,
@@ -1188,21 +1938,20 @@ pub(crate) async fn transaction_status_committed(
     status_lookup(request, approval_dir, writer, committed, true).await
 }
 
-/// [`transaction_status`] without its settlement steps, for a target whose
-/// protected settlement readiness is not verified: a mainnet profile with no
-/// verified enablement, or a protected testnet target whose profile cannot
-/// pass the protected enablement check.
+/// Reads one transaction without settling anything, for a target whose
+/// protected settlement readiness is not verified.
 ///
-/// It runs no reconciliation, no recovery stage, and no release, so no
-/// reservation, hold, or outcome changes. It reads the cached recovery
-/// results, delivers owed accounting obligations, repairs the receipts of
-/// committed decisions and approval consumption, reports `UNKNOWN` for every
-/// wallet-owned mainnet subject and protected testnet target without a
-/// checked decision, and asks the primary endpoint only for any other hash.
-/// The delivery and the repairs write the window, the receipts and the audit
-/// log, so the call is not read-only.
+/// It runs no reconciliation and no recovery, so an unverified host decides no
+/// outcome and releases no reservation. A managed transaction without a checked
+/// decision reports `UNKNOWN`.
+///
+/// The call still writes. It delivers owed accounting and repairs the receipts
+/// of committed decisions and the approval's consumption. Without the audit
+/// writer it reports the refusal in recovery. A held lock needs no action
+/// when the checked decision already has its receipt projection.
 ///
 /// # Errors
+///
 /// The errors of [`transaction_status`], except a reconciliation refusal.
 pub async fn transaction_status_unsettled(
     request: StatusRequest<'_>,
@@ -1219,8 +1968,6 @@ pub async fn transaction_status_unsettled(
     .await
 }
 
-/// The status lookup; `settle` runs reconciliation, the recovery stage and
-/// its release.
 async fn status_lookup(
     request: StatusRequest<'_>,
     approval_dir: impl FnOnce() -> Result<PathBuf, StateDirError>,
@@ -1236,6 +1983,7 @@ async fn status_lookup(
         client,
         oracle,
         retry_recovery,
+        surface,
     } = request;
     let held = window
         .pending_reservations(profile)
@@ -1247,39 +1995,28 @@ async fn status_lookup(
     let receipt = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
+    let envelope_hash = receipt
+        .as_ref()
+        .map(|r| r.envelope_hash.as_str())
+        .or_else(|| held.as_ref().map(|r| r.id.as_str()));
     let selection = settlement_selection(
         profile,
         window,
         Subject::Transaction {
             tx_hash,
-            recorded: receipt.is_some() || held.is_some(),
+            envelope_hash,
         },
     )
     .map_err(StatusFailure::WindowUnreadable)?;
     let wallet_owned = selection.managed;
-    let envelope_hash = receipt
-        .as_ref()
-        .map(|r| r.envelope_hash.as_str())
-        .or_else(|| held.as_ref().map(|r| r.id.as_str()));
-    // The caller asked about this transaction by name, so the reservation and
-    // the receipt reconcile together with no budget. A submission whose
-    // receipt is missing reconciles from its authenticated reservation.
-    // On mainnet, and for a testnet exposure the exposure classification
-    // keeps, this legacy pass sends no chain request and keeps unexpired
-    // reservations pending. On mainnet the recovery stage below checks
-    // primary and oracle evidence for authenticated classic attempts.
+    // The caller names this transaction, so the minimum age of a dispatch pass
+    // does not apply. The authenticated reservation supplies the envelope when
+    // the receipt is missing.
     if settle && let Some(envelope_hash) = envelope_hash {
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;
         match window
-            .reconcile_one(
-                profile,
-                client,
-                oracle,
-                Some(&receipts),
-                envelope_hash,
-                now_ms,
-            )
+            .reconcile_one(profile, client, Some(&receipts), envelope_hash, now_ms)
             .await
         {
             Ok(report) if report.receipt_write_failed > 0 => tracing::warn!(
@@ -1288,9 +2025,8 @@ async fn status_lookup(
             ),
             Ok(_) => {}
             Err(error) => {
-                // A refused pass leaves the obligations of earlier calls in
-                // place; they are delivered before the refusal returns. The
-                // drain logs its own refusal and leaves the obligations owed.
+                // Earlier calls can have left obligations, so they are offered
+                // before the refusal returns. The drain logs its own refusal.
                 let _ = drain_accounting_obligations(
                     window,
                     profile,
@@ -1305,14 +2041,14 @@ async fn status_lookup(
     let mut writer = OnceWriter {
         acquire: writer,
         state: WriterState::Unacquired,
+        writer_locked: false,
     };
     let mut sequences = "not run";
     let mut recovery_report = crate::policy_state::RecoveryReport::default();
-    // A protected testnet target reads its cached projection only: its paired
-    // recovery engine does not run, and no primary answer replaces it.
-    if selection.cached
-        && status_recovery_enabled()
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
+    let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
+    let cached_hash = hash.filter(|_| selection.cached);
+    if status_recovery_enabled()
+        && let Some(hash) = cached_hash
     {
         let status = crate::policy_state::OperationStatus::new(window, profile);
         recovery_report = crate::policy_state::RecoveryReport::read(
@@ -1332,6 +2068,7 @@ async fn status_lookup(
                 &handle,
                 Some(&hash),
                 retry_recovery,
+                surface,
                 committed,
             )
             .await;
@@ -1352,38 +2089,45 @@ async fn status_lookup(
                             &status,
                             Some(&hash),
                             error.code(),
+                            None,
                         )
                     });
                     warn_status_recovery_refusal(profile_name, &error);
                 }
             }
-        } else if let WriterState::Refused(Some(error)) = &writer.state {
-            recovery_report =
-                crate::policy_state::RecoveryReport::refused(&status, Some(&hash), error.code());
+        } else if let WriterState::Refused { refusal, .. } = &mut writer.state {
+            recovery_report = crate::policy_state::RecoveryReport::refused(
+                &status,
+                Some(&hash),
+                refusal.code,
+                refusal.message.take(),
+            );
         }
     }
-    // The status answer does not depend on the drain: a refusal is logged by
-    // the drain and leaves the obligations owed for a later call.
+    // The answer does not depend on the drain, which logs its own refusal.
     let _ = drain_accounting_obligations(window, profile, profile_name, Some(&receipts), || {
         writer.for_drain()
     });
-    let repair = if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
+    let repair = if let Some(hash) = cached_hash {
         writer.handle().map(|writer| {
             recovery::repair_committed_receipts(window, profile, &receipts, &writer, Some(&hash))
         })
     } else {
         Some(Ok(()))
     };
+    if repair.is_none()
+        && let WriterState::Refused { refusal, .. } = writer.state
+    {
+        recovery_report.refusal.get_or_insert(refusal);
+    }
     if let Some(Err(refused)) = &repair {
         recovery_report
             .refusal
             .get_or_insert(crate::policy_state::RecoveryRefusal {
                 code: refused.code(),
                 state_unavailable: false,
+                message: None,
             });
-        // The status answer stands; a later call repeats the refused repair.
         tracing::warn!(
             profile = %profile_name,
             code = refused.code(),
@@ -1392,8 +2136,8 @@ async fn status_lookup(
             "transaction status: checked receipt repair refused; completed work remains committed"
         );
     }
-    // Approval repair reads the projected receipt and window on both networks.
-    // Durable NotSent evidence excludes consumption without independent exposure.
+    // Read again: the repair above can have changed the receipt whose approval
+    // is repaired next.
     let projected = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
@@ -1410,24 +2154,31 @@ async fn status_lookup(
         )
         .map_err(StatusFailure::RepairRefused)?;
     }
-    if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
-        recovery_report.refresh_settlements(
-            &crate::policy_state::OperationStatus::new(window, profile),
-            Some(&hash),
-        );
-    }
-    let mut progress = if selection.cached
-        && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
-    {
-        crate::policy_state::OperationStatus::new(window, profile)
+    let (mut progress, complete) = if let Some(hash) = cached_hash {
+        let status = crate::policy_state::OperationStatus::new(window, profile);
+        recovery_report.refresh_settlements(&status, Some(&hash));
+        let progress = status
             .submission_progress(&hash)
-            .map_err(StatusFailure::WindowUnreadable)?
+            .map_err(StatusFailure::WindowUnreadable)?;
+        // A failed state read takes precedence over the writer refusal.
+        let complete = writer.writer_locked
+            && !recovery_report
+                .refusal
+                .as_ref()
+                .is_some_and(|r| r.state_unavailable)
+            && match &progress {
+                Some(p) => p.decision.is_some() && !p.projection_pending,
+                None => status
+                    .detached_receipts_projected(&hash)
+                    .map_err(StatusFailure::WindowUnreadable)?,
+            };
+        (progress, complete)
     } else {
-        None
+        (None, false)
     };
-    if let Some(progress) = &mut progress
+    if complete {
+        recovery_report.refusal = None;
+    } else if let Some(progress) = &mut progress
         && progress.decision.is_some_and(|decision| {
             repair.as_ref().is_none_or(|result| {
                 result
@@ -1456,7 +2207,6 @@ async fn status_lookup(
             let (status, ledger) = subject.chain_status();
             (status.to_owned(), ledger)
         } else {
-            let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
             let checked = crate::policy_state::OperationStatus::new(window, profile)
                 .detached_projections(hash.as_ref())
                 .map_err(StatusFailure::WindowUnreadable)?;
@@ -1470,8 +2220,7 @@ async fn status_lookup(
                     .to_owned(),
                     Some(decision.ledger),
                 ),
-                // A compacted tombstone keeps no attempt to recover: its
-                // stored projection is the answer, with no recovery object.
+                // A compacted record keeps no attempt to recover.
                 None if selection.tombstone => ("UNKNOWN".to_owned(), None),
                 None => {
                     let reason = if settle {
@@ -1495,7 +2244,7 @@ async fn status_lookup(
             .map_err(StatusFailure::ChainQueryFailed)?;
         (chain.status, chain.ledger)
     };
-    // Both reads reflect reconciliation and the projection of owed accounting decisions.
+    // Read again, because the steps above can have settled both.
     let reservation = window
         .pending_reservations(profile)
         .map_err(StatusFailure::WindowUnreadable)?
@@ -1520,16 +2269,14 @@ async fn status_lookup(
     })
 }
 
-/// Returns true when `value` is 64 lowercase hex characters.
+/// Whether `value` is 64 lowercase hexadecimal characters.
 pub fn is_tx_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
+    is_lower_hex(value, SHA256_HEX_LEN)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1547,13 +2294,13 @@ mod tests {
     /// `NotSent`.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn reconcile_pass_runs_expire_due() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, TTL_MS};
+        use crate::checked::fixtures::{self, LedgerFixture, TTL_MS};
         const NOW: u64 = 1_800_000_000_000;
         let fx = LedgerFixture::new("reconcile-expire", NOW);
         let unsigned = fixtures::unsigned_envelope();
@@ -1578,24 +2325,36 @@ mod tests {
         );
     }
 
-    /// Without `mainnet-write` the full and the legacy dispatch pass both
-    /// hand their expiry edge to the caller's batch.
+    /// Full and legacy passes retain Mainnet and disabled protected Testnet
+    /// expiry edges in both feature builds.
     #[tokio::test]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn flow_batches_keep_expiry_edges_without_the_mainnet_feature() {
+    async fn flow_batches_keep_retained_expiry_edges() {
         use crate::operation_entry::tests::{StoreLinked, batch_edges};
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for legacy in [false, true] {
-            let linked = StoreLinked::new();
-            let attempt = linked.begin(&mut CommittedBatch::default()).unwrap();
+        for (testnet, legacy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (fx, handle, audit) = if testnet {
+                let mut fx = testnet_fx("retained-expiry", true);
+                let handle =
+                    crate::policy_state::operations::tests::invalidated_sending(&mut fx, 1);
+                switch(&mut fx, "retained-expiry", false);
+                let audit = Arc::new(Mutex::new(
+                    AuditWriter::open(fx.profile.audit_log_path.clone(), None).unwrap(),
+                ));
+                (fx, handle, audit)
+            } else {
+                let linked = StoreLinked::new();
+                linked.begin(&mut CommittedBatch::default()).unwrap();
+                (linked.fx, linked.handle, linked.writer)
+            };
             let later = crate::clock::now_ms().unwrap() + 120_001;
-            linked.fx.clock.set(later);
+            fx.clock.set(later);
             let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-            let writer = || Ok(Arc::clone(&linked.writer));
+            let writer = || Ok(Arc::clone(&audit));
             let mut committed = CommittedBatch::default();
-            let fx = &linked.fx;
             let pass = if legacy {
                 reconcile_legacy_pass_committed(
                     &fx.profile,
@@ -1622,7 +2381,7 @@ mod tests {
                 .await
             };
             assert!(
-                if legacy {
+                if legacy || testnet {
                     matches!(pass, ReconcilePass::Completed(_))
                 } else {
                     matches!(pass, ReconcilePass::Recovered { .. })
@@ -1632,11 +2391,11 @@ mod tests {
             assert_eq!(
                 batch_edges(&committed),
                 vec![(
-                    attempt.operation_id,
+                    handle.id(),
                     crate::policy_state::OperationState::NotSent,
-                    Some(attempt.attempt_index)
+                    Some(1)
                 )],
-                "legacy: {legacy}"
+                "testnet: {testnet}, legacy: {legacy}"
             );
         }
     }
@@ -1645,13 +2404,13 @@ mod tests {
     /// the caller's batch.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn flow_batches_keep_expiry_edges() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, TTL_MS};
+        use crate::checked::fixtures::{self, LedgerFixture, TTL_MS};
         const NOW: u64 = 1_800_000_000_000;
         for legacy in [false, true] {
             let fx = LedgerFixture::new("reconcile-expire-committed", NOW);
@@ -1864,6 +2623,49 @@ mod tests {
         }
     }
 
+    /// The wait comes from the time limit of the envelope and is rounded up. It
+    /// ends at the retry time, which is later than that limit. A limit without a
+    /// retry time and a failed clock give no number.
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn sent_transaction_guidance_names_the_wait() {
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        const LIMIT_SECS: u64 = 1_000;
+        // The retry time is 1,006 seconds: the limit and the recovery margin.
+        let guidance = |limit| {
+            let signed = SignedTestEnvelope::builder([1; 32])
+                .time_bounds(0, limit)
+                .build();
+            sent_transaction_guidance("ab", signed.envelope_xdr(), "the check")
+        };
+        let expected = |when: &str| {
+            format!(
+                "The first provider reports success for transaction ab. Do not send it again. The \
+                 second provider has not confirmed it yet, so its status can be UNKNOWN. Check it \
+                 {when} with the check."
+            )
+        };
+        let clock = crate::clock::set_now_ms_for_test(880_000);
+        for (now_ms, limit, when) in [
+            (880_000, LIMIT_SECS, "in about 126 seconds"),
+            (879_999, LIMIT_SECS, "in about 127 seconds"),
+            (880_001, LIMIT_SECS, "in about 126 seconds"),
+            (1_003_000, LIMIT_SECS, "in about 3 seconds"),
+            (1_006_000, LIMIT_SECS, "now"),
+            (2_000_000, LIMIT_SECS, "now"),
+            (880_000, 0, "later"),
+            (880_000, u64::MAX, "later"),
+            (880_000, u64::MAX - 1, "later"),
+        ] {
+            clock.set(now_ms);
+            assert_eq!(guidance(limit), expected(when), "{now_ms} {limit}");
+        }
+        drop(clock);
+        let _failed = crate::clock::set_clock_error_for_test();
+        assert_eq!(guidance(LIMIT_SECS), expected("later"));
+    }
+
     #[test]
     fn submission_details_names_the_reconcile_verb() {
         let error = WalletError::Submission(SubmissionError::TxTimeout {
@@ -1908,13 +2710,13 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn stage_marked_recorder_marks_only_the_authorized_pre_send() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture};
+        use crate::checked::fixtures::{self, LedgerFixture};
         let fx = LedgerFixture::new("stage-mark", 1000);
         let unsigned = fixtures::unsigned_envelope();
         let signed = fixtures::signed_envelope();
@@ -1933,7 +2735,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 1500,
+                    ledger: Some(1500),
                     created_at: None,
                 },
             )
@@ -2080,6 +2882,7 @@ mod tests {
                     client: &self.client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(self.approvals_dir.clone()),
                 || Ok(Arc::clone(&self.audit)),
@@ -2091,7 +2894,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn testnet_transaction_status_repairs_unsubmitted_exposed_receipt() {
+    async fn testnet_transaction_status_repairs_approval_of_exposed_receipt() {
         use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome, PendingApprovalStore};
         use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
         use stellar_agent_core::profile::caip2::Caip2;
@@ -2172,7 +2975,7 @@ mod tests {
 
             let before = fx.receipts.get(&intent.envelope_hash).unwrap().unwrap();
             assert!(
-                !before.submitted,
+                before.submitted,
                 "already_consumed={approval_already_consumed}"
             );
             assert_eq!(

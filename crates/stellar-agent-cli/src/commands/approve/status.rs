@@ -1,4 +1,4 @@
-//! Read-only approval inspection by public nonce.
+//! `approve status`: shows one approval and changes nothing.
 
 use clap::Args;
 use stellar_agent_core::{
@@ -11,25 +11,22 @@ use stellar_agent_network::policy_state::{
     approvals::status::{ApprovalStatusSnapshot, status_read_error},
 };
 
+use crate::common::help;
 use crate::common::{
     profile_access::{load_profile_reconciled, profile_access_envelope},
     render::render_json,
     resolve_profile_name,
 };
 
-/// Arguments for `approve status`.
 #[derive(Debug, Args)]
-pub struct StatusArgs {
-    /// The public approval nonce returned during preparation.
-    #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true)]
-    pub approval_id: String,
-    /// The profile that owns the approval.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct StatusArgs {
+    #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
+    pub(super) approval_id: String,
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 }
 
-/// Prints the shared JSON status view. Returns one on a typed refusal.
-pub async fn run(args: StatusArgs) -> i32 {
+pub(super) async fn run(args: StatusArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,
@@ -65,11 +62,8 @@ fn inspect(
     let store = PersistedWindowStore::for_profile(name);
     let snapshot = ApprovalStatusSnapshot::read(&store, profile, name, now)
         .map_err(|error| status_read_error(&error))?;
-    snapshot.inspect(
-        nonce,
-        &super::approval_store_dir()?.join(format!("{name}.toml")),
-    )
+    snapshot.inspect(nonce, &super::common::approval_store_path(name)?)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

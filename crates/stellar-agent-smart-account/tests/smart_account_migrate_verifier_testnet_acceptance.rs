@@ -62,6 +62,7 @@
 )]
 
 mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,7 +73,9 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::schema::{EventKind, PinsUpdateReason, WasmHashPin};
 use stellar_agent_core::audit_log::signer_set::{SignerEntryV2, SignerIdentityV2};
-use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+use stellar_agent_core::audit_log::test_helpers::{
+    assert_row_names_testnet_account, testnet_account_digest_hex, verified_audit_entries,
+};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
@@ -204,24 +207,6 @@ fn fresh_deployer() -> (String, DeployerKeypair) {
     )
 }
 
-/// Generates a fresh ed25519 keypair and returns `(g_strkey, boxed_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
-}
-
 /// Funds a G-strkey via testnet Friendbot and waits for ledger settlement.
 async fn fund_via_friendbot(g_strkey: &str) {
     let url = format!("{TESTNET_FRIENDBOT_URL}?addr={g_strkey}");
@@ -293,8 +278,9 @@ fn encode_simple_threshold_params(threshold: u32) -> ScVal {
 
 /// Deploys the vendored OZ threshold-policy WASM to testnet.
 ///
-/// Uses the two-tx split pattern from `deploy_webauthn_verifier_body` at
-/// `deployment/deploy_webauthn_verifier.rs:395-530`:
+/// Uses the two-tx split pattern from `pipeline::run_singleton_deploy_body` in
+/// `deployment/pipeline.rs` (reached from `deploy_webauthn_verifier` via
+/// `pipeline::run_singleton_deploy`):
 /// upload-if-absent + `CreateContractV2`.
 ///
 /// Returns the deployed threshold-policy C-strkey.
@@ -304,7 +290,8 @@ fn encode_simple_threshold_params(threshold: u32) -> ScVal {
 /// - `CreateContractV2` with `ContractIdPreimageFromAddress`.
 /// - Deterministic salt: `SHA256("oz-threshold-policy-v0.7.2-" || network_passphrase)` —
 ///   pins the salt to the WASM version and network, matching the same convention used in
-///   `deploy_webauthn_verifier_body`.
+///   `deploy_webauthn_verifier` (via `pipeline::run_singleton_deploy` and
+///   `pipeline::run_singleton_deploy_body`).
 /// - No `__constructor` args for the threshold-policy contract: only `enforce`,
 ///   `install`, `uninstall`, `get_threshold`, `set_threshold` are exported.
 async fn deploy_threshold_policy_wasm(
@@ -369,10 +356,10 @@ async fn deploy_threshold_policy_wasm(
         let upload_tx_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_tx_sim = rpc_server
-            .simulate_transaction_envelope(&upload_tx_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_tx_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_tx_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_tx_resource_fee = u32::try_from(upload_tx_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -447,10 +434,10 @@ async fn deploy_threshold_policy_wasm(
     let deploy_tx_envelope_pre = deploy_tx
         .to_envelope()
         .expect("deploy to_envelope (pre-sim) must succeed");
-    let deploy_tx_sim = rpc_server
-        .simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
-        .await
-        .expect("deploy simulate_transaction_envelope must succeed");
+    let deploy_tx_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
+    )
+    .expect("deploy simulate_transaction_envelope must succeed");
     let deploy_tx_resource_fee = u32::try_from(deploy_tx_sim.min_resource_fee)
         .expect("deploy min_resource_fee must fit u32");
     let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = deploy_tx_sim
@@ -680,10 +667,10 @@ async fn fetch_rule_decoded(smart_account_addr: &ScAddress, rule_id: u32) -> Dec
         .to_envelope()
         .expect("to_envelope must succeed");
 
-    let sim = server
-        .simulate_transaction_envelope(&sim_envelope, None)
-        .await
-        .expect("get_context_rule simulation must succeed");
+    let sim = stellar_agent_test_support::retry_rpc!(
+        server.simulate_transaction_envelope(&sim_envelope, None)
+    )
+    .expect("get_context_rule simulation must succeed");
 
     assert!(
         sim.error.is_none(),
@@ -1219,6 +1206,7 @@ async fn d2_migrate_verifier_dry_run_identifies_one_external_signer() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let new_rule_id = install_out.rule_id;
 
     eprintln!("External signer rule installed as rule_id={new_rule_id}");
@@ -1625,6 +1613,7 @@ async fn d3_migrate_verifier_on_chain_submit() {
         )
         .await
         .expect("install_rule must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let new_rule_id = install_out.rule_id;
     eprintln!("D3-RECORD install-tx {}", install_out.tx_hash);
     assert_eq!(
@@ -1795,6 +1784,16 @@ async fn d3_migrate_verifier_on_chain_submit() {
         step.add_tx_hash.chars().all(|c| c.is_ascii_hexdigit()),
         "add_tx_hash must be hex"
     );
+    for tx_hash in [&step.remove_tx_hash, &step.add_tx_hash] {
+        stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+            TESTNET_RPC_URL,
+            tx_hash,
+            &smart_account_strkey,
+            &[&signer_g],
+            TESTNET_PASSPHRASE,
+        )
+        .await;
+    }
 
     eprintln!(
         "submit complete — successful_steps={}, failed_step_index={:?}",
@@ -2280,6 +2279,11 @@ async fn d3_migrate_verifier_on_chain_submit() {
         "one SaContextRulePinsUpdatedV2 row: the pair's repoint"
     );
     assert_eq!(pins_updated[0].request_id, submit_request_id);
+    assert_row_names_testnet_account(
+        &pins_updated[0],
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
     match &pins_updated[0].event_kind {
         EventKind::SaContextRulePinsUpdatedV2 {
             pinned_verifier_wasm_hashes,

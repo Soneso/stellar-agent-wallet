@@ -30,9 +30,10 @@ use stellar_agent_core::approval::operator_credentials::{
 };
 
 use crate::auth::{AuthState, OpaqueToken, SESSION_IDLE_TIMEOUT, SessionClock, SessionPurpose};
+use crate::decision::remote_fixture::credential_id;
 
 use super::confirmation::StagedEnrollment;
-use super::registration::REGISTRATION_CHALLENGE_TTL;
+use super::registration::{CHALLENGE_BYTES, REGISTRATION_CHALLENGE_TTL};
 use super::test_support::{RegistrationBuilder, SoftwareRegistrar};
 use super::{Ceremony, OperatorEnrollState, build_router, expected_origin};
 
@@ -243,7 +244,7 @@ impl Harness {
 
     /// `POST /enroll/challenge` with the session's CSRF value and proof;
     /// returns the challenge it issued.
-    async fn challenge(&self, cookie: &str, csrf: &str) -> [u8; 32] {
+    async fn challenge(&self, cookie: &str, csrf: &str) -> [u8; CHALLENGE_BYTES] {
         let (status, body) = self
             .post("/enroll/challenge", Some(cookie), Some(csrf), json!({}))
             .await;
@@ -317,10 +318,6 @@ fn extract_csrf(html: &str) -> String {
         .to_owned()
 }
 
-fn valid_credential_id_b64(seed: u8) -> String {
-    URL_SAFE_NO_PAD.encode([seed; 16])
-}
-
 fn valid_pubkey_b64(seed: u8) -> String {
     URL_SAFE_NO_PAD.encode(registrar(seed).public_key_sec1())
 }
@@ -333,12 +330,12 @@ fn registrar(seed: u8) -> SoftwareRegistrar {
 
 /// The page's registration response from `registrar(seed)` over
 /// `challenge`.
-fn registration(seed: u8, challenge: &[u8; 32]) -> RegistrationBuilder {
+fn registration(seed: u8, challenge: &[u8; CHALLENGE_BYTES]) -> RegistrationBuilder {
     registrar(seed).builder(challenge, PAGE_ORIGIN)
 }
 
 /// A verified registration body over `challenge`.
-fn valid_body(seed: u8, challenge: &[u8; 32]) -> serde_json::Value {
+fn valid_body(seed: u8, challenge: &[u8; CHALLENGE_BYTES]) -> serde_json::Value {
     registration(seed, challenge).json()
 }
 
@@ -346,7 +343,7 @@ fn valid_body(seed: u8, challenge: &[u8; 32]) -> serde_json::Value {
 /// that carries no ceremony.
 fn metadata_only_body(seed: u8) -> serde_json::Value {
     json!({
-        "credential_id_b64url": valid_credential_id_b64(seed),
+        "credential_id_b64url": credential_id(seed),
         "public_key_sec1_b64": valid_pubkey_b64(seed),
         "label": "laptop",
         "sign_count": 3,
@@ -356,6 +353,18 @@ fn metadata_only_body(seed: u8) -> serde_json::Value {
 // ─────────────────────────────────────────────────────────────────────────────
 // Bootstrap → session-cookie gate
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn another_host_is_refused_with_the_security_headers() {
+    let request = Request::builder()
+        .uri("/enroll")
+        .header(header::HOST, "evil.example:9999")
+        .body(Body::empty())
+        .unwrap();
+    let response = Harness::new().router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    stellar_agent_loopback_http::security_headers::assert_security_headers(response.headers());
+}
 
 #[tokio::test]
 async fn enroll_page_without_session_cookie_is_not_found() {
@@ -644,7 +653,7 @@ async fn post_label_oversized_is_rejected() {
     let (cookie, csrf) = h.establish_session().await;
     let challenge = h.challenge(&cookie, &csrf).await;
     let mut body = valid_body(9, &challenge);
-    body["label"] = json!("x".repeat(65));
+    body["label"] = json!("x".repeat(super::registration::MAX_LABEL_BYTES + 1));
     let (status, body) = h
         .post("/enroll/credential", Some(&cookie), Some(&csrf), body)
         .await;
@@ -691,7 +700,9 @@ async fn post_label_with_any_control_at_any_position_is_rejected() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let staged = h.staged().expect("the spaced label is staged");
     assert_eq!(
-        staged.with_deadline(std::time::Instant::now()).label(),
+        staged
+            .with_deadline::<super::RemoteOperatorEnrollment>(std::time::Instant::now())
+            .label(),
         "laptop"
     );
 }
@@ -730,7 +741,9 @@ async fn post_label_with_control_character_is_rejected() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let staged = h.staged().expect("the clean label is staged");
     assert_eq!(
-        staged.with_deadline(std::time::Instant::now()).label(),
+        staged
+            .with_deadline::<super::RemoteOperatorEnrollment>(std::time::Instant::now())
+            .label(),
         "laptop phone"
     );
 }
@@ -862,7 +875,7 @@ async fn verified_registration_stages_without_persisting() {
         .unwrap();
     let listed = store.list().unwrap();
     assert_eq!(listed, vec![persisted]);
-    assert_eq!(listed[0].credential_id_b64url, valid_credential_id_b64(20));
+    assert_eq!(listed[0].credential_id_b64url, credential_id(20));
     assert_eq!(listed[0].public_key_sec1_b64, valid_pubkey_b64(20));
     assert_eq!(listed[0].rp_id, "localhost");
     assert_eq!(listed[0].label, "laptop");
@@ -961,7 +974,7 @@ async fn registration_challenge_expires_and_is_single_use() {
 #[tokio::test]
 async fn post_duplicate_credential_id_is_refused_without_consuming_the_latch() {
     let mut h = Harness::seeded(OperatorApprovalCredential {
-        credential_id_b64url: valid_credential_id_b64(60),
+        credential_id_b64url: credential_id(60),
         public_key_sec1_b64: valid_pubkey_b64(60),
         rp_id: "localhost".to_owned(),
         label: "existing".to_owned(),
@@ -1044,7 +1057,7 @@ async fn second_successful_shape_post_after_completion_is_refused() {
         .unwrap()
         .persist(&store)
         .unwrap();
-    assert_eq!(persisted.credential_id_b64url, valid_credential_id_b64(40));
+    assert_eq!(persisted.credential_id_b64url, credential_id(40));
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
@@ -1457,7 +1470,7 @@ async fn bootstrap_trace_redacts_token() {
 
 const SIGNED_ORIGIN: &str = "https://approve.example.invalid:8443";
 const SIGNED_RP_ID: &str = "approve.example.invalid";
-const MAINNET_PROOF_KEY: &str = "stellar-agent-mainnet-approval-enroll-session-proof";
+const PRESENCE_ENROLL_PROOF_KEY: &str = "stellar-agent-mainnet-approval-enroll-session-proof";
 
 /// A signed-origin ceremony's router, without the signed Host and Origin
 /// layers its listener installs.
@@ -1522,7 +1535,7 @@ fn other_code(code: &str) -> String {
 async fn signed_enrollment_code_form_and_exchange() {
     let (router, ceremony) = signed();
     let code = ceremony.enrollment_code().to_owned();
-    assert_eq!(code.len(), 8);
+    assert_eq!(code.len(), super::enrollment_code::CODE_DIGITS);
 
     let (status, headers, form) = send(&router, "GET", "/enroll", &[], None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1562,7 +1575,7 @@ async fn signed_enrollment_code_form_and_exchange() {
     let cookie = headers[header::SET_COOKIE].to_str().unwrap().to_owned();
     assert!(cookie.ends_with("; Secure"), "{cookie}");
     let island = extract_island(&page, "session-bootstrap-data");
-    assert_eq!(island["storageKey"], MAINNET_PROOF_KEY);
+    assert_eq!(island["storageKey"], PRESENCE_ENROLL_PROOF_KEY);
     assert_eq!(island["next"], "/enroll");
     let proof = island["proof"].as_str().unwrap().to_owned();
     assert_eq!(proof.len(), 64);
@@ -1717,11 +1730,11 @@ async fn signed_registration_origin_uses_body_state() {
         .unwrap();
     let confirmed = pending
         .confirm(
-            &valid.confirmation_code_for(super::EnrollmentPurpose::MainnetApproval),
+            &valid.confirmation_code_for(super::EnrollmentPurpose::PresenceApproval),
             std::time::Instant::now(),
         )
         .unwrap();
-    let credential = confirmed.into_mainnet_policy_credential().unwrap();
+    let credential = confirmed.into_presence_policy_credential().unwrap();
     assert_eq!(credential.credential_id(), registrar.credential_id());
 }
 
@@ -1813,22 +1826,36 @@ async fn raw_exchange(
 /// remaining time replaced by fixed names.
 async fn loopback_transcript(purpose: super::EnrollmentPurpose) -> String {
     let dir = TempDir::new().unwrap();
-    let handle = match purpose {
-        super::EnrollmentPurpose::RemoteOperator => super::start_operator_enroll_server(
-            dir.path().join("default.toml"),
-            "default",
-            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            Some("laptop".to_owned()),
-            PageIdentity::neutral(),
-        )
-        .await
-        .unwrap(),
-        super::EnrollmentPurpose::MainnetApproval => {
-            super::start_mainnet_approval_enroll("main".to_owned(), None, PageIdentity::neutral())
-                .await
-                .unwrap()
+    match purpose {
+        super::EnrollmentPurpose::RemoteOperator => {
+            let handle = super::start_operator_enroll_server(
+                dir.path().join("default.toml"),
+                "default",
+                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+                Some("laptop".to_owned()),
+                PageIdentity::neutral(),
+            )
+            .await
+            .unwrap();
+            handle_transcript(handle).await
         }
-    };
+        super::EnrollmentPurpose::PresenceApproval => {
+            let handle = super::start_presence_approval_enroll(
+                "main".to_owned(),
+                None,
+                PageIdentity::neutral(),
+            )
+            .await
+            .unwrap();
+            handle_transcript(handle).await
+        }
+    }
+}
+
+/// The loopback transcript of the ceremony behind `handle`.
+async fn handle_transcript<K: super::EnrollmentKind>(
+    handle: super::OperatorEnrollHandle<K>,
+) -> String {
     let addr = handle.local_addr();
     let token = handle.bootstrap_token_hex().to_owned();
     let mut transcript = format!("url {}\n", handle.enroll_url());
@@ -1903,19 +1930,19 @@ async fn loopback_enrollment_transcript_keeps_base_bytes() {
     for (purpose, expected, whole_name) in [
         (
             super::EnrollmentPurpose::RemoteOperator,
-            "bc088d4b85c679d9d7205548f9c034f2c0af046c83a205ab0b11ad370c15b6ad",
-            "69ef27d9f7d663e72cd41b91040abe54a1c6c05b3a12f1bb1713cc8e10cb1ebe",
+            "be91a9f14a70c27369b09e3a642caeaf888b13ab909bee92c8366d06e2f11f81",
+            "ce720fdc45419ab7866974133fae58e5d7ae80d651111845e965b515baa9f092",
         ),
         (
-            super::EnrollmentPurpose::MainnetApproval,
-            "bf42b9391d4facf3772d553a49616ebbac42a837148f0c85fb647f2bd918d586",
-            "16b91857ac9a3b175491dc0cc1df5d4afc53ddc4d498facb197379827f0f3f2e",
+            super::EnrollmentPurpose::PresenceApproval,
+            "5f77487832e1083fb1ea35cccdffee427d4cadccb6f8c300ef3ebfab699796fd",
+            "2f0de15ce3895a64db61cb2808747a1216980f7c26277b54d4e8a7913715c911",
         ),
     ] {
         let transcript = loopback_transcript(purpose).await;
         let prefix = match purpose {
             super::EnrollmentPurpose::RemoteOperator => "stellar_agent_operator_enroll_session_",
-            super::EnrollmentPurpose::MainnetApproval => {
+            super::EnrollmentPurpose::PresenceApproval => {
                 "stellar_agent_mainnet_approval_enroll_session_"
             }
         };

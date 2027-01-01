@@ -1,226 +1,143 @@
-//! Error types for the `stellar-agent-nonce` crate.
-//!
-//! All error variants are non-secret: they never echo key bytes, HMAC tags, or
-//! raw nonce material.
+//! The error type of nonce minting and verification.
 
-use stellar_agent_core::error::AuthError;
+use stellar_agent_core::error::{AuthError, WalletError};
 
-/// Errors produced by nonce minting, verification, key loading, and rotation.
+/// Why a nonce could not be minted or verified.
 ///
-/// All variants are non-secret: no key bytes, HMAC tags, or raw nonce material
-/// appear in any `Display` or `Debug` output.
-///
-/// # Mapping to wire error codes
-///
-/// | Variant | Wire error code |
-/// |---|---|
-/// | `HmacMismatch` | `nonce.expired` (indistinguishable from `Expired` by design) |
-/// | `Expired` | `nonce.expired` |
-/// | `Replayed` | `nonce.replayed` |
-/// | `InvalidTool` | `tool.unknown` |
-/// | `InvalidEnvelope` | `nonce.invalid_envelope` |
-/// | `ChainMismatch` | `nonce.chain_mismatch` |
-/// | `TtlExceeded` | `nonce.ttl_exceeded` |
-/// | `TtlTooShort` | `nonce.ttl_too_short` |
-/// | `KeyringError` | `keyring.error` |
-/// | `KeyTooShort` | `nonce.key_too_short` |
-/// | `KeyTooLong` | `nonce.key_too_long` |
-/// | `KeyMatchesOwnerPublicKey` | `validation.key_matches_owner_public_key` |
-/// | `InputTooLong` | `nonce.input_too_long` |
-/// | `SerialiseFailed` | `nonce.serialise_failed` |
-///
-/// Use [`NonceError::wire_code`] to obtain the canonical wire code for any
-/// variant without writing exhaustive match arms at every call site.
+/// No variant carries key bytes, an HMAC tag or nonce bytes, so `Display` and
+/// `Debug` are safe to log.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NonceError {
-    /// The HMAC tag on the nonce does not match the recomputed tag.
+    /// The recomputed HMAC tag differs from the nonce's tag.
     ///
-    /// Causes: a wrong envelope_xdr, expiry or tool_name, a changed salt or
-    /// tag, a process restart (boot_nonce changed), or key rotation since mint
-    /// time.
-    ///
-    /// Wire code: `nonce.expired`, indistinguishable from `Expired` regardless
-    /// of replay-window state.
+    /// The bound bytes, expiry, tool, salt or tag changed, the key was rotated, or
+    /// another process minted the nonce.
     #[error("nonce HMAC tag does not match")]
     HmacMismatch,
 
-    /// The nonce's expiry timestamp is in the past.
-    ///
-    /// Wire code: `nonce.expired`.
+    /// The expiry has passed.
     #[error("nonce has expired")]
     Expired,
 
-    /// The full 48-byte nonce (salt and tag) is already present in the replay
-    /// window.
-    ///
-    /// Wire code: `nonce.replayed`.
+    /// The replay window already holds this nonce.
     #[error("nonce has already been used (replay detected)")]
     Replayed,
 
-    /// The `tool_name` argument is not in the registered tool catalogue.
-    ///
-    /// Tool validation happens before engaging key state.
-    ///
-    /// Wire code: `tool.unknown`.
+    /// The tool to mint for is not in the tool catalog.
     #[error("tool_name must name a registered tool")]
     InvalidTool,
 
-    /// The `envelope_xdr` slice is empty or cannot be hashed.
-    ///
-    /// Wire code: `nonce.invalid_envelope`.
+    /// The bytes to mint for are empty.
     #[error("envelope XDR is empty or invalid")]
     InvalidEnvelope,
 
-    /// The caller-supplied `chain_id` does not match the profile's configured
-    /// CAIP-2 chain identifier.
+    /// The `chain_id` argument differs from the profile's chain.
     ///
     /// The text names the configured chain and never the caller's value.
-    ///
-    /// Wire code: `nonce.chain_mismatch`.
     #[error("chain_id must match the configured profile chain; expected {expected}")]
     ChainMismatch {
         /// The chain_id configured in the profile.
         expected: String,
     },
 
-    /// The requested TTL (`expiry_unix_ms - now_unix_ms`) exceeds the profile's
-    /// configured maximum.
-    ///
-    /// Wire code: `nonce.ttl_exceeded`.
+    /// The time to expiry exceeds [`crate::NonceMint::MAX_TTL_MS`].
     #[error("requested TTL {requested_ms}ms exceeds max {max_ms}ms")]
     TtlExceeded {
-        /// The maximum TTL configured in the profile (milliseconds).
+        /// The limit in milliseconds.
         max_ms: u64,
-        /// The TTL computed from `expiry_unix_ms - now_unix_ms` (milliseconds).
+        /// The requested time to expiry in milliseconds.
         requested_ms: u64,
     },
 
-    /// The requested TTL is below the minimum floor of [`crate::mint::NonceMint::MIN_TTL_MS`].
-    ///
-    /// Wire code: `nonce.ttl_too_short`.
+    /// The time to expiry is below [`crate::NonceMint::MIN_TTL_MS`].
     #[error("requested TTL {requested_ms}ms is below minimum {min_ms}ms")]
     TtlTooShort {
-        /// The minimum TTL floor (milliseconds).
+        /// The limit in milliseconds.
         min_ms: u64,
-        /// The TTL computed from `expiry_unix_ms - now_unix_ms` (milliseconds).
+        /// The requested time to expiry in milliseconds.
         requested_ms: u64,
     },
 
-    /// A platform keyring error occurred while loading or storing the nonce key.
-    ///
-    /// Wire code: `keyring.error`.
+    /// The keyring could not be read for the nonce key, or for the owner public
+    /// key that the nonce key is compared with.
     #[error("keyring error: {0}")]
     KeyringError(AuthError),
 
-    /// The keyring entry contains fewer than 32 decoded bytes.
-    ///
-    /// Per NIST SP 800-107 §5.3.4: HMAC key MUST be ≥ 32 bytes (256 bits).
-    ///
-    /// Wire code: `nonce.key_too_short`.
+    /// The stored nonce key decodes to fewer than 32 bytes, the HMAC-SHA256
+    /// output length.
     #[error("nonce key too short: {actual} bytes decoded (need ≥ 32)")]
     KeyTooShort {
-        /// Number of decoded bytes actually present in the keyring entry.
+        /// The decoded length in bytes.
         actual: usize,
     },
 
-    /// The keyring entry decodes to more than 32 bytes.
+    /// The stored nonce key decodes to more than 32 bytes.
     ///
-    /// The nonce key is exactly 32 bytes. A longer value is not a nonce key:
-    /// an owner public key stored as a G-strkey decodes to 42 bytes.
-    ///
-    /// Wire code: `nonce.key_too_long`.
+    /// A longer value is another secret in the wrong place: an owner public key
+    /// stored as a G-strkey decodes to 42 bytes.
     #[error("nonce key too long: {actual} bytes decoded (need exactly 32)")]
     KeyTooLong {
-        /// Number of decoded bytes actually present in the keyring entry.
+        /// The decoded length in bytes.
         actual: usize,
     },
 
-    /// The nonce key's coordinate sits in the owner key namespace, or the
-    /// loaded key equals the profile's owner public key.
+    /// The nonce key's coordinate is the place of a policy pin, an owner key or the
+    /// installation's toolset pin key.
     ///
-    /// Wire code: `validation.key_matches_owner_public_key`.
-    #[error(
-        "the key for `mcp_nonce_key_alias` is an owner public key or sits in the owner key namespace"
-    )]
+    /// It holds the refusal of
+    /// [`stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate`],
+    /// which gives the text and the code.
+    #[error(transparent)]
+    ReservedKeyCoordinate(WalletError),
+
+    /// The loaded nonce key equals the profile's owner public key.
+    ///
+    /// A public value as HMAC key would let anyone compute a valid tag.
+    #[error("the key for `mcp_nonce_key_alias` is an owner public key")]
     KeyMatchesOwnerPublicKey,
 
-    /// A variable-length HMAC domain field exceeds the u32 length-prefix bound.
+    /// A length-prefixed tag field is longer than `u32::MAX` bytes.
     ///
-    /// Variable-length fields are prefixed as big-endian u32 for boundary-collision
-    /// defence. Values larger than `u32::MAX` are rejected instead of saturating,
-    /// so distinct oversized inputs cannot collide on the same prefix bytes.
+    /// It is refused, not saturated, so two oversized inputs never share a prefix.
     #[error("{field} length {len} exceeds u32::MAX")]
     InputTooLong {
-        /// Non-secret field name (`tool_name` or `chain_id`).
+        /// The field name, `tool_name` or `chain_id`.
         field: &'static str,
-        /// Actual byte length of the input.
+        /// The field length in bytes.
         len: usize,
     },
 
-    /// The base64 encode/decode step failed.
-    ///
-    /// Wire code: `nonce.serialise_failed`.
+    /// A nonce or the stored nonce key is not URL-safe base64 without padding,
+    /// or a nonce does not decode to 48 bytes.
     #[error("nonce serialisation failed: {detail}")]
     SerialiseFailed {
-        /// Non-secret detail string (e.g. "base64 decode error").
+        /// What failed, without the rejected value.
         detail: String,
     },
 }
 
 impl NonceError {
-    /// Returns the canonical wire error code for this variant.
+    /// Returns the error code that stands for this variant toward a client.
     ///
-    /// The returned `&'static str` is the typed code the MCP layer emits in
-    /// tool-level error responses.  Callers should use this method instead of
-    /// hand-writing match arms to avoid divergence from the wire-code table.
+    /// A tool may answer with a code of its own when minting fails.
     ///
-    /// # Indistinguishability invariant
-    ///
-    /// `Expired` and `HmacMismatch` both map to `nonce.expired`.  This is
-    /// intentional: from the agent's perspective, the correct recovery for both
-    /// variants is identical (re-simulate to obtain a fresh nonce).  Leaking
-    /// the distinction through the wire code would expose an HMAC-oracle side
-    /// channel.  The detailed reason is available to operators via `tracing::debug!`
-    /// (where `RedactingLayer` scrubs anything sensitive).
-    ///
-    /// # Forward compatibility
-    ///
-    /// The enum is `#[non_exhaustive]`; future variants hit the `_ =>` arm and
-    /// return `"nonce.unknown_error"` (deliberately distinct from any valid wire
-    /// code so operators can detect unexpected variants in telemetry).
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// `Expired` and `HmacMismatch` share `nonce.expired`, so the code does not
+    /// tell a caller whether the tag matched. A caller must use one message for both
+    /// and check any earlier commit before preparing again.
     ///
     /// # Examples
     ///
     /// ```
     /// use stellar_agent_nonce::NonceError;
     ///
-    /// assert_eq!(NonceError::Replayed.wire_code(), "nonce.replayed");
     /// assert_eq!(NonceError::Expired.wire_code(), "nonce.expired");
     /// assert_eq!(NonceError::HmacMismatch.wire_code(), "nonce.expired");
-    /// assert_eq!(NonceError::InvalidEnvelope.wire_code(), "nonce.invalid_envelope");
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "The `_ =>` arm is unreachable inside the defining crate because all \
-                  current variants are explicitly matched above.  The arm is intentionally \
-                  kept for forward-compatibility: when a new variant is added it will be \
-                  caught here at runtime (or the match exhaustiveness check will force the \
-                  author to add an explicit arm). The `#[non_exhaustive]` attribute means \
-                  the compiler allows the wildcard without error, but warns on unreachability \
-                  within the crate."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             NonceError::Replayed => "nonce.replayed",
-            // Indistinguishability: HmacMismatch and Expired are the same
-            // from the agent's perspective; do NOT distinguish them via the wire
-            // code.  The underlying reason is logged at tracing::debug! only.
             NonceError::Expired | NonceError::HmacMismatch => "nonce.expired",
             NonceError::InvalidTool => "tool.unknown",
             NonceError::InvalidEnvelope => "nonce.invalid_envelope",
@@ -230,12 +147,10 @@ impl NonceError {
             NonceError::KeyringError(_) => "keyring.error",
             NonceError::KeyTooShort { .. } => "nonce.key_too_short",
             NonceError::KeyTooLong { .. } => "nonce.key_too_long",
+            NonceError::ReservedKeyCoordinate(refusal) => refusal.code(),
             NonceError::KeyMatchesOwnerPublicKey => "validation.key_matches_owner_public_key",
             NonceError::InputTooLong { .. } => "nonce.input_too_long",
             NonceError::SerialiseFailed { .. } => "nonce.serialise_failed",
-            // Forward-compat fallback: deliberately distinct from any valid wire
-            // code so future-variant telemetry alerts fire.
-            _ => "nonce.unknown_error",
         }
     }
 }

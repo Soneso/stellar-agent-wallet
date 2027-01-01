@@ -1,331 +1,238 @@
-//! Typed error enum for SEP-10 challenge validation and JWT session handling.
-//!
-//! All variants are fail-closed: they represent validation failures that must
-//! cause the challenge or session to be rejected. None of the variants echo
-//! secret material.
+//! The error type of the crate.
 
-/// Errors produced by SEP-10 challenge validation and JWT session parsing.
+/// Failure of a SEP-10 login.
 ///
-/// The enum is `#[non_exhaustive]`; downstream crates must match with a
-/// wildcard arm. All variants carry a stable [`Sep10Error::wire_code`] string
-/// for structured audit-log emission.
-///
-/// # Variant groups
-///
-/// - **Challenge structure** (`InvalidSequenceNumber`, `InvalidTimeBounds`,
-///   `ChallengeExpired`, `ChallengeNotYetValid`, `InvalidSourceAccount`,
-///   `MissingOperations`, `InvalidFirstOperation`, `InvalidNonceLength`,
-///   `InvalidNonceFormat`, `InvalidManageDataKey`) — cover SEP-10 v3.4.1
-///   validation steps.
-/// - **web_auth_domain** (`MissingWebAuthDomainOp`, `WebAuthDomainMismatch`).
-/// - **Subsequent operations** (`InvalidClientDomainOp`,
-///   `UnexpectedOperationSource`).
-/// - **Signatures** (`MissingServerSignature`, `InvalidServerSignature`).
-/// - **Decode** (`XdrDecodeError`).
-/// - **HTTP and JWT** (`HttpError`, `JwtParseError`, `JwtExpired`,
-///   `ReplayDetected`).
-/// - **Session integrity** (`SessionAccountMismatch`).
-/// - **Configuration** (`InvalidWebAuthEndpoint`).
-/// - **Mainnet** (`MainnetSigningForbidden`, `MainnetAuthorizationRefused`).
+/// The client puts no private key and no token into a message. Some messages
+/// quote unchecked text of the server. A caller that shows a message must escape
+/// it and limit its length.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep10Error {
-    // ── Challenge structure ──────────────────────────────────────────────────
-    /// The challenge transaction's sequence number is not zero.
+    /// The login failed after the challenge was signed for submission.
     ///
-    /// SEP-10 requires sequence number = 0 so the challenge cannot be replayed
-    /// as a valid network transaction.
+    /// The server may have received the challenge and opened a session, unless the
+    /// detail of the inner [`Sep10Error::HttpError`] says `request not sent`.
+    #[error(transparent)]
+    ChallengePosted(Box<Self>),
+    /// The sequence number of the challenge is not zero.
     #[error("invalid sequence number: {found} (must be 0)")]
     InvalidSequenceNumber {
-        /// The sequence number found in the challenge transaction.
+        /// The sequence number of the challenge.
         found: i64,
     },
 
-    /// The challenge transaction's time bounds are missing or malformed.
-    ///
-    /// SEP-10 requires time bounds to be set.
+    /// The challenge has no time bounds.
     #[error("invalid time bounds: {detail}")]
     InvalidTimeBounds {
-        /// Non-secret human-readable description of the failure.
+        /// Which form of preconditions lacks them.
         detail: String,
     },
 
-    /// The challenge has expired: the current time is past the max bound.
+    /// The checked time is at or past the upper time bound.
     ///
-    /// SEP-10 challenges use a 15-minute window.
-    #[error("challenge expired: exp {exp_unix} <= now {now_unix}")]
+    /// The server chooses the bound. SEP-10 recommends 15 minutes.
+    #[error("challenge expired: exp {exp_unix} <= now {now_unix}; start the login again")]
     ChallengeExpired {
-        /// The `max_time` bound from the challenge's time bounds (Unix seconds).
+        /// Upper time bound in Unix seconds.
         exp_unix: u64,
-        /// The current time passed to `parse_and_validate` (Unix seconds).
+        /// Checked time in Unix seconds.
         now_unix: u64,
     },
 
-    /// The challenge is not yet valid: the current time is before the min bound.
+    /// The checked time is before the lower time bound.
     ///
-    /// The server's clock may be skewed, or the challenge was generated for the
-    /// future. Rejected fail-closed.
+    /// The clocks of the server and the wallet can differ, or the clock of the
+    /// wallet was set back after the fetch.
     #[error("challenge not yet valid: min {min_unix} > now {now_unix}")]
     ChallengeNotYetValid {
-        /// The `min_time` bound from the challenge's time bounds (Unix seconds).
+        /// Lower time bound in Unix seconds.
         min_unix: u64,
-        /// The current time passed to `parse_and_validate` (Unix seconds).
+        /// Checked time in Unix seconds.
         now_unix: u64,
     },
 
-    /// The challenge transaction source account does not match the expected
-    /// server signing key.
-    ///
-    /// The source account must be the Server Account.
+    /// The source account of the challenge is not the expected server key, or the
+    /// expected key is not a G-strkey.
     #[error("invalid source account: {detail}")]
     InvalidSourceAccount {
-        /// Non-secret human-readable description (does not echo key bytes).
+        /// The reason, with at most the first five characters of the account.
         detail: String,
     },
 
-    /// The challenge transaction contains no operations.
-    ///
-    /// SEP-10 requires at least one ManageData operation.
+    /// The challenge has no operation.
     #[error("missing operations: challenge transaction must contain at least one operation")]
     MissingOperations,
 
-    /// The first operation is not a ManageData operation, or its source account
-    /// is absent or invalid.
-    ///
-    /// The first operation must be ManageData with source = client account.
+    /// The first operation is not `ManageData`, or it names no source account.
     #[error("invalid first operation: {detail}")]
     InvalidFirstOperation {
-        /// Non-secret description of the failure (operation type or missing source).
+        /// The type found, or the missing source.
         detail: String,
     },
 
-    /// The nonce value in the first ManageData operation is not 64 bytes after
-    /// base64 decoding.
-    ///
-    /// SEP-10 requires the value to contain a 48-byte random payload encoded as
-    /// base64, producing exactly 64 bytes encoded.
+    /// The value of the first operation is absent or has the wrong length in its
+    /// base64 form.
     #[error("invalid nonce length: found {found} bytes (expected {expected})")]
     InvalidNonceLength {
-        /// The number of bytes found in the nonce value field.
+        /// Length found, in bytes.
         found: usize,
-        /// The expected number of bytes (64 for the encoded nonce).
+        /// Length required, in bytes.
         expected: usize,
     },
 
-    /// The nonce value in the first ManageData operation is not valid base64.
+    /// The value of the first operation is not the base64 form of 48 bytes.
     #[error("invalid nonce format: {detail}")]
     InvalidNonceFormat {
-        /// Non-secret description of the base64 decode failure.
+        /// Description of the decode failure.
         detail: String,
     },
 
-    /// The ManageData key in the first operation is not `"<home_domain> auth"`,
-    /// or the key exceeds 64 characters.
+    /// The key of the first operation is not `<home_domain> auth`, or that key
+    /// would exceed the 64 bytes of a `ManageData` key.
     #[error("invalid ManageData key: {detail}")]
     InvalidManageDataKey {
-        /// Non-secret description of the key mismatch or length violation.
+        /// The expected key with the key found or with its own length.
         detail: String,
     },
 
-    // ── web_auth_domain ──────────────────────────────────────────────────────
-    /// The challenge is missing the required `web_auth_domain` ManageData
-    /// operation.
-    ///
-    /// SEP-10 v3.4.1 requires a ManageData op with key `"web_auth_domain"` and
-    /// source = Server Account.
+    /// The challenge has no `web_auth_domain` operation.
     #[error("missing web_auth_domain operation (required in SEP-10 v3.4.1)")]
     MissingWebAuthDomainOp,
 
-    /// The `web_auth_domain` ManageData operation's value does not match the
-    /// expected web auth domain.
+    /// The `web_auth_domain` of the challenge is not the expected one.
     #[error("web_auth_domain mismatch: found {found:?}, expected {expected:?}")]
     WebAuthDomainMismatch {
-        /// The value found in the `web_auth_domain` ManageData operation.
+        /// The value in the challenge. Empty if absent, `<non-utf8>` if not text.
         found: String,
-        /// The value expected (passed to `parse_and_validate`).
+        /// The expected value.
         expected: String,
     },
 
-    // ── Subsequent operations ────────────────────────────────────────────────
-    /// The `client_domain` ManageData operation has an invalid structure.
-    ///
-    /// If present, the `client_domain` op source must NOT be the Server Account.
+    /// The `client_domain` operation has the server as its source, no source, no
+    /// value, or a value that is not UTF-8.
     #[error("invalid client_domain operation: {detail}")]
     InvalidClientDomainOp {
-        /// Non-secret description of the failure.
+        /// The reason.
         detail: String,
     },
 
-    /// A non-first ManageData operation (other than `web_auth_domain` and
-    /// `client_domain`) has a source account that is not the Server Account.
-    ///
-    /// Extra ops must be reserved for server use with source = Server Account.
+    /// A later operation is not `ManageData`, or an operation reserved for the
+    /// server has another source or none.
     #[error("unexpected operation source at index {op_index}: {detail}")]
     UnexpectedOperationSource {
-        /// Zero-based index of the offending operation.
+        /// Zero-based index of the operation.
         op_index: usize,
-        /// Non-secret description of the source account mismatch.
+        /// The reason.
         detail: String,
     },
 
-    // ── Signatures ───────────────────────────────────────────────────────────
-    /// The challenge transaction contains no signatures.
-    ///
-    /// SEP-10 requires at least one signature from the Server Account.
+    /// The challenge has no signature at all.
     #[error("missing server signature: challenge transaction has no signatures")]
     MissingServerSignature,
 
-    /// The server signature present in the challenge does not verify against
-    /// the expected server signing key.
-    ///
-    /// The server must have signed the `TransactionSignaturePayload` with its
-    /// `SIGNING_KEY`.
+    /// Server signature verification failed.
     #[error("invalid server signature: {detail}")]
     InvalidServerSignature {
-        /// Non-secret description of the verification failure (does not echo
-        /// signature bytes).
+        /// The reason, without signature bytes.
         detail: String,
     },
 
-    // ── Decode ───────────────────────────────────────────────────────────────
-    /// The base64-encoded challenge XDR could not be decoded.
-    ///
-    /// Covers both base64 decode failures and XDR parse failures.
+    /// The challenge is not base64 XDR of a V1 transaction envelope, has no free
+    /// place for the client's signature, or cannot be encoded.
     #[error("XDR decode error: {detail}")]
     XdrDecodeError {
-        /// Non-secret description of the decode failure.
+        /// Description of the failure.
         detail: String,
     },
 
-    // ── HTTP and JWT ─────────────────────────────────────────────────────────
-    /// HTTP transport failure when fetching or submitting the challenge.
+    /// The challenge is for another account or memo than requested.
+    ///
+    /// Signing it could log in an identity that the caller did not ask for.
+    #[error("the challenge does not answer the request: {detail}")]
+    ChallengeRequestMismatch {
+        /// Whether the account or the memo differs, without its value.
+        detail: String,
+    },
+
+    /// The server names another Stellar network than the client's.
+    #[error("network passphrase mismatch: {detail}")]
+    NetworkPassphraseMismatch {
+        /// Both networks. A passphrase that is neither the testnet nor the
+        /// mainnet one appears as `<other network>`.
+        detail: String,
+    },
+
+    /// The host was refused, a request or body read failed, the status was outside
+    /// 200-299, or the system clock is before 1970.
     #[error("HTTP error: {detail}")]
     HttpError {
-        /// Non-secret HTTP error description.
+        /// The reason, without the URL. A failed request also has its method.
         detail: String,
     },
 
-    /// The JWT returned by the server could not be parsed.
+    /// The answer to either request is over the size limit or is not the expected
+    /// JSON, or the token does not parse.
     #[error("JWT parse error: {detail}")]
     JwtParseError {
-        /// Non-secret description of the parse failure.
+        /// Description of the failure. It can quote a claim of the token.
         detail: String,
     },
 
-    /// The JWT session has expired.
+    /// The server issued a token that has already expired.
     #[error("JWT expired: exp {exp_unix} <= now {now_unix}")]
     JwtExpired {
-        /// The JWT `exp` claim value (Unix seconds).
+        /// The `exp` claim in Unix seconds.
         exp_unix: u64,
-        /// The current time (Unix seconds).
+        /// Current time in Unix seconds.
         now_unix: u64,
     },
 
-    /// A SEP-10 challenge or JWT was replayed.
-    #[error("replay detected: {detail}")]
-    ReplayDetected {
-        /// Non-secret description of the replay (challenge hash or JWT `jti`).
-        detail: String,
-    },
-
-    // ── Session integrity ────────────────────────────────────────────────────
-    /// The `sub` claim in the returned JWT does not match the account that
-    /// signed the challenge.
-    ///
-    /// This indicates a server-side misbehaviour: the session was issued for a
-    /// different account than the one that authenticated.
+    /// The `sub` claim of the token is not exactly the account that signed. The
+    /// server issued the session for another account or for a memo that was not
+    /// requested.
     #[error("session account mismatch: {detail}")]
     SessionAccountMismatch {
-        /// Redacted account hint (does not echo full key bytes).
+        /// Both accounts. One of more than ten characters is cut to its first and last
+        /// five. The `sub` is escaped.
         detail: String,
     },
 
-    // ── Configuration ────────────────────────────────────────────────────────
-    /// The `web_auth_endpoint` URL could not be parsed or has no host
-    /// component.
-    ///
-    /// Required when `web_auth_domain` is `None`: the expected `web_auth_domain`
-    /// for challenge validation is derived from the endpoint host, so an
-    /// unparseable or host-less URL is rejected fail-closed.
+    /// The endpoint is not an HTTPS URL on a public domain, or it contains a
+    /// username or password. No request was sent.
     #[error("invalid web_auth_endpoint: {detail}")]
     InvalidWebAuthEndpoint {
-        /// Non-secret description of why the endpoint is invalid.
+        /// The reason, without the endpoint, which can hold a password.
         detail: String,
     },
 
-    // ── Mainnet ──────────────────────────────────────────────────────────────
-    /// A mainnet challenge reached a path that never signs on mainnet.
-    ///
-    /// The unauthorized entries refuse a client on the mainnet passphrase
-    /// before they generate or use a key; only the authorized completion
-    /// signs a mainnet challenge.
+    /// Mainnet is refused, because the login takes no authorization or because
+    /// mainnet writes are disabled. Nothing was signed.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
-        /// The mainnet signing refusal detail.
+        /// The refusal text that the signing paths of the wallet share.
         detail: String,
     },
 
-    /// The mainnet authorization of this SEP-10 authentication was refused
-    /// before the signed challenge was submitted.
+    /// The authorization of this login does not hold, so no signed challenge was
+    /// submitted.
     ///
-    /// The refused precondition is logged at the refusing path and is not
-    /// part of the error.
+    /// The log names the failed precondition. The error does not.
     #[error(
-        "the mainnet authorization for this SEP-10 authentication was refused; \
+        "the authorization for this SEP-10 authentication was refused; \
          no signed challenge was submitted"
     )]
-    MainnetAuthorizationRefused,
+    ProtectedAuthorizationRefused,
 }
 
 impl Sep10Error {
-    /// Returns the canonical wire error code for this variant.
+    /// Returns the stable `sep10.*` code of the error.
     ///
-    /// The returned `&'static str` is the typed code emitted in audit-log
-    /// records and structured error responses. Callers should use this method
-    /// rather than matching variants directly so they remain forward-compatible
-    /// with new variants.
-    ///
-    /// # Wire-code namespace
-    ///
-    /// All codes are in the `sep10.` namespace.
-    ///
-    /// # Forward compatibility
-    ///
-    /// The enum is `#[non_exhaustive]`; future variants return
-    /// `"sep10.unknown_error"` via the `_` arm. This is deliberately distinct
-    /// from any valid code so operators can detect unexpected variants in
-    /// telemetry.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_sep10::Sep10Error;
-    ///
-    /// assert_eq!(
-    ///     Sep10Error::InvalidSequenceNumber { found: 42 }.wire_code(),
-    ///     "sep10.invalid_sequence_number"
-    /// );
-    /// assert_eq!(
-    ///     Sep10Error::MissingWebAuthDomainOp.wire_code(),
-    ///     "sep10.missing_web_auth_domain_op"
-    /// );
-    /// assert_eq!(
-    ///     Sep10Error::MissingServerSignature.wire_code(),
-    ///     "sep10.missing_server_signature"
-    /// );
-    /// ```
+    /// [`Sep10Error::ChallengePosted`] returns the code of the error inside it, so
+    /// a caller that must know whether the challenge left has to match the variant.
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "Kept for forward-compatibility: new variants without an explicit arm \
-                  return `sep10.unknown_error` so telemetry can detect unhandled cases."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
+            Self::ChallengePosted(inner) => inner.wire_code(),
             Self::InvalidSequenceNumber { .. } => "sep10.invalid_sequence_number",
             Self::InvalidTimeBounds { .. } => "sep10.invalid_time_bounds",
             Self::ChallengeExpired { .. } => "sep10.challenge_expired",
@@ -343,15 +250,15 @@ impl Sep10Error {
             Self::MissingServerSignature => "sep10.missing_server_signature",
             Self::InvalidServerSignature { .. } => "sep10.invalid_server_signature",
             Self::XdrDecodeError { .. } => "sep10.xdr_decode_error",
+            Self::ChallengeRequestMismatch { .. } => "sep10.challenge_request_mismatch",
+            Self::NetworkPassphraseMismatch { .. } => "sep10.network_passphrase_mismatch",
             Self::HttpError { .. } => "sep10.http_error",
             Self::JwtParseError { .. } => "sep10.jwt_parse_error",
             Self::JwtExpired { .. } => "sep10.jwt_expired",
-            Self::ReplayDetected { .. } => "sep10.replay_detected",
             Self::SessionAccountMismatch { .. } => "sep10.session_account_mismatch",
             Self::InvalidWebAuthEndpoint { .. } => "sep10.invalid_web_auth_endpoint",
             Self::MainnetSigningForbidden { .. } => "sep10.mainnet_signing_forbidden",
-            Self::MainnetAuthorizationRefused => "sep10.mainnet_authorization_refused",
-            _ => "sep10.unknown_error",
+            Self::ProtectedAuthorizationRefused => "sep10.protected_authorization_refused",
         }
     }
 }
@@ -509,11 +416,18 @@ mod tests {
                 "sep10.jwt_expired",
             ),
             (
-                "replay_detected",
-                Sep10Error::ReplayDetected {
-                    detail: "duplicate challenge XDR".to_owned(),
+                "challenge_request_mismatch",
+                Sep10Error::ChallengeRequestMismatch {
+                    detail: "another account".to_owned(),
                 },
-                "sep10.replay_detected",
+                "sep10.challenge_request_mismatch",
+            ),
+            (
+                "network_passphrase_mismatch",
+                Sep10Error::NetworkPassphraseMismatch {
+                    detail: "another network".to_owned(),
+                },
+                "sep10.network_passphrase_mismatch",
             ),
             (
                 "session_account_mismatch",
@@ -549,11 +463,11 @@ mod tests {
                 stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL
             )
         );
-        let refused = Sep10Error::MainnetAuthorizationRefused;
-        assert_eq!(refused.wire_code(), "sep10.mainnet_authorization_refused");
+        let refused = Sep10Error::ProtectedAuthorizationRefused;
+        assert_eq!(refused.wire_code(), "sep10.protected_authorization_refused");
         assert_eq!(
             refused.to_string(),
-            "the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
+            "the authorization for this SEP-10 authentication was refused; no signed challenge was submitted"
         );
     }
 

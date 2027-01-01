@@ -1,8 +1,13 @@
-//! Pure cross-check requirements and stable witness labels.
+//! Decides when a transaction needs a second endpoint to confirm its ledger
+//! observations, and names what the two endpoints compare.
+//!
+//! Nothing here opens a connection. The network crate reads the second
+//! endpoint, the oracle, and compares the answers.
 
 use crate::{
     asset_id::CanonicalAsset,
     error::{NetworkError, WitnessUnavailableReason},
+    policy::v1::asset_equivalence::assets_equivalent,
     profile::{
         ProtectionRequirements,
         caip2::Caip2,
@@ -12,12 +17,20 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
+/// The smallest signed cross-check threshold of an asset other than XLM, as a policy
+/// file writes it.
+///
+/// `profile enable-protections` writes it for an asset the owner set no
+/// threshold for, and the refusal of such an asset names it. At one base unit
+/// the second endpoint confirms every payment in the asset; the owner can
+/// raise the amount before they sign.
+pub const SMALLEST_TOKEN_THRESHOLD: &str = "1";
+
 /// Per-asset thresholds in the asset's base units.
 ///
-/// Every key is a non-native asset and every value is non-negative. The map
-/// is private so that [`CrossCheckThresholds::new`] and deserialization, which
-/// both check the two rules, are the only ways to build a table; the native
-/// threshold is `cross_check_threshold_stroops` with its floor.
+/// The two ways to build a non-empty table, [`CrossCheckThresholds::new`] and
+/// deserialization, refuse a native key and a negative value. The native asset
+/// has its own profile field with a floor, `cross_check_threshold_stroops`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     try_from = "BTreeMap<CanonicalAsset, WireThreshold>",
@@ -56,12 +69,15 @@ impl From<CrossCheckThresholds> for BTreeMap<CanonicalAsset, WireThreshold> {
 }
 
 impl CrossCheckThresholds {
-    /// Builds a table from validated entries.
+    /// Builds a table from parsed entries.
     ///
-    /// The profile loader calls this after it has parsed every key and value
-    /// and checked the SAC rules, which need the profile's network.
+    /// The caller also refuses the contract of the native asset, whose entry
+    /// would have no effect, and a contract whose classic asset has an entry,
+    /// because both name one asset. That check needs the network passphrase, which
+    /// this table does not hold; the profile loader does it.
     ///
     /// # Errors
+    ///
     /// Refuses a native key or a negative value.
     pub fn new(
         entries: BTreeMap<CanonicalAsset, i128>,
@@ -75,73 +91,82 @@ impl CrossCheckThresholds {
         Ok(Self(entries))
     }
 
-    /// The threshold set directly for this identity, without SAC lookups.
+    /// The threshold stored under exactly this identity.
+    ///
+    /// A classic asset and its contract are different keys here;
+    /// [`ThresholdSet::threshold_for_requirements`] treats them as one asset.
     #[must_use]
     pub fn get(&self, asset: &CanonicalAsset) -> Option<i128> {
         self.0.get(asset).copied()
     }
 
-    /// The entries in canonical key order.
+    /// The entries in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&CanonicalAsset, i128)> + '_ {
         self.0.iter().map(|(key, value)| (key, *value))
     }
 
-    /// Whether the profile has no per-asset thresholds.
+    /// Whether the table has no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
-/// Value used to decide whether an independent witness is required.
+/// What an action moves, as far as its stage knows.
 #[derive(Debug, Clone, Copy)]
 pub enum CrossCheckValue<'a> {
-    /// An amount denominated in the asset's base units.
+    /// A known amount.
     Amount {
-        /// Canonical asset identity.
+        /// The asset that moves.
         asset: &'a CanonicalAsset,
-        /// Amount in base units.
+        /// The amount in the asset's base units.
         base_units: i128,
     },
-    /// An action whose stage has no reliable amount.
+    /// No reliable amount. The action needs a comparison at any size.
     Unvalued,
 }
 
-/// Why a standard-testnet action continues without an oracle comparison.
+/// Why an action under standard protections continues without a comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossCheckSkip {
-    /// The profile has no oracle endpoint.
+    /// The profile names no oracle endpoint.
     OracleNotConfigured,
-    /// The profile has no threshold for this asset.
+    /// No threshold is set for the asset.
     NoThresholdForAsset,
 }
 
-/// The required treatment of a transaction's ledger observations.
+/// What the caller does about a second endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrossCheckRequirement {
-    /// Obtain the witness before signing.
+    /// Obtain the witness before signing, and refuse without one.
     Required,
-    /// Continue on standard testnet with the specified warning.
+    /// Continue without a witness and warn with the reason. Protected
+    /// requirements never give this answer.
     Skipped(CrossCheckSkip),
-    /// The amount is below its threshold and no memo observation requires comparison.
+    /// Continue. The amount is below its threshold and no memo is checked.
     NotRequired,
 }
 
-/// Borrowed thresholds with the native floor already applied.
+/// The thresholds that apply to one profile.
 pub struct ThresholdSet<'a> {
-    /// Effective native threshold, in stroops.
+    /// Native threshold in stroops, with the profile floor applied.
     pub native_stroops: u64,
-    /// Signed per-asset thresholds, which a profile may only tighten.
+    /// Thresholds of the signed policy. The unsigned profile can only tighten
+    /// them.
     pub signed: Option<&'a BTreeMap<String, i128>>,
-    /// Per-asset thresholds.
+    /// Per-asset thresholds of the unsigned profile.
     pub table: &'a CrossCheckThresholds,
-    /// Network used to derive SAC identities.
+    /// Network passphrase from which contract IDs of assets are derived.
     pub network_passphrase: &'a str,
 }
 
 impl<'a> ThresholdSet<'a> {
-    /// Resolves the native floor and the profile's network.
+    /// Takes the thresholds of `profile` alone.
+    ///
+    /// On a protected profile the caller that holds a verified policy uses
+    /// [`Self::from_profile_and_signed`]. Without the signed table, a signed
+    /// threshold below the native floor is not applied.
     #[must_use]
     pub fn from_profile(profile: &'a Profile) -> Self {
         Self {
@@ -152,7 +177,7 @@ impl<'a> ThresholdSet<'a> {
         }
     }
 
-    /// Combines profile and signed restrictions without narrowing signed integers.
+    /// Takes the thresholds of `profile` and of the verified policy.
     #[must_use]
     pub fn from_profile_and_signed(
         profile: &'a Profile,
@@ -164,21 +189,26 @@ impl<'a> ThresholdSet<'a> {
         }
     }
 
-    /// Looks up each source using asset equivalence and chooses the smaller threshold.
+    /// [`Self::threshold_for_requirements`] under the default protections of
+    /// `chain`.
     ///
-    /// This chain-only compatibility entry applies default protections for `chain`.
-    /// Profile-aware callers use [`Self::threshold_for_requirements`].
+    /// The default treats a protected testnet profile as standard, so a caller
+    /// that has a profile passes its requirements instead.
     #[must_use]
     pub fn threshold_for(&self, chain: Caip2, asset: &CanonicalAsset) -> Option<i128> {
         self.threshold_for_requirements(ProtectionRequirements::effective(chain, None), asset)
     }
 
-    /// Looks up each source using asset equivalence under `requirements`.
+    /// The amount from which `asset` needs a witness, or `None` when nothing
+    /// sets one.
     ///
-    /// Standard profiles accept a profile or signed threshold. Protected profiles
-    /// never exceed the unprofiled bound: the signed threshold, else
-    /// [`MINIMUM_FLOOR`] for XLM and its actual-chain SAC, else none. An unsigned
-    /// profile threshold can only tighten that bound.
+    /// A classic asset and its contract are one asset here. With both a profile
+    /// and a signed threshold the smaller one applies.
+    ///
+    /// Under protected requirements the result never exceeds the signed
+    /// threshold. Without a signed one it never exceeds [`MINIMUM_FLOOR`] for
+    /// XLM and its contract, and any other asset gets `None`. An edit of the
+    /// unsigned profile therefore cannot lift the threshold above that bound.
     #[must_use]
     pub fn threshold_for_requirements(
         &self,
@@ -187,17 +217,7 @@ impl<'a> ThresholdSet<'a> {
     ) -> Option<i128> {
         let profile = self.profile_threshold_for(asset);
         let signed = self.signed.and_then(|table| {
-            table
-                .iter()
-                .filter(|(key, _)| {
-                    crate::policy::v1::asset_equivalence::assets_equivalent(
-                        key,
-                        &asset.to_string(),
-                        self.network_passphrase,
-                    )
-                })
-                .map(|(_, value)| *value)
-                .min()
+            self.equivalent_threshold(table.iter().map(|(key, value)| (key, *value)), asset)
         });
         let composed = match (profile, signed) {
             (Some(profile), Some(signed)) => {
@@ -222,7 +242,7 @@ impl<'a> ThresholdSet<'a> {
         }
     }
 
-    /// Whether `asset` is XLM or the native SAC on the set's network.
+    /// Whether `asset` is XLM or its contract on the set's network.
     fn is_native(&self, asset: &CanonicalAsset) -> bool {
         match asset {
             CanonicalAsset::Native => true,
@@ -236,42 +256,40 @@ impl<'a> ThresholdSet<'a> {
         }
     }
 
-    /// Looks up direct identities, classic SAC equivalents, then the native SAC.
     #[must_use]
     fn profile_threshold_for(&self, asset: &CanonicalAsset) -> Option<i128> {
-        if *asset == CanonicalAsset::Native {
-            return Some(i128::from(self.native_stroops));
+        if self.is_native(asset) {
+            Some(i128::from(self.native_stroops))
+        } else {
+            self.equivalent_threshold(self.table.iter(), asset)
         }
-        if let Some(value) = self.table.get(asset) {
-            return Some(value);
-        }
-        if let CanonicalAsset::Contract(id) = asset {
-            for (key, value) in self.table.iter() {
-                if matches!(key, CanonicalAsset::Classic { .. })
-                    && key.sac_contract_id(self.network_passphrase).as_ref() == Some(id)
-                {
-                    return Some(value);
-                }
-            }
-            if CanonicalAsset::Native
-                .sac_contract_id(self.network_passphrase)
-                .as_ref()
-                == Some(id)
-            {
-                return Some(i128::from(self.native_stroops));
-            }
-        }
-        None
+    }
+
+    /// The smallest threshold of `entries` whose key names `asset`, directly or
+    /// as its SAC on the set's network.
+    fn equivalent_threshold(
+        &self,
+        entries: impl Iterator<Item = (impl ToString, i128)>,
+        asset: &CanonicalAsset,
+    ) -> Option<i128> {
+        let asset = asset.to_string();
+        entries
+            .filter(|(key, _)| assets_equivalent(&key.to_string(), &asset, self.network_passphrase))
+            .map(|(_, value)| value)
+            .min()
     }
 }
 
-/// Determines the witness requirement without constructing a client.
+/// [`cross_check_requirement_for_requirements`] under the default protections
+/// of `chain`.
 ///
-/// This chain-only compatibility entry applies default protections for `chain`.
-/// Profile-aware callers use [`cross_check_requirement_for_requirements`].
+/// The default treats a protected testnet profile as standard, so a caller that
+/// has a profile passes its requirements instead.
 ///
 /// # Errors
-/// Refuses missing thresholds or required missing oracles on mainnet.
+///
+/// Refuses on mainnet when the asset has no threshold, or when a comparison is
+/// needed and no oracle is configured.
 pub fn cross_check_requirement(
     chain: Caip2,
     value: CrossCheckValue<'_>,
@@ -288,14 +306,21 @@ pub fn cross_check_requirement(
     )
 }
 
-/// Determines the witness requirement under `requirements` without constructing a client.
+/// Decides whether an action needs a witness.
 ///
-/// Protected missing thresholds refuse before memo handling. Standard testnet
-/// memo checks require a configured oracle even without a threshold, and skip
-/// with [`CrossCheckSkip::OracleNotConfigured`] when none is set.
+/// An amount equal to its threshold needs one. So does an unvalued action, and
+/// any action with `memo_check`, which the caller sets when it read the memo
+/// requirement of the destination from the primary endpoint.
+///
+/// Under standard protections, a missing threshold skips the comparison unless
+/// `memo_check` is set. A comparison that is needed is skipped when no oracle is
+/// configured.
 ///
 /// # Errors
-/// Refuses missing asset thresholds or required missing oracles on protected profiles.
+///
+/// Under protected requirements, returns [`NetworkError::WitnessUnavailable`]
+/// when the asset has no threshold, also with `memo_check`, and when a
+/// comparison is needed and no oracle is configured.
 pub fn cross_check_requirement_for_requirements(
     requirements: ProtectionRequirements,
     value: CrossCheckValue<'_>,
@@ -350,12 +375,11 @@ pub fn cross_check_requirement_for_requirements(
     }
 }
 
-/// Witness observation kinds: the classic ledger entries and the Soroban
-/// simulation. Discriminants are digest tags and remain stable.
+/// The kinds of ledger observation a witness covers.
 ///
-/// The derived `Ord` follows the declaration order, and the digest orders its
-/// observations by it; the variants are therefore declared in ascending tag
-/// order, so the ordering and the tags agree.
+/// Each discriminant is the kind's tag in the witness fact digest and must not
+/// change. The digest lists the tags in ascending order and gets it from the
+/// derived `Ord`, so the variants stay declared in tag order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -370,7 +394,7 @@ pub enum WitnessEntry {
     IssuerAccount = 4,
     /// Claimable balance.
     ClaimableBalance = 5,
-    /// SEP-29 memo requirement.
+    /// Memo requirement of the destination (SEP-29).
     MemoRequirement = 6,
     /// Pool channel account.
     PoolChannelAccount = 7,
@@ -396,11 +420,14 @@ impl fmt::Display for WitnessEntry {
     }
 }
 
-/// A compared field, with stable wire names and operator-facing labels.
+/// The field in which the second endpoint's answer fails the comparison.
+///
+/// It differs from the primary's answer, or it breaks a limit of the wallet,
+/// such as the fee ceiling. The wire names are stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WitnessField {
-    /// Entry presence.
+    /// Whether the entry exists.
     Existence,
     /// Account sequence.
     Sequence,
@@ -408,19 +435,25 @@ pub enum WitnessField {
     NativeBalance,
     /// Account subentry count.
     SubentryCount,
+    /// Entries an account sponsors minus its own sponsored entries.
+    NetSponsoring,
+    /// Selling liabilities of the native balance.
+    SellingLiabilities,
     /// Account or trustline flags.
     Flags,
     /// Trustline balance.
     Balance,
     /// Trustline limit.
     Limit,
-    /// Projected home domain.
+    /// Home domain, reduced to the form the wallet compares.
     HomeDomain,
-    /// Entire claimable-balance entry.
+    /// The whole claimable-balance entry.
     Record,
-    /// Normalized memo requirement.
+    /// The memo requirement, as required or not required.
     Value,
-    /// Simulation outcome: an error or a restore preamble.
+    /// Simulation outcome: an error, a restore preamble or, for a contract
+    /// payment, an answer other than the approved call, footprint and
+    /// restoration indices.
     SimulationResult,
     /// Number of results and of authorization entries in a simulation.
     AuthorizationCount,
@@ -434,9 +467,9 @@ pub enum WitnessField {
     Invocation,
     /// Minimum resource fee of a simulation against the wallet's ceiling.
     ResourceFee,
-    /// Distance between the simulation ledgers of the two endpoints.
+    /// How far the oracle's ledger trails the primary's.
     LedgerSkew,
-    /// Simulation ledger against the signature expiration ledger.
+    /// The oracle's ledger against the signature expiration ledger.
     Expiration,
 }
 
@@ -447,6 +480,8 @@ impl fmt::Display for WitnessField {
             Self::Sequence => "sequence",
             Self::NativeBalance => "native balance",
             Self::SubentryCount => "subentry count",
+            Self::NetSponsoring => "net sponsoring",
+            Self::SellingLiabilities => "selling liabilities",
             Self::Flags => "flags",
             Self::Balance => "balance",
             Self::Limit => "limit",
@@ -509,23 +544,6 @@ mod tests {
                 reason: WitnessUnavailableReason::OracleNotConfigured
             }
         ));
-    }
-
-    #[test]
-    fn requirement_mainnet_at_threshold_with_oracle_is_required() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, Some(100), true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-    }
-
-    #[test]
-    fn requirement_mainnet_unvalued_is_required_regardless() {
-        assert_eq!(
-            requirement(Caip2::Mainnet, None, true, false).unwrap(),
-            CrossCheckRequirement::Required
-        );
-        assert!(requirement(Caip2::Mainnet, None, false, false).is_err());
     }
 
     #[test]
@@ -620,41 +638,54 @@ mod tests {
         }
     }
 
+    /// A threshold under either name of a token applies to both names, and a
+    /// key of another token to neither. On mainnet the lower of the signed and
+    /// the unsigned threshold applies.
     #[test]
-    fn requirement_contract_matches_sac_equivalent_classic_key() {
-        let asset = classic();
+    fn a_threshold_applies_to_both_names_of_a_token() {
+        let classic = classic();
         let contract =
-            CanonicalAsset::contract(&asset.sac_contract_id(TESTNET_PASSPHRASE).unwrap()).unwrap();
-        let signed = BTreeMap::from([(asset.to_string(), 300)]);
-        let table = CrossCheckThresholds::new(BTreeMap::from([(asset, 200)])).unwrap();
-        let thresholds = ThresholdSet {
-            signed: Some(&signed),
-            native_stroops: 100,
-            table: &table,
-            network_passphrase: TESTNET_PASSPHRASE,
-        };
-        assert_eq!(
-            thresholds.threshold_for(Caip2::Testnet, &contract),
-            Some(200)
-        );
-        assert_eq!(
-            thresholds.threshold_for(Caip2::Mainnet, &contract),
-            Some(200)
-        );
-        assert_eq!(
-            cross_check_requirement(
-                Caip2::Mainnet,
-                CrossCheckValue::Amount {
-                    asset: &contract,
-                    base_units: 200
-                },
-                &thresholds,
-                true,
-                false
-            )
-            .unwrap(),
-            CrossCheckRequirement::Required
-        );
+            CanonicalAsset::contract(&classic.sac_contract_id(TESTNET_PASSPHRASE).unwrap())
+                .unwrap();
+        let other =
+            CanonicalAsset::contract(&stellar_strkey::Contract([9; 32]).to_string()).unwrap();
+        let signed = BTreeMap::from([(classic.to_string(), 300)]);
+        for key in [&classic, &contract, &other] {
+            let table = CrossCheckThresholds::new(BTreeMap::from([(key.clone(), 200)])).unwrap();
+            let unsigned = ThresholdSet {
+                signed: None,
+                native_stroops: 100,
+                table: &table,
+                network_passphrase: TESTNET_PASSPHRASE,
+            };
+            let both = ThresholdSet {
+                signed: Some(&signed),
+                ..unsigned
+            };
+            for asset in [&classic, &contract] {
+                let (alone, composed) = if *key == other {
+                    (None, 300)
+                } else {
+                    (Some(200), 200)
+                };
+                assert_eq!(unsigned.threshold_for(Caip2::Testnet, asset), alone);
+                assert_eq!(both.threshold_for(Caip2::Mainnet, asset), Some(composed));
+                assert_eq!(
+                    cross_check_requirement(
+                        Caip2::Mainnet,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: composed
+                        },
+                        &both,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                    CrossCheckRequirement::Required
+                );
+            }
+        }
     }
 
     #[test]
@@ -810,6 +841,26 @@ mod tests {
             WitnessEntry::SorobanSimulation.to_string(),
             "soroban simulation"
         );
+    }
+
+    /// The reserve fields keep their wire names and their labels.
+    #[test]
+    fn reserve_fields_have_their_names() {
+        for (field, wire, label) in [
+            (
+                WitnessField::NetSponsoring,
+                "net_sponsoring",
+                "net sponsoring",
+            ),
+            (
+                WitnessField::SellingLiabilities,
+                "selling_liabilities",
+                "selling liabilities",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(field).unwrap(), wire);
+            assert_eq!(field.to_string(), label);
+        }
     }
 
     #[test]

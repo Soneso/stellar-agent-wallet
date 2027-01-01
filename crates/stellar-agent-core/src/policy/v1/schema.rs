@@ -1,27 +1,26 @@
 //! Closed key sets of the V1 policy file.
 //!
-//! The loader accepts a key only where this module lists it. Every listed key
-//! outside the `[signature]` envelope is part of the signed canonical form
-//! ([`crate::policy::v1::canonical`]), so no key the loader reads can change
-//! without breaking the owner signature. The canonical form copies criterion
-//! tables whole, unknown members included, so it does not define the accepted
-//! keys; these sets do.
+//! A key outside these sets is refused before the signature is verified. The
+//! canonical form does not refuse an unknown key, so this check is what keeps
+//! an unsigned or misspelled key from being ignored.
 //!
-//! The loader runs [`validate_policy_keys`] to refuse keys outside the policy
-//! schema before it decodes and verifies the signature. An unknown key is
-//! reported with its location and the keys its container accepts, even when
-//! the signature also fails. The rejected key itself is never part of the
-//! report: a policy key is operator input and may hold a secret.
+//! An error never repeats the rejected key: a policy key is operator input and
+//! may hold a secret.
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 use crate::policy::PolicyError;
 
-/// Default full transaction fee bound for contract transfers, in stroops.
+/// Default bound for the full transaction fee of a contract transfer, in
+/// stroops.
+///
+/// It is about twice the estimated mainnet fee of the most expensive transfer,
+/// one to a contract that has no balance entry yet. Most of that fee is the
+/// rent for the new entry.
 pub const DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS: u32 = 1_000_000;
 
-/// Top-level keys of a policy file. `signature` is the envelope, which the
-/// canonical form excludes.
+/// Top-level keys of a version 1 policy. The canonical form excludes
+/// `signature`.
 const ROOT_KEYS: &[&str] = &[
     "version",
     "scope",
@@ -31,20 +30,19 @@ const ROOT_KEYS: &[&str] = &[
     "owner_rotation",
 ];
 
-/// Preferred table name for the signed protections table in a version 2 policy.
+/// Preferred name of the signed protections table in a version 2 policy.
 pub const PROTECTIONS_TABLE: &str = "protections";
 
-/// Legacy table name for the signed protections table in a version 2 policy,
-/// and the canonical output slot shared by both spellings.
+/// Older name of the signed protections table. The canonical form writes the
+/// table under this name.
 pub const LEGACY_PROTECTIONS_TABLE: &str = "mainnet";
 
-/// Detail reported when a policy document carries both `[protections]` and
-/// `[mainnet]`.
-pub(crate) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
+pub(super) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
     "the policy file holds both [protections] and [mainnet]; keep one table";
 
-/// Keys of the signed protections table, in canonical order.
-pub(crate) const PROTECTIONS_KEYS: &[&str] = &[
+/// Keys of the signed protections table, in canonical order. A change of the
+/// order changes the signed bytes.
+pub(super) const PROTECTIONS_KEYS: &[&str] = &[
     "chain",
     "profile",
     "endpoint_host",
@@ -58,13 +56,15 @@ pub(crate) const PROTECTIONS_KEYS: &[&str] = &[
     "approval_cert_spki_sha256",
 ];
 
-/// Returns the key name of the protections table present in `doc`, or `None`
-/// when neither `[protections]` nor `[mainnet]` is present.
+/// How a refusal names the protections table, which can have either name.
+pub(super) const PROTECTIONS_CONTAINER: &str = "the [protections] or [mainnet] table";
+
+/// Returns the name under which `doc` holds the protections table, or `None`
+/// without one.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both
-/// `[protections]` and `[mainnet]`.
+/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both names.
 pub fn protections_table_key(doc: &DocumentMut) -> Result<Option<&'static str>, PolicyError> {
     match (
         doc.contains_key(PROTECTIONS_TABLE),
@@ -79,33 +79,30 @@ pub fn protections_table_key(doc: &DocumentMut) -> Result<Option<&'static str>, 
     }
 }
 
-/// Returns the protections table item from `doc` under `[protections]` or
-/// `[mainnet]`, or `None` when neither key is present.
+/// Returns the protections table of `doc`, or `None` without one.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both
-/// `[protections]` and `[mainnet]`.
+/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both names.
 pub fn protections_item(doc: &DocumentMut) -> Result<Option<&Item>, PolicyError> {
     Ok(protections_table_key(doc)?.and_then(|key| doc.get(key)))
 }
 
-/// Returns `true` when `doc` carries `[protections]`, `[mainnet]`, or both.
+/// Whether `doc` has a protections table under either name or under both.
 ///
-/// Boolean checks that must fail closed use this accessor instead of testing
-/// either table key directly.
+/// A check that must fail closed uses this instead of
+/// [`protections_table_key`], which returns an error for a document with both
+/// names.
 #[must_use]
 pub fn has_protections_table(doc: &DocumentMut) -> bool {
     doc.contains_key(PROTECTIONS_TABLE) || doc.contains_key(LEGACY_PROTECTIONS_TABLE)
 }
 
 /// Keys of the previous owner's rotation statement, in canonical order.
-pub(crate) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
+pub(super) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
 
-/// Keys of the `[signature]` envelope.
 const SIGNATURE_KEYS: &[&str] = &["owner_id", "sig"];
 
-/// Keys of a rule.
 const RULE_KEYS: &[&str] = &[
     "match",
     "criteria",
@@ -115,14 +112,11 @@ const RULE_KEYS: &[&str] = &[
     "allow_opaque_signing",
 ];
 
-/// Keys of a rule's `match` table.
 const MATCH_KEYS: &[&str] = &["tool", "chain"];
 
-/// Criterion kinds the loader supports, each with its closed key set, `kind`
-/// included.
+/// Criterion kinds of the loader with their keys.
 ///
-/// Each kind has its own set; a key valid for one kind is unknown for another.
-/// The loader refuses a kind absent from this table, so a kind cannot be
+/// The loader refuses a kind that is not in this table, so no kind can be
 /// parsed without a closed key set.
 pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
     ("asset_allowlist", &["kind", "assets"]),
@@ -156,10 +150,16 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
     ("memo_binding", &["kind", "bindings"]),
 ];
 
-/// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
-/// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
-/// with them.
-pub(crate) const UNLISTED_KEYS: &[&str] = &[
+/// Criterion kinds that no call of this wallet can meet, because it keeps no
+/// login session.
+///
+/// The loader accepts them, so a policy that is already signed with one still
+/// loads and refuses the calls of that rule.
+const UNMEETABLE_CRITERIA: &[&str] = &["sep10_session_active", "sep45_session_active"];
+
+/// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. In the
+/// modes `deny` and `approval` the loader accepts no key besides `mode`.
+const UNLISTED_KEYS: &[&str] = &[
     "mode",
     "per_tx_stroops",
     "per_period_stroops",
@@ -168,55 +168,29 @@ pub(crate) const UNLISTED_KEYS: &[&str] = &[
 ];
 
 /// Keys of one element of a `memo_binding` criterion's `bindings` array.
-pub(crate) const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
+const MEMO_BINDING_KEYS: &[&str] = &["destination", "kind", "value"];
 
-/// Returns the closed key set of the criterion kind `kind`, or `None` when the
-/// loader does not support the kind.
-pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
+fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
     CRITERION_KEY_SETS
         .iter()
         .find(|(name, _)| *name == kind)
         .map(|(_, keys)| *keys)
 }
 
-/// Refuses a policy document that holds a key outside the policy schema for
-/// versions 1 and 2.
+/// Refuses a policy document with a key outside the schema of its version.
 ///
-/// Checks these containers in order:
+/// It checks the top level, the protections table, `[signature]`,
+/// `[owner_rotation]`, and then each rule with its criteria. It reports the
+/// first container with an unknown key, for example `rule[0].match: unknown
+/// key; match accepts tool, chain`. The detail never holds the rejected key.
 ///
-/// 1. The top level, against the key set of the document's `version`: a
-///    version 2 document also accepts `sequence`, `engine`, and one of
-///    `mainnet` or `protections` (both together are refused).
-/// 2. The `[protections]` or `[mainnet]` table, then its
-///    `cross_check_thresholds` table, whose keys must be `native` or a pinned
-///    asset identity.
-/// 3. The `[signature]` and `[owner_rotation]` tables.
-/// 4. Each rule of a `[[rules]]` array or an inline `rules = [...]` array in
-///    order, with its `match` table and its criteria (whether an inline
-///    `criteria = [...]` array or nested `[[rules.criteria]]` tables). Each
-///    criterion is checked against the key set of its `kind`, then any
-///    `unlisted` table of a `counterparty_allowlist` criterion and each element
-///    of a `memo_binding` criterion's `bindings` array against their own sets.
-///
-/// A container of another shape, and a criterion whose `kind` is absent, not
-/// a string, or not a supported kind, is left to the loader's own diagnostics.
-///
-/// The first container that holds an unknown key is reported with the
-/// loader's location form and the keys that container accepts, for example
-/// `rule[0].match: unknown key; match accepts tool, chain`. The other
-/// locations are `rule[1]`, `rule[2].criteria[0]`,
-/// `rule[2].criteria[0].unlisted`, `rule[2].criteria[0].bindings[1]`, `mainnet`,
-/// `mainnet.cross_check_thresholds`, `signature`, `owner_rotation`, and no
-/// location for a top-level key. The rejected key is never part of the detail.
-///
-/// [`crate::policy::v1::loader::load_signed_policy`] runs this check before it
-/// verifies the owner signature.
+/// A container of another shape and a criterion of an unsupported kind pass.
+/// The loader refuses them with its own errors.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::PolicyFileParseFailed`] when both `[protections]`
-/// and `[mainnet]` appear together, or naming the location of the first
-/// unknown key and the keys its container accepts.
+/// Returns [`PolicyError::PolicyFileParseFailed`] for an unknown key, for both
+/// names of the protections table, and for an invalid `engine`.
 ///
 /// # Examples
 ///
@@ -261,12 +235,7 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
     reject_unknown_keys(doc.as_table(), root, None, "the policy file")?;
     signed_engine(doc)?;
     if let Some(mainnet) = protections_item(doc)?.and_then(Item::as_table_like) {
-        reject_unknown_keys(
-            mainnet,
-            PROTECTIONS_KEYS,
-            Some("mainnet"),
-            "the mainnet table",
-        )?;
+        reject_unknown_keys(mainnet, PROTECTIONS_KEYS, None, PROTECTIONS_CONTAINER)?;
         super::approval_credentials::reject_unknown_fields(mainnet.get("approval_credentials"))?;
         if let Some(thresholds) = mainnet
             .get("cross_check_thresholds")
@@ -277,7 +246,7 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
                     && crate::asset_id::CanonicalAsset::parse_threshold_key(key).is_err()
                 {
                     return Err(PolicyError::PolicyFileParseFailed {
-                        detail: "mainnet.cross_check_thresholds: unknown key; the thresholds \
+                        detail: "cross_check_thresholds: unknown key; the thresholds \
                                  table accepts native and asset identities"
                             .to_owned(),
                     });
@@ -311,9 +280,39 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// Reads the optional full transaction fee bound for contract transfers.
+/// Refuses a policy document with a criterion that no call can meet, whatever
+/// the decision of its rule.
 ///
-/// Zero permits only a zero fee. Absence carries no signed fee consent.
+/// A command that signs a policy must run this, so the owner learns of such a
+/// rule before it takes effect. `profile policy-check` runs it too, except with
+/// `--origin`, which also reads installed policies. The loader does not run it,
+/// so the other rules of a signed policy stay in force.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::PolicyFileParseFailed`] naming the first such
+/// criterion in document order.
+pub fn refuse_unmeetable_criteria(doc: &DocumentMut) -> Result<(), PolicyError> {
+    for (rule_idx, rule) in indexed_tables(doc.get("rules")) {
+        for (criterion_idx, criterion) in indexed_tables(rule.get("criteria")) {
+            let kind = criterion.get("kind").and_then(Item::as_str);
+            if let Some(kind) = kind.filter(|kind| UNMEETABLE_CRITERIA.contains(kind)) {
+                return Err(PolicyError::PolicyFileParseFailed {
+                    detail: format!(
+                        "rule[{rule_idx}].criteria[{criterion_idx}]: {kind} can never be met, \
+                         because this wallet keeps no login session; remove the criterion"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the signed bound for the full transaction fee of a contract transfer.
+///
+/// Zero permits only a zero fee. `None` means that the owner signed no bound,
+/// and the caller must not read it as consent to any fee.
 ///
 /// # Errors
 /// Returns [`PolicyError::PolicyFileParseFailed`] for a non-integer or a value
@@ -331,7 +330,8 @@ pub fn contract_transfer_max_fee_stroops(doc: &DocumentMut) -> Result<Option<u32
         .transpose()
 }
 
-/// Reads the optional signed engine selector without inserting a default field.
+/// Reads the signed engine selection. An absent key means V1, so leaving it out
+/// never turns the policy off.
 pub(super) fn signed_engine(
     doc: &DocumentMut,
 ) -> Result<crate::profile::schema::PolicyEngineKind, PolicyError> {
@@ -353,9 +353,9 @@ pub(super) fn signed_engine(
     }
 }
 
-/// Collects table items from either an array of tables (`[[...]]`) or an
-/// inline array of inline tables (`[{ ... }]`), preserving original element
-/// indexes.
+/// Returns the tables of `[[...]]` or of an inline array with their positions.
+/// Other elements are skipped but keep their position, so an error names the
+/// right index.
 pub(super) fn indexed_tables(item: Option<&Item>) -> Vec<(usize, &dyn TableLike)> {
     match item {
         Some(Item::ArrayOfTables(tables)) => tables
@@ -376,8 +376,6 @@ pub(super) fn indexed_tables(item: Option<&Item>) -> Vec<(usize, &dyn TableLike)
     }
 }
 
-/// Checks the keys of the rule at index `idx`, its `match` table, and its
-/// criteria.
 fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyError> {
     let loc = format!("rule[{idx}]");
     reject_unknown_keys(rule, RULE_KEYS, Some(&loc), "a rule")?;
@@ -434,12 +432,11 @@ fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyErro
     Ok(())
 }
 
-/// Refuses a `table` that holds a key `accepted` does not list.
+/// Refuses a `table` that holds a key outside `accepted`.
 ///
-/// `location` prefixes the detail in the loader's form; `owner` names the
-/// container in the list of accepted keys. The rejected key is not part of the
-/// detail: a policy key is operator input and may hold a secret.
-pub(crate) fn reject_unknown_keys(
+/// `location` starts the error text, and `owner` names the container. The
+/// rejected key stays out of the error, because it may hold a secret.
+pub(super) fn reject_unknown_keys(
     table: &dyn TableLike,
     accepted: &[&str],
     location: Option<&str>,
@@ -564,7 +561,7 @@ decision = "allow"
         )
         .unwrap();
         let expected_table_detail = format!(
-            "mainnet: unknown key; the mainnet table accepts {}",
+            "unknown key; the [protections] or [mainnet] table accepts {}",
             PROTECTIONS_KEYS.join(", ")
         );
         let err = validate_policy_keys(&unknown_in_table).unwrap_err();

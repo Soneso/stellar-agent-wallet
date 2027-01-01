@@ -8,9 +8,10 @@
 #                 default is upstream/next, or origin/next when upstream/next
 #                 is missing or an ancestor of origin/next, or next when
 #                 neither exists.
-#   --full        Selects every gate, with workspace Cargo commands. The
-#                 doctest rows need --no-suites.
-#   --quick       Selects ten checks with workspace commands, without a diff
+#   --full        Selects every gate with workspace Cargo commands, except
+#                 the doctest rows, which need --no-suites. shellcheck-changed
+#                 needs a changed shell script.
+#   --quick       Selects nine checks with workspace commands, without a diff
 #                 or merge base. Cannot combine with --full or --base.
 #   --no-suites   Selects doctest and feature-on:doctest in place of test
 #                 and feature-on:test, and neither when no selected package
@@ -40,11 +41,8 @@
 #              deny.toml; it selects machete, as CI does for Rust inputs
 #
 # Outside --quick, a docs path outside the surface scope adds no gates beyond
-# the four always gates. Directory scopes also apply to Markdown files. A path under interop/
+# the three always gates. Directory scopes also apply to Markdown files. A path under interop/
 # adds no gate of its own; the interop harnesses run under --full.
-# select_for_path holds the triggers, and plan_surface_self_test the trigger
-# of the surface scope. Every trigger of workflow-invariants also selects the
-# self-test of check-workflow-invariants.py, through select_invariant_gates.
 # A gate that several triggers select runs once, at its registry position.
 #
 # Clippy, rustdoc, and tests select the owning packages and their direct
@@ -54,22 +52,19 @@
 # Unowned paths, including root manifests, the lockfile, the toolchain, and
 # deleted members, select workspace commands. Tests use the declared subset
 # of the offline features; clippy and rustdoc use every declared feature
-# except mainnet-write. Feature-on rows add mainnet-write only when a
-# selected package declares it. Off rows pass --no-default-features;
-# feature-on rows keep the default features. Doctest rows list only the
-# selected packages with a library target, a [lib] table or a src/lib.rs
-# without autolib = false, and take their features from those packages alone;
-# a selection without such a package selects no doctest row.
+# except default and mainnet-write. Feature-on rows add mainnet-write only
+# when a selected package declares it. Doctest rows list only the selected
+# packages with a library target.
 #
 # A selected gate whose tool or Python module is missing is unavailable: its
 # row names the requirement and an install hint, and the later gates still
 # run. A failing gate does not stop the later gates either.
 #
-# Exit codes: 0 when every selected gate ran and passed, and 1 when a gate
-# failed or was unavailable. Exit code 2 means a usage error, a missing
-# prerequisite, a base without a merge base, an unreadable workspace
-# manifest, or, without --full or --quick, a check-install-surface.py that Python cannot
-# load.
+# Exit codes: 0 when every selected gate ran and passed, or when --list printed
+# the selection, and 1 when a gate failed or was unavailable. Exit code 2 means
+# a usage error, a missing prerequisite, a base without a merge base, an
+# unreadable workspace manifest, or, without --full or --quick, a
+# check-install-surface.py that Python cannot load.
 #
 # Needs bash 3.2 or later, git, python3 3.11 or later (for tomllib), awk,
 # grep, sed, sort, uniq, and mktemp. The Python blocks use the standard
@@ -79,7 +74,8 @@ set -euo pipefail
 
 # The test features of the CI test and coverage jobs.
 OFFLINE_FEATURES=test-helpers,test-hooks,test-loopback,verifier-registry
-# The crate whose vendored sources select the tree check and package planner.
+# This crate selects the tree check and package planner. Changes under vendor/
+# also select the license self-test.
 VENDORED_CRATE=stellar-agent-smart-account
 # The crate whose Friendbot unit tests build with testnet-helpers alone.
 # Its library tests run whenever the test packages include it.
@@ -97,13 +93,10 @@ usage() {
   exit 2
 }
 
-# Prints the gate registry, one record per line with six tab-separated
-# fields: id, command, requirements, and the workflow, job, and step name of
-# the CI step the gate mirrors. Requirements are comma-separated and checked
-# in order. A "-" requirement means none, and a "-" CI step means the gate
-# mirrors none. test-preflight.sh checks every named step against the
-# workflows. The line order is the order of --list, of the run, and of the
-# table.
+# Prints the gate registry in run order, one record per line with six
+# tab-separated fields: id, command, comma-separated requirements, and the
+# workflow, job, and step name of the CI step the gate mirrors. A "-" means
+# none. test-preflight.sh checks every named step against the workflows.
 registry_records() {
   local FEATURES_EXCEPT_MAINNET_WRITE quoted_base
   # The resolved base enters a command that execute_gate evals, so it is
@@ -114,25 +107,26 @@ import glob
 import pathlib
 import tomllib
 import sys
-root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
+root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
 features = set()
 for pattern in root["workspace"]["members"]:
     for member in glob.glob(pattern):
         path = pathlib.Path(member) / "Cargo.toml"
         if path.exists():
             try:
-                features.update(tomllib.loads(path.read_text()).get("features", {}))
+                features.update(tomllib.loads(path.read_text(encoding="utf-8")).get("features", {}))
             except (OSError, ValueError) as error:
                 print(f"preflight: cannot read {path}: {error}", file=sys.stderr)
                 raise SystemExit(2)
 print(",".join(sorted(features - {"default", "mainnet-write"})))
 PYFEATURES
-  )
+  ) || return
   cat <<EOF
 docs-style	python3 .github/scripts/check-docs-style.py	-	install-surface.yml	install-surface	Check the docs style
 install-surface	python3 .github/scripts/check-install-surface.py	-	install-surface.yml	install-surface	Check the install surface
 gate-tool-versions	bash .github/scripts/check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Check the gate tool versions
-docs-reads	python3 .github/scripts/check-docs-reads.py	-	ci.yml	release-contracts	Check the documentation reads
 changelog	python3 .github/scripts/changelog.py check	-	changelog.yml	changelog	Check changelog fragments
 self-test:test-changelog.py	python3 .github/scripts/test-changelog.py	-	changelog.yml	changelog	Test changelog fragments
 actionlint	actionlint	actionlint	install-surface.yml	install-surface	Check workflows
@@ -152,8 +146,7 @@ self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exis
 self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py	-	ci.yml	release-contracts	Self-test the package installation
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py	-	ci.yml	release-contracts	Self-test the production surface check
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py	-	ci.yml	release-contracts	Self-test the test result check
-self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
-self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py	-	ci.yml	release-contracts	Self-test maintenance documentation
+self-test:test-check-test-results.py-mutations	python3 .github/scripts/test-check-test-results.py --mutations	-	ci.yml	release-contracts	Self-test the test result check
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh	-	install-surface.yml	install-surface	Self-test the gate tool version check
@@ -170,6 +163,8 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	r
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
+self-test:test-licenses.py	python3 .github/scripts/test-licenses.py	-	ci.yml	release-contracts	Self-test third-party licenses
+self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh	-	ci.yml	release-contracts	Self-test release notes
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations	jq	ci.yml	release-contracts	Self-test the publish release evidence
@@ -184,6 +179,7 @@ self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.p
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py	-	ci.yml	release-contracts	Self-test the unsigned archive validation
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
+shellcheck-release-notes	shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh	shellcheck	ci.yml	release-contracts	Shellcheck release notes scripts
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh	shellcheck	install-surface.yml	install-surface	Shellcheck the preflight
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
@@ -215,16 +211,14 @@ coverage-floors	python3 .github/scripts/check-coverage.py cov-feature-off.json -
 coverage:feature-on	cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,$OFFLINE_FEATURES --json --summary-only --output-path cov-feature-on.json	cargo,cargo-llvm-cov,cargo-nextest	coverage.yml	coverage-on	Measure feature-on offline line coverage
 coverage-floors:feature-on	python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on	-	coverage.yml	coverage	Enforce feature-on line-coverage floors
 inbox-js	node --test crates/stellar-agent-approval-ui/src/web/app_shared.test.mjs crates/stellar-agent-webauthn-bridge/src/web/glue.test.mjs crates/stellar-agent-approval-remote/src/web/signed-login.test.mjs	node	ci.yml	inbox-js	Test the inbox renderers
-mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/mainnet-presence.test.mjs	node	ci.yml	inbox-js	Test the mainnet approval pages
+mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/presence.test.mjs crates/stellar-agent-approval-ui/src/web/revoke.test.mjs	node	ci.yml	inbox-js	Test the mainnet approval pages
 interop:mpp	.github/scripts/test-mpp-interop.sh	node,corepack	ci.yml	mpp-interop	Run the MPP interop harness
 interop:sdk-v17	.github/scripts/test-sdk-v17-interop.sh	node,corepack	ci.yml	sdk-v17-interop	Run the stellar-sdk v17 interop harness
 EOF
 }
 
 # Loads the id, command, and requirements of each registry record into
-# REG_ID, REG_CMD, and REG_REQ. A per-package run replaces the workspace
-# clippy, rustdoc, test, and doctest commands. The planner appends the operands of
-# the shellcheck-changed command.
+# REG_ID, REG_CMD, and REG_REQ.
 load_registry() {
   local id command requirements records
   records=$(registry_records) || die "cannot read workspace manifests"
@@ -368,10 +362,6 @@ is_invariant_script() {
 # that still exists.
 select_self_tests() {
   case "$1" in
-    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | CHANGELOG.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
-      select_gate self-test:test-maintenance-docs.py ;;
-  esac
-  case "$1" in
     .github/scripts/package-skill.sh | .github/scripts/check-packaged-markers.sh | .github/scripts/rebuild-vendored-wasm.sh | .github/scripts/check-no-direct-sasignersetbaselined-emit.sh | .github/scripts/preflight.sh | .github/scripts/release/verify-archive.sh | .github/scripts/release/verify-install.sh)
       select_gate self-test:test-shell-exit-sentinels.py ;;
     .github/scripts/test-check-binary-marker.sh | .github/scripts/test-shell-exit-sentinels.py)
@@ -385,8 +375,10 @@ select_self_tests() {
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
     .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;
     .github/scripts/check-production-surface.py) select_gate self-test:test-check-production-surface.py ;;
-    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;
-    .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
+    .github/scripts/check-test-results.py)
+      select_gate self-test:test-check-test-results.py
+      select_gate self-test:test-check-test-results.py-mutations
+      ;;
     .github/scripts/check-docs-style.py)
       select_gate self-test:test-check-docs-style.py
       select_gate self-test:test-check-docs-style.py-mutations
@@ -402,7 +394,8 @@ select_self_tests() {
     .github/scripts/check-proof-matrix.py) select_gate self-test:test-check-proof-matrix.py ;;
     .github/scripts/check-ref-on-main.sh) select_gate self-test:test-check-ref-on-main.sh ;;
     .github/scripts/check-run-evidence.py) select_gate self-test:test-check-run-evidence.py ;;
-    .github/scripts/classify-docs-only.py) select_gate self-test:test-classify-docs-only.py ;;
+    .github/scripts/classify-docs-only.py | .github/scripts/docs_paths.py)
+      select_gate self-test:test-classify-docs-only.py ;;
     .github/scripts/classify-self-tests.py) select_gate self-test:test-classify-self-tests.py ;;
     .github/scripts/changed_paths.py)
       select_gate self-test:test-classify-docs-only.py
@@ -411,12 +404,13 @@ select_self_tests() {
       select_gate self-test:test-ci-result.py
       select_gate self-test:test-ci-result.py-mutations
       ;;
-    .github/scripts/docs_paths.py)
-      select_gate self-test:test-classify-docs-only.py
-      select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-workflow-invariants.py) select_gate self-test:test-check-workflow-invariants.py ;;
     .github/scripts/compare-crate-sums.py) select_gate self-test:test-compare-crate-sums.py ;;
     .github/scripts/preflight.sh | .github/scripts/package-skill.sh) select_gate self-test:test-preflight.sh ;;
+    "crates/$VENDORED_CRATE/vendor/"* | crates/stellar-agent-webauthn-bridge/src/web/vendor/* | \
+      .github/scripts/release/licenses.py | .github/scripts/release/about.toml | .github/scripts/release/about.hbs | \
+      .github/actions/third-party-licenses/action.yml | deny.toml) select_gate self-test:test-licenses.py ;;
+    .github/scripts/release/notes.sh) select_gate self-test:test-release-notes.sh ;;
     .github/scripts/publish-crates.sh)
       select_gate self-test:test-publish-crates-check.sh
       select_gate self-test:test-publish-crates-verify.sh
@@ -431,7 +425,7 @@ select_self_tests() {
         select_gate self-test:test-shell-exit-sentinels.py
       fi
       ;;
-    .github/scripts/run-testnet-acceptance.sh | .github/scripts/check-payment-evidence.py) select_gate self-test:test-run-testnet-acceptance.sh ;;
+    .github/scripts/run-testnet-acceptance.sh | .github/scripts/run-testnet-attempt.sh | .github/scripts/run-oracle-outcome.sh | .github/scripts/run-provider-preflight.sh | .github/scripts/check-payment-evidence.py) select_gate self-test:test-run-testnet-acceptance.sh ;;
     .github/scripts/sync-labels.py | .github/labels.yml | .github/workflows/labels.yml)
       select_gate self-test:test-sync-labels.py
       ;;
@@ -460,6 +454,12 @@ select_self_tests() {
       if [ -f "$1" ]; then
         select_gate self-test:test-check-docs-style.py
         select_gate self-test:test-check-docs-style.py-mutations
+      fi
+      ;;
+    .github/scripts/test-check-test-results.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-check-test-results.py
+        select_gate self-test:test-check-test-results.py-mutations
       fi
       ;;
     .github/scripts/test-check-install-surface.py)
@@ -492,28 +492,33 @@ select_invariant_gates() {
   select_gate self-test:test-check-workflow-invariants.py
 }
 
-# Selects the gates that a change to path $1 triggers. Records a Rust path in
-# $SCRATCH/rust for the package planner, and an existing shell script in
-# $SCRATCH/shell as an operand of the shellcheck-changed gate.
+# Selects the gates that a change to path $1 triggers, and records Rust paths
+# in $SCRATCH/rust and existing shell scripts in $SCRATCH/shell. Add each script
+# that a self-test sources, runs or copies to the trigger of that self-test.
 select_for_path() {
   local path=$1
   case "$path" in
     changelog.d/* | .github/scripts/changelog.py | .github/scripts/test-changelog.py) select_gate changelog ;;
   esac
   case "$path" in
-    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | tests/*.rs | examples/*.rs | docs/maintainers/building.md)
+    Cargo.toml | */Cargo.toml | Cargo.lock | .github/workflows/* | .github/actions/* | .github/scripts/* | Cross.toml | .cargo/config* | */.cargo/config* | */build.rs | crates/*.rs | tests/*.rs | examples/*.rs)
       select_gate feature-discipline
       select_gate self-test:test-check-feature-discipline.py
       select_gate consolidation
-      select_gate self-test:test-check-consolidation.py
       select_gate serial-order
+      ;;
+  esac
+  case "$path" in
+    .github/workflows/* | .github/actions/* | .github/scripts/*)
+      select_gate self-test:test-check-consolidation.py
       select_gate self-test:test-check-serial-order.py
       select_gate self-test:test-check-serial-order.py-mutations
       ;;
   esac
   case "$path" in
     .github/scripts/check-binary-marker.sh) select_gate self-test:test-check-binary-marker.sh; select_gate self-test:test-release-checks.sh ;;
-    .github/scripts/check-packaged-markers.sh | .github/scripts/release/check-host.sh | .github/scripts/release/verify-*.sh | .github/scripts/release/sodium.sh) select_gate self-test:test-release-checks.sh ;;
+    .github/scripts/check-packaged-markers.sh | .github/scripts/release/check-host.sh | .github/scripts/release/copy-alias.sh | .github/scripts/release/verify-*.sh | .github/scripts/release/sodium.sh | \
+      .github/actions/macos-sign-notarize/archive.sh | .github/actions/macos-sign-notarize/common.sh) select_gate self-test:test-release-checks.sh ;;
     .github/scripts/check-provenance.py | .github/scripts/fixtures/*) select_gate self-test:test-check-provenance.py ;;
     .github/scripts/proof-matrix.toml | .github/scripts/check-proof-matrix.py) select_gate proof-matrix; select_gate proof-matrix:feature-on ;;
   esac
@@ -547,10 +552,14 @@ select_for_path() {
     .github/workflows/ci.yml | .github/workflows/coverage.yml | .github/workflows/release.yml | .github/workflows/release-rehearsal.yml | .github/workflows/publish.yml | .github/workflows/testnet.yml) select_gate self-test:test-install-packages.py ;;
   esac
   case "$path" in
-    .github/workflows/ci.yml | .github/workflows/release-rehearsal.yml) select_gate self-test:test-check-test-results.py ;;
+    .github/workflows/ci.yml | .github/workflows/release-rehearsal.yml)
+      select_gate self-test:test-check-test-results.py
+      select_gate self-test:test-check-test-results.py-mutations
+      ;;
   esac
   select_self_tests "$path"
   case "$path" in
+    .github/scripts/release/notes.sh | .github/scripts/test-release-notes.sh) select_gate shellcheck-release-notes ;;
     .github/scripts/preflight.sh | .github/scripts/test-preflight.sh) select_gate shellcheck-preflight ;;
     scripts/deploy/*)
       select_gate deploy-shellcheck
@@ -595,8 +604,8 @@ select_for_path() {
 }
 
 # Selects the self-test of check-install-surface.py when a changed path is in
-# the surface scope. The self-test injects violations into copies of the
-# files that check reads, so a change to one of them can break it. The
+# the surface scope. The self-test runs the check on copies of its manifests,
+# and beside a changed page it shows that the check still finds violations. The
 # check's own is_scanned decides, so the scope follows the check's file set.
 plan_surface_self_test() {
   local selects
@@ -605,6 +614,8 @@ import importlib.util
 import os
 import sys
 
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
 # Loading the check must not leave a __pycache__ directory in the tree. Its
 # dataclasses resolve their module through sys.modules, so the block
 # registers the module there before running it.
@@ -628,11 +639,9 @@ PY
   fi
 }
 
-# Replaces clippy, rustdoc, test, and doctest commands with per-package
-# commands when every changed Rust path belongs to a workspace member, and
-# sets LIBRARY_DOCTESTS to 0 when no selected package has a library target.
-# Selects the production boundary proof and Friendbot tests when their
-# packages or the workspace apply.
+# Selects the Rust gates. Their commands name packages when every changed Rust
+# path belongs to a workspace member. LIBRARY_DOCTESTS becomes 0 when no
+# selected package has a library target.
 plan_rust_gates() {
   local clippy rustdoc command production_surface test_support on_clippy on_doc on_test doctest on_doctest
   # Any planner failure, an unexpected exception included, exits 2.
@@ -644,6 +653,8 @@ import shlex
 import sys
 import tomllib
 
+# bash reads this output, and Python on Windows prints CRLF by default.
+sys.stdout.reconfigure(newline="\n")
 offline_features = sys.argv[1].split(",")
 vendored_crate = sys.argv[2]
 test_support_crate = sys.argv[3]
@@ -696,13 +707,11 @@ def owner(path):
     return names.get(max(containing, key=len)) if containing else None
 
 
-# The output has ten lines: clippy, rustdoc, and test commands; two
-# fixed-command test flags; feature-on clippy, rustdoc, and test commands;
-# then the doctest and feature-on doctest commands. The flags are 1 when
-# applicable, else 0, ordered as the production boundary proof and
-# test-support Friendbot tests. Empty command lines retain the workspace
-# commands; empty doctest lines after a test command mean that no selected
-# package has a library target.
+# The output has ten lines: clippy, rustdoc, and test commands; the flags of
+# the production boundary proof and the Friendbot tests; feature-on clippy,
+# rustdoc, and test commands; both doctest commands. An empty command line
+# retains the workspace command. Empty doctest lines after a test command mean
+# that no selected package has a library target.
 owners = []
 for path in changed:
     name = owner(path)
@@ -886,7 +895,7 @@ plan() {
   SELECTED=""
   LIBRARY_DOCTESTS=1
   if [ "$quick" -eq 1 ]; then
-    for id in docs-style install-surface docs-reads changelog feature-discipline \
+    for id in docs-style install-surface changelog feature-discipline \
       fmt clippy rustdoc feature-on:clippy feature-on:doc; do
       select_gate "$id"
     done
@@ -899,7 +908,6 @@ plan() {
   select_gate docs-style
   select_gate install-surface
   select_gate gate-tool-versions
-  select_gate docs-reads
   while IFS= read -r -d '' path; do
     select_for_path "$path"
   done <"$SCRATCH/changed"
@@ -925,10 +933,8 @@ plan() {
 }
 
 # Applies test suite mode $1 to the positions in SELECTED. With --no-suites
-# (1), test and feature-on:test become their doctest rows, which need a
-# selected library target, and the Friendbot unit tests, the coverage runs,
-# and their floor checks leave the selection. Without it (0), the doctest rows
-# leave the selection, since both test rows already run the doctests.
+# (1), doctest rows replace the test rows, and the Friendbot and coverage rows
+# go. Without it (0), the doctest rows go, since the test rows run doctests.
 apply_suite_mode() {
   local position id kept=""
   for position in $SELECTED; do
@@ -1007,8 +1013,16 @@ install_hint() {
       echo "cargo install --locked $1 --version $(version_or_file "$(tool_pin "$ci" "$1")" "$ci")"
       ;;
     yaml)
+      # A Windows virtual environment has Scripts/python.exe and no python3.exe.
       # shellcheck disable=SC2016 # The reader's shell expands $PWD and $PATH.
-      echo 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
+      case "$(uname -s 2>/dev/null)" in
+        MINGW* | MSYS* | CLANGARM64*)
+          echo 'python3 -m venv .venv && .venv/Scripts/python.exe -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && cp .venv/Scripts/python.exe .venv/Scripts/python3.exe && export PATH=$PWD/.venv/Scripts:$PATH'
+          ;;
+        *)
+          echo 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
+          ;;
+      esac
       ;;
     jq | zip) echo "brew install $1 or apt-get install $1" ;;
     libudev) echo "apt-get install libudev-dev pkg-config" ;;
@@ -1056,8 +1070,8 @@ missing_requirement() {
 }
 
 # Runs the gate at registry position $1 and returns its exit code. The
-# commands are registry literals or planner output that shlex.quote renders,
-# so eval runs them as written.
+# commands are registry literals, the base that %q quotes, or planner output
+# that shlex quotes, so eval runs them as written.
 execute_gate() {
   if [ "${REG_ID[$1]}" = shellcheck-changed ]; then
     "${SHELLCHECK_ARGV[@]}"

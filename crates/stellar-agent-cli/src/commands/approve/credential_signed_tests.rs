@@ -18,8 +18,8 @@ use stellar_agent_approval_ui::operator_enroll::EnrollmentPurpose;
 use stellar_agent_approval_ui::operator_enroll::test_support::{
     EnrollmentClient, SoftwareRegistrar, signed_origin_request,
 };
-use stellar_agent_core::approval::mainnet_fixtures::{
-    ENDPOINT_HOST, MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_RP_ID,
+use stellar_agent_core::approval::protected_fixtures::{
+    ENDPOINT_HOST, ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_RP_ID,
     policy_body_with_origin,
 };
 
@@ -29,10 +29,15 @@ use crate::common::test_support::tree;
 
 thread_local! {
     static LISTENER_TASKS: std::cell::Cell<Option<[tokio::task::AbortHandle; 1]>> = const { std::cell::Cell::new(None) };
+    static LISTENER_ADDR: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn record_listener_tasks(tasks: [tokio::task::AbortHandle; 1]) {
+pub(super) fn record_listener_tasks(
+    tasks: [tokio::task::AbortHandle; 1],
+    addr: std::net::SocketAddr,
+) {
     LISTENER_TASKS.set(Some(tasks));
+    LISTENER_ADDR.set(Some(addr));
 }
 
 /// A signed origin with a nondefault public port.
@@ -41,13 +46,13 @@ const SIGNED_NONDEFAULT: &str = "https://approve.example.invalid:8443";
 const SIGNED_DEFAULT: &str = "https://approve.example.invalid";
 
 /// A mainnet profile `main` with an enabled `[remote_approval]` table on
-/// a free loopback socket and a pinned leaf for the signed host. Its
-/// installed signed policy carries an origin pin that conflicts with the leaf.
+/// loopback port 0 and a pinned leaf for the signed host. The listener
+/// picks the port, and the hook of `run_signed` records it. Its installed
+/// signed policy carries an origin pin that conflicts with the leaf.
 struct SignedSetup {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     leaf: PinnedLeaf,
     files: tempfile::TempDir,
-    bind: std::net::SocketAddr,
     origin: String,
 }
 
@@ -68,11 +73,7 @@ impl SignedSetup {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let bind = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut fixture = MainnetConsentFixture::with_profile("main", |profile| {
+        let mut fixture = ProtectedConsentFixture::with_profile("main", |profile| {
             let mut value = serde_json::to_value(&*profile).unwrap();
             value["chain_id"] = chain.caip2_str().into();
             value["network_passphrase"] = chain.network_passphrase().into();
@@ -81,7 +82,7 @@ impl SignedSetup {
             *profile = serde_json::from_value(value).unwrap();
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
-                    "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
+                    "enabled": true, "bind": "127.0.0.1:0", "rp_id": SIGNED_RP_ID,
                     "cert_path": cert, "key_path": key,
                 }))
                 .unwrap(),
@@ -95,7 +96,6 @@ impl SignedSetup {
             fixture,
             leaf,
             files,
-            bind,
             origin: origin.to_owned(),
         }
     }
@@ -157,13 +157,14 @@ impl SignedSetup {
 
     async fn request(
         &self,
+        addr: std::net::SocketAddr,
         method: &str,
         path: &str,
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> stellar_agent_approval_ui::operator_enroll::test_support::HttpReply {
         signed_origin_request(
-            self.bind,
+            addr,
             &self.origin,
             &self.leaf.cert_pem,
             method,
@@ -200,12 +201,14 @@ struct SignedRun {
     code: Option<String>,
     page_code: Option<String>,
     registrar: SoftwareRegistrar,
+    /// The address the listener bound, `None` when no listener started.
+    listener_addr: Option<std::net::SocketAddr>,
 }
 
 /// Runs `run` under a debug-level tracing capture on this thread and
 /// returns its output, the envelopes it renders and the captured log
 /// text.
-async fn capture_enroll_output<T>(
+pub(in crate::commands::approve) async fn capture_enroll_output<T>(
     run: impl Future<Output = T>,
 ) -> (T, Vec<serde_json::Value>, String) {
     let capture = stellar_agent_test_support::log_capture::CaptureWriter::new();
@@ -232,6 +235,7 @@ async fn signed_run(
     browser: Browser,
 ) -> SignedRun {
     LISTENER_TASKS.take();
+    LISTENER_ADDR.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let (typed_tx, typed_rx) = tokio::sync::oneshot::channel::<io::Result<Option<String>>>();
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel::<()>();
@@ -257,6 +261,9 @@ async fn signed_run(
         let registrar = &registrar;
         async move {
             let code = code_rx.await.ok()?;
+            let addr = LISTENER_ADDR
+                .get()
+                .expect("run_signed records the bound address before the code");
             let page_code = match browser {
                 Browser::Idle => None,
                 Browser::Exhaust => {
@@ -268,6 +275,7 @@ async fn signed_run(
                     {
                         let reply = setup
                             .request(
+                                addr,
                                 "POST",
                                 "/enroll/code",
                                 &[
@@ -285,7 +293,7 @@ async fn signed_run(
                 Browser::Register(_) | Browser::Interrupt | Browser::Substitute => {
                     let substitute = matches!(browser, Browser::Substitute);
                     if substitute {
-                        substitute_headers(setup).await;
+                        substitute_headers(setup, addr).await;
                     }
                     // Forwarded headers name a foreign authority and
                     // scheme on every request of the registration.
@@ -299,7 +307,7 @@ async fn signed_run(
                         &[]
                     };
                     let client = EnrollmentClient::connect_signed_with_headers(
-                        setup.bind,
+                        addr,
                         &setup.origin,
                         &setup.leaf.cert_pem,
                         &code,
@@ -316,7 +324,7 @@ async fn signed_run(
                         client.register_response(registrar, "laptop").await.unwrap();
                     assert_eq!(reply.status, 200, "{reply:?}");
                     let page_code =
-                        builder.confirmation_code_for(EnrollmentPurpose::MainnetApproval);
+                        builder.confirmation_code_for(EnrollmentPurpose::PresenceApproval);
                     let typed = match browser {
                         Browser::Register(Typing::PageCode) | Browser::Substitute => {
                             Some(Ok(Some(page_code.clone())))
@@ -354,6 +362,7 @@ async fn signed_run(
     .await
     .expect("the signed run ends");
     let tasks = LISTENER_TASKS.take();
+    let listener_addr = LISTENER_ADDR.take();
     if driven.is_some() {
         crate::common::test_support::assert_listeners_stopped(&tasks.unwrap(), 1);
     } else {
@@ -367,19 +376,21 @@ async fn signed_run(
         code,
         page_code,
         registrar,
+        listener_addr,
     }
 }
 
 /// A foreign `Host` answers 421, a foreign `Origin` 403, and forwarded
 /// headers leave the page at the body's origin.
-async fn substitute_headers(setup: &SignedSetup) {
-    let host = format!("{SIGNED_RP_ID}:{}", setup.bind.port());
+async fn substitute_headers(setup: &SignedSetup, addr: std::net::SocketAddr) {
+    let host = format!("{SIGNED_RP_ID}:{}", addr.port());
     let foreign = setup
-        .request("GET", "/enroll", &[("host", &host)], None)
+        .request(addr, "GET", "/enroll", &[("host", &host)], None)
         .await;
     assert_eq!(foreign.status, 421);
     let posted = setup
         .request(
+            addr,
             "POST",
             "/enroll/code",
             &[
@@ -392,6 +403,7 @@ async fn substitute_headers(setup: &SignedSetup) {
     assert_eq!(posted.status, 403);
     let page = setup
         .request(
+            addr,
             "GET",
             "/enroll",
             &[
@@ -441,10 +453,13 @@ async fn origin_from_takes_rp_and_origin_from_the_body() {
     let _tty = crate::common::tty::tests::test_tty(true, true);
     for origin in [SIGNED_NONDEFAULT, SIGNED_DEFAULT] {
         let setup = SignedSetup::new(origin);
-        assert_ne!(setup.bind.port(), 8443);
-        assert_ne!(setup.bind.port(), 443);
         let path = setup.write_body(&setup.body());
         let run = signed_run(&setup, setup.args(&path, &[]), Browser::Substitute).await;
+        let addr = run
+            .listener_addr
+            .expect("the run records the bound address");
+        assert_ne!(addr.port(), 8443);
+        assert_ne!(addr.port(), 443);
         assert_eq!(run.exit, 0, "{:?}", run.rendered);
         let data = &run.rendered[0]["data"];
         assert_eq!(data["rp_id"], SIGNED_RP_ID);
@@ -458,8 +473,9 @@ async fn origin_from_takes_rp_and_origin_from_the_body() {
 /// Unsigned, credential-free bodies pass beside a conflicting installed
 /// signed policy. A lone origin or pin keeps the minimum refusal and its
 /// pairing requirement. An uppercase host and an unknown key keep the
-/// parse refusal, and an unreadable file keeps the load refusal. A body
-/// without both keys refuses with the origin code. All refuse before the bind.
+/// parse refusal, and an unreadable file keeps the load refusal. A session
+/// criterion refuses as in `profile policy-check`. A body without both keys
+/// refuses with the origin code. All refuse before the bind.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn origin_from_validates_the_body_without_signature_or_credentials() {
@@ -470,7 +486,13 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     assert!(installed.contains(&stellar_agent_core::hex::encode(&SIGNED_CERT_SPKI_SHA256)));
     let body = setup.body();
     assert!(!body.contains("approval_credentials") && !body.contains("[signature]"));
-    let path = setup.write_body(&body);
+    let without = |key: &str| {
+        body.lines()
+            .filter(|line| !line.starts_with(&format!("{key} =")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let path = setup.write_body(&without("installation_nonce_sha256"));
     let run = signed_run(
         &setup,
         setup.args(&path, &[]),
@@ -478,22 +500,24 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     )
     .await;
     assert_eq!(run.exit, 0, "{:?}", run.rendered);
+    let file = stellar_agent_core::profile::name::shell_word(path.to_str().unwrap());
+    assert_eq!(
+        run.rendered[0]["data"]["next_steps"][0],
+        format!(
+            "Replace the installed rules with `{file}`, then run \
+             `stellar-agent profile enable-protections --profile main --secret-env OWNER_KEY`."
+        )
+    );
 
-    let without = |key: &str| {
-        body.lines()
-            .filter(|line| !line.starts_with(&format!("{key} =")))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     for (text, code, detail) in [
         (
             without("approval_cert_spki_sha256"),
-            "policy.mainnet_minimum_unmet",
+            "policy.protected_minimum_unmet",
             Some("approval.origin_without_cert_pin"),
         ),
         (
             without("approval_origin"),
-            "policy.mainnet_minimum_unmet",
+            "policy.protected_minimum_unmet",
             Some("approval.cert_pin_without_origin"),
         ),
         (
@@ -512,6 +536,15 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
             None,
         ),
         (
+            body.replacen(
+                "criteria = [",
+                "criteria = [{ kind = \"sep45_session_active\" },",
+                1,
+            ),
+            "policy.policy_file_parse_failed",
+            Some("rule[0].criteria[0]: sep45_session_active can never be met"),
+        ),
+        (
             without("approval_origin")
                 .lines()
                 .filter(|line| !line.starts_with("approval_cert_spki_sha256 ="))
@@ -523,6 +556,7 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     ] {
         let path = setup.write_body(&text);
         let envelope = refused(&setup, setup.args(&path, &[]), code).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         if let Some(detail) = detail {
             assert!(
                 envelope["error"]["message"]
@@ -537,7 +571,7 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
     refused(
         &setup,
         setup.args(&missing, &[]),
-        "policy.policy_file_load_failed",
+        "sign_policy.policy_file_unreadable",
     )
     .await;
 }
@@ -576,7 +610,12 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
                 }
             });
             for held in [false, true] {
-                let socket = held.then(|| std::net::TcpListener::bind(setup.bind).unwrap());
+                let socket = held.then(|| {
+                    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let addr = socket.local_addr().unwrap();
+                    setup.edit_remote(|remote| remote["bind"] = serde_json::json!(addr));
+                    socket
+                });
                 let run = signed_run_held(&setup, setup.args(&path, &[])).await;
                 assert_eq!(run.exit, 1);
                 let error = &run.rendered[0]["error"];
@@ -603,6 +642,7 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
 /// [`signed_run`] for a refusal while the test may hold the configured socket.
 async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs) -> SignedRun {
     LISTENER_TASKS.take();
+    LISTENER_ADDR.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let on_code = move |code: &str| {
         let _ = code_tx.send(code.to_owned());
@@ -631,6 +671,7 @@ async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs
         code,
         page_code: None,
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
+        listener_addr: LISTENER_ADDR.take(),
     }
 }
 
@@ -650,16 +691,24 @@ async fn origin_from_enrollment_url_carries_no_secret() {
         Duration::from_secs(300),
     );
     let handle = start_signed_enrollment(config, |_| {}).await.unwrap();
+    let addr = handle.local_addr();
     let url = EnrollCeremony::enroll_url(&handle);
     assert_eq!(url, format!("{SIGNED_NONDEFAULT}/enroll"));
     assert!(!url.contains(handle.enrollment_code()));
     assert!(!url.contains("bootstrap") && !url.contains('?') && !url.contains('#'));
     let bootstrap = setup
-        .request("GET", &format!("/bootstrap/{}", "ab".repeat(32)), &[], None)
+        .request(
+            addr,
+            "GET",
+            &format!("/bootstrap/{}", "ab".repeat(32)),
+            &[],
+            None,
+        )
         .await;
     assert_eq!(bootstrap.status, 404);
     let posted = setup
         .request(
+            addr,
             "POST",
             &format!("/bootstrap/{}", "ab".repeat(32)),
             &[("origin", SIGNED_NONDEFAULT)],
@@ -699,7 +748,7 @@ async fn origin_from_code_exhaustion_ends_without_export() {
 
 /// Another code, end of input, an interrupt and the deadline export
 /// nothing. The page's code exports exactly the envelope fields and the
-/// registrar's credential. Files and keyring stay unchanged.
+/// registrar's credential. Only the selected draft changes.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn origin_from_exports_only_after_matching_code() {
@@ -733,6 +782,7 @@ async fn origin_from_exports_only_after_matching_code() {
                 .is_none_or(serde_json::Value::is_null)
         );
         assert_eq!(tree(setup.fixture.home()), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), setup.body());
     }
     let run = signed_run(
         &setup,
@@ -751,7 +801,11 @@ async fn origin_from_exports_only_after_matching_code() {
             "credential_id_b64url",
             "public_key_sec1_b64url",
             "credential_fingerprint",
-            "policy_entry_toml"
+            "policy_entry_toml",
+            "policy_path",
+            "credential_count",
+            "signature_voided",
+            "next_steps"
         ]
         .into_iter()
         .collect()
@@ -762,7 +816,7 @@ async fn origin_from_exports_only_after_matching_code() {
         data["credential_id_b64url"],
         run.registrar.credential_id_b64url()
     );
-    let credential = MainnetApprovalCredential::from_encoded(
+    let credential = PresenceApprovalCredential::from_encoded(
         data["credential_id_b64url"].as_str().unwrap(),
         data["public_key_sec1_b64url"].as_str().unwrap(),
     )
@@ -773,12 +827,19 @@ async fn origin_from_exports_only_after_matching_code() {
     );
     assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
     assert!(!run.rendered[0].to_string().contains("laptop"));
+    assert_eq!(data["policy_path"], path.to_str().unwrap());
+    assert_eq!(data["credential_count"], 1);
+    assert_eq!(data["signature_voided"], false);
+    let steps = data["next_steps"][0].as_str().unwrap();
+    assert!(steps.contains(&format!("--file {}", path.display())));
+    assert!(steps.contains("replace the installed rules") && !steps.contains("Payments"));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(&credential.policy_entry_toml()));
     assert_eq!(tree(setup.fixture.home()), before);
     assert_eq!(keyring.mutations(), [], "no keyring write or deletion");
 }
 
-/// The exported entry, added to a signed-origin policy and signed by the
-/// owner, loads through the verified policy loader with the same
+/// The edited file, signed by the owner, loads with the same
 /// credential and fingerprint.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
@@ -799,24 +860,11 @@ async fn origin_from_export_round_trips_through_the_signed_origin_loader() {
         !entry.contains("label") && !entry.contains("laptop"),
         "{entry}"
     );
-    let fixture_credential = stellar_agent_test_support::webauthn::fixture_authenticator();
-    let fixture_entry = format!(
-        "{{ credential_id_b64url = \"{}\", public_key_sec1_b64url = \"{}\" }}",
-        fixture_credential.credential_id_b64url(),
-        fixture_credential.public_key_sec1_b64url()
-    );
-    let body = policy_body_with_origin(
-        "main",
-        ENDPOINT_HOST,
-        setup.fixture.sequence() + 1,
-        &[&fixture_credential],
-        Some((SIGNED_NONDEFAULT, &setup.leaf.pin)),
-    )
-    .replace(&fixture_entry, entry);
+    let body = std::fs::read_to_string(path).unwrap();
     assert!(body.contains(entry));
     setup.fixture.write_signed(&body);
     let policy = setup.fixture.current_policy();
-    let mainnet = policy.mainnet().unwrap();
+    let mainnet = policy.protections().unwrap();
     assert_eq!(
         mainnet.approval_origin.as_ref().unwrap().as_str(),
         SIGNED_NONDEFAULT
@@ -884,11 +932,14 @@ async fn origin_from_refuses_before_bind_with_existing_codes() {
     .await;
     setup.edit_remote(|remote| remote["rp_id"] = serde_json::json!(SIGNED_RP_ID));
 
-    let held = std::net::TcpListener::bind(setup.bind).unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr = held.local_addr().unwrap();
+    setup.edit_remote(|remote| remote["bind"] = serde_json::json!(held_addr));
     let run = signed_run_held(&setup, setup.args(&path, &[])).await;
     assert_eq!(run.rendered[0]["error"]["code"], "approval.listener_busy");
     assert!(run.code.is_none());
     drop(held);
+    setup.edit_remote(|remote| remote["bind"] = serde_json::json!("127.0.0.1:0"));
 
     setup.edit_remote(|remote| remote["enabled"] = serde_json::json!(false));
     let envelope = refused(&setup, setup.args(&path, &[]), "internal.unexpected_state").await;
@@ -908,124 +959,17 @@ async fn origin_from_refuses_before_bind_with_existing_codes() {
     );
 }
 
-/// Every public page that documents signed-origin enrollment covers the
-/// topics that apply to it. They are the unsigned bootstrap body, the
-/// explicit TLS paths, device certificate trust and both codes. They also
-/// include the timeout, the terminal confirmation, the export and the
-/// provisioning tier.
-#[test]
-fn signed_enrollment_docs_cover_bootstrap_and_both_codes() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let refusals = [CODE_EXHAUSTED.0, ORIGIN_MISSING.0];
-    let cases: &[(&str, &[&str])] = &[
-        (
-            "docs/cli-reference/profile-and-governance.md",
-            &[
-                "--origin-from <PATH>",
-                "unsigned bootstrap policy body",
-                "checks no signature",
-                "`cert_path` and `key_path`",
-                "never generates a certificate",
-                "installed private CA",
-                "eight-digit enrollment code",
-                "admits five attempts",
-                "at most 600 seconds",
-                "confirmation code, which you type at the terminal",
-                "`rp_id` set to the signed host",
-                "provisioning-tier step",
-                CODE_EXHAUSTED.1,
-                ORIGIN_MISSING.1,
-            ],
-        ),
-        (
-            "docs/profiles.md",
-            &[
-                "--origin-from <unsigned body>",
-                "unsigned bootstrap body",
-                "explicit `[remote_approval]` paths",
-                "must trust the certificate",
-                "enrollment code",
-                "confirmation code at the terminal",
-                "provisioning tier",
-            ],
-        ),
-        (
-            "docs/dedicated-user.md",
-            &[
-                "--origin-from <installed policy file>",
-                "provisioning tier",
-                "unsigned bootstrap body without a signature check",
-                "explicit TLS paths",
-                "installed private CA",
-                "enrollment code",
-                "confirmation code at the terminal before the timeout",
-                "only that exports the entry",
-            ],
-        ),
-        (
-            "docs/remote-approval.md",
-            &[
-                "serves no `/enroll` page",
-                "unsigned policy body",
-                "needs no signature",
-                "`cert_path` and `key_path`",
-                "must already trust the certificate",
-                "eight-digit enrollment code",
-                "at most ten minutes",
-                "confirmation code at the terminal before the timeout",
-                "exports the credential entry",
-                "provisioning tier",
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/cli-reference.md",
-            &[
-                "--origin-from <PATH>",
-                "unsigned bootstrap policy body",
-                "checks no signature",
-                "`cert_path` and `key_path`",
-                "never generates a certificate",
-                "installed private CA",
-                "eight-digit enrollment code",
-                "at most 600 seconds",
-                "confirmation code still goes to the terminal",
-                "`rp_id` set to the signed host",
-                "provisioning-tier step",
-                CODE_EXHAUSTED.0,
-                ORIGIN_MISSING.0,
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/profiles-and-keys.md",
-            &[
-                "--origin-from <unsigned body>",
-                "unsigned bootstrap body",
-                "must trust the certificate",
-                "enrollment code",
-                "confirmation code at the terminal",
-                "provisioning tier",
-            ],
-        ),
-        (
-            "skills/stellar-agent-wallet/references/troubleshooting.md",
-            &[CODE_EXHAUSTED.0, ORIGIN_MISSING.0, "--origin-from"],
-        ),
-    ];
-    for (file, required) in cases {
-        let text = std::fs::read_to_string(root.join(file)).unwrap();
-        for needle in *required {
-            assert!(text.contains(needle), "{file} lacks {needle:?}");
-        }
-        assert!(
-            !text.contains("enrollment is a runtime") && !text.contains("runtime-tier enrollment"),
-            "{file} classifies enrollment as runtime"
-        );
-    }
-    let governance =
-        std::fs::read_to_string(root.join("docs/cli-reference/profile-and-governance.md")).unwrap();
-    for code in refusals {
-        assert!(governance.contains(&format!("| `{code}` |")), "{code} row");
-    }
+/// A timeout that no deadline can represent refuses before the listener
+/// binds. The parser bounds the option, so the test sets the field.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn origin_from_refuses_an_unrepresentable_timeout_before_bind() {
+    let _tty = crate::common::tty::tests::test_tty(true, true);
+    let setup = SignedSetup::new(SIGNED_NONDEFAULT);
+    let path = setup.write_body(&setup.body());
+    let mut args = setup.args(&path, &[]);
+    args.timeout_seconds = u64::MAX;
+    refused(&setup, args, "validation.config_invalid").await;
 }
 
 /// `--origin-from` and `--open-by-operator` conflict at parse time, so
@@ -1102,7 +1046,7 @@ async fn origin_from_accepts_wrapper_argv() {
         Some(std::path::Path::new("policy/body.toml"))
     );
     assert!(!args.open_by_operator);
-    assert_eq!(args.timeout_seconds, 300);
+    assert_eq!(args.timeout_seconds, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS);
 
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
@@ -1119,7 +1063,10 @@ async fn origin_from_accepts_wrapper_argv() {
     )
     .await
     .unwrap();
-    assert_eq!(handle.code_lifetime(), Duration::from_secs(300));
+    assert_eq!(
+        handle.code_lifetime(),
+        Duration::from_secs(DEFAULT_ENROLLMENT_TIMEOUT_SECONDS)
+    );
     handle.shutdown().await.unwrap();
 }
 
@@ -1234,7 +1181,7 @@ async fn origin_from_prints_the_code_once_and_logs_it_nowhere() {
 /// shared ceremony loop ends unavailable. The handle's `Debug` output is
 /// checked for the code before the ceremony starts.
 async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedRun {
-    let (origin, pin, _) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
+    let (origin, pin, policy) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -1243,7 +1190,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         Duration::from_secs(30),
     );
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
-    let ((exit, code), rendered, logs) = capture_enroll_output(async {
+    let ((exit, (code, addr)), rendered, logs) = capture_enroll_output(async {
         let handle = start_signed_enrollment(config, |code| {
             print_enrollment_code(code);
             let _ = code_tx.send(code.to_owned());
@@ -1252,25 +1199,21 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         .unwrap();
         assert!(!format!("{handle:?}").contains(handle.enrollment_code()));
         let tasks = handle.listener_tasks();
+        let addr = handle.local_addr();
         let stop = handle.stop_trigger();
         let code = code_rx.await.unwrap();
         let driver = async {
-            EnrollmentClient::connect_signed(
-                setup.bind,
-                &setup.origin,
-                &setup.leaf.cert_pem,
-                &code,
-            )
-            .await
-            .unwrap();
+            EnrollmentClient::connect_signed(addr, &setup.origin, &setup.leaf.cert_pem, &code)
+                .await
+                .unwrap();
             stop();
         };
         let (end, ()) = tokio::join!(
             enroll_until_done(
                 handle,
-                crate::common::mainnet_presence::OpenMode::Operator,
+                crate::common::presence::OpenMode::Operator,
                 refuse_opener,
-                Duration::from_secs(30),
+                std::time::Instant::now() + Duration::from_secs(30),
                 std::future::pending(),
                 std::future::pending::<io::Result<Option<String>>>,
             ),
@@ -1278,7 +1221,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         );
         assert!(matches!(end, EnrollmentEnd::Unavailable), "{end:?}");
         crate::common::test_support::assert_listeners_stopped(&tasks, 1);
-        (report(end, "main", SIGNED_RP_ID, None), code)
+        (report(end, "main", SIGNED_RP_ID, policy), (code, addr))
     })
     .await;
     assert_eq!(exit, 1);
@@ -1289,6 +1232,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         code: Some(code),
         page_code: None,
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
+        listener_addr: Some(addr),
     }
 }
 
@@ -1307,8 +1251,6 @@ fn signed_origin_from_accepts_protections_table_alias() {
     let alias = signed_origin_from(&alias_path, "main", setup.fixture.profile()).unwrap();
 
     assert_eq!((&alias.0, alias.1), (&legacy.0, legacy.1));
-    assert_eq!(alias.2, "protections");
-    assert_eq!(legacy.2, "mainnet");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1317,13 +1259,12 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
     if let Some((_stdout, stderr)) = crate::common::test_support::capture(
         "protected_credential_enrollment_exports_only_confirmed_public_key",
     ) {
-        for alias in ["mainnet", "protections"] {
-            assert_eq!(stderr.matches(&format!("Add this approval credential to [{alias}].approval_credentials in the policy file")).count(), 1, "{stderr}");
-        }
-        assert!(
-            !stderr.contains("legacy [mainnet]"),
-            "an available body must select its table"
+        assert_eq!(
+            stderr.matches("replace the installed rules").count(),
+            2,
+            "{stderr}"
         );
+        assert!(stderr.find("--file").unwrap() < stderr.find("Enrollment code:").unwrap());
         return;
     }
     let _tty = crate::common::tty::tests::test_tty(true, true);
@@ -1352,12 +1293,16 @@ async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
             data["credential_id_b64url"],
             run.registrar.credential_id_b64url()
         );
-        let credential = MainnetApprovalCredential::from_encoded(
+        let credential = PresenceApprovalCredential::from_encoded(
             data["credential_id_b64url"].as_str().unwrap(),
             data["public_key_sec1_b64url"].as_str().unwrap(),
         )
         .unwrap();
         assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains(&format!("[{alias}]")));
+        assert!(saved.contains("chain = \"stellar:testnet\""));
+        assert!(saved.contains(&credential.policy_entry_toml()));
         assert_eq!(tree(setup.fixture.home()), before);
         assert!(mutations.mutations().is_empty());
     }

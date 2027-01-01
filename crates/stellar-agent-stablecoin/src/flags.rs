@@ -1,131 +1,97 @@
-//! Clawback gate decision for trustline creation.
-//!
-//! `clawback_gate` is a pure function that maps issuer flag state + wallet-
-//! controlled opt-in to a `GateDecision`.  The flag projection itself is
-//! `stellar_agent_network::account::AccountFlagsView`, which is produced by
-//! `fetch_account` from `AccountEntry.flags` at trustline-creation time.
-//!
-//! # Fail-closed invariant
-//!
-//! `flags = None` means the issuer account is absent; the caller refuses
-//! every other issuer read error with its own code before calling the gate.
-//! An absent issuer yields `Refuse`, because the wallet cannot confirm that
-//! the issuer is clawback-safe. No outcome of the issuer read downgrades a
-//! trustline to "assumed safe."
-//!
-//! # Disclosure policy
-//!
-//! - `auth_clawback_enabled = true` WITHOUT wallet opt-in → `RefuseWithWarning`
-//!   (the named clawback warning).
-//! - `auth_clawback_enabled = true` WITH wallet opt-in → `Proceed`.
-//! - `auth_clawback_enabled = false` → `Proceed` (flag absent).
-//! - `auth_revocable = true` → informational disclosure only, does NOT gate.
-//!   Gating on revocability would friction-wall the Circle happy path: both
-//!   mainnet USDC and EURC issuers are `revocable = true, clawback = false`
-//!   as of 2026-06-11.
+//! The clawback gate: whether an issuer's live flags allow a trustline change.
 
 use stellar_agent_network::account::AccountFlagsView;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Named clawback warning
-// ─────────────────────────────────────────────────────────────────────────────
+use crate::change::TrustlineChange;
 
-/// Named clawback warning displayed when a trustline would be created with an
-/// issuer that has `AUTH_CLAWBACK_ENABLED_FLAG` set.
-///
-/// Shown in the typed trustline refusal when no wallet opt-in is present.
+/// Warning that the issuer of a trustline can take the tokens back.
 pub const CLAWBACK_WARNING: &str =
     "issuer-clawback-enabled — this issuer can recover tokens from your trustline";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GateDecision
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The outcome of the clawback gate decision function.
+/// What the clawback gate decided for a trustline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
-    /// Proceed with trustline creation.  No clawback concern.
+    /// The change removes the line, the clawback flag is off, or an opt-in covers
+    /// the line.
     Proceed,
 
-    /// Refuse the trustline with the named clawback warning.
+    /// The issuer can claw tokens back, and no opt-in covers the trustline.
     ///
-    /// The wallet caller must surface `CLAWBACK_WARNING` to the user.
-    /// The gate can be cleared by recording a `TrustlineClawbackOptIn` in the
-    /// approval store and re-attempting (`opt_in_present = true`).
+    /// A verified `ApprovalKind::TrustlineClawbackOptIn` record clears the refusal,
+    /// so the caller can request one and show the warning.
     RefuseWithWarning {
-        /// The warning text (always [`CLAWBACK_WARNING`]).
+        /// Always [`CLAWBACK_WARNING`].
         warning: &'static str,
     },
 
-    /// Refuse unconditionally because the issuer account is absent.
-    ///
-    /// The caller refuses every other issuer read error with its own code
-    /// before calling the gate.
+    /// The issuer account is absent. No opt-in clears this refusal.
     Refuse {
-        /// Human-readable reason for the unconditional refusal.
+        /// Why the trustline is refused.
         reason: &'static str,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Clawback gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decides whether to proceed with trustline creation based on issuer flags.
+/// Decides whether a trustline change may proceed under the issuer's live flags.
 ///
-/// # Parameters
+/// | `change` | `flags` | `opt_in_present` | Decision |
+/// |---|---|---|---|
+/// | removes | any | any | [`GateDecision::Proceed`] |
+/// | opens | `None` | any | [`GateDecision::Refuse`] |
+/// | opens | clawback off | any | [`GateDecision::Proceed`] |
+/// | opens | clawback on | `false` | [`GateDecision::RefuseWithWarning`] |
+/// | opens | clawback on | `true` | [`GateDecision::Proceed`] |
 ///
-/// - `flags`: the issuer's live flag projection from `AccountView.account_flags`.
-///   `None` means the issuer account is absent; the caller refuses every
-///   other issuer read error with its own code before calling the gate. An
-///   absent issuer yields `Refuse`.
-/// - `opt_in_present`: whether a current, verified
-///   `ApprovalKind::TrustlineClawbackOptIn` record covers this trustline.
-///   The verb handler verifies its attestation in the approval store.
-///   The agent cannot supply this bool.
+/// `auth_revocable` does not gate. Both Circle issuers on mainnet had it set on
+/// 2026-06-11, so gating on it would refuse the pinned assets.
 ///
-/// # Decision table
+/// # Obligations of the caller
 ///
-/// | flags | opt_in_present | decision |
-/// |-------|---------------|----------|
-/// | `None` (issuer absent) | any | `Refuse { reason: … }` (fail-closed) |
-/// | `auth_clawback_enabled = false` | any | `Proceed` |
-/// | `auth_clawback_enabled = true` | `false` | `RefuseWithWarning { CLAWBACK_WARNING }` |
-/// | `auth_clawback_enabled = true` | `true` | `Proceed` |
+/// - Pass `None` for `flags` only when the issuer account is absent. Refuse every
+///   other read error before the call, because this refusal names an absent
+///   account as its reason.
+/// - For a line that opens, set `opt_in_present` only when
+///   [`verified_trustline_clawback_opt_in`] accepts its network, code and issuer now,
+///   under the protections and policy of the active profile.
 ///
-/// `auth_revocable` is disclosed via `AccountFlagsView` in the trustline preview
-/// but does NOT influence this gate (both Circle issuers are
-/// `revocable = true, clawback = false` live).
-///
-/// # Panics
-///
-/// Never panics.
+/// [`verified_trustline_clawback_opt_in`]: stellar_agent_core::approval::PendingApprovalStore::verified_trustline_clawback_opt_in
 ///
 /// # Examples
 ///
 /// ```
 /// use stellar_agent_network::account::AccountFlagsView;
+/// use stellar_agent_stablecoin::change::TrustlineChange;
 /// use stellar_agent_stablecoin::flags::{GateDecision, CLAWBACK_WARNING, clawback_gate};
 ///
-/// // Fetch succeeded; clawback disabled — proceed unconditionally.
-/// let flags = AccountFlagsView::from_raw(0x2); // revocable only
-/// assert_eq!(clawback_gate(Some(&flags), false), GateDecision::Proceed);
+/// let open = TrustlineChange::from_limit(None).unwrap();
+/// let remove = TrustlineChange::from_limit(Some(0)).unwrap();
 ///
-/// // Clawback enabled, no opt-in — refuse with warning.
+/// // Fetch succeeded; clawback disabled, so proceed unconditionally.
+/// let flags = AccountFlagsView::from_raw(0x2); // revocable only
+/// assert_eq!(clawback_gate(open, Some(&flags), false), GateDecision::Proceed);
+///
+/// // Clawback enabled, no opt-in: refuse with warning.
 /// let flags_cb = AccountFlagsView::from_raw(0xA); // revocable | clawback
 /// assert!(matches!(
-///     clawback_gate(Some(&flags_cb), false),
+///     clawback_gate(open, Some(&flags_cb), false),
 ///     GateDecision::RefuseWithWarning { .. }
 /// ));
 ///
-/// // Clawback enabled, opt-in present — proceed.
-/// assert_eq!(clawback_gate(Some(&flags_cb), true), GateDecision::Proceed);
+/// // Clawback enabled, opt-in present: proceed.
+/// assert_eq!(clawback_gate(open, Some(&flags_cb), true), GateDecision::Proceed);
 ///
-/// // An absent issuer refuses unconditionally.
-/// assert!(matches!(clawback_gate(None, false), GateDecision::Refuse { .. }));
+/// // An absent issuer refuses a line that opens and no removal.
+/// assert!(matches!(clawback_gate(open, None, false), GateDecision::Refuse { .. }));
+/// assert_eq!(clawback_gate(remove, None, false), GateDecision::Proceed);
 /// ```
 #[must_use]
-pub fn clawback_gate(flags: Option<&AccountFlagsView>, opt_in_present: bool) -> GateDecision {
+pub fn clawback_gate(
+    change: TrustlineChange,
+    flags: Option<&AccountFlagsView>,
+    opt_in_present: bool,
+) -> GateDecision {
+    if change.removes() {
+        return GateDecision::Proceed;
+    }
     match flags {
         None => GateDecision::Refuse {
             reason: "issuer account is absent; cannot confirm clawback safety",
@@ -140,7 +106,6 @@ pub fn clawback_gate(flags: Option<&AccountFlagsView>, opt_in_present: bool) -> 
                     }
                 }
             } else {
-                // clawback not enabled — proceed regardless of revocable/required/immutable.
                 GateDecision::Proceed
             }
         }
@@ -148,7 +113,7 @@ pub fn clawback_gate(flags: Option<&AccountFlagsView>, opt_in_present: bool) -> 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests — truth table for clawback_gate
+// Tests: truth table for clawback_gate
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -161,6 +126,10 @@ mod tests {
     )]
 
     use super::*;
+
+    fn open() -> TrustlineChange {
+        TrustlineChange::from_limit(None).unwrap()
+    }
 
     // Helper: build a flags view from a tuple.
     fn flags(required: bool, revocable: bool, immutable: bool, clawback: bool) -> AccountFlagsView {
@@ -224,7 +193,7 @@ mod tests {
     fn gate_absent_issuer_refuses_regardless_of_opt_in_false() {
         // An absent issuer refuses without an opt-in.
         assert_eq!(
-            clawback_gate(None, false),
+            clawback_gate(open(), None, false),
             GateDecision::Refuse {
                 reason: "issuer account is absent; cannot confirm clawback safety"
             },
@@ -235,7 +204,7 @@ mod tests {
     fn gate_absent_issuer_refuses_regardless_of_opt_in_true() {
         // An absent issuer refuses even with an opt-in.
         assert!(matches!(
-            clawback_gate(None, true),
+            clawback_gate(open(), None, true),
             GateDecision::Refuse { .. }
         ));
     }
@@ -244,19 +213,22 @@ mod tests {
     fn gate_no_clawback_no_opt_in_proceed() {
         // clawback = false → Proceed (revocable informational only).
         let f = flags(false, true, false, false); // revocable = true, clawback = false
-        assert_eq!(clawback_gate(Some(&f), false), GateDecision::Proceed);
+        assert_eq!(
+            clawback_gate(open(), Some(&f), false),
+            GateDecision::Proceed
+        );
     }
 
     #[test]
     fn gate_no_clawback_with_opt_in_proceed() {
         let f = flags(false, false, false, false);
-        assert_eq!(clawback_gate(Some(&f), true), GateDecision::Proceed);
+        assert_eq!(clawback_gate(open(), Some(&f), true), GateDecision::Proceed);
     }
 
     #[test]
     fn gate_clawback_enabled_no_opt_in_refuse_with_warning() {
         let f = flags(false, true, false, true);
-        let decision = clawback_gate(Some(&f), false);
+        let decision = clawback_gate(open(), Some(&f), false);
         assert_eq!(
             decision,
             GateDecision::RefuseWithWarning {
@@ -268,31 +240,43 @@ mod tests {
     #[test]
     fn gate_clawback_enabled_with_opt_in_proceed() {
         let f = flags(false, true, false, true);
-        assert_eq!(clawback_gate(Some(&f), true), GateDecision::Proceed);
+        assert_eq!(clawback_gate(open(), Some(&f), true), GateDecision::Proceed);
     }
 
     #[test]
     fn gate_revocable_only_proceed_without_opt_in() {
         // Revocable does NOT gate (see module doc).
         let f = flags(false, true, false, false);
-        assert_eq!(clawback_gate(Some(&f), false), GateDecision::Proceed);
+        assert_eq!(
+            clawback_gate(open(), Some(&f), false),
+            GateDecision::Proceed
+        );
     }
 
     #[test]
     fn gate_all_flags_no_opt_in_refuse_with_warning() {
-        // All flags set including clawback — RefuseWithWarning without opt-in.
+        // All flags set including clawback: RefuseWithWarning without opt-in.
         let f = flags(true, true, true, true);
         assert!(matches!(
-            clawback_gate(Some(&f), false),
+            clawback_gate(open(), Some(&f), false),
             GateDecision::RefuseWithWarning { .. }
         ));
     }
 
     #[test]
     fn gate_all_flags_with_opt_in_proceed() {
-        // All flags set, opt-in present — Proceed.
+        // All flags set, opt-in present: Proceed.
         let f = flags(true, true, true, true);
-        assert_eq!(clawback_gate(Some(&f), true), GateDecision::Proceed);
+        assert_eq!(clawback_gate(open(), Some(&f), true), GateDecision::Proceed);
+    }
+
+    #[test]
+    fn gate_removal_proceeds_without_issuer_or_opt_in() {
+        let remove = TrustlineChange::from_limit(Some(0)).unwrap();
+        let clawback = flags(false, true, false, true);
+        for issuer in [None, Some(&clawback)] {
+            assert_eq!(clawback_gate(remove, issuer, false), GateDecision::Proceed);
+        }
     }
 
     #[test]
@@ -308,6 +292,9 @@ mod tests {
         let f = AccountFlagsView::from_raw(0x2); // AUTH_REVOCABLE_FLAG
         assert!(f.auth_revocable);
         assert!(!f.auth_clawback_enabled);
-        assert_eq!(clawback_gate(Some(&f), false), GateDecision::Proceed);
+        assert_eq!(
+            clawback_gate(open(), Some(&f), false),
+            GateDecision::Proceed
+        );
     }
 }

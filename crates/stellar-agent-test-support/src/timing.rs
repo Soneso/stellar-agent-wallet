@@ -1,47 +1,45 @@
-//! Primitives for tests that assert how long the code under test waits.
+//! Tools for tests of how long the code under test waits.
 //!
-//! A timing test proves its bound on the span the code governs: from the
-//! instant the code arms the bound to the instant it reports the end.
+//! Such a test runs on a current-thread runtime with a paused Tokio clock.
+//! [`ClockHold`] or [`drive_call`] keeps that clock still during real I/O, so
+//! that only `tokio::time::advance` moves it. Measure from the instant at which
+//! the code sets its limit to the instant at which it reports the end; a wider
+//! span also counts the work of the test.
 //!
-//! - [`Stamp`] records the first instant a named boundary is reached, as the
-//!   Tokio clock reads it. Under a paused clock that instant is exact.
-//! - [`ClockHold`] keeps a paused Tokio clock still while the code under test
-//!   does real I/O, so the clock moves only through `tokio::time::advance`.
-//! - [`wait_until`] waits for observable state without moving the clock.
-//! - [`drive_call`] joins the code under test with a driver that moves the
-//!   clock, bounds the whole joined run in real time, and lets the driver
-//!   observe through a [`Probe`] when the call is parked and when it wakes.
+//! [`wake_at`] proves that one limit ends a wait. [`RpcAnswers::wake_after`] does
+//! so for a limit that starts after an RPC answer. [`drive_held_answers`] lets
+//! time pass while an answer is outstanding.
 
-// The `expect` calls in this module are on `std::sync::Mutex::lock()` results
-// and on joins of blocking tasks that cannot panic.
+// A mutex here is poisoned only after a panic of another thread of the test.
 #![allow(clippy::expect_used)]
 
+use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// The real time [`wait_until`] waits before it reports a hang.
-/// Real I/O and blocking-pool scheduling share this allowance on loaded test hosts.
+use crate::log_capture::{RAW_TRANSPORT_LOG_TARGET, WarningFields, inert_dispatcher};
+
+/// The real time after which [`wait_until`] and [`drive_call`] report a hang. It
+/// is long because a loaded host delays real I/O.
 pub const HANG_LIMIT: Duration = Duration::from_secs(300);
 
-/// The first instant a boundary was reached, shared between the observer
-/// that reaches it and the test that reads it.
+/// The first instant at which something happened, on the Tokio clock.
 ///
-/// The instant is the Tokio clock's, so a test under a paused clock reads
-/// the exact virtual instant. Clones share one record.
+/// Clones share the record, so a mock can mark it and the test can read it.
 #[derive(Clone, Debug, Default)]
 pub struct Stamp(Arc<Mutex<Option<Instant>>>);
 
 impl Stamp {
-    /// Records now as the boundary's instant unless an earlier one is
-    /// recorded.
+    /// Records the current instant, unless one is recorded already.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panicked while holding the stamp's mutex.
+    /// Panics if another thread panicked while it held the record.
     pub fn mark(&self) {
         self.0
             .lock()
@@ -49,21 +47,21 @@ impl Stamp {
             .get_or_insert_with(Instant::now);
     }
 
-    /// The recorded instant, if the boundary was reached.
+    /// Returns the recorded instant.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panicked while holding the stamp's mutex.
+    /// Panics as [`Self::mark`] does.
     #[must_use]
     pub fn at(&self) -> Option<Instant> {
         *self.0.lock().expect("stamp mutex poisoned")
     }
 
-    /// The recorded instant of `boundary`.
+    /// Returns the recorded instant.
     ///
     /// # Panics
     ///
-    /// Panics, naming `boundary`, when the boundary was never reached.
+    /// Panics with the name `boundary` when nothing is recorded.
     #[must_use]
     pub fn get(&self, boundary: &str) -> Instant {
         let at = self.at();
@@ -72,20 +70,19 @@ impl Stamp {
     }
 }
 
-/// Keeps a paused Tokio clock still while it lives.
+/// Keeps a paused Tokio clock still until it drops.
 ///
-/// A current-thread runtime advances a paused clock on its own whenever it
-/// idles, including while it waits on real I/O. A running blocking task stops
-/// that, so the hold runs one until it drops; `tokio::time::advance` still
-/// moves the clock. Create it inside a current-thread runtime, before the
-/// code under test arms a timer.
+/// A paused clock jumps to the next timer whenever the runtime is idle, also
+/// while it waits for real I/O. A running blocking task prevents that, so this
+/// type runs one. Create it on a current-thread runtime, before the code under
+/// test sets a timer.
 #[derive(Debug)]
 pub struct ClockHold {
     release: Option<mpsc::Sender<()>>,
 }
 
 impl ClockHold {
-    /// Starts holding the clock of the current runtime.
+    /// Holds the clock of the current runtime.
     ///
     /// # Panics
     ///
@@ -114,7 +111,7 @@ impl Drop for ClockHold {
     }
 }
 
-/// Lets the runtime run its I/O for `real` time without moving a held clock.
+/// Gives the runtime `real` time for its I/O without moving a paused clock.
 ///
 /// # Panics
 ///
@@ -125,13 +122,11 @@ pub async fn let_io_run(real: Duration) {
         .expect("the pause task runs");
 }
 
-/// Waits until `ready` holds, letting the runtime run its I/O meanwhile and
-/// leaving a held clock where it is.
+/// Waits until `ready` returns true, without moving a paused clock.
 ///
 /// # Panics
 ///
-/// Panics, naming `what`, when `ready` does not hold within [`HANG_LIMIT`]
-/// of real time. The limit only bounds a hang.
+/// Panics with `what` after [`HANG_LIMIT`] of real time.
 pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let limit = std::time::Instant::now() + HANG_LIMIT;
     while !ready() {
@@ -143,12 +138,10 @@ pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// What a [`drive_call`] driver observes of the call it drives.
+/// The view of a [`drive_call`] driver on the call.
 ///
-/// The call is parked when its last poll returned pending and nothing has
-/// woken it since. Each wake is recorded with the Tokio instant it happened
-/// at, so under a held clock a timer's wake reads the instant the clock was
-/// moved onto. Clones share one record.
+/// The call is parked when its last poll returned pending and nothing has woken
+/// it since. Clones share one record.
 #[derive(Clone, Debug, Default)]
 pub struct Probe(Arc<Mutex<Polls>>);
 
@@ -160,31 +153,31 @@ struct Polls {
 }
 
 impl Probe {
-    /// Whether the call's last poll returned pending and no wake followed.
+    /// Whether the call is parked.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panicked while holding the probe's mutex.
+    /// Panics if another thread panicked while it held the record.
     #[must_use]
     pub fn parked(&self) -> bool {
         self.0.lock().expect("probe mutex poisoned").parked
     }
 
-    /// Whether the call has completed.
+    /// Whether the call has returned.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panicked while holding the probe's mutex.
+    /// Panics as [`Self::parked`] does.
     #[must_use]
     pub fn finished(&self) -> bool {
         self.0.lock().expect("probe mutex poisoned").finished
     }
 
-    /// The instant of every wake of the call, in order.
+    /// Returns the Tokio instant of each wake of the call, in order.
     ///
     /// # Panics
     ///
-    /// Panics if a thread panicked while holding the probe's mutex.
+    /// Panics as [`Self::parked`] does.
     #[must_use]
     pub fn wakes(&self) -> Vec<Instant> {
         self.0.lock().expect("probe mutex poisoned").wakes.clone()
@@ -196,8 +189,8 @@ impl Probe {
         polls.wakes.push(Instant::now());
     }
 
-    /// Polls `call` with a waker that records its wakes here. A wake during
-    /// the poll leaves the call unparked.
+    /// Polls `call` and records its wakes. A wake during the poll leaves the call
+    /// unparked, because it will be polled again.
     fn poll<C: Future + ?Sized>(
         &self,
         call: std::pin::Pin<&mut C>,
@@ -216,7 +209,6 @@ impl Probe {
     }
 }
 
-/// The waker a [`Probe`] polls its call with.
 struct ProbeWaker {
     probe: Probe,
     task: Waker,
@@ -233,19 +225,16 @@ impl Wake for ProbeWaker {
     }
 }
 
-/// Runs `call` to completion beside `drive`, which moves the held clock, and
-/// returns the call's output.
+/// Runs `call` beside `drive`, which moves the clock, and returns the output of
+/// `call`.
 ///
-/// `drive` receives the [`Probe`] of the call. The whole joined run, the
-/// call and the drive together, must complete within [`HANG_LIMIT`] of real
-/// time, so a deadline the clock never reaches fails the test rather than
-/// leaving it pending. The real-time watchdog is a blocking task, which keeps
-/// a paused clock still like [`ClockHold`].
+/// Both have to end. The clock stays still in that time without a
+/// [`ClockHold`], because the time limit runs as a blocking task.
 ///
 /// # Panics
 ///
-/// Panics when the joined run does not complete within [`HANG_LIMIT`] of
-/// real time, and outside a Tokio runtime.
+/// Panics outside a Tokio runtime, and when the two do not end within
+/// [`HANG_LIMIT`] of real time.
 #[allow(clippy::panic, reason = "a hang of the driven call fails the test")]
 pub async fn drive_call<C, D, DF>(call: C, drive: D) -> C::Output
 where
@@ -260,7 +249,7 @@ where
         std::future::poll_fn(move |cx| probe.poll(call.as_mut(), cx))
     };
     let (cancel, cancelled) = mpsc::channel::<()>();
-    // The watchdog ends early once `cancel` drops with this call.
+    // Dropping `cancel` ends the watchdog early.
     let watchdog = tokio::task::spawn_blocking(move || {
         matches!(
             cancelled.recv_timeout(HANG_LIMIT),
@@ -277,4 +266,239 @@ where
     };
     drop(cancel);
     output
+}
+
+/// Holds back answers of a mocked RPC endpoint while the clock moves.
+///
+/// The mock calls [`Self::hold`] with the method of each request before it
+/// answers. [`drive_held_answers`] sets which answers wait. Clones share that
+/// list.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerHolds(Arc<Mutex<VecDeque<HeldAnswer>>>);
+
+#[derive(Debug)]
+struct HeldAnswer {
+    method: &'static str,
+    arrived: Arc<AtomicBool>,
+    /// Ends the wait with a message, or by closing when the test fails.
+    release: mpsc::Receiver<()>,
+}
+
+impl AnswerHolds {
+    /// Blocks the thread until the next step of [`drive_held_answers`] releases
+    /// the answer, if that step waits for `method`. It returns at once otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread panicked while it held the list.
+    pub fn hold(&self, method: &str) {
+        let next = self
+            .0
+            .lock()
+            .expect("hold mutex poisoned")
+            .pop_front_if(|next| next.method == method);
+        if let Some(next) = next {
+            next.arrived.store(true, Ordering::SeqCst);
+            let _ = next.release.recv();
+        }
+    }
+}
+
+/// One answer that [`drive_held_answers`] holds back.
+#[derive(Clone, Copy)]
+pub struct HeldStep<'a> {
+    method: &'static str,
+    time: Duration,
+    action: &'a dyn Fn(),
+}
+
+impl<'a> HeldStep<'a> {
+    /// Moves the clock by `time` while the answer to `method` waits.
+    #[must_use]
+    pub const fn new(method: &'static str, time: Duration) -> Self {
+        Self {
+            method,
+            time,
+            action: &|| {},
+        }
+    }
+
+    /// Runs `action` after the clock has moved. It runs on the thread of the
+    /// test, so it can also move a clock that is local to that thread.
+    #[must_use]
+    pub const fn then(self, action: &'a dyn Fn()) -> Self {
+        Self { action, ..self }
+    }
+}
+
+/// Runs `call` and returns its output, while each step delays one answer.
+///
+/// A step waits for the request of its method, moves the clock, runs its action,
+/// and releases the answer. The steps run in order.
+///
+/// The mock has to answer on another thread, as `wiremock` does. Otherwise it
+/// would block the driver.
+///
+/// # Panics
+///
+/// Panics with `label` when `call` ends before the request of a step arrives or is
+/// answered, or when the mock stopped waiting before the release. It also panics
+/// when the clock moved before the first step or between two steps, and as
+/// [`drive_call`] does.
+pub async fn drive_held_answers<C: Future>(
+    label: &str,
+    holds: &AnswerHolds,
+    steps: &[HeldStep<'_>],
+    call: C,
+) -> C::Output {
+    let mut planned = Vec::with_capacity(steps.len());
+    let mut script = VecDeque::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let arrived = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel();
+        script.push_back(HeldAnswer {
+            method: step.method,
+            arrived: Arc::clone(&arrived),
+            release: released,
+        });
+        let name = format!("{label}: step {} ({})", index + 1, step.method);
+        planned.push((name, step, arrived, release));
+    }
+    *holds.0.lock().expect("hold mutex poisoned") = script;
+    let mut expected = Instant::now();
+    drive_call(call, |probe| async move {
+        for (name, step, arrived, release) in planned {
+            wait_until(&name, || arrived.load(Ordering::SeqCst) || probe.finished()).await;
+            assert!(
+                arrived.load(Ordering::SeqCst),
+                "{name}: the call ended before the request arrived"
+            );
+            assert!(
+                !probe.finished(),
+                "{name}: the call ended with the request unanswered"
+            );
+            assert_eq!(
+                Instant::now(),
+                expected,
+                "{name}: the clock moved outside a step"
+            );
+            tokio::time::advance(step.time).await;
+            expected += step.time;
+            (step.action)();
+            assert!(
+                release.send(()).is_ok(),
+                "{name}: the double no longer waits for the release"
+            );
+        }
+    })
+    .await
+}
+
+/// Moves the clock to `at` and proves that this instant, and none before it,
+/// wakes the call.
+///
+/// Call it when the call has set the limit under test and has no I/O left. The
+/// clock first stops one millisecond before `at`, the resolution of Tokio's
+/// timers. `early` runs there, for checks of the state before the limit.
+///
+/// # Panics
+///
+/// Panics with `what` when the call wakes early or at another instant, or when it
+/// does not park or wake within [`HANG_LIMIT`]. It also panics when `at` is less
+/// than one millisecond away.
+pub async fn wake_at(probe: &Probe, at: Instant, what: &str, early: impl FnOnce()) {
+    const TICK: Duration = Duration::from_millis(1);
+    wait_until(&format!("parking before the clock moves to {what}"), || {
+        probe.parked()
+    })
+    .await;
+    let woken = probe.wakes().len();
+    tokio::time::advance(at - TICK - Instant::now()).await;
+    // A call that ended early never parks again. The check below reports its wake.
+    wait_until(&format!("parking one tick before {what}"), || {
+        probe.parked() || probe.finished()
+    })
+    .await;
+    let woke_early = probe.wakes().split_off(woken);
+    assert!(
+        woke_early.is_empty(),
+        "the call woke at {woke_early:?}, before {what} at {at:?}"
+    );
+    early();
+    tokio::time::advance(TICK).await;
+    wait_until(what, || probe.wakes().len() > woken).await;
+    assert_eq!(probe.wakes()[woken], at, "{what} wakes the call");
+}
+
+/// Counts the answers that the RPC client has read on this thread.
+///
+/// The client logs an answer in the same task poll that reads it. Whatever the
+/// call then does without I/O, such as setting a timer, belongs to that poll too.
+/// The request count of a mock is no substitute, because it rises before the
+/// answer is sent.
+#[derive(Clone, Debug)]
+pub struct RpcAnswers {
+    read: Arc<AtomicUsize>,
+    /// Keeps the count complete; see [`inert_dispatcher`].
+    _inert: tracing::Dispatch,
+}
+
+impl RpcAnswers {
+    /// Counts from now until the returned guard drops.
+    #[must_use]
+    pub fn count() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let answers = Self {
+            read: Arc::default(),
+            _inert: inert_dispatcher(),
+        };
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(answers.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        (answers, guard)
+    }
+
+    /// Returns the number of answers read so far.
+    #[must_use]
+    pub fn read(&self) -> usize {
+        self.read.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `answers` answers are read, then checks the limit at `at` as
+    /// [`wake_at`] does.
+    ///
+    /// When the call ends earlier, this returns without a check. The caller has
+    /// to assert on the output of the call.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`wait_until`] and [`wake_at`] do.
+    pub async fn wake_after(&self, answers: usize, probe: &Probe, at: Instant, what: &str) {
+        wait_until(&format!("answer {answers} before {what}"), || {
+            probe.finished() || self.read() >= answers
+        })
+        .await;
+        if !probe.finished() {
+            wake_at(probe, at, what, || {}).await;
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RpcAnswers {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == RAW_TRANSPORT_LOG_TARGET {
+            let mut fields = WarningFields::default();
+            event.record(&mut fields);
+            let answer = fields
+                .0
+                .get("message")
+                .is_some_and(|message| message.starts_with("response = "));
+            self.read.fetch_add(usize::from(answer), Ordering::SeqCst);
+        }
+    }
 }

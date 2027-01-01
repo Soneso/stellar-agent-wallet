@@ -1,23 +1,28 @@
-//! Checked accounting facts for signing admission.
+//! The window entries that a policy engine computed for a call.
 
 use super::criteria::{WindowEntry, WindowLimit};
 use crate::policy::{DenyReason, PolicyError};
 
-/// The value evidence for sizing a call.
+/// Why a [`CheckedSizing`] holds its entries.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizingBasis {
-    /// Authenticated value effects or a bundle view determine the entries.
+    /// Decoded value effects or the inner calls of a bundle determine the
+    /// entries.
     MeasuredValue,
-    /// The call has no value leg and takes count charges only.
+    /// The call moves no value. Only count limits have entries.
     NoValue,
-    /// Value rules permit the unvalued call, which takes count charges only.
+    /// The value is unknown and the matching rule permits that. Only count
+    /// limits have entries.
     Unvalued,
-    /// No matching rule holds a windowed criterion.
+    /// No matching rule holds a limit over a window, so there are no entries.
     NoApplicableLimit,
 }
 
-/// Accounting entries certified by a policy engine.
+/// Window entries that the policy engine computed for a call.
+///
+/// Outside this crate, only a policy engine produces the value, so a recorder
+/// cannot be given entries that no rule produced.
 #[derive(Clone, Debug)]
 pub struct CheckedSizing {
     basis: SizingBasis,
@@ -25,7 +30,10 @@ pub struct CheckedSizing {
 }
 
 impl CheckedSizing {
-    pub(crate) fn new(basis: SizingBasis, entries: Vec<WindowEntry>) -> Result<Self, PolicyError> {
+    pub(in crate::policy) fn new(
+        basis: SizingBasis,
+        entries: Vec<WindowEntry>,
+    ) -> Result<Self, PolicyError> {
         let valid = match basis {
             SizingBasis::NoApplicableLimit => entries.is_empty(),
             SizingBasis::NoValue | SizingBasis::Unvalued => entries
@@ -41,13 +49,13 @@ impl CheckedSizing {
         Ok(Self { basis, entries })
     }
 
-    /// Returns the evidence for sizing the entries.
+    /// Returns why the entries are complete.
     #[must_use]
     pub fn basis(&self) -> SizingBasis {
         self.basis
     }
 
-    /// Returns the certified accounting entries.
+    /// Returns the entries to record.
     #[must_use]
     pub fn entries(&self) -> &[WindowEntry] {
         &self.entries
@@ -63,13 +71,13 @@ impl CheckedSizing {
     }
 }
 
-/// A certified sizing or a policy refusal before admission.
+/// The result of sizing a call.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum SizingOutcome {
-    /// The policy engine certifies these entries.
+    /// The entries to record.
     Sized(CheckedSizing),
-    /// A value criterion refuses this call.
+    /// A criterion refuses the call, so the caller must not admit it.
     Refused(DenyReason),
 }
 

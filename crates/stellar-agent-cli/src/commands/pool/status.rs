@@ -1,97 +1,52 @@
-//! `stellar-agent pool status` subcommand.
+//! `pool status`: shows from the stored profile whether the pool exists and how large it is.
 //!
-//! Displays pool utilisation: pool_size, free, and in_flight counts.  The
-//! free / in_flight split reflects the in-memory runtime state; since the CLI
-//! is a single-process, single-invocation tool (no persistent in-memory pool
-//! across calls), free = pool_size and in_flight = 0 for all channels not
-//! currently inside an active submission.  The primary utility is verifying
-//! the pool is initialised and how many channels exist.
-//!
-//! # Output
-//!
-//! JSON object with `initialised`, `pool_size`, `free`, `in_flight`, and an
-//! optional `pending` checkpoint naming the transaction hash and resume command.
-//! A pending checkpoint whose receipt is ambiguous also names the
-//! acknowledgement command that releases it.
+//! The command asks no endpoint and cannot see what another process does. So `free` always equals
+//! `pool_size`, and `in_flight` is always 0. For a pending creation it also reads the receipt of
+//! the sent attempt, if recorded.
+
+use std::io::Write;
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
-use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use serde::Serialize;
+use stellar_agent_core::envelope::OutputFormat;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::PoolInitialization;
 
+use super::{init::resume_command, print_error};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::render_json;
+use crate::common::render::{escape_for_terminal, field_lines, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `stellar-agent pool status`.
 #[derive(Debug, Args)]
-pub struct PoolStatusArgs {
-    /// Profile name.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct PoolStatusArgs {
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    pub(super) output: OutputFormat,
 }
 
-/// Result of `pool status`.
-#[derive(Debug, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct PoolStatusResult {
-    /// Whether the pool has been initialised (`pool init` completed).
-    pub initialised: bool,
-    /// Recovery checkpoint, including the transaction hash when recorded.
+#[derive(Debug, Serialize)]
+struct PoolStatusResult {
+    initialised: bool,
+    /// The unfinished creation, with the command that resumes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending: Option<serde_json::Value>,
-    /// Total pool size from the persisted `PoolConfig`.
-    pub pool_size: usize,
-    /// Number of free channels.
-    ///
-    /// Reflects the persisted config of a stateless CLI process.
-    /// In a fresh CLI invocation (no concurrent in-flight submissions),
-    /// `free == pool_size`.  Live utilisation during concurrent submission
-    /// is reported by the concurrent-submission allocator; `free` here is not
-    /// a live counter.
-    pub free: usize,
-    /// Number of in-flight channels.
-    ///
-    /// Always `0` in a fresh CLI invocation.  This field reflects the
-    /// persisted config of a stateless CLI process — do NOT interpret
-    /// `in_flight: 0` as "safe to flood"; live utilisation is tracked
-    /// by the concurrent-submission allocator.
-    pub in_flight: usize,
-    /// Interpretation note.
-    ///
-    /// `free` and `in_flight` reflect the persisted channel config of a
-    /// stateless CLI process, not a live allocator.  Live utilisation
-    /// arrives with the concurrent-submission allocator.
-    pub note: &'static str,
+    pending: Option<serde_json::Value>,
+    pool_size: usize,
+    free: usize,
+    /// Always 0. It does not say that no other process has a submission in flight.
+    in_flight: usize,
+    /// Tells the reader that `free` and `in_flight` are not live counts.
+    note: &'static str,
 }
 
-/// Runs `stellar-agent pool status`.
+/// The command with which the operator states that the pending creation did not take effect.
 ///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err`; errors are captured in the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-/// The acknowledgement command for a pending initialization whose submission
-/// receipt records an unknown outcome or `failed`.
-///
-/// `pool init --resume` retries a sent attempt only once an operator states
-/// out of band that it did not apply, so the states that need the statement,
-/// `ambiguous` and `failed`, name the verb that makes it. Every other receipt
-/// state, and a receipt store this process cannot read, yield no command: the
-/// reader is a diagnostic and answers with what it has.
+/// `pool init --resume` needs that statement before it repeats any sent attempt. The hint appears
+/// only for an ambiguous or failed receipt, so its absence does not mean that the statement is not
+/// needed. A receipt that cannot be read gives no hint either, and the status is still shown.
 fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> Option<String> {
     let submission = pending.submission.as_ref()?;
     let receipt = ReceiptStore::open(profile_name)
@@ -104,24 +59,40 @@ fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> O
     )
     .then(|| {
         format!(
-            "stellar-agent tx receipt clear {} --acknowledge --profile {profile_name}",
-            submission.envelope_hash
+            "stellar-agent tx receipt clear {} --acknowledge --profile {}",
+            submission.envelope_hash,
+            shell_word(profile_name)
         )
     })
 }
 
-pub async fn run(args: &PoolStatusArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
+fn render_table(result: &PoolStatusResult) -> std::io::Result<String> {
+    let mut lines = vec![format!("initialised: {}", result.initialised)];
+    if let Some(pending) = &result.pending {
+        lines.extend(field_lines("pending", pending));
+    }
+    lines.push(format!("pool_size: {}", result.pool_size));
+    lines.push(format!("free: {}", result.free));
+    lines.push(format!("in_flight: {}", result.in_flight));
+    lines.push(format!("note: {}", escape_for_terminal(result.note)));
+    Ok(lines.join("\n"))
+}
+
+/// Runs `pool status` and returns the exit code.
+pub(super) async fn run(args: &PoolStatusArgs) -> i32 {
+    run_to(args, &mut std::io::stdout()).await
+}
+
+/// [`run`] with its output injected, for the tests.
+pub(super) async fn run_to(args: &PoolStatusArgs, out: &mut (dyn Write + Send)) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
-    // Reconciled: a profile file whose owner-key coordinate names a different
-    // profile is refused rather than used under this name.
+    // Reconciled, so that a profile file copied from another name is refused.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!(error = %e, "profile access refused");
-            render_json(&profile_access_envelope(&e));
-            return 1;
+            return print_error(out, &profile_access_envelope(&e), args.output);
         }
     };
 
@@ -130,7 +101,7 @@ pub async fn run(args: &PoolStatusArgs) -> i32 {
             "channel_count": pending.channels.len(),
             "tx_hash": pending.submission.as_ref().map(|submission| &submission.tx_hash),
             "seed_ready": pending.seed_ready,
-            "resume_with": format!("stellar-agent pool init --resume --profile {profile_name}")
+            "resume_with": resume_command(&profile_name)
         });
         if let Some(command) = operator_clear_command(&profile_name, pending)
             && let Some(object) = fields.as_object_mut()
@@ -148,13 +119,12 @@ pub async fn run(args: &PoolStatusArgs) -> i32 {
         initialised: initialised && pending.is_none(),
         pending,
         pool_size,
-        free: pool_size, // no in-flight channels in a fresh CLI invocation
+        free: pool_size,
         in_flight: 0,
         note: "free/in_flight reflect the persisted config of a stateless CLI process, \
                not a live allocator; live utilisation arrives with the \
                concurrent-submission allocator",
     };
 
-    render_json(&Envelope::ok(result));
-    0
+    print_success(out, result, args.output, render_table)
 }

@@ -2,20 +2,18 @@
 //!
 //! # Purpose
 //!
-//! `ProfileLoadError::InvalidScanIdBound` is emitted by `Profile::load_from_path`
+//! `ProfileLoadError::InvalidScanIdBound` is emitted by `load_from_path`
 //! (and `load_with_overlay_from_dir`) when the TOML field
-//! `smart_account_max_context_rule_scan_id` exceeds `UPPER_BOUND_MAX_SCAN_ID = 10_000`.
+//! `smart_account_max_context_rule_scan_id` exceeds
+//! `MIRRORED_UPPER_BOUND_MAX_SCAN_ID`.
 //!
-//! This is a DoS-defence cap: an attacker who can edit the profile TOML cannot
+//! This is a DoS-defense cap: an attacker who can edit the profile TOML cannot
 //! force up to ~4.3B simulate calls by setting the field to `u32::MAX`.
 //!
 //! # Tests
 //!
-//! T-10a: Value `u32::MAX` (4,294,967,295) → `InvalidScanIdBound`.
-//! T-10b: Value `10_001` (just above the bound) → `InvalidScanIdBound`.
-//! T-10c: Value `10_000` (exactly the bound) → accepted.
-//! T-10d: Value `1` (well within bounds) → accepted.
-//! T-10e: Field absent → accepted (defaults to `None`).
+//! - Value `u32::MAX` (4,294,967,295) → `InvalidScanIdBound`.
+//! - Field absent → accepted (defaults to `None`).
 //!
 //! # Gating
 //!
@@ -32,106 +30,13 @@
     reason = "test-only; panics and unwraps acceptable in integration tests"
 )]
 
-use std::io::Write as _;
-use stellar_agent_core::profile::loader::{ProfileLoadError, load_from_path};
+use stellar_agent_core::profile::loader::{
+    MIRRORED_UPPER_BOUND_MAX_SCAN_ID, ProfileLoadError, load_from_path,
+};
 
-// ── Helper ────────────────────────────────────────────────────────────────────
+// ── u32::MAX → InvalidScanIdBound ────────────────────────────────────────────
 
-/// Minimal profile TOML boilerplate (all required fields).
-///
-/// Based on the `minimal_toml()` fixture in `src/profile/loader.rs` tests.
-const MINIMAL_TOML_BASE: &str = r#"version = 2
-chain_id = "stellar:testnet"
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#;
-
-/// Returns a minimal valid profile TOML with the `smart_account_max_context_rule_scan_id`
-/// field set to `scan_id_value`.
-///
-/// Uses u64 to allow writing u32::MAX (4,294,967,295) without overflow.
-/// The field is placed before any `[section]` headers to ensure it is parsed as
-/// a top-level field (TOML: key-value pairs after a section header belong to that section).
-fn toml_with_scan_id(scan_id_value: u64) -> String {
-    format!(
-        r#"version = 2
-chain_id = "stellar:testnet"
-smart_account_max_context_rule_scan_id = {scan_id_value}
-
-[mcp_signer_default]
-service = "stellar-agent-signer"
-account = "test"
-
-[mcp_nonce_key_alias]
-service = "stellar-agent-nonce"
-account = "test"
-
-[audit_log_hash_chain_key_id]
-service = "stellar-agent-audit-test-profile"
-account = "default"
-
-[policy_owner_key_id]
-service = "stellar-agent-owner-test-profile"
-account = "default"
-
-[attestation_key_id]
-service = "stellar-agent-attestation-test-profile"
-account = "default"
-
-[counterparty_cache_key_id]
-service = "stellar-agent-counterparty-test-profile"
-account = "default"
-
-[policy]
-engine = "v1"
-"#
-    )
-}
-
-/// Returns a minimal valid profile TOML WITHOUT the `smart_account_max_context_rule_scan_id` field.
-fn toml_without_scan_id() -> &'static str {
-    MINIMAL_TOML_BASE
-}
-
-/// Writes `content` to a temp file and returns `(file, path, tempdir)`.
-///
-/// Caller must hold `tempdir` for the duration of the test (drop = delete).
-fn write_temp_toml(content: &str) -> (tempfile::NamedTempFile, std::path::PathBuf) {
-    let mut file = tempfile::NamedTempFile::new().expect("tempfile::NamedTempFile must succeed");
-    file.write_all(content.as_bytes())
-        .expect("write_all must succeed");
-    let path = file.path().to_owned();
-    (file, path)
-}
-
-// ── T-10a: u32::MAX → InvalidScanIdBound ─────────────────────────────────────
-
-/// T-10a: `smart_account_max_context_rule_scan_id = 4294967295` (u32::MAX) is
+/// `smart_account_max_context_rule_scan_id = 4294967295` (u32::MAX) is
 /// rejected at profile-load time with `ProfileLoadError::InvalidScanIdBound`.
 ///
 /// u32::MAX would cause ~4.3B simulate calls per `smart-account list-rules` invocation.
@@ -142,35 +47,42 @@ fn t10a_u32_max_scan_id_rejected() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let toml = toml_with_scan_id(u32::MAX as u64);
-    let (_file, path) = write_temp_toml(&toml);
+    let toml = super::minimal_profile_toml_with_field(
+        "smart_account_max_context_rule_scan_id",
+        u64::from(u32::MAX),
+    );
+    let (_file, path) = super::write_temp_toml(&toml);
 
     let result = load_from_path("test-profile", &path, None);
 
-    let err = result.expect_err("T-10a: u32::MAX scan_id must be rejected");
+    let err = result.expect_err("u32::MAX scan_id must be rejected");
     assert!(
         matches!(err, ProfileLoadError::InvalidScanIdBound { .. }),
-        "T-10a: error must be InvalidScanIdBound; got: {err:?}"
+        "error must be InvalidScanIdBound; got: {err:?}"
     );
 
     if let ProfileLoadError::InvalidScanIdBound { upper_bound } = err {
-        assert_eq!(upper_bound, 10_000, "T-10a: upper_bound must be 10,000");
+        assert_eq!(
+            upper_bound, MIRRORED_UPPER_BOUND_MAX_SCAN_ID,
+            "upper_bound must equal MIRRORED_UPPER_BOUND_MAX_SCAN_ID"
+        );
     }
 
     let msg = err.to_string();
     assert!(
         !msg.contains(&u32::MAX.to_string()) && !msg.contains("test-profile"),
-        "T-10a: error message must name neither the value nor the profile; got: {msg}"
+        "error message must name neither the value nor the profile; got: {msg}"
     );
+    let expected_bound = MIRRORED_UPPER_BOUND_MAX_SCAN_ID.to_string();
     assert!(
-        msg.contains("10000") || msg.contains("10,000"),
-        "T-10a: error message must reference upper_bound 10_000; got: {msg}"
+        msg.contains(&expected_bound),
+        "error message must reference upper_bound {expected_bound}; got: {msg}"
     );
 }
 
-// ── T-10e: field absent → accepted (None) ────────────────────────────────────
+// ── field absent → accepted (None) ───────────────────────────────────────────
 
-/// T-10e: A profile TOML without `smart_account_max_context_rule_scan_id` is
+/// A profile TOML without `smart_account_max_context_rule_scan_id` is
 /// accepted; the field defaults to `None`.
 #[test]
 #[serial_test::serial]
@@ -178,14 +90,13 @@ fn t10e_field_absent_defaults_to_none() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let toml = toml_without_scan_id();
-    let (_file, path) = write_temp_toml(toml);
+    let (_file, path) = super::write_temp_toml(super::MINIMAL_PROFILE_TOML_BASE);
 
     let profile = load_from_path("test-profile", &path, None)
-        .expect("T-10e: profile without scan_id field must be accepted");
+        .expect("profile without scan_id field must be accepted");
 
     assert_eq!(
         profile.smart_account_max_context_rule_scan_id, None,
-        "T-10e: profile.smart_account_max_context_rule_scan_id must be None when absent"
+        "profile.smart_account_max_context_rule_scan_id must be None when absent"
     );
 }

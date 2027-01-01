@@ -10,15 +10,11 @@ their Bash blocks with step variables and a stub gh on PATH.
 The stub serves per-case JSON pages, stores labels per issue, and records
 every argument list. Cases assert exact calls, labels, output, and exit codes.
 Review signal cases check the output, digits guard, exit code, and no API calls.
-Needs Python 3.9+, PyYAML, bash, and jq.
+Needs Python 3.10+, PyYAML, bash, and jq.
 
 --case selects behavior cases by name. The structure case always runs, and
---case "workflow structure" runs it alone. Mutation controls change rules,
-guards, workflow names, triggers, trigger types, job conditions, permissions,
-concurrency groups, sweep filters, payload fields, and API calls in scratch copies.
-They also change the review echo, the approval stop, contributor review input,
-and head or label-time comparisons.
-Each control requires named cases to fail.
+--case "workflow structure" runs it alone. --mutations changes one rule at a
+time in scratch copies and requires the cases it names to fail.
 """
 
 import json
@@ -72,7 +68,7 @@ with open(state_path, encoding="utf-8") as handle:
 
 
 def save():
-    with open(state_path, "w", encoding="utf-8") as handle:
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(state, handle)
 
 
@@ -290,19 +286,23 @@ for event, pr in (("pull_request_target:closed", True), ("issues:closed", False)
     CASES.append(Case(f"reopened before the run: {event}", event=event, pr=pr,
                       labels=("bug", MAINTAINER, AUTHOR), want_labels=("bug", MAINTAINER, AUTHOR),
                       want_out=f"no change on #{NUMBER}: reopened\n"))
-for association in ("NONE", "MEMBER"):
-    for pr in (False, True):
-        CASES.append(Case(f"claim comment {association} pr={pr}", event="issue_comment:created",
-                          association=association, pr=pr, body="Please\nTAKE THIS one.\nThanks!",
-                          labels=(MAINTAINER, AUTHOR), want_labels=(MAINTAINER, AUTHOR),
-                          want_calls=[], want_out=f"no change on #{NUMBER}: claim comment\n"))
+CLAIM = "Please\nTAKE THIS one.\nThanks!"
+for pr, labels, edits in (
+    (False, (MAINTAINER, AUTHOR), [("remove", MAINTAINER)]),
+    (True, (MAINTAINER,), [("add", AUTHOR), ("remove", MAINTAINER)]),
+):
+    CASES.append(Case(f"claim comment NONE pr={pr}", event="issue_comment:created", pr=pr, body=CLAIM,
+                      labels=labels, want_labels=labels,
+                      want_calls=[], want_out=f"no change on #{NUMBER}: claim comment\n"))
+    CASES.append(change(f"claim comment MEMBER pr={pr}", "issue_comment:created", labels, (AUTHOR,), edits,
+                        pr=pr, association="MEMBER", body=CLAIM))
 CASES += [
     change("shell payload stays data", "issue_comment:created", (), (MAINTAINER,), [("add", MAINTAINER)],
            body='$(touch PWNED) `touch PWNED`; "\\\n${{ github.token }}',
            association='$(touch PWNED)'),
     change("empty comment body", "issue_comment:created", (), (MAINTAINER,), [("add", MAINTAINER)], body=""),
-    Case("claim text on another event", body="take this", event="pull_request_target:opened",
-         pr=True, association="MEMBER"),
+    change("claim text on another event", "pull_request_target:opened", ("bug", AUTHOR), ("bug", MAINTAINER),
+           [("add", MAINTAINER), ("remove", AUTHOR)], body="take this", pr=True),
     Case("label read fails", fail=(f"GET {ENDPOINT}",), want_rc=1, want_out="",
          want_error="::error::Cannot read labels."),
     Case("label read malformed", malformed=(f"GET {ENDPOINT}",), want_rc=1, want_out="",
@@ -622,9 +622,9 @@ def run_case(case, scripts, bindir):
                        COMMENT_BODY=case.body)
         state = {"issues": issues, "pages": pages, "responses": responses, "calls": [],
                  "fail": getattr(case, "fail", ()), "malformed": getattr(case, "malformed", ())}
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                text=True, stdin=subprocess.DEVNULL, timeout=30)
+                                text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
         final = json.loads(state_path.read_text(encoding="utf-8"))
         problems = []
         for name, got, want in (
@@ -664,7 +664,7 @@ def run_suite(root, selected=None):
             raise AssertionError("mutation names an unknown case")
     with tempfile.TemporaryDirectory() as bindir:
         stub = pathlib.Path(bindir) / "gh"
-        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8")
+        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         for case in cases:
             problems = run_case(case, scripts, bindir)
@@ -710,7 +710,14 @@ def mutation_controls(root):
         ("rule 6 remove idempotence", TRIAGE_WORKFLOW, " && jq -e --arg label \"$remove\" 'index($label) != null' <<<\"$labels\" >/dev/null",
          "", 1, ["external pull request: labels already match", "maintainer issue comment with absent label"]),
         ("claim skip", TRIAGE_WORKFLOW, "            echo \"no change on #$NUMBER: claim comment\"\n            exit 0\n",
-         "            :\n", 1, ["claim comment NONE pr=False", "claim comment MEMBER pr=True"]),
+         "            :\n", 1, ["claim comment NONE pr=False", "claim comment NONE pr=True"]),
+        ("claim skip for maintainers", TRIAGE_WORKFLOW,
+         '          if [[ "$EVENT" == issue_comment:created && "$maintainer" == false ]] &&\n',
+         '          if [[ "$EVENT" == issue_comment:created ]] &&\n', 1,
+         ["claim comment MEMBER pr=False", "claim comment MEMBER pr=True"]),
+        ("claim skip on other events", TRIAGE_WORKFLOW,
+         '          if [[ "$EVENT" == issue_comment:created && "$maintainer" == false ]] &&\n',
+         '          if [[ "$maintainer" == false ]] &&\n', 1, ["claim text on another event"]),
         ("bot filter", TRIAGE_WORKFLOW, "      ((github.event.comment.user.type || github.event.pull_request.user.type\n"
          "      || github.event.issue.user.type) != 'Bot')",
          "      'true'", 1, [STRUCTURE]),
@@ -792,12 +799,13 @@ def mutation_controls(root):
             for path, text in sources.items():
                 target = scratch / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text, encoding="utf-8")
-            (scratch / workflow).write_text(source.replace(old, new, 1), encoding="utf-8")
+                target.write_text(text, encoding="utf-8", newline="\n")
+            (scratch / workflow).write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
             command = [sys.executable, str(pathlib.Path(__file__).resolve()), str(scratch)]
             for case in cases:
                 command += ["--case", case]
-            result = subprocess.run(command, capture_output=True, text=True,
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                                     stdin=subprocess.DEVNULL, timeout=60)
             detected = result.returncode == 1 and all(f"FAIL  {case}\n" in result.stdout
                         or f"FAIL  {case}:" in result.stdout for case in cases)

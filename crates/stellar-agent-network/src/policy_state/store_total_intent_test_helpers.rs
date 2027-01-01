@@ -44,6 +44,37 @@ pub(in crate::policy_state) fn append_closed_intent(
     wire.version = WIRE_VERSION_TOTAL_INTENTS;
 }
 
+impl PersistedWindowStore {
+    /// Writes `wire` as the profile's committed file, under its key and
+    /// generation, without the snapshot checks a commit applies, so a
+    /// test can present a file the writer never produces.
+    pub(in crate::policy_state) fn seal_unchecked_for_test(
+        &self,
+        profile: &Profile,
+        wire: &WireFile,
+    ) {
+        let (key, _) = self.load_or_mint_key(profile).unwrap();
+        self.write_atomic(&key, wire).unwrap();
+        write_generation(&generation_entry_ref(profile), wire).unwrap();
+    }
+
+    /// Applies `edit` to the committed file's JSON and seals the result, so a
+    /// test outside this module can present a file the writer never produces.
+    ///
+    /// # Panics
+    /// Panics if the fixture cannot be read, decoded, or committed.
+    pub fn reseal_edited_for_test(
+        &self,
+        profile: &Profile,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let wire = self.read_for_inspection(profile).unwrap().unwrap();
+        let mut value = serde_json::to_value(wire).unwrap();
+        edit(&mut value);
+        self.seal_unchecked_for_test(profile, &serde_json::from_value(value).unwrap());
+    }
+}
+
 /// A committed total-budget row of a usage fixture: scope, bucket, amount,
 /// and epoch.
 pub type FixtureRow<'a> = (u8, &'a str, i128, Option<[u8; 32]>);
@@ -78,9 +109,7 @@ pub fn seal_total_rows(
                 ..WireRecord::confirmed_defaults()
             });
     }
-    let (key, _) = store.load_or_mint_key(profile).unwrap();
-    store.write_atomic(&key, &wire).unwrap();
-    write_generation(&generation_entry_ref(profile), &wire).unwrap();
+    store.seal_unchecked_for_test(profile, &wire);
 }
 
 /// The total-intents write version, for usage fixtures.

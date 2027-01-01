@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 use stellar_agent_core::{
-    approval::presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
+    approval::presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
     audit_log::{log_path_sha256, tip_anchor::AuditKeyringEntries},
     policy::v1::{presets, verified::OwnerKeySource},
     profile::{
@@ -18,7 +18,7 @@ use stellar_agent_core::{
         name::{ProfileNameSource, validate_path_component_ascii_safe},
         schema::{
             KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement, generation_account,
-            mainnet_enablement_entry_ref, policy_pin_entry_ref, signer_identity_entry_ref,
+            policy_pin_entry_ref, protections_enablement_entry_ref, signer_identity_entry_ref,
         },
     },
 };
@@ -134,12 +134,22 @@ struct Export {
     _fingerprint: Option<String>,
     #[serde(rename = "policy_entry_toml")]
     _entry: Option<String>,
+    #[serde(rename = "policy_path")]
+    _policy_path: Option<PathBuf>,
+    #[serde(rename = "credential_count")]
+    _credential_count: Option<usize>,
+    #[serde(rename = "classic_max_fee_per_op_stroops")]
+    _classic_max_fee_per_op_stroops: Option<u32>,
+    #[serde(rename = "signature_voided")]
+    _signature_voided: Option<bool>,
+    #[serde(rename = "next_steps")]
+    _next_steps: Option<Vec<String>>,
 }
 
 pub(crate) struct Inputs {
     pub(crate) providers: Manifest,
     config: Configuration,
-    credential: Option<MainnetApprovalCredential>,
+    credential: Option<PresenceApprovalCredential>,
     preexisting_export_id: Option<String>,
     pin: Option<[u8; 32]>,
     pub(crate) binary: PathBuf,
@@ -147,7 +157,7 @@ pub(crate) struct Inputs {
     profile: Profile,
 }
 
-fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal> {
+fn parse_approval_export(raw: &str) -> Result<PresenceApprovalCredential, Refusal> {
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| refused("approval_credential", "invalid"))?;
     let data = if let Some(data) = value.get("data") {
@@ -165,7 +175,7 @@ fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal
     };
     let export: Export =
         serde_json::from_value(data).map_err(|_| refused("approval_credential", "invalid"))?;
-    MainnetApprovalCredential::from_encoded(
+    PresenceApprovalCredential::from_encoded(
         &export.credential_id_b64url,
         &export.public_key_sec1_b64url,
     )
@@ -265,7 +275,7 @@ impl Inputs {
             (_, false) => (None, None),
         };
         match (config.origin_mode.as_str(), &config.approval_origin) {
-            ("local", None) if config.rp_id == MAINNET_APPROVAL_RP_ID => {}
+            ("local", None) if config.rp_id == PRESENCE_RP_ID => {}
             ("signed", Some(_)) => {}
             ("signed", None) => return Err(refused("approval_origin", "missing")),
             _ => return Err(refused("rp_id", "mode_mismatch")),
@@ -319,7 +329,7 @@ impl Inputs {
             Some(credential) => credential.clone(),
             None => {
                 let sample = stellar_agent_test_support::webauthn::fixture_authenticator();
-                MainnetApprovalCredential::from_encoded(
+                PresenceApprovalCredential::from_encoded(
                     &sample.credential_id_b64url(),
                     &sample.public_key_sec1_b64url(),
                 )
@@ -335,7 +345,7 @@ impl Inputs {
         .map_err(|_| refused("policy", "body_invalid"))?;
         stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(|_| refused("policy", "provisioning_invalid"))?;
-        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, profile, "acceptance")
+        stellar_agent_core::policy::v1::protected_minimum::validate(&body, profile, "acceptance")
             .map_err(|_| refused("policy", "minimum_unmet"))?;
         Ok(())
     }
@@ -366,13 +376,13 @@ impl Inputs {
         self.preexisting_export_id.as_deref()
     }
 
-    pub(crate) fn supplied_credential(&self) -> Option<&MainnetApprovalCredential> {
+    pub(crate) fn supplied_credential(&self) -> Option<&PresenceApprovalCredential> {
         self.credential.as_ref()
     }
 
     pub(crate) fn supply_credential(
         &mut self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         if self
             .preexisting_export_id
@@ -388,7 +398,7 @@ impl Inputs {
     /// Derives a separate local-control configuration with no signed remote origin.
     pub(crate) fn local_control_copy(
         &self,
-        credential: MainnetApprovalCredential,
+        credential: PresenceApprovalCredential,
     ) -> Result<Self, Refusal> {
         let config = Configuration {
             schema: self.config.schema,
@@ -398,7 +408,7 @@ impl Inputs {
             no_unlock_secret: self.config.no_unlock_secret,
             prefix: self.config.prefix.clone(),
             approval_export: None,
-            rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
+            rp_id: PRESENCE_RP_ID.to_owned(),
             origin_mode: "local".to_owned(),
             approval_origin: None,
             preset: self.config.preset.clone(),
@@ -555,7 +565,7 @@ impl Inputs {
     fn policy_body_with(
         &self,
         name: &str,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<toml_edit::DocumentMut, Refusal> {
         let mut body: toml_edit::DocumentMut =
             presets::policy_body(name, Caip2::Testnet, &self.config.spending()?)
@@ -576,10 +586,60 @@ impl Inputs {
         self.configure_policy_with(body, credential)
     }
 
+    /// The least amount the installed policy asks approval for, and whether
+    /// the preset itself writes its threshold. A preset writes none at its cap.
+    fn payment_limits(&self) -> Result<(i64, bool), Refusal> {
+        let spending = self.config.spending()?;
+        if spending.asset != presets::PresetAsset::Native {
+            return Err(refused("payment", "native_asset_required"));
+        }
+        let cap = spending.per_tx_cap_stroops;
+        let own = spending.approval_above_stroops.filter(|own| *own < cap);
+        let amount = i64::try_from(own.map_or(cap, |own| own + 1))
+            .map_err(|_| refused("payment", "amount_out_of_range"))?;
+        Ok((amount, own.is_some()))
+    }
+
+    /// The amount of the acceptance payment, in native stroops.
+    pub(crate) fn payment_stroops(&self) -> Result<i64, Refusal> {
+        self.payment_limits().map(|(amount, _)| amount)
+    }
+
+    /// Lists `recipient` on the payment rules and makes the policy ask for
+    /// approval of [`Self::payment_stroops`].
+    pub(crate) fn configure_payment(
+        &self,
+        body: &toml_edit::DocumentMut,
+        recipient: &str,
+    ) -> Result<toml_edit::DocumentMut, Refusal> {
+        let invalid = || refused("payment", "policy_invalid");
+        let mut body: toml_edit::DocumentMut = presets::add_recipient(&body.to_string(), recipient)
+            .map_err(|_| invalid())?
+            .parse()
+            .map_err(|_| invalid())?;
+        if let (amount, false) = self.payment_limits()? {
+            let mut threshold = toml_edit::InlineTable::new();
+            threshold.insert("kind", "approval_above".into());
+            threshold.insert("asset", "native".into());
+            threshold.insert("max_stroops", (amount - 1).to_string().into());
+            body["rules"]
+                .as_array_of_tables_mut()
+                .and_then(|rules| {
+                    rules
+                        .iter_mut()
+                        .find(|rule| rule["match"]["tool"].as_str() == Some("stellar_pay"))
+                })
+                .and_then(|rule| rule["criteria"].as_array_mut())
+                .ok_or_else(invalid)?
+                .push(threshold);
+        }
+        Ok(body)
+    }
+
     fn configure_policy_with(
         &self,
         body: &mut toml_edit::DocumentMut,
-        credential: &MainnetApprovalCredential,
+        credential: &PresenceApprovalCredential,
     ) -> Result<(), Refusal> {
         body["protections"]["chain"] = toml_edit::value(Caip2::Testnet.caip2_str());
         let mut entries = toml_edit::Array::new();
@@ -826,9 +886,14 @@ pub(crate) struct Secrets {
     owner: Zeroizing<String>,
     signer: Zeroizing<String>,
     signer_public: String,
+    owner_public: String,
     providers: Vec<Option<Zeroizing<String>>>,
 }
 impl Secrets {
+    pub(crate) fn owner_public(&self) -> &str {
+        &self.owner_public
+    }
+
     pub(crate) fn signer_public(&self) -> &str {
         &self.signer_public
     }
@@ -857,13 +922,15 @@ impl Secrets {
             )
         };
         let signer_public = public(&signer)?;
-        if public(&owner)? == signer_public {
+        let owner_public = public(&owner)?;
+        if owner_public == signer_public {
             return Err(refused("seed", "distinct_identities_required"));
         }
         Ok(Self {
             owner,
             signer,
             signer_public,
+            owner_public,
             providers: credentials.0,
         })
     }
@@ -1026,6 +1093,16 @@ pub(crate) fn load_configured(
     Ok(profile)
 }
 
+/// The environment that gives an offline CLI child a working keyring: the
+/// encrypted file store in its own home, under a fixed test key.
+const OFFLINE_CHILD_STORE: [(&str, &str); 2] = [
+    ("STELLAR_AGENT_KEYRING_BACKEND", "headless-env"),
+    (
+        "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ),
+];
+
 pub(crate) struct OwnedEntries {
     entries: Vec<KeyringEntryRef>,
     clean: bool,
@@ -1053,6 +1130,37 @@ impl OwnedEntries {
         }
         self.entries.push(coordinate);
         Ok(())
+    }
+    /// Registers every entry the setup of `profile` writes, while none of them exists.
+    pub(crate) fn register_profile(
+        &mut self,
+        profile: &Profile,
+        name: &str,
+        signer_public: &str,
+    ) -> Result<(), Refusal> {
+        coordinates(profile, name, signer_public)
+            .into_iter()
+            .try_for_each(|coordinate| self.register(coordinate))
+    }
+    /// Registers the entries of the standard testnet profile `name` before `profile init`,
+    /// which writes keys to some of them. A profile that names another entry afterwards
+    /// fails [`Self::register_profile`] when that entry holds a value.
+    pub(crate) fn register_before_init(
+        &mut self,
+        name: &str,
+        signer_public: &str,
+    ) -> Result<(), Refusal> {
+        let signer = KeyringEntryRef::default_signer(name);
+        let nonce = KeyringEntryRef::default_nonce(name);
+        let profile = Profile::builder_testnet_named(
+            name,
+            &signer.service,
+            &signer.account,
+            &nonce.service,
+            &nonce.account,
+        )
+        .build();
+        self.register_profile(&profile, name, signer_public)
     }
     pub(crate) fn cleanup(&mut self) -> Result<(), Refusal> {
         // Explicit cleanup owns this attempt; Drop must never retry after a failure.
@@ -1126,7 +1234,7 @@ pub(crate) fn coordinates(
         window.clone(),
         KeyringEntryRef::new(&window.service, generation_account(&window.account)),
         policy_pin_entry_ref(window),
-        mainnet_enablement_entry_ref(window),
+        protections_enablement_entry_ref(window),
     ];
     entries.extend(ROLES.map(|role| KeyringEntryRef::default_rpc_credential(name, role)));
     entries
@@ -1191,7 +1299,15 @@ pub(crate) trait Adapter {
         seed: Option<(&str, &str)>,
         input: Option<&str>,
     ) -> Result<serde_json::Value, Refusal> {
-        let output = child_output(self, context, stage, args, seed, input)?;
+        let output = child_output(
+            self,
+            context,
+            stage,
+            args,
+            seed,
+            input,
+            std::time::Duration::from_secs(90),
+        )?;
         if stage == "child_build" {
             if !String::from_utf8_lossy(&output)
                 .lines()
@@ -1201,16 +1317,24 @@ pub(crate) trait Adapter {
             }
             return Ok(serde_json::Value::Null);
         }
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&output).map_err(|_| refused(stage, "invalid_response"))?;
-        if envelope["ok"] != true {
-            return Err(refused(stage, "ceremony_refused"));
-        }
-        envelope
-            .get("data")
-            .cloned()
-            .ok_or_else(|| refused(stage, "invalid_response"))
+        response_data(stage, &output)
     }
+}
+
+/// The `data` of a successful command's envelope.
+pub(crate) fn response_data(
+    stage: &'static str,
+    output: &[u8],
+) -> Result<serde_json::Value, Refusal> {
+    let envelope: serde_json::Value =
+        serde_json::from_slice(output).map_err(|_| refused(stage, "invalid_response"))?;
+    if envelope["ok"] != true {
+        return Err(refused(stage, "ceremony_refused"));
+    }
+    envelope
+        .get("data")
+        .cloned()
+        .ok_or_else(|| refused(stage, "invalid_response"))
 }
 
 pub(crate) struct ChildContext<'a> {
@@ -1256,13 +1380,14 @@ pub(crate) fn validate_child(
     Ok(())
 }
 
-fn child_output(
+pub(crate) fn child_output(
     adapter: &(impl Adapter + ?Sized),
     context: &ChildContext<'_>,
     stage: &'static str,
     args: &[String],
     seed: Option<(&str, &str)>,
     input: Option<&str>,
+    timeout: std::time::Duration,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
     if adapter.cancelled() {
         return Err(refused(stage, "cancelled"));
@@ -1273,13 +1398,7 @@ fn child_output(
     if let Some((slot, value)) = seed {
         command.env(slot, value);
     }
-    execute_owned(
-        &mut command,
-        stage,
-        || adapter.cancelled(),
-        std::time::Duration::from_secs(90),
-        input,
-    )
+    execute_owned(&mut command, stage, || adapter.cancelled(), timeout, input)
 }
 
 /// Stops and reaps a child, returning every unconfirmed termination as cleanup failure.
@@ -1321,6 +1440,52 @@ impl Drop for ChildOwner {
     }
 }
 
+/// Runs a configuration stage of an offline attempt through the real CLI.
+///
+/// The child keeps its keys in its own encrypted store, and the offline parent
+/// reads a mock store. The audit log that `profile init` starts is therefore
+/// removed: the parent has no key for it.
+pub(crate) fn execute_offline_stage(
+    context: &ChildContext<'_>,
+    stage: &'static str,
+    args: &[String],
+    input: Option<&str>,
+) -> Result<(), Refusal> {
+    let mut command =
+        stellar_agent_test_support::cli_child::cli_command(context.binary, context.home)
+            .map_err(|_| refused(stage, "child_refused"))?;
+    command.args(args).envs(OFFLINE_CHILD_STORE);
+    execute_owned(
+        &mut command,
+        stage,
+        || false,
+        std::time::Duration::from_secs(30),
+        input,
+    )?;
+    if args.get(1).is_some_and(|verb| verb == "init") {
+        let name = args
+            .iter()
+            .skip_while(|arg| *arg != "--profile")
+            .nth(1)
+            .ok_or_else(|| refused(stage, "profile_unnamed"))?;
+        remove_child_audit_log(context.home, name)
+            .map_err(|_| refused(stage, "child_log_retained"))?;
+    }
+    Ok(())
+}
+
+/// Removes the audit log of `name` and its companion files from `home`.
+fn remove_child_audit_log(home: &Path, name: &str) -> std::io::Result<()> {
+    let log_name = format!("{name}.jsonl");
+    for entry in std::fs::read_dir(home.join("audit"))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().contains(&log_name) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Captures untrusted child output without publishing it, and always stops the child.
 pub(crate) fn execute_owned(
     command: &mut Command,
@@ -1329,7 +1494,35 @@ pub(crate) fn execute_owned(
     timeout: std::time::Duration,
     input: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
-    execute_owned_with_cancellation(command, stage, |_| cancelled(), timeout, input)
+    execute_owned_with_cancellation(
+        command,
+        stage,
+        |_| cancelled(),
+        timeout,
+        input,
+        true,
+        |_| None,
+    )
+}
+
+/// Waits for a child that nothing may kill. A child that outlives `limit` keeps
+/// running, and the refusal reports its termination as unconfirmed.
+/// `failure_category` names the refusal of a failed child from its output.
+pub(crate) fn execute_to_end(
+    command: &mut Command,
+    stage: &'static str,
+    limit: std::time::Duration,
+    failure_category: impl FnOnce(&[u8]) -> Option<&'static str>,
+) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+    execute_owned_with_cancellation(
+        command,
+        stage,
+        |_| false,
+        limit,
+        None,
+        false,
+        failure_category,
+    )
 }
 
 fn execute_owned_with_cancellation(
@@ -1338,6 +1531,8 @@ fn execute_owned_with_cancellation(
     mut cancelled: impl FnMut(&mut std::process::Child) -> bool,
     timeout: std::time::Duration,
     input: Option<&str>,
+    kills: bool,
+    failure_category: impl FnOnce(&[u8]) -> Option<&'static str>,
 ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
     use std::io::{Read, Write};
     use std::process::Stdio;
@@ -1351,8 +1546,15 @@ fn execute_owned_with_cancellation(
             command
                 .spawn()
                 .map_err(|_| refused(stage, "spawn_failed"))?,
-            false,
+            !kills,
         );
+        let stop = |child: &mut std::process::Child| {
+            if kills {
+                stop_child(child)
+            } else {
+                Err(refused(stage, "still_running"))
+            }
+        };
         let child = &mut owner.0;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -1383,17 +1585,21 @@ fn execute_owned_with_cancellation(
         let deadline = std::time::Instant::now() + timeout;
         let status = loop {
             if cancelled(child) || std::time::Instant::now() >= deadline {
-                break finish_cleanup(
-                    Err(refused(stage, "cancelled_or_timed_out")),
-                    stop_child(child),
-                );
+                break finish_cleanup(Err(refused(stage, "cancelled_or_timed_out")), stop(child));
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     break if status.success() {
                         Ok(())
                     } else {
-                        let error = refused(stage, "ceremony_failed");
+                        let error = refused(
+                            stage,
+                            if !kills && status.code() != Some(1) {
+                                "unexpected_exit"
+                            } else {
+                                "ceremony_failed"
+                            },
+                        );
                         Err(if stage == "worker" && status.code() == Some(3) {
                             error.teardown()
                         } else {
@@ -1405,13 +1611,14 @@ fn execute_owned_with_cancellation(
                 Err(_) => {
                     break finish_cleanup(
                         Err(refused(stage, "wait_failed").teardown()),
-                        stop_child(child),
+                        stop(child),
                     );
                 }
             }
         };
-        owner.1 = !status.as_ref().is_err_and(|error| error.cleanup_failed);
-        if !owner.1 && !matches!(owner.0.try_wait(), Ok(Some(_))) {
+        let unconfirmed = status.as_ref().is_err_and(|error| error.cleanup_failed);
+        owner.1 = !kills || !unconfirmed;
+        if unconfirmed && !matches!(owner.0.try_wait(), Ok(Some(_))) {
             // Pipes may still be held by the surviving process. Retain all state
             // and report the primary failure without blocking on its readers.
             return finish_cleanup(
@@ -1432,6 +1639,13 @@ fn execute_owned_with_cancellation(
             .join()
             .map_err(|_| refused(stage, "output_failed"))
             .and_then(|result| result.map_err(|_| refused(stage, "output_failed")));
+        let status = status.map_err(|error| match &out {
+            Ok(bytes) if error.category == "ceremony_failed" => Refusal {
+                category: failure_category(bytes).unwrap_or(error.category),
+                ..error
+            },
+            _ => error,
+        });
         let result = finish_cleanup(finish_cleanup(status, write), err);
         finish_cleanup(
             result,
@@ -1595,6 +1809,7 @@ pub(crate) async fn run(
             adapter.invoke(&context, stage, &args, seed, input)
         };
         call("child_build", vec!["--version".into()], None, None)?;
+        owned.register_before_init(&name, &secrets.signer_public)?;
         call("init", inputs.init_args(&name), None, None)?;
         let fragment = inputs.oracle_fragment();
         call(
@@ -1608,9 +1823,7 @@ pub(crate) async fn run(
         let dir = loader::default_profile_dir().map_err(|_| refused("profile", "directory"))?;
         let path = dir.join(format!("{name}.toml"));
         let profile = merge_and_load(&path, &name, &inputs)?;
-        for coordinate in coordinates(&profile, &name, &secrets.signer_public) {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&profile, &name, &secrets.signer_public)?;
         let policy_path = loader::default_policy_dir()
             .map_err(|_| refused("policy", "directory"))?
             .join(format!("{name}.toml"));
@@ -1773,22 +1986,22 @@ pub(crate) fn provision(
             )?;
         }
     }
-    for (stage, command) in [
-        ("initial_sign", "sign-policy"),
-        ("enable", "enable-protections"),
-        ("bound_sign", "sign-policy"),
-    ] {
-        let mut args: Vec<String> = ["profile", command, "--profile", name]
-            .map(str::to_owned)
-            .into();
-        let seed = if command == "sign-policy" {
-            args.extend(["--secret-env".into(), OWNER_SEED.into()]);
-            Some((OWNER_SEED, secrets.owner.as_str()))
-        } else {
-            None
-        };
-        call(stage, args, seed, None)?;
-    }
+    call(
+        "enable",
+        [
+            "profile",
+            "enable-protections",
+            "--profile",
+            name,
+            "--yes",
+            "--secret-env",
+            OWNER_SEED,
+        ]
+        .map(str::to_owned)
+        .into(),
+        Some((OWNER_SEED, &secrets.owner)),
+        None,
+    )?;
     let profile = load_configured(name, inputs, true)?;
     verified_installation(&profile, name)?;
     for _ in 0..2 {
@@ -1891,8 +2104,10 @@ pub(crate) fn execute_worker(
             }
             false
         },
-        std::time::Duration::from_secs(2400),
+        std::time::Duration::from_secs(3300),
         None,
+        true,
+        |_| None,
     );
     if signalled || cancelled() {
         let mut failure = refused("attempt", "cancelled");
@@ -1931,16 +2146,19 @@ impl From<AttemptFailure> for EntryFailure {
     }
 }
 impl EntryFailure {
-    fn valid(&self) -> bool {
-        [&self.role, &self.field, &self.category]
-            .into_iter()
-            .all(|value| {
-                !value.is_empty()
-                    && value.len() <= 96
-                    && value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            })
+    /// Whether `role` and `field` are fixed names, and `category` a fixed name
+    /// or a wire code.
+    pub(crate) fn valid(&self) -> bool {
+        let fits = |value: &str, code: bool| {
+            !value.is_empty()
+                && value.len() <= super::browser::MAX_DIAGNOSTIC_CODE_BYTES
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte == b'_'
+                        || (code && (byte.is_ascii_digit() || byte == b'.'))
+                })
+        };
+        fits(&self.role, false) && fits(&self.field, false) && fits(&self.category, true)
     }
 }
 
@@ -2101,7 +2319,7 @@ pub(crate) fn verified_installation(profile: &Profile, name: &str) -> Result<(),
 pub(crate) fn verified_installation_policy(
     profile: &Profile,
     name: &str,
-) -> Result<stellar_agent_core::mainnet::verified_policy::VerifiedPolicy, Refusal> {
+) -> Result<stellar_agent_core::protected::verified_policy::VerifiedPolicy, Refusal> {
     let dir = loader::default_profile_dir().map_err(|_| refused("verification", "directory"))?;
     let owner = stellar_agent_core::profile::owner_key::read_enrolled_owner(profile)
         .map_err(|_| refused("verification", "owner_unreadable"))?
@@ -2145,6 +2363,7 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ] {
         if checks
             .iter()
@@ -2157,12 +2376,9 @@ pub(crate) fn check_report(value: &serde_json::Value) -> Result<(), Refusal> {
     }
     if checks.iter().any(|row| {
         row["status"] != "passed"
-            && !(row["item"] == "runtime_writes"
-                && row["status"] == "not_evaluated"
-                && row["code"] == "profile.protected_writes_unavailable")
             && !(row["status"] == "not_evaluated"
                 && row["detail"] == "no rule this requirement applies to"
-                && stellar_agent_core::policy::v1::mainnet_minimum::REQUIREMENTS
+                && stellar_agent_core::policy::v1::protected_minimum::REQUIREMENTS
                     .iter()
                     .any(|name| row["item"] == *name))
     }) {
@@ -2180,7 +2396,7 @@ pub(crate) async fn readiness(
     if client.url() != profile.rpc_url {
         return Err(refused("readiness", "endpoint_mismatch"));
     }
-    let audit = stellar_agent_network::mainnet::audit_readiness::audit_readiness(profile, name)
+    let audit = stellar_agent_network::checked::audit_readiness::audit_readiness(profile, name)
         .map_err(|_| refused("readiness", "audit_unavailable"))?;
     let facts = audit
         .fresh_facts()

@@ -71,8 +71,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use common::{
     TESTNET_FRIENDBOT_URL, TESTNET_PASSPHRASE, TESTNET_RPC_URL, XLM_SAC_TESTNET,
-    build_sac_transfer_invoke, fetch_testnet_sequence, fund_via_friendbot, sign_testnet_envelope,
-    submit_testnet_signed_xdr, transfer_host_function,
+    assert_change_is_address_v2, build_sac_transfer_invoke, fetch_testnet_sequence, fresh_signer,
+    fund_via_friendbot, sign_testnet_envelope, submit_testnet_signed_xdr, transfer_host_function,
 };
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
@@ -107,7 +107,9 @@ use stellar_agent_smart_account::spending_limit_policy::build_spending_limit_ins
 use stellar_agent_smart_account::submit::{
     Ed25519RuleSigner, PinCheck, SubmitInvokeArgs, submit_signed_invoke,
 };
-use stellar_agent_smart_account::test_helpers::{managers_for_tests, signers_manager_for_tests};
+use stellar_agent_smart_account::test_helpers::{
+    assert_spending_limit_exceeded, managers_for_tests, signers_manager_for_tests,
+};
 use stellar_agent_test_support::keyring_mock;
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
@@ -178,24 +180,6 @@ const VALID_UNTIL_HORIZON_LEDGERS: u32 = 900;
 /// Generates a fresh UUID-v4 request-id string for forensic correlation.
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`.
@@ -402,10 +386,10 @@ async fn deploy_threshold_policy_wasm(
         let upload_tx_envelope_pre = upload_tx
             .to_envelope()
             .expect("upload to_envelope (pre-sim) must succeed");
-        let upload_tx_sim = rpc_server
-            .simulate_transaction_envelope(&upload_tx_envelope_pre, None)
-            .await
-            .expect("upload simulate_transaction_envelope must succeed");
+        let upload_tx_sim = stellar_agent_test_support::retry_rpc!(
+            rpc_server.simulate_transaction_envelope(&upload_tx_envelope_pre, None)
+        )
+        .expect("upload simulate_transaction_envelope must succeed");
         let upload_tx_resource_fee = u32::try_from(upload_tx_sim.min_resource_fee)
             .expect("upload min_resource_fee must fit u32");
         let mut prepared_upload = upload_tx.clone();
@@ -477,10 +461,10 @@ async fn deploy_threshold_policy_wasm(
     let deploy_tx_envelope_pre = deploy_tx
         .to_envelope()
         .expect("deploy to_envelope (pre-sim) must succeed");
-    let deploy_tx_sim = rpc_server
-        .simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
-        .await
-        .expect("deploy simulate_transaction_envelope must succeed");
+    let deploy_tx_sim = stellar_agent_test_support::retry_rpc!(
+        rpc_server.simulate_transaction_envelope(&deploy_tx_envelope_pre, None)
+    )
+    .expect("deploy simulate_transaction_envelope must succeed");
     let deploy_tx_resource_fee = u32::try_from(deploy_tx_sim.min_resource_fee)
         .expect("deploy min_resource_fee must fit u32");
     let deploy_sim_auth: VecM<SorobanAuthorizationEntry> = deploy_tx_sim
@@ -720,6 +704,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
         )
         .await
         .expect("CallContract rule install (threshold(1) + spending-limit) must succeed");
+    assert_change_is_address_v2(&operator_signer_box, &smart_account_strkey).await;
     let rule_id = install_out.rule_id;
     assert!(
         rule_id != 0,
@@ -995,25 +980,7 @@ async fn policy_observability_full_flow_testnet_acceptance() {
         "a transfer after the squeeze must fail: the preserved history (A) already exceeds L3",
     );
 
-    match squeeze_err {
-        SaError::DeploymentFailed {
-            phase: "simulate",
-            ref redacted_reason,
-        } => {
-            assert!(
-                redacted_reason.contains("[OZ:SpendingLimitExceeded]"),
-                "expected SpendingLimitExceeded (3221); got: {redacted_reason}"
-            );
-            assert!(
-                !redacted_reason.contains("[OZ:NotAllowed]"),
-                "must not be misclassified as NotAllowed (3223): {redacted_reason}"
-            );
-        }
-        other => panic!(
-            "expected DeploymentFailed {{ phase: \"simulate\" }} carrying \
-             SpendingLimitExceeded; got {other:?}"
-        ),
-    }
+    assert_spending_limit_exceeded(&squeeze_err);
 
     // ── Step 6: MCP read tools THROUGH REAL SERVER DISPATCH ──────────────────
     keyring_mock::install().expect("mock keyring store init");

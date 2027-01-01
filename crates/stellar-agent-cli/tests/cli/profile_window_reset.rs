@@ -20,7 +20,7 @@ use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntr
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, generation_account};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_test_support::StellarAgentHomeGuard;
-use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+use stellar_agent_test_support::rejected_value::{assert_no_marker_in_text, seed_marker};
 
 const HEADLESS_KEY: [u8; 32] = [0x4b; 32];
 const NAME: &str = "reset-ceremony";
@@ -167,7 +167,7 @@ impl Fixture {
 
     fn enable(&self) {
         put(
-            &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &self.profile.policy_window_state_key_id,
             ),
             "test-nonce",
@@ -286,8 +286,9 @@ fn lock(path: &Path) -> HeldFileLock {
 #[serial]
 fn reset_row_and_output_carry_the_wiped_accrual_and_chain() {
     let f = Fixture::new(true);
-    let output = f.run();
+    let output = f.run_owner(None, &format!("repair {}", seed_marker()));
     assert_eq!(output["ok"], true, "{output}");
+    assert_eq!(output["data"]["reason"], "repair [REDACTED]");
     let rows = verified_audit_entries_from_path(&f.profile.audit_log_path);
     let row = rows
         .iter()
@@ -642,7 +643,7 @@ fn owner_reset_without_nonce_records_verified_signature() {
             let pin_ref = stellar_agent_core::profile::schema::policy_pin_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
-            let nonce_ref = stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+            let nonce_ref = stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                 &f.profile.policy_window_state_key_id,
             );
             let raw = |entry: &KeyringEntryRef| {
@@ -869,6 +870,7 @@ fn owner_seed_engine_ceremony_output_excludes_secrets() {
             .args([
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 NAME,
                 "--secret-env",

@@ -184,7 +184,6 @@ async fn approval_clock_bounds_refuse_without_consumption() {
                 GatedApprovalKind::X402.expectation(proof.expected_subject),
                 None,
                 Some(&nonce),
-                Some(&proof.attestation),
                 None,
                 "stellar_x402_create_payment",
             )
@@ -242,33 +241,5 @@ fn child_helpers_are_explicitly_ignored() {
             before.ends_with("#[ignore = \"child helper requires an isolated approval fixture\"]"),
             "{signature}: child helpers are ignored without their parent fixture"
         );
-    }
-}
-
-#[test]
-fn approval_public_text_names_the_contract() {
-    for (source, sentence) in [
-        (
-            include_str!("../../../stellar-agent-network/src/keyring.rs"),
-            "Called from `sign_bytes_checked`: with an accepting check from `sign_bytes`, the interval check from `sign_tx_payload`, and the caller's check from `sign_soroban_address_auth_payload_checked`.",
-        ),
-        (
-            include_str!("../../../stellar-agent-cli/src/commands/approve/list.rs"),
-            "A consumed x402 payment approval names its value as the payment digest.",
-        ),
-        (
-            include_str!("common.rs"),
-            "and the DeFi tools refuse approval requirements.",
-        ),
-        (
-            include_str!("x402_create_payment.rs"),
-            "Wallet-issued approval nonce from the queueing call's `data.approval` block.",
-        ),
-        (
-            include_str!("../../../stellar-agent-x402/src/exact.rs"),
-            "An error returns at once, unchanged, and nothing is signed.",
-        ),
-    ] {
-        assert!(source.contains(sentence), "public text states: {sentence}");
     }
 }

@@ -7,12 +7,14 @@
 //! oracle's error text is read for its presence only and never rendered.
 
 use super::{SorobanWitnessInputs, inputs::invalid_observation, unavailable};
+use crate::sac_payment::{PreparedSacPayment, SacSimulationData, check_sac_simulation};
+use crate::simulated_resources::decode_simulation_results;
 use stellar_agent_core::{
     cross_check::{WitnessEntry, WitnessField},
     error::{NetworkError, WalletError, WitnessUnavailableReason as Reason},
 };
 use stellar_rpc_client::SimulateTransactionResponse;
-use stellar_xdr::{ScVal, SorobanAuthorizationEntry, SorobanCredentials};
+use stellar_xdr::{ScVal, SorobanAuthorizationEntry, SorobanCredentials, TransactionExt};
 
 /// Ledgers the oracle's simulation ledger may trail the primary's.
 ///
@@ -36,10 +38,8 @@ impl Primary {
     /// not hold exactly one result: the caller's flow checks both before it
     /// asks for the witness.
     pub(super) fn decode(inputs: &SorobanWitnessInputs<'_>) -> Result<Self, WalletError> {
-        let results = inputs
-            .primary
-            .results()
-            .map_err(|_| invalid_observation())?;
+        let results =
+            decode_simulation_results(inputs.primary).map_err(|_| invalid_observation())?;
         let [result] = <[_; 1]>::try_from(results).map_err(|_| invalid_observation())?;
         Ok(Self { auth: result.auth })
     }
@@ -64,12 +64,7 @@ fn divergence(field: WitnessField) -> WalletError {
 ///    the oracle's signature is `Void`, and the root invocations are equal.
 ///    The nonce and the signature expiration ledger are not compared.
 /// 4. Its minimum resource fee lies in `1..=resource_fee_ceiling`.
-/// 5. Its ledger trails the primary's by at most two ledgers. An oracle ahead
-///    of the primary is bounded by check 6 alone: a retried answer arrives
-///    several ledgers after the primary's simulation.
-/// 6. Its ledger lies before the signature expiration ledger.
-///
-/// Checks 5 and 6 are [`compare_ledger`].
+/// 5. Its ledger passes [`compare_ledger`].
 ///
 /// # Errors
 /// `simulation.divergence` naming the Soroban simulation and the field of the
@@ -85,7 +80,7 @@ pub(super) fn compare(
     if oracle.error.is_some() || oracle.restore_preamble.is_some() {
         return Err(divergence(F::SimulationResult));
     }
-    let results = oracle.results().map_err(|_| {
+    let results = decode_simulation_results(oracle).map_err(|_| {
         unavailable(Reason::InvalidAnswer {
             authority: authority.to_owned(),
         })
@@ -124,17 +119,69 @@ pub(super) fn compare(
     )
 }
 
+/// Compares the oracle's simulation of a contract payment with the approved
+/// transaction `payment` holds.
+///
+/// 1. The answer passes [`check_sac_simulation`] for the payment's own call,
+///    which includes its `SourceAccount` authorization.
+/// 2. Its footprint and its restoration indices are the approved ones, in
+///    order. Its resource limits are not compared, because the fee cap bounds
+///    the loss and endpoints on different ledgers report other limits.
+/// 3. Its resource fee, the greater of the encoded and the reported one, lies
+///    in `1..=` the cap less the approved bid.
+///
+/// # Errors
+/// `simulation.divergence` naming the Soroban simulation and
+/// [`WitnessField::SimulationResult`] or [`WitnessField::ResourceFee`].
+pub(super) fn compare_source_simulation(
+    payment: &PreparedSacPayment,
+    oracle: &SimulateTransactionResponse,
+) -> Result<SacSimulationData, WalletError> {
+    let answer = check_sac_simulation(oracle, payment.payment.invoke())
+        .map_err(|_| divergence(WitnessField::SimulationResult))?;
+    let data = answer.transaction_data();
+    let same_entries = matches!(
+        &payment.payment.transaction().ext,
+        TransactionExt::V1(approved)
+            if approved.resources.footprint == data.resources.footprint && approved.ext == data.ext
+    );
+    if !same_entries {
+        return Err(divergence(WitnessField::SimulationResult));
+    }
+    let limit = payment
+        .cap_stroops
+        .checked_sub(payment.fee.inclusion_bid_stroops)
+        .ok_or_else(|| divergence(WitnessField::ResourceFee))?;
+    if !(1..=limit).contains(&answer.resource_stroops()) {
+        return Err(divergence(WitnessField::ResourceFee));
+    }
+    Ok(answer)
+}
+
+/// Refuses an oracle whose ledger trails the primary's by more than two
+/// ledgers. An oracle ahead of the primary passes.
+///
+/// # Errors
+/// `simulation.divergence` naming the Soroban simulation and
+/// [`WitnessField::LedgerSkew`].
+pub(super) fn check_ledger_lag(primary_ledger: u32, oracle_ledger: u32) -> Result<(), WalletError> {
+    if oracle_ledger.saturating_add(MAX_ORACLE_LAG_LEDGERS) < primary_ledger {
+        return Err(divergence(WitnessField::LedgerSkew));
+    }
+    Ok(())
+}
+
 /// Compares the oracle's ledger with the primary's simulation ledger and the
 /// signature expiration ledger derived from it, and refuses at the first
 /// disagreement.
 ///
-/// 1. `oracle_ledger` trails `primary_ledger` by at most two ledgers. An
-///    oracle ahead of the primary is bounded by check 2 alone: a retried
-///    answer arrives several ledgers after the primary's simulation.
+/// 1. [`check_ledger_lag`]. An oracle ahead of the primary is bounded by
+///    check 2 alone: a retried answer arrives several ledgers after the
+///    primary's simulation.
 /// 2. `oracle_ledger` lies before `expiration_ledger`.
 ///
-/// A primary that reports an inflated ledger fails check 1, so the signed
-/// window stays bounded by the oracle's view of the network.
+/// A primary more than two ledgers ahead of the oracle fails check 1, so the
+/// signed window stays bounded by the oracle's view of the network.
 ///
 /// # Errors
 /// `simulation.divergence` naming the Soroban simulation and
@@ -144,9 +191,7 @@ pub(super) fn compare_ledger(
     oracle_ledger: u32,
     expiration_ledger: u32,
 ) -> Result<(), WalletError> {
-    if oracle_ledger.saturating_add(MAX_ORACLE_LAG_LEDGERS) < primary_ledger {
-        return Err(divergence(WitnessField::LedgerSkew));
-    }
+    check_ledger_lag(primary_ledger, oracle_ledger)?;
     if oracle_ledger >= expiration_ledger {
         return Err(divergence(WitnessField::Expiration));
     }
@@ -154,7 +199,7 @@ pub(super) fn compare_ledger(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -175,8 +220,7 @@ mod tests {
         AccountId, ContractId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
         Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress,
         ScSymbol, SequenceNumber, SorobanAddressCredentials, SorobanAuthorizedFunction,
-        SorobanAuthorizedInvocation, Transaction, TransactionExt, TransactionV1Envelope, Uint256,
-        VecM, WriteXdr,
+        SorobanAuthorizedInvocation, Transaction, TransactionV1Envelope, Uint256, VecM, WriteXdr,
     };
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -208,7 +252,7 @@ mod tests {
         }
     }
 
-    fn entry_with(
+    pub(crate) fn entry_with(
         nonce: i64,
         expiration: u32,
         signature: ScVal,
@@ -304,13 +348,6 @@ mod tests {
         .unwrap()
     }
 
-    fn timing() -> WitnessTiming {
-        WitnessTiming {
-            attempt_budget: Duration::from_millis(300),
-            retry_backoff: Duration::from_millis(1),
-        }
-    }
-
     async fn oracle_with_network(passphrase: &str) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -335,11 +372,14 @@ mod tests {
 
     use crate::poll_test_support::rpc_methods as methods;
 
-    async fn witness_from(server: &MockServer) -> Result<CrossCheckOutcome, WalletError> {
+    async fn witness_within(
+        server: &MockServer,
+        timing: WitnessTiming,
+    ) -> Result<CrossCheckOutcome, WalletError> {
         let envelope = envelope(100);
         let primary = primary();
         prepare(&profile(server))
-            .witness_with_timing(inputs(&envelope, &primary), timing())
+            .witness_with_timing(inputs(&envelope, &primary), timing)
             .await
     }
 
@@ -392,7 +432,7 @@ mod tests {
         let envelope = envelope(100);
         let primary = primary();
         let outcome = prepare(&profile(&server))
-            .witness_with_timing(inputs(&envelope, &primary), timing())
+            .witness_with_timing(inputs(&envelope, &primary), timing_without_backoff())
             .await
             .unwrap();
         let witness = outcome.witness().unwrap();
@@ -450,7 +490,9 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for passphrase in ["Test SDF Future Network ; October 2022", MAINNET_PASSPHRASE] {
             let server = oracle_with_network(passphrase).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::IdentityNetworkMismatch { .. })
             });
@@ -461,6 +503,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn soroban_witness_identity_timeout_is_identity_unavailable() {
+        /// The test waits for this whole budget, so it is short.
+        const EXPIRING_BUDGET: Duration = Duration::from_millis(300);
+        /// The answer leaves after the budget has ended.
+        const IDENTITY_DELAY: Duration = Duration::from_millis(900);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -474,11 +520,15 @@ mod tests {
                     ),
                 )
                 .respond(request)
-                .set_delay(Duration::from_millis(900))
+                .set_delay(IDENTITY_DELAY)
             })
             .mount(&server)
             .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let timing = WitnessTiming {
+            attempt_budget: EXPIRING_BUDGET,
+            ..timing_without_backoff()
+        };
+        let error = witness_within(&server, timing).await.unwrap_err();
         assert_unavailable(&error, |reason| {
             matches!(reason, Reason::IdentityUnavailable { .. })
         });
@@ -498,7 +548,9 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for status in [401, 403] {
             let server = oracle_answering(ResponseTemplate::new(status)).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_eq!(error.code(), "network.rpc_credential_refused");
             assert_eq!(
                 error.to_string(),
@@ -523,7 +575,9 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server =
             oracle_answering(FailingThen::new(2, 503, answer(&[entry()], PRIMARY_LEDGER))).await;
-        let outcome = witness_from(&server).await.unwrap();
+        let outcome = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap();
         assert!(outcome.witness().is_some());
         assert_eq!(
             methods(&server).await,
@@ -551,7 +605,9 @@ mod tests {
             answer(&[entry()], PRIMARY_LEDGER + 4),
         ))
         .await;
-        let outcome = witness_from(&server).await.unwrap();
+        let outcome = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap();
         assert_eq!(
             outcome.witness().unwrap().oracle_ledger(),
             PRIMARY_LEDGER + 4
@@ -575,7 +631,9 @@ mod tests {
             answer(&[entry()], PRIMARY_LEDGER),
         ))
         .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let error = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap_err();
         assert_unavailable(&error, |reason| {
             matches!(
                 reason,
@@ -616,7 +674,9 @@ mod tests {
             .respond_with(EchoIdResponder::new(answer(&[entry()], PRIMARY_LEDGER)))
             .mount(&server)
             .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let error = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -645,7 +705,9 @@ mod tests {
             ResponseTemplate::new(404),
         ] {
             let server = oracle_answering(body).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::InvalidAnswer { .. })
             });
@@ -669,7 +731,9 @@ mod tests {
         bad_value["results"][0]["xdr"] = json!("not-xdr");
         for body in [bad_auth, bad_value] {
             let server = oracle_answering(EchoIdResponder::new(body)).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::InvalidAnswer { .. })
             });
@@ -739,7 +803,8 @@ mod tests {
                 (&simulation_error, "simulation.divergence"),
                 (&rpc_error, "network.witness_unavailable"),
             ] {
-                let (result, logs) = wallet_logs(filter, witness_from(server)).await;
+                let (result, logs) =
+                    wallet_logs(filter, witness_within(server, timing_without_backoff())).await;
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), code);
                 let text = format!("{error} {error:?}");
@@ -994,7 +1059,8 @@ mod tests {
 
     // ── Digest ───────────────────────────────────────────────────────────────
 
-    fn framed(out: &mut Vec<u8>, bytes: &[u8]) {
+    /// Appends `bytes` after their length as a big-endian `u32`.
+    pub(in crate::cross_check) fn framed(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
         out.extend_from_slice(bytes);
     }
@@ -1005,7 +1071,7 @@ mod tests {
     #[test]
     fn soroban_digest_known_answer() {
         let envelope = envelope(100);
-        let mut preimage = b"stellar-agent/cross-check/v1\0".to_vec();
+        let mut preimage = b"stellar-agent/cross-check/v2\0".to_vec();
         preimage.push(9);
         framed(
             &mut preimage,

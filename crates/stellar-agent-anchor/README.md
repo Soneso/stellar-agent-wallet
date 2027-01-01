@@ -1,19 +1,8 @@
 # stellar-agent-anchor
 
-SEP-24 interactive hand-off and SEP-6 discovery-only anchor client for the stellar-agent-wallet.
+Talks to Stellar anchors, the services that exchange tokens for bank money or cash. It reads what an anchor offers (SEP-6) and starts a deposit or withdrawal that the user finishes on the anchor's web page (SEP-24).
 
-This crate provides a privacy-first anchor client. For SEP-6 it calls `GET {transfer_server}/info` only, decoding the anchor's capability set and `authentication_required` flags without touching any deposit, withdraw, or KYC-initiating endpoint. For SEP-24 it obtains the anchor's interactive deposit/withdraw URL and returns it to the operator for browser hand-off; the wallet never opens, scrapes, or follows the URL.
+You can use this crate on its own; it is also a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet). It does not log in to the anchor: you pass a token from a SEP-10 or SEP-45 login. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-Every anchor endpoint fetch is preceded by a host check on an `https` transfer-server URL. With an anchor domain, the host must equal that domain or be a subdomain of it. With a direct URL, the host must be a public FQDN of at least two labels and no IP address. The crate transmits no SEP-9 KYC field and performs no SEP-10/SEP-45 authentication itself; the caller supplies an opaque JWT string.
-
-It is part of the stellar-agent-wallet workspace. Most users interact with it through the `stellar-agent-mcp` tools `stellar_sep6_deposit_info` and `stellar_sep24_interactive_url` rather than directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-anchor)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

@@ -1,13 +1,7 @@
 //! Free-function submit substrate for signed `InvokeHostFunction` transactions.
 //!
-//! Extracted from the two instance methods:
-//!
-//! - `crates/stellar-agent-smart-account/src/managers/rules.rs`
-//!   (`ContextRuleManager::submit_signed_invoke`)
-//! - `crates/stellar-agent-smart-account/src/managers/signers.rs`
-//!   (`SignersManager::submit_signed_invoke`)
-//!
-//! Both instance methods become thin delegating wrappers that call
+//! The rules manager (`ContextRuleManager::submit_signed_invoke`) and the
+//! signers manager (`SignersManager::submit_signed_invoke`) delegate to
 //! [`submit_signed_invoke`].
 //!
 //! # Audit-emission discipline
@@ -47,10 +41,12 @@ use std::collections::HashMap;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
+use stellar_agent_network::retry::{BusyRetryError, retry_preflight_busy};
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
 use stellar_agent_network::{
-    SentByError, StellarRpcClient, refuse_mainnet_write, submit_transaction_and_wait_sent_by,
+    SentByError, StellarRpcClient, quote_server_text, refuse_mainnet_write,
+    submit_transaction_and_wait_sent_by,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
@@ -66,18 +62,19 @@ use crate::SaError;
 use crate::error::{SimulationDivergenceSubCode, pin_check_reason};
 use crate::managers::auth_entry::{
     AuthorizationSimulation, PartialSorobanAuthorizationEntry, PreSubmitBudget,
-    bound_pre_submit_stage, build_authorization_entry_with_sub_invocations,
-    collect_mixed_signer_entries_within_budget, complete_authorization_entry_within_budget,
+    bound_pre_submit_stage, build_and_sign_delegated_g_key_entry,
+    build_authorization_entry_with_sub_invocations, collect_external_ed25519_entries_within_budget,
+    complete_authorization_entry_within_budget, resimulate_with_signed_auth,
 };
 use crate::managers::authorization::{
     QuorumFailure, plan_quorum_signatures_within_budget, sign_quorum_plan_within_budget,
 };
 use crate::managers::rules::{
-    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_and_sign_delegated_g_key_entry,
-    build_signed_invoke_envelope, chain_id_fingerprint, check_rule_not_expired_standalone,
-    fingerprint_invocation, fingerprint_invocation_nodes, locate_smart_account_auth_entry,
-    parse_c_strkey_to_smart_account, parse_min_resource_fee, passphrase_fingerprint,
-    resimulate_with_signed_auth, scaddress_to_strkey, validate_latest_ledger,
+    BASE_FEE_STROOPS, ExpiryCheck, HorizonCheck, build_signed_invoke_envelope,
+    chain_id_fingerprint, check_rule_not_expired_standalone, fingerprint_invocation,
+    fingerprint_invocation_nodes, locate_smart_account_auth_entry, parse_c_strkey_to_smart_account,
+    passphrase_fingerprint, scaddress_to_strkey, simulated_resources_refusal,
+    validate_latest_ledger,
 };
 use crate::managers::signers::{
     BorrowedRuleLocks, RuleLockGuard, SignersManager, V1Handling, find_rule_guard,
@@ -96,11 +93,19 @@ use crate::signing::ledger_witness::{
     ResolvedKeySigner, WitnessRequest, WitnessedLedgerBound, checked_secondary_rpc_url,
     witness_signing_ledger,
 };
+use stellar_agent_core::audit_log::signer_set::RuleAccount;
+use stellar_agent_network::simulated_resources::{
+    FeeCeiling, check_simulated_resources, decode_simulation_results,
+};
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
 };
 use stellar_xdr::{ReadXdr as _, WriteXdr as _};
+
+/// Leading bytes of each network passphrase that a `MulticallCheck`
+/// passphrase-mismatch refusal shows, cut down to a character boundary.
+const PASSPHRASE_PREFIX_BYTES: usize = 8;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MulticallCheck
@@ -167,8 +172,8 @@ pub struct MulticallCheck {
 /// `None`. An External-Ed25519 signer authenticates entirely inside the
 /// `VerifierClient::verify` WASM-to-WASM call (`storage.rs:341-350`, SHA
 /// `a9c4216`) and therefore needs no G-key sub-entry: [`submit_signed_invoke`]
-/// routes to the crate-internal `collect_mixed_signer_entries` mixed-signer
-/// collector with a single `MixedSignerKind::ExternalEd25519` descriptor
+/// routes to the crate-internal `collect_external_ed25519_entries`
+/// collector with a single `ExternalEd25519Signer` descriptor
 /// instead of calling `complete_authorization_entry` +
 /// `build_and_sign_delegated_g_key_entry`.
 ///
@@ -216,10 +221,11 @@ pub struct Ed25519RuleSigner<'a> {
 /// 2. reads the rule's newest signer-set state row from the audit log of
 ///    `signers_manager`, with no RPC;
 /// 3. runs the pinned-hash drift check: it fetches the rule's verifier and
-///    policy addresses from chain through [`SignersManager`], then compares
-///    each live executable against the rule's pin record, the newest
-///    `SaContextRuleCreated` or `SaContextRulePinsUpdated` row. One per-call
-///    cache of observed executables is shared across the rules, so a
+///    policy addresses from chain through both endpoints of
+///    `signers_manager`, which must agree on the rule, then compares each
+///    live executable against the rule's pin record, the row that
+///    `AuditReader::find_latest_context_rule_pinned_hashes` selects. One
+///    per-call cache of observed executables is shared across the rules, so a
 ///    contract referenced by several rules is fetched once;
 /// 4. compares the rule's signer set, observed through both endpoints of
 ///    `signers_manager`, with the state row.
@@ -244,21 +250,23 @@ pub struct Ed25519RuleSigner<'a> {
 /// - a rule with no policy on chain whose pin record holds policy pins
 ///   refuses with [`SaError::PinnedPolicyAbsent`]. A rule with a live
 ///   `External` signer whose pin record pins no verifier refuses with
-///   [`SaError::PinnedVerifierAbsent`]. A rule whose pin record holds
-///   eight-byte hash prefixes refuses with [`SaError::WasmPinIncomplete`].
+///   [`SaError::PinnedVerifierAbsent`], and one with a live policy whose pin
+///   record pins no policy with [`SaError::PolicyPinMissing`]. A rule whose
+///   pin record holds eight-byte hash prefixes refuses with
+///   [`SaError::WasmPinIncomplete`].
 ///   None of them writes a drift row;
 /// - any other failure of the address fetch or of a check (RPC failure or
 ///   divergence, audit-log integrity error, a record with more than one
 ///   verifier or policy pin, an unpinnable instance, the pre-submit budget
 ///   elapsing) refuses with [`SaError::PinCheckUnavailable`] carrying the
 ///   inner error's wire code;
-/// - a rule without a pin record passes the check; a rule with no
-///   `External` signer passes its verifier half, and a rule with no policy
-///   and no policy pin passes its policy half;
+/// - a rule without a pin record passes the check once both endpoints agree
+///   on the rule; a rule with no `External` signer passes its verifier half,
+///   and a rule with no policy and no policy pin passes its policy half;
 /// - a signer set that differs from the state row refuses with
 ///   [`SaError::SignerSetDiverged`] and writes a `SaSignerSetDiverged` row
-///   carrying `request_id`; endpoints that disagree refuse with
-///   [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
+///   carrying `request_id`; endpoints that disagree in this comparison refuse
+///   with [`SaError::NetworkRpcDivergence`]; a version-1 row the observation
 ///   cannot be projected onto refuses with the projection's error.
 ///
 /// The signer-set refusals propagate as themselves and are never folded
@@ -348,13 +356,7 @@ impl CheckedSigningRules {
 
     // A quorum uses the same checked rule set for each group's shared entry.
     pub(crate) fn into_groups(self, count: usize) -> Vec<Self> {
-        (0..count)
-            .map(|_| Self {
-                smart_account: self.smart_account.clone(),
-                network_id: self.network_id,
-                rule_ids: self.rule_ids.clone(),
-            })
-            .collect()
+        (0..count).map(|_| self.for_planned_signing()).collect()
     }
 }
 
@@ -620,11 +622,37 @@ pub struct SubmitInvokeResult {
     /// Sourced from `SubmissionResult.ledger`. Used by `submit_multicall_bundle`
     /// to populate `MulticallResult.ledger`.
     pub ledger: u32,
+
+    /// Identifiers for a failure while verifying the confirmed result.
+    pub request: stellar_agent_core::error::SignedRequest,
+}
+
+impl SubmitInvokeResult {
+    /// Retain this confirmation unless a later step already sent its own request.
+    pub(crate) fn confirmed_error(&self, error: SaError) -> SaError {
+        match error {
+            SaError::AfterSignedRequest(..) => error,
+            _ => SaError::AfterSignedRequest(Box::new(error), self.request.clone()),
+        }
+    }
+}
+
+pub(crate) fn signed_envelope_request(
+    ledger: u32,
+    signed_xdr: &str,
+) -> stellar_agent_core::error::SignedRequest {
+    stellar_agent_core::error::SignedRequest {
+        ledger: Some(ledger),
+        tx_hash: None,
+        envelope_hash: Some(stellar_agent_network::envelope_hash_hex(signed_xdr)),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SubmitInvokeArgs
 // ─────────────────────────────────────────────────────────────────────────────
+
+const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
 
 /// Arguments for [`submit_signed_invoke`].
 ///
@@ -632,12 +660,12 @@ pub struct SubmitInvokeResult {
 /// `required_checks` field enforces that callers declare any check the
 /// host-function shape demands; the free function refuses with
 /// [`SaError::SubmitCheckMissing`] if a declared check is `None`.
+/// Construct via the generated `SubmitInvokeArgs::builder()` associated
+/// function.
 ///
-/// The `horizon_check`, `expiry_check`, and `multicall_check` fields are
-/// `pub(crate)` because they carry internal orchestration types that are not
-/// part of the public API.  External callers leave these fields at their
-/// default (`None`); the builder does not expose setters for `pub(crate)`
-/// fields to external compilation units.
+/// The private `horizon_check`, `expiry_check`, `rule_locks`, and
+/// `expected_return` fields have `pub(crate)` builder setters for internal
+/// orchestration. External callers leave them at their default (`None`).
 ///
 /// # Caller convention
 ///
@@ -670,13 +698,6 @@ pub struct SubmitInvokeResult {
 ///   declares the router's transfer of the input token, the DeFindex deposit
 ///   one transfer per vault asset to the vault, and the multicall submit its
 ///   bundle entries as calls.
-const EMPTY_REQUIRED_CHECKS: &[&str] = &[];
-
-/// Arguments for [`submit_signed_invoke`].
-///
-/// Carries all inputs required by the seven-stage signed-invoke flow.
-/// Construct via the generated `SubmitInvokeArgs::builder()` associated
-/// function.
 #[derive(bon::Builder)]
 #[non_exhaustive]
 pub struct SubmitInvokeArgs<'a> {
@@ -692,7 +713,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// Optional auth-address override (C-strkey).
     ///
     /// When `None`, the auth-entry locator uses `target_contract` as the
-    /// credential address — correct for all OZ entrypoints that call
+    /// credential address, correct for all OZ entrypoints that call
     /// `e.current_contract_address().require_auth()`. Pass `Some(c_strkey)`
     /// for entrypoints that require a different C-strkey credential address.
     /// G-strkey addresses are rejected with
@@ -762,8 +783,8 @@ pub struct SubmitInvokeArgs<'a> {
     /// path only.
     pub timeout: std::time::Duration,
 
-    /// Per-operation fee (stroops). [`ResolvedFeePerOp::default()`] applies
-    /// `BASE_FEE_STROOPS`.
+    /// Per-operation fee (stroops) of the simulations and of the signed
+    /// envelope. [`ResolvedFeePerOp::default()`] applies `BASE_FEE_STROOPS`.
     #[builder(default)]
     pub fee: ResolvedFeePerOp,
 
@@ -777,8 +798,7 @@ pub struct SubmitInvokeArgs<'a> {
     /// Whether to emit `info!` observability logs at submit and confirm points.
     ///
     /// `rules.rs` callers set `true`. `signers.rs` callers leave `false`
-    /// (the default) — the instance method did not emit at these points so
-    /// adding logs there would be a behaviour change.
+    /// (the default).
     #[builder(default)]
     pub emit_observability_logs: bool,
 
@@ -786,9 +806,9 @@ pub struct SubmitInvokeArgs<'a> {
     ///
     /// For each name in this slice, the corresponding `Option<*Check>` field
     /// MUST be `Some`. If `None`, the function refuses immediately with
-    /// [`SaError::SubmitCheckMissing`] — fail-CLOSED enforcement.
+    /// [`SaError::SubmitCheckMissing`] (fail-CLOSED enforcement).
     ///
-    /// Single-invocation callers pass `&[]` — no required checks. The
+    /// Single-invocation callers pass `&[]` (no required checks). The
     /// `submit_multicall_bundle` caller passes `&["multicall"]` and supplies
     /// `Some(MulticallCheck { .. })`.
     ///
@@ -802,10 +822,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair.
     /// `rules.rs` install + update callers supply this; all others pass `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`HorizonCheck`] is an
+    /// The setter is `pub(crate)` because [`HorizonCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) horizon_check: Option<HorizonCheck>,
+    horizon_check: Option<HorizonCheck>,
 
     /// Pre-submission rule expiry check.
     ///
@@ -813,10 +833,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// member of the witnessed pair. Signing-path methods that consume a
     /// `rule_id` supply this; install path passes `None`.
     ///
-    /// Field and setter are `pub(crate)` because [`ExpiryCheck`] is an
+    /// The setter is `pub(crate)` because [`ExpiryCheck`] is an
     /// internal orchestration type.  External callers leave this `None`.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expiry_check: Option<ExpiryCheck>,
+    expiry_check: Option<ExpiryCheck>,
 
     /// Multicall bundle check. `None` for single-invocation callers.
     pub multicall_check: Option<MulticallCheck>,
@@ -850,14 +870,14 @@ pub struct SubmitInvokeArgs<'a> {
     pub signers: &'a [&'a (dyn Signer + Send + Sync)],
 
     /// External-Ed25519 rule signer for the single-signer path (`None` for
-    /// single-signer callers, which keeps the original `Signer::Delegated`
-    /// G-key path unchanged).
+    /// single-signer callers, which sign through the `Signer::Delegated`
+    /// G-key path).
     ///
     /// When `Some`, `submit_signed_invoke`'s single-signer branch routes to
-    /// the crate-internal `collect_mixed_signer_entries` mixed-signer
+    /// the crate-internal `collect_external_ed25519_entries`
     /// collector with a single `ExternalEd25519` descriptor instead of
     /// calling `complete_authorization_entry` +
-    /// `build_and_sign_delegated_g_key_entry` — see [`Ed25519RuleSigner`] for
+    /// `build_and_sign_delegated_g_key_entry`; see [`Ed25519RuleSigner`] for
     /// the on-chain rationale and the recommended-agent-signer doctrine.
     ///
     /// # Fail-closed invariant
@@ -874,9 +894,9 @@ pub struct SubmitInvokeArgs<'a> {
     /// When `Some`, the initial source-account fetch (Step 1's pre-submit
     /// stage) routes through the hook's bounded catch-up poll instead of a
     /// plain fetch, and a confirmed submit (Step 6) records its consumed
-    /// sequence back into the hook. `None` (the default) reproduces the
-    /// original plain-fetch, no-recording behaviour exactly — every caller
-    /// other than the DeFi adapter submit paths leaves this unset.
+    /// sequence back into the hook. `None` (the default) fetches the source
+    /// account plainly and records nothing; every caller other than the DeFi
+    /// adapter submit paths leaves this unset.
     pub sequence_floor: Option<&'a dyn stellar_agent_network::SequenceFloorHook>,
 
     /// The admission capability that charges this intent before its first signature.
@@ -905,10 +925,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// the locks to the caller. A context without a `pin_check` is refused at
     /// stage `"rule_locks_without_pin_check"`.
     ///
-    /// Field and setter are `pub(crate)`: a context is built only by the
+    /// The setter is `pub(crate)`: a context is built only by the
     /// signers manager, from the guards of one lock acquisition.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
+    rule_locks: Option<&'a BorrowedRuleLocks<'a>>,
 
     /// The shape the simulated return value must have; see
     /// [`ExpectedReturn`].
@@ -918,10 +938,10 @@ pub struct SubmitInvokeArgs<'a> {
     /// [`SaError::DeploymentFailed`] at phase `simulate`, and nothing is
     /// signed or sent. `None` checks nothing.
     ///
-    /// Field and setter are `pub(crate)`: the callers that read an id from
+    /// The setter is `pub(crate)`: the callers that read an id from
     /// the return value are the crate's own managers.
     #[builder(setters(vis = "pub(crate)"))]
-    pub(crate) expected_return: Option<ExpectedReturn>,
+    expected_return: Option<ExpectedReturn>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -998,35 +1018,18 @@ pub async fn submit_signed_invoke(
     check_invoke_address_forms(&args.host_function)?;
     validate_submit_invoke_args(&args)?;
 
-    // ── Signing-path mutual-exclusivity guard — execute FIRST before any I/O ──
-    // `ed25519_rule_signer` (External-Ed25519, no G-key sub-entry) and
-    // `authorization` (the quorum path) select different auth-entry
-    // construction strategies; supplying both is a caller programming error.
-    // Fail-CLOSED before any network round-trip, mirroring the required-check
-    // enforcement below.
-    if args.authorization.is_some() && args.ed25519_rule_signer.is_some() {
-        return Err(SaError::AuthEntryConstructionFailed {
-            stage: "ed25519_rule_signer_quorum_guard",
-            redacted_reason: format!(
-                "{}: ed25519_rule_signer and authorization (quorum) are mutually exclusive; \
-                 a caller must supply at most one signing-path selector",
-                args.op_label
-            ),
-        });
-    }
-
     let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
         stage: "auth_payload",
         redacted_reason: reason,
     };
 
-    // ── Step 3 (required-check enforcement) — execute FIRST before any I/O ──
+    // ── Required-check enforcement, before any I/O ───────────────────────────
     // Fail-CLOSED: a caller who declares "multicall" in required_checks but
     // passes None for multicall_check gets a typed refusal before any network
     // round-trip. This surfaces programming errors at the call site, not at
     // submit time.
     //
-    // Host-function kind string for the error envelope — derived here once and
+    // Host-function kind string for the error envelope, derived here once and
     // reused in any SubmitCheckMissing that fires.
     let hf_kind = host_function_kind_str(&args.host_function);
     for &required in args.required_checks {
@@ -1046,23 +1049,21 @@ pub async fn submit_signed_invoke(
         args.network_passphrase,
     )?;
 
-    // ── Derive source-account pubkey from the signer (four-axis migration #3) ──
-    // Computed inline; signers.rs callers no longer pre-compute.
+    // ── Derive source-account pubkey from the signer ─────────────────────────
     let source_pubkey = args
         .signer
         .public_key()
         .await
         .map_err(|e| auth_payload_err(format!("signer public_key fetch failed: {e}")))?;
-    // `stellar_strkey` 0.0.16 returns `heapless::String<56>` from `to_string()`.
-    // Convert explicitly via `.as_str().to_owned()` to obtain `std::string::String`
-    // (mirrors the scaddress_to_strkey pattern in rules.rs:4359-4360).
+    // `stellar_strkey` returns `heapless::String<56>` from `to_string()`.
+    // Convert explicitly via `.as_str().to_owned()` to obtain `std::string::String`.
     let source_pubkey_strkey: String = stellar_strkey::ed25519::PublicKey(source_pubkey.0)
         .to_string()
         .as_str()
         .to_owned();
 
     // ── Parse target_contract / auth_address strkeys to ScAddress ────────────
-    // Auth-address defaults to target_contract when None (four-axis migration #4).
+    // Auth-address defaults to target_contract when None.
     let target_contract_scaddr = parse_c_strkey_to_smart_account(args.target_contract)?;
     let auth_scaddr: ScAddress = if let Some(addr) = args.auth_address {
         parse_c_strkey_to_smart_account(addr)?
@@ -1107,10 +1108,10 @@ pub async fn submit_signed_invoke(
     // Rule-expiry and multicall hash reads carry their own budgets.
     // The secondary simulation consumes the remaining pre-submit budget.
     // An in-flight send and confirmation polling use their separate timeout.
-    let pre_submit_budget = PreSubmitBudget {
-        deadline: tokio::time::Instant::now() + args.timeout,
-        total: args.timeout,
-    };
+    let pre_submit_budget = PreSubmitBudget::new(args.timeout);
+    // Network ID (sha256 of passphrase) for the checked rules and the
+    // auth-digest preimage.
+    let network_id = crate::managers::auth_entry::network_id_of(args.network_passphrase);
 
     // ── Step 1: rule locks and rule checks, before anything is simulated ──
     // `validate_submit_invoke_args` refused a submission naming a non-zero
@@ -1134,7 +1135,7 @@ pub async fn submit_signed_invoke(
             Vec::new(),
             CheckedSigningRules {
                 smart_account: auth_scaddr.clone(),
-                network_id: Sha256::digest(args.network_passphrase.as_bytes()).into(),
+                network_id,
                 rule_ids: vec![0],
             },
         ),
@@ -1167,30 +1168,25 @@ pub async fn submit_signed_invoke(
     let tx_for_simulate = tx_builder.build_for_simulation();
 
     // ── Step 2: Simulate ──────────────────────────────────────────────────────
-    let server = Client::new(args.primary_rpc_url)
-        .map_err(|e| auth_payload_err(format!("RPC Client construction failed: {e}")))?;
+    let server = Client::new(args.primary_rpc_url).map_err(|e| {
+        auth_payload_err(format!(
+            "RPC Client construction failed: {}",
+            quote_server_text(&e.to_string())
+        ))
+    })?;
 
     let sim_envelope = tx_for_simulate
         .to_envelope()
         .map_err(|e| auth_payload_err(format!("to_envelope failed: {e:?}")))?;
-    let mut sim_response = bound_pre_submit_stage(
+    let mut sim_response = simulate_within_budget(
+        &server,
+        &sim_envelope,
         pre_submit_budget,
         "simulate_initial",
-        "auth_payload",
-        stellar_agent_network::retry::retry_preflight_busy(
-            Some(pre_submit_budget.deadline),
-            || server.simulate_transaction_envelope(&sim_envelope, None),
-        ),
+        None,
+        "simulate_transaction_envelope failed",
     )
-    .await?
-    .map_err(|e| match e {
-        stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-            auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
-        }
-        stellar_agent_network::retry::BusyRetryError::Expired => {
-            pre_submit_budget.elapsed("simulate_initial", "auth_payload")
-        }
-    })?;
+    .await?;
 
     // ── Step 3 continued: ledger witness + Option<*Check> dispatch ────────────
     //
@@ -1208,24 +1204,15 @@ pub async fn submit_signed_invoke(
     // All response validation below consumes the accepted response in full.
     validate_latest_ledger(sim_response.latest_ledger)?;
     if simulation_witness.is_behind(sim_response.latest_ledger) {
-        sim_response = bound_pre_submit_stage(
+        sim_response = simulate_within_budget(
+            &server,
+            &sim_envelope,
             pre_submit_budget,
             "simulate_recovery",
-            "auth_payload",
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || server.simulate_transaction_envelope(&sim_envelope, None),
-            ),
+            None,
+            "simulate_transaction_envelope failed",
         )
-        .await?
-        .map_err(|e| match e {
-            stellar_agent_network::retry::BusyRetryError::Rpc(e) => {
-                auth_payload_err(format!("simulate_transaction_envelope failed: {e}"))
-            }
-            stellar_agent_network::retry::BusyRetryError::Expired => {
-                pre_submit_budget.elapsed("simulate_recovery", "auth_payload")
-            }
-        })?;
+        .await?;
         validate_latest_ledger(sim_response.latest_ledger)?;
     }
     simulation_witness.check_simulation_height(sim_response.latest_ledger)?;
@@ -1241,10 +1228,10 @@ pub async fn submit_signed_invoke(
     // ── Step 4: Cross-RPC trust-anchor check ─────────────────────────────────
     // When multicall_check.is_some(), dispatch to the cross-RPC WASM-hash +
     // simulate comparators (4-way equality):
-    //   (a) cross_rpc_compare_wasm_hashes — verifies registry SHA, primary RPC
+    //   (a) cross_rpc_compare_wasm_hashes verifies that registry SHA, primary RPC
     //       on-chain hash, secondary RPC on-chain hash, and MULTICALL_WASM_SHA256
     //       binary const are byte-exactly equal.
-    //   (b) cross_rpc_compare_simulate_responses — verifies both RPCs produce
+    //   (b) cross_rpc_compare_simulate_responses verifies that both RPCs produce
     //       identical simulation results for the multicall invocation by
     //       re-simulating on the secondary RPC and comparing responses.
     //
@@ -1261,8 +1248,12 @@ pub async fn submit_signed_invoke(
                 phase: "build",
                 redacted_reason: format!(
                     "MulticallCheck network_passphrase mismatch: check={}, submission={}",
-                    &mc.network_passphrase[..8.min(mc.network_passphrase.len())],
-                    &args.network_passphrase[..8.min(args.network_passphrase.len())],
+                    &mc.network_passphrase[..mc
+                        .network_passphrase
+                        .floor_char_boundary(PASSPHRASE_PREFIX_BYTES)],
+                    &args.network_passphrase[..args
+                        .network_passphrase
+                        .floor_char_boundary(PASSPHRASE_PREFIX_BYTES)],
                 ),
                 post_submit_kind: None,
             });
@@ -1292,24 +1283,28 @@ pub async fn submit_signed_invoke(
         // compare normalized response against primary result (including
         // sub_invocations byte-exact; see cross_rpc_compare_simulate_responses).
         let secondary_server = stellar_rpc_client::Client::new(secondary_rpc_url).map_err(|e| {
-            auth_payload_err(format!("secondary RPC Client construction failed: {e}"))
+            auth_payload_err(format!(
+                "secondary RPC Client construction failed: {}",
+                quote_server_text(&e.to_string())
+            ))
         })?;
         let secondary_sim = tokio::time::timeout_at(
             pre_submit_budget.deadline,
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || secondary_server.simulate_transaction_envelope(&sim_envelope, None),
-            ),
+            retry_preflight_busy(Some(pre_submit_budget.deadline), || {
+                secondary_server.simulate_transaction_envelope(&sim_envelope, None)
+            }),
         )
         .await
-        .map_err(|_| {
-            crate::multicall::rpc_client_divergence(
-                "secondary RPC simulate failed",
-                &"deadline elapsed",
-            )
-        })?
-        .map_err(|e| {
-            crate::multicall::rpc_client_divergence("secondary RPC simulate failed", &e)
+        .unwrap_or(Err(BusyRetryError::Expired))
+        .map_err(|e| match e {
+            BusyRetryError::Rpc(e) => {
+                crate::multicall::rpc_client_divergence("secondary RPC simulate failed", &e)
+            }
+            BusyRetryError::Expired => SaError::MulticallFailed {
+                phase: "rpc_divergence",
+                redacted_reason: format!("secondary RPC simulate failed: {e}"),
+                post_submit_kind: None,
+            },
         })?;
         crate::multicall::cross_rpc_compare_simulate_responses(&sim_response, &secondary_sim)?;
     }
@@ -1329,17 +1324,19 @@ pub async fn submit_signed_invoke(
             ),
         });
     }
-    if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-        return Err(SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "simulate_transaction returned no min_resource_fee / \
-                              transaction_data"
-                .to_owned(),
-        });
-    }
+    let sim_resources =
+        check_simulated_resources(&sim_response, args.fee.base_stroops, FeeCeiling::Call).map_err(
+            |error| {
+                simulated_resources_refusal(
+                    &error,
+                    &format!("{} simulation", args.op_label),
+                    "simulate_transaction returned no min_resource_fee / transaction_data"
+                        .to_owned(),
+                )
+            },
+        )?;
 
-    let sim_first_result = sim_response
-        .results()
+    let sim_first_result = decode_simulation_results(&sim_response)
         .map_err(|e| SaError::DeploymentFailed {
             phase: "simulate",
             redacted_reason: format!("simulate results decode failed: {e}"),
@@ -1491,9 +1488,6 @@ pub async fn submit_signed_invoke(
     };
     let signature_expiration_ledger = ledger_bound.signature_expiration_ledger()?;
 
-    // Network ID (sha256 of passphrase) for the auth-digest preimage.
-    let network_id: [u8; 32] = Sha256::digest(args.network_passphrase.as_bytes()).into();
-
     // A singleton `auth_rule_ids` list is replicated to every invocation context.
     // The caller must choose a rule valid for every context receiving that ID.
     // An explicit list passes through unchanged and must contain one ID per context.
@@ -1522,7 +1516,7 @@ pub async fn submit_signed_invoke(
         },
         fee_envelope: FeeEnvelopeContext {
             tx_fee: args.fee.base_stroops,
-            resource_fee: parse_min_resource_fee(&sim_response)?,
+            resource_fee: sim_resources.resource_fee,
         },
     };
     let envelope = EnvelopeContext {
@@ -1541,7 +1535,7 @@ pub async fn submit_signed_invoke(
 
     ledger_bound.ensure_fresh(pre_submit_budget)?;
     // Every partial and delegated nonce is fixed before admission.
-    let (quorum_plan, single_plan, subjects) = if let Some(authz) = args.authorization {
+    let (signing_plan, subjects) = if let Some(authz) = args.authorization {
         if invoke.contract_address != auth_scaddr || !signed_root.sub_invocations.is_empty() {
             return Err(SaError::AuthEntryConstructionFailed {
                 stage: "quorum_external_contract_guard",
@@ -1568,10 +1562,11 @@ pub async fn submit_signed_invoke(
         .await
         .map_err(|failure| quorum_failure_error(failure, args.op_label))?;
         let subjects = quorum.intent_subjects();
-        (Some(quorum), None, subjects)
+        (SigningPlan::Quorum(quorum), subjects)
     } else {
-        let mut partial: PartialSorobanAuthorizationEntry =
+        let partial: PartialSorobanAuthorizationEntry =
             build_authorization_entry_with_sub_invocations(
+                auth_scaddr.clone(),
                 invoke.contract_address.clone(),
                 function_name.clone(),
                 invoke.args.to_vec(),
@@ -1581,7 +1576,6 @@ pub async fn submit_signed_invoke(
                 signed_root.sub_invocations.clone(),
             )
             .await?;
-        partial.smart_account = auth_scaddr.clone();
         let descriptor = if let Some((resolved, verifier)) = &rule_signer {
             let key = resolved
                 .public_key()
@@ -1611,25 +1605,32 @@ pub async fn submit_signed_invoke(
             )
             .map_err(|field| SaError::IntentBindingMismatch { field })?,
         ];
-        let nonce = if rule_signer.is_none() {
-            use rand_core::RngCore as _;
-            let nonce = i64::from_ne_bytes(rand_core::OsRng.next_u64().to_ne_bytes());
+        let plan = if let Some((signer, verifier)) = &rule_signer {
+            SigningPlan::SingleExternal {
+                checked: checked_rules,
+                partial,
+                signer,
+                verifier,
+            }
+        } else {
             let root = crate::managers::auth_entry::delegated_g_key_invocation(
                 &auth_scaddr,
                 &partial.auth_digest,
             )?;
-            let address = ScAddress::Account(stellar_xdr::AccountId(
-                stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(source_pubkey.0)),
-            ));
-            subjects.push(
-                IntentSubject::account_key(&address, nonce, signature_expiration_ledger, &root)
-                    .map_err(|field| SaError::IntentBindingMismatch { field })?,
-            );
-            Some(nonce)
-        } else {
-            None
+            let (nonce, subject) = crate::managers::auth_entry::plan_delegated_g_key_subject(
+                &source_pubkey.0,
+                &root,
+                signature_expiration_ledger,
+            )
+            .map_err(|field| SaError::IntentBindingMismatch { field })?;
+            subjects.push(subject);
+            SigningPlan::SingleDelegated {
+                checked: checked_rules,
+                partial,
+                nonce,
+            }
         };
-        (None, Some((checked_rules, partial, nonce)), subjects)
+        (plan, subjects)
     };
     let host_bytes = args
         .host_function
@@ -1658,36 +1659,43 @@ pub async fn submit_signed_invoke(
         .await
         .map_err(|error| map_admission_error(&error, args.op_label))?;
     let gate = SigningGate::new(proof);
+    let mut sent = false;
     let signing_result = async {
         ledger_bound.ensure_fresh(pre_submit_budget)?;
-        let auth_entries = if let Some(quorum) = &quorum_plan {
-            sign_quorum_plan_within_budget(
-                quorum,
+        let auth_entries = match signing_plan {
+            SigningPlan::Quorum(quorum) => sign_quorum_plan_within_budget(
+                &quorum,
                 &quorum_signer_refs,
                 &gate,
                 Some(pre_submit_budget),
             )
             .await
-            .map_err(|failure| quorum_failure_error(failure, args.op_label))?
-        } else if let Some((checked, partial, nonce)) = single_plan {
-            if let Some((resolved, verifier)) = &rule_signer {
-                let mixed_signers = [crate::managers::auth_entry::MixedSigner {
-                    signer: resolved,
-                    kind: crate::managers::auth_entry::MixedSignerKind::ExternalEd25519 {
-                        verifier: (*verifier).clone(),
-                    },
+            .map_err(|failure| quorum_failure_error(failure, args.op_label))?,
+            SigningPlan::SingleExternal {
+                checked,
+                partial,
+                signer,
+                verifier,
+            } => {
+                let mixed_signers = [crate::managers::auth_entry::ExternalEd25519Signer {
+                    signer,
+                    verifier: verifier.clone(),
                 }];
-                collect_mixed_signer_entries_within_budget(
+                collect_external_ed25519_entries_within_budget(
                     &gate,
                     checked,
                     partial,
                     &mixed_signers,
-                    signature_expiration_ledger,
                     args.network_passphrase,
                     Some(pre_submit_budget),
                 )
                 .await?
-            } else {
+            }
+            SigningPlan::SingleDelegated {
+                checked,
+                partial,
+                nonce,
+            } => {
                 let signed = complete_authorization_entry_within_budget(
                     &gate,
                     checked,
@@ -1698,7 +1706,7 @@ pub async fn submit_signed_invoke(
                 .await?;
                 let delegated = build_and_sign_delegated_g_key_entry(
                     &gate,
-                    nonce.ok_or(SaError::IntentBindingMismatch { field: "plan" })?,
+                    nonce,
                     &auth_scaddr,
                     &partial.auth_digest,
                     signature_expiration_ledger,
@@ -1709,26 +1717,13 @@ pub async fn submit_signed_invoke(
                 .await?;
                 vec![signed, delegated]
             }
-        } else {
-            return Err(SaError::IntentBindingMismatch { field: "plan" });
         };
         // ── Simulation-audit fingerprint capture ─────────────────────────────────
-        // Capture the expected fingerprint after the auth entries are built.
-        // The later check compares the assembled invocation with the simulation.
-        //
-        // Inside submit_signed_invoke there is no sign→submit substitution boundary:
-        // auth_entries is built here, threaded into build_signed_invoke_envelope,
-        // and the resulting envelope is never sourced from outside.  The guard
-        // enforces the byte-identity invariant at runtime: if a future refactor
-        // mutates auth_entries between this capture point and the
-        // build_signed_invoke_envelope call, the tripwire fires loudly rather than
-        // silently producing a bad submission.
-        //
-        // The WalletConnect-host / MCP external-submit boundary is the real
-        // TOCTOU-protected surface where a pre-signed blob arrives from outside
-        // the wallet's own build path.  Not yet supported: wiring
-        // verify_auth_entries_unchanged at that entry point.
-        let c7_expected_fp =
+        // The fingerprint of the signed auth entries, captured before they are
+        // threaded into `build_signed_invoke_envelope`. After signing, the
+        // byte-identity check below compares it with the auth entries of the
+        // signed envelope.
+        let expected_auth_fp =
             stellar_agent_network::simulation_audit::AuthEntryFingerprint::from_entries(
                 &auth_entries,
             )
@@ -1750,15 +1745,17 @@ pub async fn submit_signed_invoke(
         // `resimulate_with_signed_auth` share that budget with the stages already
         // run above (initial fetch, initial simulate, and the off-chain signing
         // step just completed).
-        let resim_response = resimulate_with_signed_auth(
+        let resources = resimulate_with_signed_auth(
             &server,
             &primary_rpc_client,
             &target_contract_scaddr,
             function_name.clone(),
             invoke_args_vecm.clone(),
             auth_entries.clone(),
+            &mut sent,
             &source_pubkey_strkey,
             args.network_passphrase,
+            args.fee.base_stroops,
             pre_submit_budget,
         )
         .await?;
@@ -1770,7 +1767,7 @@ pub async fn submit_signed_invoke(
             function_name,
             invoke_args_vecm,
             auth_entries,
-            &resim_response,
+            resources,
         )?;
 
         // The envelope is signed only while the deadline the witness rests on is
@@ -1809,34 +1806,30 @@ pub async fn submit_signed_invoke(
             redacted_reason: format!("{} envelope signing failed: {e}", args.op_label),
         })?;
 
-        Ok::<_, SaError>((final_signed_xdr, c7_expected_fp))
+        Ok::<_, SaError>((final_signed_xdr, expected_auth_fp))
     }
     .await;
-    let (final_signed_xdr, c7_expected_fp) = match signing_result {
+    let (final_signed_xdr, expected_auth_fp) = match signing_result {
         Ok(value) => value,
         Err(error) => {
             cancel_unexposed_admission(&args.admission, &gate).await;
-            return Err(error);
+            return Err(if sent {
+                error.after_signed_request(Some(signature_expiration_ledger))
+            } else {
+                error
+            });
         }
     };
 
-    // ── Byte-identity invariant tripwire ─────────────────────────────────────
-    // Verify that the just-built final_signed_xdr carries exactly the auth
-    // entries we captured above.  See the capture-point comment for the honest
-    // scope of this check: it is an internal invariant assertion, NOT a
-    // live-intermediary TOCTOU gate.
-    //
-    // A mismatch here indicates a refactor re-ordered, re-serialised, or mutated
-    // auth entries between capture and build.  On mismatch the tripwire returns
-    // SaError::AuthMismatch; the caller's sa_error_to_invocation_result arm
-    // surfaces this as SaInvocationResult::PreSubmissionRefused.  The dedicated
-    // EventKind::SubmissionAuthMismatch event is emitted at the external-submit
-    // boundary when that entry point lands; this path is audit-silent
-    // by design (see module-level doc of this file). The
-    // EventKind::SubmissionAuthMismatch event emission at the external-submit
-    // boundary is not yet implemented.
+    // ── Byte-identity invariant check ────────────────────────────────────────
+    // Compares the auth entries of the signed envelope with the fingerprint
+    // captured before the envelope was built. A mismatch returns
+    // SaError::AuthMismatch, which the caller's sa_error_to_invocation_result
+    // arm surfaces as SaInvocationResult::PreSubmissionRefused; this path emits
+    // no audit row (see the module-level doc of this file). Any other
+    // verification error returns SaError::DeploymentFailed at phase `submit`.
     stellar_agent_network::simulation_audit::verify_auth_entries_unchanged(
-        &c7_expected_fp,
+        &expected_auth_fp,
         &final_signed_xdr,
     )
     .map_err(|wallet_err| {
@@ -1858,12 +1851,8 @@ pub async fn submit_signed_invoke(
                 };
             }
         };
-        // Redaction computed lazily — only on the cold mismatch path.
-        let smart_account_redacted = stellar_agent_core::observability::redact_strkey_first5_last5(
-            &scaddress_to_strkey(&target_contract_scaddr).unwrap_or_else(|_| "unknown".to_owned()),
-        );
         tracing::warn!(
-            smart_account = %smart_account_redacted,
+            smart_account = %redact_strkey_first5_last5(args.target_contract),
             reason = %reason.label(),
             op_label = %args.op_label,
             "simulation-audit tripwire fired: auth-entry fingerprint mismatch \
@@ -1871,15 +1860,18 @@ pub async fn submit_signed_invoke(
              between capture and submission)"
         );
         SaError::AuthMismatch { reason }
+    })
+    .map_err(|error| {
+        SaError::AfterSignedRequest(
+            Box::new(error),
+            signed_envelope_request(signature_expiration_ledger, &final_signed_xdr),
+        )
     })?;
 
     if args.emit_observability_logs {
         let op = args.op_label;
         info!(
-            smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(
-                &scaddress_to_strkey(&target_contract_scaddr)
-                    .unwrap_or_else(|_| "unknown".to_owned())
-            ),
+            smart_account = %redact_strkey_first5_last5(args.target_contract),
             op_label = %op,
             "{op}: submitting transaction",
         );
@@ -1913,6 +1905,8 @@ pub async fn submit_signed_invoke(
             args.timeout,
             args.op_label,
             &final_signed_xdr,
+            signature_expiration_ledger,
+            true,
         )
     })?;
     tracing::debug!(
@@ -1936,23 +1930,77 @@ pub async fn submit_signed_invoke(
     // Record the confirmed sequence for this source account so a later build
     // in this same process (e.g. the next DeFi submit for the same signer)
     // can wait out avoidable read-after-write propagation lag.
-    // `source_view.sequence_number` is the PRE-submit value fetched at Step 1
-    // (via the catch-up-aware fetch above); the submitted envelope's sequence
-    // is that value plus one, mirroring the MCP classic-verb tool layer's own
-    // `record_confirmed(&args.source, source_sequence + 1)` call.
+    // `sequence` is the submitted envelope's sequence: the pre-submit value
+    // fetched at Step 1 (via the catch-up-aware fetch above) plus one.
     if let Some(hook) = args.sequence_floor {
-        hook.record_confirmed(&source_pubkey_strkey, source_view.sequence_number + 1)
-            .await;
+        hook.record_confirmed(&source_pubkey_strkey, sequence).await;
     }
 
     // ── Step 7: Return ────────────────────────────────────────────────────────
     // Audit emission is caller-side. The caller's Err(err) match arm emits the
     // appropriate audit row via sa_error_to_invocation_result + SaRawInvocation.
     Ok(SubmitInvokeResult {
+        request: signed_envelope_request(signature_expiration_ledger, &final_signed_xdr),
         return_val,
         tx_hash: submission.tx_hash,
         ledger: submission.ledger,
     })
+}
+
+/// Simulates `envelope` on `server` as the pre-submit stage `stage` of
+/// `budget`.
+///
+/// A busy endpoint is retried until the deadline. An elapsed deadline refuses
+/// as [`PreSubmitBudget::elapsed`] at stage `auth_payload`; an RPC failure
+/// refuses with [`SaError::AuthEntryConstructionFailed`] at stage
+/// `auth_payload`, with the reason `<rpc_failure>: <quoted RPC error>`.
+pub(crate) async fn simulate_within_budget(
+    server: &Client,
+    envelope: &stellar_xdr::TransactionEnvelope,
+    budget: PreSubmitBudget,
+    stage: &'static str,
+    mut sent: Option<&mut bool>,
+    rpc_failure: &str,
+) -> Result<stellar_rpc_client::SimulateTransactionResponse, SaError> {
+    bound_pre_submit_stage(
+        budget,
+        stage,
+        "auth_payload",
+        retry_preflight_busy(Some(budget.deadline), || {
+            if let Some(sent) = sent.as_deref_mut() {
+                *sent = true;
+            }
+            server.simulate_transaction_envelope(envelope, None)
+        }),
+    )
+    .await?
+    .map_err(|e| match e {
+        BusyRetryError::Rpc(_) => SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: format!("{rpc_failure}: {e}"),
+        },
+        BusyRetryError::Expired => budget.elapsed(stage, "auth_payload"),
+    })
+}
+
+/// The signatures a submission collects, fixed before admission.
+enum SigningPlan<'s, 'k> {
+    /// The planned quorum signs.
+    Quorum(crate::managers::authorization::QuorumPlan),
+    /// The external Ed25519 rule signer signs the partial entry.
+    SingleExternal {
+        checked: CheckedSigningRules,
+        partial: PartialSorobanAuthorizationEntry,
+        signer: &'s ResolvedKeySigner<'k>,
+        verifier: &'s ScAddress,
+    },
+    /// The source key signs the partial entry and the delegated G-key entry
+    /// with the frozen `nonce`.
+    SingleDelegated {
+        checked: CheckedSigningRules,
+        partial: PartialSorobanAuthorizationEntry,
+        nonce: i64,
+    },
 }
 
 /// Runs the checks of a submission that read a ledger height, against the
@@ -2028,8 +2076,19 @@ pub(crate) fn map_sent_by_error(
     timeout: std::time::Duration,
     op_label: &'static str,
     signed_xdr: &str,
+    ledger: u32,
+    simulated: bool,
 ) -> SaError {
-    match error {
+    let sent = simulated
+        || matches!(
+            &error,
+            SentByError::Failed(stellar_agent_core::WalletError::AfterSignedRequest(..))
+                | SentByError::Elapsed {
+                    sent_tx_hash: Some(_),
+                    ..
+                }
+        );
+    let mapped = match error {
         SentByError::Elapsed {
             stage,
             sent_tx_hash: None,
@@ -2046,25 +2105,27 @@ pub(crate) fn map_sent_by_error(
             ),
             op_label,
             signed_xdr,
+            true,
         ),
-        SentByError::Failed(error) => map_submit_error(&error, op_label, signed_xdr),
+        SentByError::Failed(error) => map_submit_error(error.inner(), op_label, signed_xdr, sent),
+    };
+    if sent {
+        SaError::AfterSignedRequest(
+            Box::new(mapped),
+            signed_envelope_request(ledger, signed_xdr),
+        )
+    } else {
+        mapped
     }
 }
 
-/// Maps a submit-layer failure into the smart-account error surface.
-///
-/// A submission whose outcome is unknown, and one refused because it could not
-/// be recorded, keep their own wire code and their identifiers: the caller's
-/// next step is to reconcile a transaction hash, and a generic deployment
-/// failure would send it to rebuild and re-submit instead. A policy denial
-/// keeps the criterion's own code for the same reason. A mainnet refusal keeps
-/// the canonical `network.mainnet_write_forbidden` code. Every other failure is
-/// a deployment failure at the submit phase.
+/// Maps a signing-admission failure into the smart-account error surface, as
+/// [`map_submit_error`] maps a failure with no signed transaction.
 pub(crate) fn map_admission_error(
     error: &stellar_agent_core::WalletError,
     op_label: &'static str,
 ) -> SaError {
-    map_submit_error(error, op_label, "")
+    map_submit_error(error, op_label, "", false)
 }
 
 pub(crate) async fn cancel_unexposed_admission(
@@ -2088,10 +2149,20 @@ fn quorum_failure_error(failure: QuorumFailure, op_label: &str) -> SaError {
     }
 }
 
+/// Maps a submit-layer failure into the smart-account error surface.
+///
+/// A submission whose outcome is unknown, and one refused because it could not
+/// be recorded, keep their own wire code and their identifiers: the caller's
+/// next step is to reconcile a transaction hash, and a generic deployment
+/// failure would send it to rebuild and re-submit instead. A policy denial
+/// keeps the criterion's own code for the same reason. A mainnet refusal keeps
+/// the canonical `network.mainnet_write_forbidden` code. Every other failure is
+/// a deployment failure at the submit phase.
 pub(crate) fn map_submit_error(
     error: &stellar_agent_core::error::WalletError,
     op_label: &'static str,
     signed_xdr: &str,
+    sent: bool,
 ) -> SaError {
     use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 
@@ -2117,17 +2188,12 @@ pub(crate) fn map_submit_error(
         }
         _ => {}
     }
-    // A refusal the wallet's own policy decided keeps the criterion's code:
-    // nothing was sent, and an agent told the deployment failed would rebuild
-    // and re-submit against a cap that has already refused it.
     if let WalletError::PolicyDenied { reason } = error {
         return SaError::PolicyDenied {
             reason: reason.clone(),
         };
     }
 
-    // A submit-layer mainnet refusal, such as an endpoint that reports the
-    // mainnet passphrase, sent nothing and carries the one cross-surface code.
     if matches!(
         error,
         WalletError::Network(NetworkError::MainnetWriteForbidden)
@@ -2159,17 +2225,22 @@ pub(crate) fn map_submit_error(
         _ => None,
     };
 
+    let message = if sent {
+        error.signed_request_message()
+    } else {
+        error.message()
+    };
     match unresolved {
         Some((kind, tx_hash, timeout_seconds)) => SaError::SubmissionUnresolved {
             kind,
-            message: error.message(),
+            message,
             tx_hash,
             timeout_seconds,
             envelope_hash: Some(stellar_agent_network::envelope_hash_hex(signed_xdr)),
         },
         None => SaError::DeploymentFailed {
             phase: "submit",
-            redacted_reason: format!("{op_label} submission failed: {error}"),
+            redacted_reason: format!("{op_label} submission failed: {message}"),
         },
     }
 }
@@ -2320,7 +2391,7 @@ fn transfer_call(function: &SorobanAuthorizedFunction) -> Option<TransferCall<'_
         token: &call.contract_address,
         from,
         to,
-        amount: (i128::from(amount.hi) << 64) | i128::from(amount.lo),
+        amount: crate::managers::spending_limit_data::i128_from_parts(amount),
     })
 }
 
@@ -2427,6 +2498,9 @@ pub(crate) fn check_invoke_address_forms(host_function: &HostFunction) -> Result
 /// - `pin_check.migrating_rule: Some(rule)`, which skips the rule's
 ///   verifier check, is accepted only when `auth_rule_ids` is exactly that
 ///   rule (stage `"migrating_rule_mismatch"`).
+/// - `ed25519_rule_signer` and `authorization` (the quorum path) select
+///   different auth-entry construction strategies and are mutually exclusive
+///   (stage `"ed25519_rule_signer_quorum_guard"`).
 ///
 /// # Errors
 ///
@@ -2489,6 +2563,16 @@ fn validate_submit_invoke_args(args: &SubmitInvokeArgs<'_>) -> Result<(), SaErro
             migrating_rule: None,
             ..
         }) => {}
+    }
+    if args.authorization.is_some() && args.ed25519_rule_signer.is_some() {
+        return Err(SaError::AuthEntryConstructionFailed {
+            stage: "ed25519_rule_signer_quorum_guard",
+            redacted_reason: format!(
+                "{}: ed25519_rule_signer and authorization (quorum) are mutually exclusive; \
+                 a caller must supply at most one signing-path selector",
+                args.op_label
+            ),
+        });
     }
     Ok(())
 }
@@ -2617,7 +2701,8 @@ async fn run_rule_checks(
 ///
 /// - [`SaError::VerifierHashDrift`] / [`SaError::PolicyHashDrift`] /
 ///   [`SaError::PinnedPolicyAbsent`] / [`SaError::PinnedVerifierAbsent`] /
-///   [`SaError::WasmPinIncomplete`] unchanged from the check.
+///   [`SaError::PolicyPinMissing`] / [`SaError::WasmPinIncomplete`] unchanged
+///   from the check.
 /// - [`SaError::VerifierWasmRevoked`] / [`SaError::VerifierWasmRetired`]
 ///   unchanged from the status gate, with no drift row.
 /// - [`SaError::PinCheckUnavailable`] for every other failure, including the
@@ -2630,7 +2715,9 @@ async fn run_pin_check(
     smart_account: &ScAddress,
     budget: PreSubmitBudget,
 ) -> Result<CheckedSigningRules, SaError> {
-    let smart_account_redacted = redact_strkey_first5_last5(&scaddress_to_strkey(smart_account)?);
+    let account = pin_check
+        .signers_manager
+        .rule_account(&scaddress_to_strkey(smart_account)?);
     let mut cache = HashMap::new();
     for &rule_id in rule_ids {
         if rule_id == 0 {
@@ -2644,7 +2731,7 @@ async fn run_pin_check(
                 pin_check,
                 smart_account,
                 rule_id,
-                &smart_account_redacted,
+                &account,
                 &mut cache,
                 budget,
             ),
@@ -2657,6 +2744,7 @@ async fn run_pin_check(
                 | SaError::PolicyHashDrift { .. }
                 | SaError::PinnedPolicyAbsent { .. }
                 | SaError::PinnedVerifierAbsent { .. }
+                | SaError::PolicyPinMissing { .. }
                 | SaError::WasmPinIncomplete { .. }
                 | SaError::VerifierWasmRevoked { .. }
                 | SaError::VerifierWasmRetired { .. }),
@@ -2667,14 +2755,14 @@ async fn run_pin_check(
         };
         tracing::warn!(
             rule_id,
-            smart_account = %smart_account_redacted,
+            smart_account = %account.smart_account_redacted(),
             error_code = inner.wire_code(),
             "pinned-hash drift check could not run; refusing before signing"
         );
         return Err(SaError::PinCheckUnavailable {
             rule_id,
             smart_account_redacted: RedactedStrkey::from_already_redacted(
-                smart_account_redacted.as_str(),
+                account.smart_account_redacted(),
             ),
             reason: pin_check_reason(&inner),
             request_id: pin_check.request_id.to_owned(),
@@ -2701,13 +2789,19 @@ async fn check_rule_pins(
     pin_check: &PinCheck<'_>,
     smart_account: &ScAddress,
     rule_id: u32,
-    smart_account_redacted: &str,
+    account: &RuleAccount,
     cache: &mut HashMap<Vec<u8>, crate::managers::signers::ObservedExecutable>,
     budget: PreSubmitBudget,
 ) -> Result<(), SaError> {
     let manager = pin_check.signers_manager;
     let (verifier_addrs, policy_addrs) = manager
-        .fetch_verifier_and_policy_addresses(smart_account.clone(), rule_id, None)
+        .fetch_verifier_and_policy_addresses(
+            smart_account,
+            rule_id,
+            None,
+            account.smart_account_redacted(),
+            pin_check.request_id,
+        )
         .await?;
     if pin_check.migrating_rule.map(|rule| rule.rule_id()) == Some(rule_id) {
         tracing::debug!(
@@ -2720,7 +2814,7 @@ async fn check_rule_pins(
                 manager,
                 verifier_addr,
                 rule_id,
-                smart_account_redacted,
+                account,
                 pin_check.request_id,
                 cache,
                 crate::managers::verifiers::VerifierStatusGate::Refuse,
@@ -2734,7 +2828,7 @@ async fn check_rule_pins(
             manager,
             policy_addr.clone(),
             rule_id,
-            smart_account_redacted,
+            account,
             pin_check.request_id,
             cache,
         )
@@ -2744,7 +2838,7 @@ async fn check_rule_pins(
     verify_policy_pins_present(
         manager,
         rule_id,
-        smart_account_redacted,
+        account,
         pin_check.request_id,
         &policy_addrs,
     )?;
@@ -2870,6 +2964,7 @@ mod tests {
     }
 
     use stellar_agent_core::error::WalletError;
+    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
     use stellar_agent_network::WebAuthnAssertion;
     use stellar_xdr::{
         AccountId, BytesM, ContractExecutable, ContractId, ContractIdPreimage,
@@ -2897,7 +2992,7 @@ mod tests {
                 },
             ),
         };
-        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=");
+        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false);
         assert_eq!(mapped.wire_code(), "policy.deny.per_period_cap_exceeded");
         assert!(
             matches!(mapped, SaError::PolicyDenied { .. }),
@@ -2914,7 +3009,7 @@ mod tests {
                 detail: "txINSUFFICIENT_FEE".to_owned(),
             });
         assert_eq!(
-            map_submit_error(&err, "multicall", "AAAAAgAAAAA=").wire_code(),
+            map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false).wire_code(),
             "sa.deployment_failed"
         );
     }
@@ -2925,7 +3020,7 @@ mod tests {
     fn a_submit_layer_mainnet_refusal_keeps_the_canonical_code() {
         let err =
             WalletError::Network(stellar_agent_core::error::NetworkError::MainnetWriteForbidden);
-        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=");
+        let mapped = map_submit_error(&err, "multicall", "AAAAAgAAAAA=", false);
         assert!(
             matches!(mapped, SaError::MainnetWriteForbidden),
             "expected the mainnet refusal, got {mapped:?}"
@@ -2939,10 +3034,10 @@ mod tests {
     /// anything was sent maps as the pre-submit refusal of its stage.
     #[tokio::test]
     async fn a_resend_refused_at_the_deadline_is_an_unresolved_submission() {
-        let budget = PreSubmitBudget {
-            deadline: tokio::time::Instant::now(),
-            total: std::time::Duration::from_secs(5),
-        };
+        let budget = PreSubmitBudget::from_deadline(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(5),
+        );
         let tx_hash = "ab".repeat(32);
 
         let mapped = map_sent_by_error(
@@ -2954,9 +3049,12 @@ mod tests {
             std::time::Duration::from_secs(30),
             "multicall",
             "AAAAAgAAAAA=",
+            500,
+            false,
         );
         assert_eq!(mapped.wire_code(), "submission.tx_timeout");
-        match &mapped {
+        assert!(mapped.to_string().contains("(ledger 500)"));
+        match mapped.inner() {
             SaError::SubmissionUnresolved {
                 tx_hash: Some(reported),
                 timeout_seconds: Some(30),
@@ -2975,6 +3073,8 @@ mod tests {
             std::time::Duration::from_secs(30),
             "multicall",
             "AAAAAgAAAAA=",
+            500,
+            false,
         );
         match &refused {
             SaError::AuthEntryConstructionFailed {
@@ -3352,7 +3452,7 @@ mod tests {
     /// point and envelope build, this test will fail loudly — surfacing the
     /// break here rather than as a mysterious production false-abort.
     #[test]
-    fn c7_auth_entry_byte_identity_round_trip() {
+    fn auth_entry_byte_identity_round_trip() {
         // Uses the workspace `stellar_xdr` types, a direct dependency of
         // stellar-agent-smart-account, so every value below shares one XDR
         // type family.
@@ -3395,7 +3495,7 @@ mod tests {
                 auth: auth_vecm,
             }),
         };
-        let ops: VecM<Operation, 100> = vec![op].try_into().unwrap();
+        let ops: VecM<Operation, MAX_TRANSACTION_OPERATIONS> = vec![op].try_into().unwrap();
         let tx = Transaction {
             source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
             fee: 100,
@@ -3432,11 +3532,11 @@ mod tests {
 
     // ── Ed25519RuleSigner: mutual-exclusivity guard ──────────────────────────
 
-    /// `submit_signed_invoke` refuses immediately — before any network I/O —
+    /// `submit_signed_invoke` refuses immediately, before any network I/O,
     /// when a caller supplies both `authorization` (quorum) and
-    /// `ed25519_rule_signer`. The guard is the first statement in the
-    /// function body, ahead of the required-check loop and every `.await`
-    /// that touches the network, so this test drives the real production
+    /// `ed25519_rule_signer`. The guard runs in `validate_submit_invoke_args`,
+    /// ahead of the required-check loop and every `.await` that touches the
+    /// network, so this test drives the real production
     /// function (not a stand-in) without a live RPC endpoint: `primary_rpc_url`
     /// is a URL that is never dialed.
     #[tokio::test]
@@ -3548,7 +3648,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let mock = wiremock::MockServer::start().await;
-        let primary = format!("{}/pubnet", mock.uri());
+        let primary = mock.uri().replace("127.0.0.1", "pubnet.localhost");
         let args = mainnet_refusal_args(
             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
             &primary,
@@ -3566,31 +3666,29 @@ mod tests {
 
     // ── Ed25519RuleSigner: single-signer routing composition ────────────────
 
-    /// The External-Ed25519 single-signer arm added to `submit_signed_invoke`
-    /// (Step 5) reuses `collect_mixed_signer_entries` with a single
-    /// `ExternalEd25519` descriptor. This test exercises the exact composition
-    /// the arm performs — build a partial via `build_authorization_entry`
-    /// (pure computation, no network I/O), patch `partial.smart_account` to
-    /// the wallet address (the same credential patch the arm applies for
-    /// external-contract calls), then sign via the mixed-signer collector —
-    /// and asserts:
+    /// The External-Ed25519 single-signer arm of `submit_signed_invoke` signs
+    /// through `collect_external_ed25519_entries` with a single
+    /// `ExternalEd25519` descriptor. This test runs the same composition as
+    /// the arm: it builds a partial for the wallet address over a call of
+    /// another contract via `build_authorization_entry_with_sub_invocations`
+    /// (pure computation, no network I/O), and signs via the external-Ed25519
+    /// collector. It asserts:
     ///  - exactly one `SorobanAuthorizationEntry` is produced (no G-key
     ///    sub-entry, per the OZ `authenticate(External)` on-chain branch,
     ///    `storage.rs:341-350`, SHA `a9c4216`);
-    ///  - the entry's credential address is the patched wallet address, not
-    ///    the invocation-target contract the partial was originally built for
-    ///    (the external-contract shape, e.g. `SAC.transfer` invoked as a
-    ///    sub-invocation of an external router).
+    ///  - the entry's credential and its signature bind the wallet address,
+    ///    not the invocation-target contract (the external-contract shape,
+    ///    e.g. a router call).
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn ed25519_rule_signer_arm_patches_credential_and_omits_g_key() {
+    async fn ed25519_rule_signer_arm_binds_the_wallet_and_omits_g_key() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         use crate::managers::auth_entry::{
-            MixedSigner, MixedSignerKind, build_authorization_entry, collect_mixed_signer_entries,
+            ExternalEd25519Signer, collect_external_ed25519_entries,
         };
         use crate::signing::divergence::AuthContextFingerprint;
         use stellar_agent_network::SoftwareSigningKey;
@@ -3637,35 +3735,30 @@ mod tests {
         let wallet_address = ScAddress::Contract(ContractId(Hash([0x40u8; 32])));
         let verifier = ScAddress::Contract(ContractId(Hash([0x50u8; 32])));
 
-        let mut partial = build_authorization_entry(
+        let partial = build_authorization_entry_with_sub_invocations(
+            wallet_address.clone(),
             invocation_target,
             ScSymbol::try_from("transfer").unwrap(),
             vec![],
             rule_ids,
             &simulation,
             &envelope,
+            Default::default(),
         )
         .await
         .unwrap();
 
-        // The credential-address patch `submit_signed_invoke`'s single-signer
-        // branch applies before routing to either signing arm.
-        partial.smart_account = wallet_address.clone();
-
         let rule_signer_key = SoftwareSigningKey::new_from_bytes([0x60u8; 32]);
-        let mixed_signers = [MixedSigner {
+        let mixed_signers = [ExternalEd25519Signer {
             signer: &rule_signer_key,
-            kind: MixedSignerKind::ExternalEd25519 {
-                verifier: verifier.clone(),
-            },
+            verifier: verifier.clone(),
         }];
 
-        let entries = collect_mixed_signer_entries(
-            &crate::signing::intent_test_helpers::mixed_gate(&partial, &mixed_signers).await,
+        let entries = collect_external_ed25519_entries(
+            &crate::signing::intent_test_helpers::external_gate(&partial, &mixed_signers).await,
             crate::submit::checked_rules_for_test(&partial),
             partial,
             &mixed_signers,
-            simulation.signature_expiration_ledger,
             "Test SDF Network ; September 2015",
         )
         .await
@@ -3677,12 +3770,14 @@ mod tests {
             "External-Ed25519 single-signer arm must produce exactly one entry \
              (no G-key sub-entry)"
         );
-        let SorobanCredentials::Address(creds) = &entries[0].credentials else {
-            panic!("entry must carry Address credentials");
-        };
+        let creds = stellar_agent_test_support::signed_auth::verified_address_v2(
+            &entries[0],
+            "Test SDF Network ; September 2015",
+            &[stellar_agent_test_support::signed_envelope::public_key_for_seed([0x60; 32])],
+        );
         assert_eq!(
             creds.address, wallet_address,
-            "credential address must be the patched wallet address, not the \
+            "credential address must be the wallet address, not the \
              invocation-target contract"
         );
     }
@@ -3691,7 +3786,7 @@ mod tests {
 
     mod signed_tree {
         use stellar_xdr::{
-            ContractId, Hash, Int128Parts, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
+            ContractId, Hash, InvokeContractArgs, ScAddress, ScSymbol, ScVal,
             SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
         };
 
@@ -3726,16 +3821,8 @@ mod tests {
             }
         }
 
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
-        )]
         fn amount(value: i128) -> ScVal {
-            ScVal::I128(Int128Parts {
-                hi: (value >> 64) as i64,
-                lo: value as u64,
-            })
+            ScVal::I128(crate::managers::spending_limit_data::i128_to_parts(value))
         }
 
         fn transfer(
@@ -4107,14 +4194,14 @@ mod tests {
 
         use super::super::{
             DeclaredSubInvocations, Ed25519RuleSigner, HorizonCheck, MulticallCheck,
-            SubmitInvokeArgs, SubmitInvokeResult, submit_signed_invoke,
+            ResolvedFeePerOp, SubmitInvokeArgs, SubmitInvokeResult, submit_signed_invoke,
         };
         use crate::SaError;
         use crate::managers::auth_entry::{network_id_of, soroban_authorization_preimage};
         use crate::managers::authorization::{AuthorizationInfo, Combinator, SignerGroup};
         use crate::multicall::MULTICALL_WASM_SHA256;
         use crate::signing::recovery_test_fixtures::{
-            REPLACEMENT_VALUE, RecoveryCase, recovery_response,
+            REPLACEMENT_VALUE, RecoveryCase, numbered_transaction_data, recovery_response,
         };
 
         const SEED: [u8; 32] = [0x61; 32];
@@ -4200,7 +4287,7 @@ mod tests {
                     let n = if simulation { calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
                     if (start..start + busy).contains(&n) {
                         return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                            "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32004, "message": "preflight queue full"}
+                            "jsonrpc": "2.0", "id": body["id"], "error": {"code": -32004, "message": crate::managers::rules::event_reason_tests::long_endpoint_message()}
                         }));
                     }
                     let answer: serde_json::Value = std::thread::scope(|scope| {
@@ -4220,7 +4307,29 @@ mod tests {
             multicall: bool,
             timeout: Duration,
         ) -> Result<SubmitInvokeResult, SaError> {
+            submit_on_path(
+                primary,
+                secondary,
+                multicall.then_some(TESTNET_PASSPHRASE),
+                timeout,
+                None,
+                false,
+            )
+            .await
+        }
+
+        /// Submits on the multicall path with a check built for
+        /// `check_passphrase`, or on the single path when it is `None`.
+        async fn submit_on_path(
+            primary: &str,
+            secondary: &str,
+            check_passphrase: Option<&str>,
+            timeout: Duration,
+            sequence_floor: Option<&dyn stellar_agent_network::SequenceFloorHook>,
+            emit_observability_logs: bool,
+        ) -> Result<SubmitInvokeResult, SaError> {
             let target = wallet_strkey();
+            let multicall = check_passphrase.is_some();
             let path = if multicall {
                 SigningPath::Multicall
             } else {
@@ -4250,14 +4359,121 @@ mod tests {
                     .timeout(timeout)
                     .op_label("busy_submit")
                     .required_checks(if multicall { &["multicall"][..] } else { &[] })
-                    .maybe_multicall_check(multicall.then(|| MulticallCheck {
+                    .maybe_multicall_check(check_passphrase.map(|passphrase| MulticallCheck {
                         registry_entry_address: target.clone(),
                         registry_entry_wasm_sha256: MULTICALL_WASM_SHA256.to_owned(),
-                        network_passphrase: TESTNET_PASSPHRASE.to_owned(),
+                        network_passphrase: passphrase.to_owned(),
                     }))
+                    .maybe_sequence_floor(sequence_floor)
+                    .emit_observability_logs(emit_observability_logs)
                     .build(),
             )
             .await
+        }
+
+        /// A multicall check built for another network is refused at Step 4,
+        /// showing each passphrase's first 8 bytes cut down to a character
+        /// boundary.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_multicall_check_for_another_network_shows_both_passphrase_prefixes() {
+            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _guard_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let primary = endpoint(LEDGER).start().await;
+            let secondary = endpoint(LEDGER).start().await;
+            // Byte 8 falls inside the two-byte `é` (bytes 7 and 8).
+            let result = submit_on_path(
+                &primary.uri(),
+                &second_loopback_host(&secondary.uri()),
+                Some("Test SD\u{e9} Network"),
+                Duration::from_secs(30),
+                None,
+                false,
+            )
+            .await;
+            let Err(SaError::MulticallFailed {
+                phase: "build",
+                redacted_reason,
+                post_submit_kind: None,
+            }) = &result
+            else {
+                panic!("a check for another network is refused: {result:?}")
+            };
+            assert_eq!(
+                redacted_reason,
+                "MulticallCheck network_passphrase mismatch: check=Test SD, submission=Test SDF"
+            );
+            assert!(primary.sent().is_empty());
+        }
+
+        /// The floor hook's records, in call order.
+        #[derive(Default)]
+        struct RecordingFloor(Mutex<Vec<(String, i64)>>);
+
+        #[async_trait]
+        impl stellar_agent_network::SequenceFloorHook for RecordingFloor {
+            async fn floor(&self, _: &str) -> Option<i64> {
+                None
+            }
+
+            async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((account_id.to_owned(), consumed_sequence));
+            }
+        }
+
+        /// A confirmed submission records the source account and the sequence
+        /// of the sent envelope in the floor hook, and logs the smart account
+        /// cut to its first and last 5 characters.
+        #[test]
+        #[serial_test::serial]
+        fn a_confirmed_submission_records_its_sequence_in_the_floor_hook() {
+            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _guard_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let floor = RecordingFloor::default();
+            let mut outcome = None;
+            let logs = stellar_agent_test_support::with_captured_logs(|| {
+                outcome = Some(runtime.block_on(async {
+                    let primary = endpoint(LEDGER).start().await;
+                    let secondary = endpoint(LEDGER).start().await;
+                    let result = submit_on_path(
+                        &primary.uri(),
+                        &second_loopback_host(&secondary.uri()),
+                        None,
+                        Duration::from_secs(30),
+                        Some(&floor as &dyn stellar_agent_network::SequenceFloorHook),
+                        true,
+                    )
+                    .await;
+                    (result, primary.sent())
+                }));
+            });
+            let (result, sent) = outcome.unwrap();
+            assert!(result.is_ok(), "{result:?}");
+            let [TransactionEnvelope::Tx(envelope)] = sent.as_slice() else {
+                panic!("one sent v1 envelope")
+            };
+            assert_eq!(
+                *floor.0.lock().unwrap(),
+                [(account_id_for_seed(SEED), envelope.tx.seq_num.0)]
+            );
+            assert!(
+                logs.contains(&format!(
+                    "busy_submit: submitting transaction smart_account={} op_label=busy_submit",
+                    stellar_agent_core::observability::redact_strkey_first5_last5(&wallet_strkey())
+                )),
+                "{logs}"
+            );
         }
 
         #[tokio::test]
@@ -4311,10 +4527,10 @@ mod tests {
                     )
                     .await;
                     if delayed {
-                        let budget = crate::managers::auth_entry::PreSubmitBudget {
-                            deadline: tokio::time::Instant::now(),
-                            total: timeout,
-                        };
+                        let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                            tokio::time::Instant::now(),
+                            timeout,
+                        );
                         assert_eq!(
                             serde_json::to_value(result.unwrap_err()).unwrap(),
                             serde_json::to_value(budget.elapsed(
@@ -4329,15 +4545,21 @@ mod tests {
                         );
                         assert_eq!(requests, start + 1);
                     } else if busy == 4 {
-                        assert!(
-                            matches!(
-                                result,
-                                Err(SaError::AuthEntryConstructionFailed {
-                                    stage: "auth_payload",
-                                    ..
-                                })
-                            ),
-                            "{result:?}"
+                        let Err(SaError::AuthEntryConstructionFailed {
+                            stage: "auth_payload",
+                            redacted_reason,
+                        }) = result
+                        else {
+                            panic!("expected an auth payload refusal, got {result:?}")
+                        };
+                        assert_eq!(
+                            redacted_reason,
+                            format!(
+                                "simulate_transaction_envelope failed: {}",
+                                crate::managers::rules::event_reason_tests::quoted_long_error(
+                                    -32004
+                                )
+                            )
                         );
                         assert_eq!(requests, start + 3);
                     } else {
@@ -4387,11 +4609,13 @@ mod tests {
                 if delayed {
                     assert!(
                         matches!(
-                            result,
+                            &result,
                             Err(SaError::MulticallFailed {
                                 phase: "rpc_divergence",
+                                redacted_reason,
                                 ..
-                            })
+                            }) if redacted_reason
+                                == "secondary RPC simulate failed: deadline elapsed"
                         ),
                         "{result:?}"
                     );
@@ -4433,10 +4657,10 @@ mod tests {
                 timeout,
             )
             .await;
-            let budget = crate::managers::auth_entry::PreSubmitBudget {
-                deadline: start + timeout,
-                total: timeout,
-            };
+            let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                start + timeout,
+                timeout,
+            );
             assert_eq!(
                 serde_json::to_value(result.unwrap_err()).unwrap(),
                 serde_json::to_value(budget.elapsed("simulate_initial", "auth_payload")).unwrap()
@@ -4611,14 +4835,15 @@ mod tests {
                 let rule_ids_xdr = encode_context_rule_ids(rule_ids).unwrap();
                 for entry in op.auth.iter() {
                     let SorobanAuthorizationEntry {
-                        credentials: SorobanCredentials::Address(credentials),
+                        credentials: SorobanCredentials::AddressV2(credentials),
                         root_invocation,
                     } = entry
                     else {
-                        panic!("{case}: address credentials")
+                        panic!("{case}: AddressV2 credentials")
                     };
                     assert_eq!(credentials.signature_expiration_ledger, expiry, "{case}");
                     let preimage = soroban_authorization_preimage(
+                        &credentials.address,
                         network_id_of(TESTNET_PASSPHRASE),
                         credentials.nonce,
                         expiry,
@@ -4692,9 +4917,23 @@ mod tests {
             signer: &RecordingSigner,
             admission: stellar_agent_network::SigningAdmission<'_>,
         ) -> Outcome {
-            submit_with_options(path, primary, secondary, horizon, signer, admission, None).await
+            submit_with_options(
+                path,
+                primary,
+                secondary,
+                horizon,
+                signer,
+                admission,
+                None,
+                ResolvedFeePerOp::default(),
+            )
+            .await
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "test helper with one parameter for each varied submission input"
+        )]
         async fn submit_with_options(
             path: SigningPath,
             primary: &AuthTreeEndpoint,
@@ -4703,6 +4942,7 @@ mod tests {
             signer: &RecordingSigner,
             admission: stellar_agent_network::SigningAdmission<'_>,
             expected_return: Option<super::super::ExpectedReturn>,
+            fee: ResolvedFeePerOp,
         ) -> Outcome {
             let target = wallet_strkey();
             let rule_ids = path.rule_ids();
@@ -4741,6 +4981,7 @@ mod tests {
                     .maybe_multicall_check(multicall_check)
                     .maybe_horizon_check(horizon)
                     .maybe_expected_return(expected_return)
+                    .fee(fee)
                     .build(),
             )
             .await;
@@ -4854,7 +5095,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn a_refusal_before_the_first_signature_cancels_the_admission() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5143,6 +5384,200 @@ mod tests {
             outcome.assert_refused(SKEW_CODE, "an inflated primary");
         }
 
+        /// The simulation with signed entries decides the final envelope: its
+        /// fee, resources and footprint replace those of the unsigned one.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn the_signed_simulation_decides_the_fee_resources_and_footprint() {
+            use stellar_xdr::{
+                LedgerKey, SorobanResources, SorobanTransactionData, SorobanTransactionDataExt,
+                TransactionExt, Uint256,
+            };
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            // Simulation 1 is unsigned, simulation 2 carries the signed entries.
+            let data = |simulation: u32| SorobanTransactionData {
+                ext: SorobanTransactionDataExt::V0,
+                resources: SorobanResources {
+                    footprint: stellar_xdr::LedgerFootprint {
+                        read_only: vec![LedgerKey::Account(stellar_xdr::LedgerKeyAccount {
+                            account_id: stellar_xdr::AccountId(
+                                stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                                    [u8::try_from(simulation).unwrap(); 32],
+                                )),
+                            ),
+                        })]
+                        .try_into()
+                        .unwrap(),
+                        read_write: Default::default(),
+                    },
+                    instructions: 1_000 * simulation,
+                    disk_read_bytes: 100 * simulation,
+                    write_bytes: 10 * simulation,
+                },
+                resource_fee: 5_000 * i64::from(simulation),
+            };
+            let primary = endpoint(LEDGER)
+                .simulation_response(move |n, response| {
+                    let data = data(u32::try_from(n).unwrap());
+                    response["minResourceFee"] = data.resource_fee.to_string().into();
+                    response["transactionData"] =
+                        data.to_xdr_base64(Limits::none()).unwrap().into();
+                })
+                .start()
+                .await;
+            let secondary = endpoint(LEDGER).start().await;
+            let outcome = submit_with(
+                SigningPath::Single,
+                &primary,
+                Some(&second_loopback_host(&secondary.uri())),
+                None,
+            )
+            .await;
+            assert!(outcome.result.is_ok(), "{:?}", outcome.result.err());
+            assert_eq!(primary.simulations(), 2);
+            assert_eq!(outcome.signed_simulations, 1);
+            let [TransactionEnvelope::Tx(sent)] = outcome.sent.as_slice() else {
+                panic!("one sent v1 envelope")
+            };
+            let TransactionExt::V1(sent_data) = &sent.tx.ext else {
+                panic!("the envelope carries transaction data")
+            };
+            assert_eq!(sent_data, &data(2));
+            assert_eq!(
+                i64::from(sent.tx.fee),
+                i64::from(crate::managers::rules::BASE_FEE_STROOPS) + data(2).resource_fee
+            );
+        }
+
+        /// A resource fee above the ceiling and data that does not decode
+        /// refuse on the unsigned simulation before any signature, and on the
+        /// signed one before the envelope's.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_simulation_outside_the_fee_bound_signs_no_envelope() {
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            for (simulation, label) in [(1, "witness_test simulation"), (2, "re-simulate")] {
+                for (field, value, reason) in [
+                    (
+                        "minResourceFee",
+                        "10000001",
+                        "the minimum resource fee exceeds the wallet's ceiling of 10000000 stroops",
+                    ),
+                    (
+                        "transactionData",
+                        "AAAA",
+                        "transaction_data decode failed: ",
+                    ),
+                ] {
+                    let case = format!("{field} on simulation {simulation}");
+                    let primary = endpoint(LEDGER)
+                        .simulation_response(move |n, response| {
+                            if n == simulation {
+                                response[field] = value.into();
+                            }
+                        })
+                        .start()
+                        .await;
+                    let secondary = endpoint(LEDGER).start().await;
+                    let outcome = submit_with(
+                        SigningPath::Single,
+                        &primary,
+                        Some(&second_loopback_host(&secondary.uri())),
+                        None,
+                    )
+                    .await;
+                    let Err(error) = &outcome.result else {
+                        panic!("{case}: the submission went through")
+                    };
+                    let SaError::DeploymentFailed {
+                        phase: "simulate",
+                        redacted_reason,
+                    } = error.inner()
+                    else {
+                        panic!("{case}: {error:?}")
+                    };
+                    assert!(
+                        redacted_reason.starts_with(&format!("{label}: {reason}")),
+                        "{case}: {redacted_reason}"
+                    );
+                    if simulation == 1 {
+                        outcome.assert_refused("sa.deployment_failed", &case);
+                    } else {
+                        assert_eq!(outcome.signed_simulations, 1, "{case}");
+                        assert!(!outcome.auth_digests.is_empty(), "{case}");
+                        assert_eq!(
+                            outcome.signs,
+                            outcome.auth_digests.len(),
+                            "{case}: the envelope is not signed"
+                        );
+                        assert!(outcome.sent.is_empty(), "{case}: nothing is sent");
+                    }
+                }
+            }
+        }
+
+        /// The sent envelope pays the caller's base fee plus the resource fee
+        /// of the signed simulation and carries the data of that simulation.
+        /// The endpoint embeds zero, and the data embeds the resource fee. A
+        /// base fee above the ceiling refuses before any signature.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn the_sent_envelope_carries_the_base_fee_and_the_resource_fee() {
+            use stellar_xdr::{Limits, TransactionExt, WriteXdr as _};
+
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            for path in PATHS {
+                for (base_stroops, resource_fee, total) in [
+                    (250, 1000, Some(1250)),
+                    (10_000_000, 10_000_000, Some(20_000_000)),
+                    (10_000_001, 1000, None),
+                ] {
+                    let case = format!("{path:?} {base_stroops}");
+                    let answering = || {
+                        endpoint(LEDGER).simulation_response(move |n, response| {
+                            response["minResourceFee"] = resource_fee.to_string().into();
+                            response["transactionData"] = numbered_transaction_data(n, 0)
+                                .to_xdr_base64(Limits::none())
+                                .unwrap()
+                                .into();
+                        })
+                    };
+                    let primary = answering().start().await;
+                    let secondary = answering().start().await;
+                    let outcome = submit_with_options(
+                        path,
+                        &primary,
+                        Some(&second_loopback_host(&secondary.uri())),
+                        None,
+                        &RecordingSigner::new(),
+                        stellar_agent_network::SigningAdmission::NoValue(
+                            crate::signing::intent_test_helpers::no_value_admission(),
+                        ),
+                        None,
+                        ResolvedFeePerOp { base_stroops },
+                    )
+                    .await;
+                    let Some(total) = total else {
+                        outcome.assert_refused("sa.deployment_failed", &case);
+                        continue;
+                    };
+                    assert!(outcome.result.is_ok(), "{case}: {:?}", outcome.result.err());
+                    let [TransactionEnvelope::Tx(sent)] = outcome.sent.as_slice() else {
+                        panic!("{case}: one sent v1 envelope")
+                    };
+                    assert_eq!(sent.tx.fee, total, "{case}");
+                    assert_eq!(
+                        sent.tx.ext,
+                        TransactionExt::V1(numbered_transaction_data(2, resource_fee)),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         #[serial_test::serial]
         async fn allowed_skew_has_exact_bounded_expiry() {
@@ -5231,6 +5666,7 @@ mod tests {
             stellar_agent_test_support::keyring_mock::install().unwrap();
             for case in [
                 RecoveryCase::Valid,
+                RecoveryCase::Undecodable,
                 RecoveryCase::Behind,
                 RecoveryCase::ReplacementAhead,
                 RecoveryCase::Ahead,
@@ -5249,7 +5685,7 @@ mod tests {
                     None,
                 )
                 .await;
-                if case == RecoveryCase::Valid {
+                if matches!(case, RecoveryCase::Valid | RecoveryCase::Undecodable) {
                     outcome.assert_every_signature_expires_at(
                         LEDGER + 100,
                         &SigningPath::Single.rule_ids(),
@@ -5265,8 +5701,8 @@ mod tests {
                     let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
                         panic!("invoke")
                     };
-                    let SorobanCredentials::Address(creds) = &op.auth[0].credentials else {
-                        panic!("address")
+                    let SorobanCredentials::AddressV2(creds) = &op.auth[0].credentials else {
+                        panic!("AddressV2")
                     };
                     assert_eq!(
                         creds.nonce,
@@ -5404,6 +5840,7 @@ mod tests {
                         crate::signing::intent_test_helpers::no_value_admission(),
                     ),
                     Some(super::super::ExpectedReturn::U32),
+                    ResolvedFeePerOp::default(),
                 )
                 .await;
                 let code = match case {
@@ -6115,7 +6552,7 @@ mod tests {
         /// Asserts the pre-submit deadline refusal of `stage` with nothing
         /// sent.
         fn assert_deadline_refusal(outcome: &Outcome, stage: &str) {
-            match &outcome.result {
+            match outcome.result.as_ref().map_err(SaError::inner) {
                 Err(SaError::AuthEntryConstructionFailed {
                     stage: "auth_payload",
                     redacted_reason,
@@ -6142,6 +6579,15 @@ mod tests {
             let outcome = submit_with_late_send(Some(PAST_THE_DEADLINE), None).await;
 
             assert_deadline_refusal(&outcome, "sign_envelope");
+            assert!(
+                outcome
+                    .result
+                    .as_ref()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("A signed object left the wallet")
+            );
             assert_eq!(
                 outcome.signs, 2,
                 "the two authorization entries alone are signed"
@@ -6198,6 +6644,7 @@ mod tests {
             struct AdvancingBoundRecorder<'a> {
                 inner: WalletSubmissionRecorder<'a>,
                 advance: Duration,
+                refusal: Mutex<Option<WalletError>>,
                 seen: Mutex<Option<(String, String)>>,
             }
 
@@ -6224,6 +6671,9 @@ mod tests {
                 ) -> Result<(), WalletError> {
                     *self.seen.lock().unwrap() =
                         Some((intent.tx_hash.clone(), intent.envelope_hash.clone()));
+                    if let Some(error) = self.refusal.lock().unwrap().take() {
+                        return Err(error);
+                    }
                     self.inner.pre_send_bound(intent, binding).await?;
                     tokio::time::pause();
                     tokio::time::advance(self.advance).await;
@@ -6246,7 +6696,28 @@ mod tests {
                 }
             }
 
-            for bound in [true, false] {
+            for (bound, refusal) in [
+                (true, None),
+                (false, None),
+                (
+                    true,
+                    Some(WalletError::Submission(
+                        stellar_agent_core::SubmissionError::RecordUnavailable {
+                            detail: "receipt".into(),
+                        },
+                    )),
+                ),
+                (
+                    false,
+                    Some(WalletError::Network(
+                        stellar_agent_core::error::NetworkError::PreSendTimeout {
+                            read: "identity".into(),
+                            budget_secs: 30,
+                        },
+                    )),
+                ),
+            ] {
+                let refused = refusal.is_some();
                 stellar_agent_test_support::keyring_mock::install().unwrap();
                 let dir = tempfile::tempdir().unwrap();
                 let mut profile =
@@ -6328,6 +6799,7 @@ mod tests {
                         approval_nonce: approval_nonce.clone(),
                     })),
                     advance: Duration::from_secs(10),
+                    refusal: Mutex::new(refusal),
                     seen: Mutex::new(None),
                 };
                 let primary = endpoint(LEDGER).start().await;
@@ -6354,9 +6826,27 @@ mod tests {
                         .build(),
                 )
                 .await;
+                if refused {
+                    assert_eq!(primary.signed_simulations(), 1);
+                    let error = result.unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("A signed object left the wallet"),
+                        "{error}"
+                    );
+                    continue;
+                }
                 tokio::time::resume();
 
-                match &result {
+                let error = result.as_ref().err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("ledger {}", LEDGER + 100)),
+                    "{error}"
+                );
+                match result.as_ref().map_err(SaError::inner) {
                     Err(SaError::AuthEntryConstructionFailed {
                         stage: "auth_payload",
                         redacted_reason,

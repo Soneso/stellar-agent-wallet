@@ -1,62 +1,41 @@
 /*
- * Stellar Agent Wallet WebAuthn bridge — browser glue.
+ * Page script of the WebAuthn bridge: the registration and the approval
+ * ceremony.
  *
- * Loaded by both `register.html` and `approve.html` after the vendored
- * `@simplewebauthn/browser` UMD bundle (which exposes the global
- * `SimpleWebAuthnBrowser`).  This file:
- *
- *   1. Reads the server-rendered `<script type="application/json"
- *      id="webauthn-options">` data island.
- *   2. Selects the registration or authentication ceremony based on the
- *      `flow` field.
- *   3. Calls `SimpleWebAuthnBrowser.startRegistration` or `.startAuthentication`.
- *   4. POSTs the resulting credential / assertion back to the bridge with
- *      the `X-Stellar-Approval-CSRF` header.
+ * The vendored `@simplewebauthn/browser` bundle must load first; it exposes
+ * the global `SimpleWebAuthnBrowser`. The `flow` field of the
+ * `#webauthn-options` data island selects the ceremony.
  *
  * # Security model
  *
- * - Inputs (challenge / RP-ID / credential-ID / CSRF) come exclusively from
- *   the server-rendered data island.  `window.location` is NEVER consulted
- *   by this wallet-authored glue.  (The vendored `@simplewebauthn/browser`
- *   bundle reads `globalThis.location.hostname` only in the `SecurityError`
- *   exception-mapping branch to compose error-message strings; that path
- *   never affects ceremony input selection, only the diagnostic surfaced
- *   to the operator via `textContent`.)
- * - For registration, the challenge comes from the data island: the bridge
- *   issued it with the pending registration and verifies the browser's
- *   response against it, together with the origin, the RP-ID hash and the
- *   credential the authenticator data names.  The page shows the
- *   confirmation code of its own credential only after the bridge accepted
- *   the response; the operator types that code at the terminal, which
- *   registers the passkey only when the code matches the credential the
- *   bridge recorded.
- * - For authentication, the challenge IS the wallet's `auth_digest` bytes
- *   (the SHA-256 over the signing context).  The bridge re-binds this
- *   server-side at submit time.
- * - No external network access: only `/register/<nonce>/credential` and
- *   `/approve/<nonce>/assertion` on the same origin.  `script-src 'self'`
- *   blocks anything else even if this glue is replaced at runtime.
- *
- * Both challenges are server-rendered into the page; error rendering is
- * generic (the bridge collapses error details before they reach the browser).
- *
- * # Presentation
- *
- * Every visible update goes through `setStatus`, which writes `textContent`
- * (never `innerHTML`) and mirrors the ceremony state onto two `data-state`
- * attributes: the status pill's, which selects the pill's colour, and the
- * document element's, which selects the brand mark's face. The stylesheet owns
- * both mappings; this file never touches styles or geometry.
+ * - The challenge, the RP ID, the CSRF value, and the credential ID of an
+ *   approval come only from the data island the bridge rendered. The
+ *   credential ID of a registration comes from the authenticator. This file
+ *   never reads `window.location`. The vendored bundle reads the host name
+ *   only to word the message of a `SecurityError`, so it never selects a
+ *   ceremony input.
+ * - In a registration, the bridge issued the challenge with the pending
+ *   registration. It verifies the browser's response against that challenge,
+ *   the origin, the RP ID hash, and the credential the authenticator data
+ *   names. The page shows the confirmation code of its own credential only
+ *   after the bridge accepted the response. The operator types that code at
+ *   the terminal, which registers the passkey only when the code matches the
+ *   credential the bridge recorded.
+ * - In an approval, the challenge is the wallet's `auth_digest`, the SHA-256
+ *   over the signing context. The bridge checks this binding again when the
+ *   assertion arrives.
+ * - The script contacts only `/register/<nonce>/credential` and
+ *   `/approve/<nonce>/assertion` on its own origin. The `connect-src 'self'`
+ *   directive of the page's policy blocks a request to another origin, also
+ *   from a script that replaced this one.
  */
 
 (function () {
   "use strict";
 
-  // Wallet-authored glue runs as an IIFE; no globals exposed.
-
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face.
+  // Sets the status line and the page's ceremony state, one of "busy", "ok",
+  // and "error". The stylesheet turns the state into the pill's color and the
+  // brand mark's face. The text goes in as textContent, never as markup.
   function setStatus(msg, state) {
     var el = document.getElementById("status");
     if (el) {
@@ -89,29 +68,23 @@
     }
   }
 
-  // ───── Encoding helpers ─────────────────────────────────────────────
-
   function hexToBytes(hex) {
     if (typeof hex !== "string" || hex.length % 2 !== 0) {
       throw new Error("invalid hex string");
     }
     var out = new Uint8Array(hex.length / 2);
     for (var i = 0; i < out.length; i++) {
-      var b = parseInt(hex.substr(i * 2, 2), 16);
-      if (isNaN(b)) {
+      var pair = hex.slice(i * 2, i * 2 + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) {
         throw new Error("invalid hex byte");
       }
-      out[i] = b;
+      out[i] = parseInt(pair, 16);
     }
     return out;
   }
 
   function bytesToBase64url(bytes) {
-    var s = "";
-    for (var i = 0; i < bytes.length; i++) {
-      s += String.fromCharCode(bytes[i]);
-    }
-    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return bytesToBase64Standard(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
   function base64urlToBytes(b64u) {
@@ -135,10 +108,10 @@
     return btoa(s);
   }
 
-  // Extract the SEC1 uncompressed point (0x04 || X(32) || Y(32) = 65 bytes)
-  // from a P-256 SPKI DER blob.  The SPKI structure ends with the BIT STRING
-  // containing exactly the 65-byte SEC1 point, so the SEC1 form is the last
-  // 65 bytes of the DER.  Validates the leading 0x04 marker.
+  // Returns the uncompressed SEC1 point (65 bytes: 0x04 || X || Y) of a P-256
+  // SPKI DER blob. The point ends the SPKI structure, so it is the last 65
+  // bytes. Throws when the blob is too short or the point lacks the 0x04
+  // marker.
   function spkiToSec1Uncompressed(spkiBytes) {
     if (spkiBytes.length < 65) {
       throw new Error("publicKey too short (got " + spkiBytes.length + ")");
@@ -154,6 +127,15 @@
   // terminal computes the code under the same domain.
   var PASSKEY_REGISTRATION_CODE_DOMAIN =
     "stellar-agent-passkey-registration-confirmation:v1";
+
+  // COSE algorithm identifier of ES256 (ECDSA with SHA-256 on P-256), from
+  // RFC 8152 §8.1 and the IANA COSE Algorithms registry.
+  var COSE_ALG_ES256 = -7;
+
+  // The `timeout` hint, in milliseconds, of both ceremonies (WebAuthn Level 2
+  // §5.4 `PublicKeyCredentialCreationOptions.timeout` and §5.5
+  // `PublicKeyCredentialRequestOptions.timeout`): one minute.
+  var WEBAUTHN_CEREMONY_TIMEOUT_MS = 60000;
 
   // The confirmation code, under `domain`, of the credential this page's
   // ceremony created: the first 16 hexadecimal digits of SHA-256 over the
@@ -187,7 +169,7 @@
   }
 
   // The island's registration challenge as 32 bytes, or null when it is
-  // missing or not 32 bytes of base64url.
+  // missing, cannot be decoded, or has another length.
   function islandChallenge(opts) {
     if (typeof opts.challenge !== "string") {
       return null;
@@ -201,17 +183,15 @@
     return bytes.length === 32 ? bytes : null;
   }
 
-  // ───── Network helpers ─────────────────────────────────────────────
-
-  // POST `payload` (a plain object) as JSON to `path` with the CSRF header.
-  // Returns the parsed response on 2xx; throws on non-2xx with a generic
-  // message (the bridge collapses error details before responding).
+  // Posts `payload` as JSON to `path` with the CSRF header. Returns the
+  // parsed response on 2xx, or `{}` when its body is not JSON. Throws a
+  // generic message on any other status, because the bridge sends no error
+  // details.
   //
-  // A rejected fetch means the transport never completed — in practice the
-  // bridge has already shut down because its one-shot link expired. That is
-  // the operator's actual situation, so it is reported as such; the raw
-  // reason (a browser-specific TypeError) goes to the console instead, where
-  // it is available for diagnosis without being the headline.
+  // A rejected fetch means that no usable response arrived; a refused
+  // redirect counts too. Most often the bridge has shut down because its
+  // one-shot link expired, so the operator reads that. The browser's own
+  // reason goes to the console for diagnosis.
   function postJson(path, csrfToken, payload) {
     return fetch(path, {
       method: "POST",
@@ -241,8 +221,6 @@
       });
   }
 
-  // ───── Registration flow ────────────────────────────────────────────
-
   function doRegister(opts) {
     clearConfirmationCode();
     // The bridge verifies the response against the challenge it issued;
@@ -265,13 +243,13 @@
         name: "stellar-agent-wallet-user",
         displayName: "Stellar Agent Wallet",
       },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      pubKeyCredParams: [{ type: "public-key", alg: COSE_ALG_ES256 }],
       authenticatorSelection: {
         residentKey: "preferred",
         userVerification: "required",
       },
       attestation: "none",
-      timeout: 60000,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
     };
 
     return SimpleWebAuthnBrowser.startRegistration({ optionsJSON: optionsJSON })
@@ -328,8 +306,6 @@
       });
   }
 
-  // ───── Authentication flow ──────────────────────────────────────────
-
   function doApprove(opts) {
     setStatus("Tap your authenticator to authorise the transaction\u2026", "busy");
 
@@ -346,7 +322,7 @@
         },
       ],
       userVerification: "required",
-      timeout: 60000,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
     };
 
     return SimpleWebAuthnBrowser.startAuthentication({ optionsJSON: optionsJSON })
@@ -377,8 +353,6 @@
         setStatus("Authorisation complete. You can close this window.", "ok");
       });
   }
-
-  // ───── Entry point ──────────────────────────────────────────────────
 
   function main() {
     if (typeof SimpleWebAuthnBrowser !== "object" || SimpleWebAuthnBrowser === null) {
@@ -419,9 +393,8 @@
     }
 
     flow.catch(function (e) {
-      // Bridge already collapses error details; we surface the
-      // browser-side error (e.g. user-cancel, authenticator timeout, network)
-      // to the operator at the same redaction level (no credential bytes).
+      // The bridge sends no error details, and the message of a browser error,
+      // such as a cancel or a timeout, holds no credential bytes.
       var msg = e && e.message ? e.message : "unexpected glue error";
       setStatusError(msg);
     });

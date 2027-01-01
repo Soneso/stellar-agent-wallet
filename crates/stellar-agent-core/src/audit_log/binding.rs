@@ -1,16 +1,15 @@
-//! The audit binding: which log a persisted profile writes, held in the keyring.
+//! The audit binding: which log a persisted profile writes.
 //!
-//! A profile's audit log is bound to two things: the lexically normalized path
-//! of the log file and the keyring coordinate of its audit chain-root key. The
-//! tip anchor of [`super::tip_anchor`] derives its own coordinate from both, so
-//! a profile whose `audit_log_path` or `audit_log_hash_chain_key_id` changes
-//! has an anchor coordinate with nothing stored at it. The binding records the
-//! pair the profile last wrote under, at
-//! [`KeyringEntryRef::default_audit_binding`], and a keyed writer refuses a
-//! profile whose pair differs from the record.
+//! A binding pairs the digest of the lexically normalized log path with the
+//! keyring coordinate of the audit key. The tip anchor derives its own keyring
+//! coordinate from both, so a profile file that changes either one points at an
+//! anchor that was never stored, which would disarm the rollback guard. The
+//! keyring therefore records the pair at
+//! [`KeyringEntryRef::default_audit_binding`], and a keyed use of a profile
+//! whose pair differs refuses with `audit.log_binding_changed`.
 //!
-//! This module is pure: it builds, renders, parses, and compares bindings. The
-//! keyring store that holds them lives in `stellar-agent-network`.
+//! This module builds, renders, parses, and compares bindings. The store and
+//! the refusal live in `stellar-agent-network`.
 //!
 //! # Wire form
 //!
@@ -21,14 +20,15 @@
 //! Parsing is strict: the version is exactly 1, the digest is 64 lowercase hex
 //! characters, and no other key is accepted at either level.
 //!
-//! # Scope
+//! # Limits
 //!
-//! The binding lives in the keyring, outside the log file. Anyone who can
-//! restore the keyring's own storage together with the log can restore an
-//! older state. With a headless keyring backend these entries are kept in a
-//! file on the same host. Anyone who can write that file can restore older
-//! entries or delete one, which needs no key material. A deleted binding is
-//! recorded again from the profile file at the next keyed use.
+//! A deleted binding is recorded again from the profile file at the next
+//! successful use under [`BindingCheck::Enforce`]. [`super::tip_anchor`] states
+//! what write access to the keyring's storage allows.
+//!
+//! The record's coordinate derives from the profile name alone. Two data roots
+//! that share one keyring therefore refuse each other's profile of the same
+//! name, unless both profiles name the same log path and the same audit key.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,18 +36,13 @@ use crate::profile::schema::{KeyringEntryRef, Profile};
 
 use super::tip_anchor::log_path_sha256;
 
-/// The only wire version this module writes and accepts.
 const BINDING_WIRE_VERSION: u32 = 1;
 
 /// The log a profile writes, as the keyring records it.
-///
-/// Two bindings are equal when the path digests and the audit-key coordinates
-/// are equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuditBinding {
-    /// SHA-256 of the lexically normalized `audit_log_path`, the digest the tip
-    /// anchor's keyring account derives from.
+    /// The [`log_path_sha256`] of the profile's `audit_log_path`.
     pub log_path_sha256: [u8; 32],
     /// The profile's audit chain-root key coordinate.
     pub audit_key: KeyringEntryRef,
@@ -56,22 +51,23 @@ pub struct AuditBinding {
 /// Whether a keyed writer may record an absent binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingCheck {
-    /// For a persisted profile: an absent binding is recorded from the profile,
-    /// an equal one continues, and any other refuses.
+    /// For ordinary keyed use of a persisted profile: an absent binding is
+    /// recorded from the profile, an equal one continues, and any other refuses.
     Enforce,
-    /// For a synthesized profile: an absent binding continues without being
-    /// recorded, an equal one continues, and any other refuses.
+    /// For a synthesized profile, an inspection, or a recovery command: an
+    /// absent binding continues without being recorded, an equal one continues,
+    /// and any other refuses.
     CheckOnly,
 }
 
 /// Whether the profile's audit binding was already recorded when a keyed use
 /// of its log began.
 ///
-/// A keyed use records an absent binding once the audit chain-root key has
-/// loaded, so a binding that was recorded before the current use means a keyed
-/// use already reached this profile's log. A writer that finds no tip anchor
-/// for a log with entries, while the binding was recorded, refuses to adopt the
-/// log: the anchor that should be there is missing.
+/// An ordinary keyed use records an absent binding only once the audit key has
+/// loaded, and a key rotation only once it has opened the log. A recorded one
+/// therefore shows an earlier keyed use, which
+/// [`PriorAnchoring`](super::tip_anchor::PriorAnchoring) takes as evidence of a
+/// missing anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingHistory {
     /// No binding was recorded before the current use.
@@ -132,10 +128,8 @@ impl RecordedBinding {
 
     /// What this record says about earlier keyed use of the profile's log.
     ///
-    /// Only an equal record is a binding this profile recorded. An absent
-    /// record says nothing was recorded, and a changed or unparseable one names
-    /// another log or key, so it says nothing about the log the profile names
-    /// now.
+    /// A changed or unparseable record says nothing about the log the profile
+    /// names now, so it counts as not recorded.
     #[must_use]
     pub fn history(&self) -> BindingHistory {
         match self {
@@ -173,24 +167,6 @@ struct WireBinding {
 
 impl AuditBinding {
     /// Builds the binding a profile's log path and audit-key coordinate imply.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::audit_log::binding::AuditBinding;
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let profile = Profile::builder_testnet_named("alice", "s", "a", "n", "a").build();
-    /// let binding = AuditBinding::for_profile(&profile);
-    /// assert_eq!(binding.audit_key, profile.audit_log_hash_chain_key_id);
-    /// let parsed = AuditBinding::parse(&binding.to_keyring_value()).unwrap();
-    /// assert_eq!(parsed, binding);
-    /// # }
-    /// ```
     #[must_use]
     pub fn for_profile(profile: &Profile) -> Self {
         Self {
@@ -199,7 +175,7 @@ impl AuditBinding {
         }
     }
 
-    /// Renders the keyring value of the wire form.
+    /// Renders the wire form of the module documentation.
     #[must_use]
     pub fn to_keyring_value(&self) -> String {
         let wire = WireBinding {
@@ -214,7 +190,7 @@ impl AuditBinding {
         serde_json::to_string(&wire).unwrap_or_default()
     }
 
-    /// Parses the keyring value of the wire form, strictly.
+    /// Parses the wire form strictly.
     ///
     /// # Errors
     ///
@@ -226,14 +202,7 @@ impl AuditBinding {
         if wire.version != BINDING_WIRE_VERSION {
             return Err(AuditBindingParseError::Version);
         }
-        if !wire
-            .log_path_sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(AuditBindingParseError::PathDigest);
-        }
-        let log_path_sha256 = crate::hex::decode_hex32(&wire.log_path_sha256)
+        let log_path_sha256 = crate::hex::decode_lower_hex32(&wire.log_path_sha256)
             .map_err(|_| AuditBindingParseError::PathDigest)?;
         Ok(Self {
             log_path_sha256,

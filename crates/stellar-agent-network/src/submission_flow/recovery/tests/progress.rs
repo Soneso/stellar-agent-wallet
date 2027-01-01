@@ -280,6 +280,7 @@ async fn recovery_progress_reuses_status_writer() {
                 client: &client,
                 oracle: None,
                 retry_recovery: false,
+                surface: crate::RecoverySurface::CliStatus,
             },
             || Ok(rig.home.path().join("approvals")),
             || {

@@ -1,37 +1,7 @@
-//! ScVal encoding for DeFindex vault ABI types.
+//! Encodes the arguments of the vault calls.
 //!
-//! # What this module does
-//!
-//! Converts [`VaultDepositArgs`] and [`VaultWithdrawArgs`] into
-//! `stellar_xdr::ScVal` argument vectors for use as Soroban contract
-//! invocation arguments.
-//!
-//! # Byte-layout claims
-//!
-//! ## `deposit(amounts_desired, amounts_min, from, invest)`
-//!
-//! Arguments are positional (NOT sorted) per the DeFindex vault interface:
-//!   1. `amounts_desired: Vec<i128>` → `ScVal::Vec([ScVal::I128(...), ...])`
-//!   2. `amounts_min: Vec<i128>` → `ScVal::Vec([ScVal::I128(...), ...])`
-//!   3. `from: Address` → `ScVal::Address(ScAddress::Contract(...))`
-//!   4. `invest: bool` → `ScVal::Bool(b)`
-//!
-//! `i128` encoding per soroban-sdk (confirmed via `stellar-xdr/src/types.rs`):
-//! `ScVal::I128(Int128Parts { hi: i64, lo: u64 })` where `lo = v as u64` and
-//! `hi = (v >> 64) as i64`.
-//!
-//! ## `withdraw(df_amount, min_amounts_out, from)`
-//!
-//! Arguments are positional per the DeFindex vault interface (trait and impl):
-//!   1. `df_amount (withdraw_shares): i128` → `ScVal::I128(...)`
-//!   2. `min_amounts_out: Vec<i128>` → `ScVal::Vec([ScVal::I128(...), ...])`
-//!   3. `from: Address` → `ScVal::Address(ScAddress::Contract(...))`
-//!
-//! # Address encoding
-//!
-//! Smart-account addresses are C-strkeys (contract addresses).
-//! Encoding: `ScAddress::Contract(ContractId(Hash([32 bytes])))`
-//! via `stellar_strkey::Contract::from_string`.
+//! A contract function takes its arguments by position, in the order of its
+//! declaration.
 
 use stellar_agent_defi::scval::{contract_strkey_to_sc_address, encode_i128};
 use stellar_xdr::{ScVal, ScVec, VecM};
@@ -39,43 +9,21 @@ use thiserror::Error;
 
 use crate::abi::{VaultDepositArgs, VaultWithdrawArgs};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultScValError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned when encoding vault args to `ScVal`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum VaultScValError {
-    /// The vault or account address is not a valid Stellar strkey.
+pub(super) enum VaultScValError {
     #[error("invalid address (not a C-strkey): {reason}")]
     InvalidAddress {
-        /// Non-sensitive reason string.
+        /// What is wrong with it.
         reason: String,
-    },
-    /// A `VecM` collection exceeded the maximum XDR length.
-    #[error("ScVal VecM overflow: {detail}")]
-    VecTooLong {
-        /// Non-sensitive description.
-        detail: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// encode_vault_deposit_args
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes [`VaultDepositArgs`] as a `Vec<ScVal>` for `InvokeContractArgs.args`.
-///
-/// Argument order (positional, per the DeFindex vault interface):
-/// `[amounts_desired, amounts_min, from, invest]`
-///
-/// # Errors
-///
-/// Returns [`VaultScValError`] if any address is invalid or any `VecM` overflows.
-pub fn encode_vault_deposit_args(args: &VaultDepositArgs) -> Result<Vec<ScVal>, VaultScValError> {
-    let amounts_desired_scval = encode_i128_vec(&args.amounts_desired, "amounts_desired")?;
-    let amounts_min_scval = encode_i128_vec(&args.amounts_min, "amounts_min")?;
+pub(super) fn encode_vault_deposit_args(
+    args: &VaultDepositArgs,
+) -> Result<Vec<ScVal>, VaultScValError> {
+    let amounts_desired_scval = encode_i128_vec(&args.amounts_desired);
+    let amounts_min_scval = encode_i128_vec(&args.amounts_min);
     let from_scval = encode_c_strkey_address(&args.from_address)?;
     let invest_scval = ScVal::Bool(args.invest);
 
@@ -87,40 +35,17 @@ pub fn encode_vault_deposit_args(args: &VaultDepositArgs) -> Result<Vec<ScVal>, 
     ])
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// encode_vault_withdraw_args
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes [`VaultWithdrawArgs`] as a `Vec<ScVal>` for `InvokeContractArgs.args`.
-///
-/// Argument order (positional, per the DeFindex vault interface):
-/// `[df_amount, min_amounts_out, from]`
-///
-/// # Errors
-///
-/// Returns [`VaultScValError`] if any address is invalid or any `VecM` overflows.
-pub fn encode_vault_withdraw_args(args: &VaultWithdrawArgs) -> Result<Vec<ScVal>, VaultScValError> {
+pub(super) fn encode_vault_withdraw_args(
+    args: &VaultWithdrawArgs,
+) -> Result<Vec<ScVal>, VaultScValError> {
     let df_amount_scval = encode_i128(args.withdraw_shares);
-    let min_amounts_out_scval = encode_i128_vec(&args.min_amounts_out, "min_amounts_out")?;
+    let min_amounts_out_scval = encode_i128_vec(&args.min_amounts_out);
     let from_scval = encode_c_strkey_address(&args.from_address)?;
 
     Ok(vec![df_amount_scval, min_amounts_out_scval, from_scval])
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Encodes a C-strkey (contract address starting with 'C') as
-/// `ScVal::Address(ScAddress::Contract(...))`.
-///
-/// Smart-account wallet addresses are contract addresses.
-///
-/// # Errors
-///
-/// Returns [`VaultScValError::InvalidAddress`] if `strkey` is not a valid
-/// `C`-prefixed contract strkey.
-pub fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
+pub(super) fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
     let sc_addr =
         contract_strkey_to_sc_address(strkey).map_err(|e| VaultScValError::InvalidAddress {
             reason: format!("{e}"),
@@ -128,34 +53,27 @@ pub fn encode_c_strkey_address(strkey: &str) -> Result<ScVal, VaultScValError> {
     Ok(ScVal::Address(sc_addr))
 }
 
-/// Encodes a `Vec<i128>` as `ScVal::Vec([ScVal::I128(...), ...])`.
-fn encode_i128_vec(values: &[i128], field_name: &str) -> Result<ScVal, VaultScValError> {
+fn encode_i128_vec(values: &[i128]) -> ScVal {
     let scval_items: Vec<ScVal> = values.iter().copied().map(encode_i128).collect();
+    #[allow(
+        clippy::expect_used,
+        reason = "vault asset amounts are validated against MAX_VAULT_ASSETS (16), far below u32::MAX"
+    )]
     let vec_m: VecM<ScVal> = scval_items
         .try_into()
-        .map_err(|_| VaultScValError::VecTooLong {
-            detail: format!("{field_name} VecM overflow"),
-        })?;
-    Ok(ScVal::Vec(Some(ScVec(vec_m))))
+        .expect("amounts length fits VecM<ScVal>");
+    ScVal::Vec(Some(ScVec(vec_m)))
 }
 
-/// Encodes a `Vec<ScVal>` as the outer `VecM<ScVal>` for `InvokeContractArgs.args`.
-///
-/// Both the caller and `InvokeContractArgs` use `stellar_xdr` types, so no
-/// XDR round-trip is needed — the values are passed through directly.
-///
-/// # Errors
-///
-/// Returns [`VaultScValError::VecTooLong`] if the `VecM` overflows.
-pub fn args_to_vecm(args: Vec<ScVal>) -> Result<VecM<ScVal>, VaultScValError> {
-    args.try_into().map_err(|_| VaultScValError::VecTooLong {
-        detail: "InvokeContractArgs args VecM overflow".to_owned(),
-    })
+#[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "vault deposit/withdraw argument lists hold 4 or 3 items, far below u32::MAX"
+)]
+pub(super) fn args_to_vecm(args: Vec<ScVal>) -> VecM<ScVal> {
+    args.try_into()
+        .expect("vault invocation args fit VecM<ScVal>")
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

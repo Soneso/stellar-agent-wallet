@@ -8,8 +8,8 @@
 //! key. Each such variable is removed from every child or pointed into the
 //! root, so no run reads or writes anything outside it.
 //!
-//! The stages run in the order `profile init` prints them: the profile, the
-//! audit key, the signer, the nonce key, the owner key, the attestation key,
+//! `profile init` creates the profile and the keys only the wallet uses. The
+//! stages after it run in the order it prints them: the signer, the owner key,
 //! the policy file, and its owner signature. A caller stops after any stage
 //! to observe the refusal the missing step produces. The caller supplies the
 //! signer and owner keypairs, so an offline test can pass fixed seeds and a
@@ -35,7 +35,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore as _};
 use serde_json::Value;
-use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::policy::v1::criteria::state_store::POLICY_NOW_ENV;
+use stellar_agent_core::profile::schema::{KeyringEntryRef, PolicyEngineKind, Profile};
+use stellar_agent_network::clock::AUTHORIZATION_NOW_ENV;
 use zeroize::Zeroizing;
 
 /// The variable the signer enrollment reads its secret from. Set only on the
@@ -60,7 +62,8 @@ const REMOVED_ENV: &[&str] = &[
     "STELLAR_AGENT_ORACLE_PROVIDER_URL",
     "STELLAR_AGENT_MCP_SIGNER_DEFAULT",
     "STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE",
-    "STELLAR_AGENT_TEST_POLICY_NOW_MS",
+    POLICY_NOW_ENV,
+    AUTHORIZATION_NOW_ENV,
     "STELLAR_AGENT_TEST_COUNT_SIGNS",
     SIGNER_SECRET_ENV,
     OWNER_SECRET_ENV,
@@ -309,8 +312,8 @@ impl IsolatedHome {
     }
 
     /// `profile init --profile <profile>` with `extra` flags. The engine is
-    /// `v1` unless `extra` passes `--engine noop`. The profile's audit key is
-    /// unavailable until [`Self::rotate_audit_key`].
+    /// `v1` unless `extra` passes `--engine noop`. The audit, nonce and
+    /// attestation keys exist afterwards.
     pub fn init_profile(&self, profile: &str, extra: &[&str]) -> Value {
         let mut args = vec!["profile", "init", "--profile", profile];
         args.extend_from_slice(extra);
@@ -368,14 +371,10 @@ impl IsolatedHome {
     }
 
     /// Every keyring stage between `profile init` and the policy file: the
-    /// audit key, the signer, the nonce key, the owner key, and the
-    /// attestation key.
+    /// signer and the owner key.
     pub fn enroll_keys(&self, profile: &str, signer: &Keypair, owner: &Keypair) {
-        self.rotate_audit_key(profile);
         self.enroll_signer(profile, signer);
-        self.rotate_nonce_key(profile);
         self.enroll_owner_key(profile, owner);
-        self.rotate_attestation_key(profile);
     }
 
     /// Writes `document` as the unsigned policy file of `profile`.
@@ -387,16 +386,23 @@ impl IsolatedHome {
 
     /// `profile sign-policy` with `owner`'s secret.
     pub fn sign_policy(&self, profile: &str, owner: &Keypair) {
-        self.run_ok(
+        let run = self.run(
             &[
                 "profile",
                 "sign-policy",
+                "--yes",
                 "--profile",
                 profile,
                 "--secret-env",
                 OWNER_SECRET_ENV,
             ],
             &[(OWNER_SECRET_ENV, owner.secret())],
+        );
+        assert_eq!(run.code, 0, "{} stderr={}", run.envelope, run.stderr);
+        assert!(run.stderr.contains("Spending summary"), "{}", run.stderr);
+        assert_eq!(
+            serde_json::from_str::<Value>(&run.stdout).unwrap()["data"]["signed"],
+            true
         );
     }
 
@@ -415,6 +421,27 @@ impl IsolatedHome {
         self.write_policy(profile, document);
         self.sign_policy(profile, owner);
     }
+}
+
+/// Writes a standard testnet profile named `name` into the data root `home`
+/// without any of its keys, a state `profile init` does not leave behind. A test
+/// uses it to observe that a run stops before, or at, the audit pre-flight.
+pub fn write_keyless_profile(home: &Path, name: &str, engine: PolicyEngineKind, rpc_url: &str) {
+    let signer = KeyringEntryRef::default_signer(name);
+    let nonce = KeyringEntryRef::default_nonce(name);
+    let profile = Profile::builder_testnet_named(
+        name,
+        &signer.service,
+        &signer.account,
+        &nonce.service,
+        &nonce.account,
+    )
+    .policy_engine(engine)
+    .rpc_url(rpc_url)
+    .audit_log_path(home.join("audit").join(format!("{name}.jsonl")))
+    .build();
+    stellar_agent_core::profile::loader::save_new_to_dir(name, &profile, &home.join("profiles"))
+        .unwrap();
 }
 
 /// One `[[rules]]` table. `criteria` is a TOML array literal and `decision`

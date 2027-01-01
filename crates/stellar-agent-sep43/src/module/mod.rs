@@ -1,12 +1,4 @@
-//! SEP-43 `ModuleInterface` trait and `StellarAgentModule` dispatch impl.
-//!
-//! Declares the five async SEP-43 method signatures as a Rust trait
-//! [`ModuleAdapter`] and provides [`StellarAgentModule`] as the concrete
-//! implementation that dispatches each call to the corresponding per-method
-//! submodule.
-//!
-//! Reference: Stellar-Wallets-Kit `types/mod.ts` — canonical `ModuleInterface`
-//! TypeScript definition.
+//! The five SEP-43 methods, as a trait and as its implementation for one profile.
 
 pub mod get_address;
 pub mod get_network;
@@ -20,41 +12,67 @@ use async_trait::async_trait;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
+use crate::address::validate_strkey;
 use crate::error::Sep43Error;
+use crate::signing::wallet_error_to_sep43;
 
-/// The 5-method SEP-43 `ModuleInterface` as a Rust async trait.
+/// Refuses a profile with mainnet-equivalent protections.
 ///
-/// Mirrors the canonical shape from Stellar-Wallets-Kit `types/mod.ts`.
-/// Each method corresponds to one SEP-43 v1.2.1 method.
+/// Call it before the signer is asked for its key.
+fn refuse_protected(profile: &Profile) -> Result<(), Sep43Error> {
+    if profile.protection_requirements().is_protected() {
+        return Err(Sep43Error::ProtectedSigningForbidden);
+    }
+    Ok(())
+}
+
+/// Fetches the signing key and refuses an `address` that does not name it.
 ///
-/// The trait is `Send + Sync` so it can be used as a trait object in the
-/// MCP server's async dispatch path.
+/// The comparison keeps the wallet from signing with another key than the caller
+/// asked for. A malformed address is refused before the signer is called. A C or M
+/// address never matches, because the key has a G-strkey.
+pub(super) async fn resolve_and_check_signer(
+    signer: &(dyn Signer + Send + Sync),
+    address: Option<&str>,
+) -> Result<(stellar_strkey::ed25519::PublicKey, String), Sep43Error> {
+    if let Some(addr) = address {
+        validate_strkey(addr)?;
+    }
+    let signer_pubkey = signer.public_key().await.map_err(wallet_error_to_sep43)?;
+    let signer_address = signer_pubkey.to_string().to_string();
+    if let Some(addr) = address
+        && addr != signer_address
+    {
+        return Err(Sep43Error::signing_key_mismatch(&signer_address));
+    }
+    Ok((signer_pubkey, signer_address))
+}
+
+/// The five methods of the SEP-43 `ModuleInterface`, with its JSON results.
+///
+/// The signing methods take two optional arguments. When given, `network_passphrase`
+/// must be that of the profile, and `address` the G-strkey of the signing key.
 #[async_trait]
 pub trait ModuleAdapter: Send + Sync {
-    /// Returns the active wallet address.
-    ///
-    /// Per SEP-43 v1.2.1 `getAddress`. Returns `{ "address": String }`.
+    /// `getAddress`: returns `{ "address": "..." }`.
     ///
     /// # Errors
     ///
-    /// Returns [`Sep43Error`] if the active address cannot be resolved.
+    /// The errors of [`crate::resolve_active_address`].
     async fn get_address(&self) -> Result<serde_json::Value, Sep43Error>;
 
-    /// Signs a base64-encoded `TransactionEnvelope` XDR.
+    /// `signTransaction`: signs a base64 `TransactionEnvelope`.
     ///
-    /// Per SEP-43 v1.2.1 `signTransaction`. Returns
-    /// `{ "signedTxXdr": String, "signerAddress"?: String }`.
-    ///
-    /// # Arguments
-    ///
-    /// - `transaction_xdr` — base64-encoded `TransactionEnvelope`.
-    /// - `network_passphrase` — optional; must match profile if provided.
-    /// - `address` — optional; validated against the active address if provided.
+    /// Returns `{ "signedTxXdr": "<base64 envelope>", "signerAddress": "G..." }`.
     ///
     /// # Errors
     ///
-    /// Returns [`Sep43Error`] on XDR decode failure, passphrase mismatch, or
-    /// signer error.
+    /// - [`Sep43Error::MainnetSigningForbidden`] and
+    ///   [`Sep43Error::ProtectedSigningForbidden`]: the profile is for mainnet or
+    ///   has mainnet-equivalent protections.
+    /// - [`Sep43Error::InvalidAddress`]: `address` is malformed or does not name the
+    ///   signing key.
+    /// - The errors of [`crate::signing::sign_classic_transaction`].
     async fn sign_transaction(
         &self,
         transaction_xdr: &str,
@@ -62,32 +80,14 @@ pub trait ModuleAdapter: Send + Sync {
         address: Option<&str>,
     ) -> Result<serde_json::Value, Sep43Error>;
 
-    /// Signs the base64-encoded `HashIdPreimage` of an authorization entry.
+    /// `signAuthEntry`: signs the base64 `HashIdPreimage` of an authorization entry.
     ///
-    /// Per SEP-43 v1.2.1 `signAuthEntry`. Returns
-    /// `{ "signedAuthEntry": String, "signerAddress"?: String }`, where
-    /// `signedAuthEntry` is the base64-encoded 64-byte ed25519 signature over
-    /// `SHA256(preimage_bytes)` of the received bytes.  The caller assembles the
-    /// signature into the final `SorobanAuthorizationEntry`.
-    ///
-    /// # Arguments
-    ///
-    /// - `preimage_xdr`: base64-encoded `HashIdPreimage` of the entry (not a
-    ///   full `SorobanAuthorizationEntry`): envelope type 9
-    ///   (`SorobanAuthorization`) or type 10 (`SorobanAuthorizationWithAddress`,
-    ///   CAP-71); every other preimage case is refused. The preimage does not
-    ///   carry the credential arm: a type 10 preimage is signed only when it
-    ///   is bound to the signing key's `ScAddress::Account`, whichever
-    ///   credential type the entry uses, and a preimage bound to any other
-    ///   address is refused with `InvalidAddress`.
-    /// - `network_passphrase`: optional; must match profile if provided.
-    /// - `address`: optional; validated against the active address if provided.
+    /// Returns `{ "signedAuthEntry": "<base64 signature>", "signerAddress": "G..." }`.
+    /// The caller puts the signature into the entry.
     ///
     /// # Errors
     ///
-    /// Returns [`Sep43Error`] on XDR decode failure, a preimage case other than
-    /// envelope type 9 or 10, a type 10 preimage bound to another address,
-    /// passphrase mismatch, or signer error.
+    /// The errors of [`sign_auth_entry::dispatch`].
     async fn sign_auth_entry(
         &self,
         preimage_xdr: &str,
@@ -95,25 +95,13 @@ pub trait ModuleAdapter: Send + Sync {
         address: Option<&str>,
     ) -> Result<serde_json::Value, Sep43Error>;
 
-    /// Signs an arbitrary message string.
+    /// `signMessage`: signs a UTF-8 message by SEP-53.
     ///
-    /// Per SEP-43 v1.2.1 `signMessage`. Returns
-    /// `{ "signedMessage": String (base64), "signerAddress"?: String }`.
-    ///
-    /// # Arguments
-    ///
-    /// - `message` — the UTF-8 string to sign. Signed using the SEP-53 scheme:
-    ///   `SHA256("Stellar Signed Message:\n" || message)`.
-    /// - `network_passphrase` — optional per SEP-43 v1.2.1; if provided, must
-    ///   match the active profile's passphrase (validation gate only — the
-    ///   passphrase is not mixed into the signed bytes; message signing is
-    ///   network-independent).
-    /// - `address` — optional; validated against the active address if provided.
+    /// Returns `{ "signedMessage": "<base64 signature>", "signerAddress": "G..." }`.
     ///
     /// # Errors
     ///
-    /// Returns [`Sep43Error`] if the message is empty, the passphrase mismatches,
-    /// or the signer fails.
+    /// The errors of [`sign_message::dispatch`].
     async fn sign_message(
         &self,
         message: &str,
@@ -121,49 +109,27 @@ pub trait ModuleAdapter: Send + Sync {
         address: Option<&str>,
     ) -> Result<serde_json::Value, Sep43Error>;
 
-    /// Returns the active network name and passphrase.
-    ///
-    /// Per SEP-43 v1.2.1 `getNetwork`. Returns
-    /// `{ "network": String, "networkPassphrase": String }`.
+    /// `getNetwork`: returns `{ "network": "...", "networkPassphrase": "..." }`.
     ///
     /// # Errors
     ///
-    /// Returns [`Sep43Error`] if the profile's network configuration is
-    /// invalid (should never occur in practice given profile validation at
-    /// load time).
+    /// [`Sep43Error`] when an implementation cannot read its network.
+    /// [`StellarAgentModule`] does not fail here.
     async fn get_network(&self) -> Result<serde_json::Value, Sep43Error>;
 }
 
-/// Concrete SEP-43 `ModuleInterface` implementation for the Stellar agent wallet.
-///
-/// Holds an `Arc<Profile>` (the active wallet profile, which carries the
-/// `network_passphrase`, `chain_id`, and `mcp_signer_default` fields) and
-/// a boxed `Signer` for the active signing key.
-///
-/// # Construction
-///
-/// Use [`StellarAgentModule::new`].
-///
-/// # Dispatch
-///
-/// Each of the five [`ModuleAdapter`] methods delegates to the corresponding
-/// submodule (`module::get_address`, `module::sign_transaction`, etc.).
+/// The SEP-43 methods for one profile and its signing key.
 pub struct StellarAgentModule {
-    pub(crate) profile: Arc<Profile>,
-    pub(crate) signer: Arc<dyn Signer + Send + Sync>,
+    profile: Arc<Profile>,
+    signer: Arc<dyn Signer + Send + Sync>,
 }
 
 impl StellarAgentModule {
-    /// Constructs a `StellarAgentModule` from an active profile and signer.
+    /// Binds a profile to the key that signs for it.
     ///
-    /// # Arguments
-    ///
-    /// - `profile` — the active wallet profile.
-    /// - `signer` — the signing key; must implement [`Signer`] and be `Send + Sync`.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// The caller makes sure that `signer` holds the key of
+    /// `profile.mcp_signer_default`. `getAddress` reports the profile's address, and
+    /// the signing methods report the key of `signer`; nothing here compares them.
     pub fn new(profile: Arc<Profile>, signer: Arc<dyn Signer + Send + Sync>) -> Self {
         Self { profile, signer }
     }
@@ -224,7 +190,7 @@ impl ModuleAdapter for StellarAgentModule {
     }
 
     async fn get_network(&self) -> Result<serde_json::Value, Sep43Error> {
-        get_network::dispatch(&self.profile)
+        Ok(get_network::dispatch(&self.profile))
     }
 }
 
@@ -241,10 +207,40 @@ mod tests {
 
     use std::sync::Arc;
 
+    use stellar_agent_core::error::AuthError;
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_network::signing::SoftwareSigningKey;
+    use stellar_agent_network::signing::test_doubles::CountingSigner;
 
     use super::*;
+
+    /// A mainnet and a protected testnet profile, each with the error
+    /// variant a signing dispatch refuses it with and its wire code.
+    pub(super) fn refused_profiles() -> [(Profile, Sep43Error, &'static str); 2] {
+        [
+            (
+                Profile::builder_mainnet(
+                    "https://rpc.example",
+                    "svc",
+                    "acct",
+                    "nonce-svc",
+                    "nonce-acct",
+                )
+                .build(),
+                Sep43Error::MainnetSigningForbidden {
+                    detail: String::new(),
+                },
+                "sep43.mainnet_signing_forbidden",
+            ),
+            (
+                Profile::builder_testnet("svc", "acct", "nonce-svc", "nonce-acct")
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                    .build(),
+                Sep43Error::ProtectedSigningForbidden,
+                "sep43.protected_signing_forbidden",
+            ),
+        ]
+    }
 
     fn test_module() -> StellarAgentModule {
         // Account is empty so that get_address returns MissingAddress.
@@ -326,6 +322,24 @@ mod tests {
             matches!(result, Err(Sep43Error::InvalidMessage { .. })),
             "got: {result:?}"
         );
+    }
+
+    /// A signer that cannot return its key is refused as `SignerUnavailable`
+    /// by the address and key check every signing method runs.
+    #[tokio::test]
+    async fn resolve_and_check_signer_refuses_an_unreadable_key_as_signer_unavailable() {
+        let err = resolve_and_check_signer(&CountingSigner::locked([7; 32]), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Sep43Error::SignerUnavailable { detail }
+                    if detail.contains(&AuthError::KeyringLocked.to_string())
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(err.sep43_code(), -1);
     }
 
     #[tokio::test]

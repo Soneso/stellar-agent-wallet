@@ -1,19 +1,8 @@
 # stellar-agent-sep7
 
-SEP-7 `web+stellar:` inbound URI parsing and anti-phishing signature verification for the stellar-agent-wallet.
+Reads `web+stellar:` links (SEP-7), with which a website asks a wallet to pay or to sign. It checks the link and the signature of its origin, and describes the request.
 
-This crate receives `web+stellar:tx/pay?<params>` URIs from untrusted dApps, parses them into a structured preview with strict validation, and optionally verifies the dApp signature against a freshly fetched `stellar.toml`. It never signs a URI, never auto-POSTs to a callback endpoint, never submits a transaction automatically, and never uses a cached `stellar.toml` for signature verification.
+You can use this crate on its own; it is also a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet). It never signs or submits. A failed signature check is a result and no error, and a signed link stays valid when it is repeated: your application must check the result and detect repeats. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-SEP-7 signatures carry no nonce or timestamp, so they authenticate origin and protect integrity but do not prevent replay; the parse tool is stateless, and the operator or MCP host layer must enforce idempotency if replay protection is needed.
-
-It is part of the stellar-agent-wallet workspace. Most users interact with it through the `stellar_sep7_parse_uri` tool in `stellar-agent-mcp` rather than directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-sep7)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

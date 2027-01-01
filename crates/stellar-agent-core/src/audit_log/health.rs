@@ -1,38 +1,13 @@
-//! Shared audit-writer health handle for session-level degradation signalling.
+//! Session-level flag that an audit row was dropped.
 //!
-//! Provides [`AuditWriterHealth`] (the owner) and [`AuditWriterHealthHandle`]
-//! (a cheap-clone read/write view) so that free-standing helpers that do not
-//! hold a [`crate::audit_log::writer::AuditWriter`] reference can still set
-//! the session-level degraded latch when a mutex-poison event drops an audit
-//! row.
+//! A caller that finds the audit-writer mutex poisoned cannot write its row.
+//! It marks the session degraded through an [`AuditWriterHealthHandle`], so the
+//! loss stays visible in this process. The flag lives in memory only: another
+//! process, such as the `audit verify` command, never sees it.
 //!
-//! # Design
-//!
-//! `AuditWriterHealth` owns the `Arc<AtomicBool>` for the degraded flag.
-//! `AuditWriterHealthHandle` is a newtype `(Arc<AuditWriterHealth>)` that
-//! provides the public read/write API; callers hold handles, not direct
-//! references to the owner.  The newtype wrapper gives explicit `clone()`
-//! semantics (cost visible at call sites) and keeps the write path
-//! (`mark_degraded`) pub(crate)-scoped from the owner module so external crates
-//! cannot set the flag directly.
-//!
-//! # Ordering rationale
-//!
-//! `Ordering::Relaxed` is correct for both the `swap` in `mark_degraded` and
-//! the `load` in `is_degraded` because:
-//!
-//! 1. The underlying `Mutex::lock()` result that precedes every call to
-//!    `mark_degraded` already carries its own happens-before ordering.
-//! 2. The flag is a **write-once monotone latch** — no other shared state is
-//!    published through it; it is a pure observability signal.
-//! 3. The `swap`-and-warn idiom in `mark_degraded` uses the prior-value return
-//!    of `swap` to make the warning one-shot independent of memory ordering.
-//!
-//! # No on-chain analogue
-//!
-//! `AuditWriterHealth` is a wallet-side observability primitive.  On-chain
-//! smart-account contracts and companion SDKs have no audit-log or degradation
-//! concept.
+//! The flag only goes from `false` to `true`, and no other data is published
+//! through it, so `Ordering::Relaxed` is enough. `swap` returns the prior
+//! value, so exactly one call logs the warning.
 
 use std::sync::{
     Arc,
@@ -41,29 +16,13 @@ use std::sync::{
 
 use tracing::warn;
 
-// ── AuditWriterHealth ─────────────────────────────────────────────────────────
-
-/// Owner of the session-level audit-writer degradation flag.
-///
-/// Holds the shared `Arc<AtomicBool>` and exposes cheap-clone handles via
-/// [`AuditWriterHealth::handle`].  The owner is typically created once per
-/// session and stored as a field; handles are distributed to free-standing
-/// helpers that lack access to the full manager.
+/// Owner of the session's degradation flag.
 pub struct AuditWriterHealth {
     degraded: Arc<AtomicBool>,
 }
 
 impl AuditWriterHealth {
-    /// Creates a new `AuditWriterHealth` in the non-degraded state.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_core::audit_log::health::AuditWriterHealth;
-    ///
-    /// let health = AuditWriterHealth::new();
-    /// assert!(!health.is_degraded());
-    /// ```
+    /// Creates the flag in the non-degraded state.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -71,72 +30,37 @@ impl AuditWriterHealth {
         }
     }
 
-    /// Returns a cheap-clone handle to this health instance.
-    ///
-    /// The handle shares the same `Arc<AtomicBool>` as the owner; any call to
-    /// [`AuditWriterHealthHandle::mark_degraded`] through the handle is
-    /// immediately visible through [`AuditWriterHealth::is_degraded`] on the
-    /// owner (and vice versa).
-    ///
-    /// Handles are cheap to clone: only an `Arc` reference count is incremented.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_core::audit_log::health::AuditWriterHealth;
-    ///
-    /// let health = AuditWriterHealth::new();
-    /// let handle = health.handle();
-    /// handle.mark_degraded();
-    /// assert!(health.is_degraded());
-    /// ```
+    /// Returns a handle that shares this flag.
     #[must_use]
     pub fn handle(&self) -> AuditWriterHealthHandle {
-        AuditWriterHealthHandle(Arc::new(AuditWriterHealth {
-            degraded: Arc::clone(&self.degraded),
-        }))
+        AuditWriterHealthHandle(Arc::clone(&self.degraded))
     }
 
-    /// Returns `true` if the audit writer was marked degraded during this session.
-    ///
-    /// The flag is a write-once monotone latch: it transitions from `false` to
-    /// `true` on the first poison-detection event and never resets.
-    /// `Ordering::Relaxed` is appropriate — see module-level rustdoc for the
-    /// ordering rationale.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_core::audit_log::health::AuditWriterHealth;
-    ///
-    /// let health = AuditWriterHealth::new();
-    /// assert!(!health.is_degraded());
-    /// ```
+    /// Whether this flag was marked, through the owner or any of its handles.
     #[must_use]
     pub fn is_degraded(&self) -> bool {
-        self.degraded.load(Ordering::Relaxed)
+        is_degraded_flag(&self.degraded)
     }
 
-    /// Marks the audit writer as structurally degraded for the current session.
-    ///
-    /// Write-once monotone latch: subsequent calls are no-ops (the swap prior
-    /// value is `true`, so the warning is emitted only once).
-    ///
-    /// External callers may also use [`AuditWriterHealthHandle::mark_degraded`]
-    /// which delegates here through the shared `Arc`.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic.
+    /// Marks the session degraded. Only the first call on a flag logs the
+    /// warning, and the flag never resets.
     pub fn mark_degraded(&self) {
-        if !self.degraded.swap(true, Ordering::Relaxed) {
-            warn!(
-                target: "stellar_agent::audit",
-                "audit-log structurally degraded during this session (one or more audit rows \
-                 were dropped due to writer poison). See `wallet audit-log verify` for forensic \
-                 integrity check."
-            );
-        }
+        mark_degraded_flag(&self.degraded);
+    }
+}
+
+fn is_degraded_flag(degraded: &AtomicBool) -> bool {
+    degraded.load(Ordering::Relaxed)
+}
+
+fn mark_degraded_flag(degraded: &AtomicBool) {
+    if !degraded.swap(true, Ordering::Relaxed) {
+        warn!(
+            target: "stellar_agent::audit",
+            "audit-log structurally degraded during this session: this process lost one or \
+             more audit rows, and its poisoned audit writer never recovers. Restart the \
+             process. `stellar-agent audit verify` checks only the rows that were written."
+        );
     }
 }
 
@@ -146,65 +70,22 @@ impl Default for AuditWriterHealth {
     }
 }
 
-// ── AuditWriterHealthHandle ───────────────────────────────────────────────────
-
-/// Cheap-clone handle to a shared [`AuditWriterHealth`] instance.
-///
-/// Callers that need to mark the audit writer degraded but do not hold the full
-/// manager accept `Option<&AuditWriterHealthHandle>` and call
-/// `handle.mark_degraded()` on the poison path.
-///
-/// Cloning a handle is `O(1)` — only the `Arc` reference count is incremented.
+/// Clonable handle that shares the flag of an [`AuditWriterHealth`].
 #[derive(Clone)]
-pub struct AuditWriterHealthHandle(Arc<AuditWriterHealth>);
+pub struct AuditWriterHealthHandle(Arc<AtomicBool>);
 
 impl AuditWriterHealthHandle {
-    /// Returns `true` if the audit writer was marked degraded during this session.
-    ///
-    /// Delegates to [`AuditWriterHealth::is_degraded`]; see that method's
-    /// rustdoc for the ordering rationale.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_core::audit_log::health::AuditWriterHealth;
-    ///
-    /// let health = AuditWriterHealth::new();
-    /// let handle = health.handle();
-    /// assert!(!handle.is_degraded());
-    /// ```
+    /// Whether the shared flag was marked.
     #[must_use]
     pub fn is_degraded(&self) -> bool {
-        self.0.is_degraded()
+        is_degraded_flag(&self.0)
     }
 
-    /// Marks the audit writer as structurally degraded for the current session.
-    ///
-    /// Write-once monotone latch: subsequent calls are no-ops.  The structured
-    /// warning is emitted at most once per session via the `stellar_agent::audit`
-    /// tracing target.
-    ///
-    /// # Panics
-    ///
-    /// Does not panic.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use stellar_agent_core::audit_log::health::AuditWriterHealth;
-    ///
-    /// let health = AuditWriterHealth::new();
-    /// let handle = health.handle();
-    /// handle.mark_degraded();
-    /// handle.mark_degraded(); // second call is a no-op (no duplicate warning)
-    /// assert!(health.is_degraded());
-    /// ```
+    /// Marks the session degraded, as [`AuditWriterHealth::mark_degraded`] does.
     pub fn mark_degraded(&self) {
-        self.0.mark_degraded();
+        mark_degraded_flag(&self.0);
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -213,26 +94,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_health_starts_non_degraded() {
-        let health = AuditWriterHealth::new();
-        assert!(!health.is_degraded());
-    }
-
-    #[test]
     fn mark_degraded_transitions_flag_to_true() {
         let health = AuditWriterHealth::new();
         health.mark_degraded();
         assert!(health.is_degraded());
-    }
-
-    #[test]
-    fn handle_shares_flag_with_owner() {
-        let health = AuditWriterHealth::new();
-        let handle = health.handle();
-        assert!(!handle.is_degraded());
-        handle.mark_degraded();
-        assert!(health.is_degraded());
-        assert!(handle.is_degraded());
     }
 
     #[test]
@@ -249,6 +114,7 @@ mod tests {
         h1.mark_degraded();
 
         assert!(health.is_degraded());
+        assert!(h1.is_degraded());
         assert!(h2.is_degraded());
         assert!(h3.is_degraded());
     }
@@ -277,12 +143,11 @@ mod tests {
     /// test harness a callsite shared with concurrently-running tests can
     /// transiently read a stale "never interested" state, dropping an event
     /// a scoped subscriber would accept. The retry bounds that third-party
-    /// nondeterminism; the invariant asserted is unchanged — every fresh
+    /// nondeterminism; the invariant asserted is unchanged. Every fresh
     /// instance emits the warning on its first transition, exactly once.
     #[test]
     fn mark_degraded_first_transition_warns_with_the_session_message() {
         const ATTEMPTS: usize = 20;
-        let mut last_logs = String::new();
         for _ in 0..ATTEMPTS {
             let health = AuditWriterHealth::new();
             let logs = stellar_agent_test_support::with_captured_logs(|| {
@@ -298,16 +163,20 @@ mod tests {
                      per instance: {logs}"
                 );
                 assert!(
-                    logs.contains("audit rows"),
-                    "warning must explain that rows were dropped: {logs}"
+                    logs.contains("this process lost one or more audit rows")
+                        && logs.contains("Restart the process.")
+                        && logs.contains(
+                            "`stellar-agent audit verify` checks only the rows that were written"
+                        ),
+                    "the warning must name the loss, the restart, and what the \
+                     verification covers: {logs}"
                 );
                 return;
             }
-            last_logs = logs;
         }
         panic!(
             "no capture attempt observed the session-degraded warning after \
-             {ATTEMPTS} fresh instances; last capture: {last_logs:?}"
+             {ATTEMPTS} fresh instances"
         );
     }
 }

@@ -1,254 +1,218 @@
-//! `stellar-agent profile enroll-signer` — import an operator-held ed25519
-//! seed into the profile's MCP signer keyring entry.
+//! `profile enroll-signer`: stores the secret key that the agent signs with.
 //!
-//! Every MCP fund-movement tool and the keyring-signing CLI verbs resolve their
-//! signer via `signer_from_keyring(&profile.mcp_signer_default, …)`.  That entry
-//! stores the seed as an `S…` ed25519 secret-key strkey — the exact form
-//! `signer_from_keyring` parses back with `PrivateKey::from_string`.  No other
-//! shipped command writes it, so on a clean install all MCP signing fails.
-//! The enrolled-signer loader reports `auth.enrolled_identity_unusable`
-//! (`missing`) when the identity record is absent.  After the record passes
-//! validation, a missing seed reports `auth.keyring_not_found`.  This command
-//! closes that gap: it reads the operator's S-strkey from a named environment variable,
-//! derives the public address, and stores the S-strkey at the profile's
-//! `mcp_signer_default` coordinate.
+//! # Which key a profile accepts
 //!
-//! # Account-as-identity
+//! `mcp_signer_default.account` in the profile file is both the keyring account
+//! and the address that the signer loader requires of the stored seed. A new
+//! profile holds the placeholder `"default"` there.
 //!
-//! The `mcp_signer_default` coordinate's `account` field is both the keyring
-//! account name and the G-strkey identity that `signer_from_keyring` verifies
-//! the loaded seed against.  `stellar-agent profile init` mints new profiles
-//! with the literal placeholder account `"default"` because the signer's
-//! eventual G-strkey is not known until a seed is enrolled.  Enrollment
-//! classifies the coordinate from its RAW ON-DISK value
-//! (`loader::read_signer_ref`) — never from the environment-merged load, so a
-//! transient `STELLAR_AGENT_*` overlay cannot influence what gets persisted
-//! into the trust root — and resolves three cases:
+//! - The placeholder is replaced once, by the address of the first key.
+//! - A G-strkey is a pin. Only the key with that address may be enrolled, so an
+//!   established signer never changes without an edit of the profile file.
+//! - Anything else is a broken pin. It is refused and not treated as a
+//!   placeholder.
 //!
-//! - **Placeholder** (`account` is exactly the literal `"default"`) — this is
-//!   the coordinate's first enrollment.  `loader::pin_signer_account` patches
-//!   ONLY `mcp_signer_default.account` in the on-disk document to the derived
-//!   G-strkey (every other stored key survives verbatim), BEFORE the keyring
-//!   write, so `signer_from_keyring` resolves correctly the moment the
-//!   profile is next loaded.  Persisting the account first keeps the flow
-//!   convergent: if the process dies between the two writes, the account
-//!   already equals the derived address, so re-running enroll-signer takes
-//!   the "pinned" branch below and simply retries the keyring write.  Every
-//!   local identity refusal precedes the pin. Later storage failures can leave
-//!   a pinned account or an incomplete enrollment, as described below.
-//! - **Pinned** (`account` parses as a G-strkey — set by a prior enrollment,
-//!   or by an operator who hand-edited the TOML) — enrollment refuses unless
-//!   the supplied seed derives to that exact address, printing the address to
-//!   set `account` to.  A different secret can never silently redirect an
-//!   already-established signer identity, and the profile TOML is never
-//!   rewritten in this branch.
-//! - **Malformed** (anything else — a typo'd or truncated strkey, an
-//!   M-strkey, stray whitespace) — refused with
-//!   `enroll_signer.account_malformed` rather than treated as a placeholder:
-//!   a broken pin is surfaced to the operator, never silently replaced.
+//! # Order of the writes
 //!
-//! `EnrollSignerData::account_populated` reports which branch a given run took.
+//! The pin comes first, then the seed, then the identity record. Every check of
+//! the input comes before the pin. An interrupted run therefore leaves a state
+//! that a second run or `--repair-identity` completes.
 //!
-//! # Identity record
+//! The pin does not replace a different address that another command wrote after
+//! this run read the profile file. The run is then refused with
+//! `profile.signer_already_pinned`. A profile file that cannot be saved ends the
+//! run with `io.profile_save`. In both cases no seed is written.
 //!
-//! After the seed write, enrollment writes the signer identity record
-//! with its profile and chain at the signer's service,
-//! account `enrolled-identity`, and records a `signer_identity_enrolled` audit
-//! row. Protected authorization reads the enrolled key from that record, never
-//! from the seed. Success is reported only after the record is written. When
-//! the record write fails, the seed and the pin stay as written, and the run
-//! reports `profile.enroll_signer_identity_incomplete` with the remedy.
-//!
-//! A `--force` replacement removes the old record before it writes the seed.
-//! If the removal succeeds and the seed write fails, the run reports the same
-//! code and leaves the seed coordinate unchanged. A previous seed kept there
-//! can be repaired with `--repair-identity` when it derives to the pin, or
-//! replaced by a re-run with `--force`. With no previous seed, a plain re-run
-//! enrolls. When the removal finds no record, a failed seed write keeps its
-//! keyring error code.
-//!
-//! `--repair-identity` is that remedy. It classifies the one stored record
-//! snapshot before reading the existing seed through the zeroizing keyring
-//! loader, requires the seed to derive to the on-disk pin, and
-//! writes only the identity record. A version 2 record is left unchanged only
-//! when it names this profile, chain and pinned key; any other stored record
-//! refuses. A version 1 record requires a new enrollment with `--force` on
-//! standard testnet or `profile bind-signer` on a protected profile. The seed and the pin are never
-//! written by a repair. Seed possession does not prove an owner binding.
-//!
-//! # Secret handling
-//!
-//! The environment is read once into a zeroizing snapshot. The shared ceremony
-//! derives the public key from that snapshot, and enrollment writes those same
-//! bytes to the platform keyring. Wallet seed memory follows the profile's mlock
-//! setting; the input string itself is zeroizing, not memory-locked.
-//! The seed is never returned, logged, or placed in the JSON envelope — only
-//! the derived public address (G-strkey) and the keyring coordinate are
-//! reported.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "enrolled": true,
-//!     "public_address": "G...",
-//!     "keyring_service": "stellar-agent-signer-default",
-//!     "keyring_account": "G...",
-//!     "replaced": false,
-//!     "account_populated": true
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
+//! The identity record names the enrolled key, the profile and the chain.
+//! Protected authorization reads the key from that record and never from the
+//! seed.
 
 use std::path::PathBuf;
 
 use clap::Args;
-use keyring_core::Entry as KeyringEntry;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
 use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
-use stellar_agent_core::observability::RedactedStrkey;
-use stellar_agent_core::profile::loader;
+use stellar_agent_core::observability::{RedactedStrkey, redact_path_in_message};
+use stellar_agent_core::profile::name::{
+    ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
+};
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_identity_entry_ref};
 use stellar_agent_core::profile::signer_identity::{
     SignerIdentityRecord, SignerIdentityRecordError,
 };
-use stellar_agent_network::Signer as _;
+use stellar_agent_core::profile::{loader, owner_key};
 use stellar_agent_network::keyring::{
-    KeyringOperation, init_platform_keyring_store, read_keyring_string, signer_from_keyring,
-    write_keyring_string,
+    KeyringOperation, init_platform_keyring_store, map_keyring_operation_error,
+    read_keyring_string, signer_from_keyring, write_keyring_string,
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::signer_ceremony::resolve_software_signer_from_snapshot;
 use crate::common::{render, resolve_profile_name};
-use stellar_agent_core::observability::redact_path_in_message;
 
 use super::audit_emit::{emit_keyring_key_written, emit_signer_identity_enrolled};
+use super::key_ops::{check_expected_address, probe_keyring_entry};
 
-/// The literal placeholder account minted by `profile init` and the first-run
-/// fallback. Only this exact value is populated at enrollment; any other
-/// non-G-strkey value is refused as a malformed pin.
+/// The account of a signer reference that no key was enrolled for yet.
 use stellar_agent_core::profile::schema::SIGNER_PLACEHOLDER_ACCOUNT as PLACEHOLDER_ACCOUNT;
 
-/// Arguments for `stellar-agent profile enroll-signer`.
-#[derive(Debug, Args)]
-#[non_exhaustive]
-pub(crate) struct EnrollSignerArgs {
-    /// Profile whose MCP signer entry should be enrolled.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A protected profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+/// The name of this command in the audit rows and in the memory-lock warning.
+const ENROLL_SIGNER_TOOL: &str = "profile_enroll_signer";
 
-    /// Name of the environment variable that holds the signer S-strkey.
-    ///
-    /// The flag takes the variable NAME, never the secret itself. Required
-    /// unless `--repair-identity` is given.
+pub(super) const IDENTITY_BOUND_ELSEWHERE: &str = "enroll_signer.identity_bound_elsewhere";
+
+pub(super) const ENTRY_EXISTS: &str = "enroll_signer.entry_exists";
+
+/// The code of an enrollment that ended without an identity record. The
+/// operator repairs it, so the message must name the repair.
+pub(super) const IDENTITY_INCOMPLETE: &str = "profile.enroll_signer_identity_incomplete";
+
+fn replace_signer_command(profile_name: &str) -> String {
+    format!(
+        "{} --force",
+        enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
+    )
+}
+
+const SIGNER_FIELD: &str = "mcp_signer_default";
+
+#[derive(Debug, Args)]
+struct RawEnrollSignerArgs {
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    profile: Option<String>,
+
+    /// Name of the environment variable that holds the secret key to store, never the key
+    /// itself.
     #[arg(
         long,
         value_name = "VAR",
         required_unless_present = "repair_identity",
         conflicts_with = "repair_identity"
     )]
-    pub(crate) secret_env: Option<String>,
+    secret_env: Option<String>,
 
-    /// Expected signer public address (G-strkey).
-    ///
-    /// When set, enrollment refuses unless the seed derives to this address —
-    /// a guard against enrolling the wrong secret.
-    #[arg(long, value_name = "G_STRKEY")]
-    pub(crate) expected_address: Option<String>,
+    #[arg(long, value_name = "G_STRKEY", help = help::EXPECTED_ADDRESS)]
+    expected_address: Option<String>,
 
-    /// Replace an already-enrolled entry.
-    ///
-    /// Without this flag, enrollment refuses when the keyring coordinate
-    /// already holds a value.
-    #[arg(long, default_value_t = false, conflicts_with = "repair_identity")]
-    pub(crate) force: bool,
+    #[arg(long, default_value_t = false, conflicts_with = "repair_identity", help = help::REPLACE_KEY)]
+    force: bool,
 
-    /// Write only the signer identity record of an existing enrollment.
-    ///
-    /// Loads the enrolled seed, requires it to derive to the profile's pinned
-    /// signer address, and writes the identity record. The seed and the pin
-    /// are left as they are. Refuses when a different record is stored.
+    /// Repair an enrollment that stopped halfway. Uses the stored key and changes neither key
+    /// nor address.
     #[arg(long, default_value_t = false)]
-    pub(crate) repair_identity: bool,
+    repair_identity: bool,
 }
 
-/// Success payload for the `enroll-signer` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EnrollSignerMode {
+    Enroll {
+        secret_env: String,
+        force: bool,
+    },
+    /// Write only the identity record, from the seed that is stored already.
+    RepairIdentity,
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub(crate) struct EnrollSignerArgs {
+    pub(crate) profile: Option<String>,
+    pub(crate) expected_address: Option<String>,
+    pub(crate) mode: EnrollSignerMode,
+}
+
+impl clap::Args for EnrollSignerArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        RawEnrollSignerArgs::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        RawEnrollSignerArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for EnrollSignerArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let raw = RawEnrollSignerArgs::from_arg_matches(matches)?;
+        let mode = if raw.repair_identity {
+            EnrollSignerMode::RepairIdentity
+        } else {
+            let secret_env = raw.secret_env.ok_or_else(|| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "--secret-env is required unless --repair-identity is given",
+                )
+            })?;
+            EnrollSignerMode::Enroll {
+                secret_env,
+                force: raw.force,
+            }
+        };
+        Ok(Self {
+            profile: raw.profile,
+            expected_address: raw.expected_address,
+            mode,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize)]
-struct EnrollSignerData {
-    /// Name of the profile whose signer was enrolled.
+pub(super) struct EnrollSignerData {
     profile: String,
-    /// Always `true` on success.
     enrolled: bool,
-    /// The G-strkey the enrolled seed derives to.
-    public_address: String,
-    /// Keyring service coordinate the seed was written to.
+    pub(super) public_address: String,
     keyring_service: String,
-    /// Keyring account coordinate the seed was written to (equals
-    /// `public_address`).
     keyring_account: String,
-    /// `true` when an existing entry was replaced (`--force`).
+    /// Whether `--force` wrote over an existing entry.
     replaced: bool,
-    /// The public address the replaced entry resolved to, when a prior entry
-    /// existed and its stored value could be parsed.  Absent otherwise.
+    /// The address of the replaced seed. It is absent when the old entry could
+    /// not be parsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_address: Option<String>,
-    /// `true` when the profile's on-disk `mcp_signer_default.account` was the
-    /// literal placeholder `"default"` and this run pinned it to the derived
-    /// public address (patching only that key in the profile file).  `false`
-    /// when the account already pinned a G-strkey identity (see
-    /// "Account-as-identity" in the module documentation).
+    /// The address that the identity record named before this run, when it is
+    /// another one and the keyring holds an entry under it. The entry was found
+    /// there, but it was not checked that it holds the key of that address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_key_kept: Option<String>,
+    /// Whether this run replaced the placeholder in the profile file.
     account_populated: bool,
-    /// Keyring account of the signer identity record written beside the seed.
     identity_keyring_account: String,
-    /// The owner ceremony needed before protected signing; absent on standard testnet.
+    /// The owner must bind the signer of a protected profile before it can
+    /// sign. Empty on a standard profile.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     next_steps: Vec<String>,
 }
 
-/// Success payload for the `enroll-signer --repair-identity` envelope.
 #[derive(Debug, Serialize)]
 struct RepairIdentityData {
-    /// Name of the profile whose identity record was repaired.
     profile: String,
-    /// The pinned signer address the existing seed derives to.
     public_address: String,
-    /// Keyring service of the identity record.
     keyring_service: String,
-    /// Keyring account of the identity record.
     keyring_account: String,
-    /// `true` when this run wrote the record; `false` when a matching record
-    /// was already stored.
+    /// Whether this run wrote the record. A matching record is left as it is.
     written: bool,
 }
 
-/// Runs `stellar-agent profile enroll-signer`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum EnrollSignerOutcome {
+    Enrolled(EnrollSignerData),
+    Repaired(RepairIdentityData),
+}
+
 pub(crate) async fn run(args: &EnrollSignerArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -263,9 +227,6 @@ pub(crate) async fn run(args: &EnrollSignerArgs) -> i32 {
     .await
 }
 
-/// Enrollment with profile access, keyring initialization, the sole secret
-/// snapshot acquisition, and output injected. Production uses the real environment read and
-/// raw profile patch; tests can observe refusals against a temporary profile.
 #[allow(
     clippy::too_many_arguments,
     reason = "each injected dependency is a seam the tests drive on its own"
@@ -295,338 +256,375 @@ where
     ReadSecret: Fn(&str) -> Result<String, std::env::VarError>,
     WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved = resolve_profile_name(args.profile.as_deref());
-    let profile_name = resolved.name.clone();
-
-    // Reconcile the profile and raw coordinates, then derive a normal-enrollment
-    // candidate and check the expected address and pin before keyring initialization.
-    // The env-merged load supplies the audit-emission context at the end of
-    // the flow; every enrollment DECISION below uses the raw on-disk signer
-    // reference instead, so environment overlays stay load-time-only.
-    // Reconciled in the CALLER of the injected loader: several test closures
-    // ignore the name they are handed, so a check placed inside one would be
-    // bypassed by every test that supplies it.
-    let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::debug!(error = %e, "profile access refused");
-            return render::write_envelope(out, &profile_access_envelope(&e), 1);
+    let outcome: Result<EnrollSignerOutcome, Envelope<()>> = async {
+        // The loaded profile decides the protection rules. The signer reference
+        // comes from the file alone, so that an environment override cannot
+        // change what is enrolled.
+        //
+        // The name check stands here and not in the injected loader, because a
+        // test loader that ignores the name would skip it.
+        let profile =
+            reconcile_loaded_profile(load_profile(&resolved.name), &resolved).map_err(|e| {
+                tracing::debug!(error = %e, "profile access refused");
+                profile_access_envelope(&e)
+            })?;
+        let signer_ref = stored_signer_ref(&resolved.name, read_raw_signer_ref)?;
+        check_signer_coordinate(&profile, &resolved.name, &signer_ref)?;
+        let target = EnrollmentTarget {
+            profile: &profile,
+            profile_name: &resolved.name,
+            signer_ref: &signer_ref,
+            tool: ENROLL_SIGNER_TOOL,
+        };
+        match &args.mode {
+            EnrollSignerMode::RepairIdentity => {
+                check_repair_target(&target, args.expected_address.as_deref())?;
+                init_keyring().map_err(|e| Envelope::err(&e))?;
+                repair_identity(&target, write_identity)
+                    .await
+                    .map(EnrollSignerOutcome::Repaired)
+            }
+            EnrollSignerMode::Enroll { secret_env, force } => {
+                let signer =
+                    signer_from_secret_env(secret_env, read_secret, &profile, ENROLL_SIGNER_TOOL)
+                        .await
+                        .map_err(|e| Envelope::err(&e))?;
+                check_expected_address(
+                    "enroll_signer",
+                    args.expected_address.as_deref(),
+                    &signer.address,
+                    &format!("the seed in '{secret_env}' derives to"),
+                )?;
+                check_signer_account(&target, &signer.address)?;
+                init_keyring().map_err(|e| Envelope::err(&e))?;
+                enroll(&target, signer, *force, pin_signer, write_identity)
+                    .await
+                    .map(EnrollSignerOutcome::Enrolled)
+            }
         }
-    };
+    }
+    .await;
+    match outcome {
+        Ok(data) => render::write_envelope(out, &Envelope::ok(data), 0),
+        Err(refusal) => render::write_envelope(out, &refusal, 1),
+    }
+}
 
-    // ── Raw on-disk signer reference ───────────────────────────────────────────
-    // Classification (placeholder vs pinned) and the pin itself operate on
-    // the stored document alone: a `STELLAR_AGENT_MCP_SIGNER_DEFAULT`
-    // environment overlay can redirect a load, but must never influence what
-    // enrollment persists into the trust root.
-    let signer_ref = match read_raw_signer_ref(&profile_name) {
-        Ok(r) => r,
-        Err(loader::ProfileLoadError::NotFound) => {
-            let err = WalletError::Validation(ValidationError::ProfileNotFound);
-            return render::write_envelope(out, &Envelope::<()>::err(&err), 1);
-        }
-        // An unreadable or malformed stored document is operator-correctable
-        // input, not a wallet defect, so it stays in the validation class with
-        // its cause carried — the same rule the profile load above follows.
-        Err(e) => {
-            let err = WalletError::Validation(ValidationError::ConfigInvalid {
+pub(super) struct EnrollmentTarget<'a> {
+    pub(super) profile: &'a Profile,
+    pub(super) profile_name: &'a str,
+    /// The reference in the file, from [`stored_signer_ref`]. Never take it
+    /// from the loaded profile, which can carry an environment override.
+    pub(super) signer_ref: &'a KeyringEntryRef,
+    /// The command that the audit rows name.
+    pub(super) tool: &'static str,
+}
+
+/// A signer secret that was checked, with its key and address.
+///
+/// The type has no `Debug`, so that the secret cannot reach a log through it.
+pub(super) struct CheckedSigner {
+    secret: Zeroizing<String>,
+    public_key: [u8; 32],
+    address: String,
+}
+
+/// Derives the key of `secret` under the wallet settings of `profile`.
+///
+/// The returned value keeps the same text that was checked, so the caller
+/// stores what it checked. `tool` names the command in the memory-lock warning.
+///
+/// # Errors
+///
+/// [`ValidationError::SecretEnvInvalid`] for a value that is no S-strkey, and
+/// the refusals of the wallet unlock.
+pub(super) async fn check_signer_secret(
+    secret: Zeroizing<String>,
+    profile: &Profile,
+    tool: &str,
+) -> Result<CheckedSigner, WalletError> {
+    let outcome = resolve_software_signer_from_snapshot(&secret, tool, profile).await?;
+    Ok(CheckedSigner {
+        secret,
+        public_key: outcome.public_key.0,
+        address: outcome.public_key.to_string().to_string(),
+    })
+}
+
+/// Reads the variable `secret_env` once and checks its value.
+///
+/// # Errors
+///
+/// [`ValidationError::SecretEnvNotSet`] for a variable that is missing or is
+/// not text, and the errors of [`check_signer_secret`].
+pub(super) async fn signer_from_secret_env(
+    secret_env: &str,
+    read_secret: impl Fn(&str) -> Result<String, std::env::VarError>,
+    profile: &Profile,
+    tool: &str,
+) -> Result<CheckedSigner, WalletError> {
+    let secret = read_secret(secret_env)
+        .map(Zeroizing::new)
+        .map_err(|_| WalletError::Validation(ValidationError::SecretEnvNotSet))?;
+    check_signer_secret(secret, profile, tool).await
+}
+
+/// Reads the signer reference from the profile file, without environment
+/// overrides.
+///
+/// `STELLAR_AGENT_MCP_SIGNER_DEFAULT` can redirect a load of a standard testnet
+/// profile. It must not decide which address enrollment writes into the file.
+pub(super) fn stored_signer_ref(
+    profile_name: &str,
+    read_raw_signer_ref: impl Fn(&str) -> Result<KeyringEntryRef, loader::ProfileLoadError>,
+) -> Result<KeyringEntryRef, Envelope<()>> {
+    read_raw_signer_ref(profile_name).map_err(|error| {
+        let refusal = match error {
+            loader::ProfileLoadError::DeletionPending { .. } => error.to_validation_error(),
+            loader::ProfileLoadError::NotFound => ValidationError::ProfileNotFound,
+            // The operator can repair the file, so this is a validation error
+            // and not a defect of the wallet.
+            e => ValidationError::ConfigInvalid {
                 component: "profile",
                 reason: redact_path_in_message(&format!(
                     "failed to read the on-disk signer reference for profile \
                      '{profile_name}': {e}"
                 )),
-            });
-            return render::write_envelope(out, &Envelope::<()>::err(&err), 1);
-        }
-    };
-
-    if let Err(e) = stellar_agent_core::profile::owner_key::refuse_policy_pin_coordinate(
-        &signer_ref,
-        "mcp_signer_default",
-    ) {
-        return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-    }
-    if let Err(e) = stellar_agent_core::profile::owner_key::refuse_installation_key_coordinate(
-        &signer_ref,
-        "mcp_signer_default",
-    ) {
-        return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-    }
-    if profile.protection_requirements().is_protected()
-        && signer_ref.service != KeyringEntryRef::default_signer(&profile_name).service
-    {
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "enroll_signer.coordinate_not_canonical",
-                "enrollment for a profile with mainnet protections requires the profile's canonical signer service",
-            ),
-            1,
-        );
-    }
-    let candidate = if args.repair_identity {
-        if signer_ref.is_signer_placeholder()
-            || stellar_strkey::ed25519::PublicKey::from_string(&signer_ref.account).is_err()
-        {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    "enroll_signer.repair_unpinned",
-                    format!(
-                        "profile '{profile_name}' pins no signer address at \
-                         `mcp_signer_default.account`, so there is no enrollment to repair. \
-                         Enroll the signer with `stellar-agent profile enroll-signer --profile \
-                         {profile_name} --secret-env <VAR>`."
-                    ),
-                ),
-                1,
-            );
-        }
-
-        if let Err(envelope) = check_expected_address(
-            args.expected_address.as_deref(),
-            &signer_ref.account,
-            "the pinned signer",
-        ) {
-            return render::write_envelope(out, &envelope, 1);
-        }
-        None
-    } else {
-        // The Option type permits absence; clap requires this argument unless repairing.
-        // This branch is unreachable through clap.
-        let Some(secret_env) = args.secret_env.as_deref() else {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    "enroll_signer.secret_env_required",
-                    "--secret-env is required unless --repair-identity is given",
-                ),
-                1,
-            );
-        };
-
-        let s_strkey: Zeroizing<String> = match read_secret(secret_env) {
-            Ok(v) => Zeroizing::new(v),
-            Err(_) => {
-                return render::write_envelope(
-                    out,
-                    &Envelope::<()>::err(&WalletError::Validation(
-                        ValidationError::SecretEnvNotSet,
-                    )),
-                    1,
-                );
-            }
-        };
-
-        // ── Derive the public address from the env S-strkey ───────────────────────
-        // The same zeroizing input is validated here and persisted below.
-        let derived_g = match resolve_software_signer_from_snapshot(
-            &s_strkey,
-            "profile-enroll-signer",
-            &profile,
-        )
-        .await
-        {
-            Ok(outcome) => match outcome.signer.public_key().await {
-                Ok(pk) => pk.to_string().to_string(),
-                Err(e) => {
-                    return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-                }
             },
-            Err(e) => {
-                return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-            }
         };
+        Envelope::<()>::err(&WalletError::Validation(refusal))
+    })
+}
 
-        // ── Optional --expected-address guard (no write on mismatch) ──────────────
-        if let Err(envelope) = check_expected_address(
-            args.expected_address.as_deref(),
-            &derived_g,
-            &format!("the seed in '{secret_env}'"),
-        ) {
-            return render::write_envelope(out, &envelope, 1);
-        }
-
-        // ── Account-as-identity resolution ────────────────────────────────────────
-        // See "Account-as-identity" in the module documentation, evaluated on the
-        // RAW on-disk value: the literal placeholder `"default"` (the value
-        // `profile init` and the first-run fallback mint) is populated; a valid
-        // G-strkey is a pinned identity (refuse on mismatch, never rewrite); any
-        // other value is a malformed pin and is refused rather than replaced.
-        let account_is_pinned_identity =
-            stellar_strkey::ed25519::PublicKey::from_string(&signer_ref.account).is_ok();
-
-        if account_is_pinned_identity && signer_ref.account != derived_g {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    "enroll_signer.account_identity_mismatch",
-                    format!(
-                        "profile '{profile_name}' enrolls the MCP signer at account '{}', but the \
-                     supplied seed derives to '{derived_g}'. Set the profile's mcp_signer_default \
-                     account to '{derived_g}' (or supply the seed whose address is '{}') and \
-                     re-run; no entry was written.",
-                        signer_ref.account, signer_ref.account
-                    ),
-                ),
-                1,
-            );
-        }
-
-        if !account_is_pinned_identity && !signer_ref.is_signer_placeholder() {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    "enroll_signer.account_malformed",
-                    format!(
-                        "profile '{profile_name}' names a mcp_signer_default account that is \
-                     neither the placeholder '{PLACEHOLDER_ACCOUNT}' nor a valid G-strkey; a \
-                     malformed pin is refused rather than replaced. Set the profile's \
-                     mcp_signer_default account to '{PLACEHOLDER_ACCOUNT}' (to enroll fresh) or to \
-                     the signer's G-strkey, then re-run; no entry was written and the profile was \
-                     not modified."
-                    ),
-                ),
-                1,
-            );
-        }
-
-        Some((s_strkey, derived_g))
-    };
-
-    if let Err(e) = init_keyring() {
-        return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
-    }
-
-    // The protected record is checked before seed access, deletion or a write.
-    let existing_identity = match read_keyring_string(&signer_identity_entry_ref(&signer_ref)) {
-        Ok(value) => value,
-        Err(error) => return render::write_envelope(out, &Envelope::<()>::err(&error), 1),
-    };
-    let parsed_identity = existing_identity
-        .as_deref()
-        .map(SignerIdentityRecord::parse);
-    if parsed_identity
-        .as_ref()
-        .and_then(|result| result.as_ref().ok())
-        .and_then(|record| record.binding.as_ref())
-        .is_some_and(|binding| binding.profile != profile_name || binding.chain != profile.chain_id)
+/// Refuses a coordinate at which a signer key would destroy another secret, or
+/// on a protected profile, one that is not its own.
+fn check_signer_coordinate(
+    profile: &Profile,
+    profile_name: &str,
+    signer_ref: &KeyringEntryRef,
+) -> Result<(), Envelope<()>> {
+    owner_key::refuse_reserved_key_coordinate(signer_ref, SIGNER_FIELD)
+        .map_err(|e| Envelope::<()>::err(&e))?;
+    if profile.protection_requirements().is_protected()
+        && signer_ref.service != KeyringEntryRef::default_signer(profile_name).service
     {
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "enroll_signer.identity_bound_elsewhere",
-                "the signer identity serves another profile or chain",
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.coordinate_not_canonical",
+            "enrollment for a profile with mainnet protections requires the profile's canonical signer service",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a repair when the profile pins no address. No enrollment has started
+/// then, and a repair would have nothing to check the seed against.
+fn check_repair_target(
+    target: &EnrollmentTarget<'_>,
+    expected_address: Option<&str>,
+) -> Result<(), Envelope<()>> {
+    let EnrollmentTarget {
+        profile_name,
+        signer_ref,
+        ..
+    } = target;
+    if signer_ref.is_signer_placeholder()
+        || stellar_strkey::ed25519::PublicKey::from_string(&signer_ref.account).is_err()
+    {
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.repair_unpinned",
+            format!(
+                "profile '{profile_name}' pins no signer address at \
+                 `mcp_signer_default.account`, so there is no enrollment to repair. Enroll the \
+                 signer with `{}`.",
+                enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
             ),
-            1,
-        );
+        ));
     }
-    if args.repair_identity
-        && parsed_identity
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .is_some_and(|record| record.binding.is_none())
-    {
-        let remedy = if profile.protection_requirements().is_protected() {
+    check_expected_address(
+        "enroll_signer",
+        expected_address,
+        &signer_ref.account,
+        "the pinned signer derives to",
+    )
+}
+
+/// Refuses a signer whose address the profile file does not allow. The module
+/// header explains the three cases.
+fn check_signer_account(
+    target: &EnrollmentTarget<'_>,
+    derived_g: &str,
+) -> Result<(), Envelope<()>> {
+    let EnrollmentTarget {
+        profile_name,
+        signer_ref,
+        ..
+    } = target;
+    let account_is_pinned_identity =
+        stellar_strkey::ed25519::PublicKey::from_string(&signer_ref.account).is_ok();
+
+    if account_is_pinned_identity && signer_ref.account != derived_g {
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.account_identity_mismatch",
             format!(
-                "a version 1 record needs `stellar-agent profile bind-signer --profile \
-                 {profile_name} --owner-secret-env <VAR>`"
-            )
-        } else {
-            format!(
-                "a version 1 record needs a new enrollment: `stellar-agent profile \
-                 enroll-signer --profile {profile_name} --secret-env <VAR> --force`"
-            )
-        };
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err_raw("enroll_signer.identity_conflict", remedy),
-            1,
-        );
+                "profile '{profile_name}' enrolls the MCP signer at account '{}', but the \
+                 supplied seed derives to '{derived_g}'. Set the profile's mcp_signer_default \
+                 account to '{derived_g}' (or supply the seed whose address is '{}') and \
+                 re-run; no entry was written.",
+                signer_ref.account, signer_ref.account
+            ),
+        ));
     }
 
-    let Some((s_strkey, derived_g)) = candidate else {
-        return repair_identity(
-            &profile,
-            &profile_name,
-            &signer_ref,
-            parsed_identity.as_ref().map(Result::as_ref),
-            &write_identity,
-            out,
-        )
-        .await;
-    };
+    if !account_is_pinned_identity && !signer_ref.is_signer_placeholder() {
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.account_malformed",
+            format!(
+                "profile '{profile_name}' names a mcp_signer_default account that is \
+                 neither the placeholder '{PLACEHOLDER_ACCOUNT}' nor a valid G-strkey; a \
+                 malformed pin is refused rather than replaced. Set the profile's \
+                 mcp_signer_default account to '{PLACEHOLDER_ACCOUNT}' (to enroll fresh) or to \
+                 the signer's G-strkey, then re-run; no entry was written and the profile was \
+                 not modified."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the identity record at the signer service, and refuses one that is
+/// bound to another profile or chain.
+///
+/// Call this before the seed in the keyring is read and before the first write
+/// of an enrollment or a repair. `Some(Err(_))` is a record that does not parse,
+/// and the caller decides about it.
+fn stored_identity(
+    target: &EnrollmentTarget<'_>,
+) -> Result<Option<Result<SignerIdentityRecord, SignerIdentityRecordError>>, Envelope<()>> {
+    let stored = read_keyring_string(&signer_identity_entry_ref(target.signer_ref))
+        .map_err(|e| Envelope::<()>::err(&e))?;
+    let identity = stored.as_deref().map(SignerIdentityRecord::parse);
+    if let Some(Ok(record)) = &identity
+        && record.binding.as_ref().is_some_and(|binding| {
+            binding.profile != target.profile_name || binding.chain != target.profile.chain_id
+        })
+    {
+        return Err(Envelope::<()>::err_raw(
+            IDENTITY_BOUND_ELSEWHERE,
+            "the signer identity serves another profile or chain",
+        ));
+    }
+    Ok(identity)
+}
+
+/// The address in `identity`, the record of before this run, when it is not
+/// `address` and the keyring holds an entry under it.
+///
+/// Only `enroll-signer` looks, because `init` does not report the result. A
+/// failed look gives `None`: the answer is a hint and must not stop the
+/// enrollment.
+fn kept_previous_key(
+    target: &EnrollmentTarget<'_>,
+    identity: Option<Result<SignerIdentityRecord, SignerIdentityRecordError>>,
+    address: &str,
+) -> Option<String> {
+    if target.tool != ENROLL_SIGNER_TOOL {
+        return None;
+    }
+    let previous = identity?.ok()?.public_key_strkey();
+    if previous == address {
+        return None;
+    }
+    let previous_ref = KeyringEntryRef::new(target.signer_ref.service.clone(), previous);
+    let (_, present) = probe_keyring_entry(
+        &previous_ref,
+        |existing| drop(Zeroizing::new(existing)),
+        |detail| tracing::debug!("enroll-signer: entry of the previous key: {detail}"),
+    )
+    .ok()?;
+    present.then_some(previous_ref.account)
+}
+
+/// Writes the pin, the seed and the identity record, with their audit rows.
+///
+/// Open the keyring store first. This function does not compare the address
+/// with a pin, so a caller whose profile can hold one calls
+/// [`check_signer_account`] first.
+///
+/// The keyring account is the address, so `force` repairs the stored key and
+/// never changes the account. It also writes a new identity record without the
+/// owner's signature. The owner must therefore bind the signer of a protected
+/// profile again, even when the seed is the same.
+///
+/// The seed is never returned, logged or placed in the envelope.
+///
+/// # Errors
+///
+/// Returns the envelope to print. A refusal before the pin changes nothing. A
+/// later one keeps the pin. Its message says what else was written only when the
+/// seed or the identity record is left incomplete.
+pub(super) async fn enroll<PinSigner, WriteIdentity>(
+    target: &EnrollmentTarget<'_>,
+    signer: CheckedSigner,
+    force: bool,
+    pin_signer: PinSigner,
+    write_identity: WriteIdentity,
+) -> Result<EnrollSignerData, Envelope<()>>
+where
+    PinSigner: Fn(&str, &str) -> Result<PathBuf, loader::ProfileSaveError>,
+    WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
+{
+    let EnrollmentTarget {
+        profile,
+        profile_name,
+        signer_ref,
+        tool,
+    } = *target;
+    let CheckedSigner {
+        secret,
+        public_key,
+        address,
+    } = signer;
+    let identity = stored_identity(target)?;
     let account_populated = signer_ref.is_signer_placeholder();
 
-    let entry_ref = KeyringEntryRef::new(signer_ref.service.clone(), derived_g.clone());
+    let entry_ref = KeyringEntryRef::new(signer_ref.service.clone(), address.clone());
 
-    // ── Overwrite protection ──────────────────────────────────────────────────
-    let entry = match KeyringEntry::new(&entry_ref.service, &entry_ref.account) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::debug!("enroll-signer: keyring entry construction failed");
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err(
-                    &stellar_agent_network::keyring::map_keyring_operation_error(
-                        &e,
-                        KeyringOperation::Construct,
-                        &entry_ref.service,
-                    ),
-                ),
-                1,
-            );
-        }
-    };
+    // The keyring has no presence test that skips the value, so the old seed is
+    // cleared here.
+    let (entry, existing_present) = probe_keyring_entry(
+        &entry_ref,
+        |existing| drop(Zeroizing::new(existing)),
+        |detail| tracing::debug!("enroll-signer: {detail}"),
+    )
+    .map_err(|e| Envelope::<()>::err(&e))?;
 
-    let existing_present = match entry.get_password() {
-        // The probe retrieves the value to test for existence — for an
-        // already-enrolled entry that is a live S-strkey. `keyring_core` 1.0.0
-        // has no non-retrieving probe, so wrap the retrieved secret in
-        // `Zeroizing` to clear the heap allocation instead of dropping a plain
-        // `String`.
-        Ok(existing) => {
-            drop(Zeroizing::new(existing));
-            true
-        }
-        Err(keyring_core::Error::NoEntry) => false,
-        Err(e) => {
-            tracing::debug!("enroll-signer: existence probe failed");
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err(
-                    &stellar_agent_network::keyring::map_keyring_operation_error(
-                        &e,
-                        KeyringOperation::Read,
-                        &entry_ref.service,
-                    ),
-                ),
-                1,
-            );
-        }
-    };
-
-    if existing_present && !args.force {
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "enroll_signer.entry_exists",
-                format!(
-                    "an entry is already enrolled at keyring service '{}' account '{}'; \
-                 pass --force to replace it",
-                    entry_ref.service, entry_ref.account
-                ),
+    if existing_present && !force {
+        // The repair refuses a profile that pins no signer address.
+        let repair = if account_populated {
+            String::new()
+        } else {
+            format!(
+                " After an interrupted enrollment, run `{}` to write what is missing for the stored \
+                 key.",
+                enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS)
+            )
+        };
+        return Err(Envelope::<()>::err_raw(
+            ENTRY_EXISTS,
+            format!(
+                "an entry is already enrolled at keyring service '{}' account '{}'.{repair} \
+                 To replace the stored key, run `{}`.",
+                entry_ref.service,
+                entry_ref.account,
+                replace_signer_command(profile_name),
             ),
-            1,
-        );
+        ));
     }
 
-    // Derive the address the replaced entry resolves to for the envelope. Reuses
-    // the real keyring consumer path; addresses only, never the seed.
     let previous_address: Option<String> = if existing_present {
-        match keyring_seed_address(&entry_ref, &entry_ref.account).await {
-            Ok(address) => Some(address),
+        match keyring_seed_public_key(&entry_ref, &entry_ref.account).await {
+            Ok(pk) => Some(pk.to_string().to_string()),
             Err(WalletError::Auth(AuthError::SignerKeyMismatch { got, .. })) => Some(got),
             Err(_) => None,
         }
@@ -634,59 +632,46 @@ where
         None
     };
 
-    // Every refusal, including an unset secret variable, precedes the pin and
-    // leaves the profile unmodified. The pin precedes the keyring write so a
-    // failed write leaves the pinned address and a re-run retries that write.
-    // Only `mcp_signer_default.account` changes in the stored document.
-    if account_populated && let Err(e) = pin_signer(&profile_name, &derived_g) {
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!(
-                    "failed to persist the derived signer address into profile \
-                     '{profile_name}': {e}"
-                ),
-            })),
-            1,
-        );
+    let previous_key_kept = kept_previous_key(target, identity, &address);
+
+    // The pin comes before the seed. A second run after a failed keyring write
+    // then finds the address and writes the seed again.
+    if account_populated {
+        pin_signer(profile_name, &address).map_err(|e| {
+            Envelope::<()>::err(&e.to_wallet_error(&format!(
+                "failed to persist the derived signer address into profile '{profile_name}'"
+            )))
+        })?;
     }
 
-    // A replacement removes the old identity before changing the seed, so a
-    // partial enrollment leaves no record naming a different seed.
+    // The old record goes before the seed changes, so that an interrupted
+    // replacement leaves no record that names another key.
     let identity_ref = signer_identity_entry_ref(&entry_ref);
     let mut identity_removed = false;
-    if args.force {
+    if force {
         let deletion = keyring_core::Entry::new(&identity_ref.service, &identity_ref.account)
             .and_then(|entry| entry.delete_credential());
         match deletion {
             Ok(()) => identity_removed = true,
             Err(keyring_core::Error::NoEntry) => {}
             Err(error) => {
-                let error = stellar_agent_network::keyring::map_keyring_operation_error(
+                return Err(Envelope::<()>::err(&map_keyring_operation_error(
                     &error,
                     KeyringOperation::Write,
                     &identity_ref.service,
-                );
-                return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
+                )));
             }
         }
     }
 
-    // ── Write the S-strkey verbatim to the keyring coordinate ─────────────────
-    if let Err(e) = entry.set_password(&s_strkey) {
+    let written = entry.set_password(&secret);
+    drop(secret);
+    if let Err(e) = written {
         tracing::debug!("enroll-signer: set_password failed");
-        drop(s_strkey);
-        // Classify the write failure: a non-interactive Windows session must
-        // surface as auth.keyring_interactive_session_required (this is the
-        // first keyring write a new deployment performs), not "not found".
-        let error = stellar_agent_network::keyring::map_keyring_operation_error(
-            &e,
-            KeyringOperation::Write,
-            &entry_ref.service,
-        );
-        let envelope = if identity_removed {
+        let error = map_keyring_operation_error(&e, KeyringOperation::Write, &entry_ref.service);
+        return Err(if identity_removed {
             identity_removed_before_failed_seed(
-                &profile_name,
+                profile_name,
                 &entry_ref,
                 &identity_ref,
                 existing_present,
@@ -694,133 +679,73 @@ where
             )
         } else {
             Envelope::<()>::err(&error)
-        };
-        return render::write_envelope(out, &envelope, 1);
+        });
     }
-    drop(s_strkey);
 
     let request_id = Uuid::new_v4().to_string();
     emit_keyring_key_written(
-        &profile,
-        &profile_name,
-        "profile_enroll_signer",
+        profile,
+        profile_name,
+        tool,
         KeyPurpose::McpSignerSeed,
         &entry_ref,
-        Some(RedactedStrkey::from_full(&derived_g)),
+        Some(RedactedStrkey::from_full(&address)),
         &request_id,
     );
 
-    // ── The identity record beside the seed ───────────────────────────────────
-    // The seed and the pin are committed. A failed record write leaves both,
-    // and the operator writes the record alone with `--repair-identity`.
-    let rendered = match identity_record_for(&derived_g, &profile_name, &profile)
-        .and_then(|record| render_identity(&record))
-    {
-        Ok(rendered) => rendered,
-        Err(envelope) => return render::write_envelope(out, &envelope, 1),
-    };
-    if let Err(error) = write_identity(&identity_ref, &rendered) {
+    // The seed and the pin stay when this write fails. `--repair-identity`
+    // writes the record alone.
+    let rendered = render_identity(&SignerIdentityRecord::agent(
+        public_key,
+        profile_name,
+        profile.chain_id,
+    ))?;
+    write_identity(&identity_ref, &rendered).map_err(|error| {
         tracing::debug!(error = %error, "enroll-signer: identity record write failed");
-        return render::write_envelope(
-            out,
-            &identity_incomplete(&profile_name, &entry_ref, &identity_ref, &error),
-            1,
-        );
-    }
+        identity_incomplete(profile_name, &entry_ref, &identity_ref, &error)
+    })?;
     emit_signer_identity_enrolled(
-        &profile,
-        &profile_name,
-        "profile_enroll_signer",
+        profile,
+        profile_name,
+        tool,
         &identity_ref,
-        RedactedStrkey::from_full(&derived_g),
+        RedactedStrkey::from_full(&address),
         &request_id,
     );
 
-    // Info-level log omits the address and coordinate to avoid leaking operator
-    // topology; the JSON envelope carries the full detail.
+    // The log line names no address and no coordinate, so that a log does not
+    // show how the operator arranges the keys. The envelope names both.
     tracing::info!("MCP signer enrolled for profile '{profile_name}'");
-    render::write_envelope(
-        out,
-        &Envelope::ok(EnrollSignerData {
-            profile: profile_name.clone(),
-            enrolled: true,
-            public_address: derived_g,
-            keyring_service: entry_ref.service.clone(),
-            keyring_account: entry_ref.account.clone(),
-            replaced: existing_present,
-            previous_address,
-            account_populated,
-            identity_keyring_account: identity_ref.account,
-            next_steps: if profile.protection_requirements().is_protected() {
-                vec![format!(
-                    "stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>"
-                )]
-            } else {
-                Vec::new()
-            },
-        }),
-        0,
-    )
+    Ok(EnrollSignerData {
+        profile: profile_name.to_owned(),
+        enrolled: true,
+        public_address: address,
+        keyring_service: entry_ref.service,
+        keyring_account: entry_ref.account,
+        replaced: existing_present,
+        previous_address,
+        previous_key_kept,
+        account_populated,
+        identity_keyring_account: identity_ref.account,
+        next_steps: if profile.protection_requirements().is_protected() {
+            vec![bind_signer_command(profile_name)]
+        } else {
+            Vec::new()
+        },
+    })
 }
 
-/// The address the seed stored at `entry_ref` derives to, loaded through the
-/// zeroizing keyring loader, which refuses a seed that does not derive to
-/// `expected`. Addresses only, never the seed.
-async fn keyring_seed_address(
+/// Derives the public key of the stored seed. The loader refuses a seed that
+/// does not derive to `expected`.
+async fn keyring_seed_public_key(
     entry_ref: &KeyringEntryRef,
     expected: &str,
-) -> Result<String, WalletError> {
-    // `KeyringSignHandle::public_key` returns the cached derived address
-    // synchronously and infallibly.
+) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
     signer_from_keyring(entry_ref, expected)
         .await
-        .map(|handle| handle.public_key().to_string().to_string())
+        .map(|handle| handle.public_key())
 }
 
-/// Refuses unless `derived` equals the `--expected-address` guard, when one is
-/// given. `source` names where the derived address came from.
-fn check_expected_address(
-    expected: Option<&str>,
-    derived: &str,
-    source: &str,
-) -> Result<(), Envelope<()>> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    if stellar_strkey::ed25519::PublicKey::from_string(expected).is_err() {
-        return Err(Envelope::<()>::err_raw(
-            "enroll_signer.expected_address_invalid",
-            "--expected-address is not a valid G-strkey",
-        ));
-    }
-    if expected != derived {
-        return Err(Envelope::<()>::err_raw(
-            "enroll_signer.expected_address_mismatch",
-            format!(
-                "{source} derives to {derived}, which does not match --expected-address; no \
-                 entry was written"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// The identity record for the agent key `public_g`.
-fn identity_record_for(
-    public_g: &str,
-    name: &str,
-    profile: &Profile,
-) -> Result<SignerIdentityRecord, Envelope<()>> {
-    stellar_strkey::ed25519::PublicKey::from_string(public_g)
-        .map(|key| SignerIdentityRecord::agent(key.0, name, profile.chain_id))
-        .map_err(|_| {
-            Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
-                detail: "the derived signer address is not a G-strkey".to_owned(),
-            }))
-        })
-}
-
-/// The stored form of the owner-free record `record`.
 fn render_identity(record: &SignerIdentityRecord) -> Result<String, Envelope<()>> {
     record.render().map_err(|error| {
         Envelope::<()>::err(&WalletError::Internal(InternalError::UnexpectedState {
@@ -829,8 +754,7 @@ fn render_identity(record: &SignerIdentityRecord) -> Result<String, Envelope<()>
     })
 }
 
-/// The partial-enrollment refusal: the seed and the pin are written, the
-/// identity record is not.
+/// Builds the refusal for a seed that was stored without its identity record.
 fn identity_incomplete(
     profile_name: &str,
     seed_ref: &KeyringEntryRef,
@@ -838,26 +762,25 @@ fn identity_incomplete(
     error: &WalletError,
 ) -> Envelope<()> {
     Envelope::<()>::err_raw(
-        "profile.enroll_signer_identity_incomplete",
+        IDENTITY_INCOMPLETE,
         format!(
             "the signer seed of profile '{profile_name}' is enrolled at keyring service '{}' \
              account '{}', but its identity record at account '{}' could not be written ({}). \
-             The seed and the pin are kept. Run `stellar-agent profile enroll-signer --profile \
-             {profile_name} --repair-identity` to write the record.",
+             The seed and the pin are kept. Run `{}` to write the record.",
             seed_ref.service,
             seed_ref.account,
             identity_ref.account,
             error.code(),
+            enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS),
         ),
     )
 }
 
-/// The refusal of a `--force` replacement whose seed write failed after the
-/// identity record was removed: the record is gone, the seed coordinate holds
-/// what it held before, and the remedy depends on whether that is a seed.
+/// Builds the refusal for a `--force` run that removed the identity record and
+/// then failed to write the seed.
 ///
-/// The code is `profile.enroll_signer_identity_incomplete`, as for a failed
-/// record write, because the run ends with no identity record; the message
+/// The seed entry holds what it held before, so the remedy depends on whether
+/// that is a seed. The code is the one of a missing record, and the message
 /// carries the code of the keyring failure.
 fn identity_removed_before_failed_seed(
     profile_name: &str,
@@ -868,15 +791,15 @@ fn identity_removed_before_failed_seed(
 ) -> Envelope<()> {
     let state = if previous_seed_kept {
         format!(
-            "The previous seed is kept. Re-run with `--force` to replace it, or run \
-             `stellar-agent profile enroll-signer --profile {profile_name} --repair-identity` \
-             to write the record for the kept seed when it derives to the pinned address."
+            "The previous seed is kept. Re-run with `--force` to replace it, or run `{}` \
+             to write the record for the kept seed when it derives to the pinned address.",
+            enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS)
         )
     } else {
         "No seed was stored there. Re-run the command to enroll the seed.".to_owned()
     };
     Envelope::<()>::err_raw(
-        "profile.enroll_signer_identity_incomplete",
+        IDENTITY_INCOMPLETE,
         format!(
             "the replacement seed of profile '{profile_name}' could not be written to keyring \
              service '{}' account '{}' ({}). The identity record at account '{}' was removed \
@@ -889,91 +812,94 @@ fn identity_removed_before_failed_seed(
     )
 }
 
-/// Writes the identity record of an existing enrollment, as
-/// `--repair-identity` asks.
+/// Writes the identity record of a seed that is stored already.
 ///
-/// The on-disk pin must name a G-strkey, and the seed stored at that
-/// coordinate must derive to it. A version 2 record that names this profile,
-/// chain and pinned key is left as it is; any other stored record refuses.
-/// Writes only the record.
+/// The record is written only when none exists and the seed derives to the
+/// pinned address. A record that does not match is never replaced. The seed
+/// does not prove which owner accepted the signer, so the new record carries no
+/// owner.
 async fn repair_identity<WriteIdentity>(
-    profile: &Profile,
-    profile_name: &str,
-    signer_ref: &KeyringEntryRef,
-    existing_identity: Option<Result<&SignerIdentityRecord, &SignerIdentityRecordError>>,
-    write_identity: &WriteIdentity,
-    out: &mut dyn std::io::Write,
-) -> i32
+    target: &EnrollmentTarget<'_>,
+    write_identity: WriteIdentity,
+) -> Result<RepairIdentityData, Envelope<()>>
 where
     WriteIdentity: Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 {
-    let pinned = signer_ref.account.clone();
-    let identity_ref = signer_identity_entry_ref(signer_ref);
-    if let Some(stored) = existing_identity
-        && !stored.is_ok_and(|record| record.public_key_strkey() == pinned)
+    let EnrollmentTarget {
+        profile,
+        profile_name,
+        signer_ref,
+        tool,
+    } = *target;
+    let existing_identity = stored_identity(target)?;
+    if let Some(Ok(record)) = &existing_identity
+        && record.binding.is_none()
     {
-        return render::write_envelope(
-            out,
-            &Envelope::<()>::err_raw(
-                "enroll_signer.identity_conflict",
-                format!(
-                    "keyring service '{}' account '{}' holds an identity record that \
-                             does not name the pinned signer {pinned} as the agent key; the \
-                             repair writes nothing. Remove that entry, then run the repair again.",
-                    identity_ref.service, identity_ref.account
-                ),
-            ),
-            1,
-        );
+        let remedy = if profile.protection_requirements().is_protected() {
+            format!(
+                "a version 1 record needs `{}`",
+                bind_signer_command(profile_name)
+            )
+        } else {
+            format!(
+                "a version 1 record needs a new enrollment: `{}`",
+                replace_signer_command(profile_name)
+            )
+        };
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.identity_conflict",
+            remedy,
+        ));
     }
 
-    let derived = match keyring_seed_address(signer_ref, &pinned).await {
-        Ok(address) => address,
-        Err(error) => return render::write_envelope(out, &Envelope::<()>::err(&error), 1),
-    };
-    let record = match identity_record_for(&derived, profile_name, profile) {
-        Ok(record) => record,
-        Err(envelope) => return render::write_envelope(out, &envelope, 1),
-    };
-    let written = match existing_identity {
-        None => {
-            let rendered = match render_identity(&record) {
-                Ok(rendered) => rendered,
-                Err(envelope) => return render::write_envelope(out, &envelope, 1),
-            };
-            if let Err(error) = write_identity(&identity_ref, &rendered) {
-                return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
-            }
-            let request_id = Uuid::new_v4().to_string();
-            emit_signer_identity_enrolled(
-                profile,
-                profile_name,
-                "profile_enroll_signer",
-                &identity_ref,
-                RedactedStrkey::from_full(&derived),
-                &request_id,
-            );
-            true
-        }
-        Some(_) => false,
-    };
-    tracing::info!("signer identity record repaired for profile '{profile_name}'");
-    render::write_envelope(
-        out,
-        &Envelope::ok(RepairIdentityData {
-            profile: profile_name.to_owned(),
-            public_address: derived,
-            keyring_service: identity_ref.service,
-            keyring_account: identity_ref.account,
-            written,
-        }),
-        0,
-    )
-}
+    let pinned = &signer_ref.account;
+    let identity_ref = signer_identity_entry_ref(signer_ref);
+    if let Some(stored) = &existing_identity
+        && !stored
+            .as_ref()
+            .is_ok_and(|record| record.public_key_strkey() == *pinned)
+    {
+        return Err(Envelope::<()>::err_raw(
+            "enroll_signer.identity_conflict",
+            format!(
+                "keyring service '{}' account '{}' holds an identity record that \
+                 does not name the pinned signer {pinned} as the agent key; the \
+                 repair writes nothing. Remove that entry, then run the repair again.",
+                identity_ref.service, identity_ref.account
+            ),
+        ));
+    }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+    let derived_key = keyring_seed_public_key(signer_ref, pinned)
+        .await
+        .map_err(|e| Envelope::<()>::err(&e))?;
+    let derived = derived_key.to_string().to_string();
+    let written = existing_identity.is_none();
+    if written {
+        let rendered = render_identity(&SignerIdentityRecord::agent(
+            derived_key.0,
+            profile_name,
+            profile.chain_id,
+        ))?;
+        write_identity(&identity_ref, &rendered).map_err(|e| Envelope::<()>::err(&e))?;
+        emit_signer_identity_enrolled(
+            profile,
+            profile_name,
+            tool,
+            &identity_ref,
+            RedactedStrkey::from_full(&derived),
+            &Uuid::new_v4().to_string(),
+        );
+    }
+    tracing::info!("signer identity record repaired for profile '{profile_name}'");
+    Ok(RepairIdentityData {
+        profile: profile_name.to_owned(),
+        public_address: derived,
+        keyring_service: identity_ref.service,
+        keyring_account: identity_ref.account,
+        written,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1019,40 +945,138 @@ mod tests {
     }
 
     fn identity_profile(account: &str, posture: u8) -> Profile {
-        let mut profile = Profile::builder_testnet_named(
-            "enroll-signer-test",
-            "stellar-agent-signer-enroll-signer-test",
-            account,
-            "stellar-agent-nonce-enroll-signer-test",
-            "default",
-        )
-        .protections(if posture == 0 {
-            None
+        let signer_service = "stellar-agent-signer-enroll-signer-test";
+        let nonce_service = "stellar-agent-nonce-enroll-signer-test";
+        let mut profile = if posture == 2 {
+            Profile::builder_mainnet_named(
+                "enroll-signer-test",
+                "https://rpc.example.invalid",
+                signer_service,
+                account,
+                nonce_service,
+                "default",
+            )
+            .build()
         } else {
-            Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-        })
-        .build();
-        if posture == 2 {
-            profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-        }
+            Profile::builder_testnet_named(
+                "enroll-signer-test",
+                signer_service,
+                account,
+                nonce_service,
+                "default",
+            )
+            .protections(
+                (posture == 1)
+                    .then_some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            )
+            .build()
+        };
         profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
         profile
     }
 
-    use crate::common::test_support::EnvGuard;
+    use crate::common::test_support::{EnvGuard, obstruct_profile_write};
 
     fn args(secret_env: &str, expected: Option<&str>, force: bool) -> EnrollSignerArgs {
         EnrollSignerArgs {
             profile: Some("enroll-signer-test".to_owned()),
-            secret_env: Some(secret_env.to_owned()),
             expected_address: expected.map(str::to_owned),
-            force,
-            repair_identity: false,
+            mode: EnrollSignerMode::Enroll {
+                secret_env: secret_env.to_owned(),
+                force,
+            },
         }
     }
 
     fn unique_var(tag: &str) -> String {
         format!("ENROLL_SIGNER_TEST_{tag}_{}", std::process::id())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_refused_signer_pin_keeps_its_code() {
+        type Pin = fn(&str, &str) -> Result<PathBuf, loader::ProfileSaveError>;
+        fn deletion_pending() -> loader::ProfileLoadError {
+            loader::ProfileLoadError::DeletionPending {
+                record: "enroll-signer-test.delete.json".into(),
+            }
+        }
+        // `None` refuses the read before the pin. The third column is the message
+        // of a failed save.
+        let pins: [(Option<Pin>, &str, Option<&str>); 6] = [
+            (None, "profile.deletion_pending", None),
+            (
+                Some(|_, _| Err(deletion_pending().into())),
+                "profile.deletion_pending",
+                None,
+            ),
+            (
+                Some(|_, _| Err(loader::ProfileSaveError::Busy)),
+                "profile.busy",
+                None,
+            ),
+            (
+                Some(|_, _| Err(loader::ProfileSaveError::SignerAlreadyPinned)),
+                "profile.signer_already_pinned",
+                None,
+            ),
+            (
+                Some(|_, _| Err(loader::ProfileLoadError::NotFound.into())),
+                "validation.profile_not_found",
+                None,
+            ),
+            (
+                Some(|name, account| {
+                    obstruct_profile_write(&loader::default_profile_dir().unwrap(), name);
+                    loader::pin_signer_account(name, account)
+                }),
+                "io.profile_save",
+                Some(
+                    "io (profile save): failed to persist the derived signer address into \
+                     profile 'enroll-signer-test': the lock file `<name>.profile.lock` of the \
+                     profile cannot be used: invalid input parameter",
+                ),
+            ),
+        ];
+        for (pin, code, message) in pins {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            keyring_mock::install().unwrap();
+            let (secret, _) = seed_material([0x71; 32]);
+            let profile = profile_with_signer_account("default");
+            loader::save_to_dir(
+                "enroll-signer-test",
+                &profile,
+                &loader::default_profile_dir().unwrap(),
+            )
+            .unwrap();
+            let mutations = keyring_mock::record_mutations().unwrap();
+            let mut out = Vec::new();
+            let status = run_with_dependencies(
+                &args("UNUSED", None, false),
+                |_| Ok(profile.clone()),
+                |_| {
+                    if pin.is_none() {
+                        Err(deletion_pending())
+                    } else {
+                        Ok(profile.mcp_signer_default.clone())
+                    }
+                },
+                |name, account| pin.unwrap()(name, account),
+                || Ok(()),
+                |_| Ok(secret.clone()),
+                write_keyring_string,
+                &mut out,
+            )
+            .await;
+            assert_eq!(status, 1);
+            let refusal = render::single_json_document(&out);
+            assert_eq!(refusal["error"]["code"], code);
+            if let Some(message) = message {
+                assert_eq!(refusal["error"]["message"], message);
+            }
+            assert!(mutations.mutations().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1135,7 +1159,11 @@ mod tests {
                     "only the validated input may be stored"
                 );
                 assert_eq!(
-                    keyring_seed_address(&pinned, &address).await.unwrap(),
+                    keyring_seed_public_key(&pinned, &address)
+                        .await
+                        .unwrap()
+                        .to_string()
+                        .to_string(),
                     address
                 );
                 let record = read_keyring_string(&signer_identity_entry_ref(&pinned))
@@ -1426,7 +1454,9 @@ mod tests {
                 ] {
                     let profile = identity_profile(account, posture);
                     let mut args = args(&var, expected, force);
-                    args.repair_identity = repair;
+                    if repair {
+                        args.mode = EnrollSignerMode::RepairIdentity;
+                    }
                     let init = std::cell::Cell::new(0);
                     let mut output = Vec::new();
                     let status = run_with_dependencies(
@@ -1455,68 +1485,54 @@ mod tests {
         }
     }
 
-    /// Local coordinate and missing-input refusals precede backend setup.
+    /// Local coordinate refusals precede backend setup.
     #[tokio::test]
     #[serial]
     async fn canonical_service_and_missing_seed_flag_precede_keyring_init() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let (_, address) = seed_material([0x61; 32]);
-        for force in [false, true] {
-            for repair in [false, true] {
-                let mut profile = identity_profile(&address, 2);
-                profile.mcp_signer_default.service = "stellar-agent-signer-legacy".into();
-                let mut input = args("UNUSED", None, force);
-                input.repair_identity = repair;
-                let init = std::cell::Cell::new(0);
-                let mut output = Vec::new();
-                let status = run_with_dependencies(
-                    &input,
-                    |_| Ok(profile.clone()),
-                    raw_ref_of(&profile),
-                    pin_signer_must_not_be_called,
-                    || {
-                        init.set(init.get() + 1);
-                        Err(ValidationError::SecretEnvNotSet.into())
-                    },
-                    |_| Err(std::env::VarError::NotPresent),
-                    write_identity_must_not_be_called,
-                    &mut output,
-                )
-                .await;
-                assert_eq!(status, 1);
-                assert_eq!(
-                    render::single_json_document(&output)["error"]["code"],
-                    "enroll_signer.coordinate_not_canonical"
-                );
-                assert_eq!(init.get(), 0);
-            }
-        }
-        let profile = identity_profile("default", 0);
-        let mut input = args("UNUSED", None, false);
-        input.secret_env = None;
-        let init = std::cell::Cell::new(0);
-        let mut output = Vec::new();
-        let status = run_with_dependencies(
-            &input,
-            |_| Ok(profile.clone()),
-            raw_ref_of(&profile),
-            pin_signer_must_not_be_called,
-            || {
-                init.set(init.get() + 1);
-                Ok(())
+        for mode in [
+            EnrollSignerMode::Enroll {
+                secret_env: "UNUSED".to_owned(),
+                force: false,
             },
-            |_| panic!("no seed flag"),
-            write_identity_must_not_be_called,
-            &mut output,
-        )
-        .await;
-        assert_eq!(status, 1);
-        assert_eq!(
-            render::single_json_document(&output)["error"]["code"],
-            "enroll_signer.secret_env_required"
-        );
-        assert_eq!(init.get(), 0);
+            EnrollSignerMode::Enroll {
+                secret_env: "UNUSED".to_owned(),
+                force: true,
+            },
+            EnrollSignerMode::RepairIdentity,
+        ] {
+            let mut profile = identity_profile(&address, 2);
+            profile.mcp_signer_default.service = "stellar-agent-signer-legacy".into();
+            let input = EnrollSignerArgs {
+                profile: Some("enroll-signer-test".to_owned()),
+                expected_address: None,
+                mode,
+            };
+            let init = std::cell::Cell::new(0);
+            let mut output = Vec::new();
+            let status = run_with_dependencies(
+                &input,
+                |_| Ok(profile.clone()),
+                raw_ref_of(&profile),
+                pin_signer_must_not_be_called,
+                || {
+                    init.set(init.get() + 1);
+                    Err(ValidationError::SecretEnvNotSet.into())
+                },
+                |_| Err(std::env::VarError::NotPresent),
+                write_identity_must_not_be_called,
+                &mut output,
+            )
+            .await;
+            assert_eq!(status, 1);
+            assert_eq!(
+                render::single_json_document(&output)["error"]["code"],
+                "enroll_signer.coordinate_not_canonical"
+            );
+            assert_eq!(init.get(), 0);
+        }
     }
 
     #[tokio::test]
@@ -1566,7 +1582,9 @@ mod tests {
                 let pin_writes = std::cell::Cell::new(0usize);
                 let id_writes = std::cell::Cell::new(0usize);
                 let mut input = args("UNUSED_CANONICAL_SEED", None, force);
-                input.repair_identity = repair;
+                if repair {
+                    input.mode = EnrollSignerMode::RepairIdentity;
+                }
                 let mut output = Vec::new();
                 let status = run_with_dependencies(
                     &input,
@@ -1634,7 +1652,7 @@ mod tests {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let (seed, address) = seed_material([0x66; 32]);
-        let expected_bind = "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>";
+        let expected_bind = "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_KEY";
 
         for posture in [0u8, 1u8, 2u8] {
             let protected = posture != 0;
@@ -1727,7 +1745,7 @@ mod tests {
                 msg,
                 format!(
                     "the enrolled signer identity of profile `ops` cannot be used ({reason}); \
-                     run `stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>`"
+                     run `stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_KEY`"
                 )
             );
             assert!(!msg.contains("unavailable"), "{msg}");
@@ -1749,6 +1767,57 @@ mod tests {
             "pin_signer must not be called when the account already pins a \
              G-strkey identity or the run refuses"
         );
+    }
+
+    /// The next step of an enrollment and the refusal of a repair write the
+    /// profile name as one shell argument.
+    #[tokio::test]
+    #[serial]
+    async fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let (seed, address) = seed_material([0x67; 32]);
+        let mut profile = Profile::builder_testnet_named(
+            NAME_TO_QUOTE,
+            &format!("stellar-agent-signer-{NAME_TO_QUOTE}"),
+            &address,
+            "stellar-agent-nonce",
+            "default",
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .build();
+        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        let run = async |mut args: EnrollSignerArgs| {
+            args.profile = Some(NAME_TO_QUOTE.to_owned());
+            let mut output = Vec::new();
+            run_with_dependencies(
+                &args,
+                |_| Ok(profile.clone()),
+                raw_ref_of(&profile),
+                pin_signer_must_not_be_called,
+                || Ok(()),
+                |_| Ok(seed.clone()),
+                write_keyring_string,
+                &mut output,
+            )
+            .await;
+            render::single_json_document(&output)
+        };
+        let enrolled = run(args("QUOTED_SEED", None, false)).await;
+        let next_step = enrolled["data"]["next_steps"][0].as_str();
+        assert_commands_quote_the_name(next_step.unwrap_or_else(|| panic!("{enrolled}")));
+        write_keyring_string(
+            &signer_identity_entry_ref(&profile.mcp_signer_default),
+            &format!(r#"{{"v":1,"public_key":"{address}","role":"agent"}}"#),
+        )
+        .unwrap();
+        let refused = run(repair_args()).await;
+        assert_eq!(refused["error"]["code"], "enroll_signer.identity_conflict");
+        assert_commands_quote_the_name(refused["error"]["message"].as_str().unwrap());
     }
 
     /// Builds the raw-signer-ref injection for a profile fixture: the raw
@@ -1921,7 +1990,7 @@ mod tests {
         let _guard = EnvGuard::set(var.clone(), &s_strkey);
 
         // Profile's signer account is a DIFFERENT address than the seed derives
-        // to — the "account = default / placeholder" failure mode.
+        // to (the "account = default / placeholder" failure mode).
         let (_other_s, wrong_account) = seed_material([0x55u8; 32]);
         let profile = profile_with_signer_account(&wrong_account);
         let entry_ref = profile.mcp_signer_default.clone();
@@ -1966,6 +2035,7 @@ mod tests {
         pre.set_password("preexisting-sentinel").unwrap();
 
         let raw = raw_ref_of(&profile);
+        let mut output = Vec::new();
         let code = run_with_dependencies(
             &args(&var, None, false),
             move |_n| Ok(profile.clone()),
@@ -1974,10 +2044,20 @@ mod tests {
             || Ok(()),
             |name| std::env::var(name),
             write_keyring_string,
-            &mut Vec::new(),
+            &mut output,
         )
         .await;
         assert_eq!(code, 1, "enroll must refuse to overwrite without --force");
+        assert_eq!(
+            render::single_json_document(&output)["error"]["message"],
+            format!(
+                "an entry is already enrolled at keyring service '{SIGNER_SERVICE}' account \
+                 '{derived_g}'. After an interrupted enrollment, run `stellar-agent profile \
+                 enroll-signer --profile enroll-signer-test --repair-identity` to write what is \
+                 missing for the stored key. To replace the stored key, run `stellar-agent \
+                 profile enroll-signer --profile enroll-signer-test --secret-env PAYMENT_KEY --force`."
+            )
+        );
 
         let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).unwrap();
         assert_eq!(
@@ -2095,7 +2175,7 @@ mod tests {
         );
 
         // The keyring secret itself lands at the DERIVED coordinate, not the
-        // placeholder — the exact coordinate a subsequent profile load (which
+        // placeholder: the exact coordinate a subsequent profile load (which
         // now carries the derived account) resolves via `signer_from_keyring`.
         let entry = KeyringEntry::new(&signer_service, &derived_g).unwrap();
         let stored = entry
@@ -2273,10 +2353,11 @@ mod tests {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = EnrollSignerArgs {
             profile: Some("__nonexistent_enroll_signer__".to_owned()),
-            secret_env: Some("__UNSET_ENROLL_SIGNER_VAR__".to_owned()),
             expected_address: None,
-            force: false,
-            repair_identity: false,
+            mode: EnrollSignerMode::Enroll {
+                secret_env: "__UNSET_ENROLL_SIGNER_VAR__".to_owned(),
+                force: false,
+            },
         };
         let code = run(&args).await;
         assert_eq!(code, 1);
@@ -2308,10 +2389,8 @@ mod tests {
     fn repair_args() -> EnrollSignerArgs {
         EnrollSignerArgs {
             profile: Some("enroll-signer-test".to_owned()),
-            secret_env: None,
             expected_address: None,
-            force: false,
-            repair_identity: true,
+            mode: EnrollSignerMode::RepairIdentity,
         }
     }
 
@@ -2363,6 +2442,134 @@ mod tests {
             "enrolled-identity"
         );
         assert_eq!(stored_identity(), Some(agent_record_of(&derived_g)));
+    }
+
+    /// The payment key of before a change, and the one that replaces it.
+    const OLD_SEED: [u8; 32] = [0x43; 32];
+    const NEW_SEED: [u8; 32] = [0x44; 32];
+
+    /// Runs an enrollment of [`NEW_SEED`] against the installed store, with its
+    /// address as the pin, and returns the `data` of the answer.
+    async fn enrolled_data(force: bool) -> serde_json::Value {
+        let (secret, address) = seed_material(NEW_SEED);
+        let var = unique_var("PREVIOUS");
+        let _env = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_with_signer_account(&address);
+        let mut output = Vec::new();
+        let code = run_with_dependencies(
+            &args(&var, None, force),
+            |_| Ok(profile.clone()),
+            raw_ref_of(&profile),
+            pin_signer_must_not_be_called,
+            || Ok(()),
+            |name| std::env::var(name),
+            write_keyring_string,
+            &mut output,
+        )
+        .await;
+        let json = render::single_json_document(&output);
+        assert_eq!(code, 0, "{json}");
+        assert_eq!(stored_identity(), Some(agent_record_of(&address)));
+        assert!(
+            read_keyring_string(&profile.mcp_signer_default)
+                .unwrap()
+                .is_some_and(|stored| stored == secret),
+            "the new seed is stored"
+        );
+        json["data"].clone()
+    }
+
+    /// The owner changed the pin to a new address, so the enrollment writes a
+    /// new entry. The answer names the old address, whose entry stays.
+    #[tokio::test]
+    #[serial]
+    async fn an_enrollment_names_the_previous_key_that_stays() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (old_secret, old_address) = seed_material(OLD_SEED);
+        for force in [true, false] {
+            keyring_mock::install().unwrap();
+            let old_ref = KeyringEntryRef::new(SIGNER_SERVICE, old_address.clone());
+            write_keyring_string(&old_ref, &old_secret).unwrap();
+            write_keyring_string(&identity_ref(), &agent_record_of(&old_address)).unwrap();
+            let data = enrolled_data(force).await;
+            assert_eq!(data["previous_key_kept"], old_address, "{force}: {data}");
+            assert_eq!(data["replaced"], false, "{force}");
+            assert!(data.get("previous_address").is_none(), "{force}: {data}");
+            assert!(
+                read_keyring_string(&old_ref)
+                    .unwrap()
+                    .is_some_and(|stored| stored == old_secret),
+                "{force}: the old entry stays readable"
+            );
+        }
+    }
+
+    /// Without an entry to name, the field is left out and the enrollment
+    /// finishes: the old entry cannot be read, is missing, or the record does
+    /// not parse. A failed look logs no address.
+    #[test]
+    #[serial]
+    fn an_enrollment_without_a_readable_previous_entry_names_none() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (old_secret, old_address) = seed_material(OLD_SEED);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for case in ["unreadable", "missing", "malformed record"] {
+            keyring_mock::install().unwrap();
+            let old_ref = KeyringEntryRef::new(SIGNER_SERVICE, old_address.clone());
+            if case != "missing" {
+                write_keyring_string(&old_ref, &old_secret).unwrap();
+            }
+            let record = if case == "malformed record" {
+                "no record".to_owned()
+            } else {
+                agent_record_of(&old_address)
+            };
+            write_keyring_string(&identity_ref(), &record).unwrap();
+            if case == "unreadable" {
+                keyring_mock::inject_no_logon_session(&old_ref.service, &old_ref.account).unwrap();
+            }
+            let mut data = serde_json::Value::Null;
+            let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+                data = runtime.block_on(enrolled_data(true));
+            });
+            assert!(data.get("previous_key_kept").is_none(), "{case}: {data}");
+            assert_eq!(
+                logs.contains("entry of the previous key: existence probe failed"),
+                case == "unreadable",
+                "{case}: {logs}"
+            );
+            assert!(!logs.contains(&old_address), "{case}: {logs}");
+        }
+    }
+
+    /// An enrollment of the address that the record names reads its entry only
+    /// as the new one: once for the presence and once for the old address.
+    #[tokio::test]
+    #[serial]
+    async fn an_enrollment_of_the_same_address_looks_for_no_previous_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let (secret, address) = seed_material(NEW_SEED);
+        let entry = KeyringEntryRef::new(SIGNER_SERVICE, address.clone());
+        write_keyring_string(&entry, &secret).unwrap();
+        write_keyring_string(&identity_ref(), &agent_record_of(&address)).unwrap();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let _hooks =
+            keyring_mock::count_reads(&entry.service, &entry.account, reads.clone()).unwrap();
+        let data = enrolled_data(true).await;
+        assert!(data.get("previous_key_kept").is_none(), "{data}");
+        // The third read is the one of `enrolled_data` itself.
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -2445,7 +2652,7 @@ mod tests {
         assert_eq!(
             json["data"]["next_steps"],
             serde_json::json!([
-                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>"
+                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_KEY"
             ])
         );
         let stored = read_keyring_string(&signer_identity_entry_ref(&profile.mcp_signer_default))
@@ -2519,11 +2726,11 @@ mod tests {
         for (profile, remedy) in [
             (
                 profile_with_signer_account(&address),
-                "stellar-agent profile enroll-signer --profile enroll-signer-test --secret-env <VAR> --force",
+                "stellar-agent profile enroll-signer --profile enroll-signer-test --secret-env PAYMENT_KEY --force",
             ),
             (
                 mainnet_profile_with_signer_account(&address),
-                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env <VAR>",
+                "stellar-agent profile bind-signer --profile enroll-signer-test --owner-secret-env OWNER_KEY",
             ),
         ] {
             keyring_mock::install().unwrap();
@@ -2727,13 +2934,26 @@ mod tests {
         assert_eq!(stored_identity(), None);
 
         // No seed, or no pin, leaves nothing to repair.
-        for account in [other_g.as_str(), "default"] {
+        for (account, name) in [
+            (other_g.as_str(), "enroll-signer-test"),
+            ("default", "second wallet"),
+        ] {
             keyring_mock::install().unwrap();
-            let unpinned = profile_with_signer_account(account);
+            let unpinned = Profile::builder_testnet_named(
+                name,
+                SIGNER_SERVICE,
+                account,
+                "stellar-agent-nonce-enroll-test",
+                name,
+            )
+            .build();
             let loaded = unpinned.clone();
             let mut output = Vec::new();
             let code = run_with_dependencies(
-                &repair_args(),
+                &EnrollSignerArgs {
+                    profile: Some(name.to_owned()),
+                    ..repair_args()
+                },
                 move |_n| Ok(loaded.clone()),
                 raw_ref_of(&unpinned),
                 pin_signer_must_not_be_called,
@@ -2749,10 +2969,17 @@ mod tests {
             } else {
                 "auth.keyring_not_found"
             };
-            assert_eq!(
-                render::single_json_document(&output)["error"]["code"],
-                expected
-            );
+            let json = render::single_json_document(&output);
+            assert_eq!(json["error"]["code"], expected);
+            if account == "default" {
+                assert_eq!(
+                    json["error"]["message"],
+                    "profile 'second wallet' pins no signer address at \
+                     `mcp_signer_default.account`, so there is no enrollment to repair. Enroll \
+                     the signer with `stellar-agent profile enroll-signer --profile 'second \
+                     wallet' --secret-env PAYMENT_KEY`."
+                );
+            }
             assert_eq!(stored_identity(), None);
         }
     }
@@ -2768,8 +2995,7 @@ mod tests {
         use clap::Parser as _;
         use clap::error::ErrorKind;
         let repair = Wrap::try_parse_from(["prog", "--repair-identity"]).unwrap();
-        assert!(repair.args.repair_identity);
-        assert!(repair.args.secret_env.is_none());
+        assert_eq!(repair.args.mode, EnrollSignerMode::RepairIdentity);
         for conflicting in [
             vec!["prog", "--repair-identity", "--secret-env", "VAR"],
             vec!["prog", "--repair-identity", "--force"],
@@ -2784,7 +3010,34 @@ mod tests {
             ErrorKind::MissingRequiredArgument
         );
         let enroll = Wrap::try_parse_from(["prog", "--secret-env", "VAR"]).unwrap();
-        assert_eq!(enroll.args.secret_env.as_deref(), Some("VAR"));
+        assert_eq!(
+            enroll.args.mode,
+            EnrollSignerMode::Enroll {
+                secret_env: "VAR".to_owned(),
+                force: false,
+            }
+        );
+        let expected_g = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        let full = Wrap::try_parse_from([
+            "prog",
+            "--profile",
+            "ops",
+            "--secret-env",
+            "VAR",
+            "--expected-address",
+            expected_g,
+            "--force",
+        ])
+        .unwrap();
+        assert_eq!(full.args.profile.as_deref(), Some("ops"));
+        assert_eq!(full.args.expected_address.as_deref(), Some(expected_g));
+        assert_eq!(
+            full.args.mode,
+            EnrollSignerMode::Enroll {
+                secret_env: "VAR".to_owned(),
+                force: true,
+            }
+        );
     }
 
     #[tokio::test]
@@ -3014,19 +3267,25 @@ mod tests {
         assert!(!log.contains(&seed));
     }
 
-    /// Both signer enrollment forms refuse a raw policy pin before keyring access.
+    /// Both signer enrollment forms refuse a policy pin and an owner key before
+    /// keyring access.
     #[tokio::test]
     #[serial]
-    async fn policy_pin_coordinate_refuses_without_writing() {
+    async fn policy_pin_or_owner_coordinate_refuses_without_writing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_, public_key) = seed_material([0x35; 32]);
-        for coordinate in [
-            KeyringEntryRef::new("custom", "default-PoLiCy-PiN"),
-            KeyringEntryRef::new("custom-policy-pin.alias", &public_key),
-            KeyringEntryRef::new("stellar-agent-toolsets", "default-policy-pin"),
+        const PIN: &str = "validation.policy_pin_coordinate";
+        const OWNER: &str = "validation.key_matches_owner_public_key";
+        for (service, account, refusal) in [
+            ("custom", "default-PoLiCy-PiN", PIN),
+            ("custom-policy-pin.alias", public_key.as_str(), PIN),
+            ("stellar-agent-toolsets", "default-policy-pin", PIN),
+            ("Stellar-Agent-Owner-x", public_key.as_str(), OWNER),
+            ("v1", "default.stellar-agent-owner-prod", OWNER),
         ] {
+            let coordinate = KeyringEntryRef::new(service, account);
             for repair in [false, true] {
                 for initial in [None, Some("untouched")] {
                     keyring_mock::install().unwrap();
@@ -3037,22 +3296,24 @@ mod tests {
                     }
                     let profile = profile_with_signer_account(&public_key);
                     let mut args = args("UNUSED_PIN_SEED", None, true);
-                    args.repair_identity = repair;
+                    if repair {
+                        args.mode = EnrollSignerMode::RepairIdentity;
+                    }
                     let mut output = Vec::new();
                     let code = run_with_dependencies(
                         &args,
                         |_| Ok(profile.clone()),
                         |_| Ok(coordinate.clone()),
                         pin_signer_must_not_be_called,
-                        || panic!("a policy pin refuses before keyring initialization"),
-                        |_| panic!("a policy pin refuses before seed access"),
+                        || panic!("a reserved place refuses before keyring initialization"),
+                        |_| panic!("a reserved place refuses before seed access"),
                         write_identity_must_not_be_called,
                         &mut output,
                     )
                     .await;
                     assert_eq!(code, 1);
                     let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
-                    assert_eq!(output["error"]["code"], "validation.policy_pin_coordinate");
+                    assert_eq!(output["error"]["code"], refusal);
                     assert!(
                         output["error"]["message"]
                             .as_str()
@@ -3080,7 +3341,9 @@ mod tests {
             let fixture = InstallationKeyFixture::new("stellar-agent-toolsets");
             let profile = profile_with_signer_account("default");
             let mut args = args("UNUSED_PIN_SEED", None, true);
-            args.repair_identity = repair;
+            if repair {
+                args.mode = EnrollSignerMode::RepairIdentity;
+            }
             let mut output = Vec::new();
             let code = run_with_dependencies(
                 &args,

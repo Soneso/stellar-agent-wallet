@@ -34,9 +34,9 @@ ROOT = HERE.parent.parent
 # The live inputs each workflow rule reads besides .github: D5 walks the
 # fixture root itself, D12 reads the Rust sources under crates/.
 RULE_INPUTS = {'D5': (), 'D6': ('Cross.toml',), 'D7': (),
-               'D8': ('docs/maintainers/building.md',),
+               'D8': (),
                'D9': tuple(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / 'crates').glob('*/Cargo.toml'))),
-               'D10': ('docs/maintainers/building.md',), 'D11': (),
+               'D10': (), 'D11': (),
                'D12': ('crates',), 'D13': ()}
 # Violating variants per rule. D1 has eight variants. Three remove forwards:
 # network to core, x402-identity to sep10, and mcp to x402-identity.
@@ -49,7 +49,10 @@ RULE_INPUTS = {'D5': (), 'D6': ('Cross.toml',), 'D7': (),
 # workspace that enables core's feature in an off graph, and x402 off in an
 # on graph of cli and mcp whose declaration does not forward to it. D7 has
 # the workflow env map, an echo that appends a lower-case refused name to
-# the environment file and a lower-case PowerShell assignment.
+# the environment file and a lower-case PowerShell assignment. D13 makes
+# test-helpers a default, requests it from a normal and from a build
+# dependency, adds a feature that no list classifies, and reaches the
+# test-support package directly and through a default.
 VARIANTS = {'D1': 8, 'D2': 4, 'D3': 2, 'D7': 3, 'D13': 6}
 # The normal dependencies of each synthetic workspace member, in the order
 # its mainnet-write declaration forwards to them; other declares no feature.
@@ -120,13 +123,13 @@ def live_packages(m):
 def workspace(root, mutation=None):
     names = list(FIXTURE_DEPENDENCIES)
     root.mkdir(parents=True)
-    (root / 'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=[' + ','.join(json.dumps(n) for n in names) + ']\n')
+    (root / 'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=[' + ','.join(json.dumps(n) for n in names) + ']\n', encoding='utf-8', newline='\n')
     for name in names:
         path = root / name
         (path / 'src').mkdir(parents=True)
-        (path / 'src/lib.rs').write_text('pub fn sample() {}\n')
+        (path / 'src/lib.rs').write_text('pub fn sample() {}\n', encoding='utf-8', newline='\n')
         if name == 'cli':
-            (path / 'src/main.rs').write_text('fn main() {}\n')
+            (path / 'src/main.rs').write_text('fn main() {}\n', encoding='utf-8', newline='\n')
         dependencies = FIXTURE_DEPENDENCIES[name]
         edges = [f'stellar-agent-{dep}/mainnet-write' for dep in dependencies]
         features = '' if name == 'other' else 'mainnet-write=' + json.dumps(edges) + '\n'
@@ -135,24 +138,24 @@ def workspace(root, mutation=None):
         if name == 'cli':
             manifest += '[[bin]]\nname="stellar-agent"\npath="src/main.rs"\n'
         manifest += '[dependencies]\n' + ''.join(f'stellar-agent-{dep}={{path="../{dep}",default-features=false}}\n' for dep in dependencies)
-        (path / 'Cargo.toml').write_text(manifest)
+        (path / 'Cargo.toml').write_text(manifest, encoding='utf-8', newline='\n')
     if mutation:
         mutation(root)
-    result = subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1'], cwd=root, text=True, capture_output=True)
+    result = subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1'], cwd=root, text=True, encoding='utf-8', capture_output=True)
     if result.returncode:
         raise AssertionError(result.stderr)
 
 
 def append(root, path, text):
-    with (root / path).open('a') as stream:
+    with (root / path).open('a', encoding='utf-8', newline='\n') as stream:
         stream.write(text)
 
 
 def replace(root, path, old, new):
     p = root / path
-    text = p.read_text()
+    text = p.read_text(encoding='utf-8')
     assert old in text, (path, old)
-    p.write_text(text.replace(old, new))
+    p.write_text(text.replace(old, new), encoding='utf-8', newline='\n')
 
 
 def graph_fixture(states):
@@ -217,9 +220,10 @@ def rule_fixture(m, rule, directory, variant=0):
             replace(r, 'other/Cargo.toml', 'default=[]', 'default=[]\ntest-helpers=[]')
             replace(r, 'Cargo.toml', 'members=[', 'members=["test-support",')
             (r / 'test-support/src').mkdir(parents=True)
-            (r / 'test-support/src/lib.rs').write_text('pub fn sample() {}\n')
+            (r / 'test-support/src/lib.rs').write_text('pub fn sample() {}\n', encoding='utf-8', newline='\n')
             (r / 'test-support/Cargo.toml').write_text(
-                '[package]\nname="stellar-agent-test-support"\nversion="0.0.0"\nedition="2024"\n')
+                '[package]\nname="stellar-agent-test-support"\nversion="0.0.0"\nedition="2024"\n',
+                encoding='utf-8', newline='\n')
         workspace(root, setup)
         c = m.Checker(root)
         c.D13()
@@ -273,12 +277,12 @@ def rule_fixture(m, rule, directory, variant=0):
                 replace(r, 'mcp/Cargo.toml', ', "stellar-agent-x402/mainnet-write"', '')
             elif rule == 'D3':
                 (r / 'external/src').mkdir(parents=True)
-                (r / 'external/src/lib.rs').write_text('pub fn sample() {}\n')
-                (r / 'external/Cargo.toml').write_text('[package]\nname="external"\nversion="0.0.0"\nedition="2024"\n[dependencies]\nstellar-agent-core={path="../core",features=["mainnet-write"]}\n')
+                (r / 'external/src/lib.rs').write_text('pub fn sample() {}\n', encoding='utf-8', newline='\n')
+                (r / 'external/Cargo.toml').write_text('[package]\nname="external"\nversion="0.0.0"\nedition="2024"\n[dependencies]\nstellar-agent-core={path="../core",features=["mainnet-write"]}\n', encoding='utf-8', newline='\n')
                 append(r, 'other/Cargo.toml', 'external={path="../external"}\n')
                 replace(r, 'Cargo.toml', 'resolver="2"', 'resolver="2"\nexclude=["external"]')
             elif rule == 'D4':
-                (r / 'other/build.rs').write_text('fn main() { println!("cargo:rustc-cfg=feature=\\"mainnet-write\\""); }\n')
+                (r / 'other/build.rs').write_text('fn main() { println!("cargo:rustc-cfg=feature=\\"mainnet-write\\""); }\n', encoding='utf-8', newline='\n')
         workspace(root, mutate)
         if rule == 'D3' and variant == 1:
             c = graph_checker(m, root, SELECTED_ON, 'on')
@@ -294,7 +298,7 @@ def rule_fixture(m, rule, directory, variant=0):
         assert not c.errors, f'{rule}: baseline rejected: {c.errors}'
         if rule == 'D5':
             (root / 'contracts/sample/.cargo').mkdir(parents=True)
-            (root / 'contracts/sample/.cargo/config.toml').write_text('[build]\n')
+            (root / 'contracts/sample/.cargo/config.toml').write_text('[build]\n', encoding='utf-8', newline='\n')
         elif rule == 'D6':
             append(root, 'Cross.toml', '\n[build.env]\npassthrough=["' + REFUSED + '"]\n')
         elif rule == 'D7':
@@ -306,7 +310,7 @@ def rule_fixture(m, rule, directory, variant=0):
             else:
                 steps.append({'shell': 'pwsh', 'run': f'$env:{REFUSED.lower()} = "-C debuginfo=0"'})
         elif rule == 'D8':
-            append(root, 'docs/maintainers/building.md', '\ncargo build ' + m.ALL_FEATURES + '\n')
+            c.workflows['release.yml']['jobs']['build']['steps'].append({'run': 'cargo build ' + m.ALL_FEATURES})
         elif rule == 'D9':
             c.workflows['release.yml']['jobs']['build']['steps'].append({'run': 'cargo build --features mainnet-write'})
         elif rule == 'D10':
@@ -446,7 +450,7 @@ def graph_cases(m, tmp, selected=None):
         print('ok graph-missing-metadata')
     if not selected or selected == 'synthetic-baseline':
         root = tmp / 'synthetic-baseline'
-        workspace(root, lambda r: (r / 'core/build.rs').write_text(SAFE_BUILD))
+        workspace(root, lambda r: (r / 'core/build.rs').write_text(SAFE_BUILD, encoding='utf-8', newline='\n'))
         c = graph_checker(m, root, 'cargo build --workspace --no-default-features')
         for rule in ('D1', 'D2', 'D3', 'D4'):
             c.errors = []
@@ -457,7 +461,8 @@ def graph_cases(m, tmp, selected=None):
     if not selected or selected == 'D4-formatted':
         root = tmp / 'D4-formatted'
         workspace(root, lambda r: (r / 'other/build.rs').write_text(
-            'fn main() { println!("cargo::rustc-cfg={}", "feature=\\"mainnet-write\\""); }\n'))
+            'fn main() { println!("cargo::rustc-cfg={}", "feature=\\"mainnet-write\\""); }\n',
+            encoding='utf-8', newline='\n'))
         c = m.Checker(root)
         rejects(c, 'D4', 'formatted rustc-cfg directive')
         print('ok D4-formatted')
@@ -691,12 +696,12 @@ def windows_prebuilds(m, tmp, checker):
         return len(built), timed
 
     # Each Windows job prebuilds what it times; a job never reuses another job's build.
-    lanes = {'windows-storage': (4, 7), 'windows-libraries': (3, 4), 'windows-console': (2, 8)}
+    lanes = {'windows-storage': (4, 8), 'windows-libraries': (3, 4), 'windows-console': (2, 9)}
 
     def validate_lanes(jobs):
         counts = {lane: validate(jobs[lane]['steps']) for lane in lanes}
         assert counts == lanes, 'Windows per-job configuration or timed command count differs'
-        assert tuple(map(sum, zip(*counts.values()))) == (9, 19), 'Windows configuration or timed command count differs'
+        assert tuple(map(sum, zip(*counts.values()))) == (9, 21), 'Windows configuration or timed command count differs'
 
     workflows, _ = m.workflow_inputs(ROOT)
     jobs = workflows['ci.yml']['jobs']
@@ -735,7 +740,7 @@ def windows_prebuilds(m, tmp, checker):
         assert str(exc) == 'Windows timed configuration lacks an earlier prebuild', str(exc)
     else:
         raise AssertionError('Windows cross-job prebuild reuse survived')
-    # The single-job layout keeps the 9/19 union but fails the per-job counts.
+    # The single-job layout keeps the 9/21 union but fails the per-job counts.
     single = copy.deepcopy(jobs)
     single['windows-storage']['steps'] += single['windows-libraries']['steps'] + single['windows-console']['steps']
     single['windows-libraries']['steps'] = single['windows-console']['steps'] = []
@@ -1004,7 +1009,7 @@ def testnet_inventory(m, tmp, driver, manifests=('a', 'b')):
     for crate in manifests:
         (tmp / 'crates' / crate).mkdir(parents=True, exist_ok=True)
         features = 'mainnet-write = []\n' if crate == 'a' else 'other = []\n'
-        (tmp / 'crates' / crate / 'Cargo.toml').write_text('[features]\n' + features)
+        (tmp / 'crates' / crate / 'Cargo.toml').write_text('[features]\n' + features, encoding='utf-8', newline='\n')
     workflow = {'testnet.yml': {'jobs': {f'acceptance-{k}': {'runs-on': 'ubuntu-24.04',
         'env': {'SHARE': f'{k}/2'}, 'steps': [{'name': 'suites', 'run': 'bash ' + m.TESTNET_DRIVER}]}
         for k in (1, 2)}}}
@@ -1023,7 +1028,7 @@ def case_testnet_driver_features(m, tmp, checker):
 
 @unit('testnet-driver-partitions')
 def case_testnet_driver_partitions(m, tmp, checker):
-    source = (ROOT / m.TESTNET_DRIVER).read_text()
+    source = (ROOT / m.TESTNET_DRIVER).read_text(encoding='utf-8')
     full = list(m.testnet_suite_entries(source))
     assert len(full) == 65
     assert list(m.testnet_suite_entries(source, '')) == full
@@ -1059,7 +1064,7 @@ def case_testnet_driver_partitions(m, tmp, checker):
     helper = '.github/scripts/run-testnet-attempt.sh'
     try:
         rows = m.inventory(ROOT, workflows, {
-            m.TESTNET_DRIVER: source, helper: (ROOT / helper).read_text()})
+            m.TESTNET_DRIVER: source, helper: (ROOT / helper).read_text(encoding='utf-8')})
     except ValueError as error:
         raise AssertionError(f'testnet-driver-partitions: valid driver rejected: {error}') from error
     reviewed = [row for row in m.INVOCATIONS if row['workflow'] == 'testnet.yml']
@@ -1280,7 +1285,7 @@ def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
 def prebuild_inventory(m, tmp, driver):
     for crate, features in (('stellar-agent-mcp', 'mainnet-write = []\n'), ('b', 'other = []\n')):
         (tmp / 'crates' / crate).mkdir(parents=True, exist_ok=True)
-        (tmp / 'crates' / crate / 'Cargo.toml').write_text('[features]\n' + features)
+        (tmp / 'crates' / crate / 'Cargo.toml').write_text('[features]\n' + features, encoding='utf-8', newline='\n')
     workflow = {'testnet.yml': {'jobs': {f'acceptance-{k}': {'runs-on': 'ubuntu-24.04',
         'env': {'SHARE': f'{k}/2'}, 'steps': [{'name': 'suites', 'run': 'bash ' + m.TESTNET_DRIVER}]}
         for k in (1, 2)}}}
@@ -1332,7 +1337,7 @@ def case_binary_names(m, tmp, checker):
             c.D3()
         assert not c.errors, f'binary-names: the live executable targets are refused: {c.errors}'
         for label, mutate in (
-                ('implicit', lambda r: (r / 'mcp/src/main.rs').write_text('fn main() {}\n')),
+                ('implicit', lambda r: (r / 'mcp/src/main.rs').write_text('fn main() {}\n', encoding='utf-8', newline='\n')),
                 ('explicit', lambda r: replace(r, 'mcp/Cargo.toml', '[dependencies]\n',
                                                '[[bin]]\nname="stellar-agent-mcp"\npath="src/lib.rs"\n[dependencies]\n'))):
             root = tmp / label
@@ -1394,7 +1399,8 @@ def case_yaml_workflows(m, tmp, checker):
     (root / '.github/workflows').mkdir(parents=True)
     (root / '.github/actions').mkdir()
     (root / '.github/workflows/sample.yaml').write_text(
-        'jobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - name: check\n        run: cargo check -p sample\n')
+        'jobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - name: check\n        run: cargo check -p sample\n',
+        encoding='utf-8', newline='\n')
     workflows, scripts = m.workflow_inputs(root)
     rows = m.inventory(root, workflows, scripts)
     assert [row['workflow'] for row in rows] == ['sample.yaml'], f'yaml-workflows: {rows}'
@@ -1402,8 +1408,6 @@ def case_yaml_workflows(m, tmp, checker):
 
 @unit('composite-actions')
 def case_composite_actions(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('')
     for rule, feature in [('D8', m.ALL_FEATURES), ('D9', '--features ' + m.FEATURE)]:
         c = bare_checker(m, tmp, {'action.yml': {'runs': {'steps': [{'run': 'cargo build ' + feature}]}}})
         getattr(c, rule)()
@@ -1452,8 +1456,8 @@ def case_tree_output(m, tmp, checker):
 def case_cargo_color_never(m, tmp, checker):
     result = subprocess.run([sys.executable, str(HERE / 'test-check-feature-discipline.py'),
                              '--case', 'graph-baseline', '--checker', str(checker)],
-                            env={**os.environ, 'CARGO_TERM_COLOR': 'always'},
-                            text=True, capture_output=True)
+                            env={**os.environ, 'CARGO_TERM_COLOR': 'always', 'PYTHONIOENCODING': 'utf-8'},
+                            text=True, encoding='utf-8', capture_output=True)
     assert result.returncode == 0, \
         f'cargo-color-never: forced color query fails: {result.stdout}\n{result.stderr}'
 
@@ -1473,7 +1477,7 @@ def case_environment_guard(m, tmp, checker):
     for location in (tmp / '.cargo', tmp / 'cargo-home'):
         location.mkdir(exist_ok=True)
         path = location / 'config.toml'
-        path.write_text('')
+        path.write_text('', encoding='utf-8', newline='\n')
         assert m.env_guard(tmp / 'child', {'CARGO_HOME': home}), 'env-guard-config'
         path.unlink()
 
@@ -1492,11 +1496,11 @@ def case_guard_root(m, tmp, checker):
     outer, elsewhere, home = tmp / 'guard/outer', tmp / 'guard/elsewhere', tmp / 'guard/home'
     for directory in (outer / 'checkout', outer / '.cargo', elsewhere, home):
         directory.mkdir(parents=True)
-    (outer / '.cargo/config.toml').write_text('')
+    (outer / '.cargo/config.toml').write_text('', encoding='utf-8', newline='\n')
     environ = {k: v for k, v in os.environ.items() if not m.refused(k) and k not in m.RUSTDOC_VARS}
     result = subprocess.run([sys.executable, '-B', str(checker), '--env-guard', str(outer / 'checkout')],
-                            cwd=elsewhere, env={**environ, 'CARGO_HOME': str(home)},
-                            capture_output=True, text=True)
+                            cwd=elsewhere, env={**environ, 'CARGO_HOME': str(home), 'PYTHONIOENCODING': 'utf-8'},
+                            capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 1 and 'cargo config exists' in result.stderr, \
         f'guard-root: the guard ignored the named checkout: {result.returncode} {result.stderr}'
 
@@ -1602,16 +1606,21 @@ def case_cargo_error(m, tmp, checker):
     original = m.subprocess.run
     class Failed:
         returncode = 1
-        stderr = 'fixture cargo error'
         stdout = ''
-    m.subprocess.run = lambda *a, **k: Failed()
     try:
-        try:
-            m.run_cargo(tmp, ['tree'])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('cargo error accepted')
+        for stderr, expected in (
+                ('fixture cargo error', 'cargo tree --offline: fixture cargo error'),
+                ('fixture cargo error\nnote: offline mode was specified',
+                 'cargo tree --offline: fixture cargo error\nnote: offline mode was specified\n'
+                 'If the Cargo cache is incomplete, run `cargo fetch --locked` and repeat the check.')):
+            Failed.stderr = stderr
+            m.subprocess.run = lambda *a, **k: Failed()
+            try:
+                m.run_cargo(tmp, ['tree', '--offline'])
+            except ValueError as error:
+                assert str(error) == expected, str(error)
+            else:
+                raise AssertionError('cargo error accepted')
     finally:
         m.subprocess.run = original
 
@@ -1795,16 +1804,16 @@ def marker_root(m, tmp, name, build_info, extra):
     root = tmp / name
     core = root / 'crates/stellar-agent-core/src'
     core.mkdir(parents=True)
-    (core / 'build_info.rs').write_text(build_info)
+    (core / 'build_info.rs').write_text(build_info, encoding='utf-8', newline='\n')
     for relative, text in extra.items():
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
-        (root / relative).write_text(text)
+        (root / relative).write_text(text, encoding='utf-8', newline='\n')
     return bare_checker(m, root)
 
 
 @unit('d12-string-literal')
 def case_d12_string_literal(m, tmp, checker):
-    build_info = (ROOT / 'crates/stellar-agent-core/src/build_info.rs').read_text()
+    build_info = (ROOT / 'crates/stellar-agent-core/src/build_info.rs').read_text(encoding='utf-8')
     c = marker_root(m, tmp, 'd12-string-literal', build_info, {
         'crates/sample/src/lib.rs': 'const URL: &str = "https://' + m.MARKER + 'off";\n',
         'crates/sample/src/notes.rs': '// ' + m.MARKER + 'off\n/* ' + m.MARKER + 'on */\n'})
@@ -1814,7 +1823,7 @@ def case_d12_string_literal(m, tmp, checker):
 
 @unit('d12-missing-literal')
 def case_d12_missing_literal(m, tmp, checker):
-    build_info = (ROOT / 'crates/stellar-agent-core/src/build_info.rs').read_text()
+    build_info = (ROOT / 'crates/stellar-agent-core/src/build_info.rs').read_text(encoding='utf-8')
     assert build_info.count(m.MARKER + 'on"') == 1, 'd12-missing-literal: the core arm moved'
     c = marker_root(m, tmp, 'd12-missing-literal', build_info.replace(m.MARKER + 'on"', 'OTHER=on"'), {})
     c.D12()
@@ -1825,15 +1834,15 @@ def case_d12_missing_literal(m, tmp, checker):
 def cross_checker(m, tmp, name, old='', new=''):
     root = tmp / name
     root.mkdir()
-    text = (ROOT / 'Cross.toml').read_text()
+    text = (ROOT / 'Cross.toml').read_text(encoding='utf-8')
     assert old in text, f'{name}: Cross.toml drifted'
-    (root / 'Cross.toml').write_text(text.replace(old, new, 1))
+    (root / 'Cross.toml').write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
     return bare_checker(m, root)
 
 
 @unit('d6-image')
 def case_d6_image(m, tmp, checker):
-    digest = re.search(r'sha256:([0-9a-f]{64})', (ROOT / 'Cross.toml').read_text())[1]
+    digest = re.search(r'sha256:([0-9a-f]{64})', (ROOT / 'Cross.toml').read_text(encoding='utf-8'))[1]
     accepts(cross_checker(m, tmp, 'd6-live'), 'D6', 'd6-image live')
     accepts(cross_checker(m, tmp, 'd6-bump', digest, 'a' * 64), 'D6', 'd6-image digest bump')
     rejects(cross_checker(m, tmp, 'd6-repository', 'ghcr.io/cross-rs/', 'ghcr.io/other/'), 'D6', 'pinned by digest')
@@ -1983,7 +1992,7 @@ def case_d7_env_file_continuation(m, tmp, checker):
                        f"#; printf '%s\\n' '{LOWER}=-Cx' >> \"$GITHUB_ENV\"")):
         rejects(bare_checker(m, workflows={'w.yml': job([{'run': run}])}), 'D7', 'w.yml:2: ' + UNPLACED + ': ' + line)
     sodium = '.github/scripts/release/sodium.sh'
-    accepts(bare_checker(m, scripts={sodium: (ROOT / sodium).read_text()}), 'D7', 'd7-env-file-continuation sodium')
+    accepts(bare_checker(m, scripts={sodium: (ROOT / sodium).read_text(encoding='utf-8')}), 'D7', 'd7-env-file-continuation sodium')
 
 
 @unit('d7-env-file-comment-line')
@@ -2003,7 +2012,7 @@ def case_d7_python_env_file(m, tmp, checker):
     rejects(bare_checker(m, scripts={sample: lower}), 'D7',
             f'{sample}:2: environment-file line in a Python script: open(os.environ["github_env"], "a")')
     accepts(bare_checker(m, scripts={sample: 'print("ok")\n'}), 'D7', 'd7-python-env-file plain script')
-    readers = {path: (ROOT / path).read_text() for path in ('.github/scripts/check-workflow-invariants.py',
+    readers = {path: (ROOT / path).read_text(encoding='utf-8') for path in ('.github/scripts/check-workflow-invariants.py',
                                                            '.github/scripts/test-check-workflow-invariants.py')}
     accepts(bare_checker(m, scripts=readers), 'D7', 'd7-python-env-file readers')
     path = '.github/scripts/check-workflow-invariants.py'
@@ -2060,24 +2069,18 @@ def case_d7_python_env(m, tmp, checker):
 
 @unit('d8-workflow')
 def case_d8_workflow(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('')
     rejects(bare_checker(m, tmp, {'w.yml': job([{'run': 'cargo build ' + m.ALL_FEATURES}])}), 'D8', 'w.yml')
 
 
 @unit('d8-reader')
 def case_d8_reader(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('')
     path = '.github/scripts/check-workflow-invariants.py'
-    text = (ROOT / path).read_text() + '\n# cargo build ' + m.ALL_FEATURES + '\n'
+    text = (ROOT / path).read_text(encoding='utf-8') + '\n# cargo build ' + m.ALL_FEATURES + '\n'
     rejects(bare_checker(m, tmp, scripts={path: text}), 'D8', path)
 
 
 @unit('d8-script')
 def case_d8_script(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True, exist_ok=True)
-    (tmp / 'docs/maintainers/building.md').write_text('')
     rejects(bare_checker(m, tmp, scripts={'.github/scripts/s.sh': 'cargo build ' + m.ALL_FEATURES}),
             'D8', '.github/scripts/s.sh')
 
@@ -2113,20 +2116,6 @@ def case_d9_coverage_allowance(m, tmp, checker):
     for job_name in ('coverage-off', 'coverage'):
         rejects(bare_checker(m, workflows=coverage(job_name)), 'D9',
                 f'coverage.yml:{job_name}: feature activation outside allowed jobs')
-
-
-@unit('d10-documentation')
-def case_d10_documentation(m, tmp, checker):
-    import yaml
-    root = tmp / 'd10-documentation'
-    (root / 'docs/maintainers').mkdir(parents=True)
-    text = (ROOT / 'docs/maintainers/building.md').read_text()
-    line = re.search(r'^FEATURES_EXCEPT_MAINNET_WRITE=[\w,-]+$', text, re.M)[0]
-    (root / 'docs/maintainers/building.md').write_text(text.replace(line, line.rsplit(',', 1)[0], 1))
-    ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-    c = bare_checker(m, root, {'ci.yml': ci}, packages=live_packages(m))
-    c.D10()
-    assert c.errors == ['D10: documented feature set differs from metadata'], f'd10-documentation: {c.errors}'
 
 
 RELEASE_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
@@ -2253,9 +2242,10 @@ def case_graph_binary_views(m, tmp, checker):
 def case_graph_any_package(m, tmp, checker):
     def external(r):
         (r / 'external/src').mkdir(parents=True)
-        (r / 'external/src/lib.rs').write_text('pub fn sample() {}\n')
+        (r / 'external/src/lib.rs').write_text('pub fn sample() {}\n', encoding='utf-8', newline='\n')
         (r / 'external/Cargo.toml').write_text(
-            '[package]\nname="external"\nversion="0.0.0"\nedition="2024"\n[features]\nmainnet-write=[]\n')
+            '[package]\nname="external"\nversion="0.0.0"\nedition="2024"\n[features]\nmainnet-write=[]\n',
+            encoding='utf-8', newline='\n')
         replace(r, 'Cargo.toml', 'resolver="2"', 'resolver="2"\nexclude=["external"]')
         append(r, 'other/Cargo.toml', 'external={path="../external",features=["mainnet-write"]}\n')
     root = tmp / 'workspace'
@@ -2306,8 +2296,6 @@ def case_graph_host_context(m, tmp, checker):
 
 @unit('workflow-flag-guards')
 def case_workflow_flag_guards(m, tmp, checker):
-    (tmp / 'docs/maintainers').mkdir(parents=True)
-    (tmp / 'docs/maintainers/building.md').write_text('')
     variables = (REFUSED, 'CARGO_ENCODED_' + REFUSED, 'CARGO_BUILD_' + REFUSED, 'CARGO_FEATURE_SAMPLE')
     for workflow in ('release.yml', 'release-rehearsal.yml', 'publish.yml', 'ci.yml'):
         for variable in variables:
@@ -2355,10 +2343,10 @@ def case_compiler_cfg_argument(m, tmp, checker):
 def case_build_script_outside_metadata(m, tmp, checker):
     path = tmp / 'excluded/build.rs'
     path.parent.mkdir()
-    path.write_text('fn main() { println!("cargo:rerun-if-changed=src"); }\n')
+    path.write_text('fn main() { println!("cargo:rerun-if-changed=src"); }\n', encoding='utf-8', newline='\n')
     c = bare_checker(m, tmp)
     accepts(c, 'D4', 'literal build output')
-    path.write_text('fn main() { println!("cargo:rustc-cfg=feature=\\"mainnet-write\\""); }\n')
+    path.write_text('fn main() { println!("cargo:rustc-cfg=feature=\\"mainnet-write\\""); }\n', encoding='utf-8', newline='\n')
     rejects(c, 'D4', 'rustc-cfg sets a feature')
 
 
@@ -2369,7 +2357,7 @@ def case_cargo_config_paths(m, tmp, checker):
     for name in ('config', 'config.toml'):
         path = tmp / 'excluded/nested/.cargo' / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('[build]\n')
+        path.write_text('[build]\n', encoding='utf-8', newline='\n')
         rejects(c, 'D5', f'excluded/nested/.cargo/{name}')
         path.unlink()
 
@@ -2639,6 +2627,7 @@ MUTATIONS.update({
     "fold-manifest-rename": ("d15_refuses_a_manifest_storage_rename", "if value.get('package') in storage_packages and name != value['package']:", "if False:", "D15 accepts a manifest storage rename"),
     "fold-extern-alias": ("d15_refuses_an_extern_crate_resolver_alias", "ProjectDirs|BaseDirs|UserDirs|directories\\s*::|dirs\\s*::|home_dir\\s*\\()|\\bextern\\s+crate\\s+(?:directories|dirs)\\b", "ProjectDirs|directories\\s*::|dirs\\s*::|home_dir\\s*\\()", "D15 accepts an extern crate resolver alias"),
     "fold-platform-suffix": ("d15_refuses_a_hand_built_platform_wallet_path", "if component or any(suffix in literal for suffix in ('Soneso.stellar-agent', '.local/share/stellar-agent')):", "if False:", "D15 accepts a hand built platform wallet path"),
+    "fold-account-home": ("d15_allows_the_home_lookup_only_in_account_home", "regions[resolver] = body(production_resolvers[relative])", "regions[resolver] = (0, len(bare))", "D15 accepts a home lookup beside account_home"),
     "fold-lexical-boundaries": ("d15_keeps_fixture_and_lexical_boundaries", "|dbus)\\b", "|unused_dbus)\\b", "D15 accepts storage escape: fn test() { dbus::Connection::new_session(); }"),
 })
 
@@ -2736,24 +2725,26 @@ MUTATIONS.update({
 })
 
 def named_mutations(checker, directory, selected=None):
-    source = checker.read_text()
+    source = checker.read_text(encoding='utf-8')
     for name, (case, needle, replacement, diagnostic) in MUTATIONS.items():
         if selected and selected != case:
             continue
         assert source.count(needle) == 1, f'{name}: mutation target differs'
         path = directory / (name + '.py')
-        path.write_text(source.replace(needle, replacement, 1))
+        path.write_text(source.replace(needle, replacement, 1), encoding='utf-8', newline='\n')
         path.touch()
         result = subprocess.run([sys.executable, str(HERE / 'test-check-feature-discipline.py'),
-                                 '--case', case, '--checker', str(path)], text=True, capture_output=True)
+                                 '--case', case, '--checker', str(path)], text=True, encoding='utf-8',
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, capture_output=True)
         assert result.returncode == 1 and 'FAIL ' + diagnostic in result.stderr, \
             f'{name}: expected assertion does not fail: {result.stdout}\n{result.stderr}'
         print(f'ok mutation-{name}: {result.stderr.strip()}')
-        path.write_text(source)
+        path.write_text(source, encoding='utf-8', newline='\n')
         assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), 'restore differs'
         path.touch()
         result = subprocess.run([sys.executable, str(HERE / 'test-check-feature-discipline.py'),
-                                 '--case', case, '--checker', str(path)], text=True, capture_output=True)
+                                 '--case', case, '--checker', str(path)], text=True, encoding='utf-8',
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, capture_output=True)
         assert result.returncode == 0, f'{name}: control fails: {result.stdout}\n{result.stderr}'
         print(f'ok control-{name}')
 
@@ -2763,11 +2754,12 @@ def case_d14_isolation(m, tmp, checker):
     root = tmp / 'workspace'
     root.mkdir()
     (root / 'src').mkdir()
-    (root / 'src/lib.rs').write_text('pub fn fixture() {}\n')
+    (root / 'src/lib.rs').write_text('pub fn fixture() {}\n', encoding='utf-8', newline='\n')
     (root / 'Cargo.toml').write_text(
         '[package]\nname="stellar-agent-network"\nversion="0.0.0"\nedition="2024"\n'
         '[features]\ndefault=[]\ntest-hooks=[]\ntest-helpers=[]\n'
-        '[dev-dependencies]\nstellar-agent-network={path=".",features=["test-hooks"]}\n[workspace]\n')
+        '[dev-dependencies]\nstellar-agent-network={path=".",features=["test-hooks"]}\n[workspace]\n',
+        encoding='utf-8', newline='\n')
     m.run_cargo(root, ['metadata', '--offline', '--format-version', '1'])
     c = m.Checker(root)
     c.workflows, c.scripts = {}, {}
@@ -2779,7 +2771,7 @@ def case_d14_isolation(m, tmp, checker):
 def case_d15_native(m, tmp, checker):
     path = tmp / 'crates/fixture/tests/planted.rs'
     path.parent.mkdir(parents=True)
-    path.write_text('use dbus_secret_service_keyring_store::Store as Planted;\nfn test() { Planted::new(); }\n')
+    path.write_text('use dbus_secret_service_keyring_store::Store as Planted;\nfn test() { Planted::new(); }\n', encoding='utf-8', newline='\n')
     c = bare_checker(m)
     c.root = tmp
     c.D15()
@@ -2790,7 +2782,7 @@ def case_d15_native(m, tmp, checker):
 def case_d15_live(m, tmp, checker):
     path = tmp / 'crates/fixture/tests/keyring_platform.rs'
     path.parent.mkdir(parents=True)
-    path.write_text('fn test() { init_platform_keyring_store_live(permit); }\n')
+    path.write_text('fn test() { init_platform_keyring_store_live(permit); }\n', encoding='utf-8', newline='\n')
     c = bare_checker(m)
     c.root = tmp
     c.D15()
@@ -2801,12 +2793,12 @@ def case_d15_live(m, tmp, checker):
 def case_d15_factory(m, tmp, checker):
     path = tmp / 'crates/stellar-agent-network/src/keyring.rs'
     path.parent.mkdir(parents=True)
-    path.write_text('fn construct_native_store() {}\n#[test] fn planted() { construct_native_store(); }\n')
+    path.write_text('fn construct_native_store() {}\n#[test] fn planted() { construct_native_store(); }\n', encoding='utf-8', newline='\n')
     c = bare_checker(m)
     c.root = tmp
     c.D15()
     assert any('native factory call outside' in error for error in c.errors), 'D15 accepts an ordinary native factory call'
-    path.write_text('fn construct_native_store() {}\n#[test] fn planted() { use crate::construct_native_store as native; native(); }\n')
+    path.write_text('fn construct_native_store() {}\n#[test] fn planted() { use crate::construct_native_store as native; native(); }\n', encoding='utf-8', newline='\n')
     c.errors = []
     c.D15()
     assert any('native factory call outside' in error for error in c.errors), 'D15 accepts a renamed native factory'
@@ -2816,12 +2808,12 @@ def case_d15_factory(m, tmp, checker):
 def case_d15_resolver_alias(m, tmp, checker):
     path = tmp / 'crates/fixture/tests/planted.rs'
     path.parent.mkdir(parents=True)
-    path.write_text('pub use home::home_dir as root;\nfn test() { root(); }\n')
+    path.write_text('pub use home::home_dir as root;\nfn test() { root(); }\n', encoding='utf-8', newline='\n')
     c = bare_checker(m)
     c.root = tmp
     c.D15()
     assert c.errors, 'D15 accepts a renamed wallet directory resolver'
-    path.write_text('use std::env::temp_dir as fixture;\nuse super::{home, mock};\nfn test() { fixture(); }\n')
+    path.write_text('use std::env::temp_dir as fixture;\nuse super::{home, mock};\nfn test() { fixture(); }\n', encoding='utf-8', newline='\n')
     c.errors = []
     c.D15()
     assert not c.errors, 'D15 rejects caller-selected fixture temporary paths'
@@ -2859,12 +2851,12 @@ def case_d14_live_execution(m, tmp, checker):
     assert any('live execution outside acceptance' in e for e in c.errors), 'D14 accepts live execution outside acceptance'
 
 
-def d15_fixture(m, tmp, source, manifest=None):
-    path = tmp / 'crates/fx/tests/planted.rs'
+def d15_fixture(m, tmp, source, manifest=None, relative='crates/fx/tests/planted.rs'):
+    path = tmp / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source)
+    path.write_text(source, encoding='utf-8', newline='\n')
     if manifest is not None:
-        (path.parent.parent / 'Cargo.toml').write_text(manifest)
+        (path.parent.parent / 'Cargo.toml').write_text(manifest, encoding='utf-8', newline='\n')
     c = bare_checker(m)
     c.root = tmp
     c.D15()
@@ -2923,7 +2915,8 @@ def case_d15_manifest_rename(m, tmp, checker):
 @unit('d15_refuses_a_workspace_storage_rename')
 def case_d15_workspace_rename(m, tmp, checker):
     (tmp / 'Cargo.toml').write_text(
-        '[workspace.dependencies]\nos_store = { package = "dbus-secret-service-keyring-store", version = "1" }\n')
+        '[workspace.dependencies]\nos_store = { package = "dbus-secret-service-keyring-store", version = "1" }\n',
+        encoding='utf-8', newline='\n')
     c = d15_fixture(m, tmp, 'fn test() { os_store::Store::new(); }',
                    '[dependencies]\nos_store = { workspace = true }\n')
     assert any('Cargo.toml: renamed storage dependency' in e for e in c.errors), 'D15 accepts a workspace storage rename'
@@ -2972,6 +2965,17 @@ fn test() { tempfile::tempdir(); TempDir::new(); tempfile::Builder::new(); std::
         assert d15_fixture(m, tmp, source).errors, f'D15 accepts storage escape: {source}'
 
 
+@unit('d15_allows_the_home_lookup_only_in_account_home')
+def case_d15_account_home(m, tmp, checker):
+    observability = 'crates/stellar-agent-core/src/observability/mod.rs'
+    lookup = 'fn account_home() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) }\n'
+    other = lookup.replace('account_home', 'other')
+    assert d15_fixture(m, tmp, lookup + other, relative=observability).errors, \
+        'D15 accepts a home lookup beside account_home'
+    assert not d15_fixture(m, tmp, lookup, relative=observability).errors, 'D15 rejects account_home'
+    assert d15_fixture(m, tmp, lookup).errors, 'D15 accepts account_home in another file'
+
+
 @unit('d15_platform_target_keeps_shared_and_offline_boundaries')
 def case_d15_platform(m, tmp, checker):
     paths = ['crates/stellar-agent-cli/tests/acceptance/platform.rs',
@@ -2985,12 +2989,12 @@ def case_d15_platform(m, tmp, checker):
         path = tmp / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         for source in sources:
-            path.write_text(source)
+            path.write_text(source, encoding='utf-8', newline='\n')
             c = bare_checker(m)
             c.root = tmp
             c.D15()
             assert bool(c.errors) == (relative != paths[-1]), (relative, source, c.errors)
-        path.write_text('// injected operations only\n')
+        path.write_text('// injected operations only\n', encoding='utf-8', newline='\n')
 
 
 @unit('d15_browser_target_keeps_shared_and_offline_boundaries')
@@ -3007,12 +3011,12 @@ def case_d15_browser(m, tmp, checker):
         path = tmp / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         for source in sources:
-            path.write_text(source)
+            path.write_text(source, encoding='utf-8', newline='\n')
             c = bare_checker(m)
             c.root = tmp
             c.D15()
             assert bool(c.errors) == (relative != paths[-1]), (relative, source, c.errors)
-        path.write_text('// injected operations only\n')
+        path.write_text('// injected operations only\n', encoding='utf-8', newline='\n')
 
 
 def main():
@@ -3048,7 +3052,7 @@ def main():
                         continue
                     mutation = f'{rule}-mcp-default' if (rule, variant) == ('D1', 7) else rule
                     if mutation not in mutants:
-                        source = args.checker.read_text()
+                        source = args.checker.read_text(encoding='utf-8')
                         if mutation == 'D1-mcp-default':
                             needle = '        for package, expected in DEFAULTS.items():\n'
                             replacement = needle + "            if package == 'stellar-agent-mcp':\n                continue\n"
@@ -3059,7 +3063,7 @@ def main():
                             replacement = needle + '        return\n'
                         assert source.count(needle) == 1, f'{mutation}: mutation target is missing'
                         path = tmp / f'mutant-{mutation}.py'
-                        path.write_text(source.replace(needle, replacement, 1))
+                        path.write_text(source.replace(needle, replacement, 1), encoding='utf-8', newline='\n')
                         mutants[mutation] = load(path)
                     try:
                         regression(mutants[mutation], rule, tmp / 'mutants', variant)

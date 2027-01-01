@@ -1,97 +1,57 @@
-//! `stellar-agent approve --id <nonce> --profile <name>`: interactive y/n for a pending approval.
+//! `approve --id`: lets the operator decide one pending approval.
 //!
-//! Fetches the pending approval entry from the on-disk store, renders a
-//! wallet-controlled summary to stderr (NOT the agent's rendering, and NOT
-//! stdout — stdout is reserved for the single terminal JSON envelope), reads
-//! y/n from stdin, and on approval:
+//! # What the operator consents to
 //!
-//! - For `PaymentSimulated`, `ClaimSimulated`, `TrustlineSimulated`, and
-//!   `MppChargeSimulated`: computes the HMAC-SHA256 attestation blob and
-//!   persists it via `PendingApprovalStore::record_attestation`.
-//! - For `ToolsetFirstInvokeGate`: builds a `ToolsetGrant`, persists it to the
-//!   grant store, and CONSUMES (removes) the pending entry.
+//! This command builds the summary; it never shows a text that the agent wrote as a summary. A
+//! payment, claim or trustline is decoded from the envelope of the entry. An entry whose digest and
+//! envelope disagree is refused before the question. On a protected profile, an entry that binds an
+//! intent shows that stored intent instead, because the attestation then binds the digest of the
+//! intent. Stdout carries only the final JSON envelope.
 //!
-//! # Security properties
+//! # Who may approve
 //!
-//! 1. **Wallet-controlled rendering** — the summary is produced by this
-//!    command, not forwarded from agent output. A payment, claim, or trustline
-//!    summary is decoded from the envelope whose digest the attestation binds,
-//!    so the operator sees the transaction an approval signs; an entry whose
-//!    digest does not name its envelope is refused before the prompt. Every
-//!    untrusted value is rendered with control characters escaped.
+//! The entry records the user that created it. Another local user is refused, and the attestation
+//! binds the same identity, so that user cannot reuse it.
 //!
-//! 2. **Cross-account-on-host non-replay** — `process_uid_for_attestation()`
-//!    is re-derived at CLI time and compared to `entry.process_uid` stored at
-//!    simulate time.  A different local user cannot produce a valid attestation.
+//! On standard testnet the answer is `y` or `yes` at the prompt, or `--yes`. For a tool grant the
+//! command stores the grant and tries to remove its entry. The other kinds that can be approved
+//! here get an attestation; passkey registration and signing requests are refused.
 //!
-//! 3. **Indistinguishability for the MCP commit path** — the MCP `_commit`
-//!    verifier collapses absent/expired/forged errors to the same
-//!    `policy.approval_required` code.  This CLI layer surfaces
-//!    distinguishable errors to the user (UX clarity is not a security leak
-//!    here — the user is the wallet owner).
+//! On a protected profile terminal input is never consent, and `--yes` is refused.
+//! [`approve_with_presence`] waits for a verified assertion of a passkey in the owner-signed
+//! policy.
 //!
-//! # Output (JSON envelope)
+//! # Errors to the operator and to the agent
 //!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "approval_nonce": "ABCxyzNonce",
-//!     "attested": true,
-//!     "process_uid": "501",
-//!     "expires_at_unix_ms": 1717000000000,
-//!     "approval_attestation": "Base64UrlNoPadBlob"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! `approval_attestation` is present only for payment-style approvals, where the
-//! commit step verifies a caller-presented attestation; it is omitted for toolset
-//! first-invoke grants and trustline clawback opt-ins.
-//!
-//! # Exit codes
-//!
-//! - `0` — approved and attested.
-//! - `1` — denied, expired, not found, user mismatch, or I/O error.
-//!
-//! This is the `approve --id <nonce> --profile <name>` CLI path of the wallet-owned approval spine.
-//!
-//! # Protected consent
-//!
-//! On a protected profile `--yes` is refused, no y/n prompt runs, and terminal
-//! input is never consent. The summary is rendered for orientation, the
-//! pending store is released, and the command awaits a verified WebAuthn
-//! assertion from an approval credential in the owner-signed policy through
-//! [`acquire_mainnet_presence_with_mode`]. It then reopens the store, reads the
-//! current policy again, and records version 5 or 6 consent. The success envelope names
-//! the ceremony in `presence` and carries its consent request ID.
+//! This command names the exact cause, because the operator owns the wallet. The MCP commit gives
+//! one common code for an absent, an expired and a forged approval, so an agent cannot tell them
+//! apart.
 
-use std::io::{BufRead as _, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::io::Write;
+use std::path::Path;
 
 use clap::Args;
 use serde::Serialize;
 
+use stellar_agent_approval_ui::decision::{check_consent_origin, check_consent_revocation};
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::approval::view::format_trustline_limit;
+use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trustline_limit};
 use stellar_agent_core::approval::{
-    ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit,
-    ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
-    DEFAULT_RETRY_BACKOFF, MainnetApprovalAuthority, PendingApproval, PendingApprovalStore,
-    RuleProposalContextType, RuleProposalSignerKind, Surface, ToolsetGrantRequest,
-    attest::attest_and_persist_with_row, classic_entry_summary, load_and_validate_entry,
-    load_attestation_key, mainnet_consent_subject, open_with_retry, process_uid_for_attestation,
-    try_decode_spending_limit_params,
+    APPROVED_MESSAGE, ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover,
+    ConsentAudit, ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_BACKOFF, OperatorRowSink, PendingApproval, PendingApprovalStore,
+    PresenceApprovalAuthority, RuleProposalContextType, RuleProposalSignerKind, Surface,
+    ToolsetGrantRequest,
+    attest::{attest_and_persist_with_row, consumed_error},
+    classic_entry_summary, load_and_validate_entry, load_attestation_key, open_with_retry,
+    presence_consent_subject, process_uid_for_attestation, try_decode_spending_limit_params,
 };
+use stellar_agent_core::audit_log::audit_writer_refusal;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
+use stellar_agent_core::error::{ApprovalFailure, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::timefmt;
+use stellar_agent_core::timefmt::{self, unix_ms_to_rfc3339};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use stellar_agent_network::operation_entry::{
     commit_consent, consent_completion, operation_refusal,
@@ -100,97 +60,59 @@ use stellar_agent_network::policy_state::{
     ApprovalState, ApprovalStatus, ApprovalView, ConsentRow, PersistedWindowStore,
 };
 
-use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
-use crate::common::mainnet_presence::{OpenMode, acquire_mainnet_presence_with_mode};
+use super::common::approval_store_path;
+use crate::common::consent::{OperatorRowOutcome, WriterHold, acquire_operator_row_sink};
+use crate::common::help;
+use crate::common::intent_summary::stroop_amount;
+use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
+use crate::common::protected_confirm::{CONSENT_LINE, SIGNED_CONSENT_LINE, show_summary};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent approve --id <nonce> --profile <name>`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve --id ABCxyzNonce --profile <name>
-/// stellar-agent approve --id ABCxyzNonce --profile myprofile --yes
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct RunArgs {
-    /// Print the local protected presence URL for the operator to open.
-    /// A standard profile or signed-origin selection refuses this flag.
+pub(crate) struct RunArgs {
+    /// Print the address of the approval page instead of opening it; protected profiles only.
     #[arg(long, conflicts_with = "yes")]
-    pub open_by_operator: bool,
-    /// Approval nonce as printed in the MCP simulate response.
-    #[arg(long = "id", value_name = "NONCE", allow_hyphen_values = true)]
-    pub id: Option<String>,
+    pub(crate) open_by_operator: bool,
+    #[arg(long = "id", value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVE_ID)]
+    pub(crate) id: Option<String>,
 
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(crate) profile: Option<String>,
 
-    /// Non-interactive approval on standard testnet (for scripting and tests).
-    ///
-    /// Bypasses the tty prompt. Protected profiles refuse this flag.
-    /// In production, prefer the interactive form to get wallet-controlled
-    /// rendering before attesting.
-    ///
-    /// # Security implication
-    ///
-    /// With `--yes`, the command immediately approves without reading from
-    /// stdin.  The wallet-controlled summary is still printed to stderr so
-    /// there is a visible record (stdout stays reserved for the JSON envelope),
-    /// but no human confirmation is required.
-    /// This mode is intended for integration tests and CI pipelines operating
-    /// in a controlled, trusted environment. It is refused on a protected
-    /// profile.
+    /// Approve without asking; standard testnet only. For tests and scripts.
     #[arg(long = "yes")]
-    pub yes: bool,
+    pub(crate) yes: bool,
 }
 
-/// Success payload for the `approve --id <nonce> --profile <name>` JSON envelope.
 #[derive(Debug, Serialize)]
 struct ApproveRunData {
-    /// The approval nonce that was attested.
     approval_nonce: String,
-    /// Always `true` on success (the approval was attested).
     attested: bool,
-    /// Platform-stable user identity that was bound into the attestation.
-    ///
-    /// Numeric UID on Unix (e.g. `"501"`); `"non-unix-stub"` on non-Unix.
+    /// The local user that the attestation binds; see [`process_uid_for_attestation`].
     process_uid: String,
-    /// Unix epoch timestamp (milliseconds) when the approval expires.
     expires_at_unix_ms: u64,
-    /// The HMAC-SHA256 attestation blob (URL-safe base64, no padding) that the
-    /// agent surface must present as `approval_attestation` when it calls the
-    /// matching `*_commit` tool for this approval.
-    ///
-    /// Present only for payment-style approvals whose commit step verifies a
-    /// caller-presented attestation. Absent for toolset first-invoke grants and
-    /// trustline clawback opt-ins, whose gates read the recorded consent from
-    /// the store directly and take no attestation argument.
+    /// Present only for a rule proposal. The owner hands it to the agent for
+    /// `stellar_rule_create_commit`. Every other commit reads the approval from the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_attestation: Option<String>,
-    /// Where the consent row went: `"written"` to the audit log, or `"queued"`
-    /// in the audit outbox for the draining writer of a running MCP server or
-    /// approval inbox.
-    audit: ConsentRowOutcome,
-    /// The queued-row diagnostic; omitted for a directly written row.
+    audit: OperatorRowOutcome,
+    /// Absent for a row that is already in the log.
     #[serde(skip_serializing_if = "Option::is_none")]
     audit_code: Option<&'static str>,
-    /// The presence ceremony of protected consent on the profile's actual chain.
+    /// Present only for protected consent.
     #[serde(skip_serializing_if = "Option::is_none")]
     presence: Option<PresenceData>,
 }
 
 impl ApproveRunData {
-    /// The success data of an attested approval. The consent row's outcome
-    /// alone names `audit_code`, so both chains report it alike.
     fn attested(
         approval_nonce: String,
         process_uid: String,
         expires_at_unix_ms: u64,
         approval_attestation: Option<String>,
-        audit: ConsentRowOutcome,
+        audit: OperatorRowOutcome,
         presence: Option<PresenceData>,
     ) -> Self {
         Self {
@@ -206,41 +128,32 @@ impl ApproveRunData {
     }
 }
 
-/// The `presence` field of a mainnet success envelope.
+/// Tells the owner how to go on. A rule proposal gets no notice, because the owner has to
+/// hand over the attestation from the JSON. A failed write is ignored: the approval is already
+/// stored.
+fn print_approved_notice(attestation: Option<&str>) {
+    if attestation.is_none() {
+        let _ = writeln!(std::io::stderr(), "{APPROVED_MESSAGE}");
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct PresenceData {
-    /// Always `"webauthn_uv"`: a WebAuthn assertion with user presence and
-    /// user verification.
+    /// Always `"webauthn_uv"`: user presence and user verification.
     method: &'static str,
-    /// The fingerprint of the approval credential that signed.
     credential_fingerprint: String,
-    /// The consent request ID, also the envelope's `request_id` and the
-    /// consent row's.
+    /// The consent request id. The envelope and the consent row carry the same one.
     request_id: String,
 }
 
-/// The refusal of `stellar-agent approve` without a nonce.
 fn missing_id_refusal() -> WalletError {
     WalletError::Validation(ValidationError::ConfigInvalid {
         component: "approve",
-        reason: "--id <NONCE> is required for `stellar-agent approve`".to_owned(),
+        reason: "--id <APPROVAL_ID> is required for `stellar-agent approve`".to_owned(),
     })
 }
 
-/// Runs `stellar-agent approve --id <nonce> --profile <name>`.
-///
-/// Returns `0` on approval and attestation, `1` on any error or denial.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: RunArgs) -> i32 {
-    // ── 1. Require --id ───────────────────────────────────────────────────────
+pub(crate) async fn run(args: RunArgs) -> i32 {
     let nonce = match &args.id {
         Some(n) if !n.is_empty() => n.clone(),
         _ => {
@@ -249,14 +162,11 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 2. Resolve profile name ───────────────────────────────────────────────
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // ── 3. Load the profile for keyring entry ref ─────────────────────────────
-    // Reconciled: the attestation and approval-store coordinates below come
-    // from this file, so a file that names another profile is refused here
-    // rather than used to attest under a name it does not own.
+    // Reconciled, because the attestation key and the approval store come from this file. A file
+    // that names another profile must not attest under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -266,9 +176,8 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // Protected consent requires a passkey assertion.
-    // Before the store opens, so a refused approval leaves it untouched.
-    if let Err(envelope) = mainnet_approve_rule(&profile, args.yes) {
+    // Before the store opens, so a refused option changes nothing.
+    if let Err(envelope) = protected_approve_rule(&profile, args.yes) {
         render::render_json(&envelope);
         return 1;
     }
@@ -285,8 +194,7 @@ pub async fn run(args: RunArgs) -> i32 {
     let context =
         stellar_agent_core::approval::ApprovalContext::from_profile(&profile_name, &profile);
 
-    // ── 4. Open the pending-approval store ───────────────────────────────────
-    let store_path = match build_store_path(&profile_name) {
+    let store_path = match approval_store_path(&profile_name) {
         Ok(p) => p,
         Err(e) => {
             render::render_json(&Envelope::<()>::err(&e));
@@ -304,7 +212,6 @@ pub async fn run(args: RunArgs) -> i32 {
             }
         };
 
-    // ── 5. Derive process_uid and validate the stored entry ──────────────────
     let our_uid = match process_uid_for_attestation() {
         Ok(uid) => uid,
         Err(e) => {
@@ -324,19 +231,26 @@ pub async fn run(args: RunArgs) -> i32 {
             return 1;
         }
     };
-    // The CLI only ever constructs an `OsUid` identity, so the allowlist is
-    // never consulted; pass an empty slice.
+    // The empty allowlist is never read: it applies to a remote identity only.
     let entry = match load_and_validate_entry(&store, &nonce, &identity, &[]) {
         Ok(entry) => entry,
         Err(e) => {
+            // A spent entry keeps its attestation, but nothing is left of the approval.
+            let spent = matches!(
+                e,
+                WalletError::Approval(ApprovalFailure::AlreadyAttested { .. })
+            ) && matches!(
+                store.get(&nonce).map(|entry| &entry.kind),
+                Some(ApprovalKind::Consumed { .. })
+            );
+            let e = if spent { consumed_error() } else { e };
             render::render_json(&Envelope::<()>::err(&e));
             return 1;
         }
     };
 
-    // ── 5a. Protected consent: presence, no prompt ──────────────────────────
     if profile.protection_requirements().is_protected() {
-        return match approve_mainnet(
+        return match approve_with_presence(
             store,
             &store_path,
             &entry,
@@ -348,6 +262,7 @@ pub async fn run(args: RunArgs) -> i32 {
         {
             Ok(approved) => {
                 let request_id = approved.presence.request_id.clone();
+                print_approved_notice(approved.attestation.as_deref());
                 render::render_json(&Envelope::ok_with_request_id(
                     ApproveRunData::attested(
                         nonce,
@@ -368,7 +283,9 @@ pub async fn run(args: RunArgs) -> i32 {
         };
     }
 
-    // ── 6. Render wallet-controlled summary and read y/n ─────────────────────
+    // The owner can take any time to answer, and the keyring can ask for a password. The agent's
+    // calls need the store meanwhile, so it stays closed until the key is loaded.
+    drop(store);
     match prompt_approval(&entry, &context, args.yes) {
         Ok(true) => {}
         Ok(false) => {
@@ -384,24 +301,11 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     }
 
-    // ── 7. Load attestation key from keyring ──────────────────────────────────
     if let Err(e) = init_platform_keyring_store() {
         render::render_json(&Envelope::<()>::err(&e));
         return 1;
     }
 
-    if let Err(error) = stellar_agent_approval_ui::decision::check_consent_origin(
-        &context,
-        &store,
-        &entry,
-        Some(&super::consent_record::DurableConsents::new(
-            &context.profile_name,
-            &profile,
-        )),
-    ) {
-        render::render_json(&Envelope::<()>::err(&error));
-        return 1;
-    }
     let entry_ref = &profile.attestation_key_id;
     let owner = stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
         &profile_name,
@@ -415,10 +319,16 @@ pub async fn run(args: RunArgs) -> i32 {
         }
     };
 
-    // ── 8. Write the consent row, then persist the attestation ──────────────
-    // The row is written through this process's writer, or queued for the
-    // draining writer of another process, before anything is persisted. Any
-    // audit refusal refuses the approval with nothing persisted.
+    let (mut store, entry) =
+        match super::common::reopen_shown_entry(&store_path, &context.binding(), &entry) {
+            Ok(reopened) => reopened,
+            Err(e) => {
+                render::render_json(&Envelope::<()>::err(&e));
+                return 1;
+            }
+        };
+
+    // The row comes first. When the audit log refuses it, nothing is persisted.
     let (approval_attestation, audit) =
         match approve_with_consent_row(&mut store, &entry, &key_bytes, &context, &profile) {
             Ok(approved) => approved,
@@ -428,9 +338,7 @@ pub async fn run(args: RunArgs) -> i32 {
             }
         };
 
-    // key_bytes is Zeroizing; erased on drop after this point.
-
-    // ── 9. Emit success envelope ──────────────────────────────────────────────
+    print_approved_notice(approval_attestation.as_deref());
     render::render_json(&Envelope::ok(ApproveRunData::attested(
         nonce,
         our_uid,
@@ -442,68 +350,63 @@ pub async fn run(args: RunArgs) -> i32 {
     0
 }
 
-/// A recorded protected consent.
-struct MainnetApproved {
+struct PresenceApproved {
     attestation: Option<String>,
-    audit: ConsentRowOutcome,
+    audit: OperatorRowOutcome,
     presence: PresenceData,
 }
 
-/// Records the protected consent of `entry`.
+/// Obtains and records the protected consent of `entry`.
 ///
-/// The summary is rendered and the entry checked as on standard testnet; the kind
-/// must have a protected consent path, and the pending store is released
-/// before the presence wait. After it the store is reopened, the current
-/// policy is read under the held admission, and the version 5 or 6 consent
-/// is recorded; the attester rechecks the entry, the policy and the
-/// ceremony's deadlines under the store lock.
-/// A linked value approval releases the inbox and commits durable consent
-/// before this function returns success.
+/// The order matters:
 ///
-/// For a kind the shared capability integrates, the record's evidence slot
-/// is reacquired through the keyed outbox before presence, without an audit
-/// writer. The policy then loads under the held admission, which drops with
-/// the inbox before the publication commit.
+/// 1. Check the entry, show the summary and check the durable record.
+/// 2. For a published kind, reacquire the evidence slot. No audit writer is held for it.
+/// 3. Wait for the passkey with the pending store released, so other processes can use it.
+/// 4. Load the attestation key while no lock is held.
+/// 5. Reopen the store and check the entry, the durable record and the current policy again,
+///    because each can change during the wait. The attester repeats the checks of the entry, the
+///    policy and the deadlines of the ceremony under the store lock.
+/// 6. Write the row and the attestation, release the store and the admission, and commit the
+///    durable consent. An entry with a durable record succeeds only after that commit.
 ///
 /// # Errors
 ///
-/// `approval.wrong_kind` for a kind without a protected consent path,
-/// `approval.not_found` for a value entry that no durable record names, the
-/// refusals of [`validate_durable_approval`] for that entry's record, the
-/// presence refusals of [`acquire_mainnet_presence_with_mode`], and the policy, key,
-/// sink, attester and durable store refusals. An integrated kind also refuses
-/// with `audit.outbox_evidence_unusable` for an unready scope or unusable
-/// evidence and `approval.evidence_capacity` for a full scope.
-async fn approve_mainnet(
+/// - `approval.wrong_kind` for a kind without a protected consent path.
+/// - `approval.presence_unavailable` when the summary or the consent line cannot be shown.
+/// - `approval.not_found` for a value entry without a durable record, and the refusals of
+///   [`validate_durable_approval`].
+/// - `approval.presence_changed` for an entry that changed since it was shown.
+/// - `audit.outbox_evidence_unusable` or `approval.evidence_capacity` when a published kind gets no
+///   evidence slot.
+/// - The refusals of [`acquire_presence_with_mode`], the policy, the key, the audit log and the
+///   stores. After the attestation is stored, a failed commit leaves it in place, and the next run
+///   tries to complete it through [`recover_durable_consent`].
+async fn approve_with_presence(
     store: PendingApprovalStore,
     store_path: &Path,
     entry: &PendingApproval,
     context: &ApprovalContext,
     profile: &Profile,
     mode: OpenMode,
-) -> Result<MainnetApproved, WalletError> {
-    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
-    // The stored payment destination refuses before presence starts.
-    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
-    if let Some(Err(error)) = classic_entry_summary(&entry.kind) {
-        return Err(error);
-    }
-    mainnet_consent_subject(entry, &context.binding())?;
+) -> Result<PresenceApproved, WalletError> {
+    check_entry_terms(entry)?;
+    presence_consent_subject(entry, &context.binding())?;
     drop(store);
     init_platform_keyring_store()?;
-    let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+    let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
     let current = authority.load_current()?;
     context.check_policy(&current)?;
-    let intent =
-        crate::common::mainnet_presence::stored_intent(entry, &context.profile_name, &current)?;
-    if let Some(intent) = intent.as_ref() {
+    let intent = crate::common::presence::stored_intent(entry, &context.profile_name, &current)?;
+    let shown = if let Some(intent) = intent.as_ref() {
         let mut rendered = Vec::new();
-        if crate::common::intent_summary::write(intent, &mut rendered).is_ok() {
-            let _ = crate::common::mainnet_confirm::show_summary(&rendered);
-        }
+        let envelope = classic_entry_summary(&entry.kind).and_then(Result::ok);
+        crate::common::intent_summary::write(intent, envelope.as_ref(), &mut rendered)
+            .and_then(|()| show_summary(&rendered))
     } else {
-        render_summary(entry, context);
-    }
+        render_summary(entry, context)
+    };
+    shown.map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     let window = PersistedWindowStore::for_profile(&context.profile_name);
     let durable = durable_approval(&window, profile, context, entry, intent.as_ref())?;
     let integrated = durable.as_ref().is_some_and(|view| {
@@ -526,36 +429,26 @@ async fn approve_mainnet(
             )
         })
         .transpose()?;
-    #[allow(clippy::print_stderr, reason = "CLI operator consent instructions")]
-    {
-        let signed = crate::commands::profile::policy_check::has_signed_origin(
-            &context.profile_name,
-            profile,
-        );
-        eprintln!(
-            "{}",
-            if signed {
-                crate::common::mainnet_confirm::SIGNED_CONSENT_LINE
-            } else {
-                crate::common::mainnet_confirm::CONSENT_LINE
-            }
-        );
-    }
+    let signed =
+        crate::commands::profile::policy_check::has_signed_origin(&context.profile_name, profile);
+    let consent_line = if signed {
+        SIGNED_CONSENT_LINE
+    } else {
+        CONSENT_LINE
+    };
+    show_summary(format!("{consent_line}\n").as_bytes())
+        .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
+    let business_id = durable.as_ref().and_then(|view| view.business_id.as_ref());
     let presence =
-        acquire_mainnet_presence_with_mode(entry, context, &authority, store_path, mode).await?;
+        acquire_presence_with_mode(entry, context, &authority, store_path, business_id, mode)
+            .await?;
     let data = PresenceData {
         method: "webauthn_uv",
         credential_fingerprint: presence.credential_fingerprint().to_owned(),
         request_id: presence.request_id().to_owned(),
     };
-    let admission = authority.admit()?;
-    let mut store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-        .map_err(|e| super::common::approval_store_open_error(&e))?;
-    // Revocation may commit while the presence ceremony holds no inbox lock.
-    durable_approval(&window, profile, context, entry, intent.as_ref())?;
-    let current = authority.load_admitted(&admission)?;
-    context.check_policy(&current)?;
-    let policy = current.into_policy();
+    // The keyring can ask for a password, so the key loads before the policy guard and the store
+    // lock are taken.
     let key = load_attestation_key(
         &profile.attestation_key_id,
         &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(
@@ -563,13 +456,22 @@ async fn approve_mainnet(
             profile,
         ),
     )?;
+    let admission = authority.admit()?;
+    let (mut store, entry) =
+        super::common::reopen_shown_entry(store_path, &context.binding(), entry)?;
+    let entry = &entry;
+    // A revocation can commit while the ceremony and the key load hold no store lock.
+    durable_approval(&window, profile, context, entry, intent.as_ref())?;
+    let current = authority.load_admitted(&admission)?;
+    context.check_policy(&current)?;
+    let policy = current.into_policy();
     let (attestation, audit, outbox_row) = record_consent(
         &mut store,
         entry,
         &key,
         context,
         profile,
-        ConsentAuthorization::MainnetAdmitted {
+        ConsentAuthorization::PresenceAdmitted {
             presence,
             policy: &policy,
             admission: &admission,
@@ -607,22 +509,22 @@ async fn approve_mainnet(
     if let Some(completion) = completion {
         commit_consent(&window, profile, &completion)?;
     }
-    Ok(MainnetApproved {
+    Ok(PresenceApproved {
         attestation,
         audit,
         presence: data,
     })
 }
 
-/// Reads the durable record that names `entry`'s nonce and checks it against
-/// this entry with [`validate_durable_approval`]. Only a protected value
-/// approval has a record; every other entry returns `None`.
+/// The durable record of `entry`, checked by [`validate_durable_approval`].
+///
+/// Returns `None` for a profile that is not protected and for a kind that has no record.
 ///
 /// # Errors
 ///
-/// `approval.not_found` when no durable record names the nonce, the store's
-/// read refusals, and the refusals of [`validate_durable_approval`].
-fn durable_approval(
+/// `approval.not_found` when a value entry has no record, the store's read refusals, and the
+/// refusals of [`validate_durable_approval`].
+pub(crate) fn durable_approval(
     window: &PersistedWindowStore,
     profile: &Profile,
     context: &ApprovalContext,
@@ -646,23 +548,24 @@ fn durable_approval(
         .map_err(operation_refusal)?
         .ok_or_else(|| {
             WalletError::Approval(ApprovalFailure::NotFound {
-                detail: "no durable approval record for that nonce".to_owned(),
+                detail: "no durable approval record for that approval ID".to_owned(),
             })
         })?;
     validate_durable_approval(&view, entry, context, intent)?;
     Ok(Some(view))
 }
 
-/// Checks the durable disposition of `entry`'s record and the entry's signed
-/// facts against it before consent.
+/// Checks that the durable record is still open and that `entry` states the same facts.
+///
+/// The pending file is not authenticated, so its kind, subject and times must equal those of the
+/// record. An entry that is already attested under an intent may be past its waiting time, because
+/// its consent only has to be completed.
 ///
 /// # Errors
 ///
-/// `approval.revoked` or `approval.consumed` for the record's state,
-/// `approval.clock_error` without a clock, `approval.expired` outside the
-/// waiting window, `approval.wrong_kind` for
-/// another kind or subject convention, and `approval.attestation_invalid`
-/// when the subject or the signed clocks differ.
+/// `approval.revoked`, `approval.consumed`, `approval.expired`, `approval.clock_error`,
+/// `approval.wrong_kind` for another kind or subject, and `approval.attestation_invalid` when the
+/// subject or the times differ.
 fn validate_durable_approval(
     view: &ApprovalView,
     entry: &PendingApproval,
@@ -674,9 +577,7 @@ fn validate_durable_approval(
     let record = &view.record;
     match record.state {
         ApprovalState::Revoked => {
-            return Err(WalletError::Approval(ApprovalFailure::Revoked {
-                detail: "this approval has been revoked".to_owned(),
-            }));
+            return Err(WalletError::Approval(ApprovalFailure::revoked()));
         }
         ApprovalState::Consumed => {
             return Err(WalletError::Approval(ApprovalFailure::Consumed {
@@ -713,7 +614,7 @@ fn validate_durable_approval(
     }
     let subject = match intent {
         Some(intent) => *intent.digest().as_bytes(),
-        None => mainnet_consent_subject(entry, &context.binding())?,
+        None => presence_consent_subject(entry, &context.binding())?,
     };
     if subject != record.subject
         || entry.created_at_unix_ms != record.created_at_ms
@@ -726,8 +627,10 @@ fn validate_durable_approval(
     Ok(())
 }
 
-/// Completes an attested entry from its authenticated receipt before ordinary
-/// entry validation returns the existing attested refusal.
+/// Completes a consent that was attested but not committed to the window.
+///
+/// Returns the reopened store. It runs before the entry is validated, which would refuse an entry
+/// that is already attested. Without anything to complete, the store comes back unchanged.
 fn recover_durable_consent(
     store: PendingApprovalStore,
     store_path: &Path,
@@ -739,7 +642,7 @@ fn recover_durable_consent(
         return Ok(store);
     };
     init_platform_keyring_store()?;
-    stellar_agent_approval_ui::decision::check_consent_origin(
+    check_consent_origin(
         context,
         &store,
         &entry,
@@ -749,9 +652,9 @@ fn recover_durable_consent(
         )),
     )?;
     let window = PersistedWindowStore::for_profile(&context.profile_name);
-    // Keep legacy non-value, unattested and already-completed entries outside
-    // the ceremony. An envelope value entry needs its record even unattested;
-    // standard entries require authenticated absence of protected provenance.
+    // Without a record nothing needs completion. An envelope entry of a value kind must have its
+    // record even before it is attested. For a standard entry, `check_consent_origin` above already
+    // proved that no protected record exists.
     if entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::EnvelopeText {
         let durable = durable_approval(&window, profile, context, &entry, None)?;
         if entry.attestation_blob_b64.is_none()
@@ -764,12 +667,11 @@ fn recover_durable_consent(
     }
     drop(store);
     init_platform_keyring_store()?;
-    let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+    let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
     let admission = authority.admit()?;
     let current = authority.load_admitted(&admission)?;
     context.check_policy(&current)?;
-    let intent =
-        crate::common::mainnet_presence::stored_intent(&entry, &context.profile_name, &current)?;
+    let intent = crate::common::presence::stored_intent(&entry, &context.profile_name, &current)?;
     let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|error| super::common::approval_store_open_error(&error))?;
     let durable = durable_approval(&window, profile, context, &entry, intent.as_ref())?;
@@ -785,7 +687,7 @@ fn recover_durable_consent(
             view.record.kind,
         )
     }) {
-        // The reservation is reacquired before admission, as on the ceremony path.
+        // Both guards go before the outbox is used, as on the ceremony path, and are taken again.
         drop(store);
         drop(current);
         drop(admission);
@@ -797,7 +699,7 @@ fn recover_durable_consent(
             &view.record.facts(),
             &outbox,
         )?;
-        let authority = MainnetApprovalAuthority::for_profile(&context.profile_name)?;
+        let authority = PresenceApprovalAuthority::for_profile(&context.profile_name)?;
         let admission = authority.admit()?;
         let current = authority.load_admitted(&admission)?;
         context.check_policy(&current)?;
@@ -834,41 +736,13 @@ fn recover_durable_consent(
         .map_err(|error| super::common::approval_store_open_error(&error))
 }
 
-/// Where `approve --id` wrote its consent row, reported as the success
-/// envelope's `audit` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ConsentRowOutcome {
-    /// Appended to the audit log through this process's writer.
-    Written,
-    /// Queued in the audit outbox for the draining writer of another process,
-    /// which appends it before any process loads a signing key for the
-    /// approved action.
-    Queued,
-}
-
-impl ConsentRowOutcome {
-    fn code(self) -> Option<&'static str> {
-        match self {
-            Self::Written => None,
-            Self::Queued => Some(stellar_agent_core::error::AUDIT_OUTBOX_QUEUED),
-        }
-    }
-}
-
-/// Writes the consent row and persists the testnet approval of the local
-/// operator, in that order.
-///
-/// # Errors
-///
-/// As [`record_consent`].
 fn approve_with_consent_row(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
     key_bytes: &[u8],
     context: &ApprovalContext,
     profile: &Profile,
-) -> Result<(Option<String>, ConsentRowOutcome), WalletError> {
+) -> Result<(Option<String>, OperatorRowOutcome), WalletError> {
     record_consent(
         store,
         entry,
@@ -881,14 +755,18 @@ fn approve_with_consent_row(
     .map(|(attestation, outcome, _row)| (attestation, outcome))
 }
 
-/// Writes the consent row and persists the approval `authorization` admits,
-/// in that order.
+/// Writes the consent row, then persists the approval.
 ///
 /// # Errors
 ///
-/// The acquisition refusal of [`acquire_operator_row_sink`], a poisoned writer
-/// mutex, or any error of `attest_and_persist_with_row`. Nothing is persisted when the
-/// row is refused.
+/// The refusals of [`acquire_operator_row_sink`], [`check_consent_origin`],
+/// [`check_consent_revocation`] and [`attest_and_persist_with_row`], the [`audit_writer_refusal`]
+/// of a row that cannot be prepared, and `audit.chain_key_unavailable` for a poisoned writer. A
+/// refused row leaves the store unchanged; after a failure of the anchor alone, the log can hold it.
+/// A store failure leaves the row, and after an unconfirmed write the approval can be in force.
+///
+/// A tool grant is stored before its pending entry is removed, and a failed removal is only logged.
+/// So a success can leave the entry, which can then be approved again until it expires.
 fn record_consent(
     store: &mut PendingApprovalStore,
     entry: &PendingApproval,
@@ -900,7 +778,7 @@ fn record_consent(
 ) -> Result<
     (
         Option<String>,
-        ConsentRowOutcome,
+        OperatorRowOutcome,
         Option<stellar_agent_core::audit_log::OutboxRowRef>,
     ),
     WalletError,
@@ -909,6 +787,7 @@ fn record_consent(
     let persist_grant = |req: &ToolsetGrantRequest<'_>, key: &[u8; 32]| {
         stellar_agent_toolsets_runtime::record_first_invoke_grant(
             profile_name,
+            req.grant_id,
             req.toolset_name,
             req.install_id,
             req.package_version,
@@ -927,67 +806,52 @@ fn record_consent(
         .map(|_grant| ())
         .map_err(|e| e.to_string())
     };
-    let sink = match (
-        acquire_operator_row_sink(profile, profile_name)?,
-        reservation,
-    ) {
-        (OperatorRowSink::Outbox(outbox), Some(reservation)) => {
-            OperatorRowSink::Outbox(outbox.with_evidence_reservation(reservation))
-        }
-        (sink, _) => sink,
+    let sink = acquire_operator_row_sink(profile, profile_name, WriterHold::Process)?
+        .with_evidence_reservation(reservation);
+    let outcome = match &sink {
+        OperatorRowSink::Writer(_) => OperatorRowOutcome::Written,
+        OperatorRowSink::Outbox(_) => OperatorRowOutcome::Queued,
     };
-    let mut guard;
-    let (audit, outcome) = match &sink {
-        OperatorRowSink::Writer(writer) => {
-            guard = writer.lock().map_err(|_| {
-                tracing::error!(
-                    event_kind = "approval_attested",
-                    "approve: audit writer mutex poisoned; refusing the approval"
-                );
-                WalletError::Validation(ValidationError::AuditWriterOpenFailed {
-                    profile: profile_name.to_owned(),
-                })
-            })?;
-            (ConsentAudit::Writer(&mut guard), ConsentRowOutcome::Written)
-        }
-        OperatorRowSink::Outbox(outbox) => {
-            (ConsentAudit::Outbox(outbox), ConsentRowOutcome::Queued)
-        }
-    };
-    stellar_agent_approval_ui::decision::check_consent_origin(
-        context,
-        store,
-        entry,
-        Some(&super::consent_record::DurableConsents::new(
-            profile_name,
-            profile,
-        )),
-    )?;
+    let mut guard = None;
+    let audit = sink
+        .audit(&mut guard)
+        .ok_or_else(|| {
+            tracing::error!(
+                event_kind = "approval_attested",
+                "approve: audit writer mutex poisoned; refusing the approval"
+            );
+            WalletError::Validation(ValidationError::AuditWriterOpenFailed {
+                profile: profile_name.to_owned(),
+            })
+        })?
+        .prepare()
+        .map_err(|error| audit_writer_refusal(profile_name, &error))?;
+    // While this waits for the audit log, another process can change the profile and, when the
+    // caller holds no policy guard, revoke the approval. The row is prepared, so no wait for the
+    // log follows these two checks.
+    let consents = super::consent_record::DurableConsents::new(profile_name, profile);
+    check_consent_origin(context, store, entry, Some(&consents))?;
+    check_consent_revocation(context, entry, Some(&consents))?;
     let (attestation, outbox_row) = attest_and_persist_with_row(
         store,
         entry,
         key_bytes,
         &context.binding(),
         Surface::Cli,
-        audit,
+        ConsentAudit::Prepared(audit),
         authorization,
         persist_grant,
     )?;
     Ok((attestation, outcome, outbox_row))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Refuses `--yes` on protected profiles, where consent requires a verified
-/// passkey assertion. Standard testnet permits non-interactive approval.
+/// Refuses `--yes` on a protected profile, where only a passkey gives consent.
 ///
 /// # Errors
 ///
-/// `approve.yes_refused_on_mainnet` on mainnet, or `approval.presence_required`
-/// on protected testnet.
-fn mainnet_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
+/// `approve.yes_refused_on_mainnet` on mainnet and `approval.presence_required` on protected
+/// testnet.
+fn protected_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>> {
     if profile.chain_id.is_mainnet() && yes {
         return Err(Envelope::<()>::err_raw(
             "approve.yes_refused_on_mainnet",
@@ -1003,48 +867,58 @@ fn mainnet_approve_rule(profile: &Profile, yes: bool) -> Result<(), Envelope<()>
     Ok(())
 }
 
-/// The message of `approve.yes_refused_on_mainnet`.
 const YES_REFUSED_ON_MAINNET: &str = "approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.";
 
-/// Builds the store path for `<profile>` as `<approval_dir>/<profile>.toml`.
-fn build_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
-    let dir = super::common::approval_store_dir()?;
-    Ok(dir.join(format!("{profile_name}.toml")))
+/// Refuses an entry whose stored terms, destination or envelope contradict each other.
+///
+/// Both approval paths call it before the question or the ceremony, and before the audit sink.
+fn check_entry_terms(entry: &PendingApproval) -> Result<(), WalletError> {
+    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
+    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
+    match classic_entry_summary(&entry.kind) {
+        Some(Err(error)) => Err(error),
+        _ => Ok(()),
+    }
 }
 
-/// Renders the summary, then asks for consent.
+/// Shows the summary, checks the entry, and asks. `--yes` skips the question, never the check.
 ///
-/// A classic entry that fails [`classic_entry_summary`] is refused with
-/// `approval.entry_inconsistent` after its summary, before any prompt and
-/// whatever `auto_approve` says.
+/// # Errors
+///
+/// The refusal of [`check_entry_terms`]. Without `--yes` also `internal.unexpected_state` when the
+/// summary cannot be written, because the owner would answer without having seen it.
 fn prompt_approval(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
     auto_approve: bool,
 ) -> Result<bool, WalletError> {
-    render_summary(entry, context);
-    stellar_agent_core::approval::verify_entry_terms(&entry.kind)?;
-    // The stored payment destination refuses before the audit sink opens.
-    stellar_agent_core::approval::verify_stored_destination(&entry.kind)?;
-    if let Some(Err(error)) = classic_entry_summary(&entry.kind) {
-        return Err(error);
+    let shown = render_summary(entry, context);
+    // With `--yes` the caller has decided already, so a failed write does not stop the approval.
+    if !auto_approve {
+        shown.map_err(|error| {
+            WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!(
+                    "approve.summary_unwritable: the approval summary could not be written to \
+                     stderr: {}; nothing was approved. Run the command again with stderr on a \
+                     terminal",
+                    error.kind()
+                ),
+            })
+        })?;
     }
+    check_entry_terms(entry)?;
     if auto_approve {
         return Ok(true);
     }
     Ok(prompt_yn())
 }
 
-/// Renders the FULL resolved rule definition of a `RuleProposalSimulated`
-/// entry: context type (with a prominent account-wide-authority callout for
-/// `Default`), name, expiry, every signer (kind, address/verifier, the FULL
-/// pubkey hex — not a prefix, so it is meaningfully verifiable against the
-/// digest bound into `proposal_sha256` — and a PROPOSER tag), every policy
-/// (typed params where recognized, else the raw base64 XDR params string),
-/// `auth_rule_ids`, and the two override warning lines when set. Shared by
-/// every approval surface's textual rendering (CLI `run.rs`; the
-/// loopback/remote HTML templates render the same fields via their own
-/// markup, not this fn).
+/// Formats the full rule that a rule proposal would install.
+///
+/// The digest binds these fields, so none is shortened: every signer appears with its full
+/// delegated address or available external public key, and every policy with its decoded limit or
+/// its raw parameters. The digest also binds the account, the summary line and the snapshot
+/// version, which are not part of this text.
 fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> String {
     use render::escape_for_terminal as esc;
     let mut lines = Vec::new();
@@ -1071,9 +945,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
                 esc(wasm_hash_hex)
             ));
         }
-        // RuleProposalContextType is #[non_exhaustive]; a future variant
-        // renders with a minimal fallback rather than aborting the approval
-        // flow — the operator still sees every other field.
+        // A new context type must not hide the other fields.
         other => {
             lines.push(format!(
                 "  Context:           (unrecognized: {})",
@@ -1103,14 +975,10 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
             }
             RuleProposalSignerKind::External => {
                 let verifier = signer.verifier.as_deref().unwrap_or("<missing verifier>");
-                // WYSIWYS: the FULL pubkey is rendered — not a prefix — so
-                // the operator can meaningfully verify it against the
-                // signer bytes bound into proposal_sha256.
                 let pubkey_hex = signer
                     .pubkey_data
                     .as_deref()
-                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                    .unwrap_or_else(|| "<none>".to_owned());
+                    .map_or_else(|| "<none>".to_owned(), stellar_agent_core::hex::encode);
                 format!("External   verifier={} pubkey={pubkey_hex}", esc(verifier))
             }
         };
@@ -1124,10 +992,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
         for (idx, policy) in definition.policies.iter().enumerate() {
             let detail = match try_decode_spending_limit_params(&policy.params_xdr_b64) {
                 Some(decoded) => {
-                    // limit_stroops is i128 on-chain; StellarAmount::from_stroops
-                    // takes i64. A limit outside i64 range (astronomically
-                    // larger than total XLM supply) falls back to a bare
-                    // stroops figure rather than panicking or truncating.
+                    // The limit is an i128 on chain. One outside i64 is shown in stroops only.
                     let limit_display = match i64::try_from(decoded.limit_stroops) {
                         Ok(stroops_i64) => format!(
                             "{} XLM ({} stroops)",
@@ -1141,10 +1006,7 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
                         decoded.period_ledgers
                     )
                 }
-                // WYSIWYS: an unrecognized policy still must show what the
-                // operator is actually attesting to, not just its byte
-                // count. The base64 XDR string is size-bounded (OZ policy
-                // install params) so truncation is not a concern here.
+                // The raw parameters, because a byte count says nothing about what is attested.
                 None => format!("(raw XDR params) {}", esc(&policy.params_xdr_b64)),
             };
             lines.push(format!(
@@ -1177,22 +1039,12 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
     lines.join("\n")
 }
 
-/// Writes the wallet-controlled approval summary to `out`.
+/// Writes the approval summary to `out`.
 ///
-/// Formats the pending approval details in a human-readable block. Production
-/// wires `out` to stderr (see [`render_summary`]) so stdout carries only the
-/// single terminal JSON envelope; factored out so the block formatting is
-/// unit-testable against an in-memory sink.
-///
-/// Every kind opens with the context's profile, network, endpoint, and signer
-/// rows. A payment, claim, or trustline entry is rendered from its envelope
-/// through [`classic_entry_summary`]: the effective source, every amount,
-/// asset, destination, memo, fee and sequence number are the envelope's, and
-/// a contract payment's cached summary must agree. An entry that fails
-/// that check renders as inconsistent and is never prompted for. Every value
-/// that does not come from this command passes through
-/// [`render::escape_for_terminal`], so a control or direction-override
-/// character shows as an escape instead of acting on the terminal.
+/// A payment, claim or trustline is rendered from its envelope through [`classic_entry_summary`],
+/// not from the stored summary fields. An entry that fails the check is shown as inconsistent. Text
+/// that this command did not produce passes through [`render::escape_for_terminal`], so it cannot
+/// control the terminal.
 #[allow(
     clippy::too_many_lines,
     reason = "one arm per approval kind, each rendering every field it consents to"
@@ -1228,14 +1080,17 @@ pub(super) fn write_summary(
     let created = unix_ms_to_rfc3339(entry.created_at_unix_ms);
     let expires = unix_ms_to_rfc3339(entry.expires_at_unix_ms);
 
+    let kind = esc(ApprovalKind::shown_name(entry.kind.kind_name()));
+
     let body = match (&entry.kind, classic) {
         (_, Some(Err(error))) => format!(
-            "  Kind:              {}\n  \
+            "  Kind:              {kind}\n  \
              INCONSISTENT:      {}\n  \
-             {}",
-            entry.kind.kind_name(),
+             {}\n  \
+             To reject it, run `stellar-agent approve serve --profile {}`.",
             esc(&error.message()),
             stellar_agent_approval_ui::INCONSISTENT_MESSAGE,
+            esc(&context.profile_name),
         ),
         (_, Some(Ok(summary))) => {
             let fee = summary.fee_stroops;
@@ -1247,7 +1102,6 @@ pub(super) fn write_summary(
                     asset,
                     amount_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  To:                {to}\n{base}  \
                          Amount:            {amount}\n  \
@@ -1268,7 +1122,6 @@ pub(super) fn write_summary(
                     dest_asset,
                     dest_amount_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  Kind:              path payment\n  \
                          To:                {to}\n{base}  \
@@ -1291,7 +1144,6 @@ pub(super) fn write_summary(
                     destination,
                     starting_balance_stroops,
                 } => {
-                    let memo = esc(&summary.memo.display());
                     format!(
                         "  To:                {to}\n  \
                          Amount:            {amount}\n  \
@@ -1308,14 +1160,6 @@ pub(super) fn write_summary(
                     asset_issuer,
                     limit_stroops,
                 } => {
-                    let mut limit = format_trustline_limit(*limit_stroops);
-                    if let Some(n) = limit_stroops.filter(|n| *n != 0) {
-                        limit.push_str(&format!(
-                            " ({} {})",
-                            StellarAmount::from_stroops(n).as_xlm_decimal_string(),
-                            esc(asset_code)
-                        ));
-                    }
                     format!(
                         "  Kind:              trustline change (ChangeTrust)\n  \
                          Account:           {holder}\n  \
@@ -1327,13 +1171,14 @@ pub(super) fn write_summary(
                         holder = esc(&summary.source),
                         code = esc(asset_code),
                         issuer = esc(asset_issuer),
+                        limit = esc(&format_trustline_limit(*limit_stroops, asset_code)),
                     )
                 }
                 ClassicOperation::ClaimClaimableBalance {
                     balance_id_hex72,
                     balance_id_strkey,
                 } => format!(
-                    "  Kind:              ClaimSimulated\n  \
+                    "  Kind:              {kind}\n  \
                      Balance ID:        {strkey}\n  \
                      Balance ID (hex):  {hex}\n  \
                      Asset:             {CLAIM_VALUE_NOTE}\n  \
@@ -1348,33 +1193,28 @@ pub(super) fn write_summary(
                     destination,
                     asset,
                     amount_stroops,
-                    inclusion_fee_stroops,
-                    resource_fee_stroops,
+                    ..
                 } => {
-                    let part = |fee: &Option<u32>| {
-                        fee.map_or_else(|| "unknown".to_owned(), |fee| format!("{fee} stroops"))
-                    };
+                    let fees: String = crate::common::intent_summary::contract_fee_parts(&summary)
+                        .into_iter()
+                        .map(|(label, fee)| format!("  {:<19}{fee}\n", format!("{label}:")))
+                        .collect();
                     format!(
                         "  Kind:              contract payment\n  \
                          To:                {to}\n  \
                          Amount:            {amount}\n  \
                          Asset:             {asset}\n  \
-                         Memo:              {memo}\n  \
-                         Simulated fee:     {fee} stroops\n  \
-                         Inclusion fee:     {inclusion}\n  \
-                         Resource fee:      {resource}\n  \
+                         Memo:              {memo}\n\
+                         {fees}  \
                          Simulated seq num: {seq}",
                         to = esc(destination),
                         amount = stroop_amount(*amount_stroops, asset),
                         asset = esc(asset),
-                        inclusion = part(inclusion_fee_stroops),
-                        resource = part(resource_fee_stroops),
                     )
                 }
                 other => format!(
-                    "  Kind:              {}\n  \
-                     Terms:             this build cannot show this operation ({other:?})",
-                    entry.kind.kind_name()
+                    "  Kind:              {kind}\n  \
+                     Terms:             this build cannot show this operation ({other:?})"
                 ),
             }
         }
@@ -1408,7 +1248,7 @@ pub(super) fn write_summary(
         ),
         (ApprovalKind::Rejected { original_kind_name }, None) => format!(
             "  Kind:              Rejected ({})",
-            esc(original_kind_name)
+            esc(ApprovalKind::shown_name(original_kind_name))
         ),
         (
             ApprovalKind::Consumed {
@@ -1416,8 +1256,8 @@ pub(super) fn write_summary(
             },
             None,
         ) => format!(
-            "  Kind:              Consumed ({})",
-            esc(original_kind_name)
+            "  Kind:              Spent ({})",
+            esc(ApprovalKind::shown_name(original_kind_name))
         ),
         (
             ApprovalKind::ToolsetFirstInvokeGate {
@@ -1433,12 +1273,10 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            // Fields are rendered from validated stored values, never from
-            // agent-relayed content. The destination shows in full, with the
-            // base account of an M address, because the grant covers that
-            // exact account.
+            // The full destination with the base account of an M address, because the grant covers
+            // exactly that address.
             format!(
-                "  Kind:              ToolsetFirstInvokeGate\n  \
+                "  Kind:              {kind}\n  \
                  Toolset:           {toolset}\n  \
                  Version:           {version}\n  \
                  Package SHA-256:   {shasum_short}\n  \
@@ -1447,16 +1285,20 @@ pub(super) fn write_summary(
                  Destination:       {dest}\n{base}  \
                  Asset:             {asset_text}\n  \
                  Amount max:        {amount_max}\n  \
-                 Amount min:        {amount_min_stroops} stroops",
+                 Amount min:        {amount_min}",
                 toolset = esc(toolset_name),
                 version = esc(package_version),
-                shasum_short = esc(&package_shasum.chars().take(12).collect::<String>()),
+                shasum_short = esc(&package_shasum
+                    .chars()
+                    .take(PACKAGE_SHASUM_DISPLAY_LEN)
+                    .collect::<String>()),
                 install_id = esc(install_id),
                 capability = esc(capability),
                 dest = esc(destination),
                 base = base_account_line(destination),
                 asset_text = esc(asset),
                 amount_max = stroop_amount(*amount_max_stroops, asset),
+                amount_min = stroop_amount(*amount_min_stroops, asset),
             )
         }
         (
@@ -1467,14 +1309,8 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            // Redact issuer G-strkey to first-5-last-5.
-            let issuer_redacted = if issuer.len() >= 10 {
-                format!("{}...{}", &issuer[..5], &issuer[issuer.len() - 5..])
-            } else {
-                "<redacted>".to_owned()
-            };
             format!(
-                "  Kind:              TrustlineClawbackOptIn\n  \
+                "  Kind:              {kind}\n  \
                  Network:           {}\n  \
                  Asset code:        {}\n  \
                  Issuer:            {}\n  \
@@ -1482,7 +1318,7 @@ pub(super) fn write_summary(
                  The issuer may reclaim tokens from this trustline.",
                 esc(network),
                 esc(code),
-                esc(&issuer_redacted)
+                esc(issuer)
             )
         }
         (
@@ -1495,7 +1331,7 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            let digest_hex: String = proposal_sha256.iter().map(|b| format!("{b:02x}")).collect();
+            let digest_hex = stellar_agent_core::hex::encode(proposal_sha256);
             format!(
                 "  Kind:              RuleProposalSimulated\n  \
                  Smart account:     {}\n  \
@@ -1524,7 +1360,7 @@ pub(super) fn write_summary(
             },
             None,
         ) => format!(
-            "  Kind:              MppChargeSimulated\n  \
+            "  Kind:              {kind}\n  \
              Profile:           {}\n  \
              Network:           {}\n  \
              Payer:             {}\n  \
@@ -1555,51 +1391,29 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            use stellar_xdr::{
-                ReadXdr as _, ScVal, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-            };
-            let decoded = SorobanAuthorizedInvocation::from_xdr_base64(
-                root_invocation_xdr,
-                stellar_agent_xdr_limits::untrusted_decode_limits(root_invocation_xdr.len()),
-            );
-            let details = decoded
-                .ok()
-                .and_then(|root| {
-                    let SorobanAuthorizedFunction::ContractFn(function) = root.function else {
-                        return None;
-                    };
-                    if function.function_name.0.as_slice() != b"transfer" {
-                        return None;
-                    }
-                    let [
-                        ScVal::Address(_),
-                        ScVal::Address(payee),
-                        ScVal::I128(amount),
-                    ] = function.args.as_slice()
-                    else {
-                        return None;
-                    };
-                    let amount = (i128::from(amount.hi) << 64) | i128::from(amount.lo);
-                    Some(format!(
-                        "  Payee: {payee}\n  Amount: {amount}\n  Asset: {}",
-                        function.contract_address
-                    ))
-                })
-                .unwrap_or_else(|| "  Invocation cannot be decoded".to_owned());
+            let details = stellar_agent_core::approval::x402_entry_terms(root_invocation_xdr)
+                .map_or_else(
+                    |error| format!("  {}", esc(&error.message())),
+                    |terms| {
+                        format!(
+                            "  Payee:             {}\n  \
+                             Amount:            {} base units of the token contract\n  \
+                             Asset:             {}",
+                            terms.payee, terms.amount, terms.asset
+                        )
+                    },
+                );
             format!(
-                "  Kind: X402Payment\n{details}\n  Home domain: {}",
+                "  Kind:              {kind}\n{details}\n  Home domain:       {}",
                 esc(home_domain.as_deref().unwrap_or("none"))
             )
         }
-        (other, _) => {
-            // ApprovalKind is #[non_exhaustive]; a future variant renders its
-            // kind name and says that its terms cannot be shown. The CLI never
-            // attests an unknown kind (attest_and_persist's match also catches
-            // unknown variants and returns wrong-kind).
+        _ => {
+            // A newer kind. It cannot be attested, so the operator learns that its terms are not
+            // shown.
             format!(
-                "  Kind:              {}\n  \
-                 Terms:             this build cannot show the terms of this kind",
-                other.kind_name()
+                "  Kind:              {kind}\n  \
+                 Terms:             this build cannot show the terms of this kind"
             )
         }
     };
@@ -1607,7 +1421,7 @@ pub(super) fn write_summary(
     let summary = format!(
         "\nPending approval\n\
          \n\
-         {indent}Approval nonce:    {nonce}\n\
+         {indent}Approval ID:       {nonce}\n\
          {body}\n\
          {indent}Created at:        {created}\n\
          {indent}Expires at:        {expires}\n",
@@ -1621,12 +1435,10 @@ pub(super) fn write_summary(
     write!(out, "{summary}")
 }
 
-/// What a claim summary shows for the balance's asset and amount: the claim
-/// transaction names the balance by id only.
+/// Stands for the asset and the amount: a claim transaction names the balance by its id only.
 const CLAIM_VALUE_NOTE: &str = "not part of the signed claim transaction";
 
-/// The `Base account` line of a muxed destination, ending in a newline, or
-/// nothing for any other destination.
+/// The extra line for a muxed destination, or an empty string.
 fn base_account_line(destination: &str) -> String {
     stellar_agent_core::payment_accounts::PaymentAccount::parse(destination)
         .ok()
@@ -1635,52 +1447,29 @@ fn base_account_line(destination: &str) -> String {
         .unwrap_or_default()
 }
 
-/// An amount in stroops: `"<decimal> XLM (<n> stroops)"` for XLM, else
-/// `"<n> stroops"`.
-fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
-    if asset == "XLM" {
-        format!(
-            "{} XLM ({amount_stroops} stroops)",
-            StellarAmount::from_stroops(amount_stroops).as_xlm_decimal_string()
-        )
-    } else {
-        format!("{amount_stroops} stroops")
-    }
-}
-
-/// Renders the wallet-controlled approval summary to stderr.
-///
-/// Thin production wrapper over [`write_summary`]: routes the human-readable
-/// block to STDERR so STDOUT carries only the single terminal JSON envelope
-/// (the documented programmatic contract — `approve ... > out.json` must yield
-/// exactly one parseable envelope). Always called regardless of `--yes` so
-/// there is a visible record.
+/// Writes the summary to stderr, also with `--yes`, so that the terminal keeps a record.
 fn render_summary(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
-) {
-    let mut err = std::io::stderr();
-    // The summary is advisory; the JSON envelope on stdout is the authoritative
-    // result, so a stderr write failure must not abort the approval.
-    let _ = write_summary(entry, context, &mut err);
-    // Flush stderr so the summary is visible before the prompt blocks on read.
-    let _ = err.flush();
+) -> std::io::Result<()> {
+    let mut rendered = Vec::new();
+    write_summary(entry, context, &mut rendered)?;
+    show_summary(&rendered)
 }
 
-/// Prompts `Approve? [y/N]: ` on stderr and reads a line from stdin.
-///
-/// Accepts `y`, `Y`, or `yes` (case-insensitive prefix of `"yes"`).
-/// Everything else (including empty input, `n`, `N`, EOF) is treated as denial.
-/// No external prompt crate; uses `std::io::stdin().lock().read_line`.
+/// Asks on stderr and reads one line. Everything except `y` or `yes` is a denial, also the end of
+/// the input and a read error.
+#[cfg(not(test))]
 fn prompt_yn() -> bool {
+    use std::io::BufRead as _;
+
     #[allow(
         clippy::print_stderr,
-        reason = "CLI binary intentional user output — y/n prompt on stderr"
+        reason = "CLI binary intentional user output: y/n prompt on stderr"
     )]
     {
         eprint!("Approve? [y/N]: ");
     }
-    // Flush stderr so the prompt appears before blocking on read.
     let _ = std::io::stderr().flush();
 
     let mut line = String::new();
@@ -1694,26 +1483,21 @@ fn prompt_yn() -> bool {
     }
 }
 
-/// Formats a Unix-epoch-millisecond timestamp as an RFC 3339 date-time string.
-///
-/// Falls back to `"<timestamp> ms"` if the system time conversion overflows.
-fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
-    // Saturating conversion: very large values clamp to u64::MAX seconds.
-    let secs = unix_ms / 1_000;
-    let nanos = ((unix_ms % 1_000) * 1_000_000) as u32;
-
-    let Some(dt) = UNIX_EPOCH.checked_add(Duration::new(secs, nanos)) else {
-        return format!("{unix_ms} ms");
-    };
-    timefmt::format_rfc3339_utc(dt)
+#[cfg(test)]
+thread_local! {
+    static QUESTION: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+/// The question of a unit test, which has no terminal: the double in
+/// `QUESTION` answers it once, and without one the answer is no.
+#[cfg(test)]
+fn prompt_yn() -> bool {
+    QUESTION.take().is_some_and(|answer| answer())
+}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1737,7 +1521,7 @@ mod tests {
     use keyring_core::Entry as KeyringEntry;
     use serial_test::serial;
     use stellar_agent_core::approval::{
-        ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
+        ApprovalKind, ConsentAudit, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
         attestation::compute_attestation_v4, decode_sha256_hex, fixtures,
         process_uid_for_attestation,
     };
@@ -1747,7 +1531,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn park(
-        fixture: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+        fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
         entry: &PendingApproval,
     ) -> stellar_agent_network::policy_state::WireApproval {
         let mut pending = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -1761,17 +1545,26 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn approve_local_protected_testnet_uses_presence_in_both_builds() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_core::profile::caip2::Caip2;
-        for (operator, name) in [(false, "local-cli-private"), (true, "local-cli-operator")] {
-            let fixture = MainnetConsentFixture::on_chain(name, Caip2::Testnet);
+        for (operator, name, kind) in [
+            (false, "local-cli-private", ApprovedKind::Payment),
+            (true, "local-cli-operator", ApprovedKind::Payment),
+            (false, "local-cli-x402", ApprovedKind::X402Payment),
+        ] {
+            let fixture = ProtectedConsentFixture::on_chain(name, Caip2::Testnet);
             let _unpublished = stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(fixture.name());
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
                 .unwrap();
-            let entry = fixture.payment(DEFAULT_TTL_MS);
+            let entry = fixture.entry(kind, DEFAULT_TTL_MS);
             park(&fixture, &entry);
-            let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+            let window = PersistedWindowStore::for_profile(fixture.name());
+            let status = ApprovalStatus::new(&window, fixture.profile());
+            let _driver = crate::common::presence::listener_driver::install_for_reference(
+                &crate::common::approval_fixture::business_id(&entry.approval_nonce),
+            );
             crate::common::render::take_rendered_for_test();
             let result = run(RunArgs {
                 id: Some(entry.approval_nonce.clone()),
@@ -1791,9 +1584,8 @@ mod tests {
                     .attestation_version,
                 5
             );
-            let window = PersistedWindowStore::for_profile(fixture.name());
             assert!(
-                ApprovalStatus::new(&window, fixture.profile())
+                status
                     .find_by_nonce(&entry.approval_nonce)
                     .unwrap()
                     .unwrap()
@@ -1811,9 +1603,13 @@ mod tests {
         mod publication;
 
         use super::*;
-        use crate::common::mainnet_presence::driver;
+        use crate::common::presence::driver;
+        use crate::common::test_support::key_wait::{
+            KeyWait, assert_locks_free, assert_store_free, change_entry,
+        };
         use sha2::Digest as _;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use std::path::PathBuf;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_network::policy_state::store::commit_faults::{
             COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, arm_accounting_fault,
@@ -1833,12 +1629,26 @@ mod tests {
             }
         }
 
+        /// Removes the answer in `QUESTION` when dropped.
+        struct QuestionGuard;
+        impl Drop for QuestionGuard {
+            fn drop(&mut self) {
+                QUESTION.set(None);
+            }
+        }
+
+        /// Runs `answer` for the next question on this thread.
+        fn answer_next(answer: impl FnOnce() -> bool + 'static) -> QuestionGuard {
+            QUESTION.set(Some(Box::new(answer)));
+            QuestionGuard
+        }
+
         /// A consent fixture with an audit chain key, opted out of every
         /// kind's enforcement.
         fn fixture(
             name: &str,
-        ) -> crate::common::unenforced_fixture::Unenforced<MainnetConsentFixture> {
-            let fixture = MainnetConsentFixture::new(name);
+        ) -> crate::common::unenforced_fixture::Unenforced<ProtectedConsentFixture> {
+            let fixture = ProtectedConsentFixture::new(name);
             let key = &fixture.profile().audit_log_hash_chain_key_id;
             stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
                 .unwrap();
@@ -1846,7 +1656,7 @@ mod tests {
             crate::common::unenforced_fixture::Unenforced::new(fixture, &name)
         }
 
-        fn record(fixture: &MainnetConsentFixture, nonce: &str) -> WireApproval {
+        fn record(fixture: &ProtectedConsentFixture, nonce: &str) -> WireApproval {
             ApprovalStatus::new(
                 &PersistedWindowStore::for_profile(fixture.name()),
                 fixture.profile(),
@@ -1857,7 +1667,7 @@ mod tests {
             .record
         }
 
-        fn stored(fixture: &MainnetConsentFixture, nonce: &str) -> PendingApproval {
+        fn stored(fixture: &ProtectedConsentFixture, nonce: &str) -> PendingApproval {
             PendingApprovalStore::open(fixture.store_path())
                 .unwrap()
                 .get(nonce)
@@ -1936,7 +1746,7 @@ mod tests {
                 assert_eq!(after.subject, before.subject);
                 let consent = after.consent.unwrap();
                 let attested = stored(&fixture, &entry.approval_nonce);
-                let receipt = attested.mainnet_presence.unwrap();
+                let receipt = attested.mainnet_presence.clone().unwrap();
                 assert_eq!(consent.consent_at_ms, receipt.verified_at_unix_ms());
                 assert_eq!(
                     consent.execution_expires_at_ms,
@@ -1946,9 +1756,10 @@ mod tests {
                 assert_eq!(payload.receipt, receipt);
                 assert_eq!(payload.process_uid, attested.process_uid);
                 assert_eq!(
-                    URL_SAFE_NO_PAD.encode(payload.attestation),
-                    output["data"]["approval_attestation"]
+                    attested.decoded_attestation_blob(),
+                    Some(payload.attestation)
                 );
+                assert!(output["data"].get("approval_attestation").is_none());
                 assert_eq!(payload.row_provenance, Some(RowProvenance::Written));
                 assert_eq!(payload.outbox_row, None);
                 assert_eq!(consent_rows(fixture.profile()).len(), 1);
@@ -1967,6 +1778,9 @@ mod tests {
                 invoke(fixture.name(), &entry.approval_nonce, false).await.0,
                 0
             );
+            let key = &fixture.profile().attestation_key_id;
+            stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+                .unwrap();
             let attested = stored(&fixture, &entry.approval_nonce);
             let original = std::fs::read_to_string(fixture.store_path()).unwrap();
             let changed = original.replace(
@@ -1986,6 +1800,12 @@ mod tests {
             assert_eq!(
                 output["error"]["code"], "approval.already_attested",
                 "a consented repeat does not reverify the inbox attestation"
+            );
+            assert_eq!(
+                output["error"]["message"],
+                "this approval was already given; `stellar-agent approve status` shows whether it still counts. \
+                If its reason is `attestation_invalid`, check the status of the action first; when nothing was sent, \
+                the agent prepares it again, on a protected profile with another business_id"
             );
             assert_eq!(commits.get(), 0, "a consented repeat attempts no commit");
             assert_eq!(std::fs::read(window.path()).unwrap(), before);
@@ -2056,6 +1876,61 @@ mod tests {
             assert_eq!(driver::ceremonies().len(), 1);
         }
 
+        /// A revocation that commits while the consent waits for the audit log
+        /// refuses with no row written or queued. The consent holds no policy
+        /// guard here, because the guard of `approve --id` keeps a revocation out.
+        #[tokio::test]
+        #[serial]
+        async fn a_revocation_during_the_log_wait_refuses_without_a_row() {
+            let fixture = fixture("approve-log-wait-revocation");
+            let entry = fixture.payment(300_000);
+            let pending = park(&fixture, &entry);
+            let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
+            let authority = PresenceApprovalAuthority::for_profile(fixture.name()).unwrap();
+            let _driver = driver::install(driver::fixture_credential());
+            let presence = acquire_presence_with_mode(
+                &entry,
+                &context,
+                &authority,
+                &fixture.store_path(),
+                None,
+                OpenMode::Private,
+            )
+            .await
+            .unwrap();
+            let policy = fixture.current_policy();
+            let _server = draining_server(fixture.name(), fixture.profile());
+            let window = PersistedWindowStore::for_profile(fixture.name());
+            let profile = fixture.profile().clone();
+            stellar_agent_core::audit_log::outbox::test_seam::change_during_wait(
+                &fixture.audit_path(),
+                move || {
+                    ApprovalRecorder::new(&window, &profile, &mut Rows, "revoke-during-log-wait")
+                        .revoke(pending.id)
+                        .unwrap();
+                },
+            )
+            .unwrap();
+            let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+            let error = record_consent(
+                &mut store,
+                &entry,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
+                &context,
+                fixture.profile(),
+                ConsentAuthorization::Presence {
+                    presence,
+                    policy: &policy,
+                },
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "approval.revoked");
+            assert_nothing_persisted(&store, &entry.approval_nonce);
+            assert!(consent_rows(fixture.profile()).is_empty());
+            assert_eq!(inspect_outbox(&fixture.audit_path()).unwrap().pending, 0);
+        }
+
         #[tokio::test]
         #[serial]
         async fn approve_run_success_follows_the_durable_commit() {
@@ -2101,7 +1976,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn approve_run_recovers_an_attested_entry_without_a_ceremony() {
             for offset in [-1_i64, 5_000, 4_000_000] {
@@ -2249,7 +2124,7 @@ mod tests {
             assert_eq!(consent_rows(fixture.profile()).len(), 1);
         }
 
-        fn edit_record(fixture: &MainnetConsentFixture, edit: impl FnOnce(&mut WireApproval)) {
+        fn edit_record(fixture: &ProtectedConsentFixture, edit: impl FnOnce(&mut WireApproval)) {
             use hmac::{KeyInit as _, Mac as _};
 
             let window = PersistedWindowStore::for_profile(fixture.name());
@@ -2560,21 +2435,10 @@ mod tests {
                     .outbox_row
                     .expect("queued reference stays in the durable record");
                 assert_eq!(payload.row_provenance, None);
-                let bytes = std::fs::read(stellar_agent_core::audit_log::outbox_path(
+                crate::common::approval_fixture::assert_last_queued_row(
                     &fixture.audit_path(),
-                ))
-                .unwrap();
-                let line = bytes
-                    .split(|byte| *byte == b'\n')
-                    .rfind(|line| !line.is_empty())
-                    .unwrap();
-                let (_, digest) =
-                    stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line)
-                        .unwrap();
-                let row: serde_json::Value = serde_json::from_slice(line).unwrap();
-                assert_eq!(*reference.digest(), digest);
-                assert_eq!(reference.generation(), row["g"].as_u64().unwrap());
-                assert_eq!(reference.sequence(), row["s"].as_u64().unwrap());
+                    &reference,
+                );
                 assert!(consent_rows(fixture.profile()).is_empty());
                 assert_eq!(inspect_outbox(&fixture.audit_path()).unwrap().pending, 1);
                 if integrated {
@@ -2637,7 +2501,7 @@ mod tests {
                 "CAAAA...BBBBB".to_owned(),
                 vec![1],
                 [1; 32],
-                stellar_agent_core::approval::MAINNET_APPROVAL_RP_ID.to_owned(),
+                stellar_agent_core::approval::PRESENCE_RP_ID.to_owned(),
                 [2; 32],
                 process_uid_for_attestation().unwrap(),
                 300_000,
@@ -2694,6 +2558,8 @@ mod tests {
         #[test]
         #[serial]
         fn concurrent_approve_runs_keep_one_consent() {
+            use std::time::Duration;
+
             let fixture = fixture("approve-concurrent");
             let entry = fixture.payment(300_000);
             let before = park(&fixture, &entry);
@@ -2753,6 +2619,209 @@ mod tests {
             assert_eq!(consent_rows(fixture.profile()).len(), 1);
         }
 
+        /// The key of a protected approve loads after the ceremony with the
+        /// policy guard and the approval store free. An entry that changed
+        /// meanwhile refuses with no row and no consent.
+        #[tokio::test]
+        #[serial]
+        async fn approve_run_loads_the_key_without_a_lock() {
+            for changed in [false, true] {
+                let fixture = fixture(&format!("approve-key-wait-{changed}"));
+                let entry = fixture.payment(300_000);
+                park(&fixture, &entry);
+                let (name, profile, path, nonce) = (
+                    fixture.name().to_owned(),
+                    fixture.profile().clone(),
+                    fixture.store_path(),
+                    entry.approval_nonce.clone(),
+                );
+                let wait = KeyWait::install(&fixture.profile().attestation_key_id, move || {
+                    assert_locks_free(&name, &profile, &path);
+                    if changed {
+                        change_entry(&path, &nonce);
+                    }
+                });
+                let arm = wait.arm();
+                let mut credential = driver::fixture_credential();
+                let _driver = driver::install(Box::new(move |ceremony| {
+                    arm();
+                    credential(ceremony)
+                }));
+                let (code, output) = invoke(fixture.name(), &entry.approval_nonce, false).await;
+                assert!(wait.fired());
+                let attested = stored(&fixture, &entry.approval_nonce).attestation_blob_b64;
+                let rows = consent_rows(fixture.profile()).len();
+                if changed {
+                    assert_eq!(output["error"]["code"], "approval.presence_changed");
+                    assert_eq!((code, attested, rows), (1, None, 0));
+                    assert!(record(&fixture, &entry.approval_nonce).consent.is_none());
+                } else {
+                    assert_eq!((code, rows), (0, 1), "{output}");
+                    assert!(attested.is_some());
+                }
+            }
+        }
+
+        /// The approval store is free while the owner answers and while the key
+        /// loads, on standard testnet. An entry that changes in either wait
+        /// refuses with no row and no attestation.
+        #[tokio::test]
+        #[serial]
+        async fn approve_run_asks_and_loads_the_key_without_the_store() {
+            for (case, change_at) in [None, Some("question"), Some("key")]
+                .into_iter()
+                .enumerate()
+            {
+                let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = StellarAgentHomeGuard::new(sandbox.path());
+                keyring_mock::install().unwrap();
+                let dir = TempDir::new().unwrap();
+                let name = format!("approve-question-{case}");
+                let (profile, entry) = standard_entry(&name, &dir);
+                let path = approval_store_path(&name).unwrap();
+                let nonce = entry.approval_nonce.clone();
+                let at = move |wait: &str| {
+                    assert_store_free(&path);
+                    if change_at == Some(wait) {
+                        change_entry(&path, &nonce);
+                    }
+                };
+                let key_wait = at.clone();
+                let wait = KeyWait::install(&profile.attestation_key_id, move || key_wait("key"));
+                let arm = wait.arm();
+                let _question = answer_next(move || {
+                    at("question");
+                    arm();
+                    true
+                });
+                let (code, output) = invoke(&name, &entry.approval_nonce, false).await;
+                assert!(wait.fired(), "the question was asked and the key loaded");
+                let store =
+                    PendingApprovalStore::open(approval_store_path(&name).unwrap()).unwrap();
+                let rows = consent_rows(&profile).len();
+                if change_at.is_some() {
+                    assert_eq!(output["error"]["code"], "approval.presence_changed");
+                    assert_eq!((code, rows), (1, 0), "{change_at:?}");
+                    assert_nothing_persisted(&store, &entry.approval_nonce);
+                } else {
+                    assert_eq!((code, rows), (0, 1), "{output}");
+                    let attested = store.get(&entry.approval_nonce).unwrap();
+                    assert!(attested.attestation_blob_b64.is_some());
+                }
+            }
+        }
+
+        /// Without `--yes`, a standard approval whose summary cannot be shown
+        /// ends before the question and stores nothing. With `--yes` it is
+        /// stored and its envelope is printed. The test runs itself in a child
+        /// whose stderr is a pipe without a reader, so any other line on stderr
+        /// that must not stop the approval fails too.
+        #[tokio::test]
+        #[serial]
+        async fn an_unshown_summary_ends_a_standard_approval() {
+            if crate::common::test_support::passes_with_broken_stderr(
+                "commands::approve::run::tests::durable::an_unshown_summary_ends_a_standard_approval",
+            ) {
+                return;
+            }
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(sandbox.path());
+            keyring_mock::install().unwrap();
+            let dir = TempDir::new().unwrap();
+            let name = "approve-unshown-standard";
+            let (profile, entry) = standard_entry(name, &dir);
+            let _question = answer_next(|| panic!("no question follows an unshown summary"));
+            for yes in [false, true] {
+                let _failure = crate::common::protected_confirm::fail_summary_after(0);
+                let (code, output) = invoke(name, &entry.approval_nonce, yes).await;
+                let rows = consent_rows(&profile).len();
+                let store = PendingApprovalStore::open(approval_store_path(name).unwrap()).unwrap();
+                if yes {
+                    assert_eq!((code, rows), (0, 1), "{output}");
+                    let attested = store.get(&entry.approval_nonce).unwrap();
+                    assert!(attested.attestation_blob_b64.is_some());
+                } else {
+                    assert_eq!((code, rows), (1, 0), "{output}");
+                    assert_eq!(output["error"]["code"], "internal.unexpected_state");
+                    let message = output["error"]["message"].as_str().unwrap();
+                    assert!(
+                        message.contains(
+                            "approve.summary_unwritable: the approval summary could not be \
+                             written to stderr: broken pipe; nothing was approved"
+                        ),
+                        "{message}"
+                    );
+                    assert_nothing_persisted(&store, &entry.approval_nonce);
+                }
+            }
+        }
+
+        /// A saved standard testnet profile with its keys, and a pending payment
+        /// in its approval store.
+        fn standard_entry(name: &str, dir: &TempDir) -> (Profile, PendingApproval) {
+            let profile = consent_profile(name, dir, true);
+            seed_key_32(
+                &profile.attestation_key_id.service,
+                &profile.attestation_key_id.account,
+            );
+            stellar_agent_core::profile::loader::save(name, &profile).unwrap();
+            let mut entry = make_entry(300_000);
+            entry.process_uid = process_uid_for_attestation().unwrap();
+            PendingApprovalStore::open(approval_store_path(name).unwrap())
+                .unwrap()
+                .insert(entry.clone(), entry.created_at_unix_ms)
+                .unwrap();
+            (profile, entry)
+        }
+
+        /// A spent entry answers that it is spent, and only while it is live: the
+        /// expiry comes first. A rejected entry keeps its own answer.
+        #[tokio::test]
+        #[serial]
+        async fn a_spent_request_answers_that_it_is_spent() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(sandbox.path());
+            keyring_mock::install().unwrap();
+            let dir = TempDir::new().unwrap();
+            let name = "approve-spent";
+            let (_, spent) = standard_entry(name, &dir);
+            assert_eq!(invoke(name, &spent.approval_nonce, true).await.0, 0);
+            let path = approval_store_path(name).unwrap();
+            let rejected = make_entry(300_000);
+            {
+                let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+                store
+                    .consume(
+                        &spent.approval_nonce,
+                        &"ab".repeat(32),
+                        stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                    )
+                    .unwrap();
+                let now = rejected.created_at_unix_ms;
+                store.insert(rejected.clone(), now).unwrap();
+                store
+                    .reject(&rejected.approval_nonce, now, 300_000)
+                    .unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let (code, output) = invoke(name, &spent.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.consumed", "{output}");
+            assert_eq!(
+                output["error"]["message"],
+                "this pending approval was already spent on a submission and cannot be attested"
+            );
+            let (code, output) = invoke(name, &rejected.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.rejected", "{output}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+
+            fixtures::edit_inbox_row(&path, &spent.approval_nonce, fixtures::EXPIRE_ROW);
+            let (code, output) = invoke(name, &spent.approval_nonce, true).await;
+            assert_eq!(code, 1);
+            assert_eq!(output["error"]["code"], "approval.expired", "{output}");
+        }
+
         #[tokio::test]
         #[serial]
         async fn testnet_consent_calls_no_facade() {
@@ -2761,18 +2830,7 @@ mod tests {
             keyring_mock::install().unwrap();
             let dir = TempDir::new().unwrap();
             let name = "approve-testnet-durable";
-            let profile = consent_profile(name, &dir, true);
-            seed_key_32(
-                &profile.attestation_key_id.service,
-                &profile.attestation_key_id.account,
-            );
-            stellar_agent_core::profile::loader::save(name, &profile).unwrap();
-            let mut entry = make_entry(300_000);
-            entry.process_uid = process_uid_for_attestation().unwrap();
-            PendingApprovalStore::open(build_store_path(name).unwrap())
-                .unwrap()
-                .insert(entry.clone(), entry.created_at_unix_ms)
-                .unwrap();
+            let (profile, entry) = standard_entry(name, &dir);
             let window = PersistedWindowStore::for_profile(name);
             let before = facade_calls::count(window.path());
             assert_eq!(invoke(name, &entry.approval_nonce, true).await.0, 0);
@@ -2898,10 +2956,11 @@ mod tests {
         .collect()
     }
 
-    /// The digests of [`rendered_summary_outputs`] as the base tree renders them.
+    /// The pinned digests of [`rendered_summary_outputs`]. A change of the
+    /// summary changes its digest here, so it is never unintended.
     const BASE_SUMMARY_OUTPUTS: &[&str] = &[
-        "8aa1cf42b63bd46b38a8d78e1279e6428c45d7f6f73c9a236f3217f41703caed",
-        "622bccf2ba6a6725e8f305014a3285a4cf2845d9069dbba7aa55a027c04c92e1",
+        "ce20870b61b8018446bba00da3d1c1326536c3f8fb3453889d23685fd9b79594",
+        "6ba75409402e276ac8831d86c9eb023f7f806fce44363428cd5f27eec9514b13",
     ];
 
     #[test]
@@ -2970,23 +3029,6 @@ mod tests {
         let code = run(args).await;
         assert_eq!(code, 1, "absent store/profile must exit 1");
     }
-
-    #[test]
-    fn unix_ms_to_rfc3339_known_date() {
-        // 2026-04-30T00:00:00Z = 1777507200000 ms
-        let result = unix_ms_to_rfc3339(1_777_507_200_000);
-        assert_eq!(result, "2026-04-30T00:00:00Z");
-    }
-
-    #[test]
-    fn unix_ms_to_rfc3339_matches_timefmt_helper() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let unix_ms = 1_777_552_496_000;
-        let expected = timefmt::format_rfc3339_utc(UNIX_EPOCH + Duration::from_secs(1_777_552_496));
-        assert_eq!(unix_ms_to_rfc3339(unix_ms), expected);
-    }
-
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
 
     // ── Full run with mock profile+store (--yes path) ─────────────────────────
     // Command tests resolve profiles and approvals under a temporary home.
@@ -3069,7 +3111,6 @@ mod tests {
             .join("__stellar_agent_approve_test_uid_mismatch.toml");
         let mut store = PendingApprovalStore::open(path).unwrap();
 
-        // Insert an entry with a different process_uid.
         let mut entry = make_entry(DEFAULT_TTL_MS);
         entry.process_uid = "99999999".to_owned(); // will never match real UID
         let nonce = entry.approval_nonce.clone();
@@ -3077,7 +3118,6 @@ mod tests {
             .insert(entry, timefmt::now_unix_ms().expect("clock"))
             .unwrap();
 
-        // Verify UID mismatch is detectable.
         let stored = store.get(&nonce).unwrap();
         let our_uid = process_uid_for_attestation().expect("UID available on test host");
         assert_ne!(
@@ -3090,9 +3130,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn mainnet_browser_open_and_no_browser_refusal() {
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "browser-refusal",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "browser-refusal",
+            );
         // The uninitialized log serves the browser refusal, not a published
         // consent.
         let _unpublished =
@@ -3108,12 +3149,12 @@ mod tests {
                 .unwrap();
         }
         let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
-        let _driver = crate::common::mainnet_presence::driver::install(Box::new(|_| {
+        let _driver = crate::common::presence::driver::install(Box::new(|_| {
             Err(WalletError::Approval(
                 ApprovalFailure::PresenceBrowserRequired,
             ))
         }));
-        let result = approve_mainnet(
+        let result = approve_with_presence(
             store,
             &fixture.store_path(),
             &entry,
@@ -3155,9 +3196,10 @@ mod tests {
     #[serial]
     async fn mainnet_approval_refuses_a_refused_destination_before_presence() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let fixture = stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::new(
-            "approve-bad-destination",
-        );
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "approve-bad-destination",
+            );
         let entry = fixture.payment(DEFAULT_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
@@ -3166,7 +3208,7 @@ mod tests {
         drop(store);
         corrupt_stored_summary(
             &fixture.store_path(),
-            stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
         );
         let stored = std::fs::read(fixture.store_path()).unwrap();
         let audit = std::fs::read(fixture.audit_path()).unwrap_or_default();
@@ -3175,13 +3217,13 @@ mod tests {
         let context = ApprovalContext::from_profile(fixture.name(), fixture.profile());
         let started = std::sync::Arc::new(AtomicBool::new(false));
         let seen = started.clone();
-        let _driver = crate::common::mainnet_presence::driver::install(Box::new(move |_| {
+        let _driver = crate::common::presence::driver::install(Box::new(move |_| {
             seen.store(true, Ordering::SeqCst);
             Err(WalletError::Approval(
                 ApprovalFailure::PresenceBrowserRequired,
             ))
         }));
-        let error = approve_mainnet(
+        let error = approve_with_presence(
             store,
             &fixture.store_path(),
             &entry,
@@ -3199,6 +3241,60 @@ mod tests {
             audit
         );
         assert_eq!(std::fs::read(fixture.store_path()).unwrap(), stored);
+    }
+
+    /// Requires that the approval of `entry` refuses when stderr takes only
+    /// `shown` of its summary and its consent line: no ceremony starts, and the
+    /// inbox stays as it is.
+    pub(crate) async fn assert_unshown_summary_refuses(
+        fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+        entry: &PendingApproval,
+        shown: usize,
+    ) {
+        use crate::common::presence::driver;
+        use crate::common::protected_confirm::{
+            clear_shown_summaries, fail_summary_after, shown_summaries,
+        };
+        let before = std::fs::read(fixture.store_path()).unwrap();
+        let _driver = driver::install(driver::fixture_credential());
+        clear_shown_summaries();
+        let _failure = fail_summary_after(shown);
+        let error = approve_with_presence(
+            PendingApprovalStore::open(fixture.store_path()).unwrap(),
+            &fixture.store_path(),
+            entry,
+            &ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+            fixture.profile(),
+            OpenMode::Private,
+        )
+        .await
+        .err()
+        .expect("an unshown summary refuses the approval");
+        assert_eq!(error.code(), "approval.presence_unavailable");
+        assert_eq!(shown_summaries().len(), shown);
+        assert!(driver::ceremonies().is_empty(), "no ceremony starts");
+        assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+    }
+
+    /// Protected consent starts no ceremony when the summary of an envelope
+    /// entry or the consent line after it cannot be shown.
+    #[tokio::test]
+    #[serial]
+    async fn an_unshown_envelope_summary_starts_no_ceremony() {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let fixture = ProtectedConsentFixture::on_chain(
+            "unshown-envelope",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let _unpublished =
+            stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
+                fixture.name(),
+            );
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        park(&fixture, &entry);
+        for shown in [0, 1] {
+            assert_unshown_summary_refuses(&fixture, &entry, shown).await;
+        }
     }
 
     /// A testnet CLI approval of a payment whose stored summary destination
@@ -3247,7 +3343,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn mainnet_success_reports_the_sink_code() {
-        use crate::common::mainnet_write_fixture::{
+        use crate::common::protected_write_fixture::{
             DESTINATION, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
         use stellar_agent_mcp::server::WalletServer;
@@ -3316,13 +3412,16 @@ mod tests {
     }
 
     /// The MCP preparation completes through bare approval and the browser listener.
+    /// Revoking after submission keeps the exposed hash and closes the request.
     #[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
     #[tokio::test]
     #[serial]
     async fn mcp_approve_browser_round_trip_records_before_signing() {
-        use crate::common::mainnet_write_fixture::{
+        use super::super::status::tests::dispatch;
+        use crate::common::protected_write_fixture::{
             DESTINATION, ORACLE_HOST, PRIMARY_HOST, Spec, pay_rule,
         };
+        use stellar_agent_approval_ui::decision::ConsentRecording;
         use stellar_agent_mcp::server::WalletServer;
         // Each run names its own profile: the audit writer a recorded consent
         // registers for a profile name stays bound to that run's log path for
@@ -3368,7 +3467,7 @@ mod tests {
                 std::fs::remove_file(&profile.audit_log_path).unwrap();
                 std::fs::create_dir(&profile.audit_log_path).unwrap();
             }
-            let approved = approve_mainnet(
+            let approved = approve_with_presence(
                 store,
                 &fixture.approval_store_path(),
                 &entry,
@@ -3377,21 +3476,17 @@ mod tests {
                 OpenMode::Private,
             )
             .await;
-            let (blob, presence) = if fail_audit {
+            let presence = if fail_audit {
                 assert!(approved.is_err(), "an unusable audit log refuses consent");
                 let store = PendingApprovalStore::open(fixture.approval_store_path()).unwrap();
                 assert_nothing_persisted(&store, nonce);
-                (
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
-                    None,
-                )
+                None
             } else {
                 let approved = approved.unwrap();
                 assert_eq!(approved.presence.method, "webauthn_uv");
-                (approved.attestation.unwrap(), Some(approved.presence))
+                Some(approved.presence)
             };
             args["approval_nonce"] = serde_json::json!(nonce);
-            args["approval_attestation"] = serde_json::json!(blob);
             for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
                 args[field] = data[field].clone();
             }
@@ -3409,11 +3504,41 @@ mod tests {
                 let row = rows[0].to_string();
                 assert!(row.contains(&presence.request_id));
                 assert!(row.contains(&presence.credential_fingerprint));
-                let current = MainnetApprovalAuthority::for_profile(fixture.name)
+                let current = PresenceApprovalAuthority::for_profile(fixture.name)
                     .unwrap()
                     .load_current_compare_only()
                     .unwrap();
                 assert!(row.contains(&stellar_agent_core::hex::encode(&current.policy().digest())));
+
+                let hash = response["data"]["tx_hash"].as_str().unwrap();
+                let (rc, revoked) = dispatch(name, &["approve", "revoke", "--id", nonce]).await;
+                assert_eq!(rc, 0, "{revoked}");
+                assert_eq!(revoked["data"]["state"], "revoked");
+                let (rc, status) = dispatch(name, &["approve", "status", nonce]).await;
+                assert_eq!(rc, 0, "{status}");
+                assert_eq!(status["data"]["state"], "revoked");
+                assert_eq!(status["data"]["tx_hash"], hash, "{status}");
+                assert_eq!(status["data"]["outcome"], "unknown");
+                assert_eq!(status["data"]["open_attempt"], 1);
+
+                let (rc, refused) = dispatch(name, &["approve", "--id", nonce]).await;
+                assert_eq!(rc, 1, "{refused}");
+                assert_eq!(refused["error"]["code"], "approval.revoked", "{refused}");
+                assert_eq!(
+                    refused["error"]["message"],
+                    stellar_agent_core::ApprovalFailure::revoked().to_string()
+                );
+                let (rc, list) = dispatch(name, &["approve", "list", "--output", "json"]).await;
+                assert_eq!(rc, 0, "{list}");
+                assert_eq!(list["data"]["pending"], serde_json::json!([]), "{list}");
+                let spent = &list["data"]["resolved"][0];
+                assert_eq!(spent["approval_nonce"], nonce, "{list}");
+                assert!(spent.get("revoked").is_none(), "{spent}");
+                let inbox = super::super::consent_record::DurableConsents::new(name, &profile);
+                let mut views =
+                    [stellar_agent_core::approval::PendingApprovalView::from_entry(&entry, 0)];
+                inbox.mark_inbox(&mut views).unwrap();
+                assert!(!views[0].revoked && views[0].invalidated_reason.is_none());
             } else {
                 assert_eq!(response["ok"], false, "{response}");
                 assert!(fixture.sent_envelopes().await.is_empty());
@@ -3522,7 +3647,7 @@ mod tests {
             .unwrap();
         drop(store); // release lock
 
-        // Load key and compute + record attestation via the extracted helper.
+        // Load the key and record the attestation as the command does.
         let entry_ref = KeyringEntryRef::new(svc, "default");
         let key = load_attestation_key(
             &entry_ref,
@@ -3534,7 +3659,7 @@ mod tests {
         let entry2 = store2.get(&nonce).unwrap().clone();
         let mut audit_writer =
             AuditWriter::open(dir.path().join("audit").join("audit.jsonl"), None).unwrap();
-        let surfaced = stellar_agent_core::approval::attest_and_persist(
+        let for_agent = stellar_agent_core::approval::attest_and_persist(
             &mut store2,
             &entry2,
             &key,
@@ -3545,8 +3670,10 @@ mod tests {
             |_req, _key| Err("must not be called for PaymentSimulated".to_owned()),
         )
         .unwrap();
-        let surfaced_blob = surfaced
-            .expect("PaymentSimulated approval must surface its attestation blob for the agent");
+        assert_eq!(
+            for_agent, None,
+            "the agent sends no attestation of a payment"
+        );
         drop(store2);
 
         // Re-open and verify attestation blob was set AND matches the expected
@@ -3584,23 +3711,6 @@ mod tests {
         assert_eq!(
             persisted_bytes, expected,
             "persisted attestation blob must equal independently-computed HMAC"
-        );
-
-        // The blob surfaced to the caller MUST be exactly the one the commit
-        // gate verifies: identical to the persisted blob and to the expected
-        // HMAC. This is the value the agent presents as `approval_attestation`.
-        assert_eq!(
-            surfaced_blob, *blob_b64,
-            "surfaced attestation must equal the persisted blob"
-        );
-        let surfaced_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&surfaced_blob)
-            .expect("surfaced attestation must be valid base64")
-            .try_into()
-            .expect("surfaced attestation must be exactly 32 bytes");
-        assert_eq!(
-            surfaced_bytes, expected,
-            "surfaced attestation must equal the independently-computed HMAC the gate checks"
         );
     }
 
@@ -3683,7 +3793,7 @@ mod tests {
 
     // ── #32: summary stream routing + block indentation ──────────────────────
 
-    /// The human-readable summary is written to the injected sink — the
+    /// The human-readable summary is written to the injected sink; the
     /// production wrapper wires this to stderr so stdout carries only the JSON
     /// envelope. Guards the sink seam and the block formatting; the stderr
     /// wiring itself lives in `render_summary` and is verified structurally
@@ -3712,8 +3822,8 @@ mod tests {
             "must render the header: {s}"
         );
         assert!(
-            s.contains(&format!("Approval nonce:    {}", entry.approval_nonce)),
-            "must render the approval nonce: {s}"
+            s.contains(&format!("Approval ID:       {}", entry.approval_nonce)),
+            "must render the approval ID: {s}"
         );
         // Every payment field keeps its 2-space indent through the multi-line
         // `format!` continuation (the `\n\` must not strip it).
@@ -3804,6 +3914,39 @@ mod tests {
                 "RuleProposalSimulated field {field:?} must keep its 2-space indent: {s}"
             );
         }
+        let ApprovalKind::RuleProposalSimulated {
+            proposal_sha256, ..
+        } = &entry.kind
+        else {
+            unreachable!()
+        };
+        let digest = stellar_agent_core::hex::encode(proposal_sha256);
+        assert!(s.contains(&format!("  Proposal digest:   {digest}")), "{s}");
+    }
+
+    /// A clawback opt-in summary shows the whole issuer.
+    #[test]
+    #[serial_test::serial]
+    fn clawback_opt_in_summary_shows_the_whole_issuer() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
+            "stellar:testnet".to_owned(),
+            "USDC".to_owned(),
+            USDC_ISSUER_G.to_owned(),
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        let mut sink = Vec::new();
+        write_summary(&entry, &test_context(), &mut sink).unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(
+            text.contains(&format!("  Issuer:            {USDC_ISSUER_G}\n")),
+            "{text}"
+        );
+        assert_eq!(kind_line(&text), "  Kind:              clawback opt-in");
     }
 
     #[test]
@@ -3887,7 +4030,7 @@ mod tests {
             "a non-proposer signer must NOT be tagged PROPOSER: {external_line}"
         );
         // WYSIWYS: the fixture's external signer pubkey is 65 bytes of
-        // 0xAB — the FULL hex encoding (130 chars), not a truncated prefix,
+        // 0xAB; the FULL hex encoding (130 chars), not a truncated prefix,
         // must appear so the rendered value is verifiable against the
         // digest bound into proposal_sha256.
         let full_pubkey_hex = "ab".repeat(65);
@@ -3903,7 +4046,7 @@ mod tests {
         // Build the exact params_xdr_b64 the smart-account crate's
         // build_spending_limit_install_param produces, via its own decode
         // symmetric round-trip (already asserted correct in
-        // stellar-agent-core::approval::rule_proposal's own tests) — here we
+        // stellar-agent-core::approval::rule_proposal's own tests). Here we
         // just need ANY correctly-shaped params blob, so we construct it via
         // the raw ScVal shape directly.
         use base64::Engine as _;
@@ -3985,7 +4128,7 @@ mod tests {
         );
         assert!(!rendered.contains("spending-limit:"));
         // WYSIWYS: the fallback must show the ACTUAL params content, not
-        // merely a byte count — a count is not verifiable against what
+        // merely a byte count, since a count is not verifiable against what
         // gets bound into proposal_sha256.
         assert!(
             rendered.contains(&raw_params),
@@ -4012,7 +4155,7 @@ mod tests {
                     RULE_TEST_G_ADDR.to_owned(),
                     true,
                 )],
-                // Same policy_address in both — only params_xdr_b64 differs.
+                // Same policy_address in both; only params_xdr_b64 differs.
                 vec![RuleProposalPolicy::new(RULE_TEST_C_ADDR.to_owned(), params)],
                 vec![0],
                 false,
@@ -4130,6 +4273,7 @@ mod tests {
             !text.contains(&fixtures::balance_ids([0x0b; 32]).1),
             "{text}"
         );
+        assert_eq!(kind_line(&text), "  Kind:              claim");
     }
 
     // ── The consent row: written, queued, or refused ─────────────────────────
@@ -4165,6 +4309,33 @@ mod tests {
         (store, entry)
     }
 
+    /// Opens the log of `profile`, named `name`, as the draining writer of
+    /// another process does: under a registry entry of its own.
+    fn draining_server(
+        name: &str,
+        profile: &Profile,
+    ) -> std::sync::Arc<std::sync::Mutex<AuditWriter>> {
+        AuditWriterRegistry::get_or_open_keyed(
+            &format!("{name}-server"),
+            &profile.audit_log_path,
+            stellar_agent_network::keyring::keyed_audit_access(
+                profile,
+                name,
+                stellar_agent_core::audit_log::BindingCheck::Enforce,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A protected testnet profile to store under `name`.
+    fn protected_profile(name: &str) -> Profile {
+        Profile::builder_testnet_named(name, "svc", TEST_G, "n-svc", "n-acct")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .with_noop_engine()
+            .build()
+    }
+
     fn consent_rows(profile: &Profile) -> Vec<serde_json::Value> {
         std::fs::read_to_string(&profile.audit_log_path)
             .unwrap_or_default()
@@ -4188,16 +4359,93 @@ mod tests {
         profile: &Profile,
         store: &mut PendingApprovalStore,
         entry: &PendingApproval,
-    ) -> Result<(Option<String>, ConsentRowOutcome), WalletError> {
+    ) -> Result<(Option<String>, OperatorRowOutcome), WalletError> {
         let context = stellar_agent_core::approval::ApprovalContext::from_profile(name, profile);
         approve_with_consent_row(store, entry, &[0x42; 32], &context, profile)
     }
 
     #[test]
+    #[serial]
+    fn a_stored_protected_profile_refuses_ordinary_consent_without_a_row() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "approve-protected";
+        let profile = consent_profile(name, &dir, true);
+        stellar_agent_core::profile::loader::save(name, &protected_profile(name)).unwrap();
+
+        let (mut store, payment) = pending_store(&dir);
+        let err = approve_in_process(name, &profile, &mut store, &payment).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &payment.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+
+        let grant = PendingApproval::new_toolset_first_invoke_gate_pending(
+            "my-toolset".to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "1.0.0".to_owned(),
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            "sign-payment".to_owned(),
+            TEST_G.to_owned(),
+            "XLM".to_owned(),
+            0,
+            1_000_000,
+            process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        store
+            .insert(grant.clone(), timefmt::now_unix_ms().unwrap())
+            .unwrap();
+        let err = approve_in_process(name, &profile, &mut store, &grant).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &grant.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+        assert!(
+            !stellar_agent_core::approval::default_toolset_grants_path(name)
+                .unwrap()
+                .exists(),
+            "refused toolset gate stores no grant"
+        );
+    }
+
+    /// A profile that becomes protected while the row waits for the log refuses
+    /// the ordinary consent, and no row is written or queued.
+    #[test]
+    #[serial]
+    fn a_profile_protected_during_the_log_wait_refuses_without_a_row() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "approve-protected-in-wait";
+        let profile = consent_profile(name, &dir, true);
+        stellar_agent_core::profile::loader::save(name, &profile).unwrap();
+        let _server = draining_server(name, &profile);
+        let (mut store, entry) = pending_store(&dir);
+        stellar_agent_core::audit_log::outbox::test_seam::change_during_wait(
+            &profile.audit_log_path,
+            move || {
+                stellar_agent_core::profile::loader::save(name, &protected_profile(name)).unwrap();
+            },
+        )
+        .unwrap();
+
+        let err = approve_in_process(name, &profile, &mut store, &entry).unwrap_err();
+        assert_eq!(err.code(), "approval.presence_required");
+        assert_nothing_persisted(&store, &entry.approval_nonce);
+        assert!(consent_rows(&profile).is_empty());
+        assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 0);
+    }
+
+    #[test]
     fn the_success_envelope_names_where_the_row_went() {
         for (outcome, wire) in [
-            (ConsentRowOutcome::Written, "written"),
-            (ConsentRowOutcome::Queued, "queued"),
+            (OperatorRowOutcome::Written, "written"),
+            (OperatorRowOutcome::Queued, "queued"),
         ] {
             // The mainnet data names its sink's code exactly as the testnet
             // data does, beside an unchanged request and presence.
@@ -4234,7 +4482,7 @@ mod tests {
                 ApproveRunData::attested("n".to_owned(), "501".to_owned(), 1, None, outcome, None);
             let value = serde_json::to_value(&data).unwrap();
             assert_eq!(value["audit"], wire);
-            let suffix = if outcome == ConsentRowOutcome::Queued {
+            let suffix = if outcome == OperatorRowOutcome::Queued {
                 ",\"audit_code\":\"audit.outbox_queued\""
             } else {
                 ""
@@ -4264,8 +4512,8 @@ mod tests {
         let (mut store, entry) = pending_store(&dir);
         let (attestation, audit) =
             approve_in_process("approve-free", &profile, &mut store, &entry).unwrap();
-        assert_eq!(audit, ConsentRowOutcome::Written);
-        assert!(attestation.is_some());
+        assert_eq!(audit, OperatorRowOutcome::Written);
+        assert_eq!(attestation, None, "a payment approval returns no string");
         assert_eq!(consent_rows(&profile).len(), 1);
         assert!(
             store
@@ -4295,21 +4543,7 @@ mod tests {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = consent_profile("approve-queued", &dir, true);
-        // Another process's draining writer: same log, its own registry entry.
-        let holder = || {
-            AuditWriterRegistry::get_or_open_keyed(
-                "approve-queued-server",
-                &profile.audit_log_path,
-                stellar_agent_network::keyring::keyed_audit_access(
-                    &profile,
-                    "approve-queued",
-                    stellar_agent_core::audit_log::BindingCheck::Enforce,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-        };
-        let _server = holder();
+        let _server = draining_server("approve-queued", &profile);
         assert!(
             drain_lock_is_held(
                 &profile.audit_log_path,
@@ -4335,26 +4569,20 @@ mod tests {
         .unwrap();
         let reference =
             reference.expect("the producer boundary retains the actual append reference");
-        let queue = std::fs::read(stellar_agent_core::audit_log::outbox_path(
+        crate::common::approval_fixture::assert_last_queued_row(
             &profile.audit_log_path,
-        ))
-        .unwrap();
-        let line = queue
-            .split(|byte| *byte == b'\n')
-            .rfind(|line| !line.is_empty())
-            .unwrap();
-        let (_, digest) =
-            stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line).unwrap();
-        assert_eq!(
-            *reference.digest(),
-            digest,
-            "the exact queued digest is returned"
+            &reference,
         );
-        let wire: serde_json::Value = serde_json::from_slice(line).unwrap();
-        assert_eq!(reference.generation(), wire["g"].as_u64().unwrap());
-        assert_eq!(reference.sequence(), wire["s"].as_u64().unwrap());
-        assert_eq!(audit, ConsentRowOutcome::Queued);
-        assert!(attestation.is_some(), "the approval is persisted");
+        assert_eq!(audit, OperatorRowOutcome::Queued);
+        assert_eq!(attestation, None, "a payment approval returns no string");
+        assert!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64
+                .is_some(),
+            "the approval is persisted"
+        );
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
         assert!(consent_rows(&profile).is_empty(), "queued, not yet logged");
         assert!(
@@ -4369,7 +4597,7 @@ mod tests {
             "the draining writer still holds the drain lock"
         );
 
-        let _again = holder();
+        let _again = draining_server("approve-queued", &profile);
         assert_eq!(
             consent_rows(&profile).len(),
             1,
@@ -4435,15 +4663,9 @@ mod tests {
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
     }
 
-    #[test]
-    #[serial]
-    fn beside_a_writer_that_does_not_drain_the_approval_is_refused() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let dir = TempDir::new().unwrap();
-        let profile = consent_profile("approve-locked", &dir, true);
+    /// Opens `profile`'s log as an older version does: the holder keeps the
+    /// sidecar lock and leaves the drain lock free.
+    fn holder_that_does_not_drain(profile: &Profile) -> AuditWriter {
         std::fs::create_dir_all(profile.audit_log_path.parent().unwrap()).unwrap();
         stellar_agent_core::audit_log::test_helpers::enroll_carriers(
             &profile.audit_log_path,
@@ -4453,7 +4675,50 @@ mod tests {
             ),
         )
         .unwrap();
-        let _older = AuditWriter::open(profile.audit_log_path.clone(), None).unwrap();
+        AuditWriter::open(profile.audit_log_path.clone(), None).unwrap()
+    }
+
+    /// An inbox beside a writer that does not drain refuses to start: no
+    /// decision could write its row.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn beside_a_writer_that_does_not_drain_the_inbox_refuses_to_start() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let name = "serve-locked";
+        let profile = consent_profile(name, &dir, true);
+        stellar_agent_core::profile::loader::save(name, &profile).unwrap();
+        let _older = holder_that_does_not_drain(&profile);
+        crate::common::render::take_rendered_for_test();
+        let args = Harness::try_parse_from(["approve", "serve", "--no-open", "--profile", name])
+            .unwrap()
+            .approve;
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::super::dispatch(args),
+        )
+        .await
+        .expect("the inbox does not start");
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(code, 1, "{rendered:?}");
+        assert_eq!(rendered.len(), 1);
+        let error = &rendered[0]["error"];
+        assert_eq!(error["code"], "audit.chain_key_unavailable");
+        assert!(error.to_string().contains("audit.writer_locked"), "{error}");
+    }
+
+    #[test]
+    #[serial]
+    fn beside_a_writer_that_does_not_drain_the_approval_is_refused() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let profile = consent_profile("approve-locked", &dir, true);
+        let _older = holder_that_does_not_drain(&profile);
 
         let (mut store, entry) = pending_store(&dir);
         let err = approve_in_process("approve-locked", &profile, &mut store, &entry).unwrap_err();
@@ -4502,8 +4767,16 @@ mod tests {
         holder.join().unwrap();
 
         let (attestation, audit) = result.unwrap();
-        assert_eq!(audit, ConsentRowOutcome::Written);
-        assert!(attestation.is_some());
+        assert_eq!(audit, OperatorRowOutcome::Written);
+        assert_eq!(attestation, None, "a payment approval returns no string");
+        assert!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64
+                .is_some(),
+            "the approval is persisted"
+        );
         assert_eq!(consent_rows(&profile).len(), 1);
     }
 
@@ -4614,17 +4887,7 @@ mod tests {
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
         let profile = consent_profile("approve-outbox-fails", &dir, true);
-        let _server = AuditWriterRegistry::get_or_open_keyed(
-            "approve-outbox-fails-server",
-            &profile.audit_log_path,
-            stellar_agent_network::keyring::keyed_audit_access(
-                &profile,
-                "approve-outbox-fails",
-                stellar_agent_core::audit_log::BindingCheck::Enforce,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let _server = draining_server("approve-outbox-fails", &profile);
 
         let (mut store, entry) = pending_store(&dir);
         let outbox = AuditOutbox::for_log(
@@ -4655,7 +4918,7 @@ mod tests {
         for (limit, shown) in [
             (None, "unlimited"),
             (Some(0), "0 stroops (removes the trustline)"),
-            (Some(123456789), "123456789 stroops (12.3456789 USDC)"),
+            (Some(123456789), "12.3456789 USDC (123456789 stroops)"),
         ] {
             let entry = fixtures::trustline_pending(
                 SOURCE_G,
@@ -4813,7 +5076,7 @@ mod tests {
         let text = String::from_utf8(sink).unwrap();
         for row in [
             format!("  To:                {DEST_G}"),
-            "  Amount:            500000000 stroops".to_owned(),
+            "  Amount:            50 USDC (500000000 stroops)".to_owned(),
             format!("  Asset:             USDC:{USDC_ISSUER_G}"),
             "  Memo:              text \"invoice 9\"".to_owned(),
             "  Simulated fee:     300 stroops".to_owned(),
@@ -4829,11 +5092,145 @@ mod tests {
             text.lines()
                 .filter(|line| line.trim_start().starts_with("Amount:"))
                 .collect::<Vec<_>>(),
-            ["  Amount:            500000000 stroops"],
+            ["  Amount:            50 USDC (500000000 stroops)"],
             "{text}"
         );
         assert!(!text.contains("10000"), "{text}");
         assert!(!text.contains("refund"), "{text}");
+    }
+
+    /// Every amount of the summary names its unit, and the full asset stands
+    /// beside it, because a code can imitate another asset.
+    #[test]
+    #[serial_test::serial]
+    fn approve_summary_names_the_unit_of_every_amount() {
+        use stellar_xdr::{
+            AccountId, AlphaNum4, Asset, AssetCode4, CreateAccountOp, Memo, OperationBody,
+            PathPaymentStrictSendOp, PublicKey, Uint256, VecM,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let key = |address: &str| {
+            Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(address)
+                    .unwrap()
+                    .0,
+            )
+        };
+        let of_body = |body, amount: i64, asset: &str| {
+            let envelope = fixtures::envelope(SOURCE_G, body, Memo::None, 100, 7);
+            PendingApproval::new_payment_pending(
+                envelope.clone(),
+                envelope.as_bytes(),
+                DEST_G.to_owned(),
+                amount,
+                asset.to_owned(),
+                None,
+                100,
+                7,
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap()
+        };
+        let usdc = format!("USDC:{USDC_ISSUER_G}");
+        let imitation = format!("XLM:{USDC_ISSUER_G}");
+        let path = of_body(
+            OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
+                send_asset: Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USDC"),
+                    issuer: AccountId(PublicKey::PublicKeyTypeEd25519(key(USDC_ISSUER_G))),
+                }),
+                send_amount: 2_000_000_000,
+                destination: stellar_xdr::MuxedAccount::Ed25519(key(DEST_G)),
+                dest_asset: Asset::Native,
+                dest_min: 15_000_000,
+                path: VecM::default(),
+            }),
+            2_000_000_000,
+            &usdc,
+        );
+        let create = of_body(
+            OperationBody::CreateAccount(CreateAccountOp {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(key(DEST_G))),
+                starting_balance: 25_000_000,
+            }),
+            25_000_000,
+            "XLM",
+        );
+        let pay = |asset: &str, amount| {
+            fixtures::payment_pending(
+                SOURCE_G,
+                DEST_G,
+                asset,
+                amount,
+                None,
+                100,
+                7,
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+        };
+        let grant = PendingApproval::new_toolset_first_invoke_gate_pending(
+            "pay-tools".to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            DEST_G.to_owned(),
+            usdc.clone(),
+            1,
+            2_000_000_000,
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        for (entry, rows) in [
+            (
+                path,
+                vec![
+                    "  Amount:            200 USDC (2000000000 stroops) at most".to_owned(),
+                    format!("  Asset:             {usdc}"),
+                    "  Receives:          1.5 XLM (15000000 stroops) at least".to_owned(),
+                    "  Receives asset:    XLM".to_owned(),
+                ],
+            ),
+            (
+                create,
+                vec!["  Amount:            2.5 XLM (25000000 stroops)".to_owned()],
+            ),
+            (
+                pay(&usdc, 1),
+                vec!["  Amount:            0.0000001 USDC (1 stroops)".to_owned()],
+            ),
+            (
+                pay(&imitation, 2_000_000_000),
+                vec![
+                    "  Amount:            200 XLM (2000000000 stroops)".to_owned(),
+                    format!("  Asset:             {imitation}"),
+                ],
+            ),
+            (
+                grant,
+                vec![
+                    "  Kind:              toolset access".to_owned(),
+                    format!("  Asset:             {usdc}"),
+                    "  Amount max:        200 USDC (2000000000 stroops)".to_owned(),
+                    "  Amount min:        0.0000001 USDC (1 stroops)".to_owned(),
+                ],
+            ),
+        ] {
+            let mut sink = Vec::new();
+            write_summary(&entry, &test_context(), &mut sink).unwrap();
+            let text = String::from_utf8(sink).unwrap();
+            for row in rows {
+                assert!(
+                    text.lines().any(|line| line == row),
+                    "missing {row}: {text}"
+                );
+            }
+        }
     }
 
     /// A memo holding cursor-up and erase-line sequences renders as escaped
@@ -4876,7 +5273,7 @@ mod tests {
             .collect();
         assert_eq!(
             amount_lines,
-            ["  Amount:            500.0000000 XLM (5000000000 stroops)"],
+            ["  Amount:            500 XLM (5000000000 stroops)"],
             "{text}"
         );
     }
@@ -4897,6 +5294,7 @@ mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.contains("INCONSISTENT"), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              rule proposal");
         assert!(!text.contains("replacement-rule"), "{text}");
         assert_eq!(
             prompt_approval(&entry, &test_context(), true)
@@ -4904,6 +5302,44 @@ mod tests {
                 .code(),
             "approval.entry_inconsistent"
         );
+    }
+
+    /// An x402 entry whose invocation is no transfer, or does not decode,
+    /// renders as inconsistent and is refused before any prompt, `--yes`
+    /// included.
+    #[test]
+    #[serial_test::serial]
+    fn an_x402_entry_without_terms_renders_as_inconsistent_and_is_never_prompted() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let no_transfer = fixtures::x402_without_terms(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            DEFAULT_TTL_MS,
+        );
+        let mut undecodable = no_transfer.clone();
+        let ApprovalKind::X402Payment {
+            root_invocation_xdr,
+            ..
+        } = &mut undecodable.kind
+        else {
+            unreachable!()
+        };
+        "AAAA".clone_into(root_invocation_xdr);
+        for entry in [no_transfer, undecodable] {
+            let mut sink = Vec::new();
+            write_summary(&entry, &test_context(), &mut sink).unwrap();
+            let text = String::from_utf8(sink).unwrap();
+            assert!(text.contains("  INCONSISTENT:      "), "{text}");
+            assert_eq!(kind_line(&text), "  Kind:              x402 payment");
+            assert!(!text.contains("Payee"), "{text}");
+            assert_eq!(
+                prompt_approval(&entry, &test_context(), true)
+                    .unwrap_err()
+                    .code(),
+                "approval.entry_inconsistent"
+            );
+        }
     }
 
     /// An entry whose stored digest is not its envelope's renders as
@@ -4928,8 +5364,16 @@ mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.contains("  INCONSISTENT:      "), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              payment");
         assert!(
             text.contains(stellar_agent_approval_ui::INCONSISTENT_MESSAGE),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "To reject it, run `stellar-agent approve serve --profile {}`.",
+                test_context().profile_name
+            )),
             "{text}"
         );
         assert!(!text.contains(OTHER_G), "{text}");
@@ -4961,9 +5405,9 @@ mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         let expected = format!(
-            "  Approval nonce:    {}\n  \
+            "  Approval ID:       {}\n  \
              To:                {DEST_G}\n  \
-             Amount:            2.5000000 XLM (25000000 stroops)\n  \
+             Amount:            2.5 XLM (25000000 stroops)\n  \
              Asset:             XLM\n  \
              Memo:              text \"rent\"\n  \
              Simulated fee:     100 stroops\n  \
@@ -4972,6 +5416,55 @@ mod tests {
         );
         assert!(text.contains(&expected), "{text}");
         assert!(prompt_approval(&entry, &test_context(), true).unwrap());
+    }
+
+    fn kind_line(text: &str) -> &str {
+        text.lines()
+            .find(|line| line.trim_start().starts_with("Kind:"))
+            .unwrap()
+    }
+
+    /// The summary of a rejected or spent entry names the original kind in
+    /// words, and escapes a name that somebody edited in the file.
+    #[test]
+    #[serial_test::serial]
+    fn closed_summaries_name_the_kind_in_words() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut entry = make_entry(DEFAULT_TTL_MS);
+        for (name, shown) in fixtures::SHOWN_KIND_NAMES {
+            let shown = if shown.contains('\u{1b}') {
+                r"<b>\u{202e}\u{1b}[2K"
+            } else {
+                shown
+            };
+            for (kind, state) in [
+                (
+                    ApprovalKind::Rejected {
+                        original_kind_name: name.to_owned(),
+                    },
+                    "Rejected",
+                ),
+                (
+                    ApprovalKind::Consumed {
+                        original_kind_name: name.to_owned(),
+                        tx_hash: "ab".repeat(32),
+                        outcome: stellar_agent_core::approval::ConsumedOutcome::Unknown,
+                    },
+                    "Spent",
+                ),
+            ] {
+                entry.kind = kind;
+                let mut sink = Vec::new();
+                write_summary(&entry, &test_context(), &mut sink).unwrap();
+                let text = String::from_utf8(sink).unwrap();
+                assert_eq!(
+                    kind_line(&text),
+                    format!("  Kind:              {state} ({shown})")
+                );
+            }
+        }
     }
 
     /// The MPP charge prompt names every charge term, escaped.
@@ -5007,7 +5500,7 @@ mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         for row in [
-            "  Kind:              MppChargeSimulated".to_owned(),
+            "  Kind:              charge".to_owned(),
             format!("  Payer:             {SOURCE_G}"),
             "  Transport:         http".to_owned(),
             "  Authority:         merchant.example".to_owned(),
@@ -5079,15 +5572,25 @@ mod tests {
         let mut output = Vec::new();
         write_summary(&entry, &test_context(), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
-        assert!(
-            text.contains(
-                &stellar_strkey::ed25519::PublicKey([5; 32])
-                    .to_string()
-                    .to_string()
-            )
+        let payee = stellar_strkey::ed25519::PublicKey([5; 32])
+            .to_string()
+            .to_string();
+        assert_eq!(
+            kind_line(&text),
+            "  Kind:              x402 payment",
+            "{text}"
         );
-        assert!(text.contains("123"));
-        assert!(text.contains("merchant.example.invalid"));
+        for row in [
+            format!("  Payee:             {payee}"),
+            "  Asset:             CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3"
+                .to_owned(),
+            r"  Home domain:       merchant.example.invalid\u{1b}[2J\u{7}".to_owned(),
+        ] {
+            assert!(
+                text.lines().any(|line| line == row),
+                "missing {row}: {text}"
+            );
+        }
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains('\u{7}'));
         assert!(!text.contains("untrusted-payee"));
@@ -5095,11 +5598,10 @@ mod tests {
             text.lines()
                 .filter(|line| line.trim_start().starts_with("Amount:"))
                 .collect::<Vec<_>>(),
-            ["  Amount: 123"],
+            ["  Amount:            123 base units of the token contract"],
             "{text}"
         );
         assert!(!text.contains("999"), "{text}");
-        assert!(text.contains(&stellar_strkey::Contract([3; 32]).to_string().to_string()));
         assert!(!text.contains("untrusted-asset"));
     }
 
@@ -5129,10 +5631,11 @@ mod tests {
             .unwrap();
             let mut output = Vec::new();
             write_summary(&entry, &test_context(), &mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains(&destination.to_string()), "{text}");
             assert!(
-                String::from_utf8(output)
-                    .unwrap()
-                    .contains(&destination.to_string())
+                text.lines().any(|line| line == "  Home domain:       none"),
+                "{text}"
             );
         }
     }
@@ -5157,7 +5660,7 @@ mod tests {
         };
         let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
         let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
-        let outcome = mainnet_approve_rule(&profile, yes);
+        let outcome = protected_approve_rule(&profile, yes);
         assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
         crate::common::tty::tests::TEST_TTY.set(previous);
         outcome.map_err(|envelope| {
@@ -5202,7 +5705,7 @@ mod tests {
         for terminal in [(true, true), (false, false)] {
             let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
             let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
-            let envelope = mainnet_approve_rule(&profile, true).unwrap_err();
+            let envelope = protected_approve_rule(&profile, true).unwrap_err();
             let error = envelope.error.unwrap();
             assert_eq!(error.code, "approval.presence_required");
             assert_eq!(
@@ -5210,7 +5713,7 @@ mod tests {
                 "approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy."
             );
             assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
-            assert!(mainnet_approve_rule(&profile, false).is_ok());
+            assert!(protected_approve_rule(&profile, false).is_ok());
             crate::common::tty::tests::TEST_TTY.set(previous);
         }
     }
@@ -5254,6 +5757,7 @@ mod tests {
         write_summary(&entry, &test_context(), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("INCONSISTENT"), "{text}");
+        assert_eq!(kind_line(&text), "  Kind:              charge");
         assert!(
             text.contains(stellar_agent_approval_ui::INCONSISTENT_MESSAGE),
             "{text}"
@@ -5289,7 +5793,7 @@ mod tests {
         assert_eq!(err.code(), "validation.config_invalid");
         assert!(
             err.to_string()
-                .contains("--id <NONCE> is required for `stellar-agent approve`"),
+                .contains("--id <APPROVAL_ID> is required for `stellar-agent approve`"),
             "{err}"
         );
     }
@@ -5297,8 +5801,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn protected_testnet_dispatch_records_software_passkey_consent() {
-        use crate::common::mainnet_presence::driver;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use crate::common::presence::driver;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::approval::witness::ApprovedKind;
         for kind in [
             ApprovedKind::Payment,
@@ -5306,7 +5810,7 @@ mod tests {
             ApprovedKind::Trustline,
             ApprovedKind::X402Payment,
         ] {
-            let fixture = MainnetConsentFixture::on_chain(
+            let fixture = ProtectedConsentFixture::on_chain(
                 &format!("cli-software-{}", kind.tag()),
                 stellar_agent_core::profile::caip2::Caip2::Testnet,
             );
@@ -5361,10 +5865,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn protected_operator_parse_refusal_precedes_presence_state() {
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("run-order", chain);
+            let fixture = ProtectedConsentFixture::on_chain("run-order", chain);
             std::fs::write(fixture.policy_path(), "this is not TOML").unwrap();
             let before = crate::common::test_support::tree(fixture.home());
             crate::common::render::take_rendered_for_test();
@@ -5395,15 +5899,15 @@ mod tests {
         ) {
             assert_eq!(
                 stderr
-                    .matches(crate::common::mainnet_confirm::SIGNED_CONSENT_LINE)
+                    .matches(crate::common::protected_confirm::SIGNED_CONSENT_LINE)
                     .count(),
                 1
             );
-            assert!(!stderr.contains(crate::common::mainnet_confirm::CONSENT_LINE));
+            assert!(!stderr.contains(crate::common::protected_confirm::CONSENT_LINE));
             return;
         }
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
-        let mut fixture = MainnetConsentFixture::on_chain(
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let mut fixture = ProtectedConsentFixture::on_chain(
             "remote-refusal",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -5459,8 +5963,11 @@ mod tests {
         }
         let profile = fixture.profile();
         assert!(
-            crate::commands::profile::policy_check::guard_operator_open(fixture.name(), profile)
-                .is_err(),
+            crate::commands::profile::policy_check::guard_consent_operator_open(
+                fixture.name(),
+                profile
+            )
+            .is_err(),
             "a declared signed origin refuses local enrollment"
         );
     }

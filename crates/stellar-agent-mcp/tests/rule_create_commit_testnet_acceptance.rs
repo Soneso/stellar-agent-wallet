@@ -32,7 +32,8 @@
 //!    dedicated rule-proposal gate, not the shared pay/claim attestation
 //!    gate).
 //! 6. Commit via `stellar_rule_create_commit`; assert the response reports a
-//!    non-bootstrap `rule_id` and a 64-hex-char confirmed `tx_hash`.
+//!    non-bootstrap `rule_id` and a 64-hex-char confirmed `tx_hash`, and that
+//!    the agent key signed the `AddressV2` entry of that transaction.
 //! 7. Assert the approval is spent: the stored entry is a tombstone holding
 //!    the proposal digest, and a retry of the same commit returns
 //!    `policy.approval_consumed`.
@@ -411,6 +412,14 @@ async fn t1_rule_create_commit_happy_path() {
         .as_str()
         .expect("commit must report an on-chain tx_hash");
     assert_eq!(tx_hash.len(), 64, "tx_hash must be a 32-byte hex digest");
+    stellar_agent_test_support::testnet_helpers::assert_submitted_address_v2(
+        TESTNET_RPC_URL,
+        tx_hash,
+        &smart_account_c,
+        &[&agent_g],
+        TESTNET_PASSPHRASE,
+    )
+    .await;
 
     // ── 7. The confirmed install leaves the approval spent ────────────────────
     let spent = stellar_agent_core::approval::PendingApprovalStore::open(

@@ -7,14 +7,17 @@ import sys
 
 EXPECTED_JOBS = {
     "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
-    "feature-on-doc", "feature-on-test", "docs-tests", "feature-discipline",
+    "feature-on-doc", "feature-on-test", "feature-discipline",
     "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
     "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
     "platform-keyring", "deploy-scripts",
     "machete", "deny",
-    "feature-on-test-extra",
+    "feature-on-test-extra", "windows-gates",
 }
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
+DOCS_REQUIRED = {"changes", "feature-discipline", "release-contracts", "workflow-selftests"}
+WINDOWS_GATES_JOBS = {
+    "windows-gates",
+}
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
@@ -32,7 +35,9 @@ def main():
         return 1
     docs_only = os.environ.get("DOCS_ONLY", "")
     rust_inputs = os.environ.get("RUST_INPUTS", "")
-    valid_mode = docs_only in ("true", "false") and rust_inputs in ("true", "false")
+    windows_gates = os.environ.get("WINDOWS_GATES", "")
+    valid_mode = (docs_only in ("true", "false") and rust_inputs in ("true", "false")
+                  and windows_gates in ("true", "false"))
     if docs_only == "true" and rust_inputs == "true":
         print("FAIL: contradictory DOCS_ONLY=true and RUST_INPUTS=true")
         valid_mode = False
@@ -41,6 +46,8 @@ def main():
         print(f"FAIL: DOCS_ONLY must be true or false, got {docs_only!r}")
     if rust_inputs not in ("true", "false"):
         print(f"FAIL: RUST_INPUTS must be true or false, got {rust_inputs!r}")
+    if windows_gates not in ("true", "false"):
+        print(f"FAIL: WINDOWS_GATES must be true or false, got {windows_gates!r}")
     for job in sorted(EXPECTED_JOBS | needs.keys()):
         entry = needs.get(job)
         result = entry.get("result") if isinstance(entry, dict) else None
@@ -54,11 +61,13 @@ def main():
             ok, rule = result == "success", "changes must succeed"
         elif not valid_mode:
             ok, rule = False, "cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS"
+        elif job in WINDOWS_GATES_JOBS:
+            expected = "success" if windows_gates == "true" else "skipped"
+            ok, rule = result == expected, f"windows_gates={windows_gates} requires {expected}"
         elif docs_only == "false" and rust_inputs == "false" and job in RUST_JOBS:
             ok, rule = result == "skipped", "no Rust input in this change"
         else:
-            required = (job in DOCS_REQUIRED if docs_only == "true"
-                        else rust_inputs == "false" or job != "docs-tests")
+            required = docs_only == "false" or job in DOCS_REQUIRED
             expected = "success" if required else "skipped"
             ok = result == expected
             rule = f"docs_only={docs_only}"

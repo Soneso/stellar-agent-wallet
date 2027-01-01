@@ -20,7 +20,7 @@ use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::verifiers::test_helpers;
 use uuid::Uuid;
 
-use super::rpc_mock_helpers::{ZERO_CONTRACT_REDACTED, manager_one_url, tmp_audit_writer};
+use super::rpc_mock_helpers::{manager_one_url, tmp_audit_writer, zero_account};
 
 #[test]
 #[serial_test::serial]
@@ -29,13 +29,12 @@ fn pinned_hash_tampering_returns_audit_log_error_before_pin_extraction() {
     let rule_id = 1;
 
     let created = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         Uuid::new_v4().to_string(),
         vec![WasmHashPin::new([0x01; 32])],
         vec![],
@@ -45,13 +44,12 @@ fn pinned_hash_tampering_returns_audit_log_error_before_pin_extraction() {
         vec![],
     );
     let witness = AuditEntry::new_sa_context_rule_created_v2(
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         rule_id,
         "default",
         1,
         0,
         None,
-        "stellar:testnet",
         Uuid::new_v4().to_string(),
         vec![WasmHashPin::new([0x01; 32])],
         vec![],
@@ -93,7 +91,7 @@ fn pinned_hash_tampering_returns_audit_log_error_before_pin_extraction() {
     let result = test_helpers::read_pinned_hashes_for_rule(
         &manager,
         rule_id,
-        ZERO_CONTRACT_REDACTED,
+        &zero_account(),
         "tampered-read",
     );
 

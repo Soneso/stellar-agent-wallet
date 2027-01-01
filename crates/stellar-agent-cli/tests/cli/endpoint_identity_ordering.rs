@@ -510,11 +510,56 @@ fn pay_issued_amount_refuses_xlm_unit_before_rpc() {
     }
 }
 
+/// An amount of zero or less refuses before any request and leaves no receipt.
+#[tokio::test]
+#[serial]
+async fn pay_refuses_an_amount_below_one_stroop_before_rpc() {
+    let source = account_id_for_seed([0x36; 32]);
+    let secret = stellar_agent_test_support::keyring_mock::sstrkey_for_seed([0x36; 32]);
+    let (server, _rpc) = start(TESTNET_PASSPHRASE, &[&source, DEST_G]).await;
+    let uri = server.uri();
+    for amount in [&["0 XLM", "--"], &["--", "-1 XLM"]] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let mut argv = vec![
+            "pay",
+            "--source",
+            &source,
+            "--secret-env",
+            "PAY_AMOUNT_SIGNER",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            &uri,
+            "--output",
+            "json",
+            DEST_G,
+        ];
+        argv.extend(amount);
+        let (code, envelope) = run_cli_with(
+            home.path(),
+            &argv,
+            &[("PAY_AMOUNT_SIGNER", secret.as_str())],
+        );
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "validation.amount_malformed",
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["message"],
+            "--amount is below the minimum of 1 stroops"
+        );
+        assert!(methods(&server).await.is_empty(), "{amount:?}");
+        assert!(!home.path().join("receipts").exists(), "{amount:?}");
+    }
+}
+
 /// The full payment pipeline checks the endpoint, then reconciles, then
 /// checks `--fee`. On a V1 profile with a due reservation and a malformed
 /// `--fee`, an endpoint serving another network ends the run on the mismatch
 /// alone. On testnet the reconcile's lookup comes first and the run then
-/// refuses on the fee.
+/// refuses on the fee. A sponsored creation also reads the sponsor before the
+/// reconcile.
 #[tokio::test]
 #[serial]
 async fn a_malformed_fee_follows_the_endpoint_check_and_the_reconcile() {
@@ -558,6 +603,36 @@ async fn a_malformed_fee_follows_the_endpoint_check_and_the_reconcile() {
         reached.get(..4),
         Some(ENDPOINT_CHECK_THEN_RECONCILE.map(str::to_owned).as_slice()),
         "the reconcile looks the due reservation up before the fee check: {reached:?}"
+    );
+
+    let mut argv = argv.to_vec();
+    argv.splice(
+        ..5,
+        [
+            "accounts",
+            "create",
+            DEST_G,
+            "--sponsor",
+            &source,
+            "--starting-balance",
+            "1 XLM",
+        ],
+    );
+    remount(&server, &rpc).await;
+    let (code, envelope) = run_cli(home.path(), &argv);
+    assert_eq!(code, 1, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "validation.amount_malformed");
+    let reached = methods(&server).await;
+    assert_eq!(
+        reached[..5],
+        [
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getLedgerEntries",
+            "getTransaction"
+        ],
+        "the sponsor read precedes the reconcile: {reached:?}"
     );
 }
 
@@ -631,46 +706,6 @@ async fn pay_identity_check_outlasts_a_short_timeout() {
         reached.iter().any(|m| m == "getTransaction"),
         "the confirmation poll runs: {reached:?}"
     );
-}
-
-/// The rendered help of each value verb says `--timeout-seconds` bounds the
-/// send and the confirmation poll, falls back to the profile setting, and
-/// leaves the endpoint checks and reads to the pre-send budget.
-#[test]
-fn timeout_flag_help_names_the_send_and_poll() {
-    for verb in [
-        vec!["pay"],
-        vec!["claim"],
-        vec!["accounts", "create"],
-        vec!["trustline"],
-    ] {
-        let mut argv = verb.clone();
-        argv.push("--help");
-        let child_sandbox =
-            stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-        let output = stellar_agent_test_support::cli_child::cli_command(
-            env!("CARGO_BIN_EXE_stellar-agent"),
-            child_sandbox.path(),
-        )
-        .expect("isolated CLI child")
-        .args(&argv)
-        .env_remove("STELLAR_AGENT_PROFILE")
-        .output()
-        .expect("stellar-agent binary must run");
-        let help = String::from_utf8(output.stdout).expect("help is UTF-8");
-        let flag = help
-            .split_once("--timeout-seconds <SECONDS>")
-            .map(|(_, rest)| rest.split("\n      --").next().unwrap_or(rest))
-            .unwrap_or_else(|| panic!("{verb:?} help names --timeout-seconds: {help}"));
-        let flag = flag.split_whitespace().collect::<Vec<_>>().join(" ");
-        for phrase in [
-            "Timeout in seconds for the send and the confirmation poll",
-            "Default: the profile's `submit_timeout_seconds`, then 60",
-            "The endpoint checks and the reads before the send run under a fixed 30-second budget instead",
-        ] {
-            assert!(flag.contains(phrase), "{verb:?} help: {flag}");
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

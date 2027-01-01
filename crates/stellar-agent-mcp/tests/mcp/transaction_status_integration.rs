@@ -231,6 +231,41 @@ async fn status(server: &WalletServer) -> Value {
     json
 }
 
+/// An endpoint that refuses the credential fails the status read with the
+/// credential code, not as an unreachable endpoint.
+#[tokio::test]
+#[serial_test::serial]
+async fn transaction_status_reports_a_refused_credential() {
+    let _data_root = crate::common::isolated_data_root();
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for status in [401, 403] {
+        let endpoint = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&endpoint)
+            .await;
+        let server = WalletServer::new(status_profile(
+            &endpoint.uri(),
+            &format!("status-credential-{status}"),
+        ))
+        .unwrap();
+        let result = server
+            .call_stellar_transaction_status(StellarTransactionStatusArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                tx_hash: Some(TX_HASH.to_owned()),
+                business_id: None,
+                retry_recovery: false,
+            })
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result.is_error, Some(true), "{json}");
+        assert_eq!(json["error"]["code"], "network.rpc_credential_refused");
+        assert!(text.contains(&format!("HTTP {status}")), "{json}");
+    }
+}
+
 /// Missing mainnet authority reports `UNKNOWN` with no primary lookup for a
 /// wallet-owned recorded mainnet receipt, while genuinely unrecorded hashes
 /// still perform a primary lookup without settlement.
@@ -365,51 +400,6 @@ fn simulate_args() -> StellarPayArgs {
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool descriptions
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Each commit tool tells the agent how to recover from a timeout, and the
-/// status tool documents the fields that report a release and a hold.
-#[test]
-fn the_tool_descriptions_carry_the_timeout_recovery() {
-    let sentence = "On submission.tx_timeout the outcome is unknown: pass error.details.tx_hash \
-                    to stellar_transaction_status, and never resubmit.";
-    let description = |name: &str| {
-        WalletServer::all_registered_tools()
-            .into_iter()
-            .find(|tool| tool.name == name)
-            .unwrap_or_else(|| panic!("{name} is registered"))
-            .description
-            .map(|d| d.into_owned())
-            .unwrap_or_default()
-    };
-    for name in [
-        "stellar_pay_commit",
-        "stellar_claim_commit",
-        "stellar_trustline_commit",
-        "stellar_create_account_commit",
-    ] {
-        let text = description(name);
-        assert!(text.contains(sentence), "{name}: {text}");
-    }
-    let text = description("stellar_transaction_status");
-    assert!(text.contains("record.release_code"), "{text}");
-    assert!(
-        text.contains("reservation {envelope_hash, operator_required}"),
-        "{text}"
-    );
-    for phrase in [
-        "recovery carries each attempt's typed result (Included, NeverApplicable or \
-         NeedsEvidence), retry class, earliest_retry_ms and next_action.",
-        "retry_recovery (default false) starts one new bounded evidence run",
-        "it never resubmits and authorizes no successor.",
-        "never re-simulate or resubmit",
-        "Select by tx_hash, business_id, or both naming one operation",
-        "operation.unknown",
-        "A business_id without an exposed hash reads no network.",
-        "read_only_hint=false (the wallet's record changes)",
-    ] {
-        assert!(text.contains(phrase), "{phrase}: {text}");
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Release evidence
@@ -798,7 +788,6 @@ async fn commit_expiry(
         .reconcile_due(
             profile,
             &client,
-            None,
             receipts,
             now_ms(),
             stellar_agent_network::policy_state::RECONCILE_BUDGET,

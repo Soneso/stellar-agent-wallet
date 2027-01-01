@@ -1,60 +1,37 @@
-//! SEP-7 structured preview assembly.
-//!
-//! # What this module does
-//!
-//! Assembles the deterministic JSON preview from a parsed [`Sep7Request`]
-//! and a [`SignatureStatus`].  The preview is the operator-facing output that
-//! surfaces all relevant fields without triggering any action.
-//!
-//! # SSRF surface exposure
-//!
-//! The preview always surfaces the `callback` destination HOST (authority
-//! component) explicitly so the operator can make an SSRF decision before
-//! choosing to act.  Private-IP callbacks, non-HTTPS callbacks, and unusual
-//! schemes are flagged in the preview.
-//!
-//! # Parse-and-verify-only guarantee
-//!
-//! The preview output contains no auto-submit, no auto-sign, and no
-//! auto-POST fields.  The wallet is parse-and-verify-only; any signing or
-//! submission is a separate operator-gated step.
-//!
-//! Per `sep-0007.md`.
+//! JSON preview of a parsed SEP-7 request, for the operator to read.
 
 use serde_json::{Value, json};
+use stellar_agent_network::counterparty::fetch::is_private_or_reserved;
+use stellar_agent_network::counterparty::validation::strip_trailing_dot;
 
 use crate::parse::{MemoType, Sep7PayParams, Sep7Request, Sep7TxParams};
 use crate::verify::SignatureStatus;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Callback SSRF inspection
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured callback information for SSRF operator inspection.
+/// What the operator needs to judge a `callback` before anything is sent there.
 ///
-/// Surfaced in the preview so the operator can evaluate the callback
-/// destination before deciding whether to invoke any further action.
+/// The flags describe the text of the URL. No name is resolved, so a host
+/// without a flag can still lead into a private network.
 #[derive(Debug, Clone)]
 pub struct CallbackInfo {
-    /// The full callback URL (without the `url:` prefix).
-    pub url: String,
-    /// The authority component (host\[:port\]) extracted from the URL.
-    pub authority: String,
-    /// Whether the scheme is HTTPS.
+    /// `host[:port]`: without user information, and without the default port of
+    /// the scheme. Empty when the URL has no host.
+    authority: String,
+    /// Whether the scheme is `https`.
     pub is_https: bool,
-    /// Whether the host is a private/loopback IP address.
+    /// Whether the host is an IP address that [`is_private_or_reserved`] names,
+    /// `localhost`, a name below it, or `localhost.localdomain`.
     pub is_private_or_loopback: bool,
-    /// Whether the scheme is a dangerous non-HTTP scheme.
+    /// Whether the scheme is `file`, `gopher`, `javascript`, `data`, or `ftp`.
     pub is_dangerous_scheme: bool,
 }
 
-/// Inspects a callback `url:...` value and returns structured info.
+/// Inspects a `callback` value of the form `url:<url>`.
 ///
-/// Returns `None` if the callback is absent.
+/// Returns `None` if the value is absent, has no `url:` prefix, or does not
+/// parse as a URL. The parser refuses the last two.
 pub fn inspect_callback(callback_raw: Option<&str>) -> Option<CallbackInfo> {
     let raw = callback_raw?;
 
-    // Strip the `url:` prefix.
     let url_str = raw.strip_prefix("url:")?;
 
     let parsed = url::Url::parse(url_str).ok()?;
@@ -73,11 +50,9 @@ pub fn inspect_callback(callback_raw: Option<&str>) -> Option<CallbackInfo> {
         "file" | "gopher" | "javascript" | "data" | "ftp"
     );
 
-    // Check for private/loopback IPs.
     let is_private_or_loopback = is_private_or_loopback_host(parsed.host_str().unwrap_or(""));
 
     Some(CallbackInfo {
-        url: url_str.to_owned(),
         authority,
         is_https,
         is_private_or_loopback,
@@ -86,62 +61,31 @@ pub fn inspect_callback(callback_raw: Option<&str>) -> Option<CallbackInfo> {
 }
 
 fn is_private_or_loopback_host(host: &str) -> bool {
-    // Strip surrounding brackets from IPv6 literal addresses (e.g. "[fd00::1]").
+    // `Url::host_str` keeps the brackets of an IPv6 address.
     let host = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    // Check for IPv4 loopback / RFC-1918 private ranges.
+    let host = strip_trailing_dot(host).to_ascii_lowercase();
     if let Ok(addr) = host.parse::<std::net::IpAddr>() {
-        return match addr {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_broadcast()
-                    || v4.is_unspecified()
-                    || v4.is_documentation()
-                    || v4.is_multicast()
-            }
-            std::net::IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                    return true;
-                }
-                // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) — delegate to the
-                // IPv4 check so ::ffff:192.168.1.1 is correctly flagged.
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return is_private_or_loopback_host(&v4.to_string());
-                }
-                // Unique-local (fc00::/7, i.e. fc00:: through fdff::).
-                let octets = v6.octets();
-                if (octets[0] & 0xfe) == 0xfc {
-                    return true;
-                }
-                // Link-local (fe80::/10).
-                if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
-                    return true;
-                }
-                false
-            }
-        };
+        return is_private_or_reserved(addr);
     }
-    // Check well-known loopback hostnames.
-    matches!(host, "localhost" | "localhost.localdomain")
+    host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain"
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Preview assembly
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds the structured JSON preview for a SEP-7 parse result.
+/// Builds the JSON preview of a parsed request.
 ///
-/// The preview is deterministic and safe to return to any operator.
-/// It never contains signing material, auto-submit commands, or callback
-/// POST actions.
+/// `signature_status` must come from the check of the URI behind this
+/// `request`. The function cannot detect another one.
 ///
-/// # Panics
+/// Anyone can write a domain into a URI. `origin_domain` is therefore null
+/// unless the status is [`SignatureStatus::Verified`]. The `will_auto_*` fields
+/// are always false, because this crate acts on nothing.
 ///
-/// Never panics.
+/// The request comes from the dApp. The caller must treat text such as `msg` as
+/// untrusted, and must not sign `xdr` before the operator approves it. It must
+/// also show the callback `authority` before anything is sent there. A nested
+/// `chain` appears only as `chain_present`, and only for `tx`.
 pub fn build_preview(request: &Sep7Request, signature_status: &SignatureStatus) -> Value {
     match request {
         Sep7Request::Tx(tx) => build_tx_preview(tx, signature_status),
@@ -163,10 +107,9 @@ fn build_tx_preview(tx: &Sep7TxParams, sig_status: &SignatureStatus) -> Value {
         "network_passphrase": tx.network_passphrase,
         "callback": callback_json,
         "chain_present": tx.chain.is_some(),
-        "origin_domain": tx.origin_domain,
+        "origin_domain": tx.origin_domain.as_ref().filter(|_| origin_verified),
         "origin_verified": origin_verified,
         "signature_status": sig_status.as_str(),
-        // Wallet action safety: these are always false — parse-and-verify only.
         "will_auto_submit": false,
         "will_auto_post_callback": false,
     })
@@ -195,10 +138,9 @@ fn build_pay_preview(pay: &Sep7PayParams, sig_status: &SignatureStatus) -> Value
         "msg": pay.msg,
         "network_passphrase": pay.network_passphrase,
         "callback": callback_json,
-        "origin_domain": pay.origin_domain,
+        "origin_domain": pay.origin_domain.as_ref().filter(|_| origin_verified),
         "origin_verified": origin_verified,
         "signature_status": sig_status.as_str(),
-        // Wallet action safety: these are always false — parse-and-verify only.
         "will_auto_submit": false,
         "will_auto_post_callback": false,
     })
@@ -213,8 +155,6 @@ fn build_callback_json(info: Option<&CallbackInfo>) -> Value {
                 "is_https": cb.is_https,
                 "is_private_or_loopback": cb.is_private_or_loopback,
                 "is_dangerous_scheme": cb.is_dangerous_scheme,
-                // NOTE: the wallet NEVER POSTs to this callback.
-                // This field is exposed for SSRF operator inspection only.
                 "will_auto_post": false,
             })
         }
@@ -252,7 +192,18 @@ mod tests {
             ("ipv4_link_local", "169.254.1.1", true),
             ("ipv4_unspecified", "0.0.0.0", true),
             ("localhost_localdomain", "localhost.localdomain", true),
-            ("ipv6_global_unicast", "2001:db8::1", false),
+            ("ipv6_global_unicast", "2606:4700:4700::1111", false),
+            ("ipv4_shared_address_space", "100.64.0.1", true),
+            ("ipv4_protocol_assignments", "192.0.0.8", true),
+            ("ipv4_benchmarking", "198.18.0.1", true),
+            ("ipv6_nat64_private_ipv4", "64:ff9b::10.0.0.5", true),
+            ("ipv6_nat64_public_ipv4", "64:ff9b::8.8.8.8", false),
+            ("ipv6_mapped_loopback", "::ffff:127.0.0.1", true),
+            ("ipv6_in_brackets", "[fd00::1]", true),
+            ("below_localhost", "wallet.localhost", true),
+            ("trailing_dot", "localhost.", true),
+            ("upper_case", "LOCALHOST", true),
+            ("localhost_as_a_suffix_only", "notlocalhost", false),
         ];
 
         for (case, host, expected) in cases {
@@ -315,7 +266,7 @@ mod tests {
 
     fn minimal_tx_params() -> Sep7TxParams {
         Sep7TxParams {
-            // A valid canonical XDR string is not required here — preview does not
+            // A valid canonical XDR string is not required here; preview does not
             // re-validate; we use a placeholder that represents the field.
             xdr_canonical: "AAAA".to_owned(),
             replace: None,
@@ -343,14 +294,31 @@ mod tests {
         assert_eq!(preview["will_auto_post_callback"], false);
     }
 
+    /// Both kinds of link show the sender's domain only when its signature is
+    /// verified.
     #[test]
-    fn build_tx_preview_verified_status_sets_origin_verified() {
-        // origin_verified = true only when status is Verified.
+    fn only_a_verified_link_shows_its_origin_domain() {
         let mut tx = minimal_tx_params();
         tx.origin_domain = Some("example.com".to_owned());
-        let preview = build_tx_preview(&tx, &SignatureStatus::Verified);
-        assert_eq!(preview["origin_verified"], true);
-        assert_eq!(preview["signature_status"], "verified");
+        let mut pay = base_pay_params();
+        pay.origin_domain = Some("example.com".to_owned());
+        for request in [Sep7Request::Tx(tx), Sep7Request::Pay(pay)] {
+            for (status, shown) in [
+                (SignatureStatus::Verified, json!("example.com")),
+                (SignatureStatus::Failed, Value::Null),
+                (SignatureStatus::Absent, Value::Null),
+                (SignatureStatus::MissingRequired, Value::Null),
+                (SignatureStatus::NotChecked, Value::Null),
+            ] {
+                let preview = build_preview(&request, &status);
+                assert_eq!(preview["origin_domain"], shown, "{status:?}");
+                assert_eq!(
+                    preview["origin_verified"],
+                    status == SignatureStatus::Verified
+                );
+                assert_eq!(preview["signature_status"], status.as_str());
+            }
+        }
     }
 
     #[test]
@@ -434,7 +402,7 @@ mod tests {
         pay.origin_domain = Some("example.com".to_owned());
         let preview = build_pay_preview(&pay, &SignatureStatus::Failed);
         assert_eq!(preview["callback"]["authority"], "cb.example.com");
-        assert_eq!(preview["origin_domain"], "example.com");
+        assert_eq!(preview["origin_domain"], Value::Null);
         assert_eq!(preview["origin_verified"], false);
         assert_eq!(preview["signature_status"], "failed");
     }

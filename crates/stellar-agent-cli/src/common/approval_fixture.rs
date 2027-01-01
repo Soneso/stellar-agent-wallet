@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
-use stellar_agent_core::approval::{ApprovalKind, PendingApproval, mainnet_consent_subject};
+use stellar_agent_core::approval::{ApprovalKind, PendingApproval, presence_consent_subject};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 
 /// Opens a required keyed, anchored writer without retaining it in the registry.
@@ -41,7 +41,7 @@ pub(crate) fn seed_writer(
 pub(crate) fn seed_payment(
     name: &str,
     profile: &stellar_agent_core::profile::Profile,
-    policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+    policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
     entry: &mut PendingApproval,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     pending_path: &std::path::Path,
@@ -117,7 +117,7 @@ pub(crate) fn seed_payment(
     preparation_intent(&handle, profile, policy)?;
     let subject = match intent {
         Some(intent) => *intent.digest().as_bytes(),
-        None => mainnet_consent_subject(
+        None => presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 name,
@@ -155,6 +155,11 @@ pub(crate) fn seed_payment(
         .insert(entry.clone(), stellar_agent_network::clock::now_ms()?)
         .map_err(|error| record_error(&error))?;
     Ok(record)
+}
+
+/// Keep the operation reference distinct from the approval nonce on the consent page.
+pub(crate) fn business_id(nonce: &str) -> String {
+    format!("invoice-{nonce}")
 }
 
 /// Opens the operation and its durable record for a consent fixture.
@@ -198,6 +203,7 @@ pub(crate) fn open_record(
                         .to_string(),
                     pay_to: payee.clone(),
                     amount: amount.clone(),
+                    home_domain: None,
                 },
             },
             None,
@@ -241,7 +247,7 @@ pub(crate) fn open_record(
     };
     let opened = OperationRecorder::new(&window, profile, &mut Rows, "fixture")
         .open(&OpenRequest {
-            business_id: Some(BusinessId::parse(&entry.approval_nonce).unwrap()),
+            business_id: Some(BusinessId::parse(&business_id(&entry.approval_nonce)).unwrap()),
             tool,
             kind,
             intent,
@@ -257,7 +263,7 @@ pub(crate) fn open_record(
         entry,
         &handle,
         approved,
-        mainnet_consent_subject(
+        presence_consent_subject(
             entry,
             &stellar_agent_core::approval::AttestationBinding::new(
                 name,
@@ -291,6 +297,26 @@ pub(crate) fn keyed_writer(
         ),
     )
     .unwrap()
+}
+
+/// Requires that `reference` names the last row of the outbox of `log` by its
+/// generation, sequence and digest.
+#[allow(dead_code, reason = "only the unit tests of the binary call this")]
+pub(crate) fn assert_last_queued_row(
+    log: &std::path::Path,
+    reference: &stellar_agent_core::audit_log::OutboxRowRef,
+) {
+    let queue = std::fs::read(stellar_agent_core::audit_log::outbox_path(log)).unwrap();
+    let line = queue
+        .split(|byte| *byte == b'\n')
+        .rfind(|line| !line.is_empty())
+        .unwrap();
+    let (_, digest) =
+        stellar_agent_core::audit_log::outbox::test_seam::delivered_row_digest(line).unwrap();
+    let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+    assert_eq!(*reference.digest(), digest);
+    assert_eq!(reference.generation(), row["g"].as_u64().unwrap());
+    assert_eq!(reference.sequence(), row["s"].as_u64().unwrap());
 }
 
 /// Gives `profile` the keyed audit log and initialized consent evidence that
@@ -395,4 +421,24 @@ pub(crate) fn seed_foreign_evidence(
         u64::MAX,
     )
     .unwrap();
+}
+
+/// Restore a keyed active log between independent mutations without rotating it.
+#[allow(
+    dead_code,
+    reason = "only binary unit tests restore audit snapshots, cli.rs also includes this module"
+)]
+pub(crate) fn audit_restore<'a>(
+    path: &'a std::path::Path,
+    anchors: &'a dyn stellar_agent_core::audit_log::TipAnchorStore,
+) -> impl Fn() + 'a {
+    let root = stellar_agent_core::audit_log::writer::sidecar_path(path, ".root_hmac");
+    let log = std::fs::read(path).unwrap();
+    let tag = std::fs::read(&root).unwrap();
+    let tip = anchors.load_anchor().unwrap().unwrap();
+    move || {
+        std::fs::write(path, &log).unwrap();
+        std::fs::write(&root, &tag).unwrap();
+        anchors.store_anchor(&tip).unwrap();
+    }
 }

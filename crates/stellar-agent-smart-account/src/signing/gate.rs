@@ -136,58 +136,6 @@ impl SigningGate {
         self.exposure.get()
     }
 
-    pub(crate) fn delegated_nonce(
-        &self,
-        address: &stellar_xdr::ScAddress,
-        invocation: &stellar_xdr::SorobanAuthorizedInvocation,
-    ) -> Result<i64, SaError> {
-        use sha2::{Digest as _, Sha256};
-        let subject = AuthSubject::account_key(address)
-            .map_err(|field| SaError::IntentBindingMismatch { field })?;
-        let state = self
-            .remaining
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for candidate in self.plan.subjects() {
-            if candidate.auth_subject() != subject || candidate.root_invocation() != invocation {
-                continue;
-            }
-            if let (Some(nonce), Some(signature_expiration_ledger)) =
-                (candidate.nonce(), candidate.expiration())
-            {
-                let preimage = stellar_agent_soroban_auth::build_auth_preimage(
-                    stellar_agent_soroban_auth::AuthCredentialsVersion::V1,
-                    Sha256::digest(
-                        self.plan
-                            .chain_scope()
-                            .chain()
-                            .network_passphrase()
-                            .as_bytes(),
-                    )
-                    .into(),
-                    nonce,
-                    signature_expiration_ledger,
-                    address,
-                    invocation.clone(),
-                );
-                let payload = stellar_agent_network::SorobanAuthPayload::from_preimage(&preimage)
-                    .map_err(|_| SaError::IntentBindingMismatch {
-                    field: "signing_request",
-                })?;
-                if state.signings.iter().any(|(signing, count)| {
-                    *count > 0
-                        && signing.subject == subject
-                        && signing.payload == PlannedPayload::AddressPayload(*payload.as_bytes())
-                }) {
-                    return Ok(nonce);
-                }
-            }
-        }
-        Err(SaError::IntentBindingMismatch {
-            field: "signing_request",
-        })
-    }
-
     pub(crate) fn take_unexposed(&self) -> Option<IntentProof> {
         self.remaining
             .lock()

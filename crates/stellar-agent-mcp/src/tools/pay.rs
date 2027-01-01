@@ -1,362 +1,236 @@
-//! `stellar_pay` and `stellar_pay_commit` MCP tools.
+//! `stellar_pay` and `stellar_pay_commit` MCP tools, and the payment workflow
+//! that every classic value tool shares.
 //!
-//! Contains argument types, the `#[tool_router]` impl block for the
-//! `pay_tool_router`, and test-helpers for integration tests.
+//! `prepare_payment` serves the first call of each pair and `commit_payment` the
+//! second. The order of the checks depends on the operation. In a preparation, a
+//! claim meets the fee cap after its guards, and every other operation before
+//! policy.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_xdr::Memo;
 
-use crate::server::WalletServer;
+use super::help;
+use crate::server::{ProtectedWriteGuard, WalletServer};
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::tools::canonical_commit::candidate_hook;
+use crate::tools::canonical_commit::check_toolset_candidate;
 use crate::tools::common::{
-    CLASSIC_SINGLE_OPERATION_COUNT, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
-    commit_envelope_and_verify_nonce, commit_path_error_result, hash_to_lower_hex,
-    ledger_err_result, nonce_id_prefix, redacted_wallet_error_envelope, total_classic_fee_stroops,
-    validate_g_strkey, validate_payment_destination, verify_attestation_gate,
+    DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError, commit_path_error_result, decode_commit_args,
+    ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result, validate_g_strkey,
+    validate_payment_destination, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpMemoTextArgument;
 use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::store::{PaymentRecoveryContext, PendingApproval};
-use stellar_agent_core::approval::subject::SubjectKind;
+use stellar_agent_core::approval::subject::{SubjectKind, approval_subject_classic};
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
+use stellar_agent_core::approval::{ApprovalError, MemoFact};
 use stellar_agent_core::approval::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
-use stellar_agent_core::envelope_decode::decode_authoritative_args;
-use stellar_agent_core::profile::schema::default_approval_dir;
+use stellar_agent_core::envelope_decode::{EnvelopeDecodeError, decode_authoritative_args};
+use stellar_agent_core::error::{ApprovalFailure, WalletError};
+use stellar_agent_core::policy::v1::ValueClass;
+use stellar_agent_core::profile::name::shell_word;
+use stellar_agent_core::profile::receipt::DestinationFields;
+use stellar_agent_core::protected::decision::ProtectedDecision;
+use stellar_agent_core::sac_payment::{
+    SacPaymentContext, SacPaymentError, VerifiedSacPayment, is_canonical_contract,
+};
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::{
-    Asset, BASE_RESERVE_STROOPS, ClassicOpBuilder, fetch_account, parse_memo_fields,
-    policy_state::FloorSource, sep29::check_memo_required, submit::SubmissionResult,
+    Asset, CheckedChain, CheckedWriteContext, RecorderSubmitGrant,
+    account::AccountFlagsView,
+    checked::{authority::ProtectedAuthority, restriction::ToolsetRestriction},
+    fees::ClassicFeeChoice,
+    operation_entry::{
+        envelope_result_amount_asset, envelope_result_destinations, require_sequence_successor,
+    },
+    parse_memo_fields,
+    payment::{
+        Binding, CommitTerms, Operation, PayPreparation, PaymentSimulation, PreparationError,
+        Transfer, contract_context, contract_intake, payment_facts, payment_payload,
+    },
+    policy_state::{BusinessId, OperationId, OperationKind},
+    sac_payment::{
+        PreparedSacPayment, SacPaymentBuildRequest, SacPaymentCaller, intent_fee_choice,
+        rebuild_sac_payment, sac_payment_nonce_subject,
+    },
+    submit::SubmitGrant,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
+/// The commit tool that policy, nonce and audit name for a payment.
+const COMMIT_TOOL: &str = "stellar_pay_commit";
 
-/// Arguments for the `stellar_pay` (simulate) MCP tool.
-///
-/// Simulate step of the simulate-then-commit pattern for a Stellar `Payment`
-/// operation.  On success the tool returns
-/// `{envelope_xdr, nonce, expires_at_unix_ms, simulation}` for the agent to
-/// pass unmodified to `stellar_pay_commit`.
-///
-/// # Asset grammar
-///
-/// - `"native"` or `"XLM"` — native XLM.
-/// - `"CODE:G…ISSUER"` — non-native asset (Alphanum4 or Alphanum12).
-///
-/// # Memo variants (mutually exclusive)
-///
-/// At most one memo field may be set.  Memo fields carry no amount units and
-/// are exempt from amount-boundary unit-label enforcement.
-///
-/// # Amount boundary
-///
-/// `amount` is a decimal string whose unit matches the parsed asset.
-/// `amount_in_stroops` is the unit-free alternative; the fields are mutually exclusive.
-///
-/// # SEP-29
-///
-/// `stellar_pay` runs the SEP-29 `config.memo_required` check at simulate
-/// time against the destination account.  If the destination requires a memo
-/// and none is provided, the tool returns `validation.memo_required` before
-/// minting a nonce.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...DST",
-///   "amount": "10 XLM",
-///   "asset": "native"
-/// }
-/// ```
+/// Arguments for the `stellar_pay` MCP tool.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account.
-    ///
-    /// Must exist on the network. For a native payment, the source holds the
-    /// amount plus the fee above its reserve. For an issued asset, it holds
-    /// the fee above its reserve and a trustline balance that covers the amount.
+    #[doc = help::source!()]
     pub source: String,
 
-    /// G-strkey or M-strkey of the recipient account.
-    ///
-    /// An M-strkey keeps its mux ID in the payment; ledger reads use its G
-    /// base account. The destination's base account must exist. Creating an
-    /// account is a separate operation.
+    // The mux ID of an M address stays in the payment; ledger reads use its G account.
+    /// G, M or C address of the recipient, from the owner. A C address takes no memo.
     pub destination: String,
 
-    /// Payment amount with explicit unit suffix.
-    ///
-    /// Use `"10 XLM"` for native or the exact asset code for issued assets,
-    /// such as `"10.5 USDC"` with `USDC:<issuer>`.
+    #[doc = "Amount with its unit: `10 XLM`, or the code of the asset, `10.5 USDC`. Give this or \
+        `amount_in_stroops`, not both."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-amount-unit" = "ui", "x-amount-decimals" = 7))]
     pub amount: Option<String>,
 
-    /// Payment amount as a raw stroop integer, decimal-string encoded.
-    ///
-    /// Mutually exclusive with `amount`. When set, the value is a decimal
-    /// string of a positive stroop integer with no unit suffix, such as
-    /// `"10000000"`. Stellar wire amounts are i64 stroops. Zero, a negative
-    /// value, a malformed value, and a value above `i64::MAX` are rejected. A raw
-    /// JSON number is rejected by the schema: a JSON number backed by `f64`
-    /// cannot represent a stroop amount exactly once it exceeds `2^53`.
+    // A JSON number is refused, because an `f64` cannot hold every `i64`.
+    #[doc = "Amount as a positive whole number in a string, at 10000000 to one unit: \
+        `\"10000000\"` is 1 XLM. Give this or `amount`, not both."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<String>,
 
-    /// Asset descriptor.
-    ///
-    /// - `"native"` or `"XLM"` for XLM (case-insensitive).
-    /// - `"CODE:G…ISSUER"` for non-native assets.
+    /// `XLM`, Circle's `USDC` or `EURC`, or any other as `CODE:G...` with the address of the issuer.
     pub asset: String,
 
-    /// Optional UTF-8 text memo (at most 28 bytes). A control character or a
-    /// bidirectional override or isolate is refused with
-    /// `validation.memo_control_character`.
-    ///
-    /// Mutually exclusive with `memo_id`, `memo_hash_hex`, `memo_return_hex`.
+    #[doc = "Text memo from the owner, at most 28 bytes of UTF-8. Control characters and invisible \
+        format characters are refused. Only one memo field may be set."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_text: Option<McpMemoTextArgument>,
 
-    /// Optional integer memo (u64).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_hash_hex`, `memo_return_hex`.
+    /// Memo that is a number, from 0 to 18446744073709551615. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_id: Option<u64>,
 
-    /// Optional hash memo (64 hex characters = 32 bytes).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_id`, `memo_return_hex`.
+    /// Hash memo: 64 hex characters. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_hash_hex: Option<String>,
 
-    /// Optional return memo (64 hex characters = 32 bytes).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_id`, `memo_hash_hex`.
+    /// Return memo: 64 hex characters. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_return_hex: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    #[doc = concat!(
+        help::fee!(),
+        " For a C address it is the bid for inclusion, and the network adds the resource fee.",
+    )]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on `stellar:mainnet`, where a retry
-    /// with the same id returns the stored operation instead of new work;
-    /// on another chain it is validated and echoed.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
 
-/// Arguments for the `stellar_pay_commit` (commit) MCP tool.
+/// Arguments for the `stellar_pay_commit` MCP tool.
 ///
-/// The agent calls this with the triple `(nonce, expires_at_unix_ms,
-/// envelope_xdr)` returned by the simulate step, plus the original call
-/// arguments, to sign and submit the payment transaction.
-///
-/// # Envelope-only security invariants
-///
-/// 1. **Nonce verification:** HMAC-verified against the presented
-///    `envelope_xdr` before any signing.
-/// 2. **Envelope divergence check:** the envelope is re-built from the
-///    presented args + current source account state.  Divergence returns
-///    `simulation.divergence`.
-/// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
-///    recorded in the in-memory `ReplayWindow` after verification.
-/// 4. **Mainnet admission:** a mainnet commit needs the V1 engine, a verified
-///    mainnet policy, and verified enablement. A missing requirement refuses
-///    with `network.mainnet_write_forbidden`.
-///
-/// # SEP-29 re-check at commit time
-///
-/// A memo-less commit re-reads the destination flag on the primary after the rebuild check.
-/// The oracle witness compares that observation whenever an oracle is configured.
-/// A changed memo requirement refuses before signing.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...DST",
-///   "amount": "10 XLM",
-///   "asset": "native",
-///   "nonce": "<base64 from simulate>",
-///   "expires_at_unix_ms": 1234567890000,
-///   "envelope_xdr": "<base64 from simulate>"
-/// }
-/// ```
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+/// A commit by envelope carries the triple `(nonce, expires_at_unix_ms,
+/// envelope_xdr)` and the original arguments. A direct commit of a stored
+/// protected operation leaves the triple out.
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayCommitArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub source: String,
 
-    /// G-strkey or M-strkey of the recipient account (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub destination: String,
 
-    /// Payment amount with explicit unit suffix (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-amount-unit" = "ui", "x-amount-decimals" = 7))]
     pub amount: Option<String>,
 
-    /// Payment amount as a raw stroop integer (same as simulate step).
-    ///
-    /// Mutually exclusive with `amount`. When set, the value is a decimal
-    /// string of a positive stroop integer with no unit suffix.
-    /// Stellar wire amounts are i64 stroops. Zero, a negative value, a
-    /// malformed value, and a value above `i64::MAX` are rejected.
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<String>,
 
-    /// Asset descriptor (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub asset: String,
 
-    /// Optional UTF-8 text memo (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_text: Option<McpMemoTextArgument>,
 
-    /// Optional integer memo (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_id: Option<u64>,
 
-    /// Optional hash memo — 64 hex chars (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_hash_hex: Option<String>,
 
-    /// Optional return memo — 64 hex chars (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_return_hex: Option<String>,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A direct mainnet operation whose
-    /// preparation stored its lasting intent needs none of the three fields;
-    /// every other commit requires all three.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
-    ///
-    /// Must match the value returned by the simulate step exactly.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// Passed verbatim to invocation-proof verification. Envelope-only commits
-    /// require byte equality; canonical toolset commits sign a fresh candidate.
+    // A toolset commit of a stored operation signs a fresh envelope, and this one supplies its
+    // fee.
+    #[doc = concat!(
+        help::envelope_xdr!(),
+        " A commit through stellar_toolset_invoke always needs it.",
+    )]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// mainnet a supplied nonce is verified under `Allow` too.
-    /// Off mainnet, the commit handler verifies the HMAC-SHA256 attestation
-    /// blob and confirms the envelope hash matches before proceeding. On
-    /// mainnet it verifies the proof against the approval's durable record.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob, URL-safe base64 no-pad encoded (32 bytes).
-    ///
-    /// Written to the pending-approvals store by `stellar-agent approve --id
-    /// <approval_nonce> --profile <name>` after the operator approves. On
-    /// testnet the operator confirms at a terminal or in the `approve serve`
-    /// page. On mainnet the operator approves with a verified passkey
-    /// assertion, in the local browser or at the signed approval origin. Off
-    /// mainnet, the commit handler re-computes and constant-time-compares the
-    /// HMAC against the stored attestation key before proceeding to signing.
-    /// On mainnet it verifies the blob against the approval's durable record
-    /// and its presence receipt instead.
-    ///
-    /// Required alongside `approval_nonce` when the policy engine requires
-    /// approval. An absent, invalid, or expired proof returns
-    /// `policy.approval_required`. A rejected, consumed, or inconsistent
-    /// approval returns its own code.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
-    /// The business id the preparation named. Required on
-    /// `stellar:mainnet`; an id other than the preparation's refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
 
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarPayCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarPayCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("source", &self.source)
-            .field("destination", &self.destination)
-            .field("amount", &self.amount)
-            .field("amount_in_stroops", &self.amount_in_stroops)
-            .field("asset", &self.asset)
-            .field("memo_text", &self.memo_text)
-            .field("memo_id", &self.memo_id)
-            .field("memo_hash_hex", &self.memo_hash_hex)
-            .field("memo_return_hex", &self.memo_return_hex)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Free helpers used by the simulate handler
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The approval response's facts, decoded from its retained envelope.
-fn payment_approval_summary(envelope: &str) -> Result<serde_json::Value, rmcp::ErrorData> {
+/// The facts of an approval response, decoded from the envelope the approval
+/// covers and not from the arguments. With `simulated`, a contract payment also
+/// shows the parts of its total fee and the total cap.
+fn payment_approval_summary(
+    envelope: &str,
+    contract: Option<&VerifiedSacPayment>,
+    simulated: Option<&PreparedSacPayment>,
+) -> Result<serde_json::Value, rmcp::ErrorData> {
     use stellar_agent_core::envelope_decode::{
         ClassicOperation, ClassicTransactionKind, classic_summary,
     };
-    let summary = classic_summary(envelope, ClassicTransactionKind::Payment).map_err(|e| {
-        rmcp::ErrorData::internal_error(format!("approval.envelope_invalid: {e}"), None)
-    })?;
-    let ClassicOperation::Payment {
+    let summary = match contract {
+        Some(payment) => payment.summary(),
+        None => classic_summary(envelope, ClassicTransactionKind::Payment).map_err(|e| {
+            rmcp::ErrorData::internal_error(format!("approval.envelope_invalid: {e}"), None)
+        })?,
+    };
+    let (ClassicOperation::Payment {
         destination,
         asset,
         amount_stroops,
-    } = summary.operation
+    }
+    | ClassicOperation::SacTransfer {
+        destination,
+        asset,
+        amount_stroops,
+        ..
+    }) = summary.operation
     else {
         return Err(rmcp::ErrorData::internal_error(
             "approval envelope must contain one payment",
             None,
         ));
     };
-    Ok(json!({
+    let mut view = json!({
         "to": destination,
         "amount_stroops": amount_stroops.to_string(),
         "asset": asset,
@@ -364,10 +238,16 @@ fn payment_approval_summary(envelope: &str) -> Result<serde_json::Value, rmcp::E
         "memo_details": summary.memo,
         "simulated_fee_stroops": summary.fee_stroops.to_string(),
         "simulated_seq_num": summary.seq_num,
-    }))
+    });
+    if let Some(prepared) = simulated {
+        view["inclusion_bid_stroops"] = json!(prepared.fee.inclusion_bid_stroops.to_string());
+        view["resource_fee_stroops"] = json!(prepared.fee.resource_stroops.to_string());
+        view["total_fee_cap_stroops"] = json!(prepared.cap_stroops.to_string());
+    }
+    Ok(view)
 }
 
-/// The legacy memo projection beside the complete tagged memo.
+/// The untagged memo value that stands beside the tagged `memo_details`.
 fn memo_summary_for_json(
     memo: &stellar_agent_core::envelope_decode::ClassicMemo,
 ) -> serde_json::Value {
@@ -383,53 +263,49 @@ fn memo_summary_for_json(
     }
 }
 
-/// Returns the simulation JSON representation for a [`Memo`].
 fn memo_json(memo: &Memo) -> serde_json::Value {
     match memo {
         Memo::None => json!({ "type": "none" }),
         Memo::Text(t) => {
-            // Invariant: JSON deserialization only produces valid UTF-8 strings;
-            // the memo_text argument originates from serde_json deserialization
-            // of the tool call args, so the bytes are always valid UTF-8.
-            // `from_utf8` (not `from_utf8_lossy`) is used to avoid silently
-            // substituting U+FFFD for any forged-byte path.
+            // The text is UTF-8 because it comes from the parsed `memo_text`
+            // argument.
             let text = std::str::from_utf8(t.as_slice()).unwrap_or("<invalid-utf8>");
             json!({ "type": "text", "value": text })
         }
         Memo::Id(id) => json!({ "type": "id", "value": id }),
         Memo::Hash(h) => {
-            // Encode hash bytes as lowercase hex for agent readability.
-            let hex = hash_to_lower_hex(h);
+            let hex = stellar_agent_core::hex::encode(&h.0);
             json!({ "type": "hash", "value": hex })
         }
         Memo::Return(h) => {
-            let hex = hash_to_lower_hex(h);
+            let hex = stellar_agent_core::hex::encode(&h.0);
             json!({ "type": "return", "value": hex })
         }
     }
 }
 
-/// Parses the caller's asset descriptor and resolves the payment amount
-/// against it.
+/// Parses the caller's asset descriptor and resolves the payment amount against
+/// it.
 ///
-/// The simulate step, the direct commit route, and the toolset resolver ahead
-/// of the gated commit route call this before any request, key access, or
-/// approval processing. Invalid assets and amounts receive the same refusal on
-/// each route.
+/// The preparation, the direct commit and the toolset resolver call this before
+/// any account read. A bad asset or amount gets the same refusal on each route.
 ///
 /// # Errors
 ///
-/// Returns `invalid asset: <code>` for an unparseable descriptor, with the
-/// base-account reason appended for a muxed issuer, and the
-/// refusals of [`resolve_payment_amount`] for the amount.
-pub(crate) fn parse_asset_and_amount(
+/// `invalid_params` for an unparseable asset, and the refusals of
+/// [`resolve_payment_amount`].
+pub(super) fn parse_asset_and_amount(
     asset: &str,
     amount: Option<String>,
     amount_in_stroops: Option<String>,
 ) -> Result<(Asset, StellarAmount), rmcp::ErrorData> {
     let asset = Asset::parse(asset).map_err(|error| {
         rmcp::ErrorData::invalid_params(
-            crate::tools::common::asset_refusal_text("invalid asset", &error),
+            format!(
+                "{}{}",
+                crate::tools::common::asset_refusal_text("invalid asset", &error),
+                stellar_agent_stablecoin::pins::PAYMENT_ASSET_HINT
+            ),
             None,
         )
     })?;
@@ -437,53 +313,21 @@ pub(crate) fn parse_asset_and_amount(
     Ok((asset, amount))
 }
 
-/// Refuses a payment to a canonical C or W contract before any account read,
-/// approval, nonce, hold, or signing.
-///
-/// A contract transfer `envelope_xdr` refuses first, proven for `asset` on
-/// `chain`: `validation.contract_payment_invalid` without a valid `asset`,
-/// otherwise `validation.contract_payment_memo_unsupported` for an envelope
-/// memo, `validation.contract_payment_unavailable` once proven, and
-/// `validation.contract_payment_invalid` when not proven. A C or W
-/// `destination` then refuses with
-/// `validation.contract_payment_memo_unsupported` when `memo` is set, and
-/// otherwise with `validation.contract_payment_unavailable`.
-pub(crate) fn contract_payment_refusal(
-    chain: stellar_agent_core::profile::caip2::Caip2,
-    destination: &str,
-    memo: bool,
-    envelope_xdr: Option<&str>,
-    asset: Option<&Asset>,
-) -> Option<CallToolResult> {
-    use stellar_agent_core::sac_payment::{
-        SacPaymentContext, refuse_contract_destination, refuse_contract_transfer,
-    };
-    let context = asset.and_then(|asset| {
-        SacPaymentContext::new(
-            chain,
-            stellar_agent_network::operation_entry::intent_asset(asset),
-        )
-        .ok()
-    });
-    envelope_xdr
-        .map_or(Ok(()), |envelope| {
-            refuse_contract_transfer(envelope, context.as_ref())
-        })
-        .and_then(|()| refuse_contract_destination(destination, memo))
-        .err()
-        .map(|reason| super::common::ledger_err_result(&reason.into()))
-}
-
 impl StellarPayCommitArgs {
-    /// Whether the caller supplied any memo argument.
-    fn has_memo(&self) -> bool {
-        self.memo_text.is_some()
-            || self.memo_id.is_some()
-            || self.memo_hash_hex.is_some()
-            || self.memo_return_hex.is_some()
+    fn commit_memo(&self) -> Result<Memo, CallToolResult> {
+        parse_memo_fields(
+            self.memo_text.as_ref().map(McpMemoTextArgument::as_str),
+            self.memo_id,
+            self.memo_hash_hex.as_deref(),
+            self.memo_return_hex.as_deref(),
+        )
+        .map_err(commit_path_error_result)
     }
 
-    /// Validates the caller's asset and amount through [`parse_asset_and_amount`].
+    fn has_non_text_memo(&self) -> bool {
+        self.memo_id.is_some() || self.memo_hash_hex.is_some() || self.memo_return_hex.is_some()
+    }
+
     fn parse_asset_and_amount(&self) -> Result<(Asset, StellarAmount), rmcp::ErrorData> {
         parse_asset_and_amount(
             &self.asset,
@@ -493,11 +337,12 @@ impl StellarPayCommitArgs {
     }
 }
 
-/// The signed interval of a payment approval queued over the decision's
-/// `(created, policy_end)` for the operation `handle`. The entry ends no
-/// later than the operation's waiting window. Consent to a canonical intent
-/// must span the decision's whole lifetime, so an entry a canonical record
-/// queues after its window opened keeps that lifetime and ends with the
+/// The signed interval of a payment approval for the operation `handle`, from
+/// the decision's `(created, policy_end)`.
+///
+/// The entry ends no later than the operation's waiting window. Consent to a
+/// canonical intent must span the decision's whole lifetime. An entry queued
+/// after the window opened therefore keeps that lifetime and ends with the
 /// window.
 fn payment_entry_interval(
     handle: Option<&stellar_agent_network::policy_state::OperationHandle>,
@@ -516,23 +361,47 @@ fn payment_entry_interval(
     }
 }
 
-/// Whether the commit `args`, with their parsed `asset`, `amount` and
-/// `memo`, name the stored payment `intent`: the same source, memo,
-/// destination as supplied, asset and amount.
-fn names_intent(
-    intent: &stellar_agent_core::approval::ClassicIntent,
-    args: &StellarPayCommitArgs,
-    (asset, amount): (&Asset, StellarAmount),
-    memo: &Memo,
-) -> bool {
-    intent.base().source() == args.source
-        && *intent.base().memo() == stellar_agent_network::operation_entry::memo_fact(memo)
-        && *intent.payload()
-            == stellar_agent_core::approval::IntentPayload::Pay {
-                destination: args.destination.clone(),
-                asset: stellar_agent_network::operation_entry::intent_asset(asset),
-                amount_stroops: amount.as_stroops(),
+impl From<CallToolResult> for ToolError {
+    fn from(result: CallToolResult) -> Self {
+        Self::Business(result)
+    }
+}
+
+impl From<Result<CallToolResult, rmcp::ErrorData>> for ToolError {
+    fn from(answer: Result<CallToolResult, rmcp::ErrorData>) -> Self {
+        answer.map_or_else(Self::Protocol, Self::Business)
+    }
+}
+
+impl From<rmcp::ErrorData> for ToolError {
+    fn from(error: rmcp::ErrorData) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl From<PreparationError> for ToolError {
+    fn from(error: PreparationError) -> Self {
+        let message = match error {
+            PreparationError::ClaimRead(error) => {
+                use stellar_agent_claimable::error::ClaimError;
+                let error = error.map_or(ClaimError::BalanceNotFound, ClaimError::Wallet);
+                return Self::Business(super::claim::claim_error_result(&error));
             }
+            PreparationError::Fee(e) => {
+                return Self::Protocol(rmcp::ErrorData::invalid_params(
+                    format!("invalid fee: {}: {e}", e.code()),
+                    Some(json!({ "code": e.code() })),
+                ));
+            }
+            PreparationError::Ledger(e) | PreparationError::Endpoint(e) => {
+                return Self::Business(ledger_err_result(&e));
+            }
+            PreparationError::ChangeTrust(e) => format!("envelope_build_error: change_trust: {e}"),
+            PreparationError::Build(e) => format!("envelope_build_error: {e}"),
+            PreparationError::Balance(e) => format!("balance_parse_error: {e}"),
+        };
+        Self::Protocol(rmcp::ErrorData::internal_error(message, None))
+    }
 }
 
 fn resolve_payment_amount(
@@ -540,54 +409,50 @@ fn resolve_payment_amount(
     amount_in_stroops: Option<String>,
     asset: &Asset,
 ) -> Result<StellarAmount, rmcp::ErrorData> {
-    match (amount, amount_in_stroops) {
-        (Some(_), Some(_)) => Err(rmcp::ErrorData::invalid_params(
-            "amount and amount_in_stroops are mutually exclusive",
-            None,
-        )),
-        (None, None) => Err(rmcp::ErrorData::invalid_params(
-            "amount or amount_in_stroops is required",
-            None,
-        )),
-        (Some(amount), None) => asset.parse_amount(&amount).map_err(|error| {
+    let (field, parsed) = match (amount, amount_in_stroops) {
+        (Some(_), Some(_)) => {
+            return Err(rmcp::ErrorData::invalid_params(
+                "amount and amount_in_stroops are mutually exclusive",
+                None,
+            ));
+        }
+        (None, None) => {
+            return Err(rmcp::ErrorData::invalid_params(
+                "amount or amount_in_stroops is required",
+                None,
+            ));
+        }
+        (Some(amount), None) => ("amount", asset.parse_amount(&amount)),
+        (None, Some(raw)) => {
+            // `u64` refuses a negative value, and the conversion below refuses
+            // one above `i64::MAX`.
+            let stroops =
+                crate::tools::amount_wire::parse_stroops_u64_field("amount_in_stroops", &raw)?;
+            let stroops = i64::try_from(stroops).map_err(|_| {
+                rmcp::ErrorData::invalid_params("amount_in_stroops exceeds i64 max", None)
+            })?;
+            (
+                "amount_in_stroops",
+                Ok(StellarAmount::from_stroops(stroops)),
+            )
+        }
+    };
+    parsed
+        .and_then(|amount| Ok(amount.require_positive(field)?))
+        .map_err(|error| {
             rmcp::ErrorData::invalid_params(
                 format!("{}: {error}", error.code()),
                 Some(json!({ "code": error.code() })),
             )
-        }),
-        (None, Some(raw)) => {
-            // Non-negativity is enforced here by parsing into `u64` (the
-            // bound the field's Rust type used to carry before it became a
-            // decimal string); the `<= i64::MAX` bound is then enforced
-            // explicitly by the `i64::try_from` below.
-            let stroops =
-                crate::tools::amount_wire::parse_stroops_u64_field("amount_in_stroops", &raw)?;
-            if stroops == 0 {
-                return Err(rmcp::ErrorData::invalid_params(
-                    "amount_in_stroops must be positive",
-                    None,
-                ));
-            }
-            let stroops = i64::try_from(stroops).map_err(|_| {
-                rmcp::ErrorData::invalid_params("amount_in_stroops exceeds i64 max", None)
-            })?;
-            Ok(StellarAmount::from_stroops(stroops))
-        }
-    }
+        })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletServer — approval-spine helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The internal-error prefix of a direct payment queueing failure.
 const STORE: &str = "approval.store_error";
 
-/// The internal-error prefix of a toolset payment queueing failure.
 const GATED_CREATE: &str = "toolset.gated_approval_create";
 
-/// Maps a queueing failure to its wire result; an error without a wire code
-/// is an internal error under the caller's `prefix`.
+/// Maps a queueing failure to its wire result. An error without a wire code is
+/// an internal error under the caller's `prefix`.
 fn payment_recovery_refusal(
     error: &ApprovalError,
     profile: &str,
@@ -597,8 +462,8 @@ fn payment_recovery_refusal(
         .ok_or_else(|| rmcp::ErrorData::internal_error(format!("{prefix}: {error}"), None))
 }
 
-/// Maps a direct payment queueing failure to its wire result. A full store
-/// names how retained bindings release their capacity.
+/// Maps a direct payment queueing failure to its wire result. The error of a
+/// full store tells the operator how to free capacity.
 fn payment_store_refusal(
     error: &ApprovalError,
     profile: &str,
@@ -607,8 +472,9 @@ fn payment_store_refusal(
         return Err(rmcp::ErrorData::internal_error(
             format!(
                 "{STORE}: {error}; retained payment bindings occupy capacity until their \
-                 retention ends, and `stellar-agent approve gc --profile {profile}` frees \
-                 them afterward"
+                 retention ends, and `stellar-agent approve gc --profile {}` frees \
+                 them afterward",
+                shell_word(profile)
             ),
             None,
         ));
@@ -616,19 +482,21 @@ fn payment_store_refusal(
     payment_recovery_refusal(error, profile, STORE)
 }
 
-/// The recovery binding a queued payment approval receives.
+/// The recovery binding of a queued payment approval: the operation id and the
+/// end of its waiting window, which only a protected profile has.
 #[derive(Clone, Copy)]
 pub(crate) enum PaymentQueue {
-    /// Direct preparation requires a verified policy; the winning operation
-    /// ID and waiting end are present on mainnet.
+    /// A direct preparation, which refuses without a verified policy.
     Direct(Option<([u8; 16], u64)>),
-    /// A toolset payment binds under a verified policy and otherwise queues
-    /// an unbound entry.
+    /// A toolset payment. On a standard profile without a verified policy it
+    /// queues an unbound entry.
     Toolset(Option<([u8; 16], u64)>),
 }
 
-/// Process-local preparation facts used on resumed canonical commits and before
-/// approval queueing. The full issued nonce keys this lookup; normal commit verification still runs.
+/// What this process remembers of a prepared payment, by its full nonce.
+///
+/// Resumed canonical commits and approval queueing read it. It authorizes
+/// nothing: the commit still verifies the nonce.
 pub(crate) struct PreparedPaymentNonce {
     pub(super) handle: stellar_agent_network::policy_state::OperationHandle,
     pub(super) subject: [u8; 32],
@@ -636,34 +504,155 @@ pub(crate) struct PreparedPaymentNonce {
     pub(super) consumed: bool,
 }
 
-/// A verified proposal route's raw invocation and provisional outer outcome.
-/// The preparation evaluates the outer rule strictly in its routed frame and
-/// keeps this outcome as a constraint. It conveys no signing authority;
-/// commit resolves its own grant.
-pub(crate) struct ToolsetPreparationContext {
+/// The toolset invocation a payment is prepared for, with the provisional
+/// outcome of the early outer gate.
+///
+/// The preparation evaluates the outer rule again with the payment's facts and
+/// keeps this outcome as a constraint. The context gives no authority to sign:
+/// the commit resolves its own grant.
+pub(super) struct ToolsetPreparationContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-/// The toolset invocation a payment commit runs for.
+/// The toolset invocation a payment commit runs for, with the grant the gated
+/// resolver verified.
 ///
-/// It holds the raw toolset and action names, the grant the gated resolver
-/// verified for them, and, on a server without a mainnet context, the
-/// provisional outcome of the invocation's early outer
-/// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
-/// its own strict outer evaluation. The public dispatcher builds one only
-/// from a verified `Resolved` outcome.
-pub(crate) struct ToolsetPaymentContext {
+/// `outer` is the provisional outcome of the early `stellar_toolset_invoke` gate
+/// on a standard profile. That gate had no recipient identity to check, so the
+/// commit evaluates the outer rule again and keeps `outer` as a constraint. Build
+/// this value only from a verified `Resolved` outcome.
+pub(super) struct ToolsetPaymentContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) grant: Box<stellar_agent_toolsets_runtime::VerifiedToolsetGrant>,
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-pub(super) fn approval_storage_error(
-    error: impl std::error::Error + Send + Sync + 'static,
-) -> ApprovalError {
+/// A classic operation admitted by its stored intent or presented proof.
+pub(super) struct PaymentCommit<'a> {
+    client: stellar_agent_network::StellarRpcClient,
+    deadline: tokio::time::Instant,
+    business_id: Option<BusinessId>,
+    /// The presented envelope; empty when a direct commit names a stored intent.
+    envelope: &'a str,
+    /// The presented nonce and its expiry; `None` for that direct commit.
+    nonce: Option<(&'a str, u64)>,
+    /// The memo argument; a direct commit refuses an unreadable one at entry.
+    memo: Result<Memo, CallToolResult>,
+    /// The operation an approval must name.
+    operation: Option<OperationId>,
+    /// The stored intent to rebuild, only under a guard; otherwise the
+    /// presented envelope is signed.
+    target: Option<super::canonical_commit::CanonicalTarget>,
+}
+
+/// The payment a commit names, with the proof of a payment to a contract.
+pub(super) struct PayCommit<'a> {
+    args: &'a StellarPayCommitArgs,
+    asset: Asset,
+    amount: StellarAmount,
+    /// The context that proves a payment to a contract address.
+    contract: Option<SacPaymentContext>,
+    /// The contract payment of the presented envelope; `None` without `contract`.
+    presented: Option<VerifiedSacPayment>,
+}
+
+impl PayCommit<'_> {
+    /// The policy arguments of `envelope`. The verified contract payment gives
+    /// them for its own bytes; any other envelope is decoded.
+    fn policy_args(
+        &self,
+        envelope: &str,
+    ) -> Result<Result<serde_json::Value, EnvelopeDecodeError>, CallToolResult> {
+        match &self.presented {
+            Some(payment) if self.args.envelope_xdr.as_deref() == Some(envelope) => {
+                Ok(Ok(payment.policy_args()))
+            }
+            _ => decode_commit_args(envelope, COMMIT_TOOL, self.contract.as_ref()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommitAction<'a> {
+    Trustline(
+        &'a super::trustline::StellarTrustlineCommitArgs,
+        &'a str,
+        &'a str,
+        Option<i64>,
+    ),
+    Pay(&'a PayCommit<'a>),
+    Claim(
+        &'a super::claim::StellarClaimCommitArgs,
+        &'a str,
+        &'a stellar_agent_claimable::id::BalanceId,
+    ),
+    Create(
+        &'a super::create_account::StellarCreateAccountCommitArgs,
+        StellarAmount,
+    ),
+}
+
+impl<'a> PaymentCommit<'a> {
+    pub(super) fn stored(
+        client: stellar_agent_network::StellarRpcClient,
+        target: super::canonical_commit::CanonicalTarget,
+        deadline: tokio::time::Instant,
+        proof: Option<(&'a str, &'a str, u64)>,
+        memo: Memo,
+    ) -> Self {
+        Self {
+            client,
+            deadline,
+            business_id: Some(target.business_id.clone()),
+            envelope: proof.map_or("", |(xdr, ..)| xdr),
+            nonce: proof.map(|(_, nonce, end)| (nonce, end)),
+            memo: Ok(memo),
+            operation: Some(target.handle.id()),
+            target: Some(target),
+        }
+    }
+}
+
+/// A pending payment entry over the captured interval. `contract` proves a
+/// payment to a contract address.
+fn pending_payment(
+    envelope_xdr: &str,
+    contract: Option<&SacPaymentContext>,
+    uid: String,
+    (created_at_ms, expires_at_ms): (u64, u64),
+    now_ms: u64,
+    request: &stellar_agent_core::policy::ApprovalRequest,
+) -> Result<PendingApproval, ApprovalError> {
+    let Some(contract) = contract else {
+        return PendingApproval::new_payment_pending_until(
+            envelope_xdr.to_owned(),
+            uid,
+            created_at_ms,
+            expires_at_ms,
+            now_ms,
+            request.reason.clone(),
+        );
+    };
+    let mut entry = PendingApproval::new_sac_payment_pending_until(
+        envelope_xdr.to_owned(),
+        contract.clone(),
+        uid,
+        created_at_ms,
+        expires_at_ms,
+        now_ms,
+    )
+    .map_err(|error| match error {
+        WalletError::Approval(ApprovalFailure::Expired { .. }) => ApprovalError::Expired,
+        error => approval_storage_error(error),
+    })?;
+    entry.reason.clone_from(&request.reason);
+    Ok(entry)
+}
+
+fn approval_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> ApprovalError {
     let source = std::io::Error::other(error);
     ApprovalError::Io {
         kind: source.kind(),
@@ -672,21 +661,22 @@ pub(super) fn approval_storage_error(
 }
 
 impl WalletServer {
-    /// Persists the retained payment envelope with its signed interval, from
-    /// `payment_entry_interval` on a preparation, in the profile's approval
-    /// store, under one lock and one clock observation.
-    /// A verified policy binds the entry for recovery; without one, only the
-    /// standard toolset path queues, as an unbound entry. A new bound entry records
-    /// `subject_kind`, which is the intent digest for a canonical operation.
+    /// Stores a payment approval with its signed interval, under one lock and
+    /// one clock reading.
+    ///
+    /// A verified policy binds the entry for recovery. Without one, only a
+    /// toolset payment on a standard profile is stored, as an unbound entry. A
+    /// new bound entry records `subject_kind`, the intent digest for a canonical
+    /// operation, and a retained entry of another kind refuses.
     ///
     /// # Errors
     ///
-    /// Returns typed storage, binding, and lifecycle refusals.
+    /// Storage, binding and lifecycle refusals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the operation and signed interval bind recovery"
     )]
-    pub(crate) fn persist_pay_pending_approval(
+    pub(super) fn persist_pay_pending_approval(
         &self,
         envelope_xdr: &str,
         created_at_ms: u64,
@@ -706,7 +696,54 @@ impl WalletServer {
             queue,
             subject_kind,
             now_ms,
+            None,
         )
+    }
+
+    fn payment_recovery_context<'a>(
+        &'a self,
+        profile: &'a str,
+        queue: PaymentQueue,
+    ) -> Result<Option<PaymentRecoveryContext<'a>>, ApprovalError> {
+        let requirements = self.security_profile().protection_requirements();
+        if requirements.chain() != self.context.chain_id {
+            return Err(ApprovalError::InvalidEntry {
+                detail: "payment recovery chain disagrees with stored profile".to_owned(),
+            });
+        }
+        let policy = match (self.verified_policy.as_deref(), queue) {
+            (Some(policy), _) => policy,
+            (None, PaymentQueue::Toolset(_)) if !requirements.is_protected() => return Ok(None),
+            (None, _) => {
+                return Err(ApprovalError::InvalidEntry {
+                    detail: "payment recovery requires a verified policy".to_owned(),
+                });
+            }
+        };
+        let (PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation)) = queue;
+        Ok(Some(PaymentRecoveryContext {
+            profile,
+            chain: self.context.chain_id,
+            requirements,
+            policy,
+            operation,
+        }))
+    }
+
+    fn open_payment_approval_store(
+        &self,
+        profile_name: &str,
+    ) -> Result<stellar_agent_core::approval::PendingApprovalStore, ApprovalError> {
+        self.open_approval_store(profile_name)
+            .map_err(|error| match error {
+                super::business_entry::ApprovalStoreOpenError::DirResolution(e) => {
+                    approval_storage_error(e)
+                }
+                super::business_entry::ApprovalStoreOpenError::CreateDir(e) => {
+                    approval_storage_error(e)
+                }
+                super::business_entry::ApprovalStoreOpenError::Open(e) => e,
+            })
     }
 
     #[allow(
@@ -723,59 +760,26 @@ impl WalletServer {
         queue: PaymentQueue,
         subject_kind: SubjectKind,
         now_ms: u64,
+        contract: Option<&SacPaymentContext>,
     ) -> Result<PendingApproval, ApprovalError> {
-        let requirements = self.security_profile().protection_requirements();
-        if requirements.chain() != self.context.chain_id {
-            return Err(ApprovalError::InvalidEntry {
-                detail: "payment recovery chain disagrees with stored profile".to_owned(),
-            });
-        }
-        let policy = match (self.verified_policy.as_deref(), queue) {
-            (Some(policy), _) => Some(policy),
-            (None, PaymentQueue::Toolset(_)) if !requirements.is_protected() => None,
-            (None, _) => {
-                return Err(ApprovalError::InvalidEntry {
-                    detail: "payment recovery requires a verified policy".to_owned(),
-                });
-            }
-        };
-        let operation = match queue {
-            PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
-        };
-        #[cfg(any(test, feature = "test-helpers"))]
-        let approvals_dir = match self.approval_dir_override {
-            Some(ref override_dir) => override_dir.clone(),
-            None => default_approval_dir().map_err(approval_storage_error)?,
-        };
-        #[cfg(not(any(test, feature = "test-helpers")))]
-        let approvals_dir = default_approval_dir().map_err(approval_storage_error)?;
-        // Create the directory if it does not exist.
-        std::fs::create_dir_all(&approvals_dir).map_err(approval_storage_error)?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store =
-            open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)?;
+        let context = self.payment_recovery_context(profile_name, queue)?;
+        let mut store = self.open_payment_approval_store(profile_name)?;
 
         let uid = process_uid_for_attestation()?;
-        let Some(policy) = policy else {
-            let entry = PendingApproval::new_payment_pending_until(
-                envelope_xdr.to_owned(),
+        let Some(context) = context else {
+            let entry = pending_payment(
+                envelope_xdr,
+                contract,
                 uid,
-                created_at_ms,
-                expires_at_ms,
+                (created_at_ms, expires_at_ms),
                 now_ms,
-                request.reason.clone(),
+                request,
             )?;
             store.insert(entry.clone(), now_ms)?;
             return Ok(entry);
         };
-        store.recover_payment(
-            PaymentRecoveryContext {
-                profile: profile_name,
-                chain: self.context.chain_id,
-                requirements,
-                policy,
-                operation,
-            },
+        store.recover_payment_with_context(
+            context,
             envelope_xdr,
             uid,
             created_at_ms,
@@ -783,21 +787,50 @@ impl WalletServer {
             now_ms,
             request,
             subject_kind,
+            contract,
         )
     }
 
-    /// Queues the approval `outcome` requires for a toolset payment of
-    /// `envelope_xdr`, over the outcome's captured interval, and answers
-    /// `policy.approval_required`. The approval store's recovery reuses an
-    /// earlier approval of the same envelope. On mainnet the queue opens the
-    /// durable approval record of the operation this process prepared for
-    /// `nonce` and `expires_at_unix_ms`, as a direct preparation does. A
-    /// supplied operation target must name that same operation, even for identical envelopes.
-    /// An unavailable nonce-lookup or approval-insertion clock returns the
-    /// business refusal `wallet.clock_error` before any approval write.
+    /// The `approval` block of the pending `entry` over `envelope_xdr`.
+    /// `contract` is the verified payment when the recipient is a contract.
+    fn payment_approval_block(
+        &self,
+        entry: &PendingApproval,
+        envelope_xdr: &str,
+        contract: Option<&VerifiedSacPayment>,
+        simulated: Option<&PreparedSacPayment>,
+    ) -> Result<serde_json::Value, rmcp::ErrorData> {
+        Ok(json!({
+            "approval_nonce": entry.approval_nonce,
+            "profile": self.profile_name_for_approval(),
+            "chain_id": self.context.chain_id.caip2_str(),
+            "expires_at_unix_ms": entry.expires_at_unix_ms,
+            "reason": entry.reason,
+            "summary": payment_approval_summary(envelope_xdr, contract, simulated)?,
+        }))
+    }
+
+    /// Queues the approval that `outcome` requires for a toolset payment and
+    /// answers `policy.approval_required`.
+    ///
+    /// The message and `details.approval` name the pending approval, so the
+    /// agent can continue by itself. A verified policy lets an earlier approval
+    /// of the same envelope be reused.
+    ///
+    /// On a protected profile the entry binds the operation that this process
+    /// prepared for `nonce` and `expires_at_unix_ms`. A supplied `target` must
+    /// name that operation, even for identical envelopes.
+    ///
+    /// # Errors
+    ///
+    /// Before any approval write: `wallet.clock_error` for an unreadable clock,
+    /// `nonce.expired` for a nonce this process did not prepare and
+    /// `nonce.replayed` for a used one.
     pub(super) async fn queue_toolset_payment(
         &self,
         (envelope_xdr, nonce, expires_at_unix_ms): (&str, &str, u64),
+        contract: Option<&SacPaymentContext>,
+        presented: Option<&VerifiedSacPayment>,
         target: Option<stellar_agent_network::policy_state::OperationId>,
         outcome: &DispatchOutcome,
         request: &stellar_agent_core::policy::ApprovalRequest,
@@ -806,20 +839,14 @@ impl WalletServer {
             Ok(interval) => interval,
             Err(error) => return error.into_result(),
         };
-        let handle = if self.context.chain_id.is_mainnet() {
+        let handle = if self.protected() {
             let nonce = match stellar_agent_nonce::Nonce::from_base64(nonce) {
                 Ok(nonce) => nonce,
                 Err(_) => return Ok(commit_path_error_result("nonce parse failed")),
             };
             let now = match now_unix_ms() {
                 Ok(now) => now,
-                Err(error) => {
-                    return Ok(super::common::ledger_err_result(
-                        &stellar_agent_core::error::WalletError::WalletState(
-                            stellar_agent_core::error::WalletStateError::clock_error(&error),
-                        ),
-                    ));
-                }
+                Err(error) => return Ok(super::common::policy_clock_result(&error)),
             };
             let prepared = self.prepared_payments.lock().await;
             let Some(prepared) = prepared.get(&nonce.to_base64()).filter(|entry| {
@@ -831,7 +858,7 @@ impl WalletServer {
                 return Ok(commit_path_error_result("payment nonce lookup failed"));
             };
             if prepared.consumed {
-                return Ok(super::common::nonce_replayed_error_result());
+                return Ok(super::common::nonce_replayed_error_result(COMMIT_TOOL));
             }
             if target.is_some_and(|id| id != prepared.handle.id()) {
                 return Ok(super::common::ledger_err_result(
@@ -858,6 +885,7 @@ impl WalletServer {
             profile_name: &profile,
             request,
             queue: PaymentQueue::Toolset(operation),
+            contract,
         };
         let entry = match handle {
             Some(handle) => match self.payment_pending_approval(
@@ -885,125 +913,287 @@ impl WalletServer {
             nonce = %entry.approval_nonce,
             "toolset payment approval queued"
         );
-        Ok(super::common::approval_required_indistinguishable(&profile))
+        let approval = self.payment_approval_block(&entry, envelope_xdr, presented, None)?;
+        Ok(super::common::envelope_error_result(
+            &stellar_agent_core::envelope::Envelope::err_raw_with_details(
+                super::common::APPROVAL_REQUIRED_CODE,
+                super::common::approval_required_message(
+                    &entry.approval_nonce,
+                    &profile,
+                    super::common::SENDS_NONCE,
+                ),
+                json!({ "approval": approval }),
+            ),
+        ))
     }
 
-    /// The commit of the canonical payment under `business_id`: the
-    /// arguments and the endpoint are checked as on the envelope route, the
-    /// record is looked up, then the envelope is rebuilt from the stored
-    /// intent and signed. The destination's base account feeds the policy
-    /// gate and the oracle witness, as on the envelope route.
-    async fn pay_canonical(
+    /// The entry of a commit under `business_id`, whose record holds the intent.
+    ///
+    /// The arguments are checked before the lookup. A toolset commit must also
+    /// present the nonce and envelope of its original invocation.
+    async fn stored_payment<'a>(
         &self,
-        guard: &crate::server::MainnetWriteGuard<'_>,
-        args: &StellarPayCommitArgs,
-        (asset, amount): (&Asset, StellarAmount),
-        business_id: stellar_agent_network::policy_state::BusinessId,
-        toolset: Option<ToolsetPaymentContext>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
-        validate_g_strkey(&args.source, "source")?;
-        let destination = validate_payment_destination(&args.destination, "destination")?;
-        let memo = match parse_memo_fields(
-            args.memo_text.as_ref().map(McpMemoTextArgument::as_str),
-            args.memo_id,
-            args.memo_hash_hex.as_deref(),
-            args.memo_return_hex.as_deref(),
-        ) {
-            Ok(memo) => memo,
-            Err(err) => return Ok(commit_path_error_result(err)),
-        };
-        let toolset = match toolset {
-            Some(context) => {
-                let (Some(envelope), Some(nonce), Some(expires_at_ms)) = (
-                    args.envelope_xdr.as_deref(),
-                    args.nonce.as_deref(),
-                    args.expires_at_unix_ms,
-                ) else {
-                    return Ok(crate::server::argument_refusal("stellar_pay_commit"));
-                };
-                if let Err(error) = decode_authoritative_args(envelope, "stellar_pay_commit") {
-                    return Ok(super::common::business_error_result(
-                        "simulation.divergence",
-                        error.to_string(),
-                    ));
-                }
-                Some(super::canonical_commit::ToolsetCommit {
-                    context,
-                    envelope,
-                    nonce,
-                    expires_at_ms,
-                })
-            }
-            None => None,
-        };
-        let entry = self.canonical_entry(guard, business_id, &args.source, |intent| {
-            names_intent(intent, args, (asset, amount), &memo)
-        });
-        let (client, target, readiness_deadline) = match entry.await {
-            Ok(entry) => entry,
-            Err(answer) => return answer,
-        };
-        if let Some(toolset) = &toolset
-            && let Err(result) = self
-                .canonical_payment_envelope(
-                    &target.business_id,
-                    target.handle.id(),
-                    (toolset.envelope, toolset.nonce, toolset.expires_at_ms),
-                )
-                .await
-        {
-            return Ok(result);
-        }
-        let facts = match PaymentLedgerFacts::read(
-            &client,
-            &args.source,
-            &destination,
+        guard: &crate::server::ClassicWriteGuard<'_>,
+        pay: &'a PayCommit<'a>,
+        business_id: BusinessId,
+        toolset: Option<super::business_entry::EnvelopeFields<'a>>,
+    ) -> Result<PaymentCommit<'a>, ToolError> {
+        let PayCommit {
+            args,
             asset,
-            !matches!(memo, Memo::None),
-        )
-        .await
-        {
-            Ok(facts) => facts,
-            Err(result) => return Ok(result),
+            amount,
+            presented,
+            ..
+        } = pay;
+        validate_g_strkey(&args.source, "source").map_err(ToolError::Protocol)?;
+        validate_payment_destination(&args.destination, "destination")
+            .map_err(ToolError::Protocol)?;
+        let memo = args.commit_memo()?;
+        let proof = if let Some(fields) = toolset {
+            let Some(proof @ (envelope, _, _)) = fields.proof() else {
+                return Err(
+                    crate::server::missing_fields_refusal(COMMIT_TOOL, &fields.missing()).into(),
+                );
+            };
+            pay.policy_args(envelope)?.map_err(|error| {
+                super::common::business_error_result("simulation.divergence", error.to_string())
+            })?;
+            Some(proof)
+        } else {
+            None
         };
-        let witness_inputs = facts.witness_inputs(
-            crate::tools::canonical_commit::placeholder_source(&target.intent),
-            &destination,
-        );
-        let dest_adapter = facts
-            .destination
-            .as_ref()
-            .map(crate::policy_adapter::AccountViewAdapter::new);
-        self.canonical_commit(
-            guard,
-            &client,
-            &target,
-            readiness_deadline,
-            crate::tools::canonical_commit::CanonicalCommit {
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::McpPay,
-                prepare_tool: "stellar_pay",
-                commit_tool: "stellar_pay_commit",
-                chain_id: &args.chain_id,
-                proof: crate::tools::common::SuppliedProof {
-                    nonce: args.approval_nonce.clone(),
-                    attestation: args.approval_attestation.clone(),
+        use stellar_agent_network::operation_entry::{self, IdentityFacts};
+        // A commit names no fee, so an explicit bid can come only from the
+        // stored intent.
+        let payload = |fee| payment_payload(&args.destination, asset, *amount, fee);
+        let fact = operation_entry::memo_fact(&memo);
+        let compacted = |digest| {
+            // A commit carries no fee choice. Only the envelope can supply
+            // an explicit fee bound. All other terms come from the call.
+            let facts = match presented {
+                Some(payment) => operation_entry::contract_envelope_facts(payment).ok(),
+                None => args
+                    .envelope_xdr
+                    .as_deref()
+                    .and_then(|xdr| operation_entry::envelope_facts(xdr, None).ok()),
+            };
+            operation_entry::identity_readings(
+                self.security_profile(),
+                guard.policy,
+                &args.source,
+                &fact,
+                &IdentityFacts::Intent(payload(ClassicFeeChoice::ProfileDefault)),
+                facts.map(|facts| facts.fee_per_op_stroops),
+            )
+            .contains(&digest)
+        };
+        let (client, target, deadline) = self
+            .canonical_entry(
+                guard,
+                business_id,
+                &args.source,
+                OperationKind::Pay,
+                compacted,
+                |intent| {
+                    intent.base().source() == args.source
+                        && *intent.base().memo() == fact
+                        && *intent.payload() == payload(intent_fee_choice(intent))
                 },
-                witness_inputs: witness_inputs.into(),
-                identity_view: dest_adapter
-                    .as_ref()
-                    .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView),
-                payment: true,
-                toolset,
+            )
+            .await?;
+        if let Some(proof) = proof {
+            self.canonical_payment_envelope(&target.business_id, target.handle.id(), proof)
+                .await?;
+        }
+        Ok(PaymentCommit::stored(client, target, deadline, proof, memo))
+    }
+
+    /// The entry of a commit that presents the `envelope` its nonce binds.
+    ///
+    /// A retained operation answers here, without an account read or nonce use.
+    async fn presented_payment<'a>(
+        &self,
+        policy: Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy>,
+        pay: &'a PayCommit<'a>,
+        (envelope, nonce, expires_at_ms): (&'a str, &'a str, u64),
+    ) -> Result<PaymentCommit<'a>, ToolError> {
+        let PayCommit {
+            args,
+            asset,
+            amount,
+            contract,
+            ..
+        } = pay;
+        if let Err(error) = pay.policy_args(envelope)? {
+            tracing::debug!(%error, tool = COMMIT_TOOL, "envelope_xdr re-derivation failed");
+            return Err(super::common::business_error_result(
+                "simulation.divergence",
+                format!("envelope_xdr re-derivation failed: {error}"),
+            )
+            .into());
+        }
+        validate_g_strkey(&args.source, "source").map_err(ToolError::Protocol)?;
+        validate_payment_destination(&args.destination, "destination")
+            .map_err(ToolError::Protocol)?;
+        self.presented_entry(
+            policy,
+            OperationKind::Pay,
+            &args.chain_id,
+            args.business_id.as_deref(),
+            (envelope, nonce, expires_at_ms),
+            || args.commit_memo(),
+            |memo| {
+                let memo = memo.as_ref().map_err(Clone::clone)?;
+                if contract.is_some() {
+                    return self.rebuild_contract_commit(pay, envelope, memo).map(drop);
+                }
+                let facts = super::common::ClassicCommit::replay(self, &args.source, envelope)?;
+                rebuild_commit(facts, envelope, &args.destination, *amount, asset, memo).map(drop)
             },
         )
         .await
     }
 
-    /// Checks the original invocation proof on every resumed canonical
-    /// toolset payment commit, before ledger reads and approval queueing.
-    /// A matching live preparation already consumed refuses as a replay
-    /// before the durable envelope binding, which a canonical begin refreshes.
-    /// An unreadable clock for a matching consumed preparation returns `wallet.clock_error`.
+    /// The context that proves a payment of `asset` to a contract address, or
+    /// `None` for any other destination.
+    fn payment_context(&self, destination: &str, asset: &Asset) -> Option<SacPaymentContext> {
+        is_canonical_contract(destination)
+            .then(|| contract_context(self.context.chain_id, Some(asset)))
+            .flatten()
+    }
+
+    /// Rebuilds a presented contract payment from the caller's terms and the
+    /// envelope's own transaction data, and requires equal bytes.
+    ///
+    /// The rebuilt payment keeps the envelope's sequence, so the caller of a
+    /// live commit must still compare the sequence with the ledger.
+    fn rebuild_contract_commit(
+        &self,
+        pay: &PayCommit<'_>,
+        envelope: &str,
+        memo: &Memo,
+    ) -> Result<PreparedSacPayment, CallToolResult> {
+        use stellar_agent_network::operation_entry::contract_envelope_facts;
+        let refusal = |error| ledger_err_result(&error);
+        let PayCommit { args, amount, .. } = pay;
+        let profile = self.security_profile();
+        let policy = self.verified_policy.as_deref();
+        let choice = ClassicFeeChoice::ProfileDefault;
+        let intent = Transfer {
+            destination: &args.destination,
+            amount: *amount,
+            asset: &pay.asset,
+            memo,
+            policy,
+        }
+        .contract_intent(profile, &args.source, choice)
+        .map_err(refusal)?;
+        let (Some(context), Some(payment)) = (&pay.contract, &pay.presented) else {
+            return Err(refusal(SacPaymentError::Invalid.into()));
+        };
+        let request = SacPaymentBuildRequest {
+            intent: &intent,
+            context,
+            requirements: profile.protection_requirements(),
+            sequence: payment.transaction().seq_num.0,
+            conditions: payment.transaction().cond.clone(),
+            fee_choice: choice,
+            default_inclusion_bid: contract_envelope_facts(payment)
+                .map_err(refusal)?
+                .fee_per_op_stroops,
+            policy,
+        };
+        let caller = SacPaymentCaller {
+            source: &args.source,
+            destination: &args.destination,
+            asset: context.asset(),
+            amount_stroops: amount.as_stroops(),
+            explicit_inclusion_bid_stroops: None,
+            memo: &MemoFact::None,
+        };
+        rebuild_sac_payment(&request, envelope, &caller).map_err(refusal)
+    }
+
+    /// The bytes a payment's nonce authenticates: the envelope text, or the
+    /// contract subject of `payment`.
+    ///
+    /// The subject's intent names the bid that the envelope carries, so equal
+    /// bytes give one subject whatever fee was requested.
+    fn payment_nonce_subject(
+        &self,
+        envelope: &str,
+        payment: Option<&VerifiedSacPayment>,
+    ) -> Result<Vec<u8>, WalletError> {
+        use stellar_agent_network::operation_entry::{
+            IntentBaseFacts, classic_intent, contract_envelope_facts,
+        };
+        let Some(payment) = payment else {
+            return Ok(envelope.as_bytes().to_vec());
+        };
+        let bid = contract_envelope_facts(payment)?.fee_per_op_stroops;
+        let source = payment.summary().source;
+        let base = IntentBaseFacts::new(
+            self.security_profile(),
+            &source,
+            self.verified_policy.as_deref(),
+            ClassicFeeChoice::Explicit(bid),
+            MemoFact::None,
+        );
+        let intent = classic_intent(base, payment.intent_payload(Some(bid)))?;
+        sac_payment_nonce_subject(Some(&intent), envelope)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "entry validates the ID before parsing the memo and comparing replay terms"
+    )]
+    pub(super) async fn presented_entry<'a>(
+        &self,
+        policy: Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy>,
+        kind: OperationKind,
+        chain: &str,
+        id: Option<&str>,
+        (envelope, nonce, expires_at_ms): (&'a str, &'a str, u64),
+        memo: impl FnOnce() -> Result<Memo, CallToolResult>,
+        check: impl FnOnce(&Result<Memo, CallToolResult>) -> Result<(), CallToolResult>,
+    ) -> Result<PaymentCommit<'a>, ToolError> {
+        let client = self
+            .write_primary_client()
+            .map_err(|error| super::common::rpc_client_failure(&error))?;
+        let deadline = stellar_agent_network::operational::readiness_deadline();
+        self.probe_write_endpoint(&client, deadline)
+            .await
+            .map_err(|error| super::common::wallet_error_result(&error))?;
+        // Checked after the endpoint refusals, so they keep their codes.
+        let business_id = self.entry_business_id(chain, id)?;
+        let memo = memo();
+        let operation =
+            self.classic_commit_lookup(policy, kind, business_id.as_ref(), envelope, || {
+                check(&memo)
+            })?;
+        Ok(PaymentCommit {
+            client,
+            deadline,
+            business_id,
+            envelope,
+            nonce: Some((nonce, expires_at_ms)),
+            memo,
+            operation,
+            target: None,
+        })
+    }
+
+    /// Checks the original invocation proof of a resumed canonical toolset
+    /// payment, before ledger reads and approval queueing.
+    ///
+    /// A consumed preparation refuses as a replay before the envelope binding is
+    /// compared, because a canonical begin refreshes that binding.
+    ///
+    /// # Errors
+    ///
+    /// `nonce.replayed` for a consumed preparation that has not expired,
+    /// `wallet.clock_error` when the clock cannot be read for one, and the
+    /// refusals of `canonical_envelope`.
     pub(super) async fn canonical_payment_envelope(
         &self,
         business_id: &stellar_agent_network::policy_state::BusinessId,
@@ -1026,93 +1216,20 @@ impl WalletServer {
                 })
         };
         if consumed {
-            let now = now_unix_ms().map_err(|error| {
-                super::common::ledger_err_result(
-                    &stellar_agent_core::error::WalletError::WalletState(
-                        stellar_agent_core::error::WalletStateError::clock_error(&error),
-                    ),
-                )
-            })?;
+            let now = now_unix_ms().map_err(|error| super::common::policy_clock_result(&error))?;
             if now < expires {
-                return Err(super::common::nonce_replayed_error_result());
+                return Err(super::common::nonce_replayed_error_result(COMMIT_TOOL));
             }
         }
         self.canonical_envelope(business_id, envelope)
     }
 }
 
-/// The ledger facts both commit routes of a payment read for its policy gate
-/// and its oracle witness.
-struct PaymentLedgerFacts {
-    /// The destination's base account; `None` for an account that does not
-    /// exist.
-    destination: Option<stellar_agent_network::AccountView>,
-    /// The destination's memo requirement as the witness compares it.
-    memo: stellar_agent_network::cross_check::MemoObservation,
-    /// The source's trustline of the sent asset; `None` for native.
-    trustline: Option<stellar_agent_network::cross_check::TrustlineObservation>,
-}
-
-impl PaymentLedgerFacts {
-    /// Reads the facts through `client` for a payment of `asset` from `source`
-    /// to `destination`, whose base account it reads.
-    ///
-    /// # Errors
-    ///
-    /// The call's whole answer: a destination read that fails other than
-    /// for an absent account and a failed trustline read refuse with their
-    /// ledger codes, a failed memo read with its endpoint code.
-    async fn read(
-        client: &stellar_agent_network::StellarRpcClient,
-        source: &str,
-        destination: &stellar_agent_core::payment_accounts::PaymentAccount,
-        asset: &Asset,
-        memo_present: bool,
-    ) -> Result<Self, CallToolResult> {
-        let view = match fetch_account(client, destination.base_account(), &[]).await {
-            Ok(view) => Some(view),
-            Err(stellar_agent_core::WalletError::Network(
-                stellar_agent_core::error::NetworkError::AccountNotFound { .. },
-            )) => None,
-            Err(err) => return Err(ledger_err_result(&err)),
-        };
-        let memo = check_memo_required(client, destination.canonical(), memo_present)
-            .await
-            .map_err(|error| crate::tools::common::endpoint_refusal_result(&error))?;
-        let trustline = stellar_agent_network::cross_check::TrustlineObservation::read_send_asset(
-            client, source, asset,
-        )
-        .await
-        .map_err(|err| ledger_err_result(&err))?;
-        Ok(Self {
-            destination: view,
-            memo,
-            trustline,
-        })
-    }
-
-    /// The oracle inputs of the payment with the `source` observation.
-    fn witness_inputs(
-        &self,
-        source: stellar_agent_network::cross_check::AccountObservation,
-        destination: &stellar_agent_core::payment_accounts::PaymentAccount,
-    ) -> stellar_agent_network::cross_check::PayWitnessInputs {
-        stellar_agent_network::cross_check::PayWitnessInputs {
-            source,
-            destination: stellar_agent_network::cross_check::DestinationObservation::from_view(
-                destination.base_account(),
-                self.destination.as_ref(),
-            ),
-            memo: self.memo,
-            trustline: self.trustline.clone(),
-        }
-    }
-}
-
 /// The inbox write of a payment approval, direct or toolset as `queue` names.
-/// A published payment selects the exact retained binding before building or
-/// opening. Only a fresh candidate is bound after its record reserves evidence.
-/// Selection, construction and insertion use the producer's captured `now_ms`.
+///
+/// A published payment selects its retained binding before anything is built or
+/// inserted. A fresh candidate is bound only after its record reserved evidence.
+/// Each step uses the caller's `now_ms`, so one instant decides them all.
 pub(crate) struct PaymentWrite<'a> {
     pub(crate) now_ms: u64,
     pub(crate) server: &'a WalletServer,
@@ -1121,32 +1238,17 @@ pub(crate) struct PaymentWrite<'a> {
     pub(crate) profile_name: &'a str,
     pub(crate) request: &'a stellar_agent_core::policy::ApprovalRequest,
     pub(crate) queue: PaymentQueue,
+    /// The context that proves a payment to a contract address.
+    pub(crate) contract: Option<&'a SacPaymentContext>,
 }
 
 impl PaymentWrite<'_> {
     fn recovery_context(&self) -> Result<PaymentRecoveryContext<'_>, ApprovalError> {
-        let requirements = self.server.security_profile().protection_requirements();
-        if requirements.chain() != self.server.context.chain_id {
-            return Err(ApprovalError::InvalidEntry {
-                detail: "payment recovery chain disagrees with stored profile".to_owned(),
-            });
-        }
-        let policy =
-            self.server
-                .verified_policy
-                .as_deref()
-                .ok_or_else(|| ApprovalError::InvalidEntry {
-                    detail: "payment recovery requires a verified policy".to_owned(),
-                })?;
-        Ok(PaymentRecoveryContext {
-            profile: self.profile_name,
-            chain: self.server.context.chain_id,
-            requirements,
-            policy,
-            operation: match self.queue {
-                PaymentQueue::Direct(operation) | PaymentQueue::Toolset(operation) => operation,
-            },
-        })
+        self.server
+            .payment_recovery_context(self.profile_name, self.queue)?
+            .ok_or_else(|| ApprovalError::InvalidEntry {
+                detail: "payment recovery requires a verified policy".to_owned(),
+            })
     }
 }
 
@@ -1175,13 +1277,13 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, ApprovalError> {
         let now_ms = self.now_ms;
-        let mut entry = PendingApproval::new_payment_pending_until(
-            self.envelope_xdr.to_owned(),
+        let mut entry = pending_payment(
+            self.envelope_xdr,
+            self.contract,
             process_uid_for_attestation()?,
-            self.interval.0,
-            self.interval.1,
+            self.interval,
             now_ms,
-            self.request.reason.clone(),
+            self.request,
         )?;
         stellar_agent_network::operation_entry::stage_pending(
             &mut entry,
@@ -1194,16 +1296,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
 
     fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, ApprovalError> {
         let context = self.recovery_context()?;
-        let directory = self
-            .server
-            .resolve_approval_dir()
-            .map_err(approval_storage_error)?;
-        std::fs::create_dir_all(&directory).map_err(approval_storage_error)?;
-        let mut store = open_with_retry(
-            &directory.join(format!("{}.toml", self.profile_name)),
-            DEFAULT_RETRY_ATTEMPTS,
-            DEFAULT_RETRY_BACKOFF,
-        )?;
+        let mut store = self.server.open_payment_approval_store(self.profile_name)?;
         store.bind_payment(context, entry, self.now_ms)
     }
 
@@ -1213,8 +1306,8 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         _candidate: &mut Option<PendingApproval>,
     ) -> Result<PendingApproval, ApprovalError> {
         // The store builds a new entry under its lock, or reuses the one its
-        // recovery binding names, so the entry cannot be staged here; the
-        // store records the subject kind on a new entry.
+        // recovery binding names. The entry therefore cannot be staged here, and
+        // the store records the subject kind of a new one.
         self.server.persist_pay_pending_approval_at(
             self.envelope_xdr,
             self.interval.0,
@@ -1224,6 +1317,7 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
             self.queue,
             payment_subject_kind(intent),
             self.now_ms,
+            self.contract,
         )
     }
 }
@@ -1238,77 +1332,21 @@ fn payment_subject_kind(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[mcp_tool_router]
 #[tool_router(router = pay_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Builds a `Payment` transaction envelope and mints a single-use nonce.
+    /// Prepares a payment without signing or submitting it.
     ///
-    /// This is the **simulate step** of the simulate-then-commit pattern for
-    /// a Stellar `Payment` operation.  Supports both native
-    /// XLM and non-native asset payments.
-    ///
-    /// The tool runs SEP-29 `config.memo_required` enforcement against the
-    /// destination account at simulate time — before minting a nonce or
-    /// returning the envelope.  If the destination requires a memo and none
-    /// is provided, the tool returns `validation.memo_required`.
-    ///
-    /// # Simulate vs Soroban preflight
-    ///
-    /// For classic `Payment` operations there is no Soroban preflight.
-    /// "Simulation" here means: build the envelope, verify it parses, fetch
-    /// the source account's current on-chain state (sequence number, native
-    /// balance), and run the SEP-29 check.  No RPC write is performed.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false` — mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false` — does NOT submit a transaction.
-    ///
-    /// # Nonce binding
-    ///
-    /// The nonce is bound to `"stellar_pay_commit"` (the commit tool name),
-    /// the envelope XDR bytes, the expiry, and the chain_id.
+    /// Preparation may settle earlier obligations and may publish an approval
+    /// before it mints the commit nonce. A matching protected id can return the
+    /// status alone. On a retry the stored fee governs the cap, policy and
+    /// balance checks.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The policy engine denies the call.
-    /// - `chain_id` does not match the profile's configured chain.
-    /// - `source` is not a valid G-strkey or `destination` is not a valid G or
-    ///   M strkey.
-    /// - `destination` is a canonical C contract or W muxed contract
-    ///   (`validation.contract_payment_unavailable`, or
-    ///   `validation.contract_payment_memo_unsupported` with a memo).
-    /// - `asset` cannot be parsed.
-    /// - Multiple memo variants are provided simultaneously.
-    /// - The SEP-29 check fails (`validation.memo_required`).
-    /// - The source account cannot be fetched (not found or RPC error).
-    /// - For native XLM payments: the source account's available native balance
-    ///   (`balance - (2 + subentry_count) * base_reserve`) is below
-    ///   `amount + fee` (`ledger.insufficient_balance`).  The check uses the
-    ///   full subentry-aware available balance formula.
-    /// - For non-native asset payments: the source account's XLM available
-    ///   balance is below `fee` (`ledger.insufficient_balance` with
-    ///   `asset = "XLM"`), OR the source account has no trustline for the
-    ///   asset (`ledger.trustline_missing`), OR the trustline balance is below
-    ///   `amount` (`ledger.insufficient_balance` with `asset = <code>`).
-    /// - `NonceMint::mint` fails (keyring unavailable, TTL out of range, etc.).
-    ///
-    /// # Examples
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "source": "GABC...SRC",
-    ///   "destination": "GDEF...DST",
-    ///   "amount": "10 XLM",
-    ///   "asset": "native"
-    /// }
-    /// ```
+    /// JSON-RPC errors for malformed arguments. Tool errors for admission,
+    /// policy, account reads, spendability, a missing memo that the recipient
+    /// requires (`validation.memo_required`) and nonce failures.
     #[mcp_tool_item(
         name = "stellar_pay",
         destructive_hint = false,
@@ -1318,22 +1356,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_pay",
-        description = "Build a Payment transaction envelope and mint a single-use nonce \
-                       (simulate step). Supports native XLM and non-native assets. \
-                       The destination is a G or M address; an M address keeps its mux ID \
-                       and ledger reads use its G base account. \
-                       A canonical C contract or W muxed contract destination refuses with \
-                       validation.contract_payment_unavailable, or \
-                       validation.contract_payment_memo_unsupported with any memo, before any \
-                       request; on mainnet the commit's admission refusals come first. \
-                       Runs SEP-29 memo-required enforcement at simulate time on the primary RPC \
-                       for a G destination; an M destination skips it. \
-                       Returns {envelope_xdr, nonce, expires_at_unix_ms, simulation}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       Pass all three to stellar_pay_commit to sign and submit. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a payment of XLM or an issued asset. Nothing is signed or sent. The \
+            recipient's account must exist; for a new one use stellar_create_account. Commit with \
+            stellar_pay_commit and the same payment fields, but without fee. A recipient that \
+            demands a memo refuses without one: ask the owner for it. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_pay(
@@ -1343,56 +1372,281 @@ impl WalletServer {
         self.stellar_pay_impl(args, None).await
     }
 
-    /// Prepares through the ordinary payment gates, composing the verified
-    /// proposal route's outer rule before exposing consent or a nonce.
-    pub(crate) async fn stellar_pay_impl(
+    pub(super) fn payment_admission(
         &self,
-        args: StellarPayArgs,
+        consumer: stellar_agent_network::checked::CheckedConsumer,
+    ) -> Result<Option<crate::server::ClassicWriteGuard<'_>>, CallToolResult> {
+        if !self.protected() {
+            return Ok(None);
+        }
+        let guard = self.write_admission(consumer)?;
+        self.verify_protected_freshness(&guard)?;
+        Ok(Some(guard))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the handler supplies parsed terms and its policy arguments"
+    )]
+    pub(super) async fn prepare_payment(
+        &self,
+        preparation: &PayPreparation<'_, ToolError>,
+        client: &stellar_agent_network::StellarRpcClient,
+        deadline: tokio::time::Instant,
+        chain: &str,
+        business_id: Option<&BusinessId>,
+        fee: Option<&str>,
+        toolset: Option<ToolsetPreparationContext>,
+        facts: impl FnOnce(u32) -> serde_json::Value,
+    ) -> Result<
+        (
+            super::business_entry::PreparedEnvelope,
+            DispatchOutcome,
+            PaymentSimulation,
+        ),
+        ToolError,
+    > {
+        use stellar_agent_network::{
+            checked::CheckedConsumer,
+            operation_entry::canonical_max_time_s,
+            policy_state::{OperationKind, OperationTool},
+        };
+        let (consumer, tool, commit, storage, kind, memo) = match &preparation.operation {
+            Operation::Pay(pay) => (
+                CheckedConsumer::McpPay,
+                "stellar_pay",
+                COMMIT_TOOL,
+                OperationTool::StellarPay,
+                OperationKind::Pay,
+                pay.memo,
+            ),
+            Operation::Trustline(..) => (
+                CheckedConsumer::McpTrustline,
+                "stellar_trustline",
+                "stellar_trustline_commit",
+                OperationTool::StellarTrustline,
+                OperationKind::Trustline,
+                &Memo::None,
+            ),
+            Operation::Claim(..) => (
+                CheckedConsumer::McpClaim,
+                "stellar_claim",
+                "stellar_claim_commit",
+                OperationTool::StellarClaim,
+                OperationKind::Claim,
+                &Memo::None,
+            ),
+            Operation::Create(..) => (
+                CheckedConsumer::McpCreateAccount,
+                "stellar_create_account",
+                "stellar_create_account_commit",
+                OperationTool::StellarCreateAccount,
+                OperationKind::CreateAccount,
+                &Memo::None,
+            ),
+        };
+        let contract = match &preparation.operation {
+            Operation::Pay(pay) => self.payment_context(pay.destination, pay.asset),
+            _ => None,
+        };
+        let mut floor_tools = vec![tool, commit];
+        if toolset.is_some() {
+            floor_tools.push("stellar_toolset_invoke");
+        }
+        let lines = preparation.operation.trustline_assets();
+        let mut cross_check = None;
+        let result = preparation
+            .prepare(
+                client,
+                deadline,
+                &crate::sequence_floor::hook(&self.sequence_floor),
+                self.signed_classic_fee_cap(),
+                business_id,
+                ("fee", fee),
+                |id, choice, facts| {
+                    let operation = self
+                        .canonical_prepare_entry(
+                            id,
+                            consumer,
+                            preparation.source,
+                            choice,
+                            memo,
+                            facts,
+                        )
+                        .map_err(ToolError::Business)?;
+                    let stored = operation.stored_envelope().map(str::to_owned);
+                    Ok((operation, stored))
+                },
+                self.classic_floor_source_requesting(client, preparation.source, &lines, &floor_tools),
+                async |fee, views| {
+                    let mut facts = facts(fee);
+                    facts["chain_id"] = json!(chain);
+                    facts["source"] = json!(preparation.source);
+                    self.dispatch_gate_with_views(
+                        tool,
+                        &facts,
+                        chain,
+                        Some(views.source),
+                        views.destination,
+                    )
+                    .await
+                },
+                async |outcome, xdr, views, operation, binding| {
+                    let (mut outcome, decoded) = self
+                        .paired_commit_outcome(
+                            outcome,
+                            xdr,
+                            contract.as_ref(),
+                            commit,
+                            chain,
+                            Some(views.source),
+                            views.destination,
+                        )
+                        .await?;
+                    if let Some(context) = toolset {
+                        let authoritative = decoded.map_err(|error| {
+                            ToolError::Business(super::common::business_error_result(
+                                "simulation.divergence",
+                                error.to_string(),
+                            ))
+                        })?;
+                        outcome = self
+                            .toolset_governing_outcome(
+                                outcome,
+                                context.outer,
+                                &context.toolset,
+                                &context.action,
+                                &authoritative,
+                                chain,
+                                Some(views.source),
+                                views.destination,
+                            )
+                            .await?;
+                    }
+                    let mut shorten = None;
+                    if let Some(operation) = operation {
+                        let payload = match binding {
+                            Binding::Intent(payload) => payload,
+                            Binding::Claim(inputs, fee) => {
+                                if !operation.is_canonical_candidate() {
+                                    return Ok((outcome, None));
+                                }
+                                // The witness compares today's sequence, even when
+                                // the answer returns a retained envelope.
+                                let fresh;
+                                let candidate = if operation.stored_envelope().is_some() {
+                                    fresh = preparation.assemble(
+                                        inputs.source.sequence,
+                                        fee,
+                                        None,
+                                        None,
+                                    )?;
+                                    &fresh
+                                } else {
+                                    xdr
+                                };
+                                let checked = self
+                                    .classic_witness(
+                                        stellar_agent_core::cross_check::CrossCheckValue::Unvalued,
+                                        *inputs,
+                                        candidate,
+                                        tool,
+                                    )
+                                    .await
+                                    .map_err(|e| super::common::wallet_error_result(&e))?;
+                                use stellar_agent_network::checked::canonical::witnessed_claim_payload;
+                                let payload = witnessed_claim_payload(checked.witness())
+                                    .map_err(|e| ledger_err_result(&e))?;
+                                cross_check = Some(checked);
+                                payload
+                            }
+                        };
+                        self.stage_canonical(Some(operation), payload, &outcome)
+                            .map_err(ToolError::Business)?;
+                        if kind == OperationKind::Pay && operation.stored_envelope().is_none() {
+                            let (_, end) = outcome.captured_interval()?;
+                            let now = stellar_agent_network::clock::now_ms()
+                                .map_err(|e| ToolError::Business(ledger_err_result(&e)))?;
+                            let cap = canonical_max_time_s(now, end);
+                            let presented = super::common::presented_classic_deadline(xdr)
+                                .map_err(ToolError::Business)?;
+                            shorten = (presented > cap).then_some(cap);
+                        }
+                    }
+                    Ok((outcome, shorten))
+                },
+                |operation, xdr| {
+                    let prepared = self
+                        .prepared_envelope(
+                            operation.as_ref(),
+                            storage,
+                            kind,
+                            xdr,
+                        )
+                        .map_err(ToolError::Business)?;
+                    let stored = prepared.stored.then(|| prepared.xdr.clone());
+                    Ok((prepared, stored))
+                },
+            )
+            .await?;
+        if let Some(checked) = cross_check
+            && let Some(handle) = &result.0.handle
+        {
+            let policy = self.current_protected_policy().ok_or_else(|| {
+                ledger_err_result(&stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::error::ApprovalFailure::PresencePolicyUnavailable,
+                ))
+            })?;
+            stellar_agent_network::operation_entry::require_retained_witnessed_claim(
+                handle,
+                self.security_profile(),
+                policy,
+                checked.witness(),
+            )
+            .map_err(|e| ledger_err_result(&e))?;
+        }
+        Ok(result)
+    }
+
+    /// Prepares a payment through the ordinary gates. A toolset context adds its
+    /// outer rule before any approval or nonce is published.
+    pub(super) async fn stellar_pay_impl(
+        &self,
+        mut args: StellarPayArgs,
         toolset: Option<ToolsetPreparationContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        stellar_agent_stablecoin::pins::expand_pinned_code(&mut args.asset, self.context.chain_id);
         if let Some(result) = self.write_entry_refusal("stellar_pay", None) {
             return Ok(result);
         }
-        // Starting at entry bounds the primary identity check, the readiness
-        // check and the reads before the send by one pre-send budget; the
-        // profile's submit timeout bounds only the send and the confirmation
-        // poll.
         let pay_deadline = stellar_agent_network::operational::readiness_deadline();
-        // ── Parse asset and amount ────────────────────────────────────────────
+        if let Err(result) =
+            self.payment_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
+        {
+            return Ok(result);
+        }
         let (asset, payment_amount) = parse_asset_and_amount(
             &args.asset,
             args.amount.clone(),
             args.amount_in_stroops.clone(),
         )?;
 
-        // ── Dispatch gate ─────────────────────────────────────────────────────
-        let mut args_value = json!({
-            "chain_id": &args.chain_id,
-            "source": &args.source,
-            "destination": &args.destination,
-            "amount": &args.amount,
-            "amount_in_stroops": &args.amount_in_stroops,
-            "amount_stroops": payment_amount.as_stroops().to_string(),
-            "asset": &args.asset,
-        });
-        // ── Validate strkeys: a G source and a G or M destination ────────────
         validate_g_strkey(&args.source, "source")?;
         let memo_argument = args.memo_text.is_some()
             || args.memo_id.is_some()
             || args.memo_hash_hex.is_some()
             || args.memo_return_hex.is_some();
-        if let Some(refusal) = contract_payment_refusal(
+        if let Err(refusal) = contract_intake(
             self.context.chain_id,
-            &args.destination,
+            None,
+            Some(&args.destination),
             memo_argument,
             None,
-            None,
         ) {
-            return Ok(refusal);
+            return Ok(ledger_err_result(&refusal));
         }
-        let destination = validate_payment_destination(&args.destination, "destination")?;
+        validate_payment_destination(&args.destination, "destination")?;
 
-        // ── Parse memo (mutual exclusivity check) ─────────────────────────────
         let (memo, policy_memo) = match stellar_agent_network::memo::parse_memo_with_fact(
             args.memo_text.as_ref().map(McpMemoTextArgument::as_str),
             args.memo_id,
@@ -1400,447 +1654,68 @@ impl WalletServer {
             args.memo_return_hex.as_deref(),
         ) {
             Ok(parsed) => parsed,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
+            Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
-        policy_memo.insert_policy_fields(&mut args_value);
-        let memo_present = !matches!(memo, Memo::None);
-
-        // ── Fetch source account state ────────────────────────────────────────
-        // For non-native payments, also fetch the source trustline in the SAME
-        // batched getLedgerEntries call (one RPC round-trip for account + trustline).
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
         };
 
-        // Establish which network the endpoint serves before the first read
-        // on this client. The values read here feed the envelope the commit
-        // signs and the policy gate, so an endpoint serving another network
-        // answers none of them.
+        // An endpoint serving another network must answer no read, because the
+        // reads feed the policy gate and the envelope the commit signs.
         if let Err(e) = self.probe_write_endpoint(&client, pay_deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
+            return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
-        // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay.
+        // Checked after the argument and endpoint refusals, so they keep their codes.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
             Err(result) => return Ok(result),
         };
 
-        // A retained operation answers here with its stored state, once
-        // the endpoint is known to serve the profile's network and before
-        // any account read.
-        let mut operation = match business_id
-            .clone()
-            .filter(|_| self.context.chain_id.is_mainnet())
-        {
-            Some(id) => {
-                let fee_choice =
-                    stellar_agent_network::parse_classic_fee_choice(args.classic_base.as_deref())
-                        .map_err(|err| {
-                        rmcp::ErrorData::invalid_params(
-                            format!("invalid fee: {}", err.code()),
-                            None,
-                        )
-                    })?;
-                // Both payment routes retain the same authenticated lasting intent.
-                match self.canonical_prepare_entry(
-                    id,
-                    stellar_agent_network::mainnet::MainnetConsumer::McpPay,
-                    &args.source,
-                    fee_choice,
-                    &memo,
-                    stellar_agent_network::operation_entry::IdentityFacts::Intent(
-                        stellar_agent_core::approval::IntentPayload::Pay {
-                            destination: args.destination.clone(),
-                            asset: stellar_agent_network::operation_entry::intent_asset(&asset),
-                            amount_stroops: payment_amount.as_stroops(),
-                        },
-                    ),
-                ) {
-                    Ok(operation) => Some(operation),
-                    Err(result) => return Ok(result),
-                }
-            }
-            None => None,
-        };
-
-        // The endpoint must be healthy and current before the first account
-        // read: the account state read below comes through the same client
-        // after this check and under its deadline, so the sequence the
-        // envelope is built against is at least as fresh as the ledger the
-        // check observed.
-        let operational = match stellar_agent_network::operational::operational_check(
-            &client,
-            pay_deadline,
-        )
-        .await
-        {
-            Ok(report) => report,
-            Err(e) => return Ok(crate::tools::common::endpoint_refusal_result(&e)),
-        };
-
-        let trustline_request: Vec<Asset> = if matches!(asset, Asset::Native) {
-            Vec::new()
-        } else {
-            vec![asset.clone()]
-        };
-
-        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
-            &self.sequence_floor,
-            &client,
-            &args.source,
-            &trustline_request,
-            pay_deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
-        };
-
-        // ── Dispatch gate (with policy views) ─────────────────────────────────
-        // Policy uses the source AccountView unless a matched floor supplies
-        // another observed source read with retained reservations. The
-        // destination's on-chain `home_domain` feeds `home_domain_resolved`. A
-        // not-yet-created destination has no home_domain, so `identity_view`
-        // is `None`. Any other read error refuses with its own code before the
-        // gate, so no nonce, approval, hold, or send exists. A retained record
-        // that the mainnet lookup above settled stays settled. An M
-        // destination reads its G base account.
-        let dest_view = match fetch_account(&client, destination.base_account(), &[]).await {
-            Ok(view) => Some(view),
-            Err(stellar_agent_core::WalletError::Network(
-                stellar_agent_core::error::NetworkError::AccountNotFound { .. },
-            )) => None,
-            Err(err) => return Ok(ledger_err_result(&err)),
-        };
-        let fee_selection = match self
-            .resolve_classic_policy_fee(&client, args.classic_base.as_deref())
-            .await
-        {
-            Ok(selection) => selection,
-            Err(error) => return error.into_result(),
-        };
-        let fee_per_op_stroops = fee_selection.per_op_stroops;
-        let total_fee_stroops =
-            total_classic_fee_stroops(fee_per_op_stroops, CLASSIC_SINGLE_OPERATION_COUNT)?;
-        args_value["total_fee_stroops"] = json!(total_fee_stroops);
-        let mut floor_tools = vec!["stellar_pay", "stellar_pay_commit"];
-        if toolset.is_some() {
-            floor_tools.push("stellar_toolset_invoke");
-        }
-        let floor = match self
-            .classic_floor_source(&client, &args.source, &floor_tools)
-            .await
-        {
-            Ok(floor) => floor,
-            Err(error) => return error.into_result(),
-        };
-        let source_adapter = crate::policy_adapter::AccountViewAdapter::new(&account_view);
-        let source_view = FloorSource::view_or(floor.as_ref(), &source_adapter);
-        let dest_adapter = dest_view
-            .as_ref()
-            .map(crate::policy_adapter::AccountViewAdapter::new);
-        let dispatch_outcome = match self
-            .dispatch_gate_with_views(
-                "stellar_pay",
-                &args_value,
-                &args.chain_id,
-                Some(source_view),
-                dest_adapter
-                    .as_ref()
-                    .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView),
-            )
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => return e.into_result(),
-        };
-
-        let source_sequence = account_view.sequence_number;
-        let native_balance_stroops = account_view
-            .balances
-            .first()
-            .filter(|b| b.asset.asset_type == stellar_agent_network::AssetType::Native)
-            .map(|b| b.balance_stroops())
-            .transpose()
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("balance_parse_error: {e}"), None)
-            })?
-            .unwrap_or(0_i64);
-
-        let amount_stroops_i64 = payment_amount.as_stroops();
-
-        let fee_stroops = i64::from(total_fee_stroops);
-
-        // ── Unified native/non-native pre-flight ─────────────────────────────
-        //
-        // Native path: available = balance - source_reserves; required = amount + fee.
-        // Non-native path: check XLM fee affordability first, then trustline
-        // existence + trustline balance ≥ amount.  Both paths use the full
-        // subentry-aware available balance formula.
-        if matches!(asset, Asset::Native) {
-            // Native XLM payment: full subentry-aware balance check.
-            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-            // saturating_sub: under-reserved accounts yield available = 0, which
-            // fails the available < required check as InsufficientBalance, not
-            // internal_error.
-            let available = native_balance_stroops.saturating_sub(source_reserves);
-            let required = amount_stroops_i64.checked_add(fee_stroops).ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: amount + fee overflow i64", None)
-            })?;
-            if available < required {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: available.to_string(),
-                        need: required.to_string(),
-                    },
-                )));
-            }
-        } else {
-            // Non-native payment.
-            //
-            // Step 1: check XLM fee affordability.  Fees are always paid in XLM
-            // regardless of the payment asset; if the source cannot afford the fee
-            // the transaction will fail on-chain anyway — surface early as XLM error.
-            let source_reserves = account_view.reserves_stroops(BASE_RESERVE_STROOPS);
-            // saturating_sub: under-reserved accounts yield available_native = 0,
-            // which correctly surfaces as InsufficientBalance (XLM fee).
-            let available_native = native_balance_stroops.saturating_sub(source_reserves);
-            if available_native < fee_stroops {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: available_native.to_string(),
-                        need: fee_stroops.to_string(),
-                    },
-                )));
-            }
-
-            // Step 2: trustline existence + balance check.
-            // `account_view.balances[1..]` contains exactly 0 or 1 trustline
-            // entry because we requested exactly 1 asset in `trustline_request`.
-            // 0 entries means the account has no trustline for this asset.
-            let asset_code = match &asset {
-                Asset::Credit { code, .. } => code.clone(),
-                // Asset::Native is handled in the outer if-branch above. Kept
-                // explicit (instead of folding into the wildcard) so adding a
-                // future wildcard arm cannot silently re-introduce a
-                // mis-classification of Native as a non-native asset.
-                Asset::Native => unreachable!("native handled in if-branch above"),
-                // Non-exhaustive: future Asset variants (e.g. LP shares) must not
-                // silently surface as XLM; warn and surface as "unknown" so the
-                // trustline and balance checks use a visibly wrong code rather than
-                // masking the gap.
-                other => {
-                    tracing::warn!(asset = ?other, "unsupported asset variant in pre-flight; surfacing as `unknown`");
-                    "unknown".to_owned()
-                }
-            };
-
-            if account_view.balances.len() < 2 {
-                // No trustline for this asset.
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::TrustlineMissing {
-                        asset: asset_code,
-                        account: args.source.clone(),
-                    },
-                )));
-            }
-
-            // Trustline is present; check balance.
-            let trustline_balance_stroops =
-                account_view.balances[1].balance_stroops().map_err(|e| {
-                    rmcp::ErrorData::internal_error(format!("balance_parse_error: {e}"), None)
-                })?;
-
-            if trustline_balance_stroops < amount_stroops_i64 {
-                return Ok(ledger_err_result(&stellar_agent_core::WalletError::Ledger(
-                    stellar_agent_core::LedgerError::InsufficientBalance {
-                        asset: asset_code,
-                        have: trustline_balance_stroops.to_string(),
-                        need: amount_stroops_i64.to_string(),
-                    },
-                )));
-            }
-        }
-
-        // Preparation applies the primary memo gate before building the envelope.
-        if let Err(err) = check_memo_required(&client, &args.destination, memo_present).await {
-            let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-            let json = envelope
-                .to_json_pretty()
-                .unwrap_or_else(|_| String::from("{}"));
-            let mut result = CallToolResult::success(vec![Content::text(json)]);
-            result.is_error = Some(true);
-            return Ok(result);
-        }
-
-        // ── Build unsigned envelope ───────────────────────────────────────────
-        // Pass `source_sequence` (the current on-chain value) directly.
-        // `stellar_baselib::TransactionBuilder::build` calls
-        // `Account::increment_sequence_number` internally.
-        // An explicit +1 here would produce CURRENT+2 → TxBadSeq.
-        // `amount_stroops_i64` is captured earlier in the pre-flight block.
-        let preparation = PayPreparation {
-            server: self,
-            args: &args,
-            sequence: source_sequence,
-            fee: fee_per_op_stroops,
-            amount: payment_amount,
-            asset: &asset,
-            memo: &memo,
-        };
-        let build = |deadline| preparation.assemble(None, deadline);
-        let stored_envelope = operation
-            .as_ref()
-            .and_then(crate::tools::business_entry::ClassicOperation::stored_envelope)
-            .map(str::to_owned);
-        let built = stored_envelope.is_none();
-        let envelope_xdr = match preparation.assemble(stored_envelope.as_deref(), None) {
-            Ok(envelope_xdr) => envelope_xdr,
-            Err(error) => return error.into_result(),
-        };
-
-        // The governing decision of this preparation and its commit is the
-        // one the record keeps, so it is evaluated before the record opens.
-        let dispatch_outcome = match self
-            .paired_commit_outcome(
-                dispatch_outcome,
-                &envelope_xdr,
-                "stellar_pay_commit",
-                &args.chain_id,
-                Some(source_view),
-                dest_adapter
-                    .as_ref()
-                    .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView),
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
-        };
-
         let is_toolset = toolset.is_some();
-        let dispatch_outcome = if let Some(context) = toolset {
-            let mut authoritative =
-                match decode_authoritative_args(&envelope_xdr, "stellar_pay_commit") {
-                    Ok(args) => args,
-                    Err(error) => {
-                        return Ok(super::common::business_error_result(
-                            "simulation.divergence",
-                            error.to_string(),
-                        ));
-                    }
-                };
-            authoritative["chain_id"] = args.chain_id.clone().into();
-            // The context is consumed exactly once, after the retained envelope
-            // and routed pair have selected the facts and frame.
-            match self
-                .toolset_governing_outcome(
-                    dispatch_outcome,
-                    context.outer,
-                    &context.toolset,
-                    &context.action,
-                    &authoritative,
-                    &args.chain_id,
-                    Some(source_view),
-                    dest_adapter
-                        .as_ref()
-                        .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView),
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return error.into_result(),
-            }
-        } else {
-            dispatch_outcome
+        let preparation = PayPreparation {
+            profile: self.security_profile(),
+            context: &self.context,
+            source: &args.source,
+            operation: Operation::Pay(Transfer {
+                destination: &args.destination,
+                amount: payment_amount,
+                asset: &asset,
+                memo: &memo,
+                policy: self.verified_policy.as_deref(),
+            }),
         };
-        if let Err(result) = self.stage_canonical(
-            operation.as_mut(),
-            stellar_agent_core::approval::IntentPayload::Pay {
-                destination: args.destination.clone(),
-                asset: stellar_agent_network::operation_entry::intent_asset(&asset),
-                amount_stroops: payment_amount.as_stroops(),
-            },
-            &dispatch_outcome,
-        ) {
-            return Ok(result);
-        }
-        // A canonical record stores the envelope its commit would build: its
-        // deadline lies strictly before this decision's end, the earliest end
-        // of the authority a commit resolves that is known here, as the
-        // resolver requires. Only the deadline changes, which no decision
-        // reads.
-        let envelope_xdr = match (built, operation.as_ref()) {
-            (true, Some(operation)) if operation.stages_canonical() => {
-                let (_, end) = match dispatch_outcome.captured_interval() {
-                    Ok(interval) => interval,
-                    Err(error) => return error.into_result(),
-                };
-                // An unreadable clock is the business refusal
-                // `wallet.clock_error`; nothing is stored yet.
-                let now_ms = match stellar_agent_network::clock::now_ms() {
-                    Ok(now_ms) => now_ms,
-                    Err(error) => return Ok(ledger_err_result(&error)),
-                };
-                let cap = stellar_agent_network::operation_entry::canonical_max_time_s(now_ms, end);
-                match crate::tools::common::presented_classic_deadline(&envelope_xdr) {
-                    Ok(max_time) if max_time <= cap => envelope_xdr,
-                    Ok(_) => match build(Some(cap)) {
-                        Ok(envelope_xdr) => envelope_xdr,
-                        Err(error) => return error.into_result(),
-                    },
-                    Err(result) => return Ok(result),
-                }
-            }
-            _ => envelope_xdr,
-        };
-
-        let prepared = match self.prepared_envelope(
-            operation.as_ref(),
-            stellar_agent_network::policy_state::OperationTool::StellarPay,
-            stellar_agent_network::policy_state::OperationKind::Pay,
-            envelope_xdr,
-        ) {
-            Ok(prepared) => prepared,
-            Err(result) => return Ok(result),
+        let result = self
+            .prepare_payment(
+                &preparation,
+                &client,
+                pay_deadline,
+                &args.chain_id,
+                business_id.as_ref(),
+                args.classic_base.as_deref(),
+                toolset,
+                |fee| {
+                    let mut facts = payment_facts(
+                        payment_amount.as_stroops(),
+                        &args.asset,
+                        &args.destination,
+                        &policy_memo,
+                        fee,
+                    );
+                    facts["amount"] = json!(args.amount);
+                    facts["amount_in_stroops"] = json!(args.amount_in_stroops);
+                    facts
+                },
+            )
+            .await;
+        let (prepared, dispatch_outcome, simulation) = match result {
+            Ok(result) => result,
+            Err(error) => return error.into_result(),
         };
         let envelope_xdr = prepared.xdr;
-        let (source_sequence, fee_per_op_stroops, total_fee_stroops) = prepared.stored.map_or(
-            (source_sequence, fee_per_op_stroops, total_fee_stroops),
-            |facts| {
-                (
-                    facts.source_sequence,
-                    facts.fee_per_op_stroops,
-                    facts.total_fee_stroops,
-                )
-            },
-        );
-
-        // ── Build asset wire representation ───────────────────────────────────
+        let contract = simulation.sac_payment.as_ref();
         let asset_json = match &asset {
             Asset::Native => json!({ "type": "native" }),
             Asset::Credit { code, issuer } => json!({
@@ -1848,10 +1723,6 @@ impl WalletServer {
                 "code": code,
                 "issuer": issuer,
             }),
-            // Non-exhaustive forward-compat wildcard.  If a new Asset variant
-            // (e.g. Asset::LiquidityPool) is added in a stellar-baselib upgrade
-            // without a matching arm here, this log line fires as a visibility
-            // signal for the operator.
             _ => {
                 tracing::warn!(
                     asset_type = ?asset,
@@ -1861,10 +1732,15 @@ impl WalletServer {
             }
         };
 
-        // ── Build memo wire representation ────────────────────────────────────
         let memo_json = memo_json(&memo);
 
-        // ── Persist pending approval if policy requires it ────────────────────
+        // Read before the approval is stored, so a clock failure stores none.
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
+        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
+
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let (created_at_ms, expires_at_ms) = match dispatch_outcome.captured_interval() {
@@ -1890,49 +1766,42 @@ impl WalletServer {
                         profile_name: &profile_name,
                         request: &approval.request,
                         queue,
+                        contract: contract.map(|prepared| prepared.payment.context()),
                     },
                 ) {
-                    Ok(entry) => entry,
-                    Err(error) => return Ok(super::common::ledger_err_result(&error)),
+                    Ok(Ok(entry)) => entry,
+                    Ok(Err(error)) => return payment_store_refusal(&error, &profile_name),
+                    Err(error) => return Ok(ledger_err_result(&error)),
                 };
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => return payment_store_refusal(&error, &profile_name),
-                };
-                Some(json!({
-                    "approval_nonce": entry.approval_nonce,
-                    "profile": &profile_name,
-                    "chain_id": self.context.chain_id.caip2_str(),
-                    "expires_at_unix_ms": entry.expires_at_unix_ms,
-                    "reason": entry.reason,
-                    "summary": payment_approval_summary(&envelope_xdr)?,
-                }))
+                Some(self.payment_approval_block(
+                    &entry,
+                    &envelope_xdr,
+                    contract.map(|prepared| &prepared.payment),
+                    contract,
+                )?)
             } else {
                 None
             };
 
-        // ── Mint nonce ────────────────────────────────────────────────────────
-        let now_ms = match now_unix_ms() {
-            Ok(now_ms) => now_ms,
-            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        let subject = match self
+            .payment_nonce_subject(&envelope_xdr, contract.map(|prepared| &prepared.payment))
+        {
+            Ok(subject) => subject,
+            Err(error) => return Ok(ledger_err_result(&error)),
         };
-        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
-
-        let nonce = match self.nonce_mint.mint(
-            self.tool_catalogue.as_ref(),
-            envelope_xdr.as_bytes(),
+        let nonce = match mint_nonce(
+            &self.nonce_mint,
+            &self.tool_catalogue,
+            &subject,
             now_ms,
             expiry_unix_ms,
             "stellar_pay_commit",
             &args.chain_id,
-        ) {
+        )
+        .await?
+        {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         let nonce_b64 = nonce.to_base64();
@@ -1960,30 +1829,28 @@ impl WalletServer {
             "Payment simulation complete; nonce minted"
         );
 
-        // ── Build response ────────────────────────────────────────────────────
-        let simulation = json!({
-            "source_account_id": &args.source,
-            "source_sequence": source_sequence.to_string(),
-            "source_native_balance_stroops": native_balance_stroops.to_string(),
-            "fee_stroops": total_fee_stroops.to_string(),
-            "selected_fee_per_op_stroops": fee_per_op_stroops.to_string(),
-            "selected_fee_percentile": &fee_selection.selected_fee_percentile,
-            "operation": {
-                "type": "payment",
-                "destination": &args.destination,
-                "amount_stroops": amount_stroops_i64.to_string(),
-                "asset": asset_json,
-            },
-            "memo": memo_json,
-        });
+        let facts = simulation.facts;
         let mut view = json!({
             "envelope_xdr": &envelope_xdr,
             "nonce": &nonce_b64,
             "expires_at_unix_ms": expiry_unix_ms,
-            "simulation": simulation,
-            "operational": operational,
+            "simulation": {
+                "source_account_id": &args.source,
+                "source_sequence": facts.source_sequence.to_string(),
+                "source_native_balance_stroops": simulation.native_balance.to_string(),
+                "fee_stroops": facts.total_fee_stroops.to_string(),
+                "selected_fee_per_op_stroops": facts.fee_per_op_stroops.to_string(),
+                "selected_fee_percentile": simulation.fee_label,
+                "operation": {
+                    "type": "payment",
+                    "destination": &args.destination,
+                    "amount_stroops": payment_amount.as_stroops().to_string(),
+                    "asset": asset_json,
+                },
+                "memo": memo_json,
+            },
+            "operational": simulation.operational,
         });
-        // Inject approval block only for RequireApproval paths; omitted on Allow.
         if let Some(approval) = approval_block {
             view["approval"] = approval;
         }
@@ -1992,104 +1859,36 @@ impl WalletServer {
         let json_out = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json_out)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
-    /// Signs and submits a `Payment` transaction (commit step).
+    /// Signs and submits a payment.
     ///
-    /// This is the **commit step** of the simulate-then-commit pattern for a
-    /// Stellar `Payment` operation.  The agent supplies the
-    /// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
-    /// `stellar_pay`, plus the original call arguments.
+    /// A direct protected commit whose record holds a stored intent rebuilds the
+    /// envelope from that intent with a fresh sequence and deadline, and
+    /// verifies no nonce. A canonical toolset commit rebuilds too, but keeps its
+    /// original nonce and grant lease. Any other commit presents the prepared
+    /// envelope. `commit_payment` explains the checks and their order.
     ///
-    /// A direct mainnet commit under a `business_id` whose record holds a stored
-    /// intent takes none of the three: the arguments must name that intent,
-    /// and after the destination, memo-requirement and trustline reads it
-    /// rebuilds the envelope from that intent with a fresh sequence and
-    /// deadline at the fee per operation of the prepared envelope, takes its
-    /// authority from the stored record, and verifies no nonce. A canonical
-    /// toolset commit also rebuilds, retaining the original invocation proof
-    /// and grant lease. Invariants 1 and 3 below describe envelope-only commits;
-    /// invariants 2 and 4 also hold for canonical toolset commits.
-    ///
-    /// # Security invariants (same as `stellar_create_account_commit`)
-    ///
-    /// 1. **Policy re-evaluation on authoritative args:** before calling
-    ///    `dispatch_gate`, the commit handler decodes the HMAC-bound
-    ///    `envelope_xdr` back to operation fields and presents those
-    ///    authoritative values to the policy engine instead of the
-    ///    caller-supplied args.  Mismatch between decoded args and XDR produces
-    ///    `simulation.divergence`.
-    /// 2. **Nonce verification:** HMAC-verified against the presented
-    ///    `envelope_xdr` before any signing.
-    /// 3. **Envelope divergence check:** the envelope is re-built from the
-    ///    presented args + current source account state.  Divergence returns
-    ///    `simulation.divergence`.
-    /// 4. **Replay prevention:** the full 48-byte nonce (salt and tag) is
-    ///    recorded in the in-memory `ReplayWindow` after verification.
-    /// 5. **Mainnet admission:** a mainnet commit needs the V1 engine, a
-    ///    verified mainnet policy, and verified enablement. A missing
-    ///    requirement refuses with `network.mainnet_write_forbidden`.
-    ///
-    /// # Policy-evaluation order
-    ///
-    /// The envelope route presents arguments decoded from the nonce-bound
-    /// envelope to the policy engine. The canonical route presents arguments
-    /// decoded from the candidate rebuilt from stored intent. Both use
-    /// [`decode_authoritative_args`] before the policy gate.
-    ///
-    /// # SEP-29 at commit time
-    ///
-    /// A memo-less commit applies the primary memo gate and compares its observation
-    /// through the oracle witness before signing.
-    ///
-    /// # Error code mapping (same as `stellar_create_account_commit`)
-    ///
-    /// | `NonceError` variant | MCP wire code |
-    /// |---|---|
-    /// | `Replayed` | `nonce.replayed` |
-    /// | `Expired` | `nonce.expired` |
-    /// | `HmacMismatch` | `nonce.expired` (indistinguishability) |
-    /// | `InvalidTool` | `tool.unknown` |
-    /// | `InvalidEnvelope` | `nonce.invalid_envelope` |
-    /// | `ChainMismatch` | `nonce.chain_mismatch` |
-    /// | `TtlExceeded` | `nonce.ttl_exceeded` |
-    /// | `TtlTooShort` | `nonce.ttl_too_short` |
-    /// | `KeyringError` | `keyring.error` |
-    /// | `KeyTooShort` | `nonce.key_too_short` |
-    /// | `SerialiseFailed` | `nonce.serialise_failed` |
-    /// | Envelope divergence | `simulation.divergence` |
-    ///
-    /// See [`stellar_agent_nonce::NonceError::wire_code`] for the canonical
-    /// mapping table.
-    ///
-    /// # Trustline re-fetch
-    ///
-    /// Both commit routes read the source's trustline of the sent asset again,
-    /// on the primary, through `PaymentLedgerFacts::read`, and the oracle
-    /// witness compares that observation. A native payment reads no
-    /// trustline. A failed read refuses with its ledger code.
+    /// Both routes read again what the payment depends on: the source's trustline
+    /// of an issued asset and, without a memo, the memo requirement of a G
+    /// recipient. The cross-check rule decides whether a second endpoint must
+    /// confirm them. A payment to a contract has no memo requirement, and it
+    /// reads no trustline when the source issues the asset. Its witness simulates
+    /// the call.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - `envelope_xdr` XDR decode fails (`simulation.divergence`).
-    /// - The decoded operation kind does not match `Payment` / `PathPayment*`
-    ///   (`simulation.divergence`).
-    /// - The policy engine denies the call (mainnet + destructive).
-    /// - `chain_id` does not match the profile.
-    /// - `source` is not a valid G-strkey or `destination` is not a valid G or
-    ///   M strkey.
-    /// - `envelope_xdr` is a contract transfer or `destination` a
-    ///   canonical C contract or W muxed contract
-    ///   (`validation.contract_payment_unavailable`,
-    ///   `validation.contract_payment_memo_unsupported`, or
-    ///   `validation.contract_payment_invalid`; see `contract_payment_refusal`).
-    /// - The nonce is expired, replayed, or HMAC-mismatched.
-    /// - An envelope-only rebuild differs from `envelope_xdr`, or a canonical
-    ///   candidate differs from stored intent.
-    /// - The signing key does not match the source account.
-    /// - The RPC submission fails.
+    /// JSON-RPC errors for a chain other than the profile's and for malformed
+    /// arguments. Tool errors for a policy or approval refusal, a signer other
+    /// than the source and a failed submission. An envelope that differs from
+    /// the rebuild answers `simulation.divergence`. A contract payment answers
+    /// that code only for a moved source sequence, and
+    /// `validation.contract_payment_invalid` for any other difference. A nonce
+    /// refusal has the code of [`stellar_agent_nonce::NonceError::wire_code`].
+    ///
+    /// `operation.business_id_conflict` can mean that the payment was already
+    /// made. The caller must check its status before it uses a new id.
     #[mcp_tool_item(
         name = "stellar_pay_commit",
         destructive_hint = true,
@@ -2099,26 +1898,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_pay_commit",
-        description = "Sign and submit a Payment transaction (commit step). \
-                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_pay. A direct mainnet commit of an intent stored under \
-                       business_id needs none of the three and rebuilds the envelope from \
-                       that intent at the fee per operation of the prepared envelope; \
-                       toolset commits retain the original triple as invocation proof while \
-                       refreshing canonical intent. Envelope-only commits require byte equality. Also pass \
-                       approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on mainnet. Re-builds \
-                       the envelope, re-checks SEP-29, \
-                       obtains the cross-check witness, signs via keyring, and submits. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the payment that stellar_pay prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_pay_commit(
@@ -2128,647 +1911,643 @@ impl WalletServer {
         self.stellar_pay_commit_impl(args, None).await
     }
 
-    /// Commits a payment with an optional verified toolset invocation.
-    /// The routed and outer policies govern consent and the shortest end.
-    /// Proof verification precedes the lease; the lease precedes nonce use
-    /// and remains held until submission returns.
+    /// Commits a payment, for a verified toolset invocation when `toolset` is
+    /// present.
     ///
-    /// With a context, a required approval without a proof queues on both
-    /// chains before any nonce, hold, or key use. On mainnet it binds the
-    /// operation this process prepared for the nonce; a nonce without that
-    /// entry refuses `nonce.expired` before any queue write. Without a
-    /// context, admission, the routed gate and pair, proof or mainnet
-    /// authority, the nonce, signing, and submission still run; outer
-    /// composition, queueing, and the lease do not.
+    /// A toolset payment meets the routed and the outer policy, and the shorter
+    /// end governs. When they require an approval and the call supplies none,
+    /// it queues one before nonce use, a hold or signing, and the answer names
+    /// it. Its grant lease is taken before nonce use and held until the
+    /// submission returns, so a revoked grant cannot sign.
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn stellar_pay_commit_impl(
+    pub(super) async fn stellar_pay_commit_impl(
         &self,
-        args: StellarPayCommitArgs,
-        mut toolset: Option<ToolsetPaymentContext>,
+        mut args: StellarPayCommitArgs,
+        toolset: Option<ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if let Some(result) = self.write_entry_refusal("stellar_pay_commit", None) {
+        stellar_agent_stablecoin::pins::expand_pinned_code(&mut args.asset, self.context.chain_id);
+        if let Some(result) = self.write_entry_refusal(COMMIT_TOOL, None) {
             return Ok(result);
         }
-        let mainnet = if self.context.chain_id.is_mainnet() {
-            match self
-                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
-            {
-                Ok(guard) => Some(guard),
+        let protected =
+            match self.payment_admission(stellar_agent_network::checked::CheckedConsumer::McpPay) {
+                Ok(guard) => guard,
                 Err(result) => return Ok(result),
-            }
-        } else {
-            None
-        };
-
+            };
         let (asset, payment_amount) = args.parse_asset_and_amount()?;
-
-        if let Some(guard) = &mainnet
-            && let Err(result) = self.verify_mainnet_freshness(guard)
-        {
-            return Ok(result);
-        }
-        if let Some(refusal) = contract_payment_refusal(
+        let pay = match contract_intake(
             self.context.chain_id,
-            &args.destination,
-            args.has_memo(),
-            args.envelope_xdr.as_deref(),
             Some(&asset),
+            Some(&args.destination),
+            args.memo_text.is_some() || args.has_non_text_memo(),
+            args.envelope_xdr.as_deref(),
         ) {
-            return Ok(refusal);
-        }
+            Ok(presented) => {
+                let contract = self.payment_context(&args.destination, &asset);
+                PayCommit {
+                    args: &args,
+                    amount: payment_amount,
+                    presented: presented.filter(|_| contract.is_some()),
+                    contract,
+                    asset,
+                }
+            }
+            Err(refusal) => return Ok(ledger_err_result(&refusal)),
+        };
         use crate::tools::business_entry::{CommitRoute, EnvelopeFields};
         let fields = EnvelopeFields {
             envelope_xdr: args.envelope_xdr.as_deref(),
             nonce: args.nonce.as_deref(),
             expires_at_unix_ms: args.expires_at_unix_ms,
         };
-        let (envelope_xdr, nonce_b64, expires_at_unix_ms) = match self.commit_route(
-            "stellar_pay_commit",
-            mainnet.as_ref(),
+        let entry = match self.commit_route(
+            COMMIT_TOOL,
+            protected.as_ref(),
             &args.chain_id,
             args.business_id.as_deref(),
             fields,
         ) {
-            CommitRoute::Canonical(guard, business_id) => {
-                return self
-                    .pay_canonical(guard, &args, (&asset, payment_amount), business_id, toolset)
-                    .await;
+            CommitRoute::Canonical(guard, id) => {
+                self.stored_payment(guard, &pay, id, toolset.as_ref().map(|_| fields))
+                    .await
             }
-            CommitRoute::Answer(result) => return Ok(result),
+            CommitRoute::Answer(error) => Err(error),
             CommitRoute::Envelope {
                 envelope_xdr,
                 nonce,
                 expires_at_unix_ms,
-            } => (envelope_xdr, nonce, expires_at_unix_ms),
-        };
-        // ── Re-derive authoritative args from HMAC-bound envelope_xdr ────────
-        //
-        // The policy engine MUST evaluate the fields that are actually encoded
-        // in the nonce-bound XDR envelope — not the caller-supplied args.  An
-        // attacker who mutates args between simulate and commit would otherwise
-        // subvert the policy decision even though the HMAC + divergence checks
-        // catch the tampered envelope later.
-        //
-        // Failure modes:
-        // - XDR decode failure → `simulation.divergence` (covers base64 errors,
-        //   malformed XDR, wrong op count, op-kind mismatch).
-        // - Every memo kind keeps its exact signed value in policy facts.
-        //   The envelope rebuild also checks the caller's memo against the XDR.
-        //
-        // The `chain_id` field is not encoded in XDR; it is injected from
-        // `args.chain_id` after the decode.  The CAIP-2 check in dispatch_gate
-        // validates it against the profile.
-        let mut authoritative_args =
-            match decode_authoritative_args(envelope_xdr, "stellar_pay_commit") {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::debug!(
-                        error = %e,
-                        tool = "stellar_pay_commit",
-                        "envelope_xdr re-derivation failed; returning simulation.divergence"
-                    );
-                    return Ok(crate::tools::common::business_error_result(
-                        "simulation.divergence",
-                        format!("envelope_xdr re-derivation failed: {e}"),
-                    ));
-                }
-            };
-        // The gate performs registry lookup, chain validation, and policy evaluation.
-        // The call supplies chain_id because XDR contains no chain identifier.
-        authoritative_args["chain_id"] = serde_json::Value::String(args.chain_id.clone());
-
-        // ── Validate strkeys: a G source and a G or M destination ────────────
-        // Runs BEFORE the account fetch below: `fetch_account` itself parses
-        // `args.source` and the destination base via the same strkey check and
-        // would otherwise surface a malformed value as a redacted RPC-error
-        // business envelope instead of this dedicated `invalid_params` error.
-        validate_g_strkey(&args.source, "source")?;
-        let destination = validate_payment_destination(&args.destination, "destination")?;
-
-        // Policy evaluates the account state that also supplies the rebuild's
-        // sequence number. No nonce consumption, approval write or signing
-        // occurs before the gate.
-        let client = match self.write_primary_client() {
-            Ok(c) => c,
-            Err(err) => return crate::tools::common::rpc_client_failure(&err),
-        };
-
-        // Establish which network the endpoint serves before the first read
-        // on this client, which also sends. The sequence read below feeds the
-        // rebuilt envelope that is signed, and the account views feed the
-        // policy gate. A refusal here consumes no nonce, so the caller can
-        // correct the endpoint and retry with the same approval.
-        let readiness_deadline = stellar_agent_network::operational::readiness_deadline();
-        if let Err(e) = self.probe_write_endpoint(&client, readiness_deadline).await {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
-        }
-
-        // ── Business id ───────────────────────────────────────────────────────
-        // A mainnet call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay. A
-        // retained operation answers here with its stored state, before the
-        // approval verification, the envelope rebuild and the nonce
-        // consumption. A commit retried after a lost reply thus does no new
-        // work.
-        let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
-        {
-            Ok(id) => id,
-            Err(result) => return Ok(result),
-        };
-        let admitted_operation = match self.classic_commit_lookup(
-            mainnet.as_ref().map(|guard| guard.policy),
-            stellar_agent_network::policy_state::OperationKind::Pay,
-            business_id.as_ref(),
-            envelope_xdr,
-        ) {
-            Ok(operation) => operation,
-            Err(result) => return Ok(result),
-        };
-
-        // Enforce primary operational readiness after replay lookup and before
-        // any execution account reads, on both mainnet and standard testnet.
-        if let Err(e) = self
-            .check_write_endpoint_ready(&client, readiness_deadline)
-            .await
-        {
-            return Ok(crate::tools::common::endpoint_refusal_result(&e));
-        }
-
-        let account_view = match crate::sequence_floor::fetch_account_with_sequence_catchup_within(
-            &self.sequence_floor,
-            &client,
-            &args.source,
-            &[],
-            readiness_deadline,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                let envelope = redacted_wallet_error_envelope(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
+            } => {
+                let policy = protected.as_ref().map(|guard| guard.policy);
+                let proof = (envelope_xdr, nonce, expires_at_unix_ms);
+                self.presented_payment(policy, &pay, proof).await
             }
         };
-        let source_sequence = account_view.sequence_number;
-
-        // An absent destination is not an error (matches `stellar_pay`'s
-        // simulate phase): a not-yet-created destination has no
-        // `home_domain`, so `identity_view` is `None`. Any other read error
-        // refuses with its own code, so a transient primary failure is never
-        // taken for absence and compared against the oracle as such. An M
-        // destination reads its G base account. The memo requirement and the
-        // send-asset trustline feed the oracle witness.
-        let facts = match PaymentLedgerFacts::read(
-            &client,
-            &args.source,
-            &destination,
-            &asset,
-            args.has_memo(),
-        )
-        .await
-        {
-            Ok(facts) => facts,
-            Err(result) => return Ok(result),
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return error.into_result(),
         };
-        let mut floor_tools = vec!["stellar_pay_commit"];
-        if self.mainnet_context.is_some() {
-            floor_tools.push("stellar_pay");
+        self.commit_on_chain(protected.as_ref(), CommitAction::Pay(&pay), entry, toolset)
+            .await
+    }
+
+    pub(super) async fn commit_on_chain(
+        &self,
+        protected: Option<&crate::server::ClassicWriteGuard<'_>>,
+        action: CommitAction<'_>,
+        entry: PaymentCommit<'_>,
+        toolset: Option<ToolsetPaymentContext>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        use crate::server::WriteContext;
+        // A guard executes on its own chain. A standard profile has no guard.
+        let testnet = protected.and_then(|guard| {
+            guard.for_chain(|context| match context {
+                WriteContext::Testnet(context) => Some(context),
+                WriteContext::Mainnet(_) => None,
+            })
+        });
+        let mainnet = protected.and_then(|guard| {
+            guard.for_chain(|context| match context {
+                WriteContext::Mainnet(context) => Some(context),
+                WriteContext::Testnet(_) => None,
+            })
+        });
+        // Boxed because the future is too large for a worker thread's stack.
+        let committed = if testnet.is_some() {
+            Box::pin(self.commit_payment(testnet, action, entry, toolset)).await
+        } else {
+            Box::pin(self.commit_payment(mainnet, action, entry, toolset)).await
+        };
+        committed.or_else(ToolError::into_result)
+    }
+
+    /// Runs the commit of every classic tool, on one of two routes.
+    ///
+    /// - A presented envelope meets policy, approval, the rebuild comparison,
+    ///   the witness, the audit check, the nonce, the signature and the
+    ///   submission.
+    /// - A stored intent is first rebuilt with a new sequence. Policy, approval,
+    ///   the final deadline with its witness, the audit check, the signature and
+    ///   the submission follow. Only a claim gets its first rebuild after approval.
+    ///
+    /// A toolset payment also takes its grant lease and spends its original
+    /// nonce, after the audit check on either route.
+    ///
+    /// Policy and approval decide on the terms of an envelope, not on the
+    /// caller's arguments. Otherwise a call could show policy one payment and
+    /// have another one signed. On the stored route that is the rebuilt
+    /// candidate, or for a claim the retained envelope.
+    ///
+    /// A presented envelope needs both the rebuild and the nonce check. The
+    /// rebuild compares it with the arguments and the live sequence, so a stale
+    /// envelope refuses before the signature. The nonce's HMAC proves that this
+    /// wallet prepared exactly these bytes, so nobody can replace them. A stored
+    /// intent takes its authority from the operation record instead.
+    ///
+    /// The nonce is spent late: a refusal of an earlier step leaves it usable
+    /// until it expires. A refusal after it, such as the second enrollment read
+    /// or the protected authorization, leaves it spent.
+    ///
+    /// The full 48-byte nonce, salt and tag, is recorded in this process's
+    /// `ReplayWindow` after verification. A second use answers `nonce.replayed`
+    /// while the nonce is still valid. After a restart an old nonce no longer
+    /// verifies, so the lost record admits no replay.
+    async fn commit_payment<C: CheckedChain>(
+        &self,
+        guard: Option<ProtectedWriteGuard<'_, CheckedWriteContext<C>>>,
+        action: CommitAction<'_>,
+        commit: PaymentCommit<'_>,
+        mut toolset: Option<ToolsetPaymentContext>,
+    ) -> Result<CallToolResult, ToolError>
+    where
+        RecorderSubmitGrant: From<SubmitGrant<C>>,
+    {
+        let profile = self.security_profile();
+        use super::common::GatedApprovalKind;
+        use stellar_agent_network::checked::CheckedConsumer;
+        let (source, chain, nonce, tool, prepare_tool, kind, approval_kind, consumer) = match action
+        {
+            CommitAction::Trustline(args, ..) => (
+                args.from.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_trustline_commit",
+                "stellar_trustline",
+                OperationKind::Trustline,
+                GatedApprovalKind::Trustline,
+                CheckedConsumer::McpTrustline,
+            ),
+            CommitAction::Pay(PayCommit { args, .. }) => (
+                args.source.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                COMMIT_TOOL,
+                "stellar_pay",
+                OperationKind::Pay,
+                GatedApprovalKind::Payment,
+                CheckedConsumer::McpPay,
+            ),
+            CommitAction::Claim(args, source, _) => (
+                source,
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_claim_commit",
+                "stellar_claim",
+                OperationKind::Claim,
+                GatedApprovalKind::Claim,
+                CheckedConsumer::McpClaim,
+            ),
+            CommitAction::Create(args, _) => (
+                args.source.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_create_account_commit",
+                "stellar_create_account",
+                OperationKind::CreateAccount,
+                GatedApprovalKind::Payment,
+                CheckedConsumer::McpCreateAccount,
+            ),
+        };
+        let mut floor_tools = vec![tool];
+        if guard.is_some() {
+            floor_tools.push(prepare_tool);
         }
         if toolset.is_some() {
             floor_tools.push("stellar_toolset_invoke");
         }
-        let floor = match self
-            .classic_floor_source(&client, &args.source, &floor_tools)
-            .await
-        {
-            Ok(floor) => floor,
-            Err(error) => return error.into_result(),
+        // An unreadable memo refuses only after policy and approval, so their
+        // codes come first.
+        let (memo, unreadable) = match commit.memo {
+            Ok(memo) => (memo, None),
+            Err(refusal) => (Memo::Id(0), Some(refusal)),
         };
-        let source_adapter = crate::policy_adapter::AccountViewAdapter::new(&account_view);
-        let source_view = FloorSource::view_or(floor.as_ref(), &source_adapter);
-        let dest_adapter = facts
-            .destination
-            .as_ref()
-            .map(crate::policy_adapter::AccountViewAdapter::new);
-        let identity_view = dest_adapter
-            .as_ref()
-            .map(|a| a as &dyn stellar_agent_core::policy::v1::AccountIdentityView);
-
-        // ── Dispatch gate (uses authoritative args, not caller args) ─────────
-        // destructive_hint = true → engine evaluates per profile.policy.engine;
-        // Noop refuses on mainnet, V1 evaluates typed criteria.
-        //
-        let dispatch_outcome = match self
-            .dispatch_gate_with_views(
-                "stellar_pay_commit",
-                &authoritative_args,
-                &args.chain_id,
-                Some(source_view),
-                identity_view,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
+        let lines = match action {
+            CommitAction::Trustline(_, code, issuer, _) => Asset::trustline_request(code, issuer),
+            _ => Vec::new(),
         };
-        // On mainnet the stricter decision of this commit and its
-        // preparation governs.
-        let dispatch_outcome = match self
-            .commit_governing_outcome(
-                dispatch_outcome,
-                "stellar_pay",
-                &authoritative_args,
-                &args.chain_id,
-                Some(source_view),
-                identity_view,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return error.into_result(),
+        let (contract, presented) = match action {
+            CommitAction::Pay(pay) => (pay.contract.as_ref(), pay.presented.as_ref()),
+            _ => (None, None),
         };
-        let dispatch_outcome = match toolset.as_mut() {
-            Some(context) => match self
-                .toolset_governing_outcome(
-                    dispatch_outcome,
-                    context.outer.take(),
-                    &context.toolset,
-                    &context.action,
-                    &authoritative_args,
-                    &args.chain_id,
-                    Some(source_view),
-                    identity_view,
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return error.into_result(),
-            },
-            None => dispatch_outcome,
-        };
-        // A toolset payment that requires approval and carries no proof
-        // queues the envelope's approval before any nonce, hold, or key use.
-        if toolset.is_some()
-            && !(args.approval_nonce.is_some() && args.approval_attestation.is_some())
-            && let DispatchOutcome::RequireApproval(approval) = &dispatch_outcome
-        {
-            return self
-                .queue_toolset_payment(
-                    (envelope_xdr, nonce_b64, expires_at_unix_ms),
-                    admitted_operation,
-                    &dispatch_outcome,
-                    &approval.request,
-                )
-                .await;
-        }
-
-        // Policy-required consent verifies before nonce HMAC and replay use.
-        // Mainnet Allow obtains policy authority through the same wrapper.
-        let mut witness: Option<stellar_agent_core::approval::witness::ApprovalWitness> = None;
-        let expected = super::common::GatedApprovalKind::Payment.expectation(
-            stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr),
-        );
-        let authority = if mainnet.is_some() {
-            match super::common::mainnet_authority(
-                self,
-                &dispatch_outcome,
-                expected,
-                None,
-                &super::common::SuppliedProof {
-                    nonce: args.approval_nonce.clone(),
-                    attestation: args.approval_attestation.clone(),
-                },
-                admitted_operation,
-                "stellar_pay_commit",
-                &mut witness,
-            )
-            .await
-            {
-                Ok(authority) => Some(authority),
-                Err(refusal) => {
-                    return Ok(super::common::authority_refusal_result(self, refusal));
-                }
-            }
-        } else {
-            match verify_attestation_gate(
-                self,
-                &dispatch_outcome,
-                super::common::GatedApprovalKind::Payment,
-                envelope_xdr,
-                args.approval_nonce.as_deref(),
-                args.approval_attestation.as_deref(),
-                "stellar_pay_commit",
-            )
-            .await
-            {
-                Ok(_) => None,
-                Err(result) => return Ok(result),
-            }
-        };
-        let provenance = dispatch_outcome
-            .mainnet_decision()
-            .map(stellar_agent_core::mainnet::decision::MainnetDecision::provenance);
-
-        // The routed effects feed both payment audit and hold sizing.
-        let gate_value_effects = match &dispatch_outcome {
-            DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
-            DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
-        };
-        #[cfg(any(test, feature = "test-helpers"))]
-        let gate_value_effects = sized_effects_hook::take().or(gate_value_effects);
-        // A payment leg with a destination records the SHA-256 of the
-        // complete destination and its redaction, never the clear text.
-        let audit_legs = gate_value_effects
-            .as_ref()
-            .map_or(&[][..], |effects| effects.legs())
-            .iter()
-            .map(|leg| {
-                if leg.destination.is_some() {
-                    stellar_agent_core::audit_log::ValueLegRecord::from_payment_leg(leg)
-                } else {
-                    Ok(leg.into())
-                }
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let audit_legs = match audit_legs {
-            Ok(legs) => legs,
-            Err(err) => return Ok(crate::tools::common::ledger_err_result(&err)),
-        };
-
-        // Syntax parsing follows the policy gate; it consumes no nonce.
-        let nonce = match stellar_agent_nonce::Nonce::from_base64(nonce_b64) {
-            Ok(n) => n,
-            Err(_) => return Ok(commit_path_error_result("nonce parse failed")),
-        };
-
-        // ── Parse memo ────────────────────────────────────────────────────────
-        let memo = match parse_memo_fields(
-            args.memo_text.as_ref().map(McpMemoTextArgument::as_str),
-            args.memo_id,
-            args.memo_hash_hex.as_deref(),
-            args.memo_return_hex.as_deref(),
-        ) {
-            Ok(m) => m,
-            Err(err) => return Ok(commit_path_error_result(err)),
-        };
-
-        // `account_view`/`source_sequence`/`client` were fetched above (ahead of
-        // the policy gate) and are reused here for the envelope rebuild.
-        // A matched floor has its own observed source read for policy.
-        // Pass `source_sequence` (current on-chain
-        // value) directly: `stellar_baselib::TransactionBuilder::build`
-        // auto-increments via `Account::increment_sequence_number`; an explicit
-        // +1 produces CURRENT+2 → TxBadSeq.
-
-        let total_fee_from_envelope = match authoritative_args
-            .get("total_fee_stroops")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|fee| u32::try_from(fee).ok())
-        {
-            Some(f) => f,
-            None => {
-                return Ok(crate::tools::common::business_error_result(
-                    "simulation.divergence",
-                    "envelope_xdr did not contain a valid fee",
-                ));
-            }
-        };
-        let fee_per_op_stroops = total_fee_from_envelope
-            .checked_div(CLASSIC_SINGLE_OPERATION_COUNT)
-            .ok_or_else(|| {
-                rmcp::ErrorData::internal_error("internal_error: operation count is zero", None)
-            })?;
-        if let Err(err) = self.check_write_fee(
-            fee_per_op_stroops,
-            stellar_agent_core::error::FeeSource::Envelope,
-        ) {
-            return Ok(ledger_err_result(&err));
-        }
-        // Protected rebuilds validate and copy presented bounds; standard rebuilds
-        // remain unbounded. Equality precedes the nonce binding to original bytes.
-        // Canonical commits separately rebuild stored intent with fresh bounds.
-        if let Err(result) = rebuild_commit(
-            crate::tools::common::ClassicCommit {
-                requirements: self.security_profile().protection_requirements(),
-                context: &self.context,
-                source: &args.source,
-                sequence: source_sequence,
-                fee: fee_per_op_stroops,
-            },
-            envelope_xdr,
-            &args.destination,
-            payment_amount,
-            &asset,
-            &memo,
-        ) {
-            return Ok(result);
-        }
-
-        // `Asset::parse` accepted the authoritative asset above under the same
-        // code and issuer rules, so these refusals answer with its code.
-        let unparseable_asset = || {
-            Ok(crate::tools::common::business_error_result(
-                "validation.asset_invalid",
-                "the asset in envelope_xdr could not be parsed as an asset identity",
-            ))
-        };
-        let witness_asset = match asset.to_canonical() {
-            Ok(asset) => asset,
-            Err(_) => return unparseable_asset(),
-        };
-        let source_observation =
-            match stellar_agent_network::cross_check::AccountObservation::from_view(&account_view) {
-                Ok(observation) => observation,
-                Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
+        let consent =
+            |code: &str, issuer: &str, limit: Option<i64>, flags: Option<&AccountFlagsView>| {
+                self.commit_clawback_gate(code, issuer, limit, flags)
             };
-        let witness_inputs = facts.witness_inputs(source_observation, &destination);
-        let cross_check = match self
-            .classic_witness(
-                stellar_agent_core::cross_check::CrossCheckValue::Amount {
-                    asset: &witness_asset,
-                    base_units: i128::from(payment_amount.as_stroops()),
+        let network;
+        let terms = match (&guard, &commit.target) {
+            (Some(guard), Some(target)) => {
+                let (context, policy, handle) = (guard.context(), guard.policy, &target.handle);
+                match action {
+                    CommitAction::Pay(..) | CommitAction::Create(..) => CommitTerms::Stored {
+                        context,
+                        policy,
+                        handle,
+                    },
+                    CommitAction::Trustline(..) => CommitTerms::StoredTrustline {
+                        context,
+                        policy,
+                        handle,
+                        consent: Box::new(consent),
+                    },
+                    CommitAction::Claim(..) => CommitTerms::StoredClaim {
+                        context,
+                        policy,
+                        handle,
+                        preview: super::claim::claim_preview(None),
+                    },
+                }
+            }
+            _ => {
+                network = guard
+                    .as_ref()
+                    .map_or_else(|| self.context.clone(), |g| g.context().network_context());
+                let operation = match action {
+                    CommitAction::Pay(pay) => Operation::Pay(Transfer {
+                        destination: &pay.args.destination,
+                        amount: pay.amount,
+                        asset: &pay.asset,
+                        memo: &memo,
+                        policy: self.verified_policy.as_deref(),
+                    }),
+                    CommitAction::Trustline(_, code, issuer, limit) => {
+                        Operation::Trustline(stellar_agent_network::payment::ChangeTrust {
+                            code: code.to_owned(),
+                            issuer: issuer.to_owned(),
+                            limit,
+                            consent: Box::new(consent),
+                        })
+                    }
+                    CommitAction::Claim(_, _, id) => {
+                        Operation::Claim(id.hash(), super::claim::claim_preview(None))
+                    }
+                    CommitAction::Create(args, balance) => {
+                        Operation::Create(args.destination.clone(), balance)
+                    }
+                };
+                CommitTerms::Presented {
+                    payment: PayPreparation {
+                        profile,
+                        context: &network,
+                        source,
+                        operation,
+                    },
+                    envelope: commit.envelope,
+                }
+            }
+        };
+        let proof = super::common::SuppliedProof {
+            nonce: nonce.clone(),
+        };
+        let outer = toolset.as_mut().and_then(|context| context.outer.take());
+        let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
+        let mut witness = None;
+        let slot = &mut witness;
+        let authority = std::sync::OnceLock::new();
+        terms
+            .commit(
+                &commit.client,
+                commit.deadline,
+                &floor_hook,
+                self.signed_classic_fee_cap(),
+                &self.protected_thresholds(profile),
+                tool,
+                self.classic_floor_source_requesting(&commit.client, source, &lines, &floor_tools),
+                async |envelope, views| {
+                    let decoded = match action {
+                        CommitAction::Pay(pay) => pay.policy_args(envelope)?,
+                        _ => decode_authoritative_args(envelope, tool),
+                    };
+                    let mut facts = decoded
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+                        .map_err(ToolError::Protocol)?;
+                    // The envelope names no chain. The gate checks the call's own.
+                    facts["chain_id"] = chain.to_owned().into();
+                    let (source, identity) = (Some(views.source), views.destination);
+                    let outcome = self
+                        .dispatch_gate_with_views(tool, &facts, chain, source, identity)
+                        .await?;
+                    let mut outcome = self
+                        .commit_governing_outcome(
+                            outcome,
+                            prepare_tool,
+                            &facts,
+                            chain,
+                            source,
+                            identity,
+                        )
+                        .await?;
+                    if let Some(context) = &toolset {
+                        outcome = self
+                            .toolset_governing_outcome(
+                                outcome,
+                                outer,
+                                &context.toolset,
+                                &context.action,
+                                &facts,
+                                chain,
+                                source,
+                                identity,
+                            )
+                            .await?;
+                        // Without a proof the call queues its approval before any
+                        // nonce, hold or key use.
+                        if let (DispatchOutcome::RequireApproval(approval), Some((nonce, end))) =
+                            (&outcome, commit.nonce)
+                            && proof.is_absent()
+                        {
+                            let queued = self
+                                .queue_toolset_payment(
+                                    (commit.envelope, nonce, end),
+                                    contract,
+                                    presented,
+                                    commit.operation,
+                                    &outcome,
+                                    &approval.request,
+                                )
+                                .await;
+                            return Err(queued.into());
+                        }
+                    }
+                    let intent = commit.target.as_ref().map(|target| &target.intent);
+                    let mut end = toolset
+                        .as_ref()
+                        .map_or(u64::MAX, |context| context.grant.expires_at_unix_ms());
+                    if guard.is_some() {
+                        let subject = intent.map_or_else(
+                            || approval_subject_classic(commit.envelope),
+                            |intent| *intent.digest().as_bytes(),
+                        );
+                        let verified = super::common::protected_authority(
+                            self,
+                            &outcome,
+                            approval_kind.expectation(subject),
+                            intent,
+                            &proof,
+                            commit.operation,
+                            tool,
+                            slot,
+                        )
+                        .await
+                        .map_err(|e| super::common::authority_refusal_result(self, e))?;
+                        end = end.min(match &verified {
+                            ProtectedAuthority::Approval(approval) => approval.expires_at_ms(),
+                            ProtectedAuthority::Policy(policy) => policy.governing_until_ms(),
+                        });
+                        let _ = authority.set(verified);
+                    } else {
+                        verify_attestation_gate(
+                            self,
+                            &outcome,
+                            approval_kind,
+                            commit.envelope,
+                            proof.nonce.as_deref(),
+                            tool,
+                        )
+                        .await?;
+                    }
+                    if let Some(refusal) = unreadable {
+                        return Err(refusal.into());
+                    }
+                    Ok(((outcome, facts), end))
                 },
-                witness_inputs,
-                envelope_xdr,
-                "stellar_pay_commit",
+                |sequence, fee| {
+                    // Only a contract payment comes without a fee per operation.
+                    let Some(fee) = fee else {
+                        let CommitAction::Pay(pay) = action else {
+                            return Err(ledger_err_result(&SacPaymentError::Invalid.into()).into());
+                        };
+                        let rebuilt = self.rebuild_contract_commit(pay, commit.envelope, &memo)?;
+                        let next = require_sequence_successor(sequence)
+                            .map_err(|error| ledger_err_result(&error))?;
+                        if rebuilt.payment.transaction().seq_num.0 != next {
+                            return Err(super::common::stale_envelope_result().into());
+                        }
+                        return Ok(Some(rebuilt));
+                    };
+                    let live = super::common::ClassicCommit::live(self, source, sequence, fee);
+                    match action {
+                        CommitAction::Trustline(_, code, issuer, limit) => {
+                            super::trustline::rebuild_change_trust(
+                                live,
+                                commit.envelope,
+                                code,
+                                issuer,
+                                limit,
+                            )?
+                        }
+                        CommitAction::Pay(pay) => rebuild_commit(
+                            live,
+                            commit.envelope,
+                            &pay.args.destination,
+                            pay.amount,
+                            &pay.asset,
+                            &memo,
+                        )?,
+                        CommitAction::Claim(_, _, id) => {
+                            super::claim::rebuild_commit(live, commit.envelope, id)?
+                        }
+                        CommitAction::Create(args, balance) => {
+                            super::create_account::rebuild_commit(
+                                live,
+                                commit.envelope,
+                                &args.destination,
+                                balance,
+                            )?
+                        }
+                    };
+                    Ok(None)
+                },
+                async |(outcome, facts), candidate| {
+                    let envelope = candidate.envelope;
+                    if toolset.is_some()
+                        && let (Some(guard), Some(target), Some((.., cap))) =
+                            (&guard, &commit.target, candidate.bounds)
+                    {
+                        check_toolset_candidate(
+                            &envelope,
+                            &target.intent,
+                            cap,
+                            guard.policy,
+                            target.handle.envelope_xdr(),
+                        )?;
+                    }
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    let envelope = candidate_hook::applied(envelope);
+                    let effects = match &outcome {
+                        DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
+                        DispatchOutcome::RequireApproval(approval) => {
+                            approval.value_effects.clone()
+                        }
+                    };
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    let effects = sized_effects_hook::take().or(effects);
+                    let legs =
+                        stellar_agent_network::submission_flow::audit_legs(tool, effects.as_ref())
+                            .map_err(|error| ledger_err_result(&error))?;
+                    let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
+                    let (audit, readiness) = self.write_audit().map_err(|error| ledger_err_result(&error))?;
+                    // The record the preparation opened. A retained operation
+                    // answers here with its stored state.
+                    let opened = match &commit.target {
+                        Some(_) => None,
+                        None => self.classic_commit_entry(
+                            guard.as_ref().map(|guard| guard.policy),
+                            kind,
+                            commit.business_id.as_ref(),
+                            commit.envelope,
+                        )?,
+                    };
+                    let operation = commit.target.as_ref().map(|target| &target.handle);
+                    let nonce = commit.nonce.map(|(nonce, expires)| {
+                        stellar_agent_nonce::Nonce::from_base64(nonce).map(|nonce| (nonce, expires))
+                    }).transpose().map_err(|_| commit_path_error_result("nonce parse failed"))?;
+                    let nonce_id = nonce.as_ref().map(|(nonce, _)| nonce_id_prefix(nonce));
+                    // The lease holds off every grant and installation writer
+                    // until the submission returns.
+                    let restriction = match &toolset {
+                        Some(context) => {
+                            let lease = self.lease_toolset_grant(context, &facts)?;
+                            Some(self.toolset_restriction(lease))
+                        }
+                        None => None,
+                    };
+                    let nonce = nonce
+                        .map(|(nonce, expires)| {
+                            self.payment_nonce_subject(
+                                commit.envelope,
+                                candidate.sac_payment.as_ref(),
+                            )
+                            .map(|subject| (nonce, expires, subject))
+                        })
+                        .transpose()
+                        .map_err(|error| ledger_err_result(&error))?;
+                    let result = super::submission_record::sign_and_submit_classic(
+                        self,
+                        guard.as_ref(),
+                        authority.get(),
+                        readiness,
+                        consumer,
+                        &commit.client,
+                        &envelope,
+                        source,
+                        super::submission_record::CommitRecord {
+                            policy_decision: outcome.audit_decision(),
+                            profile,
+                            profile_name: self.profile_name_for_approval(),
+                            tool,
+                            chain_id: chain.to_owned(),
+                            legs,
+                            engine: self.policy_engine.as_ref(),
+                            registry: &self.tool_registry,
+                            value_class: effects.map_or(ValueClass::ReadOnly, ValueClass::Value),
+                            audit,
+                            nonce_id: nonce_id.clone(),
+                            approval_nonce: proof.nonce.clone(),
+                            approval_dir: self.resolve_approval_dir().ok(),
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            now_ms,
+                            provenance: outcome.protected_decision().map(ProtectedDecision::provenance),
+                            sac_payment: candidate.sac_payment.clone(),
+                        },
+                        candidate.cross_check.witness(),
+                        Some(&floor_hook),
+                        operation.or(opened.as_ref()),
+                        restriction,
+                        nonce.as_ref().map(|(nonce, expires, subject)| {
+                            async |restriction: Option<&ToolsetRestriction>| {
+                                let now = now_unix_ms()
+                                    .map_err(|e| super::common::policy_clock_result(&e))?;
+                                super::common::commit_envelope_and_verify_nonce_with_candidate(
+                                    &self.nonce_mint,
+                                    &self.replay_window,
+                                    nonce,
+                                    subject,
+                                    *expires,
+                                    chain,
+                                    tool,
+                                    now,
+                                    restriction,
+                                    candidate.bounds.map(|(deadline, end, _)| (deadline, end)),
+                                )
+                                .await?;
+                                if kind == OperationKind::Pay
+                                    && let Some(prepared) = self
+                                        .prepared_payments
+                                        .lock()
+                                        .await
+                                        .get_mut(&nonce.to_base64())
+                                {
+                                    prepared.consumed = true;
+                                }
+                                Ok::<_, ToolError>(())
+                            }
+                        }),
+                    )
+                    .await?;
+                    if let CommitAction::Trustline(_, code, issuer, _) = action {
+                        if let Some(id) = nonce_id {
+                            tracing::info!(
+                                tool, chain = %chain, nonce_id = %id, code = %code,
+                                issuer = %stellar_agent_core::observability::redact_strkey_first5_last5(issuer),
+                                tx_hash = %stellar_agent_network::submit::redact_tx_hash(&result.tx_hash),
+                                decision = "committed",
+                                "ChangeTrust tx submitted"
+                            );
+                        }
+                    } else {
+                        tracing::info!(
+                            tool = tool,
+                            chain = %chain,
+                            nonce_id,
+                            decision = "submitted",
+                            "{tool}: tx submitted"
+                        );
+                    }
+                    let mut view = json!({
+                        "tx_hash": result.tx_hash,
+                        "cross_check": candidate.cross_check.view(),
+                        "ledger": result.ledger,
+                    });
+                    if kind == OperationKind::Pay {
+                        let payment = candidate.sac_payment.as_ref();
+                        if let Some((amount, asset)) =
+                            envelope_result_amount_asset(&envelope, payment)
+                        {
+                            view["amount_stroops"] = json!(amount.to_string());
+                            view["asset"] = json!(asset);
+                        }
+                        let destinations = envelope_result_destinations(&envelope, payment);
+                        if let (Some(view), Ok(serde_json::Value::Object(fields))) = (
+                            view.as_object_mut(),
+                            serde_json::to_value(DestinationFields(destinations)),
+                        ) {
+                            view.extend(fields);
+                        }
+                    }
+                    let id = commit.business_id.as_ref();
+                    crate::tools::business_entry::echo_business_id(&mut view, id);
+                    if guard.is_some() {
+                        view["next_step"] =
+                            stellar_agent_network::submission_flow::sent_transaction_guidance(
+                                &result.tx_hash,
+                                &envelope,
+                                super::submission_record::RECONCILE_TOOL,
+                            )
+                            .into();
+                    }
+                    let text = stellar_agent_core::envelope::Envelope::ok(view)
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| String::from("{}"));
+                    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                },
             )
             .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => return Ok(crate::tools::common::endpoint_refusal_result(&error)),
-        };
-
-        // ── Nonce verification + replay window ────────────────────────────────
-        //
-        // verify_attestation_gate runs before the nonce parse (see its call
-        // site above), so the attestation gate fires before this nonce
-        // HMAC+replay step.
-        //
-        // Running AFTER the attestation gate means the nonce is only consumed
-        // when the approval has been verified.  This prevents replay-window
-        // pollution by unauthenticated callers.
-        let now_ms = match now_unix_ms() {
-            Ok(now_ms) => now_ms,
-            Err(error) => return Ok(super::common::policy_clock_result(&error)),
-        };
-
-        // ── Audit pre-flight (fail-closed) ────────────────────────────────────
-        // Proves the profile's audit chain-root key is acquirable BEFORE the
-        // nonce below is consumed, the signer is loaded, or the transaction is
-        // submitted — a refusal here burns no nonce/replay-window attestation.
-        // The submission recorder reuses it (not re-acquired) for the
-        // `value_action_pending` row it writes before the send.
-        let (audit_writer, audit_readiness) = match self.write_audit() {
-            Ok(w) => w,
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                return Ok(result);
-            }
-        };
-
-        // The grant lease holds off every grant and installation writer from
-        // here until submission returns; the nonce helper checks the grant's
-        // end again under the replay mutex.
-        let restriction = match toolset {
-            Some(context) => match self.lease_toolset_grant(&context, &authoritative_args) {
-                Ok(lease) => Some(self.toolset_restriction(lease)),
-                Err(result) => return Ok(result),
-            },
-            None => None,
-        };
-
-        // Delegates to `commit_envelope_and_verify_nonce` in `tools/common.rs`.
-        // Same split-phase pattern as stellar_create_account_commit; all wire
-        // codes and indistinguishability invariants are preserved inside the
-        // shared helper.
-        if let Err(e) = commit_envelope_and_verify_nonce(
-            &self.nonce_mint,
-            &self.replay_window,
-            &nonce,
-            envelope_xdr,
-            expires_at_unix_ms,
-            &args.chain_id,
-            "stellar_pay_commit",
-            now_ms,
-            restriction.as_ref(),
-        )
-        .await
-        {
-            return e.into_result();
-        }
-
-        if let Some(prepared) = self
-            .prepared_payments
-            .lock()
-            .await
-            .get_mut(&nonce.to_base64())
-        {
-            prepared.consumed = true;
-        }
-
-        // The record the preparation opened; a retained operation answers
-        // here with its stored state.
-        let operation = match self.classic_commit_entry(
-            mainnet.as_ref().map(|guard| guard.policy),
-            stellar_agent_network::policy_state::OperationKind::Pay,
-            business_id.as_ref(),
-            envelope_xdr,
-        ) {
-            Ok(operation) => operation,
-            Err(result) => return Ok(result),
-        };
-
-        let nonce_id_prefix = nonce_id_prefix(&nonce);
-        let value_class = gate_value_effects
-            .clone()
-            .map(stellar_agent_core::policy::v1::ValueClass::Value)
-            .unwrap_or(stellar_agent_core::policy::v1::ValueClass::ReadOnly);
-        let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
-        match crate::tools::submission_record::sign_and_submit_classic(
-            self,
-            mainnet.as_ref(),
-            authority.as_ref(),
-            audit_readiness,
-            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
-            &client,
-            envelope_xdr,
-            &args.source,
-            crate::tools::submission_record::CommitRecord {
-                policy_decision: dispatch_outcome.audit_decision(),
-                profile: self.security_profile(),
-                profile_name: self.profile_name_for_approval(),
-                tool: "stellar_pay_commit",
-                chain_id: args.chain_id.to_string(),
-                legs: audit_legs,
-                engine: self.policy_engine.as_ref(),
-                registry: &self.tool_registry,
-                value_class,
-                audit: std::sync::Arc::clone(&audit_writer),
-                nonce_id: Some(nonce_id_prefix.to_string()),
-                approval_nonce: args.approval_nonce.clone(),
-                approval_dir: self.resolve_approval_dir().ok(),
-                now_ms,
-                provenance,
-            },
-            cross_check.witness(),
-            Some(&floor_hook),
-            operation.as_ref(),
-            restriction,
-        )
-        .await
-        {
-            Ok(SubmissionResult {
-                tx_hash, ledger, ..
-            }) => {
-                tracing::info!(
-                    tool = "stellar_pay_commit",
-                    chain = %args.chain_id,
-                    nonce_id = %nonce_id_prefix,
-                    decision = "committed",
-                    "stellar_pay_commit: tx submitted"
-                );
-
-                let mut view = json!({
-                    "tx_hash": tx_hash,
-                    "cross_check": cross_check.view(),
-                    "ledger": ledger,
-                });
-                // The sent envelope equals the one rebuilt from the validated
-                // arguments, so its destination is the payment's complete one.
-                if let (Some(view), Ok(serde_json::Value::Object(fields))) = (
-                    view.as_object_mut(),
-                    serde_json::to_value(stellar_agent_core::profile::receipt::DestinationFields(
-                        stellar_agent_network::operation_entry::envelope_result_destinations(
-                            envelope_xdr,
-                        ),
-                    )),
-                ) {
-                    view.extend(fields);
-                }
-                crate::tools::business_entry::echo_business_id(&mut view, business_id.as_ref());
-                let envelope = stellar_agent_core::envelope::Envelope::ok(view);
-                let json_out = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json_out)]))
-            }
-            Err(result) => Ok(result),
-        }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-/// Rebuilds the operation with accepted bounds before equality and nonce verification.
+/// Rebuilds the payment for the byte comparison with the presented envelope.
+///
+/// The fee and the time bounds come from that envelope. The other classic tools
+/// have a function of the same name for their operation.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
     envelope_xdr: &str,
@@ -2785,67 +2564,7 @@ pub(super) fn rebuild_commit(
     crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
 }
 
-// Fresh protection bounds and explicit deadlines share the actual network context.
-// Stored preparation bytes bypass the builder and its clock.
-struct PayPreparation<'a> {
-    server: &'a WalletServer,
-    args: &'a StellarPayArgs,
-    sequence: i64,
-    fee: u32,
-    amount: StellarAmount,
-    asset: &'a stellar_agent_network::Asset,
-    memo: &'a Memo,
-}
-
-impl PayPreparation<'_> {
-    /// An unreadable protection-deadline clock refuses with the business
-    /// result `wallet.clock_error`; other build failures stay protocol
-    /// `envelope_build_error` faults.
-    fn builder(&self, deadline: Option<u64>) -> Result<ClassicOpBuilder, ToolError> {
-        let error = |err| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("envelope_build_error: {err}"),
-                None,
-            ))
-        };
-        let mut builder = ClassicOpBuilder::new(
-            &self.args.source,
-            self.sequence,
-            self.server.context.network_passphrase(),
-            self.fee,
-        );
-        builder
-            .payment(&self.args.destination, self.amount, self.asset)
-            .map_err(error)?;
-        builder.memo(self.memo).map_err(error)?;
-        match deadline {
-            Some(max_time) => {
-                builder.with_presented_deadline(max_time);
-            }
-            None => {
-                builder
-                    .with_protection_deadline(
-                        self.server.security_profile().protection_requirements(),
-                    )
-                    .map_err(|err| ToolError::Business(ledger_err_result(&err)))?;
-            }
-        }
-        Ok(builder)
-    }
-
-    fn assemble(&self, stored: Option<&str>, deadline: Option<u64>) -> Result<String, ToolError> {
-        match stored {
-            Some(stored) => Ok(stored.to_owned()),
-            None => self.builder(deadline)?.build().map_err(|err| {
-                ToolError::Protocol(rmcp::ErrorData::internal_error(
-                    format!("envelope_build_error: {err}"),
-                    None,
-                ))
-            }),
-        }
-    }
-}
-
+// ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2926,21 +2645,87 @@ pub(crate) mod tests {
         asset: &stellar_agent_network::Asset,
         memo: &Memo,
     ) -> String {
-        let args: StellarPayArgs = serde_json::from_value(serde_json::json!({
-            "chain_id": "stellar:testnet", "source": crate::tools::common::bounds_test_support::source(),
-            "destination": destination, "amount_in_stroops": "234", "asset": "native"
-        })).unwrap();
-        PayPreparation {
+        preparation(
             server,
-            args: &args,
-            sequence: 91,
-            fee: 137,
-            amount: StellarAmount::from_stroops(234),
+            &crate::tools::common::bounds_test_support::source(),
+            destination,
             asset,
             memo,
-        }
-        .assemble(None, None)
+        )
+        .assemble(91, 137, None, None)
         .unwrap()
+    }
+    /// A contract payment's entry keeps the captured interval: a clock before
+    /// its start or at its end refuses as an expired approval does.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test-only")]
+    fn contract_approval_keeps_the_expiry_code() {
+        use stellar_agent_core::approval::{
+            IntentAsset, fixtures::sac_payment_pending, store::ApprovalKind,
+        };
+        let fixture = sac_payment_pending(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            IntentAsset::Native,
+        );
+        let ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64: envelope,
+            sac_payment_context: context,
+            ..
+        } = &fixture.kind
+        else {
+            panic!("a payment approval");
+        };
+        let request = stellar_agent_core::policy::ApprovalRequest::new("expiry".into(), 5);
+        for (now, live) in [(999, false), (1_000, true), (5_999, true), (6_000, false)] {
+            let entry = pending_payment(
+                envelope,
+                context.as_ref(),
+                "1000".to_owned(),
+                (1_000, 6_000),
+                now,
+                &request,
+            );
+            match entry {
+                Ok(entry) => {
+                    assert!(live, "{now} lies outside the interval");
+                    assert_eq!(
+                        (entry.created_at_unix_ms, entry.expires_at_unix_ms),
+                        (1_000, 6_000)
+                    );
+                }
+                Err(error) => {
+                    assert!(!live, "{now}: {error}");
+                    assert!(matches!(error, ApprovalError::Expired), "{now}: {error}");
+                    let result = payment_store_refusal(&error, "expiry").unwrap();
+                    assert_eq!(
+                        ToolError::Business(result).code(),
+                        "policy.approval_required",
+                        "{now}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn preparation<'a>(
+        server: &'a WalletServer,
+        source: &'a str,
+        destination: &'a str,
+        asset: &'a Asset,
+        memo: &'a Memo,
+    ) -> PayPreparation<'a> {
+        PayPreparation {
+            profile: server.security_profile(),
+            context: &server.context,
+            source,
+            operation: Operation::Pay(Transfer {
+                destination,
+                amount: StellarAmount::from_stroops(234),
+                asset,
+                memo,
+                policy: None,
+            }),
+        }
     }
     #[allow(
         clippy::unwrap_used,
@@ -2948,11 +2733,12 @@ pub(crate) mod tests {
         clippy::panic,
         reason = "bounds regression assertions"
     )]
-    mod protection_bounds {
+    pub(in crate::tools) mod protection_bounds {
         use super::*;
 
         /// The protocol fault of a failed preparation build.
-        fn protocol(error: ToolError) -> rmcp::ErrorData {
+        pub(in crate::tools) fn protocol(error: PreparationError) -> rmcp::ErrorData {
+            let error = ToolError::from(error);
             assert!(
                 matches!(error, ToolError::Protocol(_)),
                 "a protocol fault, not {error:?}"
@@ -2964,32 +2750,19 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_memo_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
-            let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
             let bad_memo = Memo::Text(vec![255].try_into().unwrap());
-            let bad = PayPreparation {
-                memo: &bad_memo,
-                ..preparation
-            };
-            let result = bad.assemble(None, None).map_err(protocol);
+            let bad = preparation(&server, &source, &destination, &asset, &bad_memo);
+            let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -3004,33 +2777,19 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_operation_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let source = support::source();
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
-            let mut bad_args = args.clone();
-            bad_args.destination = "invalid".into();
-            let bad = PayPreparation {
-                args: &bad_args,
-                ..preparation
-            };
-            let result = bad.assemble(None, None).map_err(protocol);
+            let bad = preparation(&server, &source, "invalid", &asset, &memo);
+            let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -3045,28 +2804,20 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn explicit_deadline_bypasses_default_and_clock() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
+            let preparation = preparation(&server, &source, &destination, &asset, &memo);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let result = preparation.assemble(None, Some(77));
+            let result = preparation.assemble(91, 137, None, Some(77));
             assert!(
                 result.is_ok(),
                 "an explicit deadline must not read the bounds clock"
@@ -3075,33 +2826,29 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_build_errors_keep_their_wrapper() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
-            let mut bad_args = args.clone();
-            bad_args.source = "invalid".into();
+            let preparation = preparation(&server, &source, &destination, &asset, &memo);
+            let exhausted = preparation.assemble(i64::MAX, 137, None, None);
+            assert_eq!(
+                exhausted.map_err(protocol).unwrap_err().message,
+                "envelope_build_error: XDR codec operation failed: the source account's sequence \
+                 has no successor"
+            );
             let bad = PayPreparation {
-                args: &bad_args,
+                source: "invalid",
                 ..preparation
             };
-            let result = bad.assemble(None, None).map_err(protocol);
+            let result = bad.assemble(91, 137, None, None).map_err(protocol);
             assert_eq!(
                 result.as_ref().unwrap_err().code,
                 rmcp::model::ErrorCode::INTERNAL_ERROR
@@ -3119,59 +2866,46 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn protected_pay_prepare_uses_profile_bounds() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(false);
-            let standard = (PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            })
-            .assemble(None, None)
-            .unwrap();
-            let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
-            let protected = preparation.assemble(None, None).unwrap();
-            support::terms(&standard, &protected);
-            let mut expected = ClassicOpBuilder::new(
-                &args.source,
-                91,
-                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                137,
-            );
-            expected
-                .payment(&args.destination, StellarAmount::from_stroops(234), &asset)
+            let standard = preparation(&server, &source, &destination, &asset, &memo)
+                .assemble(91, 137, None, None)
                 .unwrap();
-            expected.memo(&memo).unwrap();
-            expected.with_time_bounds(0, support::NOW / 1000 + 120);
+            let server = support::server(true);
+            let preparation = preparation(&server, &source, &destination, &asset, &memo);
+            let protected = preparation.assemble(91, 137, None, None).unwrap();
+            support::terms(&standard, &protected);
+            let expected = || {
+                let mut expected = stellar_agent_network::ClassicOpBuilder::new(
+                    &source,
+                    91,
+                    preparation.context.network_passphrase(),
+                    137,
+                );
+                expected
+                    .payment(&destination, StellarAmount::from_stroops(234), &asset)
+                    .unwrap();
+                expected.memo(&memo).unwrap();
+                expected.with_time_bounds(0, support::NOW / 1000 + 120);
+                expected
+            };
             assert_eq!(
                 support::decode(&protected),
-                support::decode(&expected.build().unwrap())
+                support::decode(&expected().build().unwrap())
             );
-            support::signature(preparation.builder(None).unwrap(), &protected).await;
+            support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation.assemble(None, None).unwrap_err();
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
             assert!(
                 matches!(error, crate::tools::common::ToolError::Business(_)),
                 "C7 must return a business result: {error:?}"
@@ -3180,42 +2914,34 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         fn preparation_reuse_and_explicit_deadline_are_not_refreshed() {
             use crate::tools::common::bounds_test_support as support;
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let clock = stellar_agent_network::clock::set_now_ms_for_test(support::NOW);
-            let args: StellarPayArgs = serde_json::from_value(serde_json::json!({"chain_id":"stellar:testnet","source":support::source(),"destination":support::destination(),"amount":"0.0000234 XLM","asset":"native"})).unwrap();
+            let (source, destination) = (support::source(), support::destination());
             let asset = stellar_agent_network::Asset::Native;
             let memo = Memo::Id(45);
             let server = support::server(true);
-            let preparation = PayPreparation {
-                server: &server,
-                args: &args,
-                sequence: 91,
-                fee: 137,
-                amount: StellarAmount::from_stroops(234),
-                asset: &asset,
-                memo: &memo,
-            };
-            let stored = preparation.assemble(None, None).unwrap();
+            let preparation = preparation(&server, &source, &destination, &asset, &memo);
+            let stored = preparation.assemble(91, 137, None, None).unwrap();
             support::bounds(&stored, support::NOW / 1000 + 120);
             clock.set(support::NOW + 90_000);
             assert_eq!(
-                preparation.assemble(Some(&stored), None).unwrap(),
+                preparation.assemble(91, 137, Some(&stored), None).unwrap(),
                 stored,
                 "stored bytes must survive clock advance"
             );
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
             assert_eq!(
-                preparation.assemble(Some(&stored), None).unwrap(),
+                preparation.assemble(91, 137, Some(&stored), None).unwrap(),
                 stored,
                 "stored bytes must not read the bounds clock"
             );
-            let explicit = preparation.assemble(None, Some(77)).unwrap();
+            let explicit = preparation.assemble(91, 137, None, Some(77)).unwrap();
             support::bounds(&explicit, 77);
         }
     }
@@ -3228,7 +2954,7 @@ pub(crate) mod tests {
         use crate::tools::business_entry::InboxWrite;
         use std::cell::Cell;
         use stellar_agent_core::approval::PendingApprovalStore;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::audit_log::{AuditWriterRegistry, PolicyDecision};
         use stellar_agent_network::policy_state::{
             ApprovalStatus, BusinessId, IntentSlot, OpenOutcome, OpenRequest, OperationAudit,
@@ -3263,7 +2989,7 @@ pub(crate) mod tests {
                 self.write.insert(entry)
             }
         }
-        let fixture = MainnetConsentFixture::new("published-recovery");
+        let fixture = ProtectedConsentFixture::new("published-recovery");
         AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -3377,6 +3103,7 @@ pub(crate) mod tests {
                     } else {
                         PaymentQueue::Direct(operation)
                     },
+                    contract: None,
                 },
             }
         };
@@ -3423,28 +3150,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_direct_selects_original_payment() {
         published_payment_selection(false, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_toolset_selects_original_payment() {
         published_payment_selection(true, "retained");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_refuses_expired_recovery_before_open() {
         published_payment_selection(true, "expired");
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn published_payment_absence_builds_and_binds_once() {
         published_payment_selection(false, "fresh");
@@ -3475,11 +3202,12 @@ pub(crate) mod tests {
             IntentBaseFacts {
                 chain_id: "stellar:mainnet",
                 source,
-                policy_digest: server.current_mainnet_policy().unwrap().digest(),
+                policy_digest: server.current_protected_policy().unwrap().digest(),
                 signed_fee_cap: Some(500),
                 profile_fee_cap: None,
                 fee_choice: stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
                 memo: MemoFact::None,
+                contract_fee_cap: None,
             },
             IntentPayload::Pay {
                 destination: destination.into(),
@@ -3501,7 +3229,7 @@ pub(crate) mod tests {
             let mut operation = server
                 .canonical_prepare_entry(
                     BusinessId::parse(id).unwrap(),
-                    stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                    stellar_agent_network::checked::CheckedConsumer::McpPay,
                     source,
                     stellar_agent_network::fees::ClassicFeeChoice::ProfileDefault,
                     &Memo::None,
@@ -3578,6 +3306,8 @@ pub(crate) mod tests {
             let result = server
                 .queue_toolset_payment(
                     (&envelope, &nonce, expires),
+                    None,
+                    None,
                     Some(handles[1].id()),
                     &outcome,
                     &request,
@@ -3598,6 +3328,8 @@ pub(crate) mod tests {
         let result = server
             .queue_toolset_payment(
                 (&envelope, &nonce, expires),
+                None,
+                None,
                 Some(handles[0].id()),
                 &outcome,
                 &request,
@@ -3615,7 +3347,14 @@ pub(crate) mod tests {
         );
         for target in [Some(handles[1].id()), None] {
             let result = server
-                .queue_toolset_payment((&envelope, &nonce, expires), target, &outcome, &request)
+                .queue_toolset_payment(
+                    (&envelope, &nonce, expires),
+                    None,
+                    None,
+                    target,
+                    &outcome,
+                    &request,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -3647,7 +3386,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
     async fn payment_writer_uses_captured_time() {
@@ -3656,9 +3395,9 @@ pub(crate) mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::audit_log::PolicyDecision;
-        let fixture = MainnetConsentFixture::new("payment-clock");
+        let fixture = ProtectedConsentFixture::new("payment-clock");
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name());
         let coordinate = &fixture.profile().audit_log_hash_chain_key_id;
         use base64::Engine as _;
@@ -3717,6 +3456,7 @@ pub(crate) mod tests {
                     profile_name: "producer",
                     request: &request,
                     queue: PaymentQueue::Toolset(None),
+                    contract: None,
                 },
             )
             .unwrap()
@@ -3737,6 +3477,7 @@ pub(crate) mod tests {
                 profile_name: "producer",
                 request: &request,
                 queue: PaymentQueue::Toolset(None),
+                contract: None,
             };
             let entry = if built {
                 let entry = write.build(None).unwrap();
@@ -3780,6 +3521,8 @@ pub(crate) mod tests {
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
                 None,
+                None,
+                None,
                 &outcome,
                 &request,
             )
@@ -3812,6 +3555,8 @@ pub(crate) mod tests {
         let result = server
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                None,
+                None,
                 None,
                 &outcome,
                 &request,
@@ -3852,6 +3597,7 @@ pub(crate) mod tests {
                 profile_name: "producer",
                 request: &request,
                 queue: PaymentQueue::Toolset(None),
+                contract: None,
             },
         );
         assert!(
@@ -3902,6 +3648,7 @@ pub(crate) mod tests {
                 profile_name: "producer",
                 request: &request,
                 queue: PaymentQueue::Toolset(None),
+                contract: None,
             },
         );
         assert!(
@@ -3921,6 +3668,8 @@ pub(crate) mod tests {
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
                 None,
+                None,
+                None,
                 &outcome,
                 &request,
             )
@@ -3939,6 +3688,31 @@ pub(crate) mod tests {
         );
         assert_eq!(reads.load(Ordering::SeqCst), 2, "each clock read succeeded");
         assert!(!blocked.join("approvals").exists());
+
+        // Open failure mapping (invalid TOML store file).
+        let bad_dir = fixture.home().join("bad-payment-store");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("producer.toml"), "not valid = [toml").unwrap();
+        server.set_approval_dir_for_test(bad_dir);
+        let result = server.payment_pending_approval(
+            None,
+            PolicyDecision::RequireApproval,
+            (now, sample.expires_at_unix_ms),
+            |now_ms| PaymentWrite {
+                now_ms,
+                server: &server,
+                envelope_xdr: envelope,
+                interval: (now, sample.expires_at_unix_ms),
+                profile_name: "producer",
+                request: &request,
+                queue: PaymentQueue::Toolset(None),
+                contract: None,
+            },
+        );
+        assert!(
+            matches!(result, Ok(Err(ApprovalError::Toml { .. }))),
+            "invalid TOML store must surface ApprovalError::Toml: {result:?}"
+        );
         server.set_clock_for_test(failing_clock);
 
         let clock = server.clock.clone();
@@ -3993,6 +3767,7 @@ pub(crate) mod tests {
                         *handle.id().as_bytes(),
                         handle.waiting_expires_at_ms(),
                     ))),
+                    contract: None,
                 },
             );
             assert!(
@@ -4015,9 +3790,9 @@ pub(crate) mod tests {
     async fn payment_recovery_producers_forward_stored_protection() {
         use crate::tools::business_entry::InboxWrite;
         use stellar_agent_core::approval::PendingApprovalStore;
-        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
         use stellar_agent_core::profile::{Profile, ProtectionSetting};
-        let fixture = MainnetConsentFixture::new("recovery");
+        let fixture = ProtectedConsentFixture::new("recovery");
         let policy = fixture.current_policy();
         let sample = fixture.payment(60_000);
         let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
@@ -4052,6 +3827,27 @@ pub(crate) mod tests {
                         .home()
                         .join(format!("producer-{setting}-{built}-{toolset}"));
                     server.set_approval_dir_for_test(dir.clone());
+                    if setting == ProtectionSetting::MainnetEquivalent && toolset && !built {
+                        let mut approval =
+                            crate::tools::common::ApprovalOutcome::from(request.clone());
+                        approval.now_ms = Some(now);
+                        let refusal = server
+                            .queue_toolset_payment(
+                                (envelope, "invalid", end),
+                                None,
+                                None,
+                                None,
+                                &DispatchOutcome::RequireApproval(approval),
+                                &request,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            crate::tools::common::assert_business_envelope(&refusal).0,
+                            "nonce.expired"
+                        );
+                        assert!(!dir.exists());
+                    }
                     let queue = if toolset {
                         PaymentQueue::Toolset(Some(([7; 16], end + 1_000)))
                     } else {
@@ -4065,7 +3861,21 @@ pub(crate) mod tests {
                         profile_name: "producer",
                         request: &request,
                         queue,
+                        contract: None,
                     };
+                    if setting == ProtectionSetting::MainnetEquivalent && !toolset && !built {
+                        let result = server.payment_pending_approval(
+                            None,
+                            stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+                            (now, end),
+                            |_| write(),
+                        );
+                        assert!(
+                            matches!(result, Err(error) if error.to_string().contains("a protected approval requires its operation record")),
+                            "protected testnet must reject an unlinked payment approval"
+                        );
+                        assert!(!dir.exists());
+                    }
                     let entry = if built {
                         write().insert(sample.clone())
                     } else {
@@ -4096,6 +3906,7 @@ pub(crate) mod tests {
                         profile_name: "producer",
                         request: &request,
                         queue,
+                        contract: None,
                     };
                     let result = if built {
                         write.insert(sample.clone())
@@ -4161,6 +3972,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// The capacity refusal writes the profile name as one shell argument.
+    #[test]
+    fn payment_capacity_refusal_quotes_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let Err(refusal) =
+            payment_store_refusal(&ApprovalError::PendingStoreFull { max: 1 }, NAME_TO_QUOTE)
+        else {
+            panic!("a full store is an internal error");
+        };
+        assert_commands_quote_the_name(&refusal.message);
+    }
+
     /// A standard payment approval without an operation record
     /// keeps the decision's captured interval.
     #[test]
@@ -4175,7 +4000,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test fixtures and assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn pay_memo_policy_prepare_commit_parity() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations, wire};
@@ -4206,7 +4031,7 @@ pub(crate) mod tests {
                     }
                 },
             ).await;
-            let facts = decode_authoritative_args(
+            let facts = stellar_agent_core::envelope_decode::decode_authoritative_args(
                 run.args["envelope_xdr"].as_str().unwrap(),
                 "stellar_pay_commit",
             )
@@ -4296,7 +4121,7 @@ pub(crate) mod tests {
             },
         )
         .await;
-        let facts = decode_authoritative_args(
+        let facts = stellar_agent_core::envelope_decode::decode_authoritative_args(
             run.args["envelope_xdr"].as_str().unwrap(),
             "stellar_pay_commit",
         )
@@ -4314,7 +4139,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[allow(clippy::unwrap_used, reason = "test assertions")]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_malformed_payment_leg_refuses_before_exposure() {
         use crate::tools::common::tests::mainnet::{ClassicRun, Tool, authorizations};
@@ -4624,7 +4449,7 @@ pub(crate) mod tests {
         };
 
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("positive"));
+        assert!(err.message.contains("minimum of 1 stroops"));
     }
 
     #[test]
@@ -4657,30 +4482,6 @@ pub(crate) mod tests {
             };
 
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarPayCommitArgs = match serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "source":"GSOURCE", "destination":"GDEST", "asset":"native", "amount_in_stroops":"10",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        })) {
-            Ok(args) => args,
-            Err(error) => panic!("{error}"),
-        };
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     /// A commit envelope that is not base64 is refused as a divergence by
@@ -4765,9 +4566,10 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn pay_explicit_fee_above_cap_names_mcp_fee_argument() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "pay-fee",
+            );
 
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x21; 32]);
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x22; 32]);
@@ -4837,8 +4639,10 @@ pub(crate) mod tests {
         .rpc_url(rpc.uri())
         .classic_max_fee_per_op_stroops(Some(150))
         .build();
-        let server = WalletServer::new(profile).unwrap();
-        let args: StellarPayArgs = serde_json::from_value(json!({
+        let nonce_key = &profile.mcp_nonce_key_alias;
+        stellar_agent_network::keyring::load_or_mint_secret_32(nonce_key).unwrap();
+        let mut server = WalletServer::new(profile).unwrap();
+        let mut args: StellarPayArgs = serde_json::from_value(json!({
             "chain_id": "stellar:testnet",
             "source": source,
             "destination": dest,
@@ -4848,7 +4652,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        let result = server.call_stellar_pay(args).await.unwrap();
+        let result = server.call_stellar_pay(args.clone()).await.unwrap();
         let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "fees.percentile_exceeds_cap");
         assert_eq!(
@@ -4857,11 +4661,69 @@ pub(crate) mod tests {
              lower fee or raise classic_max_fee_per_op_stroops."
         );
         assert!(!message.contains("--fee"), "{message}");
+        let requests: Vec<serde_json::Value> = rpc
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "getNetwork",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries",
+                "getLedgerEntries"
+            ]
+        );
+        for (request, account) in requests[3..].iter().zip([source, dest]) {
+            assert_eq!(
+                request["params"]["keys"],
+                json!([stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(&account)])
+            );
+        }
+
+        // Within the cap, only a failed clock refuses, and no such refusal
+        // leaves an approval request behind.
+        args.classic_base = Some("100".to_owned());
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            crate::tools::common::tests::MockPolicyEngine::returns(Ok(
+                stellar_agent_core::policy::Decision::RequireApproval(
+                    stellar_agent_core::policy::ApprovalRequest::new("nonce".into(), 600),
+                ),
+            )),
+        ));
+        server.set_payment_recovery_policy_for_test(fixture.current_policy());
+        let stored = || {
+            server
+                .open_payment_approval_store(&server.profile_name_for_approval())
+                .unwrap()
+                .len()
+        };
+        let paid = crate::tools::common::tests::after_each_clock_failure(async || {
+            let result = server.call_stellar_pay(args.clone()).await.unwrap();
+            if result.is_error == Some(true) {
+                assert_eq!(stored(), 0);
+            }
+            result
+        })
+        .await;
+        let paid = crate::tools::x402_create_payment::approval_tests::value(&paid);
+        assert!(
+            paid["data"]["approval"]["approval_nonce"].is_string(),
+            "{paid}"
+        );
+        assert_eq!(stored(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     #[allow(
         clippy::unwrap_used,

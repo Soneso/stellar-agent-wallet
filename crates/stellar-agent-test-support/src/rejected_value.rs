@@ -1,14 +1,30 @@
-//! Assertions that an error never repeats a value the wallet rejected.
+//! Assertions that an error does not repeat the value that the wallet rejected.
 //!
-//! A test passes one of the markers below where the wallet expects some other
-//! input, then asserts with [`assert_no_marker`] that the resulting error does
-//! not carry it.
+//! A test passes a marker of this module as wrong input and checks the error for
+//! it.
 
 use crate::log_capture::RedactionStrictSubscriber;
 
-/// The S-strkey of the secret seed of 32 bytes of 7. A test passes it where
-/// the wallet expects a public value, as an operator who pastes a seed into
-/// the wrong place would.
+/// Both status and MPP lookups require the same transaction hash format.
+pub const TRANSACTION_HASH_INVALID: &str =
+    "the transaction hash must be 64 lowercase hex characters";
+
+/// A signed policy awaiting installation needs the binding command.
+pub const PROTECTIONS_UNBOUND: &str = "policy.protections_unbound: this rules file is not bound to this installation yet. \
+     \"stellar-agent profile enable-protections --profile NAME --secret-env OWNER_KEY\" \
+     binds and signs it";
+
+/// Both trustline surfaces distinguish a forbidden opening from a removal by issuer.
+pub const USDT_REFUSAL: &str = "USDT-on-Stellar-lookalike-risk: the wallet opens no USDT trustline, \
+    whatever the issuer; to remove one, name it as CODE:ISSUER.";
+
+/// The ledger gives the same result for a low limit and removal of an absent line.
+pub const INVALID_TRUSTLINE_LIMIT: &str = "the trustline limit is below the balance plus open buy \
+    offers, or there is no trustline to remove; to remove one, first move the whole balance away and \
+    cancel the offers";
+
+/// Returns a valid secret seed (`S...`), to pass where the wallet expects a
+/// public value. An operator can paste a seed there by mistake.
 #[cfg(feature = "test-helpers")]
 #[must_use]
 pub fn seed_marker() -> String {
@@ -19,16 +35,15 @@ pub fn seed_marker() -> String {
         .to_owned()
 }
 
-/// A credential a test embeds in a URL, a TOML line, or a file name.
+/// A credential to put into a URL, a TOML line, or a file name.
 pub const CREDENTIAL_MARKER: &str = "CREDMARKER7";
 
-/// Asserts that `marker` appears in neither the `Display` nor the `Debug`
-/// rendering of `error`, nor of any error in its source chain.
+/// Asserts that neither `error` nor an error in its source chain contains
+/// `marker`, in its `Display` or `Debug` text.
 ///
 /// # Panics
 ///
-/// Panics naming the rendering and the depth in the chain that holds the
-/// marker.
+/// Panics with the kind of text and the depth in the chain, without the text.
 pub fn assert_no_marker(error: &(dyn std::error::Error + 'static), marker: &str) {
     let mut current = Some(error);
     let mut depth = 0_usize;
@@ -46,24 +61,23 @@ pub fn assert_no_marker(error: &(dyn std::error::Error + 'static), marker: &str)
     }
 }
 
-/// Asserts that `marker` does not appear in `text`, a rendered envelope,
-/// a log line, or a process's output.
+/// Asserts that `text`, such as a log line or the output of a process, does not
+/// contain `marker`.
 ///
 /// # Panics
 ///
-/// Panics with the first match's byte offset, text length, and 48 redacted
-/// bytes on each side.
-/// Every marker in the context appears as `[marker]`.
+/// Panics as [`assert_no_marker_in_labeled_text`] does.
 pub fn assert_no_marker_in_text(text: &str, marker: &str) {
     assert_no_marker_in_labeled_text("rendered text", text, marker);
 }
 
-/// Checks rendered text and prefixes any failure with `label`.
+/// [`assert_no_marker_in_text`] with a `label` in front of the failure.
 ///
 /// # Panics
-/// Panics with the first match's byte offset, text length, and 48 redacted
-/// bytes on each side.
-/// Every marker in the label and context appears as `[marker]`.
+///
+/// Panics with the position of the first match and up to 48 bytes of context on
+/// each side. The marker is replaced by `[marker]`, but another secret in the context
+/// is not.
 #[allow(clippy::panic, reason = "an assertion helper fails the calling test")]
 pub fn assert_no_marker_in_labeled_text(label: &str, text: &str, marker: &str) {
     let Some(offset) = text.find(marker) else {
@@ -83,25 +97,28 @@ pub fn assert_no_marker_in_labeled_text(label: &str, text: &str, marker: &str) {
     );
 }
 
-/// Asserts that `error` renders as exactly `expected` and holds no
-/// [`CREDENTIAL_MARKER`], then logs it for [`capture_refusal`] to inspect.
+/// Asserts that the text of `error` is `expected` and that it holds no
+/// [`CREDENTIAL_MARKER`]. Then it logs the error for [`capture_refusal`].
 ///
 /// # Panics
 ///
-/// Panics when a rendering holds the marker or the text differs. The marker
-/// check runs first, so a text that repeats rejected input reports the leak.
+/// Panics when the error contains the marker or its text differs. The marker is
+/// checked first, so a leak is reported as a leak.
 pub fn assert_refusal_text(error: &(dyn std::error::Error + 'static), expected: &str) {
     assert_no_marker(error, CREDENTIAL_MARKER);
     assert_eq!(error.to_string(), expected);
     tracing::warn!(error = %error, debug = ?error, "refusal capture probe");
 }
 
-/// Runs `f` under a log capture that forbids [`CREDENTIAL_MARKER`].
+/// Runs `f` and asserts that its log output holds no [`CREDENTIAL_MARKER`].
+///
+/// `f` has to call [`assert_refusal_text`] on the same thread, because the
+/// capture belongs to this thread.
 ///
 /// # Panics
 ///
-/// Panics when `f` reached no [`assert_refusal_text`], so an absence check
-/// cannot pass on a lost event, and when a captured event holds the marker.
+/// Panics when no refusal was logged, so that a lost event cannot pass as a clean
+/// one. It also panics as [`RedactionStrictSubscriber::assert_clean`] does.
 pub fn capture_refusal(f: impl FnOnce()) {
     let capture = RedactionStrictSubscriber::new([CREDENTIAL_MARKER]);
     capture.run(f);
@@ -112,6 +129,7 @@ pub fn capture_refusal(f: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panic_message;
 
     #[derive(Debug)]
     struct Leaf(&'static str);
@@ -124,8 +142,8 @@ mod tests {
 
     impl std::error::Error for Leaf {}
 
-    /// An error whose own renderings hold none of its source, so a marker in
-    /// the leaf is reachable only by walking the chain.
+    /// An error that does not show its source, so only a walk of the chain finds
+    /// the marker.
     struct Wrapper(Leaf);
 
     impl std::fmt::Debug for Wrapper {
@@ -147,18 +165,12 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "the test inspects a formatted panic payload"
-    )]
     fn marker_failure_reports_redacted_context_and_offset() {
         let marker = "MARKER_FIXTURE";
         let text = format!("{}{}{}{}", "a".repeat(60), marker, "é".repeat(3), marker);
-        let panic = std::panic::catch_unwind(|| {
+        let message = panic_message(|| {
             assert_no_marker_in_labeled_text("fixture stderr", &text, marker);
-        })
-        .expect_err("the marker fails the assertion");
-        let message = panic.downcast_ref::<String>().expect("formatted assertion");
+        });
         assert!(message.contains("byte offset 60"));
         assert!(message.contains(&format!("text length {}", text.len())));
         assert!(message.contains("fixture stderr"));
@@ -167,19 +179,13 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "the test inspects a formatted panic payload"
-    )]
     fn marker_crossing_context_edge_is_fully_redacted() {
         let marker = "EDGE_ONLY_MARKER_FIXTURE";
         for gap in 43..48 {
             let text = format!("{}{}{}{}", "é".repeat(30), marker, "x".repeat(gap), marker);
-            let panic = std::panic::catch_unwind(|| {
+            let message = panic_message(|| {
                 assert_no_marker_in_labeled_text(&format!("fixture {marker}"), &text, marker);
-            })
-            .expect_err("the marker fails the assertion");
-            let message = panic.downcast_ref::<String>().expect("formatted assertion");
+            });
             assert!(message.contains("byte offset 60"));
             assert!(message.contains("fixture [marker]"));
             assert!(!message.contains("EDGE"));

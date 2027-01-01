@@ -14,7 +14,7 @@
 //! [`super::rule_id::encode_context_rule_ids`], which produces the exact
 //! byte layout the on-chain contract hashes
 //! (`ScVal::Vec(Some(ScVec([ScVal::U32(...)])))`).  Hand-assembling these
-//! bytes is a known silent-failure footgun — see the rustdoc on
+//! bytes is a known silent-failure footgun; see the rustdoc on
 //! [`compute_auth_digest`] for the byte-layout description.
 
 use std::fmt;
@@ -91,7 +91,7 @@ impl fmt::Display for AuthDigest {
 ///
 /// This is the preimage that off-chain signers MUST sign when authorising a
 /// smart-account transaction governed by one or more context rules.  Signing
-/// the raw `signature_payload` instead—without binding the rule IDs—is the
+/// the raw `signature_payload` instead (without binding the rule IDs) is the
 /// rule-ID downgrade vulnerability (exploited by a malicious
 /// transaction sponsor).
 ///
@@ -100,19 +100,20 @@ impl fmt::Display for AuthDigest {
 /// A signer that signs the raw `signature_payload` instead of this digest
 /// produces a signature the v0.7+ `stellar-accounts` contract rejects as
 /// invalid during `__check_auth`.  The failure is on-chain at submission
-/// time, not at digest-computation time — silent off-chain successes that
+/// time, not at digest-computation time; silent off-chain successes that
 /// break on mainnet are the exact failure this primitive exists to prevent.
 ///
 /// # Arguments
 ///
 /// - `signature_payload`: The raw signing payload produced by the Soroban host.
-///   32 bytes; the hash bytes of `HashIdPreimageSorobanAuthorization` as
-///   computed by `Env::crypto().sha256()` in the guest environment.
+///   32 bytes; the SHA-256 of the entry's `HashIdPreimage` XDR. The wallet
+///   signs `HashIdPreimageSorobanAuthorizationWithAddress`, which binds the
+///   smart account.
 /// - `context_rule_ids_xdr`: The XDR serialisation of
 ///   `AuthPayload::context_rule_ids` (a Soroban `Vec<u32>`).  MUST be the
 ///   exact bytes produced by `Vec<u32>::to_xdr(env)` in the Soroban guest
 ///   environment, which on the host side is the XDR encoding of an
-///   `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ScVal::U32(id1), ...])))` —
+///   `ScVal::Vec(Some(ScVec([ScVal::U32(id0), ScVal::U32(id1), ...])))`:
 ///   a 4-byte `SCV_VEC` discriminant (`0x00000010`), a 4-byte
 ///   `Option::Some` marker (`0x00000001`), a 4-byte big-endian element
 ///   count, then per element 4 bytes of `SCV_U32` discriminant
@@ -180,7 +181,7 @@ mod tests {
     // Known-answer tests
     // -------------------------------------------------------------------------
 
-    /// Verify that compute_auth_digest(b"", b"") equals sha256("") —
+    /// Verify that compute_auth_digest(b"", b"") equals sha256(""),
     /// the well-known SHA-256 of the empty string.
     #[test]
     fn empty_inputs_equal_sha256_of_empty_string() {
@@ -226,7 +227,7 @@ mod tests {
     /// Verify that concatenation order matters: payload then rule-IDs.
     #[test]
     fn payload_then_rule_ids_not_reversed() {
-        // sha256("AB") != sha256("BA") — order is part of the binding.
+        // sha256("AB") != sha256("BA"): order is part of the binding.
         let forward = compute_auth_digest(b"A", b"B");
         let reversed = compute_auth_digest(b"B", b"A");
         assert_ne!(forward, reversed);
@@ -333,16 +334,16 @@ mod tests {
     //
     // compute_auth_digest emits a debug-level event with input byte-lengths
     // and the output digest. The raw `signature_payload` and
-    // `context_rule_ids_xdr` bytes must not appear in captured output — they
-    // may contain secret XDR. These tests install a scoped subscriber that
+    // `context_rule_ids_xdr` bytes must not appear in captured output because
+    // they may contain secret XDR. These tests install a scoped subscriber that
     // captures every event and assert the invariant.
     // -------------------------------------------------------------------------
 
     use stellar_agent_test_support::{CaptureWriter, assert_no_secret_bytes};
 
     /// Installs a debug-level JSON subscriber writing to `writer` for the
-    /// duration of `f`. `EnvFilter` is not used — the subscriber accepts
-    /// every level so `debug!` events land in the capture. Release builds
+    /// duration of `f`. `EnvFilter` is not used: the subscriber accepts
+    /// ERROR through DEBUG so `debug!` events land in the capture. Release builds
     /// strip `debug!` at compile time via `release_max_level_info`; the
     /// redaction property still holds in release because no event is emitted.
     fn with_capture<F: FnOnce()>(writer: CaptureWriter, f: F) {

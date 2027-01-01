@@ -1,35 +1,9 @@
-//! Pinned install record for toolsets.
+//! The authenticated install record of a toolset.
 //!
-//! Each installed toolset has a corresponding pin record stored at
-//! `<toolsets_root>/<package>/.stellar-agent-toolset-pin.json`.  The record
-//! stores the **package name** (not a deletable path) plus the version,
-//! shasum, publisher public key (G-strkey), install timestamp, the capability
-//! grant, the `allowed_tools` narrowing, the `TOOLSET.md` digest and the install identity.
-//!
-//! ## Authentication
-//!
-//! The record is authenticated by an HMAC-SHA256 tag under the installation's
-//! [`PinKey`], a 32-byte secret held in the platform keyring.  The stored JSON
-//! is `{"v":3, <record fields>, "tag":"<64 lowercase hex>"}`.  The tag covers
-//! the domain label `stellar-agent-toolset-pin:v3` followed by every record
-//! field in declaration order: each string is prefixed by its byte length as
-//! a big-endian `u32`, and each list by its element count as a big-endian
-//! `u32` (capabilities as their display tokens in set order, `allowed_tools`
-//! in stored order).
-//!
-//! [`read_pin`] returns a record only when its tag verifies under the key, it
-//! names the package it is stored under, carries a `TOOLSET.md` digest, and
-//! carries an install identity of 32 lowercase hex characters.
-//! A record without a tag, under another key, or with any field edited after
-//! the install is [`ToolsetInstallError::PinRecordUnverifiable`].
-//!
-//! ## Atomic write (temp+rename, same-FS)
-//!
-//! Pin records are written atomically: the content is written to a temporary
-//! file inside the toolsets root (same filesystem as the final location), then
-//! renamed over the target path.  If the rename fails, the temporary file is
-//! removed.  If a pin write fails after the toolset directory has been moved,
-//! the toolset directory is rolled back (removed).
+//! The record is stored as `<toolsets_root>/<package>/.stellar-agent-toolset-pin.json`:
+//! the record fields, the format version `v` and a `tag` of 64 lowercase hex
+//! characters. The tag is an HMAC-SHA256 under the installation's [`PinKey`], so
+//! write access to the toolsets directory is not enough to forge a record.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,43 +11,49 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use stellar_agent_core::hex::is_lower_hex;
 use stellar_agent_toolsets::CapabilitySet;
+use stellar_agent_toolsets::parse::MAX_FILE_BYTES;
 use zeroize::Zeroizing;
 
-use crate::{ToolsetInstallError, validate_package_name};
+use stellar_agent_core::approval::toolset_grant::{
+    TOOLSET_INSTALL_ID_HEX_LEN, TOOLSET_PACKAGE_SHASUM_HEX_LEN,
+};
+use stellar_agent_core::audit_log::outbox::{sync_file, sync_parent_dir};
+use stellar_agent_core::regular_file::{FinalLink, RegularFileError, read_regular_file};
 
-/// File name for the pin record inside the toolset package directory.
+use crate::error::PIN_RECORD_REMEDY;
+use crate::{MAX_PACKAGE_NAME_LEN, ToolsetInstallError, validate_package_name};
+
 pub(crate) const PIN_FILE_NAME: &str = ".stellar-agent-toolset-pin.json";
 
-/// The record format version the tag authenticates.
+/// Maximum size of a stored pin record in bytes (2 MiB).
+///
+/// The limit admits every record that an install writes. The one long field is
+/// `allowed_tools`, which comes from a `TOOLSET.md` of at most
+/// [`MAX_FILE_BYTES`]. In the worst case, a tool name of one character takes 2
+/// bytes there with its separator. In the record it takes 14: escaped, quoted and
+/// on a line of its own. The factor 8 instead of 7 leaves room for the short
+/// fields.
+const MAX_PIN_RECORD_BYTES: u64 = 8 * MAX_FILE_BYTES;
+
+/// Format version of a stored record, which [`PIN_TAG_DOMAIN`] also names.
 const PIN_RECORD_VERSION: u32 = 3;
 
-/// Domain label that starts every tag preimage.
+/// Label that starts the tagged bytes.
 const PIN_TAG_DOMAIN: &[u8] = b"stellar-agent-toolset-pin:v3";
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The installation key that authenticates every toolset pin record.
+/// The key that authenticates the pin records of an installation.
 ///
-/// One 32-byte secret per installation, held in the platform keyring.  The
-/// toolsets directory is shared by every profile, so the key is too.  The
-/// bytes are wiped on drop and never printed: `Debug` renders a fixed
-/// placeholder.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_toolsets_install::PinKey;
-/// use zeroize::Zeroizing;
-///
-/// let key = PinKey::from_bytes(Zeroizing::new([7u8; 32]));
-/// assert_eq!(format!("{key:?}"), "PinKey([REDACTED])");
-/// ```
+/// Every profile uses the same key, because the profiles share the toolsets
+/// directory. The bytes are wiped on drop, and `Debug` does not print them.
 #[derive(Clone)]
 pub struct PinKey(Zeroizing<[u8; 32]>);
 
 impl PinKey {
-    /// Wraps the 32 key bytes read from the keyring.
+    /// Wraps the key bytes read from the keyring.
     #[must_use]
     pub fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Self {
         Self(bytes)
@@ -86,97 +66,65 @@ impl std::fmt::Debug for PinKey {
     }
 }
 
-/// Pinned install record for a toolset.
+/// What an install recorded about a toolset.
 ///
-/// Stored as `<toolsets_root>/<package>/.stellar-agent-toolset-pin.json`
-/// under an HMAC tag (see the module documentation).  A record is only ever
-/// obtained through [`read_pin`], which verifies the tag, so every field of a
-/// returned record is the value the install wrote.
-///
-/// ## Capability fields
-///
-/// `capabilities` and `allowed_tools` are persisted at install time from the
-/// signature-verified `TOOLSET.md` parse output.  Dispatch reads these fields
-/// from the pin rather than re-parsing on-disk `TOOLSET.md` (TOCTOU avoidance).
+/// In production builds, other crates get a record only from [`read_pin`], which
+/// verifies its tag. Its fields are therefore those that an install wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct ToolsetPinRecord {
-    /// Package name (`[a-z0-9-]`).
-    ///
-    /// This is the VALIDATED name, not a stored path. [`read_pin`] refuses a
-    /// record whose name differs from the name it is stored under.
+    /// Package name, which is also the name of the toolset directory.
     pub package: String,
 
-    /// Installed version (SemVer string).
+    /// Installed version, as SemVer text.
     pub version: String,
 
-    /// Lowercase hex SHA-256 of the installed package bytes (64 chars).
+    /// SHA-256 of the package file as 64 lowercase hex characters.
+    ///
+    /// The package file is not kept, so this value cannot be checked again.
     pub shasum: String,
 
-    /// Publisher public key as a Stellar G-strkey.
-    ///
-    /// Not redacted in the pin record (it is stored, not logged); only
-    /// redacted in `Display`/log output.
-    pub publisher: String,
+    /// Publisher key as a G-strkey.
+    pub(super) publisher: String,
 
-    /// ISO-8601 install timestamp (UTC).
+    /// Install time in UTC, such as `2026-01-31T12:00:00Z`.
     ///
-    /// The first-invoke gate honors only grants issued after this time, so
-    /// the tag covers it like every other field.
+    /// The runtime honors only first-invoke grants issued after this second.
     pub installed_at: String,
 
-    /// Capabilities declared by the toolset manifest, persisted at install time.
-    ///
-    /// Sourced from the signature-verified `TOOLSET.md` parse.  The tag binds
-    /// them to the installation key, so a capability added to the stored JSON
-    /// makes the record unverifiable rather than granted.
+    /// Capabilities that the verified manifest declares.
     pub capabilities: CapabilitySet,
 
-    /// Intersective `allowed_tools` from the toolset manifest, persisted at install time.
+    /// Tool names from the manifest's `allowed-tools`.
     ///
-    /// When non-empty, narrows the capability grant: only tools present in
-    /// BOTH the capability matrix AND this list are reachable.  An empty list
-    /// means no narrowing (the full capability grant applies).
+    /// A list that is not empty narrows the capabilities to these tools. An empty
+    /// list narrows nothing.
     pub allowed_tools: Vec<String>,
 
-    /// SHA-256 hex digest (64 lowercase hex chars) of the `TOOLSET.md` bytes as
-    /// extracted at install time.
+    /// SHA-256 of the package's `TOOLSET.md` as 64 lowercase hex characters.
     ///
-    /// Mandatory: every record carries it, and both runtime resolvers re-read
-    /// the on-disk `TOOLSET.md` at every dispatch, recompute SHA-256, and refuse
-    /// the dispatch on a mismatch or an unreadable file.
-    ///
-    /// ## Security scope
-    ///
-    /// The digest covers post-install tamper detection of the toolset's
-    /// human-readable manifest.  It does NOT re-verify the full package hash
-    /// (`shasum` is SHA-256 of the original `.tar.gz` tarball, which is not
-    /// retained post-extraction).  Capabilities are read from this record,
-    /// never from the on-disk file, so an edited manifest grants nothing; the
-    /// digest makes the edit visible and refuses dispatch.
+    /// The runtime refuses a toolset whose installed file has another digest. The
+    /// digest covers only this file, not the other files of the package.
     pub toolset_md_shasum: String,
 
-    /// Random value minted at each install, encoded as 32 lowercase hex characters.
+    /// Random identity of this install, as 32 lowercase hex characters.
     pub install_id: String,
 }
 
 impl ToolsetPinRecord {
-    /// Returns the path for this pin record relative to `toolsets_root`.
-    ///
-    /// Path: `<toolsets_root>/<package>/<PIN_FILE_NAME>`.
     #[must_use]
-    pub fn pin_path(&self, toolsets_root: &Path) -> PathBuf {
+    fn pin_path(&self, toolsets_root: &Path) -> PathBuf {
         toolsets_root.join(&self.package).join(PIN_FILE_NAME)
     }
 
     /// Constructs a `ToolsetPinRecord` for use in tests and integration fixtures.
     ///
-    /// This constructor exists because `ToolsetPinRecord` is `#[non_exhaustive]`
-    /// — struct expressions are only legal within the defining crate.  External
+    /// This constructor exists because `ToolsetPinRecord` is `#[non_exhaustive]`:
+    /// struct expressions are only legal within the defining crate.  External
     /// test code (e.g. sibling runtime-layer unit tests) needs a way to build a
     /// pin without going through the full install pipeline.
     ///
-    /// Only available under `#[cfg(any(test, feature = "test-helpers"))]` — not
+    /// Only available under `#[cfg(any(test, feature = "test-helpers"))]`, not
     /// reachable from production binaries.
     ///
     /// # Examples
@@ -226,7 +174,6 @@ impl ToolsetPinRecord {
     }
 }
 
-/// The stored form of a pin record: the version, the record, and its tag.
 #[derive(Serialize)]
 struct StoredPinOut<'a> {
     v: u32,
@@ -235,11 +182,8 @@ struct StoredPinOut<'a> {
     tag: String,
 }
 
-/// The parse target of a stored pin record.
-///
-/// Every field is optional or defaulted so that a record of an earlier format
-/// parses and is then refused as unverifiable, while an unknown field is a
-/// malformed record.
+/// Missing fields are accepted here, so that a record of an earlier format is
+/// refused as unverifiable and not as malformed.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StoredPin {
@@ -256,10 +200,8 @@ struct StoredPin {
     tag: Option<String>,
 }
 
-/// Feeds `bytes` to `mac` behind its length as a big-endian `u32`.
-///
-/// Returns `None` when the length does not fit a `u32`; no record field the
-/// install writes comes near that bound.
+/// Feeds a field behind its length as a big-endian `u32`, or returns `None` when
+/// the length does not fit.
 fn put_bytes(mac: &mut HmacSha256, bytes: &[u8]) -> Option<()> {
     let len = u32::try_from(bytes.len()).ok()?;
     mac.update(&len.to_be_bytes());
@@ -267,17 +209,19 @@ fn put_bytes(mac: &mut HmacSha256, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Feeds a list's element count to `mac` as a big-endian `u32`.
 fn put_count(mac: &mut HmacSha256, count: usize) -> Option<()> {
     let count = u32::try_from(count).ok()?;
     mac.update(&count.to_be_bytes());
     Some(())
 }
 
-/// The HMAC over the tag preimage of `record` under `key`, ready to finalize
-/// or to verify a tag.
+/// Computes the tag of a record.
 ///
-/// Returns `None` when a field length or a list count does not fit a `u32`.
+/// The tag covers [`PIN_TAG_DOMAIN`] and then each record field in declaration
+/// order. Texts are prefixed by their byte length and lists by their element
+/// count, so moving bytes between fields changes the tag.
+///
+/// Returns `None` when a length or a count does not fit a `u32`.
 fn tag_mac(record: &ToolsetPinRecord, key: &PinKey) -> Option<HmacSha256> {
     let mut mac = HmacSha256::new_from_slice(key.0.as_ref()).ok()?;
     mac.update(PIN_TAG_DOMAIN);
@@ -299,17 +243,6 @@ fn tag_mac(record: &ToolsetPinRecord, key: &PinKey) -> Option<HmacSha256> {
     Some(mac)
 }
 
-/// Whether `s` is exactly 64 lowercase hex characters.
-fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Serialises `record` in its stored form, tagged under `key`.
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::Io`]: a field is too long to encode, or the JSON
-///   serialisation fails.
 fn encode_pin(record: &ToolsetPinRecord, key: &PinKey) -> Result<String, ToolsetInstallError> {
     let tag = tag_mac(record, key)
         .ok_or_else(|| {
@@ -328,19 +261,10 @@ fn encode_pin(record: &ToolsetPinRecord, key: &PinKey) -> Result<String, Toolset
         .map_err(|e| ToolsetInstallError::from_io(std::io::Error::other(e.to_string())))
 }
 
-/// Writes a pin record atomically (temp+rename, same filesystem), tagged
-/// under `key`.
+/// Writes a tagged record below `toolsets_root` and syncs it to disk.
 ///
-/// Steps:
-/// 1. Serialise `record` with its version and tag to JSON.
-/// 2. Write to a temp file inside `toolsets_root` (same FS → rename is atomic).
-/// 3. Rename temp → `record.pin_path(toolsets_root)`.
-///
-/// If the rename fails, the temp file is removed and the error is returned.
-///
-/// # Errors
-///
-/// - [`ToolsetInstallError::Io`] — serialisation, write, or rename fails.
+/// An install passes its staging directory. The temporary file lies there too, so
+/// that the rename stays on one file system.
 pub(crate) fn write_pin_atomic(
     record: &ToolsetPinRecord,
     toolsets_root: &Path,
@@ -350,7 +274,6 @@ pub(crate) fn write_pin_atomic(
 
     let target_path = record.pin_path(toolsets_root);
 
-    // Write to a temp file inside toolsets_root (same FS).
     let tmp =
         tempfile::NamedTempFile::new_in(toolsets_root).map_err(ToolsetInstallError::from_io)?;
     {
@@ -360,14 +283,13 @@ pub(crate) fn write_pin_atomic(
             .map_err(ToolsetInstallError::from_io)?;
         writer.flush().map_err(ToolsetInstallError::from_io)?;
     }
+    sync_file(tmp.as_file(), &target_path).map_err(ToolsetInstallError::from_io)?;
 
-    // Atomic rename.
     tmp.persist(&target_path).map_err(|e| {
-        // persist returns a PersistError; extract the io::Error.
+        // Dropping the rest of `e` deletes the temporary file.
         ToolsetInstallError::from_io(e.error)
     })?;
-
-    Ok(())
+    sync_parent_dir(&target_path).map_err(ToolsetInstallError::from_io)
 }
 
 /// Writes `record` as an installed toolset's pin record, tagged under `key`,
@@ -388,6 +310,16 @@ pub fn write_pin_for_test(
     std::fs::create_dir_all(toolsets_root.join(&record.package))
         .map_err(ToolsetInstallError::from_io)?;
     write_pin_atomic(record, toolsets_root, key)
+}
+
+/// Builds the manifest shared by installation and lease fixtures.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn manifest_for_test(package: &str, capabilities: &[&str]) -> String {
+    format!(
+        "---\nname: {package}\ndescription: test toolset.\nmetadata:\n  \
+         stellar-agent-capabilities: {}\n---\n\nBody.\n",
+        capabilities.join(" ")
+    )
 }
 
 /// Writes an installed toolset as an install leaves it: a `TOOLSET.md` for
@@ -413,11 +345,7 @@ pub fn write_toolset_for_test(
     install_id: &str,
     key: &PinKey,
 ) -> Result<ToolsetPinRecord, ToolsetInstallError> {
-    let manifest = format!(
-        "---\nname: {package}\ndescription: test toolset.\nmetadata:\n  \
-         stellar-agent-capabilities: {}\n---\n\nBody.\n",
-        capabilities.join(" ")
-    );
+    let manifest = manifest_for_test(package, capabilities);
     let toolset_dir = toolsets_root.join(package);
     std::fs::create_dir_all(&toolset_dir).map_err(ToolsetInstallError::from_io)?;
     std::fs::write(toolset_dir.join("TOOLSET.md"), &manifest)
@@ -444,52 +372,61 @@ pub fn write_toolset_for_test(
     Ok(record)
 }
 
-/// Reads and verifies the pin record for `package` from `toolsets_root`.
+/// Reads the pin record of `package` and verifies its tag under `key`.
 ///
-/// Validates `package` against the `[a-z0-9-]` charset BEFORE constructing
-/// any filesystem path: a `package` value containing `/`, `\`, `.`, `..`, or
-/// any character outside `[a-z0-9-]` is rejected immediately with
-/// [`ToolsetInstallError::InvalidPackageName`] and produces NO filesystem path
-/// join.
+/// Returns `None` when the toolset has no record. The name is checked before it
+/// becomes part of a path, so a name such as `../x` cannot read another file.
 ///
-/// Returns `None` if the pin file does not exist (toolset not installed).
-/// Otherwise the record is returned only when its tag verifies under `key`,
-/// it names `package`, its install identity is 32 lowercase hex characters, and
-/// its `TOOLSET.md` digest is 64 lowercase hex characters. The tag is compared
-/// in constant time.
+/// The tag authenticates the returned fields, not the JSON text of the file. A
+/// capability token that this version does not know is dropped before the check,
+/// so adding one to the file is not noticed.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::InvalidPackageName`]: `package` fails the
-///   `[a-z0-9-]` charset validation.
-/// - [`ToolsetInstallError::PinRecordMalformed`]: the pin file exists but is
-///   not a pin record, names another package, or carries a malformed digest or
-///   install identity.
-/// - [`ToolsetInstallError::PinRecordUnverifiable`]: `key` is `None`, the
-///   record is not version 3, its tag, digest or install identity is missing, or its tag does
-///   not verify under `key`.
-/// - [`ToolsetInstallError::Io`]: unexpected I/O error (not NotFound).
+/// - [`ToolsetInstallError::InvalidPackageName`]: `package` fails
+///   [`validate_package_name`].
+/// - [`ToolsetInstallError::PinRecordUnverifiable`]: `key` is `None`, the record
+///   has another format version, a required field is missing, or the tag does not
+///   verify.
+/// - [`ToolsetInstallError::PinRecordMalformed`]: the file is not a regular file,
+///   is too large or is not a pin record. A verified record that names another
+///   package or has a malformed digest or install identity is refused too.
+/// - [`ToolsetInstallError::Io`]: the file exists and cannot be read.
 pub fn read_pin(
     package: &str,
     toolsets_root: &Path,
     key: Option<&PinKey>,
 ) -> Result<Option<ToolsetPinRecord>, ToolsetInstallError> {
-    // Validate before ANY path join.
     validate_package_name(package)
         .map_err(|detail| ToolsetInstallError::InvalidPackageName { detail })?;
 
     let pin_path = toolsets_root.join(package).join(PIN_FILE_NAME);
 
-    let content = match std::fs::read_to_string(&pin_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ToolsetInstallError::from_io(e)),
+    let malformed = |what: std::fmt::Arguments<'_>| ToolsetInstallError::PinRecordMalformed {
+        detail: format!("{what}; {PIN_RECORD_REMEDY}"),
     };
 
-    let stored: StoredPin =
-        serde_json::from_str(&content).map_err(|_| ToolsetInstallError::PinRecordMalformed {
-            detail: format!("pin record for '{package}' is not a valid pin record"),
-        })?;
+    let content = match read_regular_file(&pin_path, FinalLink::Refuse, MAX_PIN_RECORD_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(malformed(format_args!(
+                "pin record for '{package}' exceeds {MAX_PIN_RECORD_BYTES} bytes"
+            )));
+        }
+        Err(RegularFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(RegularFileError::Io(e)) => return Err(ToolsetInstallError::from_io(e)),
+        Err(e @ RegularFileError::NotRegular) => {
+            return Err(malformed(format_args!("pin record for '{package}': {e}")));
+        }
+    };
+
+    let stored: StoredPin = serde_json::from_slice(&content).map_err(|_| {
+        malformed(format_args!(
+            "pin record for '{package}' is not a valid pin record"
+        ))
+    })?;
 
     let unverifiable = || ToolsetInstallError::PinRecordUnverifiable {
         package: package.to_owned(),
@@ -503,7 +440,7 @@ pub fn read_pin(
     else {
         return Err(unverifiable());
     };
-    if !is_lower_hex_64(&tag_hex) {
+    if !is_lower_hex(&tag_hex, TOOLSET_PACKAGE_SHASUM_HEX_LEN) {
         return Err(unverifiable());
     }
     let tag = hex::decode(&tag_hex).map_err(|_| unverifiable())?;
@@ -523,35 +460,25 @@ pub fn read_pin(
     let mac = tag_mac(&record, key).ok_or_else(unverifiable)?;
     mac.verify_slice(&tag).map_err(|_| unverifiable())?;
 
-    if record.install_id.len() != 32
-        || !record
-            .install_id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record for '{package}' carries an install identity that is not 32 lowercase hex characters"
-            ),
-        });
+    if !is_lower_hex(&record.install_id, TOOLSET_INSTALL_ID_HEX_LEN) {
+        return Err(malformed(format_args!(
+            "pin record for '{package}' carries an install identity that is not 32 lowercase hex \
+             characters"
+        )));
     }
 
     if record.package != package {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record names package '{}', stored under '{package}'",
-                stellar_agent_toolsets::sanitise_display(&record.package, 64),
-            ),
-        });
+        return Err(malformed(format_args!(
+            "pin record names package '{}', stored under '{package}'",
+            stellar_agent_toolsets::sanitise_display(&record.package, MAX_PACKAGE_NAME_LEN),
+        )));
     }
 
-    if !is_lower_hex_64(&record.toolset_md_shasum) {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record for '{package}' carries a TOOLSET.md digest that is not \
-                 64 lowercase hex characters"
-            ),
-        });
+    if !is_lower_hex(&record.toolset_md_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN) {
+        return Err(malformed(format_args!(
+            "pin record for '{package}' carries a TOOLSET.md digest that is not 64 lowercase hex \
+             characters"
+        )));
     }
 
     Ok(Some(record))
@@ -583,7 +510,7 @@ mod tests {
             capabilities: stellar_agent_toolsets::CapabilitySet::empty(),
             allowed_tools: vec![],
             toolset_md_shasum: "c".repeat(64),
-            install_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            install_id: "a".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
         }
     }
 
@@ -624,6 +551,58 @@ mod tests {
                 .unwrap();
         assert_eq!(stored["v"], 3);
         assert_eq!(stored["tag"], tag_hex(&record, &key(1)));
+    }
+
+    /// The record is synced before the rename publishes it, its directory after.
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_write_syncs_the_record_and_its_directory() {
+        use stellar_agent_core::audit_log::outbox::test_seam::{
+            SyncStep, record_syncs, take_syncs,
+        };
+        let dir = TempDir::new().unwrap();
+        let record = test_record();
+        let path = record.pin_path(dir.path());
+        record_syncs(&path);
+        write_pin_for_test(&record, dir.path(), &key(1)).unwrap();
+        assert_eq!(take_syncs(&path), [SyncStep::File, SyncStep::Directory]);
+    }
+
+    #[test]
+    fn an_oversized_pin_is_malformed() {
+        let dir = TempDir::new().unwrap();
+        let mut record = test_record();
+        record.allowed_tools = vec!["a".repeat(MAX_PIN_RECORD_BYTES as usize)];
+        write_pin_for_test(&record, dir.path(), &key(1)).unwrap();
+
+        let err = read_pin("my-toolset", dir.path(), Some(&key(1))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin record malformed: pin record for 'my-toolset' exceeds 2097152 bytes; \
+                 {PIN_RECORD_REMEDY}"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_pin_is_malformed_without_waiting() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let path = test_record().pin_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let err = stellar_agent_test_support::fifo::read_planted_fifo(&path, move || {
+            read_pin("my-toolset", &root, Some(&key(1)))
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin record malformed: pin record for 'my-toolset': the path must name a regular \
+                 file; {PIN_RECORD_REMEDY}"
+            )
+        );
     }
 
     #[test]
@@ -844,7 +823,7 @@ mod tests {
         let pkg_dir = dir.path().join("good-name");
         std::fs::create_dir_all(&pkg_dir).unwrap();
         let mut record = test_record();
-        record.package = "BADNAME!@#".to_owned();
+        record.package = "é".repeat(MAX_PACKAGE_NAME_LEN + 1);
         std::fs::write(
             pkg_dir.join(PIN_FILE_NAME),
             encode_pin(&record, &key(1)).unwrap(),
@@ -853,8 +832,16 @@ mod tests {
 
         let err = read_pin("good-name", dir.path(), Some(&key(1))).unwrap_err();
         assert!(
-            matches!(err, ToolsetInstallError::PinRecordMalformed { .. }),
+            matches!(&err, ToolsetInstallError::PinRecordMalformed { .. }),
             "expected PinRecordMalformed for a stored name other than the requested one, got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin record malformed: pin record names package '{}…', stored under 'good-name'; \
+                 {PIN_RECORD_REMEDY}",
+                "é".repeat(64)
+            )
         );
     }
 
@@ -926,7 +913,8 @@ mod tests {
         assert!(!rendered.contains("171"), "{rendered}");
     }
 
-    // `build_for_test` is only compiled in test mode; exercise all arguments.
+    // `build_for_test` is compiled under `test` or the `test-helpers` feature;
+    // every argument lands in its field.
     #[test]
     fn build_for_test_constructs_matching_record() {
         use stellar_agent_toolsets::parse_capability_value_pub;
@@ -941,7 +929,7 @@ mod tests {
             caps.clone(),
             vec!["stellar_pay".to_owned()],
             "dead".repeat(16),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "b".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
         );
 
         assert_eq!(record.package, "test-toolset");
@@ -952,6 +940,7 @@ mod tests {
         assert_eq!(record.capabilities, caps);
         assert_eq!(record.allowed_tools, vec!["stellar_pay"]);
         assert_eq!(record.toolset_md_shasum, "dead".repeat(16));
+        assert_eq!(record.install_id, "b".repeat(TOOLSET_INSTALL_ID_HEX_LEN));
     }
 
     #[test]
@@ -972,7 +961,7 @@ mod tests {
             capabilities: caps,
             allowed_tools: vec!["stellar_balances".to_owned(), "stellar_pay".to_owned()],
             toolset_md_shasum: "c".repeat(64),
-            install_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            install_id: "a".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
         };
 
         write_pin_for_test(&record, toolsets_root, &key(3)).unwrap();
@@ -1007,7 +996,7 @@ mod tests {
         let record = test_record();
         write_pin_for_test(&record, dir.path(), &key(1)).unwrap();
         edit_stored(dir.path(), &record.package, |value| {
-            value["install_id"] = "b".repeat(32).into()
+            value["install_id"] = "b".repeat(TOOLSET_INSTALL_ID_HEX_LEN).into()
         });
         assert!(matches!(
             read_pin(&record.package, dir.path(), Some(&key(1))),
@@ -1044,7 +1033,12 @@ mod tests {
     #[test]
     fn a_malformed_install_id_is_refused_without_its_value() {
         let dir = TempDir::new().unwrap();
-        for identity in ["a".repeat(31), "A".repeat(32), "g".repeat(32)] {
+        for identity in [
+            "a".repeat(TOOLSET_INSTALL_ID_HEX_LEN - 1),
+            "a".repeat(TOOLSET_INSTALL_ID_HEX_LEN + 1),
+            "A".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
+            "g".repeat(TOOLSET_INSTALL_ID_HEX_LEN),
+        ] {
             let record = ToolsetPinRecord {
                 install_id: identity.clone(),
                 ..test_record()

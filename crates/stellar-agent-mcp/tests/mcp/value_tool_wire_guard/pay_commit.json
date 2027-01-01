@@ -1,6 +1,8 @@
 {
   "ok": true,
   "data": {
+    "amount_stroops": "10000000",
+    "asset": "XLM",
     "cross_check": {
       "reason": "oracle_not_configured",
       "status": "skipped"

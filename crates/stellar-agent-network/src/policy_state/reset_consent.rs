@@ -2,14 +2,16 @@
 
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 
-use super::operations::is_lower_hex;
+use super::WindowStoreError;
 use super::store::{ResetRecord, WIRE_VERSION_OPERATIONS, WireFile};
-use super::{SHA256_HEX_LEN, WindowStoreError};
+use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
 
-/// Maximum byte length of an operator reset request identifier.
+/// The longest reset request identifier, in bytes.
 const RESET_REQUEST_ID_MAX_BYTES: usize = 128;
 
-/// One committed reset authorization, with no retained history.
+/// The latest committed reset authorization. Older ones are not kept: a reset
+/// statement binds a fresh store challenge, so an older signature cannot verify
+/// again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResetConsentRecord {
@@ -19,7 +21,8 @@ pub(super) struct ResetConsentRecord {
     pub(super) consumed_at_ms: u64,
 }
 
-/// Consent that passes owner matching and strict signature verification.
+/// A consent whose owner matched and whose signature verified. The caller builds
+/// it only after both checks.
 pub(super) struct VerifiedResetConsent {
     request_id: String,
     statement_digest: [u8; 32],
@@ -36,7 +39,6 @@ impl VerifiedResetConsent {
     }
 }
 
-/// Registration hooks for the reset authorization section.
 pub(super) struct ResetConsents;
 
 impl ResetConsents {
@@ -50,6 +52,13 @@ impl ResetConsents {
         validate_record(record)
     }
 
+    /// The consent record of the reset successor: the new one, or the stored one for
+    /// a reset without an owner signature.
+    ///
+    /// # Errors
+    ///
+    /// [`WindowStoreError::ResetConsentReplayed`] when the stored record already
+    /// carries the request id.
     pub(super) fn on_reset(
         wire: Option<&WireFile>,
         verified: Option<VerifiedResetConsent>,

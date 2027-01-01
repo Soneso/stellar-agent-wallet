@@ -6,12 +6,12 @@
 //! A verifier migration for an `External(old_verifier_addr, key_data)` signer
 //! is a two-step pair at the OZ level:
 //!
-//! 1. `remove_signer(rule_id, signer_id)` — removes the `External` signer with
+//! 1. `remove_signer(rule_id, signer_id)`: removes the `External` signer with
 //!    the old verifier address.
 //!    OZ reference: `packages/accounts/src/smart_account/mod.rs:405-408`
 //!    (SHA `a9c4216`).
 //!
-//! 2. `add_signer(rule_id, Signer::External(new_verifier_addr, key_data))` — adds a
+//! 2. `add_signer(rule_id, Signer::External(new_verifier_addr, key_data))`: adds a
 //!    new `External` signer with the new verifier address, preserving the same
 //!    key data (public key bytes).
 //!    OZ reference: `packages/accounts/src/smart_account/mod.rs:374-377`
@@ -64,9 +64,10 @@
 //!
 //! A failure after a pair's removal was sent returns the add that completes
 //! the pair as [`MigrationSubmitResult::pending_add`]. Running that add with
-//! `smart-account signers add` completes the pair; when the removal's state
-//! row was not written, or its outcome is unknown, `smart-account signers
-//! refresh --accept-divergence` records the chain state first. A re-run of
+//! `smart-account signers add` completes the pair; when the audit log did not
+//! confirm the removal's rows, the chain changed after it, or its outcome is
+//! unknown, `smart-account signers refresh` records the chain state first. A
+//! re-run of
 //! `migrate-verifier` does not find a removed signer: the planner matches the
 //! signers the rule holds. It migrates the signers no pair has started. The
 //! dry-run envelope surfaces this hazard as a `warnings` field so the
@@ -85,11 +86,11 @@
 //!
 //! # Reference cross-check
 //!
-//! - OZ `packages/accounts/src/smart_account/mod.rs:374-408` (SHA `a9c4216`) —
+//! - OZ `packages/accounts/src/smart_account/mod.rs:374-408` (SHA `a9c4216`),
 //!   `add_signer` / `remove_signer` entrypoints.
-//! - OZ `packages/accounts/src/smart_account/storage.rs:96-102` (SHA `a9c4216`) —
+//! - OZ `packages/accounts/src/smart_account/storage.rs:96-102` (SHA `a9c4216`),
 //!   `Signer::External(Address, Bytes)` contracttype shape.
-//! - OZ `packages/accounts/src/smart_account/mod.rs:511-513` (SHA `a9c4216`) —
+//! - OZ `packages/accounts/src/smart_account/mod.rs:511-513` (SHA `a9c4216`),
 //!   `ExecutionEntryPoint::execute` single-target call; CAP-46 single-op invariant.
 //!
 //! # Why remove+add pairs (not a single atomic replace)
@@ -97,12 +98,12 @@
 //! There is no atomic "replace verifier" primitive in OZ v0.7.2. A single-tx
 //! bundle is not possible for two independent reasons:
 //!
-//! 1. **CAP-46 invariant** — Stellar restricts every Soroban transaction to
+//! 1. **CAP-46 invariant.** Stellar restricts every Soroban transaction to
 //!    exactly one `InvokeHostFunctionOp` (confirmed at OZ
 //!    `packages/accounts/src/smart_account/mod.rs:511-513` SHA `a9c4216`). A
 //!    single transaction cannot bundle a `remove_signer` + `add_signer` pair.
 //!
-//! 2. **OZ v0.7.2 surface absence** — OZ `stellar-contracts` v0.7.2 has no
+//! 2. **OZ v0.7.2 surface absence.** OZ `stellar-contracts` v0.7.2 has no
 //!    `update_verifier`, `replace_signer`, or `set_context_rule` entrypoint.
 //!    Migration is necessarily a remove+add pair per affected External signer.
 //!
@@ -116,17 +117,20 @@
 //! destination alone. The `SaVerifierMigrated` tx-hash field is the
 //! first-8-last-8 redaction of the confirmed add transaction hash.
 
-use stellar_xdr::{
-    HostFunction, InvokeContractArgs, ScAddress, ScBytes, ScSymbol, ScVal, ScVec, VecM,
-};
+use stellar_xdr::{HostFunction, InvokeContractArgs, ScAddress, ScSymbol, ScVal, VecM};
 use tracing::{debug, info, warn};
 
 use crate::SaError;
-use crate::error::MIGRATION_PHASES;
+use crate::error::{
+    MIGRATION_PHASE_PLAN_BUILD, MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
+    MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN, MIGRATION_PHASE_SUBMIT_SIMULATE,
+};
 use crate::managers::rules::{ContextRuleManager, ContextRuleManagerConfig, scaddress_to_strkey};
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::managers::signers::decode_signer_scval_full;
 use crate::managers::signers::{
-    DecodedOnChainSigner, PairFailure, SignersManager, context_rule_list_items,
-    decode_signer_scval_full, fetch_observed_executable, simulate_read_only,
+    DecodedOnChainSigner, PairFailure, SignersManager, decode_context_rule_signers,
+    encode_external_signer_scval, fetch_observed_executable, simulate_read_only,
     verifier_hash_allowlisted,
 };
 use crate::managers::verifiers::{
@@ -176,6 +180,9 @@ pub struct SignerMigrationStep {
     /// on the smart-account contract. OZ:
     /// `packages/accounts/src/smart_account/mod.rs:374-377` (SHA `a9c4216`).
     pub add_host_function: HostFunction,
+    /// The `key_data` the add restores: the source signer's full key data,
+    /// public on chain.
+    pub key_data: Vec<u8>,
 }
 
 /// Per-rule migration entry within a [`MigrationPlan`].
@@ -200,7 +207,7 @@ pub struct RuleMigration {
 impl RuleMigration {
     /// Number of transactions required to migrate this rule.
     ///
-    /// `2 * signer_steps.len()` — one `remove_signer` tx + one `add_signer` tx per step.
+    /// `2 * signer_steps.len()` (one `remove_signer` tx and one `add_signer` tx per step).
     #[must_use]
     pub fn transaction_count(&self) -> usize {
         self.signer_steps.len().saturating_mul(2)
@@ -238,8 +245,8 @@ pub struct MigrationPlan {
     /// Allowlist audit status of the destination verifier.
     ///
     /// Guaranteed to be [`VerifierAuditStatus::Audited`],
-    /// [`VerifierAuditStatus::Provisional`], or [`VerifierAuditStatus::Unaudited`]
-    /// — preflight refuses `Revoked` / `Retired`.
+    /// [`VerifierAuditStatus::Provisional`], or [`VerifierAuditStatus::Unaudited`];
+    /// preflight refuses `Revoked` / `Retired`.
     pub destination_audit_status: VerifierAuditStatus,
     /// Per-request correlation identifier (UUIDv4).
     pub request_id: String,
@@ -262,7 +269,7 @@ pub struct MigrationPlan {
     /// Rule IDs present in the local audit log as installed but absent from the
     /// on-chain enumeration returned by `list_active_context_rules`.
     ///
-    /// A non-empty vector indicates an audit-log / on-chain desync — either the
+    /// A non-empty vector indicates an audit-log / on-chain desync: either the
     /// rule was deleted on-chain without a matching audit-log row, or the RPC
     /// silently suppressed a live rule from the enumeration (possible malicious-RPC drop).
     ///
@@ -360,25 +367,32 @@ pub struct SignerStepSubmitOutcome {
 ///
 /// - the removal confirmed and was recorded, and the add failed: the
 ///   `signers add` alone completes the pair;
-/// - the removal confirmed and its state row was not written
-///   (`sa.baseline_write_failed`), or the chain differs from the pair's
-///   newest state row (`sa.signer_set_diverged`): `signers refresh
-///   --accept-divergence` records the chain state, then the `signers add`
-///   completes the pair;
+/// - the removal confirmed, and a row of it was not confirmed by the audit
+///   log (`sa.baseline_write_failed`, `sa.pin_record_write_failed`) or the
+///   signers differ from the recorded state (`sa.signer_set_diverged`):
+///   `signers refresh`, then the `signers add`. The refresh drops the one
+///   verifier pin of a rule without an `External` signer, and the add pins the
+///   destination. A record with more than one verifier pin keeps its pins, and
+///   the rule needs a reinstall;
 /// - the removal's outcome is unknown (`remove_confirmed` false): once the
 ///   removal is confirmed on chain, the refresh then the `signers add`
 ///   complete the pair. A removal that is not found leaves the signer in
 ///   place, and a re-run of `migrate-verifier` migrates it;
 /// - the add's outcome is unknown (`add_tx_hash` set): once the add is
-///   confirmed, the refresh records the chain state. An add that is not
-///   found is completed with the `signers add`.
+///   confirmed, the refresh. An add that is not found is completed with the
+///   `signers add`.
 ///
-/// The rule's pin record names the destination verifier from the moment
-/// the removal was sent. Until the add lands, a signing under the rule
-/// refuses with `sa.verifier_hash_drift` for a source signer still on the
-/// rule. On a rule with remaining source signers, a re-run of
-/// `migrate-verifier` migrates them after the refresh or the wait, and the
-/// `signers add` runs last.
+/// The refresh runs without `--accept-divergence` in every case, because no
+/// error proves that the log misses the removal. When it refuses, the
+/// comparison of [`crate::error::signer_refresh_review`] decides.
+///
+/// The pair repoints the rule's pin record to the destination verifier once
+/// the removal was sent; `rules verify-pins` shows the record when that write
+/// failed. While the record names the destination and the add has not landed,
+/// a signing under the rule refuses with `sa.verifier_hash_drift` for a
+/// source signer still on the rule. On a rule with remaining source signers,
+/// a re-run of `migrate-verifier` migrates them after the refresh or the wait,
+/// and the `signers add` runs last.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAddStep {
@@ -403,7 +417,7 @@ pub struct PendingAddStep {
 
 impl PendingAddStep {
     /// The pending add of a pair whose removal `remove_tx_hash` was sent.
-    pub(crate) fn new(
+    pub(super) fn new(
         rule_id: u32,
         signer_id: u32,
         to_verifier_addr: ScAddress,
@@ -424,7 +438,7 @@ impl PendingAddStep {
 
     /// This pending add with the hash of an add sent with an unknown
     /// outcome, `None` when the add was not sent.
-    pub(crate) fn with_add_tx_hash(mut self, add_tx_hash: Option<String>) -> Self {
+    pub(super) fn with_add_tx_hash(mut self, add_tx_hash: Option<String>) -> Self {
         self.add_tx_hash = add_tx_hash;
         self
     }
@@ -523,21 +537,22 @@ impl MigrationPlan {
     /// destination alone), `SaSignerAddedV2` and `SaVerifierMigrated`, in that
     /// order, under the rule's lock. A comparison that finds the chain changed
     /// and a confirmed step whose state is not the intended one write a
-    /// `SaSignerSetDiverged` row. The two state rows are required; the pins
-    /// row and `SaVerifierMigrated` are logged and skipped when the audit log
-    /// refuses them.
+    /// `SaSignerSetDiverged` row. The two state rows and the pins row are
+    /// required: a pair whose removal confirmed stops when one of the
+    /// removal's rows is refused. `SaVerifierMigrated` is logged and skipped
+    /// when the audit log refuses it.
     ///
     /// # Arguments
     ///
     /// - `signer`: the source-account signer (G-key) authorising the
     ///   transactions; it must be a Delegated signer of each migrating rule.
-    /// - `signers_manager` — provides the RPC client, network passphrase, timeout,
+    /// - `signers_manager`: provides the RPC client, network passphrase, timeout,
     ///   and audit writer.  Must be the same manager used to build the plan.
-    /// - `request_id` — per-request UUID for audit-row correlation.
+    /// - `request_id`: per-request UUID for audit-row correlation.
     ///
     /// # Errors
     ///
-    /// The failed pair's error is returned as the step raised it:
+    /// After a signed request, match these errors through [`SaError::inner`].
     ///
     /// - [`SaError::SignerSetMissingBaseline`] /
     ///   [`SaError::SignerSetBaselineLegacy`]: the rule has no version-2
@@ -550,11 +565,13 @@ impl MigrationPlan {
     ///   preconditions; nothing is sent.
     /// - [`SaError::BaselineWriteFailed`]: a confirmed step's state was not
     ///   observed or not recorded.
+    /// - [`SaError::PinRecordWriteFailed`]: a confirmed removal's pin row was
+    ///   not written, or the pin record could not be read.
     /// - [`SaError::AuditLog`] / [`SaError::NetworkRpcDivergence`]: a
     ///   comparison met an audit-log integrity error or endpoints that
     ///   disagree.
     /// - [`SaError::PolicyHashDrift`] / [`SaError::PinnedPolicyAbsent`] /
-    ///   [`SaError::PinCheckUnavailable`]: the drift check of the migrating
+    ///   [`SaError::PolicyPinMissing`] / [`SaError::PinCheckUnavailable`]: the drift check of the migrating
     ///   rule refused a step before signing. The check skips the rule's
     ///   verifiers, so no verifier finding is returned.
     /// - [`SaError::SubmissionUnresolved`]: a step was sent and its outcome
@@ -591,10 +608,7 @@ impl MigrationPlan {
         let smart_account_strkey = match scaddress_to_strkey(&self.smart_account) {
             Ok(s) => s,
             Err(e) => {
-                // `C_UNKNOWN` is the canonical shape-compliant sentinel for an
-                // unredactable contract address. It is preserved as-is via
-                // `from_already_redacted`; if the sentinel format changes,
-                // re-run it through `redact_strkey_first5_last5` here.
+                // Passed through `from_already_redacted` unchanged.
                 let redacted = "C_UNKNOWN".to_owned();
                 return MigrationSubmitResult {
                     successful_steps: vec![],
@@ -603,7 +617,7 @@ impl MigrationPlan {
                         // Strkey encoding failure is local (pre-simulate), but
                         // routes to submit_simulate so migration submit has one
                         // unified pre-send failure class.
-                        phase: MIGRATION_PHASES[3], // "submit_simulate"
+                        phase: MIGRATION_PHASE_SUBMIT_SIMULATE,
                         smart_account_redacted: RedactedStrkey::from_already_redacted(redacted),
                         detail: format!("smart_account strkey encoding failed: {e}"),
                         request_id: request_id.to_owned(),
@@ -623,7 +637,7 @@ impl MigrationPlan {
         let from_hash = WasmHashPin::new(self.from_hash);
         let to_hash = WasmHashPin::new(self.to_hash);
 
-        // Resolve the source pubkey once — reused across all steps.
+        // Resolve the source pubkey once and reuse it across all steps.
         let source_pubkey = match signer.public_key().await {
             Ok(pk) => pk,
             Err(e) => {
@@ -660,16 +674,15 @@ impl MigrationPlan {
 
                 // Extract invoke_args from both pre-formed host functions
                 // before anything is sent.
-                let decoded = pair_invoke_args(step).map_err(|detail| {
-                    SaError::VerifierMigrationFailed {
-                        phase: MIGRATION_PHASES[3], // "submit_simulate"
+                let decoded =
+                    pair_invoke_args(step).map_err(|detail| SaError::VerifierMigrationFailed {
+                        phase: MIGRATION_PHASE_SUBMIT_SIMULATE,
                         smart_account_redacted: RedactedStrkey::from_already_redacted(
                             smart_account_redacted.clone(),
                         ),
                         detail,
                         request_id: request_id.to_owned(),
-                    }
-                });
+                    });
                 let (remove_args, add_args) = match decoded {
                     Ok(args) => args,
                     Err(error) => {
@@ -824,7 +837,9 @@ fn extract_invoke_args(host_function: &HostFunction) -> Result<(&'static str, Ve
 /// production binaries.
 #[cfg(any(test, feature = "test-helpers"))]
 impl SignerMigrationStep {
-    /// Constructs a `SignerMigrationStep` for testing.
+    /// Constructs a `SignerMigrationStep` for testing. The key data is the
+    /// `Bytes` item of the add argument's `External` signer, empty for any
+    /// other add argument.
     ///
     /// # Panics
     ///
@@ -836,11 +851,21 @@ impl SignerMigrationStep {
         remove_host_function: HostFunction,
         add_host_function: HostFunction,
     ) -> Self {
+        let key_data = match &add_host_function {
+            HostFunction::InvokeContract(invoke) => {
+                match invoke.args.get(1).map(decode_signer_scval_full) {
+                    Some(Ok(DecodedOnChainSigner::External { key_data, .. })) => key_data,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
         Self {
             signer_id,
             current_hash: WasmHashPin::new(current_hash),
             remove_host_function,
             add_host_function,
+            key_data,
         }
     }
 }
@@ -1025,12 +1050,12 @@ impl<'a> MigrationPlanner<'a> {
     ///
     /// # Arguments
     ///
-    /// - `smart_account` — the smart-account contract's [`ScAddress`].
-    /// - `from_hash` — SHA-256 of the source verifier WASM (32 bytes). Identifies
+    /// - `smart_account`: the smart-account contract's [`ScAddress`].
+    /// - `from_hash`: SHA-256 of the source verifier WASM (32 bytes). Identifies
     ///   which `External` signers are candidates.
-    /// - `to_verifier_addr` — destination verifier contract address. The planner
+    /// - `to_verifier_addr`: destination verifier contract address. The planner
     ///   queries its WASM hash from chain and validates against [`VERIFIER_ALLOWLIST`].
-    /// - `request_id` — caller-supplied UUID for audit-log correlation.
+    /// - `request_id`: caller-supplied UUID for audit-log correlation.
     ///
     /// # Pre-flight gates (fail-CLOSED)
     ///
@@ -1044,15 +1069,15 @@ impl<'a> MigrationPlanner<'a> {
     ///
     /// # Errors
     ///
-    /// - [`SaError::VerifierMigrationFailed`] with `phase: "preflight_destination_unknown"` —
+    /// - [`SaError::VerifierMigrationFailed`] with `phase: "preflight_destination_unknown"`:
     ///   destination hash not in [`VERIFIER_ALLOWLIST`].
-    /// - [`SaError::VerifierMigrationFailed`] with `phase: "preflight_destination_mutable"` —
+    /// - [`SaError::VerifierMigrationFailed`] with `phase: "preflight_destination_mutable"`:
     ///   destination contract has an admin/owner key in instance storage.
-    /// - [`SaError::VerifierMigrationFailed`] with `phase: "plan_build"` —
+    /// - [`SaError::VerifierMigrationFailed`] with `phase: "plan_build"`:
     ///   RPC failure during rule enumeration or hash fetch.
-    /// - [`SaError::VerifierWasmRevoked`] — destination is allowlisted but revoked.
-    /// - [`SaError::VerifierWasmRetired`] — destination is allowlisted but retired.
-    /// - [`SaError::NetworkRpcDivergence`] — primary and secondary RPC disagree.
+    /// - [`SaError::VerifierWasmRevoked`]: destination is allowlisted but revoked.
+    /// - [`SaError::VerifierWasmRetired`]: destination is allowlisted but retired.
+    /// - [`SaError::NetworkRpcDivergence`]: primary and secondary RPC disagree.
     pub async fn build(
         &self,
         smart_account: ScAddress,
@@ -1094,7 +1119,7 @@ impl<'a> MigrationPlanner<'a> {
             .map_err(|e| match e {
                 SaError::ContractInstanceUnsupported { .. } => e,
                 other => SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2], // "plan_build"
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted.clone(),
                     ),
@@ -1105,7 +1130,7 @@ impl<'a> MigrationPlanner<'a> {
 
         let to_hash = observation.observed.effective_hash().ok_or_else(|| {
             SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[0], // "preflight_destination_unknown"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1122,7 +1147,7 @@ impl<'a> MigrationPlanner<'a> {
             .iter()
             .find(|e| e.wasm_hash == to_hash)
             .ok_or_else(|| SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[0], // "preflight_destination_unknown"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_UNKNOWN,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1150,7 +1175,7 @@ impl<'a> MigrationPlanner<'a> {
         )
         .await
         .map_err(|e| SaError::VerifierMigrationFailed {
-            phase: MIGRATION_PHASES[2], // "plan_build"
+            phase: MIGRATION_PHASE_PLAN_BUILD,
             smart_account_redacted: RedactedStrkey::from_already_redacted(
                 smart_account_redacted.clone(),
             ),
@@ -1160,7 +1185,7 @@ impl<'a> MigrationPlanner<'a> {
 
         if matches!(mutability, MutabilityStatus::Mutable { .. }) {
             return Err(SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[1], // "preflight_destination_mutable"
+                phase: MIGRATION_PHASE_PREFLIGHT_DESTINATION_MUTABLE,
                 smart_account_redacted: RedactedStrkey::from_already_redacted(
                     smart_account_redacted.clone(),
                 ),
@@ -1209,7 +1234,7 @@ impl<'a> MigrationPlanner<'a> {
             .map_err(|e| match e {
                 e @ SaError::VerifierMigrationFailed { .. } => e,
                 other => SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2], // "plan_build"
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted.clone(),
                     ),
@@ -1289,12 +1314,11 @@ impl<'a> MigrationPlanner<'a> {
         // The audit_writer from signers_manager feeds the RPC-drop cross-check.
         let crm_config = ContextRuleManagerConfig::new(
             self.signers_manager.primary_rpc_client().url().to_owned(),
-            self.signers_manager.network_passphrase_ref(),
-            self.signers_manager.timeout_ref(),
-            self.signers_manager.chain_id_ref().to_owned(),
+            self.signers_manager.network_passphrase().to_owned(),
+            self.signers_manager.timeout(),
+            self.signers_manager.chain_id().to_owned(),
         );
-        let crm_config =
-            crm_config.with_audit_writer(self.signers_manager.audit_writer_arc_migration());
+        let crm_config = crm_config.with_audit_writer(self.signers_manager.audit_writer());
         let crm = ContextRuleManager::new(crm_config)?;
 
         let enumeration = crm
@@ -1391,7 +1415,7 @@ impl<'a> MigrationPlanner<'a> {
                 };
 
                 if observed_hash != from_hash {
-                    // Verifier hash does not match from_hash — not an affected signer.
+                    // Verifier hash does not match from_hash, so this signer is unaffected.
                     continue;
                 }
 
@@ -1403,7 +1427,7 @@ impl<'a> MigrationPlanner<'a> {
                     vec![ScVal::U32(rule_id), ScVal::U32(ext.signer_id)],
                 )
                 .map_err(|detail| SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2],
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted,
                     ),
@@ -1415,17 +1439,21 @@ impl<'a> MigrationPlanner<'a> {
                 // OZ `Signer::External(Address, Bytes)` ScVal:
                 // `ScVal::Vec([Symbol("External"), Address(new_verifier_addr), Bytes(key_data)])`
                 // `packages/accounts/src/smart_account/storage.rs:96-102` (SHA `a9c4216`).
-                let new_signer_scval =
-                    build_external_signer_scval(to_verifier_addr, &ext.key_data_full).map_err(
-                        |detail| SaError::VerifierMigrationFailed {
-                            phase: MIGRATION_PHASES[2],
-                            smart_account_redacted: RedactedStrkey::from_already_redacted(
-                                smart_account_redacted,
-                            ),
-                            detail,
-                            request_id: request_id.to_owned(),
-                        },
-                    )?;
+                let new_signer_scval = encode_external_signer_scval(
+                    to_verifier_addr.clone(),
+                    &ext.key_data_full,
+                    "Symbol(External) failed",
+                    "key_data BytesM failed",
+                    "VecM[External,addr,bytes] failed",
+                )
+                .map_err(|detail| SaError::VerifierMigrationFailed {
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
+                    smart_account_redacted: RedactedStrkey::from_already_redacted(
+                        smart_account_redacted,
+                    ),
+                    detail,
+                    request_id: request_id.to_owned(),
+                })?;
 
                 // OZ: `packages/accounts/src/smart_account/mod.rs:374-377` (SHA `a9c4216`).
                 let add_host_function = build_invoke_host_function(
@@ -1434,7 +1462,7 @@ impl<'a> MigrationPlanner<'a> {
                     vec![ScVal::U32(rule_id), new_signer_scval],
                 )
                 .map_err(|detail| SaError::VerifierMigrationFailed {
-                    phase: MIGRATION_PHASES[2],
+                    phase: MIGRATION_PHASE_PLAN_BUILD,
                     smart_account_redacted: RedactedStrkey::from_already_redacted(
                         smart_account_redacted,
                     ),
@@ -1447,6 +1475,7 @@ impl<'a> MigrationPlanner<'a> {
                     current_hash: WasmHashPin::new(from_hash),
                     remove_host_function,
                     add_host_function,
+                    key_data: ext.key_data_full,
                 });
             }
 
@@ -1475,7 +1504,6 @@ impl<'a> MigrationPlanner<'a> {
         Ok((affected, rules_skipped, audit_log_missing))
     }
 
-    /// Fetches the `get_context_rules_count` value from the primary RPC.
     /// Fetches all `External` signer data for a given rule from the primary RPC.
     ///
     /// Returns the full `ExternalSignerData` (signer_id + verifier_addr + key_data_full)
@@ -1493,12 +1521,12 @@ impl<'a> MigrationPlanner<'a> {
             "get_context_rule",
             vec![ScVal::U32(rule_id)],
             None,
-            &self.signers_manager.network_passphrase_ref(),
-            self.signers_manager.timeout_ref(),
+            self.signers_manager.network_passphrase(),
+            self.signers_manager.timeout(),
         )
         .await
         .map_err(|e| SaError::VerifierMigrationFailed {
-            phase: MIGRATION_PHASES[2],
+            phase: MIGRATION_PHASE_PLAN_BUILD,
             smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
             detail: format!("get_context_rule simulation failed: {e}"),
             request_id: request_id.to_owned(),
@@ -1518,11 +1546,11 @@ impl<'a> MigrationPlanner<'a> {
 /// Decodes all `Signer::External` entries from a `get_context_rule` simulation result.
 ///
 /// Parses the `signer_ids` and `signers` fields of the `ContextRule` `ScVal::Map`
-/// and returns [`ExternalSignerData`] for each `External(Address, Bytes)` signer.
-/// `Delegated` signers are not returned (verifier migration does not touch
-/// them). Every signer is decoded through [`decode_signer_scval_full`], and a
-/// rule is planned whole or not at all: a rule the wallet cannot read in full
-/// refuses the rule, and the planner refuses the whole plan with this error.
+/// via [`decode_context_rule_signers`] and returns [`ExternalSignerData`] for
+/// each `External(Address, Bytes)` signer. `Delegated` signers are not returned
+/// (verifier migration does not touch them). A rule is planned whole or not at
+/// all: a rule the wallet cannot read in full refuses the rule, and the planner
+/// refuses the whole plan with this error.
 ///
 /// # Errors
 ///
@@ -1543,109 +1571,42 @@ fn decode_external_signers_from_context_rule(
     smart_account_redacted: &str,
     request_id: &str,
 ) -> Result<Vec<ExternalSignerData>, SaError> {
-    let map = match val {
-        ScVal::Map(Some(m)) => m,
-        other => {
-            return Err(SaError::VerifierMigrationFailed {
-                phase: MIGRATION_PHASES[2],
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                detail: format!(
-                    "get_context_rule({rule_id}): expected ScVal::Map, got {}",
-                    scval_variant_name(&other)
-                ),
-                request_id: request_id.to_owned(),
-            });
-        }
-    };
-
     let refuse = |detail: String| SaError::VerifierMigrationFailed {
-        phase: MIGRATION_PHASES[2],
+        phase: MIGRATION_PHASE_PLAN_BUILD,
         smart_account_redacted: RedactedStrkey::from_already_redacted(smart_account_redacted),
         detail,
         request_id: request_id.to_owned(),
     };
 
-    let mut signer_ids: Option<Vec<u32>> = None;
-    let mut signers_scvals: Option<Vec<ScVal>> = None;
-
-    for entry in map.iter() {
-        let key = match &entry.key {
-            ScVal::Symbol(s) => std::str::from_utf8(s.as_slice()).unwrap_or("").to_owned(),
-            _ => continue,
-        };
-        match key.as_str() {
-            "signer_ids" => {
-                let items = context_rule_list_items(&entry.val, "signer_ids")
-                    .map_err(|e| refuse(format!("get_context_rule({rule_id}): {e}")))?;
-                let mut ids = Vec::with_capacity(items.len());
-                for (i, item) in items.into_iter().enumerate() {
-                    let ScVal::U32(n) = item else {
-                        return Err(refuse(format!(
-                            "get_context_rule({rule_id}): signer_ids[{i}] is not a u32: {}",
-                            scval_variant_name(item)
-                        )));
-                    };
-                    ids.push(*n);
-                }
-                signer_ids = Some(ids);
-            }
-            "signers" => {
-                let items = context_rule_list_items(&entry.val, "signers")
-                    .map_err(|e| refuse(format!("get_context_rule({rule_id}): {e}")))?;
-                signers_scvals = Some(items.into_iter().cloned().collect());
-            }
-            _ => {}
+    let map = match val {
+        ScVal::Map(Some(m)) => m,
+        other => {
+            return Err(refuse(format!(
+                "get_context_rule({rule_id}): expected ScVal::Map, got {}",
+                scval_variant_name(&other)
+            )));
         }
-    }
+    };
 
-    let signer_ids = signer_ids.ok_or_else(|| {
-        refuse(format!(
-            "get_context_rule({rule_id}): missing 'signer_ids' field in ContextRule map"
-        ))
-    })?;
-    let signers_scvals = signers_scvals.ok_or_else(|| {
-        refuse(format!(
-            "get_context_rule({rule_id}): missing 'signers' field in ContextRule map"
-        ))
-    })?;
-
-    // `signer_ids[i]` is the id of `signers[i]`. OZ parallel `signer_ids` /
-    // `signers` array alignment:
-    // `packages/accounts/src/smart_account/storage.rs:155-174` (SHA `a9c4216`).
-    if signer_ids.len() != signers_scvals.len() {
-        return Err(refuse(format!(
-            "get_context_rule({rule_id}): signer_ids has {} entries and signers has {}",
-            signer_ids.len(),
-            signers_scvals.len()
-        )));
-    }
+    let signers = decode_context_rule_signers(&map)
+        .map_err(|e| refuse(format!("get_context_rule({rule_id}): {e}")))?;
 
     let mut result: Vec<ExternalSignerData> = Vec::new();
-    for (i, (signer_id, sval)) in signer_ids.into_iter().zip(signers_scvals).enumerate() {
-        match decode_signer_scval_full(&sval) {
-            Ok(DecodedOnChainSigner::External {
+    for (signer_id, signer) in signers {
+        match signer {
+            DecodedOnChainSigner::External {
                 verifier_address,
                 key_data,
                 ..
-            }) => result.push(ExternalSignerData {
+            } => result.push(ExternalSignerData {
                 signer_id,
                 verifier_addr: verifier_address,
                 key_data_full: key_data,
             }),
             // Migration moves `External` signers between verifiers; a
             // delegated signer, to an account or a contract, has no verifier.
-            Ok(
-                DecodedOnChainSigner::Delegated { .. }
-                | DecodedOnChainSigner::DelegatedContract { .. },
-            ) => {}
-            Err(e) => {
-                return Err(refuse(format!(
-                    "get_context_rule({rule_id}): signer at index {i} (id {signer_id}) is not a \
-                     recognised Signer: {e}"
-                )));
-            }
+            DecodedOnChainSigner::Delegated { .. }
+            | DecodedOnChainSigner::DelegatedContract { .. } => {}
         }
     }
 
@@ -1679,32 +1640,6 @@ fn build_invoke_host_function(
     }))
 }
 
-/// Builds an OZ `Signer::External(Address, Bytes)` ScVal for the `add_signer` call.
-///
-/// # Byte-layout citation
-///
-/// `Signer::External(Address, Bytes)` ScVal encoding:
-/// `ScVal::Vec([Symbol("External"), Address(verifier_addr), Bytes(key_data)])`
-/// `packages/accounts/src/smart_account/storage.rs:96-102` (SHA `a9c4216`).
-fn build_external_signer_scval(
-    verifier_addr: &ScAddress,
-    key_data: &[u8],
-) -> Result<ScVal, String> {
-    let tag = ScVal::Symbol(
-        ScSymbol::try_from("External").map_err(|e| format!("Symbol(External) failed: {e:?}"))?,
-    );
-    let addr_val = ScVal::Address(verifier_addr.clone());
-    let key_bytes: stellar_xdr::BytesM = key_data
-        .to_vec()
-        .try_into()
-        .map_err(|e| format!("key_data BytesM failed: {e:?}"))?;
-    let bytes_val = ScVal::Bytes(ScBytes(key_bytes));
-    let vec_inner: VecM<ScVal> = vec![tag, addr_val, bytes_val]
-        .try_into()
-        .map_err(|e| format!("VecM[External,addr,bytes] failed: {e:?}"))?;
-    Ok(ScVal::Vec(Some(ScVec(vec_inner))))
-}
-
 // ── Warning builder ───────────────────────────────────────────────────────────
 
 /// Builds the `warnings` field for a [`MigrationPlan`].
@@ -1724,7 +1659,7 @@ fn build_external_signer_scval(
 /// failure of it is reported with its pending add. The warning fires at
 /// `> 2` transactions where a partial commit on one pair leaves another
 /// pair unstarted.
-pub(crate) fn build_warnings(total_transaction_count: usize) -> Vec<String> {
+fn build_warnings(total_transaction_count: usize) -> Vec<String> {
     if total_transaction_count > 2 {
         vec![format!(
             "This migration produces {total_transaction_count} separate Soroban \
@@ -1752,7 +1687,8 @@ mod tests {
     )]
 
     use super::*;
-    use stellar_xdr::{ContractId, Hash, ScAddress};
+    use crate::managers::signers::build_external_signer_scval;
+    use stellar_xdr::{ContractId, Hash, ScAddress, ScVec};
 
     // ── MigrationPlan display helpers ─────────────────────────────────────────
 
@@ -1812,6 +1748,7 @@ mod tests {
             current_hash: WasmHashPin::new([0x00; 32]),
             remove_host_function: dummy_hf(),
             add_host_function: dummy_hf(),
+            key_data: Vec::new(),
         };
         let affected_rules = vec![
             RuleMigration {
@@ -1848,39 +1785,6 @@ mod tests {
     }
 
     // ── ScVal encoding helpers ────────────────────────────────────────────────
-
-    /// `build_external_signer_scval` produces `ScVal::Vec([Symbol("External"), Address, Bytes])`.
-    ///
-    /// # Byte-layout citation
-    ///
-    /// `Signer::External(Address, Bytes)` ScVal encoding:
-    /// `packages/accounts/src/smart_account/storage.rs:96-102` (SHA `a9c4216`).
-    #[test]
-    fn build_external_signer_scval_shape() {
-        let addr = ScAddress::Contract(ContractId(Hash([0x42u8; 32])));
-        let key_data = vec![0x01u8, 0x02u8, 0x03u8];
-        let val = build_external_signer_scval(&addr, &key_data).unwrap();
-
-        let items = match val {
-            ScVal::Vec(Some(v)) => v,
-            _ => panic!("expected ScVal::Vec"),
-        };
-        let items: Vec<&ScVal> = items.iter().collect();
-        assert_eq!(items.len(), 3, "External signer ScVal must have 3 elements");
-
-        match items[0] {
-            ScVal::Symbol(s) => assert_eq!(s.as_slice(), b"External"),
-            _ => panic!("items[0] must be Symbol(\"External\")"),
-        }
-        assert!(
-            matches!(items[1], ScVal::Address(_)),
-            "items[1] must be Address"
-        );
-        assert!(
-            matches!(items[2], ScVal::Bytes(_)),
-            "items[2] must be Bytes"
-        );
-    }
 
     /// `build_invoke_host_function` produces `HostFunction::InvokeContract` with the
     /// correct function name and argument count.
@@ -1942,7 +1846,7 @@ mod tests {
     #[test]
     fn extract_invoke_args_rejects_non_invoke_contract() {
         // An UploadContractWasm HostFunction is the simplest non-InvokeContract variant.
-        // BytesM::default() is empty WASM bytes — structurally valid for this test.
+        // BytesM::default() is empty WASM bytes, which is structurally valid for this test.
         let hf = HostFunction::UploadContractWasm(stellar_xdr::BytesM::default());
         let err =
             extract_invoke_args(&hf).expect_err("non-InvokeContract HostFunction must be rejected");
@@ -2177,7 +2081,7 @@ mod tests {
         let key_data = vec![0xBBu8; 33];
 
         // Build External signer ScVal.
-        let external_scval = build_external_signer_scval(&verifier_addr, &key_data)
+        let external_scval = build_external_signer_scval(verifier_addr.clone(), &key_data)
             .expect("External ScVal must build");
 
         // Build Delegated signer ScVal: ScVal::Vec([Symbol("Delegated"), Address]).
@@ -2284,153 +2188,12 @@ mod tests {
         }
     }
 
-    /// `signer_ids` and `signers` of different lengths refuse the rule: the
-    /// lists are parallel, so the plan cannot pair every signer with its id.
-    #[test]
-    fn decode_external_signers_refuses_unequal_signer_lists() {
-        let verifier_addr = ScAddress::Contract(ContractId(Hash([0x42u8; 32])));
-        let external = build_external_signer_scval(&verifier_addr, &[0xBBu8; 33]).unwrap();
-        let val = signer_lists_map(
-            vec![ScVal::U32(10), ScVal::U32(20)],
-            vec![external.clone(), external],
-        );
-        assert_eq!(
-            decode_external_signers_from_context_rule(val, 5, "C_TESTT...TTEST", "req-006")
-                .map(|v| v.len())
-                .ok(),
-            Some(2),
-            "equal lists of two External signers decode both"
-        );
-
-        let external = build_external_signer_scval(&verifier_addr, &[0xBBu8; 33]).unwrap();
-        let val = signer_lists_map(
-            vec![ScVal::U32(10), ScVal::U32(20), ScVal::U32(30)],
-            vec![external.clone(), external],
-        );
-        let (phase, detail) = migration_failure(decode_external_signers_from_context_rule(
-            val,
-            5,
-            "C_TESTT...TTEST",
-            "req-006",
-        ));
-        assert_eq!(phase, "plan_build");
-        assert_eq!(
-            detail,
-            "get_context_rule(5): signer_ids has 3 entries and signers has 2"
-        );
-    }
-
-    /// A `signer_ids` item that is not a `u32` refuses the rule, naming its
-    /// index and variant.
-    #[test]
-    fn decode_external_signers_refuses_a_non_u32_signer_id() {
-        let verifier_addr = ScAddress::Contract(ContractId(Hash([0x42u8; 32])));
-        let external = build_external_signer_scval(&verifier_addr, &[0xBBu8; 33]).unwrap();
-        let val = signer_lists_map(
-            vec![ScVal::U32(10), ScVal::I32(20)],
-            vec![external.clone(), external],
-        );
-        let (phase, detail) = migration_failure(decode_external_signers_from_context_rule(
-            val,
-            5,
-            "C_TESTT...TTEST",
-            "req-010",
-        ));
-        assert_eq!(phase, "plan_build");
-        assert_eq!(
-            detail,
-            "get_context_rule(5): signer_ids[1] is not a u32: I32"
-        );
-    }
-
-    /// A map without a `signer_ids` or a `signers` key refuses the rule; an
-    /// absent list is not an empty one.
-    #[test]
-    fn decode_external_signers_refuses_a_missing_signer_list() {
-        use stellar_xdr::ScMapEntry;
-        let only = |key: &str| {
-            let entries: Vec<ScMapEntry> = vec![ScMapEntry {
-                key: ScVal::Symbol(ScSymbol::try_from(key).unwrap()),
-                val: ScVal::Vec(Some(ScVec(VecM::default()))),
-            }];
-            ScVal::Map(Some(entries.try_into().unwrap()))
-        };
-        let (phase, detail) = migration_failure(decode_external_signers_from_context_rule(
-            only("signers"),
-            8,
-            "C_TESTT...TTEST",
-            "req-008",
-        ));
-        assert_eq!(phase, "plan_build");
-        assert_eq!(
-            detail,
-            "get_context_rule(8): missing 'signer_ids' field in ContextRule map"
-        );
-        let (_, detail) = migration_failure(decode_external_signers_from_context_rule(
-            only("signer_ids"),
-            8,
-            "C_TESTT...TTEST",
-            "req-008",
-        ));
-        assert_eq!(
-            detail,
-            "get_context_rule(8): missing 'signers' field in ContextRule map"
-        );
-    }
-
-    /// A `signer_ids` or `signers` value that is not a `Vec` refuses the rule,
-    /// naming its variant; `Vec(None)` is an empty list.
-    #[test]
-    fn decode_external_signers_refuses_a_non_vec_signer_list() {
-        use stellar_xdr::ScMapEntry;
-        let map = |signer_ids: ScVal, signers: ScVal| {
-            let entries: Vec<ScMapEntry> = vec![
-                ScMapEntry {
-                    key: ScVal::Symbol(ScSymbol::try_from("signer_ids").unwrap()),
-                    val: signer_ids,
-                },
-                ScMapEntry {
-                    key: ScVal::Symbol(ScSymbol::try_from("signers").unwrap()),
-                    val: signers,
-                },
-            ];
-            ScVal::Map(Some(entries.try_into().unwrap()))
-        };
-        let (phase, detail) = migration_failure(decode_external_signers_from_context_rule(
-            map(ScVal::U32(1), ScVal::Vec(None)),
-            9,
-            "C_TESTT...TTEST",
-            "req-009",
-        ));
-        assert_eq!(phase, "plan_build");
-        assert_eq!(detail, "get_context_rule(9): signer_ids is not a Vec: U32");
-        let (_, detail) = migration_failure(decode_external_signers_from_context_rule(
-            map(ScVal::Vec(None), ScVal::Void),
-            9,
-            "C_TESTT...TTEST",
-            "req-009",
-        ));
-        assert_eq!(detail, "get_context_rule(9): signers is not a Vec: Void");
-        assert_eq!(
-            decode_external_signers_from_context_rule(
-                map(ScVal::Vec(None), ScVal::Vec(None)),
-                9,
-                "C_TESTT...TTEST",
-                "req-009",
-            )
-            .map(|v| v.len())
-            .ok(),
-            Some(0),
-            "absent Vec bodies are empty lists"
-        );
-    }
-
     /// A signer that does not decode refuses the rule with its index and the
     /// decoder's reason; the plan never covers part of a rule.
     #[test]
     fn decode_external_signers_refuses_an_undecodable_signer() {
         let verifier_addr = ScAddress::Contract(ContractId(Hash([0x42u8; 32])));
-        let external = build_external_signer_scval(&verifier_addr, &[0xBBu8; 33]).unwrap();
+        let external = build_external_signer_scval(verifier_addr.clone(), &[0xBBu8; 33]).unwrap();
         let unknown: VecM<ScVal> = vec![
             ScVal::Symbol(ScSymbol::try_from("Future").unwrap()),
             ScVal::Address(verifier_addr),
@@ -2455,7 +2218,7 @@ mod tests {
         );
     }
 
-    // ── MigrationPlan hash display — all-zero boundary ────────────────────────
+    // ── MigrationPlan hash display (all-zero boundary) ────────────────────────
 
     /// `from_hash_first8` returns 16 zero chars for an all-zero `from_hash`.
     ///
@@ -2511,33 +2274,6 @@ mod tests {
         );
     }
 
-    // ── build_external_signer_scval with empty key_data ───────────────────────
-
-    /// `build_external_signer_scval` succeeds with empty key_data.
-    ///
-    /// A zero-byte key payload is structurally valid (BytesM allows zero length);
-    /// the resulting ScVal must carry an empty `Bytes(ScBytes([]))`.
-    #[test]
-    fn build_external_signer_scval_with_empty_key_data() {
-        let addr = ScAddress::Contract(ContractId(Hash([0u8; 32])));
-        let val = build_external_signer_scval(&addr, &[]).expect("empty key_data must build");
-        let items = match val {
-            ScVal::Vec(Some(v)) => v,
-            _ => panic!("expected ScVal::Vec"),
-        };
-        let items: Vec<&ScVal> = items.iter().collect();
-        assert_eq!(items.len(), 3);
-        match items[2] {
-            ScVal::Bytes(ScBytes(b)) => {
-                assert!(
-                    b.is_empty(),
-                    "Bytes payload must be empty for empty key_data"
-                );
-            }
-            _ => panic!("items[2] must be Bytes"),
-        }
-    }
-
     // ── MigrationPlan::total_transaction_count with single rule ──────────────
 
     /// `total_transaction_count` returns `2` for a single rule with one signer step.
@@ -2558,6 +2294,7 @@ mod tests {
             current_hash: WasmHashPin::new([0xde; 32]),
             remove_host_function: dummy_hf(),
             add_host_function: dummy_hf(),
+            key_data: Vec::new(),
         };
         let rule = RuleMigration {
             rule_id: 0,
@@ -2720,7 +2457,7 @@ mod tests {
         let sym = |s: &str| ScVal::Symbol(ScSymbol::try_from(s).unwrap());
         let vec_scval = |items: Vec<ScVal>| ScVal::Vec(Some(ScVec(items.try_into().unwrap())));
         let external_signer =
-            build_external_signer_scval(&from_verifier_addr, &[0x44; 65]).unwrap();
+            build_external_signer_scval(from_verifier_addr.clone(), &[0x44; 65]).unwrap();
         let rule_scval = ScVal::Map(Some(ScMap(
             vec![
                 ScMapEntry {

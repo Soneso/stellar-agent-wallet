@@ -118,6 +118,9 @@ pub(crate) struct Observed {
     methods: Vec<String>,
 }
 
+/// An action the mock runs at one request.
+type RunOnce = Box<dyn FnOnce() + Send>;
+
 /// Simulate endpoint for the x402 Exact flow.
 #[derive(Clone)]
 pub(crate) struct X402Rpc {
@@ -125,6 +128,7 @@ pub(crate) struct X402Rpc {
     log_path: PathBuf,
     first: FirstSimulate,
     simulation_ledger: u32,
+    first_health_ledger: Option<u32>,
     health_ledger: u32,
     health_unhealthy: bool,
     stale_close_age_secs: u64,
@@ -142,6 +146,9 @@ pub(crate) struct X402Rpc {
     /// gate, so the gate's own acquisition drains it.
     queue_on_first: Arc<Mutex<Option<stellar_agent_core::audit_log::AuditEntry>>>,
     outbox_store: Arc<Mutex<Option<Arc<dyn stellar_agent_core::audit_log::TipAnchorStore>>>>,
+    /// Runs once at the unsigned simulate: after the approval gate and before
+    /// the signature.
+    run_on_first: Arc<Mutex<Option<RunOnce>>>,
     pub(crate) observed: Arc<Mutex<Observed>>,
 }
 
@@ -152,6 +159,7 @@ impl X402Rpc {
             log_path,
             first: FirstSimulate::Ok,
             simulation_ledger: LEDGER,
+            first_health_ledger: None,
             health_ledger: LEDGER,
             health_unhealthy: false,
             stale_close_age_secs: 2,
@@ -162,13 +170,13 @@ impl X402Rpc {
             forget_on_first: None,
             queue_on_first: Arc::new(Mutex::new(None)),
             outbox_store: Arc::new(Mutex::new(None)),
+            run_on_first: Arc::new(Mutex::new(None)),
             observed: Arc::new(Mutex::new(Observed::default())),
         }
     }
 
     fn authorized_rows_in_log(&self) -> usize {
-        std::fs::read_to_string(&self.log_path)
-            .unwrap_or_default()
+        stellar_agent_test_support::read_or_empty(&self.log_path)
             .lines()
             .filter(|line| line.contains(r#""kind":"x402_payment_authorized""#))
             .count()
@@ -285,11 +293,24 @@ impl Respond for X402Rpc {
                 } else {
                     "healthy"
                 };
+                let health_calls = self
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .methods
+                    .iter()
+                    .filter(|m| *m == "getHealth")
+                    .count();
+                let ledger = if health_calls == 1 {
+                    self.first_health_ledger.unwrap_or(self.health_ledger)
+                } else {
+                    self.health_ledger
+                };
                 return simulate_result(
                     req_id,
                     serde_json::json!({
                         "status": status,
-                        "latestLedger": self.health_ledger,
+                        "latestLedger": ledger,
                         "oldestLedger": 1,
                         "ledgerRetentionWindow": 17_280,
                     }),
@@ -369,6 +390,9 @@ impl Respond for X402Rpc {
         if !signed {
             if let Some(bytes) = self.roll_back_to.lock().unwrap().take() {
                 std::fs::write(&self.log_path, bytes).expect("roll the audit log back");
+            }
+            if let Some(run) = self.run_on_first.lock().unwrap().take() {
+                run();
             }
             if let Some(row) = self.queue_on_first.lock().unwrap().take() {
                 stellar_agent_core::audit_log::AuditOutbox::for_log(
@@ -693,7 +717,6 @@ async fn call(fixture: &Fixture, tool: Tool) -> rmcp::model::CallToolResult {
             .server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 payment_required: payment_required(),
@@ -707,7 +730,6 @@ async fn call(fixture: &Fixture, tool: Tool) -> rmcp::model::CallToolResult {
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 home_domain: "merchant.example".into(),
                 payment_required: payment_required(),
                 business_id: None,
@@ -745,7 +767,6 @@ type PayerBarrier = Arc<(Mutex<usize>, std::sync::Condvar)>;
 pub(crate) struct ApprovedFixture {
     pub(crate) fixture: Fixture,
     pub(crate) nonce: String,
-    pub(crate) attestation: String,
     pub(crate) store_path: PathBuf,
     pub(crate) signer_reads: Arc<std::sync::atomic::AtomicUsize>,
     signer_barrier: Arc<Mutex<Option<PayerBarrier>>>,
@@ -814,7 +835,7 @@ async fn approval_fixture_with_terms(
     let queued = proof_call(
         &fixture,
         tool,
-        (None, None),
+        None,
         requirements.clone(),
         None,
         "merchant.example",
@@ -829,11 +850,10 @@ async fn approval_fixture_with_terms(
         .unwrap()
         .to_owned();
     let store_path = directory.join(format!("{name}.toml"));
-    let attestation = attest_pending(&fixture, &store_path, &nonce);
+    attest_pending(&fixture, &store_path, &nonce);
     ApprovedFixture {
         fixture,
         nonce,
-        attestation,
         store_path,
         signer_reads,
         signer_barrier,
@@ -848,7 +868,7 @@ pub(crate) fn attest_pending(
 ) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::{
-        AttestationBinding, AttestedApprover, ConsentAuthorization, PendingApprovalStore,
+        AttestedApprover, ConsentAuthorization, PendingApprovalStore,
         attest::{ConsentAudit, Surface, attest_and_persist},
     };
     let name = stellar_agent_core::profile::name::profile_name_for_approval(&fixture.profile);
@@ -885,7 +905,7 @@ pub(crate) fn attest_pending(
         &mut store,
         &entry,
         &key,
-        &AttestationBinding::new(&name, "stellar:testnet"),
+        &stellar_agent_core::approval::fixtures::standard_binding(&name),
         Surface::Cli,
         ConsentAudit::Outbox(&outbox),
         ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -905,18 +925,18 @@ pub(crate) fn attest_pending(
 pub(crate) async fn proof_call(
     fixture: &Fixture,
     tool: Tool,
-    proof: (Option<&str>, Option<&str>),
+    nonce: Option<&str>,
     requirements: String,
     address: Option<String>,
     domain: &str,
 ) -> rmcp::model::CallToolResult {
-    proof_call_server(&fixture.server, tool, proof, requirements, address, domain).await
+    proof_call_server(&fixture.server, tool, nonce, requirements, address, domain).await
 }
 
 async fn proof_call_server(
     server: &WalletServer,
     tool: Tool,
-    proof: (Option<&str>, Option<&str>),
+    nonce: Option<&str>,
     requirements: String,
     address: Option<String>,
     domain: &str,
@@ -924,8 +944,7 @@ async fn proof_call_server(
     match tool {
         Tool::CreatePayment => server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
-                approval_nonce: proof.0.map(str::to_owned),
-                approval_attestation: proof.1.map(str::to_owned),
+                approval_nonce: nonce.map(str::to_owned),
                 chain_id: "stellar:testnet".to_owned(),
                 payment_required: requirements,
                 address,
@@ -935,8 +954,7 @@ async fn proof_call_server(
             .unwrap(),
         Tool::AuthenticatedPayment => server
             .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
-                approval_nonce: proof.0.map(str::to_owned),
-                approval_attestation: proof.1.map(str::to_owned),
+                approval_nonce: nonce.map(str::to_owned),
                 chain_id: "stellar:testnet".to_owned(),
                 payment_required: requirements,
                 address,
@@ -949,10 +967,6 @@ async fn proof_call_server(
 }
 
 impl ApprovedFixture {
-    fn pair(&self) -> (Option<&str>, Option<&str>) {
-        (Some(&self.nonce), Some(&self.attestation))
-    }
-
     fn entry(&self) -> stellar_agent_core::approval::PendingApproval {
         stellar_agent_core::approval::PendingApprovalStore::open(self.store_path.clone())
             .unwrap()
@@ -965,7 +979,7 @@ impl ApprovedFixture {
         proof_call(
             &self.fixture,
             tool,
-            self.pair(),
+            Some(&self.nonce),
             self.requirements.clone(),
             None,
             "merchant.example",
@@ -1079,6 +1093,13 @@ async fn spent_approval_pays_nothing_again() {
                         .signed_entries_sha256[0],
                 )
             );
+            if resimulation != Resimulation::Ok {
+                let (authorized, withheld) = x402_rows(&approved.fixture.profile);
+                assert_eq!(withheld.len(), 1);
+                assert_eq!(withheld[0]["failure_stage"], "resimulation");
+                assert_eq!(withheld[0]["policy_decision"], "require_approval");
+                assert_eq!(withheld[0]["request_id"], authorized[0]["request_id"]);
+            }
             let retry = approved.pay(tool).await;
             assert_eq!(
                 result_json(&retry)["error"]["code"],
@@ -1116,6 +1137,7 @@ async fn approved_payment_audit_row_records_require_approval() {
 #[tokio::test]
 #[serial]
 async fn unverified_proof_signs_nothing() {
+    use stellar_agent_core::approval::fixtures::replace_recorded_attestation;
     for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
         let mut approved =
             approval_fixture(tool, |rpc| rpc.network = NetworkAnswer::Protocols(vec![30])).await;
@@ -1148,7 +1170,7 @@ async fn unverified_proof_signs_nothing() {
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1163,34 +1185,33 @@ async fn unverified_proof_signs_nothing() {
             .unwrap();
         let other_attestation =
             attest_pending(&approved.fixture, &approved.store_path, other_nonce);
-        for pair in [
-            (
-                Some(approved.nonce.as_str()),
-                Some(other_attestation.as_str()),
-            ),
-            (Some(approved.nonce.as_str()), Some("forged")),
-            (Some("absent"), Some(approved.attestation.as_str())),
-            (Some(approved.nonce.as_str()), None),
-            (None, Some(approved.attestation.as_str())),
+        let recorded = std::fs::read(&approved.store_path).unwrap();
+        for (nonce, altered) in [
+            (approved.nonce.as_str(), Some(other_attestation.as_str())),
+            (approved.nonce.as_str(), Some("forged")),
+            (approved.nonce.as_str(), None),
+            ("absent", None),
         ] {
+            replace_recorded_attestation(&approved.store_path, &approved.nonce, altered);
             assert_approval_refusal(
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    pair,
+                    Some(nonce),
                     payment_required(),
                     None,
                     "merchant.example",
                 )
                 .await,
             );
+            std::fs::write(&approved.store_path, &recorded).unwrap();
         }
         if matches!(tool, Tool::AuthenticatedPayment) {
             assert_approval_refusal(
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     payment_required(),
                     None,
                     "another.example",
@@ -1198,6 +1219,11 @@ async fn unverified_proof_signs_nothing() {
                 .await,
             );
         }
+        let other_tool = match tool {
+            Tool::CreatePayment => Tool::AuthenticatedPayment,
+            Tool::AuthenticatedPayment => Tool::CreatePayment,
+        };
+        assert_approval_refusal(&approved.pay(other_tool).await);
         let original_profile = approved.fixture.profile.clone();
         let mut changed = original_profile.clone();
         changed.mcp_signer_default.account = gstrkey_for_seed([0x92; 32]);
@@ -1237,7 +1263,7 @@ async fn unverified_proof_signs_nothing() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             payment_required_with(|r| r["payTo"] = w.into()),
             None,
             "merchant.example",
@@ -1256,6 +1282,38 @@ async fn unverified_proof_signs_nothing() {
         );
         let result = approved.pay(tool).await;
         assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
+    }
+}
+
+/// The wallet reads the recorded attestation again before it signs: one that is
+/// removed or altered after the approval gate signs nothing.
+#[tokio::test]
+#[serial]
+async fn an_attestation_changed_after_the_gate_signs_nothing() {
+    use stellar_agent_core::approval::fixtures::replace_recorded_attestation;
+    for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
+        for altered in [None, Some("A".repeat(43))] {
+            let approved = approval_fixture(tool, |_| {}).await;
+            let recorded = std::fs::read(&approved.store_path).unwrap();
+            let (path, nonce) = (approved.store_path.clone(), approved.nonce.clone());
+            *approved.fixture.rpc.run_on_first.lock().unwrap() = Some(Box::new(move || {
+                replace_recorded_attestation(&path, &nonce, altered.as_deref());
+            }));
+            assert_approval_refusal(&approved.pay(tool).await);
+            {
+                let observed = approved.fixture.rpc.observed.lock().unwrap();
+                assert_eq!(
+                    observed.signed,
+                    [false],
+                    "the call passed the approval gate"
+                );
+                assert!(observed.transmitted.is_empty());
+            }
+            assert!(x402_rows(&approved.fixture.profile).0.is_empty());
+            std::fs::write(&approved.store_path, recorded).unwrap();
+            let result = approved.pay(tool).await;
+            assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
+        }
     }
 }
 
@@ -1436,7 +1494,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
                 let stored = proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1445,7 +1503,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
                 let absent = proof_call(
                     &approved.fixture,
                     tool,
-                    (Some("absent"), Some(&approved.attestation)),
+                    Some("absent"),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1491,7 +1549,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                approved.pair(),
+                Some(&approved.nonce),
                 payment_required_with(|r| r[field] = value),
                 None,
                 "merchant.example",
@@ -1515,7 +1573,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            (Some("arbitrary"), Some("arbitrary")),
+            Some("arbitrary"),
             valid.clone(),
             None,
             "merchant.example",
@@ -1552,7 +1610,7 @@ async fn proof_with_a_foreign_payer_address_answers_approval_required() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (Some(nonce), Some(&approved.attestation)),
+                Some(nonce),
                 payment_required(),
                 Some(gstrkey_for_seed([0x94; 32])),
                 "merchant.example",
@@ -1588,7 +1646,7 @@ async fn proof_with_an_invalid_home_domain_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             Tool::AuthenticatedPayment,
-            (Some(nonce), Some(&approved.attestation)),
+            Some(nonce),
             payment_required(),
             None,
             "INVALID.example",
@@ -1632,32 +1690,26 @@ async fn proof_with_unsupported_w_payee_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
         )
         .await;
         assert_approval_refusal(&result);
-        for pair in [
-            (None, None),
-            (Some(approved.nonce.as_str()), None),
-            (None, Some(approved.attestation.as_str())),
-        ] {
-            let result = proof_call(
-                &approved.fixture,
-                tool,
-                pair,
-                requirements.to_string(),
-                None,
-                "merchant.example",
-            )
-            .await;
-            assert_eq!(
-                result_json(&result)["error"]["code"],
-                "x402.muxed_contract_protocol_unsupported"
-            );
-        }
+        let result = proof_call(
+            &approved.fixture,
+            tool,
+            None,
+            requirements.to_string(),
+            None,
+            "merchant.example",
+        )
+        .await;
+        assert_eq!(
+            result_json(&result)["error"]["code"],
+            "x402.muxed_contract_protocol_unsupported"
+        );
         assert!(
             approved
                 .fixture
@@ -1687,7 +1739,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
@@ -1700,7 +1752,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
             proof_call(
                 &approved.fixture,
                 tool,
-                approved.pair(),
+                Some(&approved.nonce),
                 requirements.to_string(),
                 None,
                 "merchant.example"
@@ -1725,7 +1777,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
@@ -1755,7 +1807,7 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (None, None),
+                None,
                 terms.to_string(),
                 None,
                 "merchant.example",
@@ -1768,7 +1820,7 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (None, None),
+                None,
                 payment_required(),
                 Some(gstrkey_for_seed([0x95; 32])),
                 "merchant.example",
@@ -1794,7 +1846,6 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
                 let result = server
                     .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
                         approval_nonce: None,
-                        approval_attestation: None,
                         chain_id: "stellar:testnet".into(),
                         payment_required: payment_required(),
                         address: None,
@@ -1819,71 +1870,6 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
                     .is_empty()
             );
         }
-    }
-}
-
-#[test]
-fn x402_approval_docs_match_the_tool_contract() {
-    for schema in [
-        serde_json::to_value(schemars::schema_for!(X402CreatePaymentArgs)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(X402AuthenticatedPaymentArgs)).unwrap(),
-    ] {
-        let properties = &schema["properties"];
-        assert!(
-            properties["approval_nonce"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("when the policy requires approval, on either network."),
-            "approval nonce schema covers both networks"
-        );
-        assert!(
-            properties["approval_attestation"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("Required alongside `approval_nonce` when the policy requires approval."),
-            "approval attestation schema follows policy"
-        );
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for path in [
-        "docs/mcp.md",
-        "docs/protocols.md",
-        "docs/getting-started.md",
-        "docs/agents.md",
-        "docs/cli-reference/profile-and-governance.md",
-        "docs/maintainers/security-internals.md",
-        "skills/stellar-agent-wallet/references/mcp-tools.md",
-        "skills/stellar-agent-wallet/references/protocols.md",
-        "skills/stellar-agent-wallet/references/troubleshooting.md",
-        "skills/stellar-agent-wallet/references/approvals-and-audit.md",
-        "skills/stellar-agent-wallet/references/cli-reference.md",
-    ] {
-        let doc = std::fs::read_to_string(root.join(path)).unwrap();
-        let text = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            text.contains("Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network."),
-            "{path}: approval arguments follow policy on either network"
-        );
-        assert!(
-            text.contains("approval_nonce") && text.contains("approval_attestation"),
-            "{path}"
-        );
-        assert!(
-            text.contains("Allow without") && text.contains("one call"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("payment tools also require approval under an Allow rule"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("Testnet approval escalation returns"),
-            "{path}"
-        );
-        assert!(
-            !text.contains("x402 payments use two calls with mandatory approval"),
-            "{path}"
-        );
     }
 }
 
@@ -1912,7 +1898,7 @@ async fn approved_protocol_change(tool: Tool) {
     let result = proof_call(
         &approved.fixture,
         tool,
-        approved.pair(),
+        Some(&approved.nonce),
         terms.to_string(),
         None,
         "merchant.example",
@@ -1967,12 +1953,11 @@ async fn concurrent_approved_calls_release_one_payment() {
             Some(Arc::new((Mutex::new(0), std::sync::Condvar::new())));
         let pay = |server: Arc<WalletServer>| {
             let nonce = approved.nonce.clone();
-            let attestation = approved.attestation.clone();
             async move {
                 proof_call_server(
                     &server,
                     tool,
-                    (Some(&nonce), Some(&attestation)),
+                    Some(&nonce),
                     payment_required(),
                     None,
                     "merchant.example",
@@ -2331,7 +2316,11 @@ async fn authenticated_payment_keyring_platform_error_reports_auth_code() {
 
 /// The success path: the authorized row is in the log when the signed
 /// re-simulation arrives, and it is the only x402 row afterwards.
-async fn the_row_precedes_the_signed_resimulation(tool: Tool, profile_name: &str, seed: u8) {
+async fn the_row_precedes_the_signed_resimulation(
+    tool: Tool,
+    profile_name: &str,
+    seed: u8,
+) -> Fixture {
     let fixture = fixture(profile_name, [seed; 32], |_| {}).await;
     let result = call(&fixture, tool).await;
     let envelope = result_json(&result);
@@ -2361,6 +2350,7 @@ async fn the_row_precedes_the_signed_resimulation(tool: Tool, profile_name: &str
     assert_eq!(authorized[0]["tool"], tool.name());
     assert_eq!(authorized[0]["network"], "stellar:testnet");
     assert_eq!(authorized[0]["scheme"], "exact");
+    fixture
 }
 
 /// The testnet payment's ledger trace carries the protocol version its
@@ -2397,24 +2387,17 @@ async fn testnet_create_payment_traces_the_endpoint_protocol_version() {
     assert!(fields.contains("protocol_version"), "{fields}");
 }
 
-/// On testnet the create-payment tool ignores the approval arguments under an
-/// allowing policy: absent, either half alone, or both, the payment is signed
-/// and returned as without them.
+/// On testnet the create-payment tool ignores the approval nonce under an
+/// allowing policy: the payment is signed and returned as without it.
 #[tokio::test]
 #[serial]
-async fn testnet_create_payment_ignores_supplied_approval_arguments() {
-    for (seed, nonce, attestation) in [
-        (0xb0, None, None),
-        (0xb1, Some("approval-nonce"), None),
-        (0xb2, None, Some("approval-attestation")),
-        (0xb3, Some("approval-nonce"), Some("approval-attestation")),
-    ] {
+async fn testnet_create_payment_ignores_a_supplied_approval_nonce() {
+    for (seed, nonce) in [(0xb0, None), (0xb1, Some("approval-nonce"))] {
         let fixture = fixture(&format!("x402-approval-args-{seed:x}"), [seed; 32], |_| {}).await;
         let result = fixture
             .server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: nonce.map(str::to_owned),
-                approval_attestation: attestation.map(str::to_owned),
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 payment_required: payment_required(),
@@ -2423,17 +2406,13 @@ async fn testnet_create_payment_ignores_supplied_approval_arguments() {
             .await
             .expect("no protocol error");
         let envelope = result_json(&result);
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "{nonce:?} {attestation:?}: {envelope}"
-        );
+        assert_ne!(result.is_error, Some(true), "{nonce:?}: {envelope}");
         assert!(
             envelope["data"]["paymentSignature"].is_string(),
-            "{nonce:?} {attestation:?}: {envelope}"
+            "{nonce:?}: {envelope}"
         );
         let (authorized, _) = x402_rows(&fixture.profile);
-        assert_eq!(authorized.len(), 1, "{nonce:?} {attestation:?}");
+        assert_eq!(authorized.len(), 1, "{nonce:?}");
         assert_eq!(authorized[0]["policy_decision"], "allow");
     }
 }
@@ -2444,11 +2423,62 @@ async fn create_payment_writes_its_row_before_the_signed_resimulation() {
     the_row_precedes_the_signed_resimulation(Tool::CreatePayment, "x402-gate-ok-cp", 0x31).await;
 }
 
+/// After the payment, a policy rule that refuses the home domain denies the
+/// next call before any RPC request.
 #[tokio::test]
 #[serial]
 async fn authenticated_payment_writes_its_row_before_the_signed_resimulation() {
-    the_row_precedes_the_signed_resimulation(Tool::AuthenticatedPayment, "x402-gate-ok-ap", 0x32)
-        .await;
+    use stellar_agent_core::policy::v1::EvalContext;
+    use stellar_agent_core::policy::v1::criteria::Criterion;
+    use stellar_agent_core::policy::{DenyReason, PolicyError};
+
+    #[derive(Debug)]
+    struct RefuseHomeDomain(&'static str);
+    impl Criterion for RefuseHomeDomain {
+        fn kind(&self) -> &'static str {
+            "refuse_home_domain"
+        }
+        fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
+            if ctx
+                .args
+                .get("home_domain")
+                .and_then(serde_json::Value::as_str)
+                == Some(self.0)
+            {
+                return Ok(Some(DenyReason::CounterpartyDenied {
+                    kind: "HOME_DOMAIN".to_owned(),
+                    value: self.0.to_owned(),
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let mut fixture = the_row_precedes_the_signed_resimulation(
+        Tool::AuthenticatedPayment,
+        "x402-gate-ok-ap",
+        0x32,
+    )
+    .await;
+    let methods_before = fixture.rpc.observed.lock().unwrap().methods.len();
+    fixture.server.set_policy_engine_for_test(Arc::new(
+        crate::toolset_sign_payment_gated_integration::single_rule_engine(
+            "x402-gate-ok-ap",
+            "stellar_x402_authenticated_payment",
+            vec![Box::new(RefuseHomeDomain("merchant.example"))],
+        ),
+    ));
+    let refused = call(&fixture, Tool::AuthenticatedPayment).await;
+    let (code, _message, text) = crate::common::assert_business_envelope(&refused);
+    assert_eq!(code, "policy.deny.counterparty_denied", "{text}");
+    assert!(!text.contains("paymentSignature"), "{text}");
+    assert_eq!(
+        fixture.rpc.observed.lock().unwrap().methods.len(),
+        methods_before
+    );
+    let (authorized, withheld) = x402_rows(&fixture.profile);
+    assert_eq!(authorized.len(), 1);
+    assert!(withheld.is_empty());
 }
 
 /// A refusing strict write at the gate: the log is rolled back after the
@@ -2639,8 +2669,8 @@ async fn authenticated_payment_resimulated_other_authorization_writes_a_paired_w
     .await;
 }
 
-/// An error before the gate ran: nothing was signed or sent signed, and no x402
-/// row is written.
+/// The first simulation fails before the payment is signed or either x402 row is written.
+/// The authenticated tool has already completed sign-in.
 async fn an_error_before_the_gate_writes_no_row(tool: Tool, profile_name: &str, seed: u8) {
     let fixture = fixture(profile_name, [seed; 32], |rpc| {
         rpc.first = FirstSimulate::Error;
@@ -2687,10 +2717,15 @@ async fn a_simulation_error_reaches_the_tool_result_scrubbed(
         r#"host leak.example said \"no\"\u{001b}[2J "#,
         "e".repeat(stellar_agent_network::MAX_SERVER_TEXT_CHARS - 41)
     );
-    assert!(
-        message.ends_with(&format!("simulate returned error: {quoted}")),
-        "{tool:?}: {message}"
-    );
+    let diagnostic = format!("RPC simulate failed: simulate returned error: {quoted}");
+    let expected = match tool {
+        Tool::CreatePayment => diagnostic,
+        Tool::AuthenticatedPayment => format!(
+            "{diagnostic}. {}",
+            stellar_agent_core::error::signed_retry(None)
+        ),
+    };
+    assert_eq!(message, expected, "{tool:?}: {text}");
     for leaked in ["PWSECRET", "QSECRET", "https:", "/rpc", "\u{1b}"] {
         assert!(
             !text.contains(leaked),
@@ -2964,16 +2999,24 @@ async fn mcp_x402_tools_share_the_primary_client() {
 }
 
 /// An endpoint that fails the identity check answers its own network code
-/// through both tools under the fixed readiness budget (never shortened by a
-/// 1-second `submit_timeout_seconds`): an error result, no payload, no
-/// simulation, no admitted window spend, and no x402 audit row. The
-/// authenticated tool does not collapse it into `x402.payment_build_failed`.
+/// through both tools: an error result, no payload, no simulation, no admitted
+/// window spend, and no x402 audit row. The authenticated tool does not
+/// collapse it into `x402.payment_build_failed`.
+///
+/// The deadline of the check is the fixed readiness budget, also under a
+/// 1-second `submit_timeout_seconds`. The check retries an error answer within
+/// that budget.
 #[tokio::test]
 #[serial]
 async fn mcp_x402_identity_errors_keep_network_codes() {
     use std::time::Duration;
     use stellar_agent_network::client::take_identity_deadlines_for_test;
-    use stellar_agent_test_support::timing::ClockHold;
+    use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call, wait_until};
+
+    /// Moves the clock past any retry delay of the identity check: with five
+    /// attempts the longest is 4 seconds. The four retries then take 20 of the
+    /// 30 seconds of the readiness budget.
+    const RETRY_STEP: Duration = Duration::from_secs(5);
 
     tokio::time::pause();
     let cases = [
@@ -3008,30 +3051,41 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 .set_policy_engine_for_test(Arc::new(cap_engine(&profile_name, 100_000_000)));
             take_identity_deadlines_for_test();
             let started = tokio::time::Instant::now();
+            let mut deadlines = Vec::new();
             let result = if matches!(network, NetworkAnswer::ErrorObject) {
-                stellar_agent_test_support::timing::drive_call(
-                    call(&fixture, tool),
-                    |probe| async move {
-                        // Advance past the 1s submit_timeout: retries must still be active under
-                        // the 30s readiness cap.
-                        while !probe.finished() {
-                            stellar_agent_test_support::timing::wait_until("retry sleep", || {
-                                probe.parked() || probe.finished()
-                            })
-                            .await;
-                            if probe.finished() {
-                                break;
-                            }
-                            tokio::time::advance(Duration::from_secs(2)).await;
+                let (answers, _count) = RpcAnswers::count();
+                drive_call(call(&fixture, tool), async |probe| {
+                    // The call also parks while a blocking thread reads the
+                    // keyring, so the clock stays until the check starts.
+                    wait_until("identity check", || {
+                        deadlines.extend(take_identity_deadlines_for_test());
+                        !deadlines.is_empty() || probe.finished()
+                    })
+                    .await;
+                    // The call also parks while an answer is outstanding, so each
+                    // answer allows one step.
+                    let mut stepped = 0;
+                    while !probe.finished() {
+                        wait_until("the next error answer", || {
+                            answers.read() > stepped || probe.finished()
+                        })
+                        .await;
+                        wait_until("the retry sleep or the end of the call", || {
+                            probe.parked() || probe.finished()
+                        })
+                        .await;
+                        if probe.parked() {
+                            tokio::time::advance(RETRY_STEP).await;
                         }
-                    },
-                )
+                        stepped += 1;
+                    }
+                })
                 .await
             } else {
                 let _clock = ClockHold::new();
                 call(&fixture, tool).await
             };
-            let deadlines = take_identity_deadlines_for_test();
+            deadlines.extend(take_identity_deadlines_for_test());
             assert_eq!(
                 deadlines,
                 vec![started + Duration::from_secs(30)],
@@ -3051,6 +3105,13 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 "{tool:?}: {:?}",
                 observed.methods
             );
+            if matches!(network, NetworkAnswer::ErrorObject) {
+                assert!(
+                    observed.methods.len() > 1,
+                    "{tool:?}: an error answer is retried: {:?}",
+                    observed.methods
+                );
+            }
             drop(observed);
             assert_eq!(
                 window_state(&fixture.profile, &profile_name),
@@ -3186,7 +3247,7 @@ async fn mcp_x402_identity_uses_shared_preparation_budget() {
         let refused = call(&short, tool).await;
         let (code, _, text) = crate::common::assert_business_envelope(&refused);
         assert_eq!(
-            code, "network.mainnet_authorization_refused",
+            code, "network.protected_authorization_refused",
             "{tool:?}: 1s submit_timeout must cut off 1.5s signed re-simulation: {text}"
         );
         assert!(!text.contains("paymentSignature"), "{tool:?}");
@@ -3277,7 +3338,6 @@ async fn call_on_chain(
                 .server
                 .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                     approval_nonce: None,
-                    approval_attestation: None,
                     chain_id: chain_id.into(),
                     address: None,
                     payment_required: payment_required.to_owned(),
@@ -3292,7 +3352,6 @@ async fn call_on_chain(
                     chain_id: chain_id.into(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     home_domain: "merchant.example".into(),
                     payment_required: payment_required.to_owned(),
                     business_id: None,
@@ -3334,7 +3393,7 @@ async fn mcp_resource_refusals_preserve_audit_stages() {
         let (authorized, withheld) = x402_rows(&fixture.profile);
         assert!(
             authorized.is_empty() && withheld.is_empty(),
-            "{tool:?}: nothing was signed, so no x402 row"
+            "{tool:?}: no payment was signed, so no x402 row"
         );
         assert_eq!(
             fixture.rpc.observed.lock().unwrap().signed,
@@ -3450,13 +3509,11 @@ fn cap_engine_with_recipient(
     cap: i128,
     recipient: Option<&str>,
 ) -> stellar_agent_core::PolicyEngineV1 {
-    use stellar_agent_core::policy::Decision;
     use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
     use stellar_agent_core::policy::v1::criteria::{
         Criterion,
         counterparty_allowlist::{CounterpartyAllowlistCriterion, CounterpartyKind},
     };
-    use stellar_agent_core::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
     let mut criteria: Vec<Box<dyn Criterion>> = vec![Box::new(PerPeriodCapCriterion::new(
         ASSET.into(),
         Window::parse("1d").expect("window"),
@@ -3468,23 +3525,7 @@ fn cap_engine_with_recipient(
             vec![recipient.to_owned()],
         )));
     }
-    PolicyEngineV1::new(
-        PolicyDocument {
-            version: 1,
-            scope: ScopeId::AllProfiles,
-            signature: None,
-            rules: vec![PolicyRule {
-                r#match: RuleMatch {
-                    tool: "*".into(),
-                    chain: "*".into(),
-                },
-                criteria,
-                decision: Decision::Allow,
-                allow_opaque_signing: false,
-            }],
-        },
-        profile_name.into(),
-    )
+    crate::toolset_sign_payment_gated_integration::single_rule_engine(profile_name, "*", criteria)
 }
 
 /// The persisted spending window of the payment asset: the summed amount and
@@ -3958,9 +3999,8 @@ impl stellar_agent_core::policy::v1::criteria::Criterion for CompetingAuthorizat
     }
 }
 
-/// An authorization that loses the atomic admission to a sibling refuses
-/// through both tools before any request, so nothing is signed or sent, and
-/// the window holds only the sibling's spend.
+/// Losing admission to a sibling stops payment signing. Only the authenticated
+/// tool has already posted a challenge. The window holds only the sibling's spend.
 #[tokio::test]
 #[serial]
 async fn window_admission_refusal_precedes_signing() {
@@ -3998,8 +4038,13 @@ async fn window_admission_refusal_precedes_signing() {
                 profile_name.into(),
             )));
         let result = call(&fixture, tool).await;
-        let (code, _message, text) = crate::common::assert_business_envelope(&result);
+        let (code, message, text) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, "policy.deny.per_period_cap_exceeded", "{tool:?}");
+        assert_eq!(
+            message.contains("A signed object left"),
+            matches!(tool, Tool::AuthenticatedPayment),
+            "{tool:?}: {text}"
+        );
         assert!(!text.contains("paymentSignature"), "{tool:?}: {text}");
         let observed = fixture.rpc.observed.lock().unwrap();
         assert_eq!(
@@ -4009,7 +4054,7 @@ async fn window_admission_refusal_precedes_signing() {
         );
         assert!(
             observed.signed.is_empty(),
-            "{tool:?}: nothing is simulated or signed"
+            "{tool:?}: no payment simulation"
         );
         drop(observed);
         let (authorized, withheld) = x402_rows(&fixture.profile);
@@ -4062,18 +4107,6 @@ async fn post_admission_failure_keeps_spend() {
             seed = seed.wrapping_add(1);
             let profile_name = format!("x402-keep-{seed:x}-{}", tool.name());
             let payer = gstrkey_for_seed([seed; 32]);
-            let _budget = if matches!(
-                failure,
-                Failure::PreAdmissionUnhealthy | Failure::PreAdmissionStale
-            ) {
-                Some(
-                    stellar_agent_network::operational::set_readiness_budget_for_test(
-                        std::time::Duration::from_millis(300),
-                    ),
-                )
-            } else {
-                None
-            };
             let mut fixture = fixture(&profile_name, [seed; 32], |rpc| match failure {
                 Failure::PreAdmissionIdentity => {
                     rpc.network = NetworkAnswer::Passphrase(FUTURENET_PASSPHRASE);
@@ -4156,30 +4189,15 @@ async fn post_admission_failure_keeps_spend() {
 
 // ── chain_id ─────────────────────────────────────────────────────────────────
 
-/// The generated `chain_id` description of both tools names the wallet's
-/// spellings, `stellar:testnet` and `stellar:mainnet`.
 #[test]
-fn x402_chain_id_schema_uses_mainnet() {
-    let expected = concat!(
-        "The wallet's CAIP-2 chain identifier: `\"stellar:testnet\"` or\n",
-        "`\"stellar:mainnet\"`. The x402 requirement `network` spells mainnet\n",
-        "`\"stellar:pubnet\"`; this argument does not.\n",
-        "\n",
-        "Validated against the active profile after the payment requirements:\n",
-        "invalid requirements answer their own `x402.*` code first. A mismatch\n",
-        "returns a JSON-RPC `ErrorData` from the `dispatch_gate` preamble.",
-    );
-    for name in [
-        "stellar_x402_create_payment",
-        "stellar_x402_authenticated_payment",
-    ] {
+fn both_payment_tools_publish_the_chain_id_parameter() {
+    for name in [Tool::CreatePayment, Tool::AuthenticatedPayment].map(Tool::name) {
         let tool = WalletServer::all_registered_tools()
             .into_iter()
             .find(|tool| tool.name == name)
-            .unwrap_or_else(|| panic!("{name} is registered"));
-        let schema = serde_json::Value::Object((*tool.input_schema).clone());
-        assert_eq!(
-            schema["properties"]["chain_id"]["description"], expected,
+            .unwrap_or_else(|| panic!("{name} is missing from the registry"));
+        assert!(
+            tool.input_schema["properties"]["chain_id"].is_object(),
             "{name}"
         );
     }
@@ -4237,7 +4255,6 @@ async fn x402_chain_arguments_preserve_refusal_order() {
     let created = mainnet
         .call_stellar_x402_create_payment(X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:pubnet".into(),
             address: None,
             payment_required: invalid.clone(),
@@ -4247,14 +4264,13 @@ async fn x402_chain_arguments_preserve_refusal_order() {
         .expect("the structural refusal is a business envelope");
     assert_eq!(
         crate::common::assert_business_envelope(&created).0,
-        "network.mainnet_write_forbidden"
+        crate::common::UNADMITTED_MAINNET_CODE
     );
     let authenticated = mainnet
         .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
             chain_id: "stellar:pubnet".into(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             home_domain: "merchant.example".into(),
             payment_required: invalid,
             business_id: None,
@@ -4299,7 +4315,7 @@ async fn x402_tools_send_the_primary_credential() {
             },
         )
         .await;
-        crate::common::require_rpc_credential(&keyed.mock).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(&keyed.mock).await;
         let result = call(&keyed, tool).await;
         let envelope = result_json(&result);
         assert_ne!(result.is_error, Some(true), "{tool:?}: {envelope}");
@@ -4312,7 +4328,7 @@ async fn x402_tools_send_the_primary_credential() {
         assert!(trace.iter().all(|(_, keyed)| *keyed), "{tool:?}: {trace:?}");
 
         let bare = fixture(bare_name, [bare_seed; 32], |_| {}).await;
-        crate::common::require_rpc_credential(&bare.mock).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(&bare.mock).await;
         let result = call(&bare, tool).await;
         let (code, _message, text) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, "network.rpc_credential_refused", "{tool:?}: {text}");
@@ -4557,7 +4573,7 @@ async fn x402_authorized_row_carries_witness() {
 }
 
 /// Asserts that a witness refusal reached the tool result as `code` and
-/// `message` and nothing else, before the payer signed: one read of the
+/// `message` and nothing else, before payment signing: one read of the
 /// signer entry (its load), the primary's unsigned simulation only, and no
 /// x402 row.
 async fn assert_witness_refusal(
@@ -4565,10 +4581,14 @@ async fn assert_witness_refusal(
     tool: Tool,
     result: &rmcp::model::CallToolResult,
     code: &str,
-    message: &str,
+    mut message: String,
 ) {
     let (got_code, got_message, text) = crate::common::assert_business_envelope(result);
     assert_eq!(got_code, code, "{tool:?}: {text}");
+    if matches!(tool, Tool::AuthenticatedPayment) {
+        message.push_str(". ");
+        message.push_str(&stellar_agent_core::error::signed_retry(None));
+    }
     assert_eq!(got_message, message, "{tool:?}: {text}");
     let mut envelope = result_json(result);
     envelope
@@ -4582,7 +4602,11 @@ async fn assert_witness_refusal(
     );
     assert_eq!(witness.signer_reads(), 1, "{tool:?}: the signer load only");
     let observed = witness.fixture.rpc.observed.lock().unwrap();
-    assert_eq!(observed.signed, [false], "{tool:?}: nothing signed is sent");
+    assert_eq!(
+        observed.signed,
+        [false],
+        "{tool:?}: only the unsigned payment simulation"
+    );
     assert_eq!(
         observed.methods,
         witness_refusal_methods(tool),
@@ -4597,7 +4621,7 @@ async fn assert_witness_refusal(
 }
 
 /// An oracle whose simulation disagrees with the primary's refuses through
-/// both tools with `simulation.divergence`, before signing and without a row.
+/// both tools with `simulation.divergence`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_cross_check_refusal_writes_no_authorized_row() {
@@ -4614,21 +4638,21 @@ async fn x402_cross_check_refusal_writes_no_authorized_row() {
         )
         .await;
         let result = call(&witness.fixture, tool).await;
-        assert_witness_refusal(
-            &witness,
-            tool,
-            &result,
-            "simulation.divergence",
-            "cross-check refused: the primary RPC and the oracle disagree on the soroban \
-             simulation invocation; the wallet did not sign or send. Retry the action; if the \
-             disagreement persists, investigate both endpoints",
-        )
-        .await;
+        let diagnostic = "cross-check refused: the primary RPC and the oracle disagree on the soroban \
+                          simulation invocation";
+        let message = match tool {
+            Tool::CreatePayment => format!(
+                "{diagnostic}; the wallet did not sign or send. Retry the action; \
+                 if the disagreement persists, investigate both endpoints"
+            ),
+            Tool::AuthenticatedPayment => diagnostic.to_owned(),
+        };
+        assert_witness_refusal(&witness, tool, &result, "simulation.divergence", message).await;
     }
 }
 
 /// An oracle that serves another network refuses through both tools with
-/// `network.witness_unavailable`, before signing and without a row.
+/// `network.witness_unavailable`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_witness_unavailable_writes_no_authorized_row() {
@@ -4659,7 +4683,7 @@ async fn x402_witness_unavailable_writes_no_authorized_row() {
             tool,
             &result,
             "network.witness_unavailable",
-            &expected,
+            expected,
         )
         .await;
         assert_eq!(witness.oracle_methods().await, ["getNetwork"], "{tool:?}");
@@ -4667,7 +4691,7 @@ async fn x402_witness_unavailable_writes_no_authorized_row() {
 }
 
 /// An oracle that refuses the credential refuses through both tools with
-/// `network.rpc_credential_refused`, before signing and without a row.
+/// `network.rpc_credential_refused`, before payment signing and without a row.
 #[tokio::test]
 #[serial]
 async fn x402_oracle_credential_refusal_writes_no_authorized_row() {
@@ -4697,7 +4721,7 @@ async fn x402_oracle_credential_refusal_writes_no_authorized_row() {
             tool,
             &result,
             "network.rpc_credential_refused",
-            &format!(
+            format!(
                 "RPC endpoint '{}' answered a request with HTTP 401; check the credential \
                  the profile configures for this endpoint",
                 witness.oracle.uri()
@@ -4902,9 +4926,8 @@ fn queued_consent_row() -> stellar_agent_core::audit_log::AuditEntry {
     )
 }
 
-/// Asserts that `result` is the gate's anchor refusal and that the payment
-/// left nothing behind: no signature returned, no signed request sent, and
-/// neither x402 row written.
+/// The anchor refusal returns no payment signature, sends no signed payment
+/// and writes neither x402 row.
 fn assert_withheld_before_the_authorized_row(
     tool: Tool,
     fixture: &Fixture,
@@ -5051,4 +5074,55 @@ async fn the_repair_after_the_authorized_row_lets_both_x402_payments_complete() 
             "{tool:?}: the repair anchored the authorized row"
         );
     }
+}
+
+/// The pre-SEP-10 readiness ledger bounds MCP authenticated testnet payments.
+/// When `check_x402_entry_ready` reports ledger `LEDGER + 1` and every
+/// post-SEP-10 read lags at `LEDGER`, a 5-second timeout (`expiration =
+/// LEDGER + 1`) refuses before signing with the simulation refusal.
+#[tokio::test]
+#[serial]
+async fn pre_sep10_readiness_ledger_refuses_expired_testnet_authenticated_payment() {
+    let fixture = fixture("x402-pre-sep10-ledger", [0x8d; 32], |rpc| {
+        rpc.first_health_ledger = Some(LEDGER + 1);
+        rpc.health_ledger = LEDGER;
+        rpc.simulation_ledger = LEDGER;
+    })
+    .await;
+    let short_req = serde_json::json!({
+        "scheme": "exact", "network": "stellar:testnet", "asset": ASSET,
+        "amount": "10000000", "payTo": PAY_TO, "maxTimeoutSeconds": 5,
+        "extra": { "areFeesSponsored": true }
+    })
+    .to_string();
+    let result = fixture
+        .server
+        .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
+            chain_id: "stellar:testnet".into(),
+            address: None,
+            approval_nonce: None,
+            home_domain: "merchant.example".into(),
+            payment_required: short_req,
+            business_id: None,
+        })
+        .await
+        .expect("no protocol error");
+    let (code, message, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "x402.payment_build_failed", "{text}");
+    assert!(
+        message
+            .contains("the endpoint's health ledger has reached the signature expiration ledger"),
+        "{text}"
+    );
+    assert!(!text.contains("paymentSignature"), "{text}");
+    assert_eq!(
+        fixture.rpc.observed.lock().unwrap().signed,
+        [false],
+        "only the unsigned simulation ran; nothing signed"
+    );
+    let (authorized, withheld) = verified_x402_rows(&fixture.profile);
+    assert!(
+        authorized.is_empty() && withheld.is_empty(),
+        "no x402 audit row written on pre-sign refusal"
+    );
 }

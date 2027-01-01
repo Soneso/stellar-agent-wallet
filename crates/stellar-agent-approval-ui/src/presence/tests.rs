@@ -6,12 +6,15 @@
 )]
 use super::*;
 use crate::decision::apply_decision;
+use crate::tests::assert_busy_response;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+use stellar_agent_core::approval::{
+    APPROVED_MESSAGE, fixtures, protected_fixtures::ProtectedConsentFixture,
+};
 use stellar_agent_test_support::webauthn::fixture_authenticator;
 use tower::ServiceExt as _;
 
@@ -20,7 +23,7 @@ mod canonical_tests {
 }
 
 struct Harness {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     entry: PendingApproval,
     state: Arc<PresenceState>,
     cookie: String,
@@ -75,7 +78,7 @@ impl Harness {
         Self::on_chain(name, stellar_agent_core::profile::caip2::Caip2::Mainnet)
     }
     fn on_chain(name: &str, chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
-        let fixture = MainnetConsentFixture::on_chain(name, chain);
+        let fixture = ProtectedConsentFixture::on_chain(name, chain);
         let entry = fixture.payment(600_000);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
@@ -110,7 +113,7 @@ impl Harness {
     }
     /// The decision context of the fixture's mainnet inbox, with a consent
     /// recording that completes every value consent.
-    fn context_of(fixture: &MainnetConsentFixture) -> DecisionContext {
+    fn context_of(fixture: &ProtectedConsentFixture) -> DecisionContext {
         DecisionContext::new(
             ApprovalContext::from_profile(fixture.name(), fixture.profile()),
             fixture.store_path(),
@@ -119,15 +122,15 @@ impl Harness {
                 fixture.name(),
                 fixture.profile(),
             ),
-            Arc::new(Mutex::new(fixture.audit_writer())),
+            crate::decision::shared_writer(Arc::new(Mutex::new(fixture.audit_writer()))),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
+        .with_presence_authority(fixture.authority())
         .with_consent_recording(Arc::new(crate::tests::RecordingConsent::default()))
     }
     fn digest(&self) -> String {
         hex::encode(
-            mainnet_consent_view_digest(
+            presence_consent_view_digest(
                 &self.entry,
                 &self.fixture.binding(),
                 &self.fixture.current_policy(),
@@ -172,7 +175,7 @@ impl Harness {
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
         self.entry = entry;
     }
-    fn one_shot(&mut self) -> oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>> {
+    fn one_shot(&mut self) -> oneshot::Receiver<Result<VerifiedPresence, WalletError>> {
         self.one_shot_until(self.entry.expires_at_unix_ms)
     }
     /// Turns the listener into the ceremony of this entry, open until
@@ -180,9 +183,10 @@ impl Harness {
     fn one_shot_until(
         &mut self,
         expires_at: u64,
-    ) -> oneshot::Receiver<Result<VerifiedMainnetPresence, WalletError>> {
+    ) -> oneshot::Receiver<Result<VerifiedPresence, WalletError>> {
         let (sender, receiver) = oneshot::channel();
         Arc::get_mut(&mut self.state).unwrap().mode = Mode::OneShot {
+            business_id: None,
             intent: None,
             nonce: self.entry.approval_nonce.clone(),
             expires_at,
@@ -344,8 +348,8 @@ async fn mainnet_challenge_refuses_a_changed_rendered_view() {
                     match change {
                         "envelope" => {
                             entry.kind = stellar_agent_core::approval::fixtures::payment_pending(
-                                stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
-                                stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+                                stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
+                                stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
                                 "XLM",
                                 20,
                                 Some("replacement"),
@@ -386,6 +390,41 @@ async fn mainnet_challenge_refuses_a_changed_rendered_view() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn outstanding_challenges_stop_at_128_keys() {
+    let h = Harness::new();
+    let held = |count: usize| {
+        let mut challenges = h.state.challenges.lock().unwrap();
+        challenges.clear();
+        for i in 0..count {
+            let pending = issue_presence(
+                &h.entry,
+                &h.fixture.binding(),
+                &h.fixture.current_policy(),
+                &h.state.origin,
+                now_ms().unwrap(),
+                Instant::now(),
+            )
+            .unwrap();
+            challenges.insert(
+                (format!("session-{i}"), format!("nonce-{i}")),
+                Challenge {
+                    pending,
+                    view_digest: h.digest(),
+                },
+            );
+        }
+    };
+    let mint = || h.post("challenge", json!({"consent_view_digest": h.digest()}), "");
+    held(127);
+    assert_eq!(mint().await.0, StatusCode::OK);
+    held(128);
+    let (_, body) = mint().await;
+    assert_eq!(body["error"], "approval.presence_unavailable", "{body}");
+    assert_eq!(h.state.challenges.lock().unwrap().len(), 128);
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn mainnet_assertion_challenge_is_single_use() {
     let h = Harness::new();
     let options = h.challenge().await;
@@ -400,7 +439,7 @@ async fn mainnet_assertion_challenge_is_single_use() {
         "approval.presence_consumed"
     );
     h.no_consent();
-    let expired = issue_mainnet_presence(
+    let expired = issue_presence(
         &h.entry,
         &h.fixture.binding(),
         &h.fixture.current_policy(),
@@ -537,13 +576,9 @@ async fn mainnet_assertion_challenge_is_single_use() {
             ""
         )
     );
-    assert_eq!(
-        [first.0, second.0]
-            .iter()
-            .filter(|&&status| status == StatusCode::OK)
-            .count(),
-        1
-    );
+    let mut answers = [&first.1["status"], &second.1["status"]].map(|status| status.as_str());
+    answers.sort_unstable();
+    assert_eq!(answers, [Some("already_resolved"), Some("attested")]);
     assert_eq!(
         std::fs::read_to_string(h.fixture.audit_path())
             .unwrap()
@@ -604,11 +639,12 @@ async fn mainnet_local_approve_route_requires_assertion() {
     let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "attested");
+    assert!(body.get("attestation").is_none(), "{body}");
     let store = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
-    let blob = URL_SAFE_NO_PAD
-        .decode(body["attestation"].as_str().unwrap())
+    let blob = store
+        .get(&h.entry.approval_nonce)
         .unwrap()
-        .try_into()
+        .decoded_attestation_blob()
         .unwrap();
     let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
         envelope_xdr_b64, ..
@@ -636,12 +672,13 @@ async fn mainnet_local_approve_route_requires_assertion() {
 #[tokio::test]
 #[serial_test::serial]
 async fn mainnet_wait_releases_pending_lock() {
-    let fixture = MainnetConsentFixture::new("listener");
+    let fixture = ProtectedConsentFixture::new("listener");
     let entry = fixture.payment(600_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -710,12 +747,13 @@ async fn mainnet_wait_releases_pending_lock() {
 #[tokio::test]
 #[serial_test::serial]
 async fn mainnet_policy_revocation_during_ceremony_refuses() {
-    let mut fixture = MainnetConsentFixture::new("listener-revocation");
+    let mut fixture = ProtectedConsentFixture::new("listener-revocation");
     let entry = fixture.payment(600_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -872,11 +910,12 @@ async fn mainnet_x402_presence_binds_the_authoritative_intent() {
             let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
             assert_eq!(status, StatusCode::OK, "{change} {body}");
         }
-        let fixture = MainnetConsentFixture::new("listener-x402");
+        let fixture = ProtectedConsentFixture::new("listener-x402");
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
         drop(store);
-        let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+        let mut handle = start_presence(PresenceConfig {
+            business_id: Some("invoice-x402".into()),
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -890,6 +929,11 @@ async fn mainnet_x402_presence_binds_the_authoritative_intent() {
             test_support::PresenceClient::connect(handle.bootstrap_url(), &entry.approval_nonce)
                 .await
                 .unwrap();
+        assert!(
+            client
+                .html()
+                .contains("<dt>Reference from the agent</dt><dd>invoice-x402</dd>")
+        );
         let options = client.challenge().await.unwrap().json();
         assert_eq!(
             client
@@ -916,31 +960,19 @@ async fn page_text(response: Response) -> (StatusCode, String) {
 }
 
 /// A ceremony's bootstrap lands on the consent page of its one entry under
-/// the consent storage key; the inbox's presence state serves no bootstrap.
+/// the consent storage key.
 #[tokio::test]
 #[serial_test::serial]
 async fn one_shot_bootstrap_lands_on_the_consent_page() {
     let mut h = Harness::new();
     let token = OpaqueToken::generate();
     let token_hex = token.to_hex();
-    let inbox_token = OpaqueToken::generate();
-    let inbox_hex = inbox_token.to_hex();
-    Arc::get_mut(&mut h.state).unwrap().auth = Arc::new(Mutex::new(AuthState::new(
-        inbox_token,
-        SessionPurpose::Inbox,
-    )));
-    assert_eq!(
-        bootstrap(State(h.state.clone()), Path(inbox_hex))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    Arc::get_mut(&mut h.state).unwrap().auth = Arc::new(Mutex::new(AuthState::new(
-        token,
-        SessionPurpose::MainnetPresence,
-    )));
+    Arc::get_mut(&mut h.state).unwrap().auth =
+        Arc::new(Mutex::new(AuthState::new(token, SessionPurpose::Presence)));
     let _completion = h.one_shot();
-    let (status, html) = page_text(bootstrap(State(h.state.clone()), Path(token_hex)).await).await;
+    let destination = one_shot_destination(&h.entry.approval_nonce);
+    let (status, html) =
+        page_text(bootstrap(State((h.state.clone(), destination)), Path(token_hex)).await).await;
     assert_eq!(status, StatusCode::OK);
     let island =
         crate::operator_enroll::test_support::island(&html, "session-bootstrap-data").unwrap();
@@ -1003,17 +1035,19 @@ async fn one_shot_cancel_completes_with_the_reason_or_expiry() {
 
 /// The ceremony listener starts only for the entry the store holds: a
 /// presented entry whose consent view differs refuses with a changed entry,
-/// a policy that cannot be verified with the policy refusal, and an
-/// unreadable store with the unavailable refusal.
+/// a policy that cannot be verified with the policy refusal, an unreadable
+/// store with the unavailable refusal, and a store another request holds with
+/// the busy refusal.
 #[tokio::test]
 #[serial_test::serial]
 async fn start_refusals_keep_their_codes() {
-    let fixture = MainnetConsentFixture::new("start-refusals");
+    let fixture = ProtectedConsentFixture::new("start-refusals");
     let entry = fixture.payment(600_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let config = |entry: &PendingApproval, store_path: PathBuf| MainnetPresenceConfig {
+    let config = |entry: &PendingApproval, store_path: PathBuf| PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1021,28 +1055,33 @@ async fn start_refusals_keep_their_codes() {
         store_path,
         page_identity: PageIdentity::neutral(),
     };
-    let refusal = |result: Result<MainnetPresenceHandle, ServeStartError>| match result {
+    let refusal = |result: Result<PresenceHandle, ServeStartError>| match result {
         Err(ServeStartError::Presence(refusal)) => refusal,
         other => panic!("expected a presence refusal, got {other:?}"),
     };
     let mut presented = entry.clone();
     presented.expires_at_unix_ms -= 1;
     assert_eq!(
-        refusal(start_mainnet_presence(config(&presented, fixture.store_path())).await),
+        refusal(start_presence(config(&presented, fixture.store_path())).await),
         PresenceStartRefusal::Changed
     );
     let mut other = entry.clone();
     other.approval_nonce = "BBBBBBBBBBBBBBBBBBBBBB".to_owned();
     assert_eq!(
-        refusal(start_mainnet_presence(config(&other, fixture.store_path())).await),
+        refusal(start_presence(config(&other, fixture.store_path())).await),
         PresenceStartRefusal::Changed
     );
-    let error = refusal(start_mainnet_presence(config(&entry, fixture.home().to_path_buf())).await);
+    let error = refusal(start_presence(config(&entry, fixture.home().to_path_buf())).await);
     assert_eq!(error, PresenceStartRefusal::Unavailable);
     assert_eq!(error.failure().code(), "approval.presence_unavailable");
+    let held = PendingApprovalStore::open(fixture.store_path()).unwrap();
+    let error = refusal(start_presence(config(&entry, fixture.store_path())).await);
+    assert_eq!(error, PresenceStartRefusal::PolicyBusy);
+    assert_eq!(error.failure().code(), "approval.presence_policy_busy");
+    drop(held);
     let policy = std::fs::read(fixture.policy_path()).unwrap();
     std::fs::write(fixture.policy_path(), b"version = 2\n").unwrap();
-    let error = refusal(start_mainnet_presence(config(&entry, fixture.store_path())).await);
+    let error = refusal(start_presence(config(&entry, fixture.store_path())).await);
     assert_eq!(error, PresenceStartRefusal::PolicyUnavailable);
     assert_eq!(
         ServeStartError::Presence(error).to_string(),
@@ -1056,10 +1095,28 @@ async fn start_refusals_keep_their_codes() {
         "approval.presence_policy_unavailable"
     );
     std::fs::write(fixture.policy_path(), policy).unwrap();
-    let mut handle = start_mainnet_presence(config(&entry, fixture.store_path()))
+    let mut handle = start_presence(config(&entry, fixture.store_path()))
         .await
         .unwrap();
     handle.shutdown().await.unwrap();
+}
+
+/// Both listener tasks of a ceremony with a request that never ends have ended
+/// when the shutdown reports its expired deadline.
+#[tokio::test]
+async fn presence_shutdown_ends_listeners_that_outlive_the_deadline() {
+    let (server, _stream) = crate::tests::stalled_pair().await;
+    let mut handle = PresenceHandle {
+        bootstrap_url: String::new(),
+        completion: None,
+        server: Some(server),
+    };
+    let tasks = handle.listener_tasks().unwrap();
+    tokio::time::pause();
+    let error = handle.shutdown().await.unwrap_err();
+    // Checked without yielding, so the shutdown itself waited for the end.
+    assert!(tasks.iter().all(tokio::task::AbortHandle::is_finished));
+    assert_eq!(error.code(), "approval.presence_unavailable");
 }
 
 #[tokio::test]
@@ -1082,8 +1139,9 @@ async fn local_listener_admits_before_bind_on_both_chains() {
             }
             let calls = std::cell::Cell::new(0);
             let tokens = crate::auth::tokens_generated_on_this_thread();
-            let error = start_mainnet_presence_with(
-                MainnetPresenceConfig {
+            let error = start_presence_with(
+                PresenceConfig {
+                    business_id: None,
                     context,
                     entry,
                     intent: None,
@@ -1129,7 +1187,7 @@ async fn prebind_entry_case(defect: &str) {
     use stellar_agent_core::approval::{ConsumedOutcome, IntentBase};
     use stellar_agent_core::profile::caip2::Caip2;
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
-        let fixture = MainnetConsentFixture::on_chain("prebind-entry", chain);
+        let fixture = ProtectedConsentFixture::on_chain("prebind-entry", chain);
         let (mut entry, mut intent) = fixture.intent_payment(600_000);
         if matches!(defect, "rejected" | "consumed") {
             entry = fixture.payment(600_000);
@@ -1189,8 +1247,9 @@ async fn prebind_entry_case(defect: &str) {
         drop(store);
         let calls = std::cell::Cell::new(0);
         let tokens = crate::auth::tokens_generated_on_this_thread();
-        let result = start_mainnet_presence_with(
-            MainnetPresenceConfig {
+        let result = start_presence_with(
+            PresenceConfig {
+                business_id: None,
                 context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
                 entry,
                 intent: (!matches!(defect, "missing-intent" | "rejected" | "consumed"))
@@ -1238,7 +1297,7 @@ prebind_entry!(prebind_consumed, "consumed");
 fn prebind_live_entry_is_admitted() {
     use stellar_agent_core::profile::caip2::Caip2;
     for chain in [Caip2::Mainnet, Caip2::Testnet] {
-        let fixture = MainnetConsentFixture::on_chain("prebind-live", chain);
+        let fixture = ProtectedConsentFixture::on_chain("prebind-live", chain);
         for canonical in [false, true] {
             let (entry, intent) = if canonical {
                 let (entry, intent) = fixture.intent_payment(600_000);
@@ -1333,8 +1392,9 @@ async fn protected_prebind_scope_refusals_do_not_call_binder() {
                 );
                 assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
             }
-            let result = start_mainnet_presence_with(
-                MainnetPresenceConfig {
+            let result = start_presence_with(
+                PresenceConfig {
+                    business_id: None,
                     context,
                     entry,
                     intent: None,
@@ -1360,9 +1420,9 @@ async fn protected_prebind_scope_refusals_do_not_call_binder() {
             assert_eq!(crate::auth::tokens_generated_on_this_thread(), tokens);
             drop(writer);
         }
-        let fixture = MainnetConsentFixture::on_chain("prebind-authority", chain);
+        let fixture = ProtectedConsentFixture::on_chain("prebind-authority", chain);
         let mut context = Harness::context_of(&fixture);
-        context.mainnet_authority = None;
+        context.presence_authority = None;
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
         let tokens = crate::auth::tokens_generated_on_this_thread();
         let result = crate::start_serve(crate::ServeConfig::new(
@@ -1398,6 +1458,7 @@ async fn authenticated_local_revoke_discards_only_after_route_authorization() {
         ctx: h.decision(),
         identity: h.state.identity.clone(),
         presence: Some(h.state.clone()),
+        include_expired: false,
     };
     for omit in ["cookie", "csrf", "proof", ""] {
         let mut request = Request::builder()
@@ -1469,7 +1530,7 @@ async fn retained_testnet_detail_suppresses_the_consent_blob() {
         original.store_path.clone(),
         original.attestation_key_entry_ref.clone(),
         original.owner.clone(),
-        original.audit_writer.clone(),
+        original.row_sink.clone(),
         None,
     )
     .with_consent_recording(h.consent.clone());
@@ -1478,6 +1539,7 @@ async fn retained_testnet_detail_suppresses_the_consent_blob() {
         ctx: Arc::new(context),
         identity: h.state.identity.clone(),
         presence: None,
+        include_expired: false,
     };
     let before = std::fs::read(h.fixture.store_path()).unwrap();
     let request = Request::builder()
@@ -1518,6 +1580,7 @@ async fn protected_testnet_local_http_authentication_parity() {
         ctx: h.decision(),
         identity: h.state.identity.clone(),
         presence: Some(h.state.clone()),
+        include_expired: false,
     };
     for action in [
         "challenge",
@@ -1674,7 +1737,7 @@ async fn protected_testnet_local_http_authentication_parity() {
 #[tokio::test]
 #[serial_test::serial]
 async fn presence_refuses_when_ipv6_is_held_and_mints_no_token() {
-    let fixture = MainnetConsentFixture::new("pair-refusal");
+    let fixture = ProtectedConsentFixture::new("pair-refusal");
     let entry = fixture.payment(600_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
@@ -1684,8 +1747,9 @@ async fn presence_refuses_when_ipv6_is_held_and_mints_no_token() {
     let before = crate::auth::tokens_generated_on_this_thread();
     let at_bind = Arc::new(Mutex::new(None));
     let record = Arc::clone(&at_bind);
-    let result = start_mainnet_presence_with(
-        MainnetPresenceConfig {
+    let result = start_presence_with(
+        PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1733,12 +1797,13 @@ async fn presence_refuses_when_ipv6_is_held_and_mints_no_token() {
 #[tokio::test]
 #[serial_test::serial]
 async fn presence_serves_one_session_on_both_families() {
-    let fixture = MainnetConsentFixture::new("pair-session");
+    let fixture = ProtectedConsentFixture::new("pair-session");
     let entry = fixture.payment(600_000);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     store.insert(entry.clone(), now_ms().unwrap()).unwrap();
     drop(store);
-    let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+    let mut handle = start_presence(PresenceConfig {
+        business_id: None,
         intent: None,
         entry: entry.clone(),
         context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -1792,7 +1857,7 @@ fn refusal_statuses_follow_the_variant() {
         (F::PresenceInvalid, StatusCode::FORBIDDEN),
         (F::PresenceBrowserRequired, StatusCode::FORBIDDEN),
         (F::PresenceCanceled, StatusCode::FORBIDDEN),
-        (F::MainnetRemoteUnsupported, StatusCode::FORBIDDEN),
+        (F::PresenceRemoteUnsupported, StatusCode::FORBIDDEN),
         (F::ListenerPolicyStale, StatusCode::FORBIDDEN),
         (F::OriginSignedRemote, StatusCode::FORBIDDEN),
         (F::PresenceExpired, StatusCode::CONFLICT),
@@ -1873,6 +1938,7 @@ async fn mainnet_detail_keeps_entry_outcomes() {
         let (status, html) = page_text(detail(&h.state, &h.session, &missing)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{mode}");
         assert!(html.contains("Approval not found"), "{mode} {html}");
+        assert!(html.contains(TRUST_LINE_LOOPBACK), "{mode} {html}");
 
         for outcome in ["expired", "rejected", "consumed"] {
             let mut h = Harness::new();
@@ -2020,7 +2086,7 @@ async fn mainnet_decision_rereads_the_policy_after_its_waits() {
     let assertion = h.signed(&options, 5);
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook_fired = fired.clone();
-    crate::decision::wait_hook::install(move || {
+    crate::decision::wait_hook::install(crate::decision::wait_hook::Wait::Key, move || {
         std::fs::write(&path, &rotated).unwrap();
         hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
     });
@@ -2117,13 +2183,13 @@ async fn mainnet_inbox_reject_discards_the_challenge() {
 /// A mainnet inbox served by [`crate::start_serve`] on an ephemeral
 /// loopback port over a fresh fixture with one pending payment.
 struct MainnetInbox {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     nonce: String,
     handle: crate::ServeHandle,
 }
 impl MainnetInbox {
     async fn start(name: &str) -> Self {
-        let fixture = MainnetConsentFixture::new(name);
+        let fixture = ProtectedConsentFixture::new(name);
         let entry = fixture.payment(600_000);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
@@ -2171,7 +2237,7 @@ fn payment_intent(amount_stroops: &str) -> stellar_agent_core::approval::Classic
             "memo": "none",
         },
         "payload": {"pay": {
-            "destination": stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+            "destination": stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION,
             "asset": "native",
             "amount_stroops": amount_stroops,
         }},
@@ -2179,39 +2245,24 @@ fn payment_intent(amount_stroops: &str) -> stellar_agent_core::approval::Classic
     .unwrap()
 }
 
-/// The intent-aware page builder renders the intent and carries the intent
-/// consent view digest in its island; a page for a changed intent carries
-/// another digest; the consent verifies only through the intent-aware path;
+/// The intent consent view digest differs from the entry's; the consent
+/// verifies only through the intent-aware path;
 /// and the inbox handlers pass no intent and keep their legacy page.
 #[tokio::test]
 #[serial_test::serial]
 async fn mainnet_page_binds_the_rendered_intent() {
     use stellar_agent_core::approval::{
-        PresenceListener, issue_mainnet_intent_presence, mainnet_intent_consent_view_digest,
+        PresenceListener, issue_intent_presence, presence_intent_consent_view_digest,
     };
     let h = Harness::new();
     let nonce = h.entry.approval_nonce.clone();
     let policy = h.fixture.current_policy();
     let binding = h.fixture.binding();
     let intent = payment_intent("10");
-    let changed = payment_intent("11");
-    let (status, html) =
-        page_text(render_detail(&h.state, &h.session, &nonce, Some(&intent)).unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
-    let island = crate::operator_enroll::test_support::island(&html, "presence-data").unwrap();
     let digest = hex::encode(
-        mainnet_intent_consent_view_digest(&h.entry, &binding, &policy, Some(&intent)).unwrap(),
+        presence_intent_consent_view_digest(&h.entry, &binding, &policy, Some(&intent)).unwrap(),
     );
-    assert_eq!(island["consent_view_digest"], digest);
     assert_ne!(digest, h.digest());
-    assert!(html.contains("<dt>Fee cap per operation (stroops)</dt><dd>300</dd>"));
-    assert!(!html.contains("Simulated seq num"));
-
-    let (_, changed_html) =
-        page_text(render_detail(&h.state, &h.session, &nonce, Some(&changed)).unwrap()).await;
-    let changed_island =
-        crate::operator_enroll::test_support::island(&changed_html, "presence-data").unwrap();
-    assert_ne!(changed_island["consent_view_digest"], digest);
     let (status, body) = h
         .post("challenge", json!({"consent_view_digest": digest}), "")
         .await;
@@ -2228,7 +2279,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
     assert!(!legacy.contains("Fee cap per operation"));
     assert!(!legacy.contains("Total fee cap"));
 
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         &h.entry,
         &binding,
         &policy,
@@ -2238,10 +2289,10 @@ async fn mainnet_page_binds_the_rendered_intent() {
         Instant::now(),
     )
     .unwrap();
-    let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    let presence = verify_mainnet_presence(
+    let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+    let presence = verify_presence(
         pending,
-        MainnetConsentFixture::input(&assertion),
+        ProtectedConsentFixture::input(&assertion),
         now_ms().unwrap(),
         Instant::now(),
     )
@@ -2252,7 +2303,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
             nonce,
             shown_view_digest: Some(approval_view_digest(&h.entry, &binding).unwrap()),
         },
-        RequestIdentity::Mainnet(presence),
+        RequestIdentity::Presence(presence),
     );
     assert!(
         matches!(
@@ -2269,7 +2320,7 @@ async fn mainnet_page_binds_the_rendered_intent() {
 
 // ── Signed origin ───────────────────────────────────────────────────────────
 
-use stellar_agent_core::approval::mainnet_fixtures::{
+use stellar_agent_core::approval::protected_fixtures::{
     SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID,
 };
 use stellar_agent_loopback_http::signed_origin::{SignedHostLayer, SignedOriginLayer};
@@ -2279,7 +2330,7 @@ use test_support::{HttpsSession, HttpsSessionGate};
 #[serial_test::serial]
 async fn protected_testnet_signed_callbacks_keep_action_assertions() {
     for action in ["reject", "revoke"] {
-        let fixture = MainnetConsentFixture::on_chain(
+        let fixture = ProtectedConsentFixture::on_chain(
             "testnet-signed-action",
             stellar_agent_core::profile::caip2::Caip2::Testnet,
         );
@@ -2310,7 +2361,7 @@ const SIGNED_AUTHORITY: &str = "approve.example.invalid:8443";
 /// policy signs [`SIGNED_ORIGIN`], behind the signed-origin layers, with one
 /// pending payment and one HTTPS session.
 struct SignedOrigin {
-    fixture: MainnetConsentFixture,
+    fixture: ProtectedConsentFixture,
     entry: PendingApproval,
     context: Arc<DecisionContext>,
     router: Router,
@@ -2336,11 +2387,11 @@ impl SignedOrigin {
         access: Option<Arc<dyn crate::decision::RevocationAccess>>,
         wrap: impl FnOnce(HttpsSessionGate) -> G,
     ) -> Self {
-        Self::with_fixture(MainnetConsentFixture::new(name), access, wrap)
+        Self::with_fixture(ProtectedConsentFixture::new(name), access, wrap)
     }
 
     fn with_fixture<G: ConsentSessionGate>(
-        mut fixture: MainnetConsentFixture,
+        mut fixture: ProtectedConsentFixture,
         access: Option<Arc<dyn crate::decision::RevocationAccess>>,
         wrap: impl FnOnce(HttpsSessionGate) -> G,
     ) -> Self {
@@ -2556,7 +2607,7 @@ async fn revocation_authentication_matrix() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(access.calls.load(Ordering::SeqCst), initial + 2);
     assert_eq!(std::fs::read(so.fixture.store_path()).unwrap(), before);
-    assert!(so.rows("approval_rejected").is_empty());
+    assert!(so.rows("approval_rejected_remote").is_empty());
     assert!(so.rows("approval_attested").is_empty());
 }
 
@@ -2607,7 +2658,8 @@ async fn signed_origin_one_shot_completes_without_persisting_consent() {
     let identity = ListenerIdentity::capture(&so.fixture.current_policy()).unwrap();
     let (gate, session) = HttpsSessionGate::open();
     let (router, completion) = signed_origin_consent(
-        SignedOriginMode::OneShot(Box::new(MainnetPresenceConfig {
+        SignedOriginMode::OneShot(Box::new(PresenceConfig {
+            business_id: None,
             intent: None,
             entry: so.entry.clone(),
             context: ApprovalContext::from_profile(so.fixture.name(), so.fixture.profile()),
@@ -2649,7 +2701,38 @@ async fn signed_origin_one_shot_completes_without_persisting_consent() {
     assert!(so.stored().attestation_blob_b64.is_none());
     assert!(so.stored().mainnet_presence.is_none());
     assert!(so.rows("approval_attested").is_empty());
-    assert!(so.rows("approval_rejected").is_empty());
+    assert!(so.rows("approval_rejected_remote").is_empty());
+}
+
+/// A command ceremony whose signed listener was admitted under an earlier policy
+/// refuses to start as a stale listener, which tells the owner to restart it.
+#[tokio::test]
+#[serial_test::serial]
+async fn signed_origin_one_shot_start_reports_a_stale_listener() {
+    let mut so = SignedOrigin::new("signed-one-shot-stale");
+    let identity = ListenerIdentity::capture(&so.fixture.current_policy()).unwrap();
+    so.fixture
+        .sign_signed_origin_policy(&[&fixture_authenticator()], &[0xcd; 32]);
+    let Err(error) = signed_origin_consent(
+        SignedOriginMode::OneShot(Box::new(PresenceConfig {
+            business_id: None,
+            intent: None,
+            entry: so.entry.clone(),
+            context: ApprovalContext::from_profile(so.fixture.name(), so.fixture.profile()),
+            authority: so.fixture.authority(),
+            store_path: so.fixture.store_path(),
+            page_identity: PageIdentity::neutral(),
+        })),
+        identity,
+        SIGNED_ORIGIN,
+        Arc::new(HttpsSessionGate::open().0),
+    ) else {
+        panic!("the ceremony started under a stale policy");
+    };
+    assert_eq!(
+        error.presence_failure().map(|failure| failure.code()),
+        Some("approval.listener_policy_stale")
+    );
 }
 
 /// A policy signed again with another pin for the same origin, before a
@@ -2672,7 +2755,7 @@ async fn signed_origin_resign_before_challenge_refuses_stale_listener() {
     assert_eq!(body["error"], "approval.listener_policy_stale");
     assert_eq!(
         body["message"],
-        "The approval listener serves an earlier owner-signed mainnet policy; restart it under the current policy."
+        "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy."
     );
     assert!(body.get("challenge").is_none());
     let (status, body) = so
@@ -2696,9 +2779,9 @@ async fn signed_origin_resign_before_challenge_refuses_stale_listener() {
 #[serial_test::serial]
 async fn local_inbox_refuses_consent_under_signed_origin() {
     const MESSAGE: &str =
-        "The owner-signed policy serves mainnet consent at its approval origin; approve there.";
+        "The owner-signed policy serves protected consent at its approval origin; approve there.";
     {
-        let mut fixture = MainnetConsentFixture::new("local-refusal-start");
+        let mut fixture = ProtectedConsentFixture::new("local-refusal-start");
         let entry = fixture.payment(600_000);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store.insert(entry.clone(), now_ms().unwrap()).unwrap();
@@ -2721,7 +2804,8 @@ async fn local_inbox_refuses_consent_under_signed_origin() {
         );
         assert_eq!(error.to_string(), MESSAGE);
 
-        let start = start_mainnet_presence(MainnetPresenceConfig {
+        let start = start_presence(PresenceConfig {
+            business_id: None,
             intent: None,
             entry: entry.clone(),
             context: ApprovalContext::from_profile(fixture.name(), fixture.profile()),
@@ -2777,7 +2861,7 @@ fn signed_origin_reject_nonce_mismatch_is_binding_mismatch() {
     drop(store);
     let policy = so.fixture.current_policy();
     let identity = ListenerIdentity::capture(&policy).unwrap();
-    let pending = issue_mainnet_intent_presence(
+    let pending = issue_intent_presence(
         &other,
         &so.fixture.binding(),
         &policy,
@@ -2787,10 +2871,10 @@ fn signed_origin_reject_nonce_mismatch_is_binding_mismatch() {
         Instant::now(),
     )
     .unwrap();
-    let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-    let presence = verify_mainnet_presence(
+    let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+    let presence = verify_presence(
         pending,
-        MainnetConsentFixture::input(&assertion),
+        ProtectedConsentFixture::input(&assertion),
         now_ms().unwrap(),
         Instant::now(),
     )
@@ -2834,7 +2918,7 @@ async fn signed_origin_bad_destination_remains_rejectable() {
         let mut store = PendingApprovalStore::open(so.fixture.store_path()).unwrap();
         store.insert(neighbour.clone(), now_ms().unwrap()).unwrap();
         drop(store);
-        let destination = stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION;
+        let destination = stellar_agent_core::approval::protected_fixtures::ALLOWED_DESTINATION;
         let bad = format!("{}A", &destination[..55]);
         assert_ne!(bad, destination);
         let text = std::fs::read_to_string(so.fixture.store_path()).unwrap();
@@ -2861,7 +2945,7 @@ async fn signed_origin_bad_destination_remains_rejectable() {
                 so.stored().kind,
                 stellar_agent_core::approval::ApprovalKind::Rejected { .. }
             ));
-            assert_eq!(so.rows("approval_rejected").len(), 1);
+            assert_eq!(so.rows("approval_rejected_remote").len(), 1);
         } else {
             assert_eq!(body["view"]["state"], "revoked");
             assert!(access.calls.load(Ordering::SeqCst) > initial);
@@ -2887,7 +2971,7 @@ async fn signed_origin_reject_refuses_a_revoked_credential() {
         let options = so.challenge().await;
         let policy = so.fixture.current_policy();
         let identity = ListenerIdentity::capture(&policy).unwrap();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             &so.entry,
             &so.fixture.binding(),
             &policy,
@@ -2897,10 +2981,10 @@ async fn signed_origin_reject_refuses_a_revoked_credential() {
             Instant::now(),
         )
         .unwrap();
-        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        let presence = verify_mainnet_presence(
+        let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+        let presence = verify_presence(
             pending,
-            MainnetConsentFixture::input(&assertion),
+            ProtectedConsentFixture::input(&assertion),
             now_ms().unwrap(),
             Instant::now(),
         )
@@ -2935,7 +3019,7 @@ async fn signed_origin_reject_refuses_a_revoked_credential() {
             stellar_agent_core::approval::ApprovalKind::Rejected { .. }
         ));
         assert!(so.stored().attestation_blob_b64.is_none());
-        assert!(so.rows("approval_rejected").is_empty());
+        assert!(so.rows("approval_rejected_remote").is_empty());
         assert!(so.rows("approval_attested").is_empty());
     }
 }
@@ -2956,13 +3040,14 @@ async fn signed_origin_reject_refuses_after_a_pin_change() {
         stellar_agent_core::approval::ApprovalKind::Rejected { .. }
     ));
     assert!(so.stored().attestation_blob_b64.is_none());
-    assert!(so.rows("approval_rejected").is_empty());
+    assert!(so.rows("approval_rejected_remote").is_empty());
     assert!(so.rows("approval_attested").is_empty());
 }
 
 /// A signed-origin rejection with the session and CSRF value but no
 /// assertion refuses and leaves the entry pending. An assertion verified
 /// under the policy key rejects, records no consent and drops the challenge.
+/// The row of the rejection names the passkey that signed it.
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_origin_reject_requires_an_action_assertion() {
@@ -2983,7 +3068,7 @@ async fn signed_origin_reject_requires_an_action_assertion() {
         entry.kind,
         stellar_agent_core::approval::ApprovalKind::Rejected { .. }
     ));
-    assert!(so.rows("approval_rejected").is_empty());
+    assert!(so.rows("approval_rejected_remote").is_empty());
 
     let options = so.challenge().await;
     let assertion = SignedOrigin::signed(&options, 5);
@@ -2996,9 +3081,26 @@ async fn signed_origin_reject_requires_an_action_assertion() {
         stellar_agent_core::approval::ApprovalKind::Rejected { .. }
     ));
     assert!(entry.attestation_blob_b64.is_none());
-    let rows = so.rows("approval_rejected");
+    let rows = so.rows("approval_rejected_remote");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["origin"], "serve-remote");
+    let expected = serde_json::to_value(
+        stellar_agent_core::audit_log::AuditEntry::new_approval_rejected_remote(
+            "PaymentSimulated",
+            so.nonce(),
+            &fixture_authenticator().credential_id_b64url(),
+            "expected",
+        ),
+    )
+    .unwrap();
+    for field in [
+        "approval_kind",
+        "nonce_prefix",
+        "operator_credential_id_redacted",
+    ] {
+        assert!(expected[field].is_string(), "{field}");
+        assert_eq!(rows[0][field], expected[field], "{field}");
+    }
+    assert!(so.rows("approval_rejected").is_empty());
     assert!(so.rows("approval_attested").is_empty());
     let (status, late) = so.post("assertion", &assertion).await;
     assert_eq!(status, StatusCode::CONFLICT, "{late}");
@@ -3007,7 +3109,7 @@ async fn signed_origin_reject_requires_an_action_assertion() {
 
 /// The exclusive policy-state guard of `fixture`'s window-state entry.
 fn policy_writer(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
 ) -> stellar_agent_core::policy::state_lock::WindowStoreLock {
     stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
         &stellar_agent_core::profile::schema::default_policy_window_state_path_for(fixture.name()),
@@ -3017,9 +3119,10 @@ fn policy_writer(
 }
 
 /// The consent page, challenge and assertion load the policy themselves.
-/// While a policy-state writer holds the lock, each answers the retriable
-/// busy body and records nothing. After the writer releases, the page and
-/// the challenge succeed, and a fresh assertion attests.
+/// While a policy-state writer holds the lock, the page is the busy page and
+/// the others answer the retriable busy body; nothing is recorded. After the
+/// writer releases, the page and the challenge succeed, and a fresh assertion
+/// attests.
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
@@ -3027,18 +3130,13 @@ async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
     let page = so.page().await;
     let challenge = json!({"consent_view_digest": page["consent_view_digest"]});
     let assertion = SignedOrigin::signed(&so.challenge().await, 3);
-    let busy = json!({"error": "store_busy", "retriable": true});
+    let busy = busy_body();
 
     let writer = policy_writer(&so.fixture);
     let response = so
         .send("GET", &format!("/approval/{}", so.nonce()), None)
         .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-        busy
-    );
+    assert_busy_response(response, TRUST_LINE_SELF_HOSTED, so.nonce()).await;
     for (action, body) in [("challenge", &challenge), ("assertion", &assertion)] {
         let (status, refused) = so.post(action, body).await;
         assert_eq!(
@@ -3056,6 +3154,48 @@ async fn signed_consent_policy_loads_answer_busy_beside_a_writer() {
         so.page().await["consent_view_digest"],
         page["consent_view_digest"]
     );
+    let (status, body) = so
+        .post("assertion", &SignedOrigin::signed(&so.challenge().await, 4))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "attested");
+}
+
+/// A request that holds the approval store makes the page answer the busy
+/// page, and the challenge and the assertion the busy body. Nothing is
+/// recorded. The assertion spent its challenge, so a later one needs a fresh
+/// challenge.
+#[tokio::test]
+#[serial_test::serial]
+async fn consent_routes_answer_busy_beside_a_held_store() {
+    let so = SignedOrigin::new("signed-store-busy");
+    let page = so.page().await;
+    let challenge = json!({"consent_view_digest": page["consent_view_digest"]});
+    let assertion = SignedOrigin::signed(&so.challenge().await, 3);
+    let held = PendingApprovalStore::open(so.fixture.store_path()).unwrap();
+    let response = so
+        .send("GET", &format!("/approval/{}", so.nonce()), None)
+        .await;
+    assert_busy_response(response, TRUST_LINE_SELF_HOSTED, so.nonce()).await;
+    for (action, body) in [("challenge", &challenge), ("assertion", &assertion)] {
+        let (status, refused) = so.post(action, body).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{action}: {refused}"
+        );
+        assert_eq!(refused, busy_body(), "{action}");
+    }
+    drop(held);
+    assert_eq!(
+        so.page().await["consent_view_digest"],
+        page["consent_view_digest"]
+    );
+    assert!(so.stored().attestation_blob_b64.is_none());
+    assert!(so.rows("approval_attested").is_empty());
+
+    let (_, spent) = so.post("assertion", &assertion).await;
+    assert_eq!(spent["error"], "approval.presence_consumed", "{spent}");
     let (status, body) = so
         .post("assertion", &SignedOrigin::signed(&so.challenge().await, 4))
         .await;
@@ -3113,21 +3253,28 @@ impl ConsentSessionGate for SecondReadGate {
 /// A busy second session read refuses as a busy policy, which answers the
 /// retriable busy body; any other refusal there is a consumed challenge.
 #[test]
+#[serial_test::serial]
 fn a_busy_second_session_read_passes_through() {
     let headers = HeaderMap::new();
     let busy =
         session_again(&SecondReadGate(StatusCode::SERVICE_UNAVAILABLE), &headers).unwrap_err();
     assert_eq!(busy.code(), "approval.presence_policy_busy");
-    let response = error_response(&busy);
+    let state = Harness::new().state;
+    let response = state.error_response(&busy);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let gone = session_again(&SecondReadGate(StatusCode::NOT_FOUND), &headers).unwrap_err();
     assert_eq!(gone.code(), "approval.presence_consumed");
-    assert_eq!(error_response(&gone).status(), StatusCode::CONFLICT);
+    assert_eq!(state.error_response(&gone).status(), StatusCode::CONFLICT);
 }
 
-/// The retriable busy body of a busy policy-state lock.
+/// The retriable busy body of a busy policy-state lock, with the text the
+/// page shows.
 fn busy_body() -> serde_json::Value {
-    json!({"error": "store_busy", "retriable": true})
+    json!({
+        "error": "store_busy",
+        "message": "The wallet is busy with another request; try again.",
+        "retriable": true,
+    })
 }
 
 /// A writer that holds the lock before the admission of a consent
@@ -3155,7 +3302,7 @@ async fn signed_actions_answer_busy_at_admission_then_succeed() {
             "{action}"
         );
         assert!(so.rows("approval_attested").is_empty(), "{action}");
-        assert!(so.rows("approval_rejected").is_empty(), "{action}");
+        assert!(so.rows("approval_rejected_remote").is_empty(), "{action}");
         assert_eq!(access.calls.load(Ordering::SeqCst), calls, "{action}");
         drop(writer);
 
@@ -3169,7 +3316,7 @@ async fn signed_actions_answer_busy_at_admission_then_succeed() {
             }
             "reject" => {
                 assert_eq!(done["status"], "rejected");
-                assert_eq!(so.rows("approval_rejected").len(), 1);
+                assert_eq!(so.rows("approval_rejected_remote").len(), 1);
                 assert!(so.stored().attestation_blob_b64.is_none());
             }
             _ => {
@@ -3210,7 +3357,7 @@ impl ConsentSessionGate for WriterProbeGate {
         self.inner.csrf(session, nonce)
     }
 
-    fn verified(&self, _presence: &VerifiedMainnetPresence) -> Result<(), WalletError> {
+    fn verified(&self, _presence: &VerifiedPresence) -> Result<(), WalletError> {
         let writer = self.writer.clone();
         let took = std::thread::spawn(move || writer()).join().unwrap();
         self.took.lock().unwrap().push(took);
@@ -3273,7 +3420,7 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
     let presence = || {
         let policy = so.fixture.current_policy();
         let identity = ListenerIdentity::capture(&policy).unwrap();
-        let pending = issue_mainnet_intent_presence(
+        let pending = issue_intent_presence(
             &so.entry,
             &so.fixture.binding(),
             &policy,
@@ -3283,10 +3430,10 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
             Instant::now(),
         )
         .unwrap();
-        let assertion = MainnetConsentFixture::sign_issued(&fixture_authenticator(), &pending);
-        verify_mainnet_presence(
+        let assertion = ProtectedConsentFixture::sign_issued(&fixture_authenticator(), &pending);
+        verify_presence(
             pending,
-            MainnetConsentFixture::input(&assertion),
+            ProtectedConsentFixture::input(&assertion),
             now_ms().unwrap(),
             Instant::now(),
         )
@@ -3351,14 +3498,15 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
     std::fs::write(&path, signed).unwrap();
     assert_eq!(serde_json::to_value(so.stored()).unwrap(), stored);
     assert!(so.rows("approval_attested").is_empty());
-    assert!(so.rows("approval_rejected").is_empty());
+    assert!(so.rows("approval_rejected_remote").is_empty());
     assert_eq!(access.calls.load(Ordering::SeqCst), calls);
 }
 
 /// The detail page of an attested trustline clawback opt-in first loads the
 /// policy for its attestation key. A writer that holds the lock makes it
-/// answer the busy body, and an invalid policy answers unavailable, also
-/// under the writer. The page renders after both.
+/// answer the busy page, and an invalid policy answers unavailable without a
+/// reload, also under the writer. The page renders after both and shows the
+/// next step, not the attestation.
 #[tokio::test]
 #[serial_test::serial]
 async fn the_reshow_load_answers_busy_and_unavailable_apart() {
@@ -3375,27 +3523,24 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
     let options = h.challenge().await;
     let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
     let nonce = h.entry.approval_nonce.clone();
-    assert!(
-        PendingApprovalStore::open(h.fixture.store_path())
-            .unwrap()
-            .get(&nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .is_some()
-    );
+    let recorded = recorded_blob(&h.fixture, &nonce);
+    assert!(!body.to_string().contains(&recorded), "{body}");
     let mut writer = Some(policy_writer(&h.fixture));
-    let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        busy_body()
-    );
+    assert_busy_response(
+        detail(&h.state, &h.session, &nonce),
+        TRUST_LINE_LOOPBACK,
+        &nonce,
+    )
+    .await;
     let path = h.fixture.policy_path();
     let signed = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, "not a policy").unwrap();
     for held in ["held", "released"] {
-        let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
+        let response = detail(&h.state, &h.session, &nonce);
+        assert!(!response.headers().contains_key(header::REFRESH), "{held}");
+        let (status, body) = page_text(response).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{held}: {body}");
         assert!(
             body.contains("approval.presence_policy_unavailable"),
@@ -3406,6 +3551,55 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
     std::fs::write(&path, signed).unwrap();
     let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(APPROVED_MESSAGE), "{body}");
+    assert!(!body.contains(&recorded), "{body}");
+}
+
+/// Two opt-ins for one asset, of which the shown one holds the attestation of
+/// the other: its page refuses, although the other is valid. The page of the
+/// valid one renders, and the trustline gate accepts any valid opt-in.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_opt_in_page_checks_only_its_own_receipt() {
+    const ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    let h = Harness::named("opt-in-receipt");
+    let shown = fixtures::clawback_opt_in_pending("stellar:mainnet", ISSUER);
+    let valid = fixtures::clawback_opt_in_pending("stellar:mainnet", ISSUER);
+    for entry in [&shown, &valid] {
+        PendingApprovalStore::open(h.fixture.store_path())
+            .unwrap()
+            .insert(entry.clone(), now_ms().unwrap())
+            .unwrap();
+        let outcome = crate::decision::presence_approve(&h.decision(), &h.fixture, entry);
+        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+    }
+    let (status, body) = page_text(detail(&h.state, &h.session, &shown.approval_nonce)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    fixtures::replace_recorded_attestation(
+        &h.fixture.store_path(),
+        &shown.approval_nonce,
+        Some(&recorded_blob(&h.fixture, &valid.approval_nonce)),
+    );
+
+    let (status, body) = page_text(detail(&h.state, &h.session, &shown.approval_nonce)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("approval.presence_invalid"), "{body}");
+    let (status, body) = page_text(detail(&h.state, &h.session, &valid.approval_nonce)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(APPROVED_MESSAGE), "{body}");
+    assert!(
+        PendingApprovalStore::open(h.fixture.store_path())
+            .unwrap()
+            .verified_trustline_clawback_opt_in(
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
+                &h.fixture.binding(),
+                h.fixture.profile().protection_requirements(),
+                Some(&h.fixture.current_policy()),
+                "USDC",
+                ISSUER,
+                now_ms().unwrap(),
+            )
+    );
 }
 
 /// A writer that holds the lock before the startup load of a mainnet inbox
@@ -3414,7 +3608,7 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
 #[tokio::test]
 #[serial_test::serial]
 async fn a_busy_inbox_start_keeps_the_busy_refusal() {
-    let fixture = MainnetConsentFixture::new("inbox-start-busy");
+    let fixture = ProtectedConsentFixture::new("inbox-start-busy");
     let start = || {
         crate::start_serve(crate::ServeConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -3437,6 +3631,17 @@ async fn a_busy_inbox_start_keeps_the_busy_refusal() {
 
 // ── Durable consent ─────────────────────────────────────────────────────────
 
+/// The attestation the inbox of `fixture` records for `nonce`.
+fn recorded_blob(fixture: &ProtectedConsentFixture, nonce: &str) -> String {
+    PendingApprovalStore::open(fixture.store_path())
+        .unwrap()
+        .get(nonce)
+        .unwrap()
+        .attestation_blob_b64
+        .clone()
+        .unwrap()
+}
+
 /// The body of the stored page of the entry `nonce` at the signed origin.
 async fn signed_stored_page(so: &SignedOrigin) -> String {
     let response = so
@@ -3447,13 +3652,112 @@ async fn signed_stored_page(so: &SignedOrigin) -> String {
     html
 }
 
-/// Every inbox response that carries a value attestation follows its durable
-/// consent, on the loopback inbox and at the signed origin. The assertion
-/// completes the consent of the row it wrote before it answers. The stored
-/// page completes it as recovered before it shows the blob.
+/// The page of an expired, rejected, spent or approved entry at a signed origin
+/// has nothing to press: no action, no way back and no activity value in its
+/// island. It does not ask to restart a command.
 #[tokio::test]
 #[serial_test::serial]
-async fn inbox_consent_completes_before_every_attestation_response() {
+async fn signed_origin_pages_of_settled_entries_offer_no_action() {
+    for (state, notice) in [
+        (
+            "expired",
+            "This request has expired. Ask the agent for a new request.",
+        ),
+        ("rejected", "This request was rejected. Nothing was signed."),
+        ("spent", "This approval was already spent on a submission."),
+        (
+            "approved",
+            "Already resolved. Consent for this request is recorded.",
+        ),
+    ] {
+        let so = SignedOrigin::new("signed-settled");
+        let path = so.fixture.store_path();
+        if state == "approved" {
+            let options = so.challenge().await;
+            let (_, body) = so
+                .post("assertion", &SignedOrigin::signed(&options, 3))
+                .await;
+            assert_eq!(body["status"], "attested", "{body}");
+        } else if state == "expired" {
+            fixtures::edit_inbox_row(&path, so.nonce(), fixtures::EXPIRE_ROW);
+        } else {
+            let mut store = PendingApprovalStore::open(path).unwrap();
+            let settled = if state == "rejected" {
+                store.reject(so.nonce(), now_ms().unwrap(), 3_600_000)
+            } else {
+                store.consume(
+                    so.nonce(),
+                    &"ab".repeat(32),
+                    stellar_agent_core::approval::ConsumedOutcome::Confirmed,
+                )
+            };
+            assert!(settled.unwrap(), "{state}");
+        }
+        let html = signed_stored_page(&so).await;
+        assert!(html.contains(notice), "{state}: {html}");
+        for absent in [
+            "<button",
+            "Back to inbox",
+            "activity_csrf",
+            "Restart the command",
+        ] {
+            assert!(!html.contains(absent), "{state} {absent}: {html}");
+        }
+    }
+}
+
+/// The not-found page at a signed origin does not claim to stay on the
+/// reader's machine.
+#[tokio::test]
+#[serial_test::serial]
+async fn signed_origin_not_found_page_claims_self_hosting() {
+    let so = SignedOrigin::new("signed-missing");
+    let mut store = PendingApprovalStore::open(so.fixture.store_path()).unwrap();
+    assert!(store.remove(so.nonce()).unwrap());
+    drop(store);
+    let page = format!("/approval/{}", so.nonce());
+    let (status, html) = page_text(so.send("GET", &page, None).await).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
+    assert!(html.contains(TRUST_LINE_SELF_HOSTED), "{html}");
+    assert!(!html.contains(TRUST_LINE_LOOPBACK), "{html}");
+}
+
+/// An entry of another OS user names the command to run only on the wallet
+/// host.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_foreign_entry_names_the_command_only_on_the_wallet_host() {
+    let foreign: fixtures::InboxRowEdit = |row| {
+        row["process_uid"] = "\"4294967294\"".parse().unwrap();
+    };
+    let request = json!({"consent_view_digest": ""});
+
+    let h = Harness::new();
+    fixtures::edit_inbox_row(&h.fixture.store_path(), &h.entry.approval_nonce, foreign);
+    let (_, local) = h.post("challenge", request.clone(), "").await;
+    let so = SignedOrigin::new("signed-foreign");
+    fixtures::edit_inbox_row(&so.fixture.store_path(), so.nonce(), foreign);
+    let (status, signed) = so.post("challenge", &request).await;
+
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    assert_eq!(local["status"], "user_mismatch", "{local}");
+    assert_eq!(signed["status"], "user_mismatch", "{signed}");
+    let local = local["message"].as_str().unwrap();
+    assert!(local.contains("run `approve serve`"), "{local}");
+    assert_eq!(
+        signed["message"],
+        "This request belongs to another user of the wallet host."
+    );
+}
+
+/// Every inbox response that reports a value approval follows its durable
+/// consent, on the loopback inbox and at the signed origin. The assertion
+/// completes the consent of the row it wrote before it answers. The stored
+/// page completes it as recovered before it says `Approved`. Neither shows the
+/// recorded attestation.
+#[tokio::test]
+#[serial_test::serial]
+async fn inbox_consent_completes_before_every_approved_response() {
     use crate::decision::ConsentRowSource::{Recovered, Written};
     {
         let h = Harness::named("consent-loopback");
@@ -3461,11 +3765,13 @@ async fn inbox_consent_completes_before_every_attestation_response() {
         let options = h.challenge().await;
         let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let blob = body["attestation"].as_str().unwrap().to_owned();
+        assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
+        assert!(body.get("attestation").is_none(), "{body}");
         assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
         let (status, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert!(html.contains(&blob), "{html}");
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
+        assert!(!html.contains(&recorded_blob(&h.fixture, &nonce)), "{html}");
         assert_eq!(
             h.consent.calls(),
             [(nonce.clone(), Written), (nonce, Recovered)]
@@ -3478,21 +3784,25 @@ async fn inbox_consent_completes_before_every_attestation_response() {
         .post("assertion", &SignedOrigin::signed(&options, 3))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let blob = body["attestation"].as_str().unwrap().to_owned();
+    assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
+    assert!(body.get("attestation").is_none(), "{body}");
     assert_eq!(so.consent.calls(), [(nonce.clone(), Written)]);
-    assert!(signed_stored_page(&so).await.contains(&blob));
+    let html = signed_stored_page(&so).await;
+    assert!(html.contains(APPROVED_MESSAGE), "{html}");
+    let blob = so.stored().attestation_blob_b64.unwrap();
+    assert!(!html.contains(&blob), "{html}");
     assert_eq!(
         so.consent.calls(),
         [(nonce.clone(), Written), (nonce, Recovered)]
     );
 }
 
-/// A refused completion returns no attestation on either listener: the
-/// assertion answers unavailable and the stored page renders without the
-/// blob. The entry stays attested, so a later completion can succeed.
+/// A refused completion says `Approved` on neither listener: the assertion
+/// answers unavailable and the stored page renders without the next step. The
+/// entry stays attested, so a later completion can succeed.
 #[tokio::test]
 #[serial_test::serial]
-async fn inbox_completion_failure_returns_no_attestation() {
+async fn inbox_completion_failure_does_not_say_approved() {
     use std::sync::atomic::Ordering;
     {
         let h = Harness::named("consent-refused-loopback");
@@ -3501,21 +3811,16 @@ async fn inbox_completion_failure_returns_no_attestation() {
         let options = h.challenge().await;
         let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert!(body.get("attestation").is_none(), "{body}");
-        let blob = PendingApprovalStore::open(h.fixture.store_path())
-            .unwrap()
-            .get(&nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .clone()
-            .unwrap();
+        assert!(body.get("message").is_none(), "{body}");
+        let blob = recorded_blob(&h.fixture, &nonce);
         let (status, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
         assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(!html.contains(APPROVED_MESSAGE), "{html}");
         assert!(!html.contains(&blob), "{html}");
         assert_eq!(h.consent.calls().len(), 2);
         h.consent.refuse.store(false, Ordering::SeqCst);
         let (_, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
-        assert!(html.contains(&blob), "{html}");
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
     }
     let so = SignedOrigin::new("consent-refused-signed");
     so.consent.refuse.store(true, Ordering::SeqCst);
@@ -3524,13 +3829,15 @@ async fn inbox_completion_failure_returns_no_attestation() {
         .post("assertion", &SignedOrigin::signed(&options, 3))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(body.get("attestation").is_none(), "{body}");
+    assert!(body.get("message").is_none(), "{body}");
     let blob = so.stored().attestation_blob_b64.unwrap();
-    assert!(!signed_stored_page(&so).await.contains(&blob));
+    let html = signed_stored_page(&so).await;
+    assert!(!html.contains(APPROVED_MESSAGE), "{html}");
+    assert!(!html.contains(&blob), "{html}");
 }
 
 /// The `approval_attested` rows in the audit log of `fixture`.
-fn attested_rows(fixture: &MainnetConsentFixture) -> usize {
+fn attested_rows(fixture: &ProtectedConsentFixture) -> usize {
     std::fs::read_to_string(fixture.audit_path())
         .unwrap_or_default()
         .lines()
@@ -3565,6 +3872,41 @@ async fn a_loopback_retry_recovers_consent_before_the_consumed_refusal() {
     let (_, body) = h.post("assertion", assertion, "").await;
     assert_eq!(body["error"], "approval.presence_unavailable", "{body}");
     assert_eq!(h.consent.calls().len(), 3);
+}
+
+/// A retried assertion beside a held approval store answers the busy body, and
+/// a repeat after the release completes the consent. A store that cannot be
+/// read keeps the consumed refusal.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_retry_beside_a_held_store_is_busy_and_recovers_after_the_release() {
+    use crate::decision::ConsentRowSource::{Recovered, Written};
+    let h = Harness::named("retry-store-busy");
+    let nonce = h.entry.approval_nonce.clone();
+    let assertion = h.signed(&h.challenge().await, 5);
+    let (status, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let held = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
+    let (status, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, busy_body());
+    assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
+    drop(held);
+
+    let stored = std::fs::read(h.fixture.store_path()).unwrap();
+    std::fs::write(h.fixture.store_path(), "not a store").unwrap();
+    let (_, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+    assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
+    std::fs::write(h.fixture.store_path(), stored).unwrap();
+
+    let (_, body) = h.post("assertion", assertion, "").await;
+    assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+    assert_eq!(
+        h.consent.calls(),
+        [(nonce.clone(), Written), (nonce, Recovered)]
+    );
 }
 
 /// The signed-origin listener recovers a retried assertion as the loopback

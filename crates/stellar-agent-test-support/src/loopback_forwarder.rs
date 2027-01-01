@@ -1,12 +1,4 @@
-//! A TCP forwarder that reaches a loopback mock server under the host name
-//! `localhost`.
-//!
-//! A `wiremock` server listens on `127.0.0.1` alone, and `localhost` may
-//! resolve to `::1` first. A client that connects to `localhost` at the
-//! mock's own port reaches whatever another process holds on `[::1]` at that
-//! port. The forwarder listens on one port of both loopback families when
-//! IPv6 is available. It copies each connection to the mock, whichever
-//! address the client tries first.
+//! The TCP forwarder of [`crate::second_loopback_host`].
 
 #![allow(
     clippy::panic,
@@ -23,33 +15,26 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 
-/// How many forwarder ports are tried before the setup gives up.
 const BIND_ATTEMPTS: usize = 64;
 
-/// How long the accept loop pauses after a failed accept, so an exhausted
-/// descriptor table does not spin it.
+/// The pause after a failed accept, so that the loop does not spin while the
+/// process has no free file descriptor.
 const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(10);
 
-/// The OS error code of an address family the host does not support.
 #[cfg(unix)]
 const ADDRESS_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
 
-/// The OS error code of an address family the host does not support
-/// (`WSAEAFNOSUPPORT`).
+/// `WSAEAFNOSUPPORT`.
 #[cfg(windows)]
 const ADDRESS_FAMILY_UNSUPPORTED: i32 = 10047;
 
-/// The port of the forwarder to the mock server on `127.0.0.1:mock_port`.
-///
-/// One forwarder serves each mock port for the rest of the process. It
-/// connects to whichever server holds `127.0.0.1:mock_port` when a client
-/// arrives, which is the caller's mock for as long as the caller holds it.
+/// A mock port keeps one forwarder until the process ends. If the mock stops and
+/// another server takes its port, the forwarder leads there.
 ///
 /// # Panics
 ///
-/// Panics when no port is free on both loopback families within
-/// [`BIND_ATTEMPTS`] attempts, or when a loopback listener cannot be bound or
-/// served.
+/// Panics when no listener can be bound or served, or when 64 ports in turn are
+/// taken on `[::1]`.
 pub(crate) fn forwarder_port(mock_port: u16) -> u16 {
     static FORWARDERS: OnceLock<Mutex<HashMap<u16, u16>>> = OnceLock::new();
     let mut forwarders = FORWARDERS
@@ -67,13 +52,10 @@ pub(crate) fn forwarder_port(mock_port: u16) -> u16 {
     port
 }
 
-/// Binds one port on `127.0.0.1` and on `[::1]`, and returns the port with
-/// its listeners.
+/// Binds the same port on `127.0.0.1` and `[::1]`.
 ///
-/// The IPv4 listener takes a free port first. When `[::1]` at that port is
-/// taken, both are released and another port is tried. When the host has no
-/// IPv6 loopback, the IPv4 listener serves alone: a client that tries `::1`
-/// first then falls through to `127.0.0.1`.
+/// Without an IPv6 loopback, the IPv4 listener serves alone. A client that tries
+/// `::1` first then goes on to `127.0.0.1`.
 fn bind_both_families() -> (u16, Vec<StdTcpListener>) {
     for _ in 0..BIND_ATTEMPTS {
         let ipv4 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -95,14 +77,11 @@ fn bind_both_families() -> (u16, Vec<StdTcpListener>) {
     )
 }
 
-/// Whether a bind on `[::1]` failed because the host has no IPv6 loopback.
 fn ipv6_loopback_unavailable(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::AddrNotAvailable
         || error.raw_os_error() == Some(ADDRESS_FAMILY_UNSUPPORTED)
 }
 
-/// Accepts connections on `listener` and copies each one to
-/// `127.0.0.1:mock_port`.
 fn serve(listener: StdTcpListener, mock_port: u16) {
     listener
         .set_nonblocking(true)
@@ -121,24 +100,18 @@ fn serve(listener: StdTcpListener, mock_port: u16) {
     });
 }
 
-/// Copies `inbound` to and from `127.0.0.1:mock_port` until either side
-/// closes.
-///
-/// When the mock cannot be reached, `inbound` is closed, which the client
-/// observes as a failed request.
+/// Copies both directions between `inbound` and the mock until both have ended
+/// or one fails. If the mock cannot be reached, the client sees a closed
+/// connection.
 async fn forward(mut inbound: TcpStream, mock_port: u16) {
     let Ok(mut upstream) = TcpStream::connect((Ipv4Addr::LOCALHOST, mock_port)).await else {
         return;
     };
-    // An error ends the copy and both connections close on return, which is
-    // how the client learns of it.
     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
 }
 
-/// The runtime every forwarder runs on.
-///
-/// It is the forwarder's own, apart from the caller's: a test that blocks its
-/// runtime's thread while a subprocess uses the forwarder is still served.
+/// The runtime of all forwarders. It is separate from the runtime of a test,
+/// which can block while a subprocess uses the forwarder.
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -162,10 +135,8 @@ mod tests {
     use super::*;
     use crate::second_loopback_host;
 
-    /// Holds `[::1]:port` with a listener that accepts every connection and
-    /// closes it at once, as a foreign process on that port answers a client
-    /// that expected the mock. A host that cannot bind `[::1]` runs the test
-    /// without the occupation.
+    /// Holds `[::1]:port` as a foreign process would, and closes each connection.
+    /// Without an IPv6 loopback, the test runs without this obstacle.
     async fn occupy_ipv6_loopback(port: u16) {
         if let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await
         {
@@ -189,7 +160,7 @@ mod tests {
         occupy_ipv6_loopback(mock.address().port()).await;
 
         let url = second_loopback_host(&mock.uri());
-        // Try [::1] before 127.0.0.1 on every host. The URL's port replaces port 0.
+        // Tries [::1] first on every host. Port 0 stands for the port of the URL.
         let client = reqwest::Client::builder()
             .resolve_to_addrs(
                 "localhost",

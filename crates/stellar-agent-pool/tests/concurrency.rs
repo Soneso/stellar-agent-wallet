@@ -6,8 +6,8 @@
 //!   - Exactly N succeed and return a `ChannelLease`.
 //!   - Exactly M-N (=N) return `PoolError::PoolExhausted` IMMEDIATELY.
 //!   - All M futures resolve within a tight wall-time bound — nothing queues.
-//!   - At peak: `in_flight_count()==N`, `free_count()==0`.
-//! - After releasing all N leases: `free_count()==N`, `in_flight_count()==0`.
+//!   - At peak, another acquire returns `PoolExhausted`.
+//! - After releasing all N leases, all N channels can be acquired again.
 //!
 //! # No network, no keyring
 //!
@@ -76,8 +76,8 @@ fn make_pool_n4() -> Arc<ChannelPool> {
 /// - Exactly 4 succeed (Ok).
 /// - Exactly 4 return `PoolExhausted` IMMEDIATELY.
 /// - All 8 resolve within a tight timeout (proving nothing queues).
-/// - At peak: `in_flight_count()==4`, `free_count()==0`.
-/// - After release: `free_count()==4`.
+/// - At peak, another acquire returns `PoolExhausted`.
+/// - After release, all four channels can be acquired again.
 #[tokio::test(flavor = "multi_thread")]
 async fn n4_m8_exactly_n_succeed_m_minus_n_exhausted_immediately() {
     const N: usize = 4;
@@ -133,12 +133,10 @@ async fn n4_m8_exactly_n_succeed_m_minus_n_exhausted_immediately() {
     );
 
     // Assertion 2: at peak, all N channels are in-flight, none free.
-    assert_eq!(
-        pool.in_flight_count(),
-        N,
-        "at peak, in_flight_count must be N={N}"
-    );
-    assert_eq!(pool.free_count(), 0, "at peak, free_count must be 0");
+    assert!(matches!(
+        pool.acquire(),
+        Err(PoolError::PoolExhausted { pool_size: N })
+    ));
 
     // Assertion 3: each successful lease has a distinct channel index.
     {
@@ -156,20 +154,13 @@ async fn n4_m8_exactly_n_succeed_m_minus_n_exhausted_immediately() {
 
     // ── Release all N leases ─────────────────────────────────────────────────
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Success, None);
+        pool.release(lease, TerminalOutcome::Success);
     }
 
     // Assertion 4: pool fully restored after release.
-    assert_eq!(
-        pool.free_count(),
-        N,
-        "after release, free_count must be N={N}"
-    );
-    assert_eq!(
-        pool.in_flight_count(),
-        0,
-        "after release, in_flight_count must be 0"
-    );
+    let _restored: Vec<_> = (0..N)
+        .map(|_| pool.acquire().expect("released channel"))
+        .collect();
 }
 
 /// A single `acquire()` on an exhausted pool returns `PoolExhausted`
@@ -185,7 +176,6 @@ async fn acquire_returns_exhausted_immediately_when_full() {
                 .expect("acquire must succeed while slots free")
         })
         .collect();
-    assert_eq!(pool.free_count(), 0, "pool must be fully in-flight");
 
     // One more acquire must return PoolExhausted, not block.
     let result = tokio::time::timeout(Duration::from_millis(10), async { pool.acquire() })
@@ -199,7 +189,7 @@ async fn acquire_returns_exhausted_immediately_when_full() {
 
     // Cleanup.
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
 }
 
@@ -216,12 +206,14 @@ async fn released_channel_is_immediately_re_acquirable() {
     // Release one.
     let released_index = leases[0].index();
     let lease_to_release = leases.remove(0);
-    pool.release(lease_to_release, TerminalOutcome::Success, None);
-
-    assert_eq!(pool.free_count(), 1);
+    pool.release(lease_to_release, TerminalOutcome::Success);
 
     // Re-acquire must succeed and return the freed channel.
     let new_lease = pool.acquire().expect("must succeed after release");
+    assert!(matches!(
+        pool.acquire(),
+        Err(PoolError::PoolExhausted { pool_size: 4 })
+    ));
     assert_eq!(
         new_lease.index(),
         released_index,
@@ -230,11 +222,13 @@ async fn released_channel_is_immediately_re_acquirable() {
     );
 
     // Cleanup.
-    pool.release(new_lease, TerminalOutcome::Failed, None);
+    pool.release(new_lease, TerminalOutcome::Failed);
     for lease in leases {
-        pool.release(lease, TerminalOutcome::Failed, None);
+        pool.release(lease, TerminalOutcome::Failed);
     }
-    assert_eq!(pool.free_count(), 4);
+    let _restored: Vec<_> = (0..4)
+        .map(|_| pool.acquire().expect("released channel"))
+        .collect();
 }
 
 /// After a `TerminalOutcome::Success` release, the cached sequence is
@@ -246,50 +240,34 @@ async fn success_release_increments_sequence() {
     let lease = pool.acquire().expect("must succeed");
     let original_seq = lease.sequence_number();
     let index = lease.index();
-    pool.release(lease, TerminalOutcome::Success, None);
+    pool.release(lease, TerminalOutcome::Success);
 
-    // Verify the sequence via a snapshot.
-    let snap = pool.channel_snapshot();
-    let ch = snap.iter().find(|c| c.index == index).expect("must exist");
+    let ch = pool.acquire().expect("released channel");
+    assert_eq!(ch.index(), index);
     assert_eq!(
-        ch.sequence_number,
-        original_seq + 1,
+        ch.sequence_number(),
+        original_seq.map(|n| n + 1),
         "Success release must increment sequence by 1"
     );
 }
 
-/// After a `TerminalOutcome::Failed` release, the cached sequence is unchanged.
+/// A lease that ends without a success makes the number of its own channel
+/// unknown and leaves the numbers of the other channels alone.
 #[tokio::test]
-async fn failed_release_does_not_change_sequence() {
-    let pool = make_pool_n4();
+async fn a_failed_release_affects_its_own_channel_only() {
+    for outcome in [TerminalOutcome::Failed, TerminalOutcome::TxBadSeq] {
+        let pool = make_pool_n4();
 
-    let lease = pool.acquire().expect("must succeed");
-    let original_seq = lease.sequence_number();
-    let index = lease.index();
-    pool.release(lease, TerminalOutcome::Failed, None);
+        let lease = pool.acquire().expect("must succeed");
+        let index = lease.index();
+        pool.release(lease, outcome);
 
-    let snap = pool.channel_snapshot();
-    let ch = snap.iter().find(|c| c.index == index).expect("must exist");
-    assert_eq!(
-        ch.sequence_number, original_seq,
-        "Failed release must leave the sequence unchanged"
-    );
-}
-
-/// A `TerminalOutcome::TxBadSeq` release with a fresh sequence applies it.
-#[tokio::test]
-async fn txbadseq_release_with_fresh_seq_applies_it() {
-    let pool = make_pool_n4();
-
-    let lease = pool.acquire().expect("must succeed");
-    let index = lease.index();
-    let fresh_seq = 999i64;
-    pool.release(lease, TerminalOutcome::TxBadSeq, Some(fresh_seq));
-
-    let snap = pool.channel_snapshot();
-    let ch = snap.iter().find(|c| c.index == index).expect("must exist");
-    assert_eq!(
-        ch.sequence_number, fresh_seq,
-        "TxBadSeq release with fresh_sequence must apply the fresh sequence"
-    );
+        let leases: Vec<ChannelLease> = (0..4)
+            .map(|_| pool.acquire().expect("every channel is free"))
+            .collect();
+        for lease in leases {
+            let expected = (lease.index() != index).then_some(100);
+            assert_eq!(lease.sequence_number(), expected, "{outcome:?}");
+        }
+    }
 }

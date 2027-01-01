@@ -1,61 +1,13 @@
-//! SEP-43 `signTransaction` method dispatch.
-//!
-//! Signs a base64-encoded `TransactionEnvelope` XDR and returns the signed
-//! envelope with the signer's address.
-//!
-//! Reference: SEP-43 v1.2.1 `signTransaction`. Wallets-Kit canonical response shape:
-//! `{ signedTxXdr: string; signerAddress?: string }`.
-//!
-//! # Supported envelope types
-//!
-//! This method handles `TransactionEnvelope::Tx` (V1) and
-//! `TransactionEnvelope::TxFeeBump` envelopes via the SEP-23
-//! `attach_signature` call site.  Legacy `TxV0` envelopes are rejected with
-//! `Sep43Error::InvalidXdr`.  Smart-account submit-path routing is not handled
-//! by this path.
-//!
-//! # `TransactionEnvelope` byte layout
-//!
-//! stellar-xdr `TransactionEnvelope` — Tx variant (`TransactionV1Envelope`)
-//! contains `VecM<DecoratedSignature, 20>` for the signatures list.
+//! The SEP-43 `signTransaction` method.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_classic_transaction};
 
-/// Dispatches the SEP-43 `signTransaction` method.
-///
-/// Signs the `transaction_xdr` with the active profile signer and returns
-/// `{ "signedTxXdr": "...", "signerAddress": "G..." }`.
-///
-/// # Argument validation
-///
-/// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`].
-/// - If `network_passphrase` is `Some`, it must equal
-///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
-/// - If `address` is `Some`, it must be a valid strkey AND must equal the
-///   signing key's G-strkey; mismatch → [`Sep43Error::InvalidAddress`].
-///
-/// # Errors
-///
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`] — passphrase mismatch.
-/// - [`Sep43Error::InvalidAddress`] — provided `address` is not a valid strkey
-///   or does not match the signing key.
-/// - [`Sep43Error::InvalidXdr`] — `transaction_xdr` is not a valid base64
-///   `TransactionEnvelope`, or is a legacy `TxV0` envelope.
-/// - [`Sep43Error::UserRejected`] — the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`] — the signer is in an unusable state.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
     transaction_xdr: &str,
@@ -63,36 +15,9 @@ pub async fn dispatch(
     address: Option<&str>,
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
+    refuse_protected(profile)?;
 
-    // Validate the optional address argument shape first (no signer I/O).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-    }
-
-    // The signing key is always an ed25519 G-key; resolve its G-strkey once for
-    // both the optional-address guard and the response.
-    let signer_pubkey = signer
-        .public_key()
-        .await
-        .map_err(|e| Sep43Error::SignerUnavailable {
-            detail: format!("public_key fetch failed: {e}"),
-        })?;
-    let signer_address = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-        .to_string()
-        .to_string();
-
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address
-        && addr != signer_address
-    {
-        return Err(Sep43Error::InvalidAddress {
-            detail: format!(
-                "provided address does not match the signing key (expected {signer_address:?})"
-            ),
-            expected_type: "G-strkey matching the signing key",
-        });
-    }
+    let (_, signer_address) = resolve_and_check_signer(signer, address).await?;
 
     let signed_xdr = sign_classic_transaction(
         transaction_xdr,
@@ -203,8 +128,15 @@ mod tests {
         let err = dispatch(&profile, &key, "AAAA", None, Some("not-a-strkey"))
             .await
             .unwrap_err();
+        // The strkey shape is refused before the signing-key comparison.
         assert!(
-            matches!(err, Sep43Error::InvalidAddress { .. }),
+            matches!(
+                err,
+                Sep43Error::InvalidAddress {
+                    expected_type: "G-strkey, C-strkey, or M-strkey",
+                    ..
+                }
+            ),
             "got: {err:?}"
         );
     }
@@ -324,7 +256,7 @@ mod tests {
         // The address-mismatch guard fires when the `address` arg is a valid
         // G-strkey that does not equal the signer's own key. Using a valid
         // envelope (not garbage XDR) ensures the only reachable error is
-        // InvalidAddress — the XDR decode cannot fail, so no InvalidXdr fallback
+        // InvalidAddress: the XDR decode cannot fail, so no InvalidXdr fallback
         // is possible.
         //
         // Signer seed [0x72u8; 32] produces a G-key that differs from the
@@ -464,41 +396,39 @@ mod tests {
             .expect("fee-bump signature must verify against the SEP-23 TxFeeBump payload hash");
     }
 
-    /// A mainnet profile is refused before the signer is asked for its key.
+    /// A mainnet profile and a protected testnet profile are refused before
+    /// the signer is asked for its key.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dispatch_refuses_a_mainnet_profile_before_any_key_access() {
+    async fn dispatch_refuses_a_protected_profile_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Profile::builder_mainnet(
-            "https://rpc.example",
-            "svc",
-            "acct",
-            "nonce-svc",
-            "nonce-acct",
-        )
-        .build();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
-        let err = dispatch(
-            &profile,
-            &signer,
-            &minimal_tx_v1_xdr(
-                &ed25519_dalek::SigningKey::from_bytes(&[1u8; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            ),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Sep43Error::MainnetSigningForbidden { .. }),
-            "got: {err:?}"
-        );
-        assert_eq!(signer.public_key_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
+        for (profile, expected, code) in crate::module::tests::refused_profiles() {
+            let signer =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
+            let err = dispatch(
+                &profile,
+                &signer,
+                &minimal_tx_v1_xdr(
+                    &ed25519_dalek::SigningKey::from_bytes(&[1u8; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&expected),
+                "got: {err:?}"
+            );
+            assert_eq!(err.wire_code(), code);
+            assert_eq!(signer.public_key_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
     }
 
     /// The same call on testnet reads the signer's key, so the refusal above

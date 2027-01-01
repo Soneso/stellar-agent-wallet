@@ -1,34 +1,31 @@
-//! CLI subcommand dispatch module.
-//!
-//! Each subcommand lives in its own submodule. The `Commands` enum is the
-//! `clap` top-level subcommand union dispatched from `main.rs`.
+//! The subcommands of `stellar-agent`, one module each, and the helpers that only they share.
 
-pub mod accounts;
-pub mod approve;
-pub mod audit;
-pub mod balances;
-pub mod counterparty;
-pub mod credentials;
-pub mod fees;
-pub mod friendbot;
-pub mod mcp;
-pub mod mpp;
-pub mod pay;
+pub(super) mod accounts;
+pub(super) mod approve;
+pub(super) mod audit;
+pub(super) mod balances;
+pub(super) mod counterparty;
+pub(super) mod credentials;
+pub(super) mod fees;
+pub(super) mod friendbot;
+pub(super) mod mcp;
+pub(super) mod mpp;
+pub(super) mod pay;
 pub(crate) mod policy_engine;
-pub mod pool;
-pub mod profile;
-pub mod smart_account;
-pub mod toolsets;
-// DeFindex vault adapter — vault verb.
-pub mod vault;
-// Soroswap DEX swap adapter — trade verb.
-pub mod trade;
+pub(super) mod pool;
+pub(super) mod profile;
+pub(super) mod smart_account;
+pub(super) mod toolsets;
+// DeFindex vault adapter: vault verb.
+pub(super) mod vault;
+// Soroswap DEX swap adapter: trade verb.
+pub(super) mod trade;
 // Shared value-action audit emission for value-moving CLI verbs.
 pub(crate) mod submission_record;
 pub(crate) mod value_audit;
-// Stablecoin substrate — trustline verb.
-pub mod trustline;
+// Stablecoin substrate: trustline verb.
+pub(super) mod trustline;
 
-pub mod tx;
-// Claimable-balance substrate — claim verb.
-pub mod claim;
+pub(super) mod tx;
+// Claimable-balance substrate: claim verb.
+pub(super) mod claim;

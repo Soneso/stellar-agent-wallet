@@ -5,12 +5,17 @@
 //! value of an Option or the reachability of a call.
 //!
 //! A file that builds a submit-capable DeFi context owes one recorder
-//! attachment per construction, so a new submitting tool that names no
-//! recorder at all fails the scan rather than passing unnoticed.
+//! attachment or a call to the shared submission step per construction.
+//! Each shared step, `submit_defi`, must attach a recorder to its context. The
+//! scan does not check that the attachment precedes the adapter call.
 //!
-//! The four MCP classic commit tools submit through one shared helper. Each
-//! tool's file owes exactly one call to that helper, and the helper's file is
-//! a covered source whose seam calls carry the recorders.
+//! The MCP classic commit tools submit through two shared helpers. `pay.rs`
+//! owes exactly one call to `sign_and_submit_classic`. The files of the other
+//! three owe exactly one call each to `commit_on_chain`, which `pay.rs`
+//! defines. The file that defines `sign_and_submit_classic` is a covered
+//! source whose seam calls carry the recorders.
+//!
+//! A payment commit authorizes, then obtains the witness, then executes.
 
 #![allow(clippy::expect_used, clippy::panic, reason = "source-scan assertions")]
 
@@ -23,39 +28,14 @@ use syn::{Expr, Member};
 /// Each allowance states its scope and pins its number of literal omissions.
 const ALLOWED_NONE: &[(&str, usize, &str)] = &[
     (
-        "crates/stellar-agent-smart-account/src/deployment/deploy.rs",
-        2,
-        "Account deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_ed25519_verifier.rs",
-        2,
-        "Verifier deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_policy.rs",
-        2,
-        "Policy deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_spending_limit_policy.rs",
-        2,
-        "Spending-limit policy deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_timelock_controller.rs",
-        2,
-        "Controller deployment is fee-only with no value legs.",
-    ),
-    (
-        "crates/stellar-agent-smart-account/src/deployment/deploy_webauthn_verifier.rs",
-        2,
-        "Verifier deployment is fee-only with no value legs.",
+        "crates/stellar-agent-smart-account/src/deployment/pipeline.rs",
+        1,
+        "Contract deployment is fee-only with no value legs.",
     ),
     (
         "crates/stellar-agent-defi/src/adapter.rs",
-        2,
-        "Context constructors leave recorder attachment to the submitting caller.",
+        1,
+        "Context constructor leaves recorder attachment to the submitting caller.",
     ),
     (
         "crates/stellar-agent-smart-account/src/timelock.rs",
@@ -75,8 +55,8 @@ const ALLOWED_NONE: &[(&str, usize, &str)] = &[
 ];
 
 /// The callee names of the submission seam: the submit layer's own entry
-/// point, and the injected submission step of the trustline verb, which
-/// production fills with that entry point and which takes the same six
+/// point, and the injected submission step of sponsored `accounts create`,
+/// which production fills with that entry point and which takes the same six
 /// arguments. The recorder is the last argument.
 const SEAM_CALLEES: &[&str] = &["submit_transaction_and_wait", "submit_and_wait"];
 
@@ -92,42 +72,67 @@ const SENT_BY_SEAM: (&str, usize, usize) = ("submit_transaction_and_wait_sent_by
 /// file owes it. The helper's own file is listed in [`REQUIRED_FILES`].
 const DELEGATED_FILES: &[(&str, &str, usize)] = &[
     (
+        "crates/stellar-agent-cli/src/commands/trade.rs",
+        "submit_defi",
+        1,
+    ),
+    (
+        "crates/stellar-agent-cli/src/commands/vault.rs",
+        "submit_defi",
+        1,
+    ),
+    (
+        "crates/stellar-agent-mcp/src/tools/dex_trade.rs",
+        "submit_defi",
+        1,
+    ),
+    (
+        "crates/stellar-agent-mcp/src/tools/vault.rs",
+        "submit_defi",
+        1,
+    ),
+    (
         "crates/stellar-agent-mcp/src/tools/pay.rs",
         "sign_and_submit_classic",
         1,
     ),
     (
         "crates/stellar-agent-mcp/src/tools/claim.rs",
-        "sign_and_submit_classic",
+        "commit_on_chain",
         1,
     ),
     (
         "crates/stellar-agent-mcp/src/tools/trustline.rs",
-        "sign_and_submit_classic",
+        "commit_on_chain",
         1,
     ),
     (
         "crates/stellar-agent-mcp/src/tools/create_account.rs",
-        "sign_and_submit_classic",
+        "commit_on_chain",
+        1,
+    ),
+    (
+        "crates/stellar-agent-cli/src/common/protected_write.rs",
+        "sign_and_submit_authorized",
+        1,
+    ),
+    (
+        "crates/stellar-agent-mcp/src/tools/submission_record.rs",
+        "sign_and_submit_authorized",
         1,
     ),
 ];
 
 const REQUIRED_FILES: &[&str] = &[
+    "crates/stellar-agent-cli/src/commands/submission_record.rs",
+    "crates/stellar-agent-network/src/submission_flow.rs",
     "crates/stellar-agent-pool/src/init.rs",
     "crates/stellar-agent-pool/src/submit.rs",
-    "crates/stellar-agent-cli/src/commands/pay.rs",
-    "crates/stellar-agent-cli/src/commands/claim.rs",
-    "crates/stellar-agent-cli/src/commands/trustline.rs",
-    "crates/stellar-agent-cli/src/commands/accounts/create.rs",
-    "crates/stellar-agent-cli/src/commands/trade.rs",
-    "crates/stellar-agent-cli/src/commands/vault.rs",
+    "crates/stellar-agent-network/src/payment.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs",
     "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs",
     "crates/stellar-agent-mcp/src/tools/submission_record.rs",
-    "crates/stellar-agent-mcp/src/tools/dex_trade.rs",
-    "crates/stellar-agent-mcp/src/tools/vault.rs",
     "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs",
     "crates/stellar-agent-smart-account/src/submit.rs",
     "crates/stellar-agent-smart-account/src/timelock.rs",
@@ -269,11 +274,7 @@ fn assert_boundary_helper_calls(syntax: &syn::File) {
                 "Some",
                 "Some",
                 "Some",
-                "Some",
-                "code.clone",
                 "OperationResult::default",
-                "OperationResult::default",
-                "TransitionEvidence::default",
                 "TransitionEvidence::default",
                 "lock_audit",
                 "OperationRecorder::new",
@@ -523,7 +524,9 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
                 "binding.exposure" => {
                     self.allow_bound && ["intent_id", "compare_bound"].contains(&name.as_str())
                 }
-                "authorization" => ["id", "entries", "consume_expect"].contains(&name.as_str()),
+                "authorization" => {
+                    ["check_recorder", "id", "entries", "consume_expect"].contains(&name.as_str())
+                }
                 "self.pre_send_entered" => {
                     self.receiver == "self.inner"
                         && self.target == "pre_send_authorized"
@@ -561,8 +564,8 @@ impl<'ast> Visit<'ast> for PresendAdapter<'_> {
                         "decode_intent_hash",
                         "presend_refusal_code",
                         "AuthorizedPathError::Refused",
-                        "crate::mainnet::digest::content_digest",
-                        "crate::mainnet::digest::entries_digest",
+                        "crate::checked::digest::content_digest",
+                        "crate::checked::digest::entries_digest",
                         "AuthorizationConsumed::new",
                     ]
                     .contains(&name.as_str()),
@@ -840,7 +843,16 @@ fn assert_presend_adapter_closure() {
                         "Rejected"
                     );
                     assert!(value.rest.is_none());
-                    assert_eq!(value.fields.len(), 2);
+                    assert_eq!(value.fields.len(), 3);
+                    let unused = &value.fields[2];
+                    assert!(
+                        matches!(&unused.member, Member::Named(member) if member == "sequence_unused")
+                    );
+                    assert!(
+                        matches!(&unused.expr, Expr::Lit(literal)
+                            if matches!(&literal.lit, syn::Lit::Bool(value) if !value.value)),
+                        "an exposed envelope keeps its sequence number"
+                    );
                     for (field, name) in value.fields.iter().zip(["code", "error"]) {
                         assert!(matches!(&field.member, Member::Named(member) if member == name));
                         let Expr::MethodCall(clone) = &field.expr else {
@@ -969,6 +981,22 @@ impl RecorderSites {
 }
 
 impl<'ast> Visit<'ast> for RecorderSites {
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        if method.sig.ident == "submit_defi" && method.span().start().line < self.test_boundary {
+            assert!(
+                method.block.stmts.iter().any(|stmt| {
+                    let syn::Stmt::Expr(Expr::Assign(assign), _) = stmt else {
+                        return false;
+                    };
+                    receiver_name(&assign.left) == "ctx.submission_recorder"
+                        && !literal_none(&assign.right)
+                }),
+                "submit_defi must attach the recorder to ctx"
+            );
+        }
+        visit::visit_impl_item_fn(self, method);
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let Expr::Path(function) = call.func.as_ref()
             && let Some(name) = function.path.segments.last()
@@ -996,7 +1024,15 @@ impl<'ast> Visit<'ast> for RecorderSites {
                     call.span(),
                     call.args.iter().nth(recorder).expect("recorder argument"),
                 );
-            } else if name.ident == "new_with_submit_ctx" {
+            } else if (name.ident == "new_with_submit_ctx"
+                && function.path.segments[0].ident != "Self")
+                || (name.ident == "for_profile"
+                    && function
+                        .path
+                        .segments
+                        .iter()
+                        .any(|s| s.ident == "DefiAdapterCtx"))
+            {
                 self.submit_contexts += 1;
             } else if DELEGATED_FILES
                 .iter()
@@ -1025,6 +1061,11 @@ impl<'ast> Visit<'ast> for RecorderSites {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if (call.method == "submit_defi" || call.method == "commit_on_chain")
+            && call.span().start().line < self.test_boundary
+        {
+            *self.delegations.entry(call.method.to_string()).or_default() += 1;
+        }
         // The optional setter is generated by the args builder; both forms
         // attach a recorder.
         if call.method == "submission_recorder"
@@ -1039,6 +1080,25 @@ impl<'ast> Visit<'ast> for RecorderSites {
         }
         visit::visit_expr_method_call(self, call);
     }
+}
+
+#[test]
+fn a_payment_commit_authorizes_before_the_witness_and_the_execution() {
+    let file = "crates/stellar-agent-network/src/payment.rs";
+    let source = std::fs::read_to_string(workspace_root().join(file)).expect("source file");
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        file,
+        &source,
+        "pub async fn commit<",
+        &[
+            "checked_rebuild_intent(",
+            "= match self {",
+            "authorize(&envelope",
+            "finalize_canonical(",
+            ".obtain(network, profile, &envelope",
+            "execute(decision",
+        ],
+    );
 }
 
 #[test]
@@ -1129,7 +1189,9 @@ fn every_value_submission_carries_a_recorder() {
             }
         }
         let attached = scan.sites.iter().filter(|site| !site.none).count();
-        if attached < scan.submit_contexts {
+        if attached + scan.delegations.get("submit_defi").copied().unwrap_or(0)
+            < scan.submit_contexts
+        {
             violations.push(format!(
                 "{relative}: {} submit-capable DeFi context(s) built, {attached} recorder \
                  attachment(s) present",
@@ -1164,7 +1226,7 @@ fn every_value_submission_carries_a_recorder() {
     );
     let count: usize = found.values().map(Vec::len).sum();
     assert!(
-        count >= 40,
-        "expected at least 40 submission/recorder sites, found {count}"
+        count >= 26,
+        "expected at least 26 submission/recorder sites, found {count}"
     );
 }

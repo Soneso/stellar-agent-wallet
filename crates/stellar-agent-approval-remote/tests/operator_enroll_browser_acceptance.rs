@@ -31,7 +31,7 @@
 //!    `/static/operator-enroll.js`, so the virtual authenticator generates
 //!    its own credential id and P-256 keypair, exactly as a hardware key
 //!    would, and returns its own `clientDataJSON` and `attestationObject`.
-//! 5. `handle.await_completion` resolves once the server has verified the
+//! 5. `handle.await_completion_until` resolves once the server has verified the
 //!    registration and staged the credential. The page shows its
 //!    confirmation code, and the credential store is still empty: nothing
 //!    is enrolled before the terminal confirmation.
@@ -122,7 +122,8 @@ use stellar_agent_approval_ui::operator_enroll::test_support::{
     EnrollmentClient, SoftwareRegistrar,
 };
 use stellar_agent_approval_ui::operator_enroll::{
-    OperatorEnrollHandle, PendingOperatorEnrollment, start_operator_enroll_server,
+    OperatorEnrollHandle, PendingOperatorEnrollment, RemoteOperatorEnrollment,
+    start_operator_enroll_server,
 };
 use stellar_agent_approval_ui::{DecisionContext, ServeConfig, start_serve};
 use stellar_agent_core::approval::operator_credentials::{
@@ -164,7 +165,7 @@ impl Drop for BrowserGuard {
 }
 
 /// RAII guard that shuts down the operator-enroll server on drop.
-struct OperatorEnrollGuard(Option<OperatorEnrollHandle>);
+struct OperatorEnrollGuard(Option<OperatorEnrollHandle<RemoteOperatorEnrollment>>);
 
 impl Drop for OperatorEnrollGuard {
     #[allow(
@@ -299,17 +300,17 @@ async fn staged_from_page(
     guard: &mut OperatorEnrollGuard,
     page: &chromiumoxide::Page,
     store: &OperatorApprovalCredentialStore,
-) -> (PendingOperatorEnrollment, String) {
+) -> (PendingOperatorEnrollment<RemoteOperatorEnrollment>, String) {
     let pending = guard
         .0
         .as_mut()
         .expect("handle must be present")
-        .await_completion(Duration::from_secs(30))
+        .await_completion_until(std::time::Instant::now() + Duration::from_secs(30))
         .await
         .expect("the page's registration must verify within 30s");
     poll_status_contains(
         page,
-        "Awaiting confirmation",
+        "Type the code",
         Instant::now() + Duration::from_secs(5),
     )
     .await;
@@ -750,7 +751,7 @@ async fn post_duplicate_credential_id_is_refused_over_real_server() {
         .0
         .as_mut()
         .expect("handle present")
-        .await_completion(Duration::from_secs(5))
+        .await_completion_until(std::time::Instant::now() + Duration::from_secs(5))
         .await
         .expect("the distinct registration is staged");
     let enrolled = pending
@@ -1124,9 +1125,9 @@ async fn cross_port_cookie_does_not_authorize_decision() {
         store_path.clone(),
         KeyringEntryRef::new(service, "default"),
         OwnerKeyContext::for_profile_name("cross-port-test"),
-        Arc::new(StdMutex::new(
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(StdMutex::new(
             AuditWriter::open(audit_path.clone(), None).expect("audit writer"),
-        )),
+        ))),
         None,
     )
     .with_consent_recording(Arc::new(consent_record::TestConsents::new(
@@ -1290,7 +1291,7 @@ async fn signed_origin_enrollment_browser_trusts_only_the_test_authority() {
     );
     let origin = fixture
         .current_policy()
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_origin
         .clone()
@@ -1331,7 +1332,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     use stellar_agent_approval_remote::enroll_listener::{
         SignedEnrollmentConfig, start_signed_enrollment,
     };
-    use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+    use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
 
     let trust = trusted_browser::BrowserTrust::from_runner();
     let pin = trust.trusted_pin();
@@ -1345,7 +1346,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     );
     let origin = fixture
         .current_policy()
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_origin
         .clone()
@@ -1383,7 +1384,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     let credential = pending
         .confirm(&shown, Instant::now())
         .expect("the displayed code confirms the staged credential")
-        .into_mainnet_policy_credential()
+        .into_presence_policy_credential()
         .expect("a mainnet approval credential");
 
     let created = page
@@ -1422,7 +1423,7 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     );
     let admitted = fixture.current_policy();
     let entries = &admitted
-        .mainnet()
+        .protections()
         .expect("mainnet policy")
         .approval_credentials;
     assert_eq!(entries.len(), 1, "the owner's signature admits the entry");

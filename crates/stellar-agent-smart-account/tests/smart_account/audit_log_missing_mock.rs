@@ -48,9 +48,11 @@
 
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::audit_log::entry::AuditEntry;
+use stellar_agent_core::audit_log::signer_set::RuleAccount;
+use stellar_agent_core::audit_log::test_helpers::{COLLIDING_ACCOUNTS, testnet_rule_account};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_smart_account::managers::rules::{
-    ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID,
+    ActiveContextRuleEnumeration, ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID,
 };
 use stellar_xdr::{ContractId, Hash, Limits, ScAddress, ScVal, WriteXdr};
 use uuid::Uuid;
@@ -72,10 +74,6 @@ const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const CHAIN_ID: &str = "stellar:testnet";
 const SOURCE_G: &str = stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 
-/// Redacted form of the zero smart-account address used in tests.
-/// `stellar_strkey::Contract([0u8; 32])` → `CAAAA...ABSC4` (first-5-last-5).
-const ZERO_SA_REDACTED: &str = "CAAAA...ABSC4";
-
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn addr(byte: u8) -> ScAddress {
@@ -89,15 +87,14 @@ fn u32_xdr(n: u32) -> String {
 }
 
 /// Writes a `SaContextRuleCreatedV2` audit entry for the given rule_id.
-fn write_rule_created(writer: &Arc<Mutex<AuditWriter>>, rule_id: u32, sa_redacted: &str) {
+fn write_rule_created(writer: &Arc<Mutex<AuditWriter>>, account: &RuleAccount, rule_id: u32) {
     let entry = AuditEntry::new_sa_context_rule_created_v2(
-        sa_redacted,
+        account,
         rule_id,
         "Default",
         1, // signers_count
         0, // policies_count
         None,
-        CHAIN_ID,
         Uuid::new_v4().to_string(),
         vec![],
         vec![],
@@ -111,6 +108,38 @@ fn write_rule_created(writer: &Arc<Mutex<AuditWriter>>, rule_id: u32, sa_redacte
         .unwrap()
         .write_entry(entry)
         .expect("write_entry for SaContextRuleCreatedV2 must succeed");
+}
+
+/// Lists the rules of the zero account with the audit log of `audit_writer`,
+/// from an endpoint that answers the simulations with `sim_responses` in order.
+async fn list_rules(
+    audit_writer: &Arc<Mutex<AuditWriter>>,
+    sim_responses: Vec<serde_json::Value>,
+) -> ActiveContextRuleEnumeration {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(SorobanRpcDispatcher::new_multi_simulate(
+            build_ledger_entries_account(SOURCE_G),
+            sim_responses,
+        ))
+        .mount(&server)
+        .await;
+    let config = ContextRuleManagerConfig::new(
+        server.uri(),
+        NETWORK_PASSPHRASE.to_owned(),
+        std::time::Duration::from_secs(5),
+        CHAIN_ID.to_owned(),
+    )
+    .with_intent_admission(
+        stellar_agent_smart_account::signing::intent_test_helpers::shared_no_value_admission(),
+    )
+    .with_audit_writer(Arc::clone(audit_writer));
+    ContextRuleManager::new(config)
+        .expect("ContextRuleManager::new must succeed")
+        .list_active_context_rules(addr(0x00), Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
+        .await
+        .expect("list_active_context_rules must succeed")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -142,50 +171,30 @@ async fn t11_audit_log_missing_fires_on_rpc_drop() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
-    let server = MockServer::start().await;
-    let smart_account = addr(0x00); // zero address → CAAAA...ABSC4
-
     let signers = signer_set_n_of_n(1);
 
     // Mock: Count=1, only rule 0 served (rule 1 suppressed).
-    let ledger_resp = build_ledger_entries_account(SOURCE_G);
     let sim_responses = vec![
         build_simulate_response(&u32_xdr(1)),
         build_simulate_response(&build_context_rule_scval_xdr(0, &signers, &[])),
     ];
 
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(SorobanRpcDispatcher::new_multi_simulate(
-            ledger_resp,
-            sim_responses,
-        ))
-        .mount(&server)
-        .await;
-
     // Write audit log with rules 0 AND 1 as created (no deletes).
     let (audit_writer, _audit_log_path, _tmp_dir) = tmp_audit_writer();
-    write_rule_created(&audit_writer, 0, ZERO_SA_REDACTED);
-    write_rule_created(&audit_writer, 1, ZERO_SA_REDACTED);
+    let [account, twin] = COLLIDING_ACCOUNTS.map(testnet_rule_account);
+    write_rule_created(&audit_writer, &account, 0);
+    write_rule_created(&audit_writer, &account, 1);
+    // Rows of an account with the same redacted form: neither its deletion of
+    // rule 1 nor its rule 2 changes the result.
+    write_rule_created(&audit_writer, &twin, 1);
+    write_rule_created(&audit_writer, &twin, 2);
+    audit_writer
+        .lock()
+        .unwrap()
+        .write_entry(AuditEntry::new_sa_context_rule_deleted(&twin, 1, "twin"))
+        .unwrap();
 
-    // Build ContextRuleManager with the audit writer so the cross-check runs.
-    let config = ContextRuleManagerConfig::new(
-        server.uri(),
-        NETWORK_PASSPHRASE.to_owned(),
-        std::time::Duration::from_secs(5),
-        CHAIN_ID.to_owned(),
-    )
-    .with_intent_admission(
-        stellar_agent_smart_account::signing::intent_test_helpers::shared_no_value_admission(),
-    )
-    .with_audit_writer(Arc::clone(&audit_writer));
-
-    let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
-
-    let result = manager
-        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
-        .await
-        .expect("list_active_context_rules must succeed");
+    let result = list_rules(&audit_writer, sim_responses).await;
 
     // On-chain enumeration returned only rule 0.
     assert_eq!(
@@ -222,50 +231,22 @@ async fn t11b_no_audit_log_missing_when_in_sync() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
-    let server = MockServer::start().await;
-    let smart_account = addr(0x00);
-
     let signers = signer_set_n_of_n(1);
 
     // Mock: Count=2, both rules served.
-    let ledger_resp = build_ledger_entries_account(SOURCE_G);
     let sim_responses = vec![
         build_simulate_response(&u32_xdr(2)),
         build_simulate_response(&build_context_rule_scval_xdr(0, &signers, &[])),
         build_simulate_response(&build_context_rule_scval_xdr(1, &signers, &[])),
     ];
 
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(SorobanRpcDispatcher::new_multi_simulate(
-            ledger_resp,
-            sim_responses,
-        ))
-        .mount(&server)
-        .await;
-
     // Audit log: both rules 0 and 1 as created (in sync with the RPC).
     let (audit_writer, _audit_log_path, _tmp_dir) = tmp_audit_writer();
-    write_rule_created(&audit_writer, 0, ZERO_SA_REDACTED);
-    write_rule_created(&audit_writer, 1, ZERO_SA_REDACTED);
+    let account = testnet_rule_account(COLLIDING_ACCOUNTS[0]);
+    write_rule_created(&audit_writer, &account, 0);
+    write_rule_created(&audit_writer, &account, 1);
 
-    let config = ContextRuleManagerConfig::new(
-        server.uri(),
-        NETWORK_PASSPHRASE.to_owned(),
-        std::time::Duration::from_secs(5),
-        CHAIN_ID.to_owned(),
-    )
-    .with_intent_admission(
-        stellar_agent_smart_account::signing::intent_test_helpers::shared_no_value_admission(),
-    )
-    .with_audit_writer(Arc::clone(&audit_writer));
-
-    let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
-
-    let result = manager
-        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
-        .await
-        .expect("list_active_context_rules must succeed");
+    let result = list_rules(&audit_writer, sim_responses).await;
 
     assert_eq!(
         result.rules.len(),
@@ -279,4 +260,25 @@ async fn t11b_no_audit_log_missing_when_in_sync() {
         "audit_log_missing must be empty when in sync; got: {:?}",
         result.audit_log_missing
     );
+}
+
+/// An endpoint that reports a count of zero hides every rule: the audit log's
+/// installed rules are missing, and no rule id is probed.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_count_of_zero_reports_the_installed_rules_as_missing() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let (audit_writer, _audit_log_path, _tmp_dir) = tmp_audit_writer();
+    let account = testnet_rule_account(COLLIDING_ACCOUNTS[0]);
+    write_rule_created(&audit_writer, &account, 0);
+    write_rule_created(&audit_writer, &account, 1);
+
+    let result = list_rules(&audit_writer, vec![build_simulate_response(&u32_xdr(0))]).await;
+
+    assert!(result.rules.is_empty());
+    assert_eq!(result.scanned_id_range_end, 0);
+    assert_eq!(result.audit_log_missing, vec![0, 1]);
 }

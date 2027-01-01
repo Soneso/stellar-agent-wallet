@@ -1,21 +1,13 @@
 name: Coverage
 
-# The coverage workflow measures offline line coverage and enforces the per-crate
-# floors of .github/scripts/check-coverage.py. Measurement runs on pushes to
-# next (except proven docs-only changes) and main, weekly on main, on every
-# pull request into main, pull requests into next with the coverage label,
-# and on demand.
+# Measures offline line coverage and enforces the per-crate floors of
+# .github/scripts/check-coverage.py. Measurement runs on pushes to main and,
+# except for proven docs-only changes, to next. It also runs weekly, on demand,
+# on pull requests into main, and on those into next with the coverage label.
 # Opening, pushing to, or reopening a pull request evaluates coverage.
 # The `coverage` label requires measurement on a next pull request's next push or reopen.
 # After retargeting, push or reopen the pull request to evaluate the new base.
 # Editing or labeling a pull request starts no Coverage run.
-#
-# Push runs seed the coverage caches that pull requests into those branches
-# restore; each measuring job is the one cache writer of its feature state.
-# Two parallel jobs measure feature-off and feature-on with instrumented
-# nextest, and each uploads its summary report. The `coverage` check, required
-# on main, enforces both floors on those reports when measurement is required.
-# A failed, cancelled, or unexpectedly skipped measurement fails it.
 #
 # The workflow has no paths filter: the required check `coverage` reports on
 # every triggered event. Unlabeled next pull requests defer measurement to the
@@ -32,8 +24,8 @@ on:
     - cron: '41 4 * * 1'
   workflow_dispatch:
 
-# Pull request runs cancel their predecessor. Pushes, schedules, and dispatches
-# each have their own group.
+# A pull request run cancels its predecessor. Every other run has a group of
+# its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -82,12 +74,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The instrumented build plus every compiled test binary is large; reclaim
-      # space the build does not need.
+      # The instrumented test binaries need this space. The directories are
+      # those the test shards of ci.yml remove.
       - name: Free disk space
-        # The same directories as the test shards' cleanup. The free-space
-        # prints before and after record the headroom the instrumented
-        # workspace build and the vendored OpenSSL source build start with.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet
@@ -96,7 +85,7 @@ jobs:
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           df -h /
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: llvm-tools-preview
@@ -105,27 +94,25 @@ jobs:
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The one cache writer of the feature-off state: the action adds the
-          # job ID to the key, push runs save, and pull requests restore only.
-          # Instrumented builds share the repository cache quota.
+          # Only push runs save, because instrumented builds use the shared
+          # repository cache quota. The action adds the job ID to the key, so
+          # each feature state has its own cache.
           prefix-key: coverage
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.8.7
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
-      # Offline tier only, matching the test jobs. Coverage of
-      # the remaining live-network lines is out of scope for this offline gate.
+      # The live-test features stay off, as in the test jobs of ci.yml.
       # --no-default-features keeps mainnet-write off; the binary packages
-      # enable it by default. Instrumented nextest runs the whole selection,
-      # unpartitioned, under the CI profile, each test in its own process.
-      # The summary report keeps each file's line counts, which the floors read.
+      # enable it by default. The summary report keeps the line counts of each
+      # file, which the coverage floors read.
       - name: Measure offline line coverage
         run: cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json
-      # Records the disk headroom after the instrumented run and the count and
-      # size of the raw profiles it wrote, also when the measurement fails.
+      # Records the disk headroom, also after a failed measurement, to show
+      # whether the disk was full.
       - name: Report disk use after measurement
         if: always()
         run: |
@@ -151,12 +138,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The instrumented build plus every compiled test binary is large; reclaim
-      # space the build does not need.
+      # The instrumented test binaries need this space. The directories are
+      # those the test shards of ci.yml remove.
       - name: Free disk space
-        # The same directories as the test shards' cleanup. The free-space
-        # prints before and after record the headroom the instrumented
-        # workspace build and the vendored OpenSSL source build start with.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet
@@ -165,7 +149,7 @@ jobs:
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           df -h /
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
           components: llvm-tools-preview
@@ -174,25 +158,20 @@ jobs:
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The one cache writer of the feature-on state: the action adds the
-          # job ID to the key, push runs save, and pull requests restore only.
-          # Instrumented builds share the repository cache quota.
+          # Saved on push runs only, as in coverage-off.
           prefix-key: coverage
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.8.7
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
-      # Offline tier only, matching the test jobs. The explicit feature list
-      # enables mainnet-write. Instrumented nextest runs the whole selection,
-      # unpartitioned, under the CI profile, each test in its own process.
-      # The summary report keeps each file's line counts, which the floors read.
+      # The live-test features stay off, as in the test jobs of ci.yml.
       - name: Measure feature-on offline line coverage
         run: cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
-      # Records the disk headroom after the instrumented run and the count and
-      # size of the raw profiles it wrote, also when the measurement fails.
+      # Records the disk headroom, also after a failed measurement, to show
+      # whether the disk was full.
       - name: Report disk use after measurement
         if: always()
         run: |

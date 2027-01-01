@@ -1,133 +1,106 @@
-//! Chain-walk verification algorithm for the hash-chained audit log.
+//! Verification reads the hash-chained audit log without creating files.
 //!
-//! Provides [`verify_log`] — walks the chain of log files (oldest rotated
-//! first, then the active file) and verifies that:
+//! [`verify_log`] walks the rotated archives, oldest first, and then the active
+//! file. It checks that:
 //!
-//! 1. Every entry's `previous_entry_hash` matches the hash computed from the
-//!    prior entry's canonical body.
-//! 2. The cross-file chain bridge: the first entry of each non-first file must
-//!    chain off the last entry of the preceding file.
-//! 3. The `AuditRotationHandoff.next_file_name` of each rotated file's last
-//!    entry matches the basename of the next file in the chain (validates
-//!    that no file was substituted in the chain).
-//! 4. The chain-root HMAC tag (in the `<file>.root_hmac` sidecar) verifies
-//!    against the chain root entry (if an HMAC key is supplied).
-//!    If `hmac_key` is `Some` and the sidecar is missing,
-//!    [`VerifyError::HmacSidecarMissing`] is returned. The root tag covers
-//!    each file's first entry only.
-//! 5. With a key, the entry-tag walk: once tags are in force, every entry
-//!    carries a valid entry tag, or is covered by a valid keyed start or a
-//!    valid quarantine row after it. A failure is
-//!    [`VerifyError::EntryTagInvalid`].
+//! 1. every entry names the hash of the entry before it;
+//! 2. the first entry of each later file names the hash of the last entry of
+//!    the file before it;
+//! 3. the last entry of every archive is a rotation handoff that names the
+//!    archive's own file name, so one file cannot stand in for another. An
+//!    earlier handoff is an ordinary entry: a release up to `v0.1.0-alpha.12`
+//!    could write one when the rename of a rotation failed;
+//! 4. with a key, the `<file>.root_hmac` tag of every file with entries verifies
+//!    over its first entry;
+//! 5. with a key, the entry tags verify under the rules of `EntryTagWalk`.
 //!
 //! Without a `<log>.pruned` marker the first file starts from
-//! [`ZERO_BLOCK_HASH`]. With one, the first file starts from the seed the marker
-//! records for it as either boundary, the rule the prune applies too; a marker
-//! that names neither boundary fails with [`VerifyError::ChainBroken`] at line
-//! 1 of that file. A nonzero marker seed produces
-//! [`VerifyWarning::PrunedPrefix`]. With a key,
-//! the marker's tag must verify before the walk. Without a key it is untrusted
-//! bookkeeping. Every subsequent bridge, entry, sidecar, and anchor check holds.
+//! [`ZERO_BLOCK_HASH`]. With one it starts from the seed that the marker records
+//! for this file. A marker that names other files fails the walk, because
+//! nothing then records where the retained history starts. With a key the
+//! marker's own tag must verify first. Without a key the marker is unproven,
+//! and so is every hash: anyone can recompute the whole chain.
 //!
-//! Each acknowledged outbox loss produces [`VerifyWarning::OutboxLossAcknowledged`].
-//! The warning records the file, line, and counts without changing the chain verdict.
-//!
-//! # Wire codes (closed set)
-//!
-//! Error variant wire codes use a closed set: `audit.chain_broken`,
-//! `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.hmac_sidecar_missing`,
-//! `audit.too_many_rotated_files`, `audit.non_regular_file_log_path`,
-//! `audit.parse_error`, `audit.path_contract`, `audit.io_error`,
-//! `audit.signer_set_canonical_body`, `audit.tip_anchor_mismatch`,
-//! `audit.tip_anchor_missing`, `audit.entry_tag_invalid`.  The line
-//! number / file basename is in
-//! the envelope `detail` field, not the wire code itself, ensuring cardinality
-//! stays bounded.
-//!
-//! # Wire guarantees
-//!
-//! Every error produced by [`verify_log`] carries a wire code from the closed
-//! set above.  The `audit verify` CLI emits these codes in a deterministic JSON
-//! envelope.
+//! The walk proves nothing about the end of the log: a truncated file or an
+//! older copy verifies as well. [`check_anchor_against_walk`] and
+//! [`check_missing_anchor`] close that gap.
 
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::redact::describe_json_error;
+use crate::regular_file::{self, FileAccess, FinalLink, RegularFileError};
 
+use super::outbox::effective_parent;
 use super::{
+    AUDIT_RECOVERY_GUIDE,
     binding::BindingHistory,
+    carriers::entry_exists,
     chain::{
         EntryTagCheck, EntryTagKey, ZERO_BLOCK_HASH, check_entry_tag, compute_entry_hash,
         derive_entry_tag_key, verify_chain_root,
     },
     entry::AuditEntry,
-    reader::RowSettlement,
+    reader::{PREVIOUS_HASH_MISMATCH_REASON, RowSettlement},
     rotation::{MarkerNamesNoBoundary, oldest_retained_seed, read_prune_marker},
     schema::{EntryTagsRekeyCause, EventKind},
     tip_anchor::{PriorAnchoring, TipAnchor},
     writer::{
-        MAX_ROTATED_FILES, hmac_sidecar_path, is_rotated_sibling, prune_marker_path,
+        LOG_COUNT_REASON, LOG_ENTRY_CHANGED_REASON, LOG_ENTRY_END_REASON, LOG_SHORTER_REASON,
+        MAX_ROTATED_FILES, basename_lossy_path, collect_sorted_rotated_siblings,
+        entry_ends_exactly_at, entry_is_intact_at, hmac_sidecar_path, is_blank_line,
+        is_rotated_sibling, parse_row, prune_marker_path, utf8_log_file_name,
         wait_out_transient_rotation_window,
     },
 };
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Backward timestamp drift threshold for [`VerifyWarning::BackwardTimestampJump`].
+/// Backward timestamp drift that [`VerifyWarning::BackwardTimestampJump`]
+/// reports.
 ///
-/// Wall-clock audit timestamps can move backward under NTP corrections or manual
-/// clock changes. Drift up to 60 seconds is treated as ordinary clock skew; a
-/// larger jump is suspicious enough to report without making verification fail.
+/// Clock corrections move wall-clock time backward. A larger jump is worth a
+/// warning, but it never fails the verification.
 pub const BACKWARD_TS_WARN_THRESHOLD_MS: u64 = 60_000;
 
-/// Maximum number of rotated siblings `audit verify` will collect before
-/// rejecting the directory as polluted.
+/// Most archives a verification accepts beside one log. It bounds the walk over
+/// a polluted directory.
 const ROTATED_FILE_CHAIN_CAP: usize = MAX_ROTATED_FILES * 2 + 1;
 
-/// [`VerifyError::ChainBroken`] reason for a log whose oldest file is neither
-/// boundary its prune marker records, so nothing records what that file's
-/// first entry chains from. The prune stops at the same file.
+/// Reason of [`VerifyError::ChainBroken`] for a log whose oldest file is neither
+/// boundary of its prune marker. The prune stops at the same file.
 pub(super) const MARKER_NAMES_NO_BOUNDARY_REASON: &str = "prune_marker_names_neither_boundary";
 
-/// The outcome of a successful log verification.
+/// The result of a successful verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifyOk {
-    /// Total number of entries verified across all files.
+    /// Entries verified across all files.
     pub entries_verified: usize,
-    /// Number of files (including rotated files) walked.
+    /// Files walked, archives included.
     pub files_walked: usize,
     /// Per-file verification results, in verification order.
     pub per_file: Vec<FileVerifyResult>,
-    /// Informational warnings discovered during verification.
+    /// Findings that do not fail the verification.
     pub warnings: Vec<VerifyWarning>,
-    /// Whether every file's chain-root HMAC sidecar was verified.
-    ///
-    /// `true` only when the caller supplied an HMAC key and each file in the
-    /// walked chain had a sidecar that verified successfully.
+    /// Whether a key was supplied. With one, the root tag of every file with
+    /// entries and the prune marker's tag verified.
     pub hmac_verified: bool,
-    /// Coordinates of the last file's chain tip, for comparison against a
-    /// keyring-held [`TipAnchor`].
-    ///
-    /// `None` only when no file was walked at all.
+    /// The tip of the active file, for comparison with a stored [`TipAnchor`].
     pub active_tip: Option<VerifiedTip>,
     /// Whether the entry tags verified: a key was supplied, tags are in force
     /// in the walked chain, and every entry the rules require a tag of
     /// carries a valid one.
     pub entry_tags_verified: bool,
-    /// The newest keyed start with a valid tag in the walked chain, or `None`
-    /// when no such row was walked, for example because a prune removed it.
+    /// The newest keyed start with a valid tag that no quarantine row covers, or
+    /// `None` when the walk met none, for example because a prune removed it.
     pub entry_tags_boundary: Option<EntryTagsBoundary>,
 }
 
-/// Where the newest keyed start with a valid entry tag sits in the walked
-/// chain: an `audit_entry_tags_started` or `audit_entry_tags_rekeyed` row.
+/// Where the newest uncovered keyed start with a valid entry tag sits in the
+/// walked chain: an `audit_entry_tags_started` or `audit_entry_tags_rekeyed` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryTagsBoundary {
     /// Basename of the file holding the row.
@@ -138,10 +111,10 @@ pub struct EntryTagsBoundary {
     pub kind: String,
 }
 
-/// The verified chain tip of the last file in a walk.
+/// The tip of the active file as the walk computed it.
 ///
-/// The three values a [`TipAnchor`] records, computed from the file rather than
-/// read from the keyring, so the two can be compared.
+/// It holds the values of a [`TipAnchor`], taken from the file instead of the
+/// keyring, so the two can be compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifiedTip {
@@ -158,32 +131,26 @@ pub struct VerifiedTip {
     pub holds_anchoring_row: bool,
 }
 
-/// Verification metadata for one walked audit-log file.
+/// The verification result of one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FileVerifyResult {
-    /// Path to the verified file, either active or rotated.
+    /// The verified file.
     pub path: PathBuf,
-    /// Number of entries successfully verified in this file.
+    /// Entries verified in this file.
     pub entries_verified: u64,
-    /// Whether this file's chain-root HMAC tag verified against the supplied
-    /// audit key.
-    ///
-    /// `None` means no audit key was supplied and verification performed a
-    /// structural chain walk only.
+    /// `None` without a key. `Some(true)` when the file's root tag verified, or
+    /// when the file holds no entry and so needs none.
     pub hmac_verified: Option<bool>,
 }
 
-/// Informational warnings produced by [`verify_log`] and by the audit-outbox
-/// inspection `audit verify` runs beside it.
-///
-/// Warnings do not invalidate the hash chain and do not cause verification to
-/// fail. They are surfaced for operator investigation in deterministic CLI JSON.
+/// Findings of [`verify_log`] and of the outbox inspection that `audit verify`
+/// runs beside it. None of them fails the verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VerifyWarning {
-    /// Retention removes a prefix whose boundary the prune marker records.
+    /// Retention removed the oldest archives, as the prune marker records.
     PrunedPrefix {
         /// Basename of the first retained file in the walk.
         first_file: String,
@@ -203,25 +170,26 @@ pub enum VerifyWarning {
         /// Zero-based non-empty entry index within the file.
         entry_index: usize,
     },
-    /// The audit outbox ends in a segment with no terminating newline: an
-    /// append that never returned `Ok`. The next append or drain discards it.
+    /// The outbox ends in a segment without a newline, as an interrupted append
+    /// leaves it. An append that reaches the write discards the segment, as does a
+    /// drain that empties or replaces the queue. An append or a drain refuses
+    /// instead when a committed row is missing without it.
     OutboxTornTail {
         /// Size of the torn segment in bytes.
         torn_bytes: usize,
     },
-    /// Complete lines of the audit outbox do not parse as audit entries. Every
-    /// drain refuses with `audit.outbox_unusable` until an operator moves the
-    /// file aside; see `docs/maintainers/audit-log-recovery.md`.
+    /// Complete lines of the outbox do not parse as audit entries. Drains refuse
+    /// until an operator acknowledges the loss.
     OutboxUnparseable {
         /// One-based numbers of the lines that do not parse.
         lines: Vec<usize>,
     },
-    /// The audit outbox exists and could not be read.
+    /// The outbox exists and could not be read.
     OutboxUnreadable {
         /// The I/O error kind.
         error_kind: String,
     },
-    /// An operator acknowledges missing or changed queued operator rows.
+    /// An operator acknowledged that queued rows were missing or changed.
     OutboxLossAcknowledged {
         /// Basename of the file containing the acknowledgement.
         file: String,
@@ -232,8 +200,8 @@ pub enum VerifyWarning {
         /// Number of complete lines found.
         found_rows: u64,
     },
-    /// The entry-tag boundary took in entries past the stored anchor without
-    /// tags, once, when the log first came under entry tags.
+    /// The log came under entry tags while it held untagged entries past the
+    /// stored anchor. They were taken in once, without proof of their origin.
     EntryTagsAbsorbed {
         /// Basename of the file holding the boundary row.
         file: String,
@@ -244,11 +212,10 @@ pub enum VerifyWarning {
         /// Entries the boundary took in without tags.
         absorbed_count: u64,
     },
-    /// An operator quarantined entries that carry no valid entry tag.
+    /// An operator quarantined entries without a valid entry tag.
     ///
-    /// Reported for a quarantine row that takes effect: under a key, one
-    /// whose own tag is valid, and in every walk one that no later quarantine
-    /// row of its file covers. A covered row reports nothing.
+    /// Reported only for a quarantine row that takes effect: no later one in its
+    /// file covers it and, under a key, its own tag is valid.
     EntriesQuarantined {
         /// Basename of the file holding the quarantine row.
         file: String,
@@ -257,8 +224,8 @@ pub enum VerifyWarning {
         /// Number of entries directly before the row that it covers.
         quarantined_count: u64,
     },
-    /// A keyed open re-keyed entry tags because entries after the newest
-    /// keyed start did not verify under the current key.
+    /// A keyed open re-keyed the entry tags, because entries of the anchored file
+    /// did not verify under the current key.
     EntryTagsRekeyedAtOpen {
         /// Basename of the file holding the rekey row.
         file: String,
@@ -267,42 +234,22 @@ pub enum VerifyWarning {
     },
 }
 
-/// Verify a hash-chained audit log starting at `log_path`.
+/// Verifies the log at `log_path` with all its archives.
 ///
-/// Walks the active log file and all rotated siblings in the same directory,
-/// verifying the complete chain including cross-file bridges.
-/// Returns [`VerifyOk`] on success.
+/// With `hmac_key` the root tags, the prune marker, and the entry tags are
+/// checked. `None` checks only the unkeyed chain, which anyone who can write the
+/// log can recompute.
 ///
-/// # Arguments
-///
-/// - `log_path` — path to the active log file (e.g.
-///   `~/.local/share/stellar-agent/audit/default.jsonl`).
-/// - `hmac_key` — optional 32-byte key for verifying the chain-root HMAC tag
-///   on each file and the entry tags.  If `None`, HMAC verification is skipped
-///   (the hash chain is still verified) and no entry tag is checked.  If
-///   `Some` and the sidecar is missing, returns
-///   [`VerifyError::HmacSidecarMissing`].
-///
-/// With a key, the entry-tag walk runs over every walked entry; see
-/// [`VerifyError::EntryTagInvalid`] for when it fails.
+/// A missing active file beside archives can be a rotation in progress. The walk
+/// then probes the writer lock `<log>.lock` and looks again a few times. The
+/// probe takes an existing lock briefly, so a writer that starts then can
+/// refuse as locked. It leaves a missing lock file absent.
 ///
 /// # Errors
 ///
-/// Returns a [`VerifyError`] on path validation failure or on the first
-/// integrity violation found.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::PathBuf;
-/// use stellar_agent_core::audit_log::verify::verify_log;
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let ok = verify_log(&PathBuf::from("/tmp/test.jsonl"), None)?;
-/// println!("verified {} entries across {} files", ok.entries_verified, ok.files_walked);
-/// # Ok(())
-/// # }
-/// ```
+/// [`VerifyError::PathContract`] when `log_path` is a root or empty path, or
+/// has no UTF-8 file name. Otherwise the first violation found. An entry-tag
+/// failure is reported only when the walk finds no other violation.
 pub fn verify_log(log_path: &Path, hmac_key: Option<&[u8; 32]>) -> Result<VerifyOk, VerifyError> {
     verify_walk(
         log_path,
@@ -313,17 +260,12 @@ pub fn verify_log(log_path: &Path, hmac_key: Option<&[u8; 32]>) -> Result<Verify
     )
 }
 
-/// [`verify_log`] with the active file read only up to `active_end_offset`,
-/// the offset just past the last entry a writer holding the log verified.
+/// [`verify_log`] with the active file read only up to `active_end_offset`, the
+/// end of the last entry that a writer holding the log verified.
 ///
-/// Bytes past that offset are not part of the log the writer holds and do
-/// not change the result: every chain, sidecar, handoff and entry-tag check
-/// runs over the bounded log. A reader calls this under the writer's guard,
-/// with [`super::writer::AuditWriter::end_offset`].
-///
-/// # Errors
-///
-/// Every error of [`verify_log`] over the bounded log.
+/// Bytes past that offset came from outside the writer and do not change the
+/// result. The caller holds the writer's guard and passes
+/// [`super::writer::AuditWriter::end_offset`].
 pub(super) fn verify_log_within(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -338,15 +280,8 @@ pub(super) fn verify_log_within(
     )
 }
 
-/// [`verify_log_within`], also collecting the settlement rows of every walked
-/// file for the writer's settlement index.
-///
-/// The rows are those the walk parsed and checked; they come back only with a
-/// successful result, so a failed walk yields none.
-///
-/// # Errors
-///
-/// Every error of [`verify_log_within`].
+/// [`verify_log_within`] that also collects the settlement rows for the writer's
+/// settlement index. A failed walk returns none.
 pub(super) fn verify_log_within_collecting(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -370,9 +305,8 @@ pub(super) fn verify_log_within_collecting(
 pub(super) struct WalkedRows {
     /// One entry per walked file, oldest first, the active file last.
     pub(super) files: Vec<WalkedFile>,
-    /// `false` when a walked line holds bytes the settlement lookup reads
-    /// differently: a blank line with a non-ASCII space, or a bounded line
-    /// with no newline.
+    /// `false` when a bounded walk read a line with no newline, which the
+    /// settlement lookup reads differently.
     pub(super) exact: bool,
 }
 
@@ -397,26 +331,23 @@ pub(super) struct WalkedRow {
     pub(super) settlement: RowSettlement,
 }
 
-/// Verifies the chain and the entry tags of the log at `log_path` under
-/// `key`, without the chain-root sidecar and prune-marker tag checks.
+/// Verifies the chain and the entry tags under `key`, without the root tags and
+/// the prune marker's tag.
 ///
-/// The walk is [`verify_log`]'s. `profile rotate-audit-key` runs it under the
-/// old key before it replaces that key, while the sidecars may still be signed
-/// by a key an interrupted earlier run already replaced. The result's
-/// `hmac_verified` is `false`.
+/// An interrupted key rotation can leave those signed by another key.
+/// `profile rotate-audit-key` therefore runs this under the old key before it
+/// replaces it, and the recovery opens of the writer use it too. The result
+/// reports `hmac_verified` as `false`.
 ///
 /// # Errors
 ///
-/// Every error of [`verify_log`] except the sidecar and marker tag failures.
+/// Every error of [`verify_log`] except the root and marker tag failures.
 pub fn verify_entry_tags(log_path: &Path, key: &[u8; 32]) -> Result<VerifyOk, VerifyError> {
     verify_walk(log_path, None, Some(derive_entry_tag_key(key)), None, None)
 }
 
-/// The walk behind [`verify_log`], [`verify_log_within`] and
-/// [`verify_entry_tags`]: `sidecar_key` checks the chain-root sidecars and
-/// the prune marker, `tag_key` the entry tags, and `active_limit`, when
-/// given, is where the walk stops reading the active file. `collect`, when
-/// given, receives the settlement rows of every walked file.
+/// `sidecar_key` checks the root tags and the prune marker, and `tag_key` the
+/// entry tags.
 fn verify_walk(
     log_path: &Path,
     sidecar_key: Option<&[u8; 32]>,
@@ -424,73 +355,56 @@ fn verify_walk(
     active_limit: Option<u64>,
     mut collect: Option<&mut WalkedRows>,
 ) -> Result<VerifyOk, VerifyError> {
-    let hmac_key = sidecar_key;
     let mut tag_walk = EntryTagWalk::new(tag_key);
     let mut total_entries = 0usize;
     let mut files_walked = 0usize;
 
-    // Collect the ordered list of files: oldest rotated first, then active.
-    //
-    // Rotation-window tolerance: `AuditWriter::rotate` renames the active
-    // file to its archive name and creates the new active file as two
-    // separate filesystem operations, so a concurrent reader can observe the
-    // active path (the LAST element here) transiently absent even though the
-    // log is not actually empty. When that happens and rotated siblings are
-    // present, re-scan a small bounded number of times while the writer's
-    // sidecar lock is observably held by a live writer before concluding the
-    // file is genuinely missing — see `reader`'s "Reader consistency
-    // posture" docs, which this mirrors for the writer-independent
-    // entrypoint.
-    let file_chain = collect_file_chain(log_path)?;
-    let file_chain = if file_chain.len() > 1 && !file_chain.last().is_some_and(|p| p.exists()) {
+    // A rotation renames the active file and creates its successor in two
+    // steps, so the active path can be absent for a moment. The rescan is
+    // bounded and runs only while a live writer holds the lock, so it delays a
+    // genuine gap and never hides one.
+    let (rotated, active, active_stem) = collect_nonempty_chain(log_path)?;
+    let absent = |path: &Path| entry_exists(path).map(|exists| !exists);
+    let (rotated, active) = if !rotated.is_empty() && absent(&active).map_err(VerifyError::Io)? {
         wait_out_transient_rotation_window(
             log_path,
-            file_chain,
-            |chain: &Vec<PathBuf>| !chain.last().is_some_and(|p| p.exists()),
-            || collect_file_chain(log_path),
+            (rotated, active),
+            |(_, active)| absent(active).map_err(VerifyError::Io),
+            || collect_nonempty_chain(log_path).map(|(r, a, _)| (r, a)),
         )?
     } else {
-        file_chain
+        (rotated, active)
     };
-    let active_stem = log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| VerifyError::PathContract {
-            detail: "log path has no UTF-8 file name".to_owned(),
-        })?;
 
     let marker = read_prune_marker(log_path)?;
-    if let (Some(marker), Some(key)) = (&marker, hmac_key)
+    if let (Some(marker), Some(key)) = (&marker, sidecar_key)
         && !marker.verify_tag(key)
     {
         return Err(VerifyError::HmacMismatch {
-            file: basename_lossy(&prune_marker_path(log_path)),
+            file: basename_lossy_path(&prune_marker_path(log_path)),
         });
     }
-    let first_file = file_chain.first().map(|path| basename_lossy(path));
-    // The first file chains from the start the prune reads too; every later
-    // bridge uses the walk's tip. A first file that does not exist is reported
-    // by the walk.
-    let mut expected_prev_hash = match first_file
-        .as_deref()
-        .map(|file| oldest_retained_seed(marker.as_ref(), file))
-    {
-        Some(Ok(seed)) => Some(seed.to_owned()),
-        Some(Err(MarkerNamesNoBoundary)) if file_chain.first().is_some_and(|p| p.exists()) => {
+    let first_path = rotated.first().unwrap_or(&active);
+    let first_file = basename_lossy_path(first_path);
+    // The first file starts where the prune starts it too. A first file that
+    // does not exist is reported by the walk below.
+    let mut expected_prev_hash = match oldest_retained_seed(marker.as_ref(), &first_file) {
+        Ok(seed) => Some(seed.to_owned()),
+        Err(MarkerNamesNoBoundary) if absent(first_path).map_err(VerifyError::Io)? => None,
+        Err(MarkerNamesNoBoundary) => {
             return Err(VerifyError::ChainBroken {
                 line: 1,
-                file: first_file.unwrap_or_default(),
+                file: first_file,
                 reason: MARKER_NAMES_NO_BOUNDARY_REASON,
             });
         }
-        Some(Err(MarkerNamesNoBoundary)) | None => None,
     };
     let mut previous_timestamp: Option<(String, u64)> = None;
     let mut warnings = Vec::new();
     if expected_prev_hash
         .as_deref()
         .is_some_and(|seed| seed != ZERO_BLOCK_HASH)
-        && let (Some(marker), Some(first_file)) = (&marker, first_file)
+        && let Some(marker) = &marker
     {
         warnings.push(VerifyWarning::PrunedPrefix {
             first_file,
@@ -498,24 +412,18 @@ fn verify_walk(
         });
     }
     let mut per_file = Vec::new();
-    // Tracks whether every per-file `SingleFileResult.sidecar_verified` was
-    // true. AND-combined into `VerifyOk.hmac_verified` on success.
-    let mut all_sidecars_verified = true;
-    // Chain tip of the last file walked, for tip-anchor comparison.
     let mut active_tip: Option<VerifiedTip> = None;
     // Whether the handoff the next file chains from carries `entry_tags`.
     let mut seed_handoff_entry_tags = false;
 
-    for (file_idx, path) in file_chain.iter().enumerate() {
-        if !path.exists() {
+    let total_files = rotated.len() + 1;
+    for (file_idx, path) in rotated.iter().chain(std::iter::once(&active)).enumerate() {
+        if absent(path).map_err(VerifyError::Io)? {
             if file_idx == 0 {
-                // The primary (oldest / only) file must exist. A missing primary
-                // log is a user-actionable condition (nothing logged yet, or a
-                // wrong path), not an ambient I/O failure — surface it via the
-                // dedicated `LogNotFound` variant so it classifies distinctly.
+                // Nothing logged yet, or a wrong path: the caller can act on it,
+                // so it gets its own code instead of an I/O failure.
                 return Err(VerifyError::LogNotFound);
             }
-            // A rotated file referenced by the chain does not exist.
             let basename = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -524,25 +432,21 @@ fn verify_walk(
             return Err(VerifyError::RotationGap { file: basename });
         }
 
-        // For rotated files (not the last/active file), pass the current file's
-        // basename for handoff validation.  The handoff entry records the archive
-        // name of the file it is written into (not the new active file).  For the
-        // active (last) file, no handoff is expected, so pass `None`.
-        let current_file_basename: Option<&str> = if file_idx + 1 < file_chain.len() {
-            // This is a rotated file; pass its own basename for handoff check.
-            path.file_name().and_then(|s| s.to_str())
-        } else {
-            // This is the active (last) file; no handoff expected.
+        // The handoff names the archive of the file it is written into. The
+        // active file must hold none.
+        let is_last_file = file_idx + 1 == total_files;
+        let expected_handoff_archive_name: Option<&str> = if is_last_file {
             None
+        } else {
+            path.file_name().and_then(|s| s.to_str())
         };
 
-        let is_last_file = file_idx + 1 == file_chain.len();
         let result = verify_single_file(
             VerifySingleFileContext {
                 path,
-                hmac_key,
+                hmac_key: sidecar_key,
                 expected_initial_prev_hash: expected_prev_hash.as_deref(),
-                next_file_basename: current_file_basename,
+                expected_handoff_archive_name,
                 is_last_file,
                 active_stem,
                 file_index: file_idx,
@@ -558,7 +462,6 @@ fn verify_walk(
             last_hash,
             last_timestamp,
             warnings: file_warnings,
-            sidecar_verified,
             end_offset,
             holds_anchoring_row,
             handoff_entry_tags,
@@ -580,15 +483,9 @@ fn verify_walk(
         per_file.push(FileVerifyResult {
             path: path.clone(),
             entries_verified: entries as u64,
-            hmac_verified: hmac_key.map(|_| sidecar_verified),
+            hmac_verified: sidecar_key.map(|_| true),
         });
-        // AND-combine: every per-file `sidecar_verified` must be true for the
-        // top-level `hmac_verified` to be true. Reaching here at all already
-        // implies success (sidecar failures return `Err` early), but threading
-        // the boolean explicitly documents the invariant against future drift.
-        all_sidecars_verified &= sidecar_verified;
 
-        // Thread the last_hash into the next file's expected initial hash.
         expected_prev_hash = Some(last_hash);
         previous_timestamp = last_timestamp;
     }
@@ -610,63 +507,22 @@ fn verify_walk(
         files_walked,
         per_file,
         warnings,
-        hmac_verified: hmac_key.is_some() && all_sidecars_verified,
+        hmac_verified: sidecar_key.is_some(),
         active_tip,
         entry_tags_verified: tag_walk.checks_tags() && tag_walk.in_force(),
         entry_tags_boundary: tag_walk.boundary().cloned(),
     })
 }
 
-/// Verify a hash-chained audit log and additionally report the session-level
-/// audit-writer health.
+/// [`verify_log`] with the tip-anchor check and the session's health flag.
 ///
-/// This is an additive variant of [`verify_log`] — it calls `verify_log`
-/// unchanged and extends the result with `audit_writer_degraded: bool` from
-/// the supplied health handle.
-///
-/// Callers that do NOT need the health field should continue using
-/// [`verify_log`] directly; this function's signature must not change
-/// `verify_log`'s signature.
-///
-/// # Arguments
-///
-/// - `log_path` — same as [`verify_log`].
-/// - `hmac_key` — same as [`verify_log`].
-/// - `anchor` — the keyring-held [`TipAnchor`] for this log PATH, when the
-///   caller could establish that the path it was asked to verify is the one the
-///   anchor names. `Some` applies [`check_anchor_against_walk`]: the walk fails
-///   with [`VerifyError::TipAnchorMismatch`] unless the anchored entry is
-///   intact at the anchored offset and the active file ends at or past it,
-///   which is what catches a restored older copy or a truncation that the
-///   chain walk alone accepts. Entries past the anchor are decided by the
-///   entry-tag walk. `None` verifies the chain and the tags only.
-/// - `health` — a live handle to the session-level
-///   [`crate::audit_log::health::AuditWriterHealthHandle`].
+/// `anchor` is the stored [`TipAnchor`]. The caller passes it only for the log
+/// path that the anchor belongs to, and [`check_anchor_against_walk`] then
+/// decides. `None` leaves a truncated log or an older copy undetected.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`verify_log`].
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::PathBuf;
-/// use stellar_agent_core::audit_log::{
-///     health::AuditWriterHealth,
-///     verify::verify_log_with_health,
-/// };
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let health = AuditWriterHealth::new();
-/// let handle = health.handle();
-/// let ok = verify_log_with_health(&PathBuf::from("/tmp/test.jsonl"), None, None, &handle)?;
-/// println!(
-///     "verified {} entries; degraded: {}",
-///     ok.verify_ok.entries_verified, ok.audit_writer_degraded
-/// );
-/// # Ok(())
-/// # }
-/// ```
+/// The errors of [`verify_log`] and of [`check_anchor_against_walk`].
 pub fn verify_log_with_health(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -684,40 +540,39 @@ pub fn verify_log_with_health(
     })
 }
 
-/// Compares the keyring-held anchor with the tip the walk actually found.
+/// Refuses a verified log whose tip does not fit its stored anchor.
 ///
-/// Applies the same three-way rule the writer applies, and in the same order, so
-/// the two surfaces cannot disagree about a given file:
+/// The rules are those the writer applies to the anchored prefix, with the same
+/// reasons; see [`super::tip_anchor`]. They apply in this order:
 ///
-/// 1. A verified prefix shorter than the anchor is a rollback or a truncation.
-/// 2. The entry ending at the anchored offset must still hash to the anchored
-///    tip. Length alone proves nothing: a longer, internally consistent chain
-///    that does not contain the anchored entry is a wholesale substitution, and
-///    it passes the chain walk exactly as an honest log does.
-/// 3. At the anchored offset the counts and the tip must match as well, which
-///    catches a prefix rewritten to a different entry count.
+/// 1. An anchor that names the newest archive's handoff, and not the walked
+///    tip, is accepted. It describes the file before this one.
+/// 2. A file that ends before the anchored offset is refused.
+/// 3. The entry at the anchored offset must hash to the anchored tip. A longer
+///    chain without that entry is a substitution that the chain walk accepts.
+/// 4. That entry must end exactly at the offset, with nothing around its JSON.
+/// 5. The entry count up to there must match, which catches a rewritten prefix.
 ///
-/// Before any of that, an anchor naming the newest archive's rotation handoff is
-/// accepted: it describes the generation this file succeeded, not this file.
+/// A longer file whose anchored part is intact passes here. Once entry tags are
+/// in force, the entry-tag walk of [`verify_log`] judges the entries past the
+/// anchor.
 ///
-/// A file that moved FORWARD past an intact anchored entry is not an error
-/// here. Once entry tags are in force, the entry-tag walk of [`verify_log`]
-/// decides the entries past the anchor: each needs a valid tag. Before that,
-/// the next keyed acquisition absorbs the gap once and counts it in its
-/// `audit_entry_tags_started` row.
-///
-/// The function reads the log at `log_path` and never reads or writes the
-/// keyring, so it neither adopts nor advances an anchor.
+/// The function reads only the log. It neither adopts nor moves an anchor.
 ///
 /// # Errors
 ///
-/// [`VerifyError::TipAnchorMismatch`] when the anchor disagrees with the walk,
-/// and [`VerifyError`] I/O variants when the anchored entry cannot be read.
+/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name,
+/// [`VerifyError::TipAnchorMismatch`] when the anchor disagrees,
+/// [`VerifyError::NonRegularFileLogPath`] when the log is no longer a regular
+/// file, and [`VerifyError::Io`] when the anchored prefix cannot be read.
 pub fn check_anchor_against_walk(
     log_path: &Path,
     anchor: &TipAnchor,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<(), VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     let Some(tip) = active_tip else {
         return Err(VerifyError::TipAnchorMismatch {
             expected_count: anchor.entry_count,
@@ -736,55 +591,56 @@ pub fn check_anchor_against_walk(
         reason,
     };
 
-    if anchor.matches_tip(tip.entry_count, &tip.tip_hash, tip.end_offset) {
+    let names_the_tip = anchor.matches_tip(tip.entry_count, &tip.tip_hash, tip.end_offset);
+
+    if !names_the_tip && anchor_names_the_rotation_handoff(log_path, anchor) {
         return Ok(());
     }
 
-    // The anchor may name the PREVIOUS file generation. A rotation leaves it on
-    // the outgoing file's handoff entry and it stays there until the new file's
-    // first append advances it, so its count and offset describe the archive,
-    // not the file the walk just ended on. The same proof the writer applies:
-    // the anchored tip must be the hash of the newest archive's last entry.
-    if anchor_names_the_rotation_handoff(log_path, anchor) {
-        return Ok(());
+    let file = open_regular_file(log_path, FileAccess::Read)?;
+    if file.metadata().map_err(VerifyError::Io)?.len() < anchor.end_offset {
+        return Err(mismatch(LOG_SHORTER_REASON));
     }
-
-    if tip.end_offset < anchor.end_offset {
-        return Err(mismatch(
-            "the active file's verified prefix is shorter than the anchor",
-        ));
+    if !entry_is_intact_at(&file, anchor.end_offset, &anchor.tip_hash).map_err(VerifyError::Io)? {
+        return Err(mismatch(LOG_ENTRY_CHANGED_REASON));
     }
-    if !anchored_entry_is_intact(log_path, anchor)? {
-        return Err(mismatch(
-            "the entry at the anchored offset is not the anchored entry",
-        ));
+    if !entry_ends_exactly_at(&file, anchor.end_offset, &anchor.tip_hash)
+        .map_err(VerifyError::Io)?
+    {
+        return Err(mismatch(LOG_ENTRY_END_REASON));
     }
-    if tip.end_offset == anchor.end_offset {
-        return Err(mismatch("the active file's tip is not the anchored tip"));
+    // At the anchored offset the walk has counted the entries already.
+    if !names_the_tip
+        && (tip.end_offset == anchor.end_offset
+            || count_entries_up_to(&file, anchor.end_offset).map_err(VerifyError::Io)?
+                != anchor.entry_count)
+    {
+        return Err(mismatch(LOG_COUNT_REASON));
     }
     Ok(())
 }
 
-/// Refuses a log with no stored anchor that shows it was anchored before.
+/// Refuses a log without a stored anchor that shows it was anchored before.
 ///
-/// The verifier's half of the writer's adoption rule, decided by the same
-/// [`PriorAnchoring::find`]: an audit binding recorded for the profile, a
-/// chain-root sidecar on the active file, or an `audit_tip_anchored` row in
-/// it, for a file with entries; the sidecar alone for an empty file. `binding`
-/// is what the caller read from the keyring without writing it. A log none of
-/// these facts describe was never anchored and passes, so a log written only by
-/// unkeyed writers verifies before its first keyed use.
+/// [`PriorAnchoring::find`] decides, as it does for the writer. The caller calls
+/// this only when no anchor is stored for the verified path. `binding` is what
+/// it read from the keyring without writing it.
 ///
-/// Call this only when no anchor is stored for the path the walk verified.
+/// A log without such evidence passes, so a log that only unkeyed writers wrote
+/// verifies before its first keyed use.
 ///
 /// # Errors
 ///
+/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name, and
 /// [`VerifyError::TipAnchorMissing`] naming the evidence.
 pub fn check_missing_anchor(
     log_path: &Path,
     binding: BindingHistory,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<(), VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     let (entry_count, holds_anchoring_row) =
         active_tip.map_or((0, false), |tip| (tip.entry_count, tip.holds_anchoring_row));
     match PriorAnchoring::find(binding, log_path, entry_count, holds_anchoring_row) {
@@ -797,23 +653,23 @@ pub fn check_missing_anchor(
     }
 }
 
-/// Whether a stored anchor disagrees with the walked tip of the log at
-/// `log_path`.
+/// Whether a stored anchor disagrees with the walked tip.
 ///
-/// An absent anchor agrees, an unusable one disagrees, and a usable one
-/// disagrees exactly when [`check_anchor_against_walk`] refuses it. A file that
-/// moved forward past an intact anchored entry agrees. Like that rule, this
-/// reads only the log.
+/// An absent anchor agrees, an unusable one disagrees, and
+/// [`check_anchor_against_walk`] decides for a usable one. The caller checks an
+/// absent anchor with [`check_missing_anchor`].
 ///
 /// # Errors
 ///
-/// [`VerifyError`] when the anchored entry cannot be read for a reason other
-/// than a disagreement.
+/// The errors of [`check_anchor_against_walk`] except the mismatch.
 pub fn stored_anchor_disagrees_with_walk(
     log_path: &Path,
     stored: &crate::audit_log::writer::StoredTipAnchor,
     active_tip: Option<&VerifiedTip>,
 ) -> Result<bool, VerifyError> {
+    utf8_log_file_name(log_path).map_err(|detail| VerifyError::PathContract {
+        detail: detail.to_owned(),
+    })?;
     use crate::audit_log::writer::StoredTipAnchor;
     match stored {
         StoredTipAnchor::Absent => Ok(false),
@@ -828,64 +684,46 @@ pub fn stored_anchor_disagrees_with_walk(
     }
 }
 
-/// Returns `true` when the anchor names exactly the newest rotated archive's
-/// handoff entry.
+/// Whether the anchor names the newest archive's handoff entry.
 ///
-/// The verifier's half of the writer's rotation-completed rule, computed from
-/// the same helper so the two cannot disagree about which archive is newest or
-/// what its handoff hashes to. A failure to derive the seed returns `false`,
-/// which leaves the caller's remaining checks to refuse: the walk has already
-/// validated the cross-file bridge by this point, so a seed that cannot be read
-/// here is a reason to distrust the file, not to accept it.
+/// A seed that cannot be read returns `false`. The file then gets no exception,
+/// and the rules for the active file decide.
 fn anchor_names_the_rotation_handoff(log_path: &Path, anchor: &TipAnchor) -> bool {
     crate::audit_log::writer::initial_chain_seed(log_path)
         .is_ok_and(|seed| seed.hash == anchor.tip_hash)
 }
 
-/// Returns `true` when the last entry ending at or before the anchored offset
-/// still hashes to the anchored tip.
-///
-/// Reads through the writer's own backward scan, so the verifier and the writer
-/// prove intactness from the same bytes in the same way.
-fn anchored_entry_is_intact(log_path: &Path, anchor: &TipAnchor) -> Result<bool, VerifyError> {
-    let file = open_regular_file(log_path)?;
-    let Some(line) = crate::audit_log::writer::read_last_line_before(&file, anchor.end_offset)
-        .map_err(VerifyError::Io)?
-    else {
-        return Ok(false);
-    };
-    let Ok(entry) = serde_json::from_slice::<AuditEntry>(&line) else {
-        return Ok(false);
-    };
-    let Ok(body) = entry.canonical_json_body() else {
-        return Ok(false);
-    };
-    match compute_entry_hash(&body, &entry.previous_entry_hash) {
-        Ok(hash) => Ok(hash == anchor.tip_hash),
-        Err(_) => Ok(false),
+/// Counts the entries of `file` before `end_offset`, which the walk has already
+/// verified. A line has no length limit here, because it has none in the walk.
+fn count_entries_up_to(mut file: &File, end_offset: u64) -> std::io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.take(end_offset));
+    let mut line = Vec::new();
+    let mut entries = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(entries);
+        }
+        if !is_blank_line(&line) {
+            entries += 1;
+        }
     }
 }
 
-/// The outcome of a successful [`verify_log_with_health`] call.
-///
-/// Wraps [`VerifyOk`] and adds the session-level health state.
+/// The result of [`verify_log_with_health`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifyOkWithHealth {
-    /// The verification result (same as `verify_log` output).
+    /// The result of [`verify_log`].
     pub verify_ok: VerifyOk,
-    /// Whether the audit-writer mutex was poisoned at any point during this
-    /// MCP server session.  A degraded writer means at least one audit row
-    /// was dropped since server start.
+    /// Whether this process dropped an audit row because the writer's mutex was
+    /// poisoned.
     ///
-    /// This field is informational — it does NOT cause verification to fail
-    /// because the health state is a session property, not a log-file property.
-    /// When `true`, the operator should restart the server and investigate the
-    /// poison cause.
+    /// The log itself shows no gap, so the verification still succeeds. A `true`
+    /// asks for a restart and a look at the cause.
     pub audit_writer_degraded: bool,
 }
-
-// ── Internal structures ───────────────────────────────────────────────────────
 
 struct SingleFileResult {
     entries: usize,
@@ -894,20 +732,13 @@ struct SingleFileResult {
     holds_anchoring_row: bool,
     /// Whether this file's rotation handoff carries `entry_tags`.
     handoff_entry_tags: bool,
-    /// Hash of the last entry in this file (used for cross-file chain bridging).
+    /// Hash of the last entry, from which the next file chains.
     last_hash: String,
-    /// Byte offset just past the last entry in this file — the length of the
-    /// verified prefix, which the tip anchor records.
+    /// Byte offset just past the last entry.
     end_offset: u64,
-    /// Last parsed timestamp in this file, if the file contained any entries.
+    /// Timestamp of the last entry, or the one handed in when the file has none.
     last_timestamp: Option<(String, u64)>,
     warnings: Vec<VerifyWarning>,
-    /// `true` iff this file had its HMAC sidecar successfully verified end-to-end.
-    /// `false` when no HMAC key was supplied (sidecar verification skipped).
-    /// On sidecar mismatch or missing-sidecar, `verify_single_file` returns an
-    /// error rather than `false`, so this field documents only the
-    /// supplied-key-and-verified case explicitly.
-    sidecar_verified: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -915,117 +746,100 @@ struct VerifySingleFileContext<'a> {
     path: &'a Path,
     hmac_key: Option<&'a [u8; 32]>,
     expected_initial_prev_hash: Option<&'a str>,
-    next_file_basename: Option<&'a str>,
+    expected_handoff_archive_name: Option<&'a str>,
     is_last_file: bool,
     active_stem: &'a str,
     file_index: usize,
     previous_timestamp: Option<&'a (String, u64)>,
-    /// Where reading the file stops, when given; bytes past it are not read.
+    /// Bytes past this offset are not read.
     byte_limit: Option<u64>,
 }
 
-/// Collects the ordered list of files to verify.
-///
-/// Uses [`is_rotated_sibling`] for strict glob matching — prevents `.lock`
-/// and `.root_hmac` sidecars from being included as log files.
-///
-/// The active file is placed last; rotated files are sorted oldest-first by
-/// filename (lexicographic compact-timestamp order).
+/// Whether the log has no active file, archive, or trace of earlier rows on disk.
+/// The caller must also rule out a stored anchor and carrier record.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] if `log_path` has no parent directory
-/// component (bare filename).  Supply an explicit parent directory, e.g.
-/// `~/.local/share/stellar-agent/audit/default.jsonl`.  This shares the wire
-/// code `audit.path_contract` with the non-UTF-8 file-name rejection so that
-/// operators see one error class for "the supplied path is structurally
-/// unusable", rather than conflating it into `audit.io_error`
-/// (which covers permission-denied, ENOSPC, etc.).
-pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
-    let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
-        detail: "audit log path must have a parent directory component \
-                 (e.g. /path/to/audit/default.jsonl, not a bare filename)"
-            .to_owned(),
-    })?;
-    let stem = log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audit.jsonl");
-
-    let mut rotated = Vec::new();
-    if dir.exists() {
-        for entry in fs::read_dir(dir).map_err(VerifyError::Io)? {
-            let Ok(path) = entry.map(|entry| entry.path()) else {
-                continue;
-            };
-            let is_rotated = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|name| is_rotated_sibling(stem, name))
-                .unwrap_or(false);
-            if !is_rotated {
-                continue;
-            }
-
-            rotated.push(path);
-            if rotated.len() > ROTATED_FILE_CHAIN_CAP {
-                return Err(VerifyError::TooManyRotatedFiles {
-                    found: rotated.len(),
-                    cap: ROTATED_FILE_CHAIN_CAP,
-                });
-            }
-        }
+/// Returns path, directory scan, and metadata errors when absence cannot be established.
+pub fn audit_files_absent(log_path: &Path) -> Result<bool, VerifyError> {
+    if entry_exists(log_path)?
+        || entry_exists(&hmac_sidecar_path(log_path))?
+        || entry_exists(&super::outbox::outbox_path(log_path))?
+        || entry_exists(&prune_marker_path(log_path))?
+    {
+        return Ok(false);
     }
+    Ok(collect_nonempty_chain(log_path)?.0.is_empty())
+}
 
-    // Sort rotated files oldest-first (lexicographic timestamp order).
-    rotated.sort();
-
-    // Verification order: rotated files (oldest first), then active.
-    let mut chain = rotated;
-    chain.push(log_path.to_path_buf());
+/// The files of the log, archives oldest first and the active file last.
+///
+/// Archive names sort in the order of their creation.
+///
+/// # Errors
+///
+/// [`VerifyError::PathContract`] for a root or empty path or one without a UTF-8
+/// file name, and [`VerifyError::TooManyRotatedFiles`] past the cap.
+pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
+    let (mut chain, active, _) = collect_nonempty_chain(log_path)?;
+    chain.push(active);
     Ok(chain)
 }
 
-/// Verifies a single log file.
+fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf, &str), VerifyError> {
+    let dir = effective_parent(log_path).map_err(|_| VerifyError::PathContract {
+        detail: "audit log path must not be a root or empty path".to_owned(),
+    })?;
+    let stem = utf8_log_file_name(log_path).map_err(|_| VerifyError::PathContract {
+        detail: "log path has no UTF-8 file name".to_owned(),
+    })?;
+
+    let rotated = if entry_exists(dir)? {
+        let entries = fs::read_dir(dir)
+            .map_err(VerifyError::Io)?
+            .map(|entry| entry.map(|e| log_path.with_file_name(e.file_name())));
+        collect_rotated_siblings_for_verify(entries, stem)?
+    } else {
+        Vec::new()
+    };
+
+    Ok((rotated, log_path.to_path_buf(), stem))
+}
+
+fn collect_rotated_siblings_for_verify(
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    stem: &str,
+) -> Result<Vec<PathBuf>, VerifyError> {
+    collect_sorted_rotated_siblings(
+        entries,
+        stem,
+        |_| Ok(()),
+        Some((ROTATED_FILE_CHAIN_CAP, |found, cap| {
+            VerifyError::TooManyRotatedFiles { found, cap }
+        })),
+    )
+}
+
+/// Verifies one file and feeds its entries to `tag_walk`, which spans files.
 ///
-/// # Arguments
-///
-/// - `path` — path to the log file.
-/// - `hmac_key` — optional HMAC key for chain-root verification.
-/// - `expected_initial_prev_hash` — the expected `previous_entry_hash` of the
-///   first entry in this file.  `None` means this is the very first file in
-///   the chain — use [`ZERO_BLOCK_HASH`].
-/// - `next_file_basename` — if `Some`, the expected value of the
-///   `AuditRotationHandoff.next_file_name` in this file's last handoff entry.
-///   The handoff entry names the **rotated archive name** of the current file
-///   (i.e. what this file will be / has been renamed to), NOT the new active
-///   file that follows.  We verify that the basename in the handoff matches the
-///   actual current file's basename — this detects substitution (renaming the
-///   rotated file to a different timestamp).  `None` for the last (active) file
-///   in the chain.
-/// - `is_last_file` — whether this file is the active file. Active files must
-///   not contain rotation handoff entries.
-///
-/// # Errors
-///
-/// Returns a [`VerifyError`] on the first integrity violation.
+/// `ctx.expected_handoff_archive_name` is the archive's own file name, and
+/// `None` for the active file. `ctx.active_stem` serves only to keep a malformed
+/// handoff name out of the error text.
 fn verify_single_file(
     ctx: VerifySingleFileContext<'_>,
     tag_walk: &mut EntryTagWalk,
     mut collect: Option<&mut WalkedRows>,
 ) -> Result<SingleFileResult, VerifyError> {
     let path = ctx.path;
-    let file_basename = basename_lossy(path);
+    let file_basename = basename_lossy_path(path);
     #[cfg(test)]
     super::reader::row_file_visits::record_open(
         &file_basename,
         super::reader::row_file_visits::VERIFY_WALK,
     );
-    let file = open_regular_file(path)?;
+    let file = open_regular_file(path, FileAccess::Read)?;
     let mut reader = BufReader::new(file.take(ctx.byte_limit.unwrap_or(u64::MAX)));
 
-    // For the very first file, the initial expected prev hash is ZERO_BLOCK_HASH.
-    // For subsequent files, it is the last_hash of the preceding file.
     let initial_prev_hash = ctx.expected_initial_prev_hash.unwrap_or(ZERO_BLOCK_HASH);
     let mut prev_hash = initial_prev_hash.to_owned();
     if let Some(collect) = collect.as_deref_mut() {
@@ -1042,21 +856,21 @@ fn verify_single_file(
     let mut handoff_entry_tags = false;
     let mut is_first_entry = true;
     let mut last_handoff_next_file: Option<String> = None;
+    // The first line after the last handoff read so far.
+    let mut line_after_handoff: Option<usize> = None;
     let mut previous_timestamp = ctx.previous_timestamp.cloned();
     let mut warnings = Vec::new();
-    // Each row's quarantine directive, when it is one that can take effect,
-    // and the warning each such directive reports with the position it takes
-    // in `warnings`; only a directive no later one covers reports it.
+    // A quarantine warning keeps its place in `warnings`. Whether a later
+    // quarantine row covers it is known only at the end of the file.
     let mut directives: Vec<Option<u64>> = Vec::new();
     let mut quarantine_warnings: Vec<(usize, usize, VerifyWarning)> = Vec::new();
-    // For the settlement lookup: every row's quarantine count, and the
-    // settlement rows with their row positions.
+    // The settlement lookup counts every quarantine row, with a valid tag or
+    // not, so it needs its own list.
     let mut lookup_quarantine: Vec<Option<u64>> = Vec::new();
     let mut settlement_rows: Vec<(usize, WalkedRow)> = Vec::new();
 
-    // Read through `read_until` rather than `BufRead::lines` so the byte offset
-    // of the verified prefix stays exact: the tip anchor records where the chain
-    // ends, and a line-based reader cannot report that.
+    // `read_until` keeps the byte offset of the verified prefix exact. The tip
+    // anchor needs that offset, and `BufRead::lines` does not report it.
     let mut raw = Vec::new();
     let mut consumed = 0u64;
     let mut line_index = 0usize;
@@ -1073,37 +887,22 @@ fn verify_single_file(
         let line_number = line_index + 1;
         line_index += 1;
 
-        let line = std::str::from_utf8(strip_line_terminator(&raw)).map_err(|e| {
-            VerifyError::ParseError {
-                line: line_number,
-                detail: format!("line is not valid UTF-8: {e}"),
-            }
-        })?;
-
         if let Some(collect) = collect.as_deref_mut()
-            && ((ctx.byte_limit.is_some() && raw.last() != Some(&b'\n'))
-                || (line.trim().is_empty() && !raw.iter().all(u8::is_ascii_whitespace)))
+            && ctx.byte_limit.is_some()
+            && raw.last() != Some(&b'\n')
         {
             collect.exact = false;
         }
-        if line.trim().is_empty() {
+        if is_blank_line(&raw) {
             continue;
         }
         #[cfg(test)]
         super::reader::row_file_visits::record_row();
 
-        // Parse the entry.
-        let entry: AuditEntry =
-            serde_json::from_str(line).map_err(|e| VerifyError::ParseError {
-                line: line_number,
-                detail: format!("the entry {}", describe_json_error(&e)),
-            })?;
-
-        let current_ts_ms =
-            parse_audit_timestamp_ms(&entry.ts).map_err(|detail| VerifyError::ParseError {
-                line: line_number,
-                detail,
-            })?;
+        let (entry, current_ts_ms) = parse_row(&raw).map_err(|detail| VerifyError::ParseError {
+            line: line_number,
+            detail: format!("the entry {detail}"),
+        })?;
         if let Some((previous_ts, previous_ts_ms)) = &previous_timestamp
             && *previous_ts_ms > current_ts_ms
         {
@@ -1120,20 +919,17 @@ fn verify_single_file(
         }
         previous_timestamp = Some((entry.ts.clone(), current_ts_ms));
 
-        // Verify the previous_entry_hash matches what we expect.
         if entry.previous_entry_hash != prev_hash {
             return Err(VerifyError::ChainBroken {
                 line: line_number,
-                file: path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                reason: "previous_entry_hash_mismatch",
+                file: file_basename.clone(),
+                reason: PREVIOUS_HASH_MISMATCH_REASON,
             });
         }
+        if last_handoff_next_file.is_some() {
+            line_after_handoff.get_or_insert(line_number);
+        }
 
-        // Compute canonical body and hash.
         let body = entry
             .canonical_json_body()
             .map_err(|e| VerifyError::ParseError {
@@ -1147,7 +943,6 @@ fn verify_single_file(
                 detail: e.to_string(),
             })?;
 
-        // Verify chain-root HMAC on the first entry of each file.
         if is_first_entry {
             if let Some(key) = ctx.hmac_key {
                 verify_root_sidecar(path, key, &body)?;
@@ -1157,8 +952,7 @@ fn verify_single_file(
 
         holds_anchoring_row |= shows_anchoring(&entry);
         let check = tag_walk.observe(&file_basename, line_number, &entry, &current_hash);
-        // A quarantine row takes part in coverage when it can take effect:
-        // with a key, only one whose own tag is valid.
+        // Under a key, a quarantine row takes effect only with a valid tag.
         let directive = match &entry.event_kind {
             EventKind::AuditEntriesQuarantined { quarantined_count }
                 if check.is_none_or(|check| check == EntryTagCheck::Valid) =>
@@ -1170,45 +964,23 @@ fn verify_single_file(
         let row = directives.len();
         directives.push(directive);
 
-        // Track rotation handoff entries for cross-file validation.
-        // `EventKind` is `#[non_exhaustive]` but we are in the same crate, so
-        // this match IS exhaustive without a wildcard arm.  If a new variant is
-        // added to `EventKind`, the compiler will force this match to be updated,
-        // ensuring `verify_single_file` is always aware of every event kind.
+        // No wildcard arm: a new event kind must be placed here on purpose.
         match &entry.event_kind {
-            EventKind::ToolInvocation => {}
-            EventKind::PluginInvoked { .. } => {}
-            EventKind::WalletMlockFailed { .. } => {}
-            EventKind::SaRawInvocation { .. } => {
-                // No rotation-handoff tracking needed for this variant.
-            }
-            EventKind::SmartAccountDeployed { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaContextRuleCreated { .. }
+            EventKind::ToolInvocation
+            | EventKind::PluginInvoked { .. }
+            | EventKind::WalletMlockFailed { .. }
+            | EventKind::SaRawInvocation { .. }
+            | EventKind::SmartAccountDeployed { .. }
+            | EventKind::SaContextRuleCreated { .. }
             | EventKind::SaContextRuleCreatedV2 { .. }
             | EventKind::SaContextRulePinsUpdated { .. }
             | EventKind::SaContextRulePinsUpdatedV2 { .. }
-            | EventKind::SaContextRuleDeleted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaContextRuleNameUpdated { .. }
-            | EventKind::SaContextRuleValidUntilUpdated { .. } => {
-                // Metadata-update forensic rows emitted alongside SaRawInvocation.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::PasskeyRegistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::PasskeyAssertion { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaSignerAdded { .. }
+            | EventKind::SaContextRuleDeleted { .. }
+            | EventKind::SaContextRuleNameUpdated { .. }
+            | EventKind::SaContextRuleValidUntilUpdated { .. }
+            | EventKind::PasskeyRegistered { .. }
+            | EventKind::PasskeyAssertion { .. }
+            | EventKind::SaSignerAdded { .. }
             | EventKind::SaSignerRemoved { .. }
             | EventKind::SaThresholdChanged { .. }
             | EventKind::SaSignerSetDiverged { .. }
@@ -1216,126 +988,41 @@ fn verify_single_file(
             | EventKind::SaSignerSetBaselinedV2 { .. }
             | EventKind::SaSignerAddedV2 { .. }
             | EventKind::SaSignerRemovedV2 { .. }
-            | EventKind::SaThresholdChangedV2 { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierHashDrift { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyHashDrift { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMutableContractOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaUnknownContractOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierMigrated { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierDiversificationOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierAllowlistAdvisory { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyAdded { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyRemoved { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaSpendingLimitRetuned { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaWeightedThresholdChanged { .. }
-            | EventKind::SaSignerWeightChanged { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallBundleSubmitted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallInnerExecuted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallBundleDenied { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallRegistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallRegistrationRefused { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallUnregistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallUnregisteredForce { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockScheduled { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockCancelled { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockExecuted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockDivergencePostSubmit { .. } => {
-                // Timelock cross-RPC divergence post-submit event.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaExternalExecuteSubmitted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::ChannelPoolInitialised { .. }
+            | EventKind::SaThresholdChangedV2 { .. }
+            | EventKind::SaVerifierHashDrift { .. }
+            | EventKind::SaPolicyHashDrift { .. }
+            | EventKind::SaMutableContractOverride { .. }
+            | EventKind::SaUnknownContractOverride { .. }
+            | EventKind::SaVerifierMigrated { .. }
+            | EventKind::SaVerifierDiversificationOverride { .. }
+            | EventKind::SaVerifierAllowlistAdvisory { .. }
+            | EventKind::SaPolicyAdded { .. }
+            | EventKind::SaPolicyRemoved { .. }
+            | EventKind::SaSpendingLimitRetuned { .. }
+            | EventKind::SaWeightedThresholdChanged { .. }
+            | EventKind::SaSignerWeightChanged { .. }
+            | EventKind::SaMulticallBundleSubmitted { .. }
+            | EventKind::SaMulticallInnerExecuted { .. }
+            | EventKind::SaMulticallBundleDenied { .. }
+            | EventKind::SaMulticallRegistered { .. }
+            | EventKind::SaMulticallRegistrationRefused { .. }
+            | EventKind::SaMulticallUnregistered { .. }
+            | EventKind::SaMulticallUnregisteredForce { .. }
+            | EventKind::SaTimelockScheduled { .. }
+            | EventKind::SaTimelockCancelled { .. }
+            | EventKind::SaTimelockExecuted { .. }
+            | EventKind::SaTimelockDivergencePostSubmit { .. }
+            | EventKind::SaExternalExecuteSubmitted { .. }
+            | EventKind::ChannelPoolInitialised { .. }
             | EventKind::ChannelAcquired { .. }
-            | EventKind::ChannelReleased { .. } => {
-                // Channel-account pool events.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SubmissionAuthMismatch { .. } => {
-                // Simulation-audit mismatch event.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::ApprovalAttested { .. }
+            | EventKind::ChannelReleased { .. }
+            | EventKind::SubmissionAuthMismatch { .. }
+            | EventKind::ApprovalAttested { .. }
             | EventKind::ApprovalRejected { .. }
             | EventKind::ApprovalRevoked { .. }
             | EventKind::ApprovalAttestedRemote { .. }
-            | EventKind::ApprovalRejectedRemote { .. } => {
-                // Approval lifecycle events. No rotation-handoff tracking
-                // needed; the hash-chain is maintained by the surrounding
-                // hash check.
-            }
-            EventKind::ValueActionSubmitted { .. }
+            | EventKind::ApprovalRejectedRemote { .. }
+            | EventKind::ValueActionSubmitted { .. }
             | EventKind::ValueActionPending { .. }
             | EventKind::ValueActionFailed { .. }
             | EventKind::SubmissionAccountingExpired { .. }
@@ -1358,22 +1045,14 @@ fn verify_single_file(
             | EventKind::ProfileHalted { .. }
             | EventKind::ProfileResumed { .. }
             | EventKind::AuditCarriersBound { .. }
-            | EventKind::AuditTipAnchored { .. } => {
-                // Value-action, key-write, window-state-reset, halt, and
-                // tip-anchor forensic rows. No rotation-handoff tracking needed; the
-                // hash-chain is maintained by the surrounding hash check.
-            }
+            | EventKind::AuditTipAnchored { .. } => {}
             EventKind::AuditOutboxLossAcknowledged {
                 expected_rows,
                 found_rows,
                 ..
             } => {
                 warnings.push(VerifyWarning::OutboxLossAcknowledged {
-                    file: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
+                    file: file_basename.clone(),
                     line: line_number,
                     expected_rows: *expected_rows,
                     found_rows: *found_rows,
@@ -1421,15 +1100,12 @@ fn verify_single_file(
                 if ctx.is_last_file {
                     return Err(VerifyError::ChainBroken {
                         line: line_number,
-                        file: path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_owned(),
+                        file: file_basename.clone(),
                         reason: "rotation_handoff_in_active_file",
                     });
                 }
                 last_handoff_next_file = Some(next_file_name.clone());
+                line_after_handoff = None;
             }
         }
 
@@ -1458,9 +1134,6 @@ fn verify_single_file(
         end_offset = consumed;
     }
 
-    // A quarantine is reported only for a directive that takes effect: one
-    // that no later directive of the file covers. Inserted from the last so
-    // every earlier position stays where it was recorded.
     // The settlement lookup drops the rows every quarantine row covers, tag
     // or no tag, as the reader's walk does.
     if let Some(file) = collect.and_then(|collect| collect.files.last_mut()) {
@@ -1471,6 +1144,8 @@ fn verify_single_file(
             .map(|(_, walked)| walked)
             .collect();
     }
+    // Inserted from the last, so every earlier position stays where it was
+    // recorded.
     let covered = quarantine_coverage(&directives);
     for (row, at, warning) in quarantine_warnings.into_iter().rev() {
         if !covered[row] {
@@ -1478,15 +1153,18 @@ fn verify_single_file(
         }
     }
 
-    // Validate the rotation handoff's `next_file_name` against the current
-    // file's actual basename.
-    //
-    // The handoff entry records the archive name that this file was renamed to
-    // (e.g. `audit.jsonl.20260429T123456789`).  By verifying that this matches
-    // the actual filename of the file we just read, we detect substitution attacks
-    // where an attacker swaps one rotated file for another.
-    //
-    if let Some(this_file_basename) = ctx.next_file_basename {
+    // A handoff that names another archive shows a file put in the place of
+    // this one.
+    if let Some(this_file_basename) = ctx.expected_handoff_archive_name {
+        // A rotation writes the handoff last, and the next file chains from it.
+        if let Some(line) = line_after_handoff {
+            return Err(VerifyError::RotationGap {
+                file: format!(
+                    "line {line} of '{file_basename}' follows the rotation handoff, \
+                     which must be the last entry"
+                ),
+            });
+        }
         match last_handoff_next_file {
             Some(ref actual) if actual == this_file_basename => {}
             Some(ref actual) => {
@@ -1496,12 +1174,9 @@ fn verify_single_file(
                 });
             }
             None => {
-                // No handoff entry found but this is a rotated file — it must
-                // have a handoff entry or the chain integrity cannot be confirmed.
                 return Err(VerifyError::RotationGap {
                     file: format!(
-                        "no handoff entry in '{}' (expected archive name '{this_file_basename}')",
-                        path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                        "no handoff entry in '{file_basename}' (expected archive name '{this_file_basename}')",
                     ),
                 });
             }
@@ -1516,19 +1191,10 @@ fn verify_single_file(
         end_offset,
         last_timestamp: previous_timestamp,
         warnings,
-        // Reaching this point with `ctx.hmac_key.is_some()` implies every
-        // chunk's sidecar verified successfully — the only paths that produce
-        // a sidecar failure return `Err` early (HmacSidecarMissing /
-        // HmacMismatch upstream). Capture the boolean explicitly so callers
-        // don't have to re-derive it from `hmac_key.is_some()` (avoids a class
-        // of drift if a future change introduces a non-fatal sidecar-skip path).
-        sidecar_verified: ctx.hmac_key.is_some(),
     })
 }
 
-/// Whether `entry` shows that a keyed writer or an anchored writer reached the
-/// log: an `audit_tip_anchored` row, one of the entry-tag rows, or any row that
-/// carries an entry tag.
+/// Whether `entry` shows that a keyed or an anchored writer reached the log.
 pub(super) fn shows_anchoring(entry: &AuditEntry) -> bool {
     entry.entry_tag.is_some()
         || matches!(
@@ -1540,30 +1206,22 @@ pub(super) fn shows_anchoring(entry: &AuditEntry) -> bool {
         )
 }
 
-/// What a row means to the entry-tag walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TagRowClass {
-    /// `audit_entry_tags_started` or `audit_entry_tags_rekeyed`.
+    /// A row from which entry tags are in force.
     KeyedStart {
-        /// The row's event kind.
         kind: &'static str,
     },
-    /// A rotation handoff, with its `entry_tags` flag.
     Handoff {
-        /// The handoff's `entry_tags` flag.
         entry_tags: bool,
     },
-    /// `audit_entries_quarantined`, with its count.
     Quarantine {
-        /// The number of entries directly before the row it covers.
         quarantined_count: u64,
     },
-    /// Every other row.
     Other,
 }
 
 impl TagRowClass {
-    /// The class of a row of kind `kind`.
     pub(super) fn of(kind: &EventKind) -> Self {
         match kind {
             EventKind::AuditEntryTagsStarted { .. } => Self::KeyedStart {
@@ -1582,8 +1240,6 @@ impl TagRowClass {
         }
     }
 
-    /// Whether a row of this class puts entry tags in force for itself and
-    /// every row after it: a keyed start, or a handoff with `entry_tags`.
     pub(super) fn starts_entry_tags(self) -> bool {
         matches!(
             self,
@@ -1592,19 +1248,14 @@ impl TagRowClass {
     }
 }
 
-/// Which rows of one file the quarantine rows in it cover, oldest first.
+/// Which rows of one file its quarantine rows cover, oldest first.
 ///
-/// `quarantine[i]` is `Some(n)` when row `i` is an
-/// `audit_entries_quarantined { quarantined_count: n }` row that may take
-/// effect, and `None` for every other row. The walk runs from the last row to
-/// the first: a quarantine row that no later quarantine row covers takes
-/// effect and covers the `n` rows directly before it, and a covered row, a
-/// covered quarantine row included, starts no coverage. A quarantine row thus
-/// takes effect only when no later quarantine row that takes effect covers
-/// it, so a planted quarantine row that a genuine one covers hides nothing.
+/// `quarantine[i]` is `Some(n)` when row `i` is a quarantine row over the `n`
+/// rows directly before it, and `None` for every other row. The walk runs from
+/// the last row to the first. A covered quarantine row covers nothing itself, so
+/// a planted one that a genuine one covers hides no row.
 ///
-/// The bounded reader and the entry-tag walk both decide coverage here, so a
-/// row `audit verify` accepts as quarantined is the row every scan drops.
+/// The reader and the entry-tag walk both decide coverage here.
 pub(super) fn quarantine_coverage(quarantine: &[Option<u64>]) -> Vec<bool> {
     let mut covered = vec![false; quarantine.len()];
     let mut remaining = 0u64;
@@ -1619,19 +1270,18 @@ pub(super) fn quarantine_coverage(quarantine: &[Option<u64>]) -> Vec<bool> {
     covered
 }
 
-/// A row the entry-tag walk holds against the log: the first row of a run of
-/// rows whose tags failed and that nothing after them covers.
+/// The first row of a run of rows whose tags failed and that nothing later
+/// covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TagFailure {
     /// Basename of the file holding the row.
-    pub(super) file: String,
+    file: String,
     /// One-based line of the row in that file.
-    pub(super) line: usize,
+    line: usize,
     /// `missing` or `mismatch`.
-    pub(super) reason: &'static str,
+    reason: &'static str,
 }
 
-/// One row the entry-tag walk has checked and not yet applied.
 #[derive(Debug, Clone, Copy)]
 struct CheckedRow {
     line: usize,
@@ -1639,45 +1289,37 @@ struct CheckedRow {
     check: EntryTagCheck,
 }
 
-/// The entry-tag walk over a chain of entries, oldest first.
+/// The check of the entry tags over a chain of entries, oldest first.
 ///
-/// A valid tag on an entry covers that entry and, through its chain hash,
-/// every entry before it. The walk keeps the first row of the run of failing
-/// rows that is still open, and the first failure that nothing covered.
+/// A valid tag covers its entry and, through the chain hash, every entry before
+/// it. A row with a missing or wrong tag opens a run. The run becomes a failure
+/// at the next row with a valid tag, or at the end of the walk. The first
+/// failure is kept.
 ///
-/// The rows of one file are held until the walk moves to the next file or
-/// finishes. [`quarantine_coverage`] then decides which of them a valid
-/// `audit_entries_quarantined` row covers; a covered row opens and closes no
-/// run, and a covered keyed start or flagged handoff still puts tags in
-/// force. Every other row is applied in order:
+/// Two rows clear failures, both only with a valid tag of their own:
 ///
-/// - A keyed start (`audit_entry_tags_started`, `audit_entry_tags_rekeyed`)
-///   with a valid tag puts tags in force and clears the open run and the
-///   recorded failure; it is recorded as the boundary. With a failing tag it
-///   puts tags in force and opens a run.
-/// - A handoff with `entry_tags` puts tags in force from the start of the
-///   walk, and then counts as a row under the rules below.
-/// - Any other row with a valid tag, a quarantine row included, turns an open
-///   run into the recorded failure, keeping the first one recorded.
-/// - A row with a missing or mismatched tag opens a run unless one is open.
-/// - At the end of the walk an open run becomes the recorded failure.
+/// - A keyed start (`audit_entry_tags_started` or `audit_entry_tags_rekeyed`)
+///   clears every failure before it and becomes the reported boundary.
+/// - A quarantine row clears the rows of its own file that
+///   [`quarantine_coverage`] assigns to it. This is why the rows of a file are
+///   held until the file ends.
 ///
-/// The verdict belongs to the caller: a failure counts only while tags are in
-/// force. Without a key the walk checks nothing.
+/// A failure counts only while tags are in force. A keyed start, or a handoff
+/// with `entry_tags`, puts them in force for the whole walk, even without a
+/// valid tag. The caller applies this rule. Without a key nothing is checked.
 pub(super) struct EntryTagWalk {
     key: Option<EntryTagKey>,
     in_force: bool,
     open_run: Option<TagFailure>,
     recorded: Option<TagFailure>,
     boundary: Option<EntryTagsBoundary>,
-    /// The file whose rows `held` holds.
     held_file: String,
     /// The checked rows of `held_file` not yet applied, oldest first.
     held: Vec<CheckedRow>,
 }
 
 impl EntryTagWalk {
-    /// A walk checking tags under `key`, or checking nothing when `None`.
+    /// A walk that checks tags under `key`, or checks nothing without one.
     pub(super) fn new(key: Option<EntryTagKey>) -> Self {
         Self {
             key,
@@ -1690,30 +1332,28 @@ impl EntryTagWalk {
         }
     }
 
-    /// Whether the walk holds a key and so checks tags.
-    pub(super) fn checks_tags(&self) -> bool {
+    fn checks_tags(&self) -> bool {
         self.key.is_some()
     }
 
-    /// Whether tags are in force in the walked entries, once
-    /// [`Self::finish`] has applied every row.
-    pub(super) fn in_force(&self) -> bool {
+    /// Whether tags are in force. Complete only after [`Self::finish`].
+    fn in_force(&self) -> bool {
         self.in_force
     }
 
-    /// The recorded failure, once [`Self::finish`] has closed the open run.
+    /// The recorded failure. Complete only after [`Self::finish`].
     pub(super) fn failure(&self) -> Option<&TagFailure> {
         self.recorded.as_ref()
     }
 
-    /// The newest keyed start with a valid tag, once [`Self::finish`] has
-    /// applied every row.
-    pub(super) fn boundary(&self) -> Option<&EntryTagsBoundary> {
+    /// The newest uncovered keyed start with a valid tag. Complete only after
+    /// [`Self::finish`].
+    fn boundary(&self) -> Option<&EntryTagsBoundary> {
         self.boundary.as_ref()
     }
 
-    /// Feeds one entry whose chain hash is `hash`, at `line` of `file`.
-    /// Returns the tag check, or `None` without a key.
+    /// Feeds one entry with the chain hash `hash` and returns its tag check, or
+    /// `None` without a key.
     pub(super) fn observe(
         &mut self,
         file: &str,
@@ -1727,8 +1367,8 @@ impl EntryTagWalk {
         Some(check)
     }
 
-    /// Feeds one row of `file` whose tag was already checked as `check`.
-    /// Rows of one file arrive consecutively, oldest first.
+    /// Feeds one row whose tag was already checked. The rows of one file must
+    /// arrive consecutively, oldest first.
     pub(super) fn observe_check(
         &mut self,
         file: &str,
@@ -1743,14 +1383,13 @@ impl EntryTagWalk {
         self.held.push(CheckedRow { line, class, check });
     }
 
-    /// Applies every held row and closes an open run at the end of the walk.
+    /// Applies the held rows and closes an open run. The verdict is complete
+    /// only after this call.
     pub(super) fn finish(&mut self) {
         self.apply_held();
         self.close_run();
     }
 
-    /// Applies the held rows of one file, skipping the rows a valid
-    /// quarantine row covers.
     fn apply_held(&mut self) {
         let held = std::mem::take(&mut self.held);
         let quarantine: Vec<Option<u64>> = held
@@ -1774,21 +1413,21 @@ impl EntryTagWalk {
         }
     }
 
-    /// Applies one row no quarantine row covers.
     fn apply(&mut self, row: CheckedRow) {
         match row.class {
             TagRowClass::KeyedStart { kind } => {
                 self.in_force = true;
-                if row.check == EntryTagCheck::Valid {
-                    self.open_run = None;
-                    self.recorded = None;
-                    self.boundary = Some(EntryTagsBoundary {
-                        file: self.held_file.clone(),
-                        line: row.line,
-                        kind: kind.to_owned(),
-                    });
-                } else {
-                    self.open(row);
+                match row.check.failure_reason() {
+                    None => {
+                        self.open_run = None;
+                        self.recorded = None;
+                        self.boundary = Some(EntryTagsBoundary {
+                            file: self.held_file.clone(),
+                            line: row.line,
+                            kind: kind.to_owned(),
+                        });
+                    }
+                    Some(reason) => self.open(row.line, reason),
                 }
                 return;
             }
@@ -1797,19 +1436,18 @@ impl EntryTagWalk {
             | TagRowClass::Quarantine { .. }
             | TagRowClass::Other => {}
         }
-        if row.check == EntryTagCheck::Valid {
-            self.close_run();
-        } else {
-            self.open(row);
+        match row.check.failure_reason() {
+            None => self.close_run(),
+            Some(reason) => self.open(row.line, reason),
         }
     }
 
-    fn open(&mut self, row: CheckedRow) {
+    fn open(&mut self, line: usize, reason: &'static str) {
         if self.open_run.is_none() {
             self.open_run = Some(TagFailure {
                 file: self.held_file.clone(),
-                line: row.line,
-                reason: row.check.failure_reason().unwrap_or("missing"),
+                line,
+                reason,
             });
         }
     }
@@ -1823,13 +1461,11 @@ impl EntryTagWalk {
     }
 }
 
-/// Verifies the chain-root tag in `log_file`'s `.root_hmac` sidecar over
-/// `first_body`, the canonical body of the file's first entry, under `key`.
+/// Verifies the root tag beside `log_file` over `first_body`, the canonical body
+/// of the file's first entry.
 ///
-/// The sidecar is opened with [`open_regular_file`] and read within
-/// [`SIDECAR_READ_CAP`]. An absent sidecar is
-/// [`VerifyError::HmacSidecarMissing`]. A tag that does not verify is
-/// [`VerifyError::HmacMismatch`], and so is a sidecar too long to hold one.
+/// An absent sidecar is [`VerifyError::HmacSidecarMissing`]. A wrong tag, or a
+/// sidecar too long to hold one, is [`VerifyError::HmacMismatch`].
 pub(super) fn verify_root_sidecar(
     log_file: &Path,
     key: &[u8; 32],
@@ -1856,120 +1492,68 @@ pub(super) fn verify_root_sidecar(
         .map_err(|_| VerifyError::HmacMismatch { file: file() })
 }
 
-/// Most bytes read from a sidecar: a `.root_hmac` tag or the `<log>.pruned`
-/// marker.
+/// Most bytes accepted from a `.root_hmac` tag or a `<log>.pruned` marker.
 ///
-/// A tag is under a hundred bytes and a marker, which names two files of at
-/// most 255 bytes each with their seeds and a tag, under one kilobyte. The cap
-/// keeps a planted sidecar from making a reader allocate more than this.
+/// A tag takes under a hundred bytes, and a marker with two file names of at most
+/// 255 bytes, their seeds, and a tag about one kilobyte. The cap keeps a planted
+/// file from making a reader allocate more.
 pub(super) const SIDECAR_READ_CAP: u64 = 16 * 1024;
 
-/// Reads the regular file at `path` whole when it holds at most `cap` bytes.
-///
-/// `Ok(None)` means the file is longer than `cap`; at most `cap + 1` bytes are
-/// read to find that out. The open is [`open_regular_file`].
+/// Reads the regular file at `path`, or returns `None` when it is longer than
+/// `cap`.
 pub(super) fn read_small_regular_file(
     path: &Path,
     cap: u64,
 ) -> Result<Option<Vec<u8>>, VerifyError> {
-    read_bounded(open_regular_file(path)?, cap).map_err(VerifyError::Io)
+    regular_file::read_regular_file(path, FinalLink::Refuse, cap).map_err(VerifyError::from)
 }
 
-/// Reads `reader` to its end when it yields at most `cap` bytes, and returns
-/// `None` after reading `cap + 1` bytes otherwise.
-fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+/// Reads `reader` to its end, or returns `None` once it yields more than `cap`
+/// bytes.
+///
+/// # Errors
+///
+/// The error of the underlying reader.
+pub fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= cap).then_some(bytes))
 }
 
-/// Opens `path` for reading only when it is a regular file.
-///
-/// On Unix the open itself refuses a symlink (`O_NOFOLLOW`) and never waits
-/// (`O_NONBLOCK`), so a FIFO or device at the path cannot stall the caller. On
-/// Windows the open names the reparse point itself rather than its target
-/// (`FILE_FLAG_OPEN_REPARSE_POINT`), and a handle that carries the
-/// reparse-point attribute is refused. A `symlink_metadata` pre-check there
-/// refuses a non-regular file before the open, so a directory gets this
-/// refusal rather than the access error its open would return. On every
-/// platform the opened handle must then be a regular file. A refusal is
+/// Opens `path` with `access`, never through a link, with
+/// [`regular_file::open_regular_file`]. A refusal is
 /// [`VerifyError::NonRegularFileLogPath`].
-pub(super) fn open_regular_file(path: &Path) -> Result<File, VerifyError> {
-    let non_regular = || VerifyError::NonRegularFileLogPath;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
-                return Err(non_regular());
-            }
-            Err(e) => return Err(VerifyError::Io(e)),
-        }
-    };
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let reparse_point = |metadata: &fs::Metadata| {
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        };
-        let metadata = fs::symlink_metadata(path).map_err(VerifyError::Io)?;
-        if !metadata.file_type().is_file() || reparse_point(&metadata) {
-            return Err(non_regular());
-        }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(VerifyError::Io)?;
-        if reparse_point(&file.metadata().map_err(VerifyError::Io)?) {
-            return Err(non_regular());
-        }
-        file
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file = {
-        if !fs::symlink_metadata(path)
-            .map_err(VerifyError::Io)?
-            .file_type()
-            .is_file()
-        {
-            return Err(non_regular());
-        }
-        File::open(path).map_err(VerifyError::Io)?
-    };
-    if !file.metadata().map_err(VerifyError::Io)?.is_file() {
-        return Err(non_regular());
-    }
-    Ok(file)
+pub(super) fn open_regular_file(path: &Path, access: FileAccess) -> Result<File, VerifyError> {
+    regular_file::open_regular_file(path, FinalLink::Refuse, access).map_err(VerifyError::from)
 }
 
-/// Strips a trailing `\n`, and a `\r` before it, from a raw line.
-fn strip_line_terminator(raw: &[u8]) -> &[u8] {
-    let mut line = raw;
-    if line.last() == Some(&b'\n') {
-        line = &line[..line.len() - 1];
-    }
-    if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
-    }
-    line
+/// Opens `path` as [`open_regular_file`] does, for a caller that reports I/O
+/// errors.
+///
+/// # Errors
+///
+/// An error of kind [`std::io::ErrorKind::InvalidInput`] that names the file
+/// when it is not a regular one, and the open's own error otherwise.
+pub(super) fn open_regular_file_io(path: &Path, access: FileAccess) -> std::io::Result<File> {
+    regular_file::open_regular_file(path, FinalLink::Refuse, access).map_err(|e| match e {
+        RegularFileError::Io(e) => e,
+        RegularFileError::NotRegular => std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "'{}' is not a regular file; move it away and run the command again",
+                basename_lossy_path(path)
+            ),
+        ),
+    })
 }
 
-fn basename_lossy(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("<non-utf8>")
-        .to_owned()
-}
-
-fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
+/// Parses the timestamp of an audit row, `YYYY-MM-DDTHH:MM:SS.mmmZ`, to Unix
+/// milliseconds.
+///
+/// # Errors
+///
+/// A message naming the first rule `ts` breaks.
+pub(super) fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
     if ts.len() != 24
         || ts.as_bytes().get(4) != Some(&b'-')
         || ts.as_bytes().get(7) != Some(&b'-')
@@ -1982,23 +1566,19 @@ fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
         return Err("timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ".to_owned());
     }
     let seconds = parse_utc_date_time_seconds(ts)?;
-    let millis = parse_decimal_u32(ts, 20, 23, "millisecond")?;
-    if millis > 999 {
-        return Err("timestamp component out of supported range".to_owned());
-    }
+    let millis = crate::timefmt::parse_ascii_decimal(&ts.as_bytes()[20..23], "millisecond")
+        .map_err(format_calendar_parse_error)?;
     Ok(seconds * 1_000 + u64::from(millis))
 }
 
-/// Parses an RFC 3339 UTC timestamp with second precision,
-/// `YYYY-MM-DDTHH:MM:SSZ`, to Unix seconds.
+/// Parses `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds.
 ///
-/// The calendar and range rules are those of the audit row timestamp: a year
-/// from 1970 to 2099, a day that exists in its month, `hour <= 23`,
-/// `minute <= 59`, and `second <= 59`.
+/// Accepts the years 1970 to 2099 and no leap second, as the timestamp of an
+/// audit row does.
 ///
 /// # Errors
 ///
-/// A message naming the first rule `ts` breaks.
+/// A message naming the rule that `ts` breaks.
 pub(crate) fn parse_rfc3339_utc_seconds(ts: &str) -> Result<u64, String> {
     if ts.len() != 20
         || ts.as_bytes().get(4) != Some(&b'-')
@@ -2013,62 +1593,24 @@ pub(crate) fn parse_rfc3339_utc_seconds(ts: &str) -> Result<u64, String> {
     parse_utc_date_time_seconds(ts)
 }
 
-/// Parses the `YYYY-MM-DDTHH:MM:SS` prefix of a timestamp whose separators
-/// the caller has checked, to Unix seconds.
+/// Parses the `YYYY-MM-DDTHH:MM:SS` prefix to Unix seconds. The caller has
+/// checked the separators.
 fn parse_utc_date_time_seconds(ts: &str) -> Result<u64, String> {
-    let year = parse_decimal_u32(ts, 0, 4, "year")?;
-    let month = parse_decimal_u32(ts, 5, 7, "month")?;
-    let day = parse_decimal_u32(ts, 8, 10, "day")?;
-    let hour = parse_decimal_u32(ts, 11, 13, "hour")?;
-    let minute = parse_decimal_u32(ts, 14, 16, "minute")?;
-    let second = parse_decimal_u32(ts, 17, 19, "second")?;
-
-    if !(1970..=2099).contains(&year)
-        || !(1..=12).contains(&month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return Err("timestamp component out of supported range".to_owned());
-    }
-    let month_days = days_in_month(year, month);
-    if day == 0 || day > month_days {
-        return Err("timestamp day out of range for month".to_owned());
-    }
-
-    let mut days = 0u64;
-    for y in 1970..year {
-        days += u64::from(if is_leap_year_u32(y) { 366u32 } else { 365u32 });
-    }
-    for m in 1..month {
-        days += u64::from(days_in_month(year, m));
-    }
-    days += u64::from(day - 1);
-
-    Ok(days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second))
+    crate::timefmt::parse_utc_datetime_prefix(ts, 2099).map_err(format_calendar_parse_error)
 }
 
-fn parse_decimal_u32(ts: &str, start: usize, end: usize, field: &str) -> Result<u32, String> {
-    let s = &ts[start..end];
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("timestamp {field} contains non-decimal digits"));
+fn format_calendar_parse_error(error: crate::timefmt::CalendarParseError) -> String {
+    match error {
+        crate::timefmt::CalendarParseError::NonDecimal(field) => {
+            format!("timestamp {field} contains non-decimal digits")
+        }
+        crate::timefmt::CalendarParseError::ComponentOutOfRange => {
+            "timestamp component out of supported range".to_owned()
+        }
+        crate::timefmt::CalendarParseError::DayOutOfRange => {
+            "timestamp day out of range for month".to_owned()
+        }
     }
-    s.parse::<u32>()
-        .map_err(|_| format!("timestamp {field} is out of range"))
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year_u32(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn is_leap_year_u32(year: u32) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> String {
@@ -2079,42 +1621,25 @@ fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> S
     }
 }
 
-// ── Errors ────────────────────────────────────────────────────────────────────
-
-/// Discriminant for the detected partial-rotation intermediate state.
+/// What an interrupted write or rotation left in the audit directory.
 ///
-/// Produced by [`crate::audit_log::writer::AuditWriter::open`] when the audit-log directory contains
-/// evidence of a crash mid-rotation.  Carried inside
-/// [`VerifyError::PartialRotation`] (aliased as
-/// [`crate::audit_log::AuditLogIntegrityError::PartialRotation`]).
+/// A writer open that finds one refuses with
+/// [`VerifyError::PartialRotation`], whose hint names the remedy of the variant.
 ///
-/// The writer surfaces this as an error and requires operator intervention;
-/// it does NOT auto-recover.  Silent recovery could mask a tamper attempt
-/// that manufactured the same directory state.
-///
-/// # Recovery
-///
-/// The writer surfaces this as an error and requires operator intervention;
-/// it does NOT auto-recover.  Silent recovery could mask a tamper attempt.
-/// See the audit-log recovery runbook for per-variant guidance.
+/// The messages name files without their directory, so that no full path reaches
+/// an operator-visible message. The fields hold full paths.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PartialRotationState {
-    /// A `.root_hmac` sidecar for a rotated archive exists on disk but the
-    /// corresponding rotated log file does not.
+    /// An archive's `.root_hmac` sidecar exists without the archive. The process
+    /// can have ended between the two renames of a rotation.
     ///
-    /// Possible cause: the HMAC sidecar rename completed but the log file
-    /// rename did not complete before the process crashed or was killed.
-    ///
-    /// Recovery: see the audit-log recovery runbook, orphan-sidecar section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// An interrupted prune leaves the same shape. A keyed writer open whose
+    /// prune marker authenticates the deletion does not refuse it.
     #[error(
         "orphan sidecar: {} exists without matching log file {}",
-        basename_lossy(sidecar_path),
-        basename_lossy(expected_log_path)
+        basename_lossy_path(sidecar_path),
+        basename_lossy_path(expected_log_path)
     )]
     OrphanSidecar {
         /// Path to the orphaned `.root_hmac` sidecar file.
@@ -2123,45 +1648,30 @@ pub enum PartialRotationState {
         expected_log_path: std::path::PathBuf,
     },
 
-    /// A temporary entry belongs to this audit log's lineage.
-    ///
-    /// Possible cause: an atomic-write pattern using a `.tmp` file was
-    /// interrupted before the final rename. The exact names checked are the
-    /// active log, its rotated archives, their root HMAC sidecars, and the
-    /// active log's pruning marker, each with `.tmp` appended.
-    ///
-    /// Recovery: see the audit-log recovery runbook, mid-rename section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// A `.tmp` entry of this log exists: the name of the log, an archive, a root
+    /// sidecar, or the prune marker with `.tmp` appended. An atomic replacement
+    /// can have been interrupted before its rename.
     #[error(
         "mid-rename tmp file: {} (size {size_bytes} bytes)",
-        basename_lossy(tmp_path)
+        basename_lossy_path(tmp_path)
     )]
     MidRename {
-        /// Path to the unexpected `.tmp` file.
+        /// Path to the unexpected `.tmp` entry.
         tmp_path: std::path::PathBuf,
-        /// Observed size of the `.tmp` file in bytes.
+        /// Observed size in bytes. Zero for an entry that is not a regular file
+        /// or whose metadata cannot be read.
         size_bytes: u64,
     },
 
-    /// The active log file's last entry could not be parsed as valid JSON.
+    /// The last nonblank line of the active file is not valid JSON. A write of an entry of
+    /// any kind, the first one included, can have stopped partway.
     ///
-    /// Possible cause: the process was killed after writing a partial entry
-    /// byte sequence to the log file (before `fsync` completed).  The log
-    /// file contains at least one complete prior entry, so the chain up to
-    /// the truncation point may be intact.
-    ///
-    /// Recovery: see the audit-log recovery runbook, partial-handoff section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// A last entry that only lacks its newline is complete and is not this
+    /// state.
     #[error(
         "partial handoff write: last entry in {} is unparseable \
          (file size {file_size_bytes} bytes, partial entry starts at byte {partial_entry_offset})",
-        basename_lossy(log_path)
+        basename_lossy_path(log_path)
     )]
     PartialHandoffWrite {
         /// Path to the active log file containing the truncated entry.
@@ -2173,21 +1683,17 @@ pub enum PartialRotationState {
     },
 }
 
-/// Errors returned by [`verify_log`].
+/// The preview lets an owner inspect the proposed anchor before accepting a rollback.
+const REANCHOR_PREVIEW: &str =
+    "`stellar-agent audit reanchor --profile <NAME>` shows what it would accept.";
+
+/// Errors of audit-log verification.
 ///
-/// Each variant maps to a closed-set typed wire code.  Line numbers and file
-/// basenames are in the `detail` field of the error envelope, not embedded in
-/// the wire code itself, keeping wire-code cardinality bounded.
-///
-/// All integrity violations (`ChainBroken`, `RotationGap`, `HmacMismatch`,
-/// `HmacSidecarMissing`) indicate that the tamper-evidence substrate itself
-/// has been compromised, not an auth-flow error.
+/// Every variant has one wire code; see [`VerifyError::wire_code`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VerifyError {
-    /// The hash chain is broken at the given line.
-    ///
-    /// Wire code: `audit.chain_broken`.  Detail: line number + file basename.
+    /// The hash chain is broken, or a rule about where it starts or ends is.
     #[error("audit.chain_broken: {reason} at line {line} in {file}")]
     ChainBroken {
         /// Line number where the chain break was detected.
@@ -2198,41 +1704,30 @@ pub enum VerifyError {
         reason: &'static str,
     },
 
-    /// A rotated file is missing or the rotation handoff is invalid.
-    ///
-    /// Wire code: `audit.rotation_gap`.  Detail: file basename or description.
+    /// A file of the chain is missing, or the last entry of an archive is no
+    /// handoff that names it.
     #[error("audit.rotation_gap: {file}")]
     RotationGap {
         /// File basename or description of the gap.
         file: String,
     },
 
-    /// A chain-root or prune-marker HMAC tag did not verify.
-    ///
-    /// Wire code: `audit.hmac_mismatch`.  Detail: file basename.
+    /// A root tag or the prune marker's tag did not verify.
     #[error("audit.hmac_mismatch: chain-root HMAC verification failed for {file}")]
     HmacMismatch {
         /// Basename of the file whose HMAC did not verify.
         file: String,
     },
 
-    /// An HMAC key was provided but the sidecar file is missing.
-    ///
-    /// Wire code: `audit.hmac_sidecar_missing`.  Detail: file basename.
-    ///
-    /// This is an integrity violation: if a key is configured, a sidecar
-    /// MUST exist for every file in the chain.
+    /// A key was supplied, and a file with entries has no `.root_hmac` sidecar.
     #[error("audit.hmac_sidecar_missing: .root_hmac sidecar missing for {file}")]
     HmacSidecarMissing {
         /// Basename of the file whose sidecar is absent.
         file: String,
     },
 
-    /// More rotated files were found than [`MAX_ROTATED_FILES`] retention plus
-    /// a bounded grace window allows; likely a DoS or directory-pollution
-    /// scenario.
-    ///
-    /// Wire code: `audit.too_many_rotated_files`.  Detail: found count + cap.
+    /// More archives lie beside the log than retention explains. A polluted
+    /// directory causes it, and so does a prune that stays stopped.
     #[error("audit.too_many_rotated_files: found {found} rotated files, cap {cap}")]
     TooManyRotatedFiles {
         /// Number of rotated sibling files observed before verification stopped.
@@ -2241,19 +1736,15 @@ pub enum VerifyError {
         cap: usize,
     },
 
-    /// The supplied log path or HMAC sidecar path is not a regular file.
-    ///
-    /// Rejecting directories and symlinks before open closes the symlink-redirect
-    /// attack surface where `audit verify` could be pointed at an arbitrary file.
+    /// The log, an archive, a sidecar, or the prune marker is a link, directory,
+    /// FIFO, or device.
     #[error(
         "audit.non_regular_file_log_path: log_path must name a regular audit log file; choose a \
          regular file and retry audit verify."
     )]
     NonRegularFileLogPath,
 
-    /// A JSON line could not be parsed.
-    ///
-    /// Wire code: `audit.parse_error`.  Detail: line number + description.
+    /// A line, or the prune marker, cannot be decoded, validated, or hashed.
     #[error("audit.parse_error: line {line}: {detail}")]
     ParseError {
         /// Line number where the parse error occurred.
@@ -2262,106 +1753,66 @@ pub enum VerifyError {
         detail: String,
     },
 
-    /// The supplied log path violates a structural contract.
-    ///
-    /// Wire code: `audit.path_contract`.  This variant is deliberately
-    /// separate from [`VerifyError::Io`] so agents and operators can
-    /// distinguish deterministic path-shape rejection (such as a log path with
-    /// no UTF-8 file name) from ambient filesystem failures, while preserving
-    /// the closed-set wire-code model.
+    /// The log path cannot name an audit log: it is a root or empty path, or has
+    /// no UTF-8 file name.
     #[error("audit.path_contract: {detail}")]
     PathContract {
         /// Human-readable structural path failure.
         detail: String,
     },
 
-    /// The primary (oldest / only) audit-log file does not exist.
-    ///
-    /// Distinct from [`VerifyError::Io`]: a missing primary log is not an
-    /// ambient I/O failure but a user-actionable condition — either nothing has
-    /// been written to the audit log yet, or the supplied path is wrong. The
-    /// dedicated variant lets callers classify it as validation-class rather
-    /// than an internal invariant violation.
-    ///
-    /// Wire code: `audit.log_not_found`.
+    /// The oldest file of the log does not exist: nothing was written yet, or the
+    /// path is wrong. The caller can act on it, unlike on
+    /// [`VerifyError::Io`].
     #[error(
         "audit.log_not_found: log_path must name an existing audit log file; choose an existing \
          file and retry audit verify."
     )]
     LogNotFound,
 
-    /// An I/O error occurred while reading the log.
-    ///
-    /// Wire code: `audit.io_error`.
+    /// The log or a file beside it could not be read.
     #[error("audit.io_error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Malformed canonical-body computation on signer-set state.
-    ///
-    /// Wraps a [`super::signer_set::SignerSetCanonicalBodyError`] from the
-    /// signer-set primitive (`compute_signer_set_digest` / `canonical_scaddress`).
-    ///
-    /// Distinct from [`VerifyError::ParseError`], which signals JSON decode
-    /// failure on an audit-log file row.  This variant signals malformed
-    /// canonical-body computation on signer-set state that can fire from a code
-    /// path with no associated audit-log line number.  Using a dedicated variant
-    /// rather than routing through `ParseError { line: 0, ... }` prevents the
-    /// two integrity classes from being indistinguishable in wire logs.
+    /// The canonical form of a signer set cannot be computed. Unlike
+    /// [`VerifyError::ParseError`], this error belongs to no line of the log.
     ///
     /// Wire code: `audit.signer_set_canonical_body`.
     #[error("audit.signer_set_canonical_body: {0}")]
     SignerSetCanonicalBody(#[from] super::signer_set::SignerSetCanonicalBodyError),
 
-    /// A partial-rotation intermediate state was detected when opening the
-    /// audit-log writer.
+    /// A writer found an interrupted write or rotation, at its open or, without
+    /// an anchor store, at the append after a failed one. Verification itself
+    /// never returns this.
     ///
-    /// The writer detected that the audit-log directory contains evidence of a
-    /// process crash mid-rotation.  The specific cause is encoded in
-    /// [`PartialRotationState`].
-    ///
-    /// No auto-recovery is performed.  Silent recovery could mask a tamper
-    /// attempt that manufactured the same directory state.  The operator must
-    /// inspect the audit-log directory and follow the audit-log recovery runbook
-    /// before re-opening the writer.
-    ///
-    /// Wire code: `audit.partial_rotation`.
-    ///
-    /// # Producers
-    ///
-    /// Every [`crate::audit_log::writer::AuditWriter`] open constructor detects
-    /// this state through the common `detect_partial_rotation` check. They
-    /// return [`crate::audit_log::writer::WriterError::IntegrityViolation`]
-    /// wrapping this variant. Temporary entries are scoped to the opened
-    /// log's lineage as described by [`PartialRotationState::MidRename`].
-    /// The `recovery_hint` field points to the corresponding runbook section.
-    #[error(
-        "audit.partial_rotation: {state}; \
-         recovery runbook: docs/maintainers/audit-log-recovery.md"
-    )]
+    /// It reaches the caller inside
+    /// [`WriterError::IntegrityViolation`](crate::audit_log::writer::WriterError::IntegrityViolation).
+    /// The writer repairs nothing, because a silent repair could hide tampering
+    /// that produced the same state. The operator must inspect the directory and
+    /// follow the hint before the log is opened again.
+    #[error("{}; see {AUDIT_RECOVERY_GUIDE}", partial_rotation_condition(.state, .recovery_hint))]
     PartialRotation {
         /// Detected partial-rotation state with associated file metadata.
         state: PartialRotationState,
-        /// Human-readable hint pointing to the recovery runbook.
+        /// What the operator does about `state`. The message shows it after the
+        /// state, so it repeats no file name or size. The message adds the link
+        /// to the recovery page.
         recovery_hint: String,
     },
 
-    /// The active log file's chain tip is not the one the keyring-held anchor
-    /// names.
+    /// The active file does not fit the anchor in the keyring.
     ///
-    /// The chain walk itself succeeded: linkage, per-entry hashes, and the
-    /// chain-root signatures are all intact. They verify a PREFIX, so an older
-    /// copy of the active file, or a truncated one, passes them. The anchor is
-    /// what pins the END of the chain, and it does not agree with the file.
+    /// The chain itself verified, but it says nothing about its end, so an older
+    /// copy or a truncated file passes it. The anchor names the end. The message
+    /// carries counts and offsets, never a digest.
     ///
-    /// Counts and offsets only: no digest appears in the message.
-    ///
-    /// Wire code: `audit.tip_anchor_mismatch`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`
-    /// after establishing why the file changed. See
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-rollback` accepts the file. Run it only after
+    /// establishing why the file changed.
     #[error(
         "audit.tip_anchor_mismatch: {reason}; anchored at {expected_count} entries / \
-         {expected_offset} bytes, file holds {actual_count} entries / {actual_offset} bytes"
+         {expected_offset} bytes, file holds {actual_count} entries / {actual_offset} bytes. \
+         Find out why the log changed before you accept it. {REANCHOR_PREVIEW} \
+         See {AUDIT_RECOVERY_GUIDE}"
     )]
     TipAnchorMismatch {
         /// Entry count the anchor names for the active file.
@@ -2372,27 +1823,22 @@ pub enum VerifyError {
         actual_count: u64,
         /// Byte offset the walk found for the active file's last entry.
         actual_offset: u64,
-        /// Stable diagnostic for which half of the check failed.
+        /// Which rule of the comparison failed.
         reason: &'static str,
     },
 
-    /// No anchor is stored for the log path, and the log shows one was.
+    /// No anchor is stored for the log, and the log shows that one was.
     ///
-    /// The chain walk succeeded, and it verifies a prefix only. The evidence
-    /// is a fact that outlives the anchor: an audit binding recorded for the
-    /// profile, a chain-root sidecar on the active file, or an
-    /// `audit_tip_anchored` row in it. A log with its anchor deleted and its
-    /// tail truncated would otherwise verify as a log that was never anchored.
+    /// A log whose anchor was deleted and whose tail was cut would otherwise
+    /// verify as one that was never anchored.
     ///
-    /// Counts and offsets only: no digest appears in the message.
-    ///
-    /// Wire code: `audit.tip_anchor_missing`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`
-    /// after establishing why the anchor is gone. See
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-rollback` anchors the file again. Run it only
+    /// after establishing why the anchor is gone.
     #[error(
         "audit.tip_anchor_missing: anchor: missing; no tip anchor is stored for this log path, \
-         although {evidence}; file holds {actual_count} entries / {actual_offset} bytes"
+         although {evidence}; file holds {actual_count} entries / {actual_offset} bytes. \
+         Find out why the anchor is gone before you accept the log. {REANCHOR_PREVIEW} \
+         See {AUDIT_RECOVERY_GUIDE}"
     )]
     TipAnchorMissing {
         /// What shows the log was anchored before.
@@ -2403,17 +1849,15 @@ pub enum VerifyError {
         actual_offset: u64,
     },
 
-    /// Entry tags are in force and an entry carries no valid tag while no
-    /// valid keyed start or quarantine row after it covers it.
+    /// An entry carries no valid tag while tags are in force, and nothing later
+    /// covers it.
     ///
-    /// Without the audit key, anyone who can write the log can append an
-    /// entry that chains correctly; the tag is what such an entry lacks. The
-    /// reason is `missing` or `mismatch`, and the message carries no digest.
+    /// Anyone who can write the log can append an entry that chains correctly.
+    /// Only a holder of the audit key can tag it.
     ///
-    /// Wire code: `audit.entry_tag_invalid`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name>
-    /// --acknowledge-unauthenticated-tail` after establishing where the
-    /// entries came from. See `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-unauthenticated-tail` quarantines such
+    /// entries at the end of the log. Run it only after establishing where they
+    /// came from.
     #[error("audit.entry_tag_invalid: entry tag {reason} at line {line} in {file}")]
     EntryTagInvalid {
         /// Basename of the file holding the entry.
@@ -2425,10 +1869,29 @@ pub enum VerifyError {
     },
 }
 
+/// The message of [`VerifyError::PartialRotation`] without its link to the
+/// recovery page, for a refusal that prints the link itself.
+pub(super) fn partial_rotation_condition(
+    state: &PartialRotationState,
+    recovery_hint: &str,
+) -> String {
+    format!("audit.partial_rotation: {state}; {recovery_hint}")
+}
+
+impl From<RegularFileError> for VerifyError {
+    fn from(error: RegularFileError) -> Self {
+        match error {
+            RegularFileError::NotRegular => Self::NonRegularFileLogPath,
+            RegularFileError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 impl VerifyError {
-    /// Returns the closed-set wire code for this error.
+    /// The wire code of this error.
     ///
-    /// Used by the CLI to emit a structured JSON error envelope.
+    /// The set is closed. File names and line numbers go in the message only, so
+    /// the number of distinct codes stays bounded.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -2451,8 +1914,6 @@ impl VerifyError {
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -2469,7 +1930,7 @@ mod tests {
             TipAnchorReason, ValueActionKind, ValueLegRecord, VerifierAdvisoryKind, WasmHashPin,
         },
         writer::{
-            AuditWriter, ROTATION_THRESHOLD_BYTES, ROTATION_WINDOW_RETRY_ATTEMPTS,
+            AuditWriter, MAX_ROW_BYTES, ROTATION_WINDOW_RETRY_ATTEMPTS, WriterError,
             install_rotation_window_retry_observer,
         },
     };
@@ -2660,6 +2121,7 @@ mod tests {
                 unknown_override: false,
                 pinned_verifier_executable_refs: vec![],
                 pinned_policy_executable_refs: vec![],
+                account_digest: None,
             },
             EventKind::SaContextRulePinsUpdatedV2 {
                 smart_account: "CDABC...12345".to_owned(),
@@ -2671,10 +2133,12 @@ mod tests {
                 pinned_verifier_executable_refs: vec![],
                 pinned_policy_executable_refs: vec![],
                 reason: PinsUpdateReason::SignerAdded,
+                account_digest: None,
             },
             EventKind::SaContextRuleDeleted {
                 smart_account: "CDABC...12345".to_owned(),
                 rule_id: 1,
+                account_digest: None,
             },
             EventKind::PasskeyRegistered {
                 credential_name: "test-passkey".to_owned(),
@@ -3236,6 +2700,12 @@ mod tests {
                 profile: "default".to_owned(),
                 reason: "corrupt-file recovery".to_owned(),
             },
+            EventKind::AuditCarriersBound {
+                generation: 2,
+                previous_generation: 1,
+                carried_rows: 0,
+                retired_file: None,
+            },
             EventKind::AuditOutboxLossAcknowledged {
                 expected_rows: 2,
                 found_rows: 1,
@@ -3315,16 +2785,7 @@ mod tests {
     fn write_entries_with_timestamps(path: &Path, timestamps: &[&str]) {
         let mut writer = AuditWriter::open(path.to_path_buf(), None).unwrap();
         for ts in timestamps {
-            let mut entry = new_tool_invocation(
-                "stellar_pay_commit",
-                "stellar:testnet",
-                vec!["destination".to_owned()],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
+            let mut entry = tool_entry();
             entry.ts = (*ts).to_owned();
             writer.write_entry(entry).unwrap();
         }
@@ -3497,7 +2958,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let bad_name = OsString::from_vec(vec![b'a', 0xFF, b'.', b'j', b's', b'o', b'n']);
-        let path = dir.path().join(PathBuf::from(bad_name));
+        let path = dir.path().join(PathBuf::from(&bad_name));
 
         let result = verify_log(&path, None);
 
@@ -3508,6 +2969,19 @@ mod tests {
                     if detail == "log path has no UTF-8 file name"
             ),
             "expected PathContract for non-UTF8 filename, got {result:?}"
+        );
+
+        let file_parent = dir.path().join("not_a_dir");
+        fs::write(&file_parent, b"regular file").unwrap();
+        let blocked_path = file_parent.join(PathBuf::from(&bad_name));
+        let blocked_result = verify_log(&blocked_path, None);
+        assert!(
+            matches!(
+                blocked_result,
+                Err(VerifyError::PathContract { ref detail })
+                    if detail == "log path has no UTF-8 file name"
+            ),
+            "expected PathContract before filesystem access when parent is a regular file, got {blocked_result:?}"
         );
     }
 
@@ -3527,7 +3001,7 @@ mod tests {
             0x006F, // 'o'
             0x006E, // 'n'
         ]);
-        let path = dir.path().join(PathBuf::from(bad_name));
+        let path = dir.path().join(PathBuf::from(&bad_name));
 
         let result = verify_log(&path, None);
 
@@ -3539,12 +3013,25 @@ mod tests {
             ),
             "expected PathContract for non-UTF16 filename, got {result:?}"
         );
+
+        let file_parent = dir.path().join("not_a_dir");
+        fs::write(&file_parent, b"regular file").unwrap();
+        let blocked_path = file_parent.join(PathBuf::from(&bad_name));
+        let blocked_result = verify_log(&blocked_path, None);
+        assert!(
+            matches!(
+                blocked_result,
+                Err(VerifyError::PathContract { ref detail })
+                    if detail == "log path has no UTF-8 file name"
+            ),
+            "expected PathContract before filesystem access when parent is a regular file, got {blocked_result:?}"
+        );
     }
 
-    /// A path with no parent component (e.g. the filesystem root `/`) is a
-    /// path-shape contract violation and must surface `audit.path_contract`
-    /// rather than `audit.io_error` so operators see one error class for
-    /// "the supplied path is structurally unusable".
+    /// A root or empty path (e.g. the filesystem root `/`) has no parent; it
+    /// is a path-shape contract violation and must surface
+    /// `audit.path_contract` rather than `audit.io_error` so operators see one
+    /// error class for "the supplied path is structurally unusable".
     #[test]
     fn verify_log_rejects_path_without_parent_as_path_contract() {
         // `Path::parent()` returns `None` for the root-only path `/` (and the
@@ -3556,7 +3043,7 @@ mod tests {
             matches!(
                 result,
                 Err(VerifyError::PathContract { ref detail })
-                    if detail.contains("must have a parent directory component")
+                    if detail == "audit log path must not be a root or empty path"
             ),
             "expected PathContract for parent-less path, got {result:?}"
         );
@@ -3593,6 +3080,22 @@ mod tests {
             ),
             "expected TooManyRotatedFiles for rotated-file flood, got {err:?}"
         );
+
+        let first = dir.path().join("test.jsonl.20260513T000000001");
+        let second = dir.path().join("test.jsonl.20260513T000000002");
+        let skipped = collect_rotated_siblings_for_verify(
+            [
+                Ok(second.clone()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entry read error",
+                )),
+                Ok(first.clone()),
+            ],
+            "test.jsonl",
+        )
+        .expect("verifier policy must skip directory-entry I/O errors");
+        assert_eq!(skipped, vec![first, second]);
     }
 
     #[test]
@@ -3639,113 +3142,31 @@ mod tests {
 
     #[test]
     fn verify_event_kind_policy_covers_all_current_variants() {
-        let labels: Vec<&'static str> = current_event_kind_fixtures()
+        let mut kinds: Vec<String> = current_event_kind_fixtures()
             .iter()
-            .map(verify_event_kind_explicit_arm_for_test)
+            .map(|event_kind| {
+                let row = serde_json::to_value(event_kind).unwrap();
+                let kind = row["kind"].as_str().unwrap().to_owned();
+                assert_eq!(
+                    kind,
+                    verify_event_kind_explicit_arm_for_test(event_kind),
+                    "the label names the kind the log records"
+                );
+                kind
+            })
             .collect();
-
         assert_eq!(
-            labels,
-            vec![
-                "tool_invocation",
-                "plugin_invoked",
-                "wallet_mlock_failed",
-                "sa_raw_invocation",
-                "smart_account_deployed",
-                "sa_context_rule_created",
-                "sa_context_rule_pins_updated",
-                "sa_context_rule_created_v2",
-                "sa_context_rule_pins_updated_v2",
-                "sa_context_rule_deleted",
-                "passkey_registered",
-                "passkey_assertion",
-                "sa_signer_added",
-                "sa_signer_removed",
-                "sa_threshold_changed",
-                "sa_signer_set_diverged",
-                "sa_signer_set_baselined",
-                "sa_signer_set_baselined_v2",
-                "sa_signer_added_v2",
-                "sa_signer_removed_v2",
-                "sa_threshold_changed_v2",
-                "sa_verifier_hash_drift",
-                "sa_policy_hash_drift",
-                "sa_mutable_contract_override",
-                "sa_unknown_contract_override",
-                "audit_rotation_handoff",
-                "sa_verifier_migrated",
-                "sa_verifier_diversification_override",
-                "sa_verifier_allowlist_advisory",
-                "sa_policy_added",
-                "sa_policy_removed",
-                "sa_spending_limit_retuned",
-                "sa_weighted_threshold_changed",
-                "sa_signer_weight_changed",
-                "sa_multicall_bundle_submitted",
-                "sa_multicall_inner_executed",
-                "sa_multicall_bundle_denied",
-                "sa_multicall_registered",
-                "sa_multicall_registration_refused",
-                "sa_multicall_unregistered",
-                "sa_multicall_unregistered_force",
-                "sa_timelock_scheduled",
-                "sa_timelock_cancelled",
-                "sa_timelock_executed",
-                "sa_timelock_divergence_post_submit",
-                "sa_external_execute_submitted",
-                "submission_auth_mismatch",
-                "sa_context_rule_name_updated",
-                "sa_context_rule_valid_until_updated",
-                "approval_attested",
-                "approval_rejected",
-                "approval_revoked",
-                "approval_attested_remote",
-                "approval_rejected_remote",
-                "value_action_submitted",
-                "value_action_pending",
-                "value_action_failed",
-                "submission_accounting_expired",
-                "operation_transition",
-                "operation_evidence",
-                "submission_receipt_cleared",
-                "x402_payment_authorized",
-                "x402_authorization_withheld",
-                "opaque_payload_signed",
-                "mpp_charge_authorized",
-                "mpp_authorization_withheld",
-                "mpp_receipt_observed",
-                "mpp_settlement_reconciled",
-                "keyring_key_written",
-                "signer_identity_enrolled",
-                "channel_pool_initialised",
-                "channel_acquired",
-                "channel_released",
-                "mainnet_enablement_minted",
-                "mpp_state_adopted",
-                "mpp_state_reset",
-                "policy_window_state_reset",
-                "audit_outbox_loss_acknowledged",
-                "profile_halted",
-                "profile_resumed",
-                "audit_tip_anchored",
-                "audit_entry_tags_started",
-                "audit_entry_tags_rekeyed",
-                "audit_entries_quarantined",
-            ]
-        );
-        assert_eq!(
-            labels.len(),
+            kinds.len(),
             EVENT_KIND_VARIANT_COUNT,
             "every EventKind variant needs a fixture here; adding one without a \
              fixture, or bumping EVENT_KIND_VARIANT_COUNT without adding one, \
              leaves the wire-tag list incomplete"
         );
-        let mut unique: Vec<&'static str> = labels.clone();
-        unique.sort_unstable();
-        unique.dedup();
+        kinds.sort_unstable();
+        kinds.dedup();
         assert_eq!(
-            unique.len(),
-            labels.len(),
+            kinds.len(),
+            EVENT_KIND_VARIANT_COUNT,
             "each variant must map to a distinct wire tag"
         );
     }
@@ -3779,9 +3200,7 @@ mod tests {
 
         // Drop the last entry. The chain walk alone still passes, because it
         // verifies a prefix; the anchor is the only thing that pins the end.
-        let content = fs::read_to_string(&path).unwrap();
-        let kept: Vec<&str> = content.lines().take(2).collect();
-        fs::write(&path, format!("{}\n", kept.join("\n"))).unwrap();
+        truncate_to_entries(&path, 2);
         verify_log(&path, None).expect("the truncated log still passes the chain walk");
 
         let health = crate::audit_log::health::AuditWriterHealth::new();
@@ -3798,6 +3217,11 @@ mod tests {
             "expected a tip-anchor mismatch naming both counts, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_mismatch");
+        assert!(
+            err.to_string()
+                .contains("stellar-agent audit reanchor --profile <NAME>")
+        );
+        assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(
             !err.to_string().contains("sha256:"),
             "the refusal must not carry a digest: {err}"
@@ -3905,6 +3329,211 @@ mod tests {
         assert_eq!(err.wire_code(), "audit.tip_anchor_mismatch");
     }
 
+    /// The verifier and the writer give the same answer for a changed anchored
+    /// log: the same refusal, or both accept it.
+    #[test]
+    fn verify_and_the_writer_judge_a_changed_anchored_log_alike() {
+        const PADDED: &str = "the entry has whitespace before or after its JSON text";
+        let overlong = " ".repeat(usize::try_from(MAX_ROW_BYTES).unwrap());
+        for (change, grows, expected) in [
+            ("a count one too high", true, Some(LOG_COUNT_REASON)),
+            ("a count one too high", false, Some(LOG_COUNT_REASON)),
+            ("a blank before the newline", true, Some(PADDED)),
+            ("a blank as the newline", false, Some(PADDED)),
+            ("a padded row of equal length", false, Some(PADDED)),
+            ("a blank before the row", false, Some(PADDED)),
+            ("a carriage return past the anchor", true, Some(PADDED)),
+            (
+                "a year past the calendar",
+                true,
+                Some(
+                    "the entry has an invalid timestamp: timestamp component out of supported \
+                     range",
+                ),
+            ),
+            (
+                "a blank line up to the offset",
+                false,
+                Some(LOG_ENTRY_END_REASON),
+            ),
+            ("a blank line at the end", true, None),
+            (
+                "a blank tail for the row",
+                false,
+                Some(LOG_ENTRY_CHANGED_REASON),
+            ),
+            ("no last row", false, Some(LOG_SHORTER_REASON)),
+            ("an overlong line", true, None),
+            ("no newline", false, None),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("test.jsonl");
+            write_entries(&path, 2);
+            let first_rows = fs::metadata(&path).unwrap().len();
+            write_entries(&path, 1);
+            let mut anchor = anchor_for(&path);
+            if grows {
+                write_entries(&path, 1);
+            }
+            let mut content = fs::read(&path).unwrap();
+            let kept = usize::try_from(first_rows).unwrap();
+            let newline = usize::try_from(anchor.end_offset).unwrap() - 1;
+            match change {
+                "a count one too high" => anchor.entry_count += 1,
+                "a blank before the newline" => content.insert(newline, b' '),
+                "a blank as the newline" => content[newline] = b' ',
+                // The anchor of these two is the one of a log with a blank line
+                // before its rows, which the change moved.
+                "a padded row of equal length" => {
+                    content.insert(newline, b' ');
+                    anchor.end_offset += 1;
+                }
+                "a blank line up to the offset" => {
+                    content.push(b'\n');
+                    anchor.end_offset += 1;
+                }
+                "a blank before the row" => content.insert(kept, b' '),
+                "a carriage return past the anchor" => content.insert(content.len() - 1, b'\r'),
+                "a year past the calendar" => {
+                    let key = b"\"ts\":\"";
+                    let ts = newline
+                        + 1
+                        + content[newline + 1..]
+                            .windows(key.len())
+                            .position(|bytes| bytes == key)
+                            .unwrap();
+                    content[ts + key.len()] = b'3';
+                }
+                "a blank line at the end" => content.extend_from_slice(b" \n"),
+                "a blank tail for the row" => content[kept..].fill(b'\n'),
+                "no last row" => content.truncate(kept),
+                "an overlong line" => {
+                    content.splice(1..1, overlong.bytes());
+                    anchor.end_offset += MAX_ROW_BYTES;
+                }
+                _ => {
+                    content.pop();
+                    anchor.end_offset -= 1;
+                }
+            }
+            fs::write(&path, content).unwrap();
+
+            let (verified, opened) = verify_and_open(&path, anchor);
+            let verified = verified.err().map(|err| match err {
+                VerifyError::TipAnchorMismatch { reason, .. } => reason.to_owned(),
+                VerifyError::ParseError { detail, .. } => detail,
+                other => panic!("{change}: {other:?}"),
+            });
+            let opened = opened.err().map(|err| match err {
+                WriterError::TipAnchorMismatch { reason, .. } => reason.to_owned(),
+                WriterError::EntryParse { detail } => format!("the entry {detail}"),
+                other => panic!("{change}: {other:?}"),
+            });
+            assert_eq!(
+                verified.as_deref(),
+                expected,
+                "the verifier: {change}, {grows}"
+            );
+            assert_eq!(opened.as_deref(), expected, "the writer: {change}, {grows}");
+        }
+    }
+
+    /// A line of a space outside ASCII is no blank line for the verifier or the
+    /// writer, so both refuse it as an entry that does not parse.
+    #[test]
+    fn verify_and_the_writer_refuse_a_line_of_a_wide_space_alike() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        write_entries(&path, 2);
+        let mut anchor = anchor_for(&path);
+        let blank = "\u{00A0}\n";
+        let content = format!("{blank}{}", fs::read_to_string(&path).unwrap());
+        fs::write(&path, content).unwrap();
+        anchor.end_offset += blank.len() as u64;
+
+        let (verified, opened) = verify_and_open(&path, anchor);
+        assert!(
+            matches!(verified, Err(VerifyError::ParseError { line: 1, .. })),
+            "{verified:?}"
+        );
+        assert!(
+            matches!(opened, Err(WriterError::EntryParse { .. })),
+            "{opened:?}"
+        );
+    }
+
+    /// What `audit verify` and an unkeyed anchored open say about the log at
+    /// `path` under `anchor`.
+    fn verify_and_open(
+        path: &Path,
+        anchor: TipAnchor,
+    ) -> (Result<(), VerifyError>, Result<(), WriterError>) {
+        let health = crate::audit_log::health::AuditWriterHealth::new();
+        let verified =
+            verify_log_with_health(path, None, Some(&anchor), &health.handle()).map(drop);
+        let store =
+            std::sync::Arc::new(crate::audit_log::tip_anchor::InMemoryTipAnchorStore::new());
+        crate::audit_log::test_helpers::enroll_carriers(path, store.as_ref()).unwrap();
+        store.set(Some(anchor));
+        let opened = AuditWriter::open_with_tip_anchor(
+            path.to_path_buf(),
+            None,
+            store,
+            BindingHistory::NotRecorded,
+        )
+        .map(drop);
+        (verified, opened)
+    }
+
+    /// The count before the anchored offset counts the entry of a line longer
+    /// than the longest row a writer appends.
+    #[test]
+    fn verify_with_an_anchor_counts_an_overlong_line_before_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.jsonl");
+        write_entries(&path, 2);
+        let mut content = fs::read_to_string(&path).unwrap();
+        content.insert_str(1, &" ".repeat(usize::try_from(MAX_ROW_BYTES).unwrap()));
+        fs::write(&path, content).unwrap();
+        let end = fs::metadata(&path).unwrap().len();
+        write_entries(&path, 1);
+
+        assert_eq!(
+            count_entries_up_to(&File::open(&path).unwrap(), end).unwrap(),
+            2
+        );
+    }
+
+    /// A link without a target is an entry at the log's path: the walk refuses
+    /// it, and neither listing waits for a rotation to create the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_without_a_target_is_not_an_absent_log_file() {
+        use crate::audit_log::{reader::collect_files_newest_first, writer::lock_sidecar_path};
+        for rotated in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            if rotated {
+                write_rotated_log(&path, 1, 1, false);
+                fs::remove_file(&path).unwrap();
+            }
+            std::os::unix::fs::symlink(dir.path().join("absent"), &path).unwrap();
+            let _held = crate::audit_log::lock::AuditWriterLock::acquire(&lock_sidecar_path(&path))
+                .unwrap();
+            let _observer = install_rotation_window_retry_observer(|_| {
+                panic!("the listing waited for a file that is there");
+            });
+
+            let err = verify_log(&path, None).unwrap_err();
+            assert!(
+                matches!(err, VerifyError::NonRegularFileLogPath),
+                "rotated {rotated}: {err:?}"
+            );
+            let files = collect_files_newest_first(&path).unwrap();
+            assert_eq!(files.len(), if rotated { 2 } else { 1 });
+        }
+    }
+
     /// Keeps the first `entries` lines of the log at `path`.
     fn truncate_to_entries(path: &Path, entries: usize) {
         let content = fs::read_to_string(path).unwrap();
@@ -3932,6 +3561,11 @@ mod tests {
             "expected a missing anchor naming {evidence:?} at {count} entries, got {err:?}"
         );
         assert_eq!(err.wire_code(), "audit.tip_anchor_missing");
+        assert!(
+            err.to_string()
+                .contains("stellar-agent audit reanchor --profile <NAME>")
+        );
+        assert!(err.to_string().ends_with(AUDIT_RECOVERY_GUIDE));
         assert!(err.to_string().contains("anchor: missing"), "{err}");
         assert!(
             !err.to_string().contains("sha256:"),
@@ -4022,16 +3656,12 @@ mod tests {
 
     #[test]
     fn verify_reports_missing_anchor_from_a_rollback_acknowledged_row_alone() {
-        assert_anchoring_row_alone_reports_missing(
+        for reason in [
             crate::audit_log::schema::TipAnchorReason::RollbackAcknowledged,
-        );
-    }
-
-    #[test]
-    fn verify_reports_missing_anchor_from_a_binding_changed_row_alone() {
-        assert_anchoring_row_alone_reports_missing(
             crate::audit_log::schema::TipAnchorReason::BindingChanged,
-        );
+        ] {
+            assert_anchoring_row_alone_reports_missing(reason);
+        }
     }
 
     /// Regression guard: a log written only by unkeyed writers, with no
@@ -4057,49 +3687,17 @@ mod tests {
     }
 
     /// Builds a log that has rotated once, leaving the anchor on the archive's
-    /// handoff entry — the state every completed rotation leaves behind until
+    /// handoff entry: the state every completed rotation leaves behind until
     /// the new file's first append.
     fn rotated_log(dir: &std::path::Path) -> (std::path::PathBuf, TipAnchor) {
         let path = dir.join("test.jsonl");
-        let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-        writer.write_entry(sample_tool_entry()).unwrap();
-        writer.write_entry(sample_tool_entry()).unwrap();
-        writer.force_rotate_for_test().unwrap();
-        drop(writer);
-        let handoff = last_entry_anchor(&newest_archive_of(dir));
+        write_rotated_log(&path, 2, 0, false);
+        let archive = crate::audit_log::test_helpers::rotated_archives_newest_first(&path)
+            .into_iter()
+            .next()
+            .expect("one archive");
+        let handoff = last_entry_anchor(&archive);
         (path, handoff)
-    }
-
-    /// Returns the newest rotated sibling of `test.jsonl` in `dir`.
-    ///
-    /// Matches through `is_rotated_sibling` so the `.lock` and `.root_hmac`
-    /// sidecars, which share the prefix, are not mistaken for archives.
-    fn newest_archive_of(dir: &std::path::Path) -> std::path::PathBuf {
-        let mut archives: Vec<std::path::PathBuf> = fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| is_rotated_sibling("test.jsonl", n))
-            })
-            .collect();
-        archives.sort();
-        archives.pop().expect("one archive")
-    }
-
-    fn sample_tool_entry() -> AuditEntry {
-        new_tool_invocation(
-            "stellar_pay_commit",
-            "stellar:testnet",
-            vec!["destination".to_owned()],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        )
     }
 
     /// The anchor describing `file`'s last entry, computed independently of the
@@ -4142,7 +3740,10 @@ mod tests {
     fn verify_refuses_a_restore_of_the_pre_rotation_directory_state() {
         let dir = TempDir::new().unwrap();
         let (path, handoff) = rotated_log(dir.path());
-        let archive = newest_archive_of(dir.path());
+        let archive = crate::audit_log::test_helpers::rotated_archives_newest_first(&path)
+            .into_iter()
+            .next()
+            .expect("one archive");
         let pre_rotation: String = fs::read_to_string(&archive)
             .unwrap()
             .lines()
@@ -4172,8 +3773,8 @@ mod tests {
         let empty_active = fs::read(&path).unwrap();
         {
             let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            writer.write_entry(sample_tool_entry()).unwrap();
-            writer.write_entry(sample_tool_entry()).unwrap();
+            writer.write_entry(tool_entry()).unwrap();
+            writer.write_entry(tool_entry()).unwrap();
         }
         let current = last_entry_anchor(&path);
         assert!(verify_with_anchor(&path, &current).is_ok());
@@ -4186,10 +3787,8 @@ mod tests {
             matches!(err, VerifyError::TipAnchorMismatch { .. }),
             "restoring the pair to an earlier moment must be refused: {err:?}"
         );
-        // And the pre-rotation-generation anchor is not a way back in either:
-        // it names the archive's handoff, which is the legitimate freshly
-        // rotated state, so it is accepted — the guard that matters is that the
-        // anchor cannot go BACKWARD once it has moved on.
+        // The old handoff anchor accepts the freshly rotated state; rollback
+        // detection depends on retaining the newer current anchor.
         assert!(verify_with_anchor(&path, &handoff).is_ok());
     }
 
@@ -4234,88 +3833,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_directory_path() {
-        let dir = TempDir::new().unwrap();
-
-        let result = verify_log(dir.path(), None);
-
-        assert!(
-            matches!(result, Err(VerifyError::NonRegularFileLogPath)),
-            "expected NonRegularFileLogPath for directory, got {result:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verify_rejects_symlinked_log_path() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new().unwrap();
-        let target = dir.path().join("target.jsonl");
-        let link = dir.path().join("linked.jsonl");
-        write_entries(&target, 1);
-        symlink(&target, &link).unwrap();
-
-        let result = verify_log(&link, None);
-
-        assert!(
-            matches!(result, Err(VerifyError::NonRegularFileLogPath)),
-            "expected NonRegularFileLogPath for symlink, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn verify_log_emits_backward_jump_warning_for_60s_drift() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        write_entries_with_timestamps(
-            &path,
-            &[
-                "2026-05-06T00:00:00.000Z",
-                "2026-05-06T00:00:10.000Z",
-                "2026-05-05T23:58:20.000Z",
-            ],
-        );
-
-        let ok = verify_log(&path, None).unwrap();
-
-        assert_eq!(ok.warnings.len(), 1);
-        assert_eq!(
-            ok.warnings[0],
-            VerifyWarning::BackwardTimestampJump {
-                previous_ts: "2026-05-06T00:00:10.000Z".to_owned(),
-                current_ts: "2026-05-05T23:58:20.000Z".to_owned(),
-                drift_ms: 110_000,
-                file_index: 0,
-                entry_index: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn verify_log_does_not_warn_on_30s_jitter() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        write_entries_with_timestamps(
-            &path,
-            &[
-                "2026-05-06T00:00:00.000Z",
-                "2026-05-06T00:00:10.000Z",
-                "2026-05-05T23:59:40.000Z",
-            ],
-        );
-
-        let ok = verify_log(&path, None).unwrap();
-
-        assert!(
-            ok.warnings.is_empty(),
-            "unexpected warnings: {:?}",
-            ok.warnings
-        );
-    }
-
-    #[test]
-    fn verify_log_warning_does_not_cause_hard_failure() {
+    fn verify_log_emits_backward_jump_warning_for_110s_drift() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
         write_entries_with_timestamps(
@@ -4330,10 +3848,17 @@ mod tests {
         let ok = verify_log(&path, None).unwrap();
 
         assert_eq!(ok.entries_verified, 3);
-        assert!(matches!(
-            ok.warnings.as_slice(),
-            [VerifyWarning::BackwardTimestampJump { .. }]
-        ));
+        assert_eq!(ok.warnings.len(), 1);
+        assert_eq!(
+            ok.warnings[0],
+            VerifyWarning::BackwardTimestampJump {
+                previous_ts: "2026-05-06T00:00:10.000Z".to_owned(),
+                current_ts: "2026-05-05T23:58:20.000Z".to_owned(),
+                drift_ms: 110_000,
+                file_index: 0,
+                entry_index: 2,
+            }
+        );
     }
 
     #[test]
@@ -4547,7 +4072,7 @@ mod tests {
         // Write without HMAC key (no sidecar created).
         write_entries(&path, 1);
 
-        // Now verify WITH a key — sidecar is absent → HmacSidecarMissing.
+        // Now verify WITH a key: sidecar is absent, so HmacSidecarMissing.
         let result = verify_log(&path, Some(&[0x42u8; 32]));
         assert!(
             matches!(result, Err(VerifyError::HmacSidecarMissing { .. })),
@@ -4557,69 +4082,28 @@ mod tests {
 
     // ── Cross-file rotation chain tests ──────────────────────────────────────
 
-    /// Helper: write `count` entries to a fresh writer then force rotation by
-    /// inflating the file to ROTATION_THRESHOLD_BYTES before the next write.
-    fn write_with_forced_rotation(dir: &std::path::Path, name: &str, entries_before: usize) {
-        let path = dir.join(name);
-        let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-        for _ in 0..entries_before {
-            let entry = new_tool_invocation(
-                "test",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer.write_entry(entry).unwrap();
+    /// Writes `entries_before` entries, forces one rotation via
+    /// `AuditWriter::force_rotate_for_test()`, and appends `entries_after`
+    /// entries to the new active file. When `blank_prefix` is true, seeds the
+    /// log with blank lines before opening so the archive begins with blank
+    /// lines ahead of its handoff entry.
+    fn write_rotated_log(
+        path: &Path,
+        entries_before: usize,
+        entries_after: usize,
+        blank_prefix: bool,
+    ) {
+        if blank_prefix {
+            fs::write(path, "\n\n\n").unwrap();
         }
-        drop(writer);
-
-        // Inflate file to trigger rotation on next write.
-        let large_content = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-        fs::write(&path, &large_content).unwrap();
-
-        let mut writer2 = AuditWriter::open(path.clone(), None).unwrap();
-        // Write one more entry to trigger rotation and start new file.
-        let entry = new_tool_invocation(
-            "post_rotation",
-            "stellar:testnet",
-            vec![],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        );
-        writer2.write_entry(entry).unwrap();
-        // Write one more entry in the new active file.
-        let entry2 = new_tool_invocation(
-            "post_rotation_2",
-            "stellar:testnet",
-            vec![],
-            None,
-            None,
-            PolicyDecision::Allow,
-            None,
-            uuid::Uuid::new_v4().to_string(),
-        );
-        writer2.write_entry(entry2).unwrap();
-    }
-
-    fn rotated_files(dir: &std::path::Path, stem: &str) -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect()
+        let mut writer = AuditWriter::open(path.to_path_buf(), None).unwrap();
+        for _ in 0..entries_before {
+            writer.write_entry(tool_entry()).unwrap();
+        }
+        writer.force_rotate_for_test().unwrap();
+        for _ in 0..entries_after {
+            writer.write_entry(tool_entry()).unwrap();
+        }
     }
 
     fn corrupt_handoff_next_file_name(rotated_path: &Path, next_file_name: &str) {
@@ -4644,9 +4128,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
-        let rotated_files = rotated_files(dir.path(), "audit.jsonl");
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(!rotated_files.is_empty());
         corrupt_handoff_next_file_name(&rotated_files[0], next_file_name);
 
@@ -4654,85 +4138,44 @@ mod tests {
     }
 
     #[test]
-    fn verify_chain_across_rotation_ok() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-
-        // Write 2 entries, then force rotation, write 2 more.
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
-
-        // verify_log should succeed and walk both files.
-        let ok = verify_log(&path, None).unwrap();
-        assert!(
-            ok.files_walked >= 2,
-            "must walk at least 2 files, got {}",
-            ok.files_walked
-        );
-    }
-
-    #[test]
     fn verify_log_reports_per_file_entries_across_rotation() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
+        for (case, entries_before, entries_after, blank_prefix, expected_archive_entries) in [
+            ("populated_archive", 1, 1, false, 2),
+            ("blank_prefix_archive", 0, 2, true, 1),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("audit.jsonl");
 
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            let entry = new_tool_invocation(
-                "pre_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
+            write_rotated_log(&path, entries_before, entries_after, blank_prefix);
+
+            let ok = verify_log(&path, None).unwrap();
+            assert_eq!(ok.files_walked, 2, "{case}");
+            assert_eq!(
+                ok.entries_verified,
+                expected_archive_entries + entries_after,
+                "{case}"
             );
-            writer.write_entry(entry).unwrap();
-        }
-
-        {
-            use std::io::Write as _;
-
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap();
-            let padding = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-            f.write_all(&padding).unwrap();
-        }
-
-        {
-            let mut writer = AuditWriter::open(path.clone(), None).unwrap();
-            let entry = new_tool_invocation(
-                "post_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
+            assert_eq!(ok.per_file.len(), 2, "{case}");
+            assert_ne!(ok.per_file[0].path, path, "{case}");
+            assert_eq!(
+                ok.per_file[0].entries_verified, expected_archive_entries as u64,
+                "{case}"
             );
-            writer.write_entry(entry).unwrap();
+            assert_eq!(ok.per_file[0].hmac_verified, None, "{case}");
+            assert_eq!(ok.per_file[1].path, path, "{case}");
+            assert_eq!(
+                ok.per_file[1].entries_verified, entries_after as u64,
+                "{case}"
+            );
+            assert_eq!(ok.per_file[1].hmac_verified, None, "{case}");
         }
-
-        let ok = verify_log(&path, None).unwrap();
-        assert_eq!(ok.files_walked, 2);
-        assert_eq!(ok.entries_verified, 3);
-        assert_eq!(ok.per_file.len(), 2);
-        assert_ne!(ok.per_file[0].path, path);
-        assert_eq!(ok.per_file[0].entries_verified, 2);
-        assert_eq!(ok.per_file[0].hmac_verified, None);
-        assert_eq!(ok.per_file[1].path, path);
-        assert_eq!(ok.per_file[1].entries_verified, 1);
-        assert_eq!(ok.per_file[1].hmac_verified, None);
     }
 
     /// With rotated siblings present, an absent active file and NO live
     /// writer (sidecar lock unheld) is a genuine integrity gap: the
     /// rotation-window tolerance gives up on its first probe and `verify_log`
     /// reports `RotationGap`. The elapsed ceiling is a hang guard only, far
-    /// above the retry budget — immediacy is the probe's documented contract,
+    /// above the retry budget; immediacy is the probe's documented contract,
     /// not something a wall-clock assertion can pin without flaking.
     #[test]
     fn verify_missing_active_no_writer_reports_rotation_gap() {
@@ -4790,9 +4233,8 @@ mod tests {
     ///
     /// The file is restored from inside the retry loop, on the verifying
     /// thread, via the test-only retry observer (restore at attempt index 1,
-    /// exit on attempt index 2's absence check). This makes the recovery
-    /// deterministic and immune to scheduling load rather than racing an
-    /// external restorer thread against the wall clock.
+    /// exit on attempt index 2's absence check), making restoration
+    /// deterministic.
     #[test]
     fn verify_active_transient_absence_while_writer_alive_recovers() {
         let dir = TempDir::new().unwrap();
@@ -4855,7 +4297,7 @@ mod tests {
     }
 
     /// A lock-held active-file absence that never reappears exhausts the retry
-    /// bound and is then reported as a `RotationGap` — `verify_log` never turns
+    /// bound and is then reported as a `RotationGap`: `verify_log` never turns
     /// a genuine gap into success. The observer never restores the file, so it
     /// fires on every iteration; the recorded sequence pins that the loop
     /// probes exactly the full bound (indices 0..ROTATION_WINDOW_RETRY_ATTEMPTS)
@@ -4893,7 +4335,7 @@ mod tests {
             .unwrap();
 
         // Active file absent, rotated sibling present, writer (and its sidecar
-        // lock) still alive — the loop retries the full bound before giving up.
+        // lock) still alive: the loop retries the full bound before giving up.
         fs::remove_file(&path).unwrap();
 
         let observed_attempts = Rc::new(RefCell::new(Vec::<u32>::new()));
@@ -4967,22 +4409,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
         // Find the rotated file and replace it with a fresh chain
-        // (started from ZERO_BLOCK_HASH — simulates substitution).
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
+        // (started from ZERO_BLOCK_HASH to simulate substitution).
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(
             !rotated_files.is_empty(),
             "must have at least one rotated file"
@@ -5018,26 +4449,72 @@ mod tests {
         );
     }
 
+    /// Appends `entry` to `file`, chained from `previous`, and returns its hash.
+    fn append_chained(file: &Path, mut entry: AuditEntry, previous: &str) -> String {
+        entry.previous_entry_hash = previous.to_owned();
+        let mut content = fs::read_to_string(file).unwrap();
+        content.push_str(&serde_json::to_string(&entry).unwrap());
+        content.push('\n');
+        fs::write(file, content).unwrap();
+        compute_entry_hash(&entry.canonical_json_body().unwrap(), previous).unwrap()
+    }
+
+    /// The active file chains from the archive's extra entry, so every link
+    /// holds and only the place of the handoff can refuse. A second handoff
+    /// after the first is the archive's last entry, and the log verifies and
+    /// opens.
+    #[test]
+    fn an_archive_ends_on_its_last_handoff() {
+        for second_handoff in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            write_rotated_log(&path, 2, 0, false);
+            let archive =
+                crate::audit_log::test_helpers::rotated_archives_newest_first(&path).remove(0);
+            let content = fs::read_to_string(&archive).unwrap();
+            let handoff: AuditEntry =
+                serde_json::from_str(content.lines().last().unwrap()).unwrap();
+            let handoff_hash = compute_entry_hash(
+                &handoff.canonical_json_body().unwrap(),
+                &handoff.previous_entry_hash,
+            )
+            .unwrap();
+            let extra = if second_handoff {
+                AuditEntry::new_rotation_handoff(basename_lossy_path(&archive), "second", false)
+            } else {
+                tool_entry()
+            };
+            let extra_hash = append_chained(&archive, extra, &handoff_hash);
+            append_chained(&path, tool_entry(), &extra_hash);
+
+            let verified = verify_log(&path, None);
+            if second_handoff {
+                assert_eq!(verified.unwrap().files_walked, 2);
+                AuditWriter::open(path, None).unwrap();
+                continue;
+            }
+            let err = verified.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    VerifyError::RotationGap { file }
+                        if file.starts_with("line 4 of ")
+                            && file.contains("follows the rotation handoff")
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
     #[test]
     fn verify_dropped_handoff_entry_fails() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        write_rotated_log(&path, 2, 2, false);
 
         // Find the rotated file and remove its last entry (the handoff entry).
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
+        let rotated_files = crate::audit_log::test_helpers::rotated_archives_newest_first(&path);
         assert!(!rotated_files.is_empty());
 
         let rotated_path = &rotated_files[0];
@@ -5070,48 +4547,11 @@ mod tests {
             let mut writer =
                 AuditWriter::open_keyed_unanchored_for_test(path.clone(), Zeroizing::new(key))
                     .unwrap();
-            // Write a first entry — this creates the root_hmac sidecar.
-            let entry = new_tool_invocation(
-                "pre_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer.write_entry(entry).unwrap();
-            drop(writer);
-
-            // Pad the file via append (not overwrite) so the first entry is
-            // preserved.  The HMAC sidecar was signed for the first entry's
-            // canonical body; overwriting would corrupt the archive's HMAC.
-            {
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .unwrap();
-                let padding = vec![b'\n'; ROTATION_THRESHOLD_BYTES as usize];
-                f.write_all(&padding).unwrap();
-            }
-
-            let mut writer2 =
-                AuditWriter::open_keyed_unanchored_for_test(path.clone(), Zeroizing::new(key))
-                    .unwrap();
-            // Rotation happens here; a new active file + sidecar are created.
-            let entry2 = new_tool_invocation(
-                "post_rotation",
-                "stellar:testnet",
-                vec![],
-                None,
-                None,
-                PolicyDecision::Allow,
-                None,
-                uuid::Uuid::new_v4().to_string(),
-            );
-            writer2.write_entry(entry2).unwrap();
+            // Write a first entry: this creates the root_hmac sidecar.
+            writer.write_entry(tool_entry()).unwrap();
+            // Force rotation: a new active file and sidecar are created.
+            writer.force_rotate_for_test().unwrap();
+            writer.write_entry(tool_entry()).unwrap();
         }
 
         // Verify the full chain with the HMAC key.
@@ -5136,100 +4576,53 @@ mod tests {
     }
 
     #[test]
-    fn verify_handoff_next_file_name_mismatch_fails() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
+    fn verify_handoff_next_file_name_mismatch_sanitizes_invalid_name() {
+        let raw_suffix = "a".repeat(8 * 1024);
+        let oversized_name = format!("audit.jsonl.{raw_suffix}");
+        let esc_name = "audit.jsonl.\u{1b}[31mBAD\nnext";
+        let nul_name = "audit.jsonl.\u{0}injected";
 
-        write_with_forced_rotation(dir.path(), "audit.jsonl", 2);
+        let cases: &[(&str, &str, Option<String>, &[&str])] = &[
+            ("wrong_file_name", "wrong_file.jsonl", None, &[]),
+            (
+                "escape_and_newline",
+                esc_name,
+                Some("<invalid: ".to_owned()),
+                &["\u{1b}", "\n", "BAD", "next"],
+            ),
+            (
+                "null_byte",
+                nul_name,
+                Some(format!("<invalid: {} bytes>", nul_name.len())),
+                &["\u{0}", "injected"],
+            ),
+            (
+                "oversized",
+                &oversized_name,
+                Some(format!("<invalid: {} bytes>", oversized_name.len())),
+                &[raw_suffix.as_str()],
+            ),
+        ];
 
-        // Find the rotated file and corrupt the handoff's next_file_name.
-        let stem = "audit.jsonl";
-        let rotated_files: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| is_rotated_sibling(stem, name))
-                    .unwrap_or(false)
-            })
-            .collect();
-        assert!(!rotated_files.is_empty());
-
-        let rotated_path = &rotated_files[0];
-        let contents = fs::read_to_string(rotated_path).unwrap();
-        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert!(!lines.is_empty());
-
-        // Find the handoff line and corrupt its next_file_name.
-        let mut new_lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-        for line in new_lines.iter_mut() {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line)
-                && v["kind"].as_str() == Some("audit_rotation_handoff")
-            {
-                v["next_file_name"] = serde_json::Value::String("wrong_file.jsonl".to_owned());
-                *line = serde_json::to_string(&v).unwrap();
-                break;
+        for (case, name, expected_summary, forbidden) in cases {
+            let rendered = rotation_gap_for_corrupt_handoff_name(name);
+            assert!(
+                rendered.contains("audit.rotation_gap"),
+                "{case}: expected rotation gap error, got {rendered:?}"
+            );
+            if let Some(summary) = expected_summary {
+                assert!(
+                    rendered.contains(summary.as_str()),
+                    "{case}: invalid handoff name must be summarized: {rendered:?}"
+                );
+            }
+            for needle in *forbidden {
+                assert!(
+                    !rendered.contains(needle),
+                    "{case}: attacker-controlled bytes must not be rendered: {rendered:?}"
+                );
             }
         }
-        fs::write(rotated_path, new_lines.join("\n") + "\n").unwrap();
-
-        let result = verify_log(&path, None);
-        assert!(
-            result.is_err(),
-            "expected error on handoff next_file_name mismatch, got Ok"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_invalid_name() {
-        let malicious_name = "audit.jsonl.\u{1b}[31mBAD\nnext";
-        let rendered = rotation_gap_for_corrupt_handoff_name(malicious_name);
-
-        assert!(
-            rendered.contains("<invalid: "),
-            "invalid handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains('\u{1b}') && !rendered.contains('\n'),
-            "terminal-control characters must not be rendered: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains("BAD") && !rendered.contains("next"),
-            "attacker-controlled filename bytes must not be rendered: {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_null_byte_name() {
-        let malicious_name = "audit.jsonl.\u{0}injected";
-        let rendered = rotation_gap_for_corrupt_handoff_name(malicious_name);
-
-        assert!(
-            rendered.contains(&format!("<invalid: {} bytes>", malicious_name.len())),
-            "invalid handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains('\u{0}') && !rendered.contains("injected"),
-            "null byte and attacker text must not be rendered: {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn verify_handoff_next_file_name_mismatch_sanitizes_oversized_name() {
-        let raw_suffix = "a".repeat(8 * 1024);
-        let malicious_name = format!("audit.jsonl.{raw_suffix}");
-        let rendered = rotation_gap_for_corrupt_handoff_name(&malicious_name);
-
-        assert!(
-            rendered.contains(&format!("<invalid: {} bytes>", malicious_name.len())),
-            "oversized handoff name must be summarized: {rendered:?}"
-        );
-        assert!(
-            !rendered.contains(&raw_suffix),
-            "oversized attacker-controlled bytes must not be rendered"
-        );
     }
 
     // ── verify_log_with_health tests ──────────────────────────────────────────
@@ -5251,7 +4644,7 @@ mod tests {
         // The verify_ok sub-field must agree with a plain verify_log call.
         assert_eq!(result.verify_ok.entries_verified, 3);
         assert_eq!(result.verify_ok.files_walked, 1);
-        // Health flag was never set — must report non-degraded.
+        // Health flag was never set, so it must report non-degraded.
         assert!(!result.audit_writer_degraded);
     }
 
@@ -5271,7 +4664,7 @@ mod tests {
             .expect("verify_log_with_health failed");
 
         assert_eq!(result.verify_ok.entries_verified, 1);
-        // Health flag was set before the call — must be visible in the result.
+        // Health flag was set before the call, so it must be visible in the result.
         assert!(result.audit_writer_degraded);
     }
 
@@ -5325,82 +4718,152 @@ mod tests {
 
     /// `parse_audit_timestamp_ms` rejects wrong lengths, misplaced separators,
     /// non-decimal digits, and out-of-range calendar or clock fields with the
-    /// expected diagnostic substrings.
+    /// expected exact diagnostics and error precedence.
     #[test]
     fn parse_timestamp_rejects_malformed_and_out_of_range_inputs() {
-        const CASES: &[(&str, &str, Option<&str>)] = &[
+        const CASES: &[(&str, &str, &str)] = &[
             (
                 "wrong_length",
                 "2026-05-06T12:00:00.00Z",
-                Some("YYYY-MM-DDTHH"),
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
             ),
             (
                 "wrong_separator_positions",
                 "2026-05-06 12:00:00.000Z",
-                None,
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
             ),
             (
                 "year_1969",
                 "1969-01-01T00:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
+            ),
+            (
+                "year_2100",
+                "2100-01-01T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "feb_29_year_2100",
+                "2100-02-29T00:00:00.000Z",
+                "timestamp component out of supported range",
             ),
             (
                 "month_zero",
                 "2026-00-01T00:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
             ),
-            ("month_13", "2026-13-01T00:00:00.000Z", None),
+            (
+                "month_13",
+                "2026-13-01T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
             (
                 "day_zero",
                 "2026-01-00T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "day_beyond_month_max",
                 "2026-04-31T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "feb_29_non_leap_year",
                 "2026-02-29T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "hour_24",
                 "2026-05-06T24:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
             ),
-            ("minute_60", "2026-05-06T00:60:00.000Z", None),
-            ("second_60", "2026-05-06T00:00:60.000Z", None),
             (
-                "non_decimal_digits",
+                "minute_60",
+                "2026-05-06T00:60:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "second_60",
+                "2026-05-06T00:00:60.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "non_decimal_year",
                 "202X-05-06T00:00:00.000Z",
-                Some("non-decimal"),
+                "timestamp year contains non-decimal digits",
+            ),
+            (
+                "non_decimal_month",
+                "2026-0X-06T00:00:00.000Z",
+                "timestamp month contains non-decimal digits",
+            ),
+            (
+                "non_decimal_day",
+                "2026-05-0XT00:00:00.000Z",
+                "timestamp day contains non-decimal digits",
+            ),
+            (
+                "non_decimal_hour",
+                "2026-05-06T0X:00:00.000Z",
+                "timestamp hour contains non-decimal digits",
+            ),
+            (
+                "non_decimal_minute",
+                "2026-05-06T00:0X:00.000Z",
+                "timestamp minute contains non-decimal digits",
+            ),
+            (
+                "non_decimal_second",
+                "2026-05-06T00:00:0X.000Z",
+                "timestamp second contains non-decimal digits",
+            ),
+            (
+                "non_decimal_millisecond",
+                "2026-05-06T00:00:00.00XZ",
+                "timestamp millisecond contains non-decimal digits",
+            ),
+            (
+                "precedence_shape_before_fields",
+                "202X-13-99 99:99:99.XXXZ",
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
+            ),
+            (
+                "precedence_year_before_month_non_decimal",
+                "202X-0X-06T00:00:00.000Z",
+                "timestamp year contains non-decimal digits",
+            ),
+            (
+                "precedence_non_decimal_before_component_range",
+                "1969-13-32T24:60:0X.000Z",
+                "timestamp second contains non-decimal digits",
+            ),
+            (
+                "precedence_component_range_before_day_range",
+                "2026-13-00T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "precedence_component_range_before_millisecond_non_decimal",
+                "2026-13-01T00:00:00.00XZ",
+                "timestamp component out of supported range",
+            ),
+            (
+                "precedence_day_range_before_millisecond_non_decimal",
+                "2026-02-29T00:00:00.00XZ",
+                "timestamp day out of range for month",
             ),
         ];
 
-        for &(case, input, expected_substring) in CASES {
+        for &(case, input, expected) in CASES {
             let err_msg = format!("case {case}: expected error for {input:?}");
             let err = parse_audit_timestamp_ms(input).expect_err(&err_msg);
-            if let Some(needle) = expected_substring {
-                assert!(
-                    err.contains(needle),
-                    "case {case}: expected error containing {needle:?}, got {err:?}"
-                );
-            }
+            assert_eq!(err, expected, "case {case}: input {input:?}");
         }
     }
 
     #[test]
-    fn parse_timestamp_rejects_year_2100() {
-        // Year 2100 is beyond the supported ceiling.
-        let err = parse_audit_timestamp_ms("2100-01-01T00:00:00.000Z");
-        assert!(err.is_err(), "expected error for year 2100");
-    }
-
-    #[test]
     fn parse_timestamp_accepts_feb_29_in_leap_year() {
-        // 2024 is divisible by 4 but not 100 → leap year.
+        // 2024 is divisible by 4 but not 100 -> leap year.
         let result = parse_audit_timestamp_ms("2024-02-29T00:00:00.000Z");
         assert!(
             result.is_ok(),
@@ -5409,31 +4872,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_timestamp_rejects_feb_29_in_century_non_leap() {
-        // 2100 is divisible by 100 but not 400 → not a leap year, but also
-        // year > 2099 is rejected first (out of range). Use 1900 instead —
-        // but 1900 < 1970, also out of range. 2100 > 2099, out of range too.
-        // The only accessible century-non-leap year inside [1970,2099] would
-        // require century 1900 or 2100 which are both out of range for the
-        // parser. This test documents the constraint: the parser's [1970,2099]
-        // range excludes all century-non-leap years, so no additional test case
-        // is possible for this specific path.  Coverage of `is_leap_year_u32`
-        // for year % 400 is provided by the 2000 test below.
-        // The 2100 case is captured by the rejects_year_2100 test above.
-        let result = parse_audit_timestamp_ms("2100-02-29T00:00:00.000Z");
-        assert!(result.is_err(), "2100 must be rejected (out of range year)");
-    }
-
-    #[test]
     fn parse_timestamp_accepts_feb_29_in_year_2000() {
-        // 2000 is divisible by 400 → leap year.
+        // 2000 is divisible by 400 -> leap year.
         let result = parse_audit_timestamp_ms("2000-02-29T00:00:00.000Z");
         assert!(result.is_ok(), "Feb 29 2000 must be accepted: {result:?}");
     }
 
     #[test]
     fn parse_timestamp_epoch_is_zero_ms() {
-        // 1970-01-01T00:00:00.000Z is Unix epoch — must produce exactly 0.
+        // 1970-01-01T00:00:00.000Z is Unix epoch; it must produce exactly 0.
         let ms = parse_audit_timestamp_ms("1970-01-01T00:00:00.000Z").unwrap();
         assert_eq!(ms, 0, "Unix epoch must map to 0 ms");
     }
@@ -5518,61 +4965,76 @@ mod tests {
     #[test]
     fn days_in_month_31_day_months() {
         for m in [1u32, 3, 5, 7, 8, 10, 12] {
-            assert_eq!(days_in_month(2026, m), 31, "month {m} should have 31 days");
+            let last_valid = format!("2026-{m:02}-31T00:00:00Z");
+            let first_invalid = format!("2026-{m:02}-32T00:00:00Z");
+            assert!(
+                parse_rfc3339_utc_seconds(&last_valid).is_ok(),
+                "month {m} should accept day 31"
+            );
+            assert_eq!(
+                parse_rfc3339_utc_seconds(&first_invalid).unwrap_err(),
+                "timestamp day out of range for month",
+                "month {m} should reject day 32"
+            );
         }
     }
 
     #[test]
     fn days_in_month_30_day_months() {
         for m in [4u32, 6, 9, 11] {
-            assert_eq!(days_in_month(2026, m), 30, "month {m} should have 30 days");
+            let last_valid = format!("2026-{m:02}-30T00:00:00Z");
+            let first_invalid = format!("2026-{m:02}-31T00:00:00Z");
+            assert!(
+                parse_rfc3339_utc_seconds(&last_valid).is_ok(),
+                "month {m} should accept day 30"
+            );
+            assert_eq!(
+                parse_rfc3339_utc_seconds(&first_invalid).unwrap_err(),
+                "timestamp day out of range for month",
+                "month {m} should reject day 31"
+            );
         }
     }
 
     #[test]
     fn days_in_month_february_non_leap() {
         // 2026 is not a leap year.
-        assert_eq!(days_in_month(2026, 2), 28);
+        assert!(parse_rfc3339_utc_seconds("2026-02-28T00:00:00Z").is_ok());
+        assert_eq!(
+            parse_rfc3339_utc_seconds("2026-02-29T00:00:00Z").unwrap_err(),
+            "timestamp day out of range for month"
+        );
     }
 
     #[test]
     fn days_in_month_february_leap() {
         // 2024 is divisible by 4 and not 100 → leap.
-        assert_eq!(days_in_month(2024, 2), 29);
+        assert!(parse_rfc3339_utc_seconds("2024-02-29T00:00:00Z").is_ok());
+        assert_eq!(
+            parse_rfc3339_utc_seconds("2024-02-30T00:00:00Z").unwrap_err(),
+            "timestamp day out of range for month"
+        );
     }
 
-    #[test]
-    fn days_in_month_invalid_month_returns_zero() {
-        // The wildcard arm returns 0 for invalid month values.
-        assert_eq!(days_in_month(2026, 0), 0);
-        assert_eq!(days_in_month(2026, 13), 0);
-    }
-
-    // ── is_leap_year_u32 coverage ─────────────────────────────────────────────
+    // ── is_leap_year coverage ─────────────────────────────────────────────────
 
     #[test]
     fn is_leap_year_divisible_by_4_not_100() {
-        assert!(is_leap_year_u32(2024));
-        assert!(is_leap_year_u32(1984));
+        assert!(crate::timefmt::is_leap_year(2024));
+        assert!(crate::timefmt::is_leap_year(1984));
     }
 
     #[test]
     fn is_leap_year_divisible_by_400() {
         // 2000 is divisible by 400 → leap year.
-        assert!(is_leap_year_u32(2000));
-        assert!(is_leap_year_u32(1600));
-    }
-
-    #[test]
-    fn is_not_leap_year_divisible_by_100_not_400() {
-        // 1900 is divisible by 100 but not 400 → not leap.
-        assert!(!is_leap_year_u32(1900));
+        assert!(crate::timefmt::is_leap_year(2000));
+        assert!(crate::timefmt::is_leap_year(1600));
     }
 
     #[test]
     fn is_not_leap_year_odd_year() {
-        assert!(!is_leap_year_u32(2025));
-        assert!(!is_leap_year_u32(2027));
+        assert!(!crate::timefmt::is_leap_year(2025));
+        assert!(!crate::timefmt::is_leap_year(2027));
     }
 
     // ── PartialRotationState Display / Error ──────────────────────────────────
@@ -5650,7 +5112,7 @@ mod tests {
                 tmp_path: PathBuf::from("/tmp/audit.jsonl.tmp"),
                 size_bytes: 0,
             },
-            recovery_hint: "see runbook".to_owned(),
+            recovery_hint: "test hint".to_owned(),
         };
         assert_eq!(err.wire_code(), "audit.partial_rotation");
     }
@@ -5662,16 +5124,15 @@ mod tests {
                 sidecar_path: PathBuf::from("/tmp/audit.jsonl.root_hmac"),
                 expected_log_path: PathBuf::from("/tmp/audit.jsonl"),
             },
-            recovery_hint: "docs/maintainers/audit-log-recovery.md".to_owned(),
+            recovery_hint: "ask the owner of this test".to_owned(),
         };
-        let display = err.to_string();
-        assert!(
-            display.contains("audit.partial_rotation"),
-            "display must include wire code prefix: {display}"
-        );
-        assert!(
-            display.contains("docs/maintainers/audit-log-recovery.md"),
-            "display must include recovery hint: {display}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "audit.partial_rotation: orphan sidecar: audit.jsonl.root_hmac exists without \
+                 matching log file audit.jsonl; ask the owner of this test; see \
+                 {AUDIT_RECOVERY_GUIDE}"
+            )
         );
     }
 
@@ -5723,16 +5184,7 @@ mod tests {
         assert!(s.contains("mylog.jsonl"), "must contain filename: {s}");
     }
 
-    #[test]
-    fn verify_error_non_regular_file_log_path_states_the_rule() {
-        assert_eq!(
-            VerifyError::NonRegularFileLogPath.to_string(),
-            "audit.non_regular_file_log_path: log_path must name a regular audit log file; \
-             choose a regular file and retry audit verify."
-        );
-    }
-
-    // ── basename_lossy non-UTF-8 path ─────────────────────────────────────────
+    // ── basename_lossy_path non-UTF-8 path ────────────────────────────────────
 
     #[cfg(unix)]
     #[test]
@@ -5743,7 +5195,7 @@ mod tests {
         // A path whose filename component is not valid UTF-8.
         let bad = OsString::from_vec(vec![0xFF, 0xFE]);
         let path = PathBuf::from(bad);
-        let result = basename_lossy(&path);
+        let result = basename_lossy_path(&path);
         assert_eq!(
             result, "<non-utf8>",
             "non-UTF-8 basename must return sentinel"
@@ -5783,40 +5235,53 @@ mod tests {
 
     #[test]
     fn verify_log_does_not_warn_at_exactly_threshold() {
-        // Drift of exactly BACKWARD_TS_WARN_THRESHOLD_MS (60_000 ms) must NOT
-        // emit a warning — the condition is `drift_ms > THRESHOLD`.
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        // t1 = 00:01:00.000, t2 = 00:00:00.000 → drift = 60_000 ms exactly.
-        write_entries_with_timestamps(
-            &path,
-            &["2026-05-06T00:01:00.000Z", "2026-05-06T00:00:00.000Z"],
-        );
+        // Drift at or below BACKWARD_TS_WARN_THRESHOLD_MS (60_000 ms) must NOT
+        // emit a warning: the condition is `drift_ms > THRESHOLD`.
+        assert_eq!(BACKWARD_TS_WARN_THRESHOLD_MS, 60_000);
+        for (case, timestamps) in [
+            (
+                "30s_jitter",
+                &[
+                    "2026-05-06T00:00:00.000Z",
+                    "2026-05-06T00:00:10.000Z",
+                    "2026-05-05T23:59:40.000Z",
+                ][..],
+            ),
+            (
+                "60s_exact_threshold",
+                &["2026-05-06T00:01:00.000Z", "2026-05-06T00:00:00.000Z"][..],
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("test.jsonl");
+            write_entries_with_timestamps(&path, timestamps);
 
-        let ok = verify_log(&path, None).unwrap();
-        assert!(
-            ok.warnings.is_empty(),
-            "drift at exactly BACKWARD_TS_WARN_THRESHOLD_MS must not warn: {:?}",
-            ok.warnings
-        );
+            let ok = verify_log(&path, None).unwrap();
+            assert!(
+                ok.warnings.is_empty(),
+                "{case}: drift at or below BACKWARD_TS_WARN_THRESHOLD_MS must not warn: {:?}",
+                ok.warnings
+            );
+        }
     }
 
     #[test]
     fn verify_log_warns_at_one_ms_above_threshold() {
-        // Drift of BACKWARD_TS_WARN_THRESHOLD_MS + 1 (60_001 ms) MUST emit a warning.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
-        // t1 = 00:01:00.001, t2 = 00:00:00.000 → drift = 60_001 ms.
-        write_entries_with_timestamps(
-            &path,
-            &["2026-05-06T00:01:00.001Z", "2026-05-06T00:00:00.000Z"],
-        );
+        let expected_drift_ms = BACKWARD_TS_WARN_THRESHOLD_MS + 1;
+        let base_secs = parse_rfc3339_utc_seconds("2026-05-06T00:00:00Z").unwrap();
+        let (y, mo, d, h, mi, s) =
+            crate::timefmt::epoch_to_datetime(base_secs + expected_drift_ms / 1_000);
+        let ms = expected_drift_ms % 1_000;
+        let t1 = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z");
+        write_entries_with_timestamps(&path, &[&t1, "2026-05-06T00:00:00.000Z"]);
 
         let ok = verify_log(&path, None).unwrap();
         assert_eq!(
             ok.warnings.len(),
             1,
-            "drift of 60_001 ms must produce exactly one warning"
+            "drift of {expected_drift_ms} ms must produce exactly one warning"
         );
         let VerifyWarning::BackwardTimestampJump { drift_ms, .. } = &ok.warnings[0] else {
             panic!(
@@ -5824,7 +5289,7 @@ mod tests {
                 ok.warnings[0]
             );
         };
-        assert_eq!(*drift_ms, 60_001);
+        assert_eq!(*drift_ms, expected_drift_ms);
     }
 
     // ── verify_log: missing primary log file returns LogNotFound ──────────────
@@ -5833,7 +5298,7 @@ mod tests {
     fn verify_log_missing_primary_file_returns_log_not_found() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("nonexistent.jsonl");
-        // No file created — the primary (only) log is absent.
+        // No file created: the primary (only) log is absent.
 
         let result = verify_log(&path, None);
         assert!(
@@ -6052,7 +5517,7 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        // Verify with key B — must fail with HmacMismatch.
+        // Verify with key B: must fail with HmacMismatch.
         let result = verify_log(&path, Some(&key_b));
         assert!(
             matches!(result, Err(VerifyError::HmacMismatch { .. })),
@@ -6079,26 +5544,16 @@ mod tests {
 
     #[test]
     fn file_verify_result_serde_round_trip() {
-        let original = FileVerifyResult {
-            path: PathBuf::from("/tmp/audit.jsonl"),
-            entries_verified: 42,
-            hmac_verified: Some(true),
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, decoded);
-    }
-
-    #[test]
-    fn file_verify_result_serde_round_trip_no_hmac() {
-        let original = FileVerifyResult {
-            path: PathBuf::from("/tmp/audit.jsonl"),
-            entries_verified: 0,
-            hmac_verified: None,
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, decoded);
+        for (entries_verified, hmac_verified) in [(42, Some(true)), (0, None)] {
+            let original = FileVerifyResult {
+                path: PathBuf::from("/tmp/audit.jsonl"),
+                entries_verified,
+                hmac_verified,
+            };
+            let json = serde_json::to_string(&original).unwrap();
+            let decoded: FileVerifyResult = serde_json::from_str(&json).unwrap();
+            assert_eq!(original, decoded);
+        }
     }
 
     // ── VerifyWarning serialisation round-trip ────────────────────────────────
@@ -6137,7 +5592,7 @@ mod tests {
         let path = dir.path().join("regular");
         fs::write(&path, b"bytes").unwrap();
         let mut contents = String::new();
-        open_regular_file(&path)
+        open_regular_file(&path, FileAccess::Read)
             .unwrap()
             .read_to_string(&mut contents)
             .unwrap();
@@ -6149,7 +5604,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("directory");
         fs::create_dir(&path).unwrap();
-        assert_refused_as_non_regular(&open_regular_file(&path));
+        assert_refused_as_non_regular(&open_regular_file(&path, FileAccess::Read));
     }
 
     #[cfg(unix)]
@@ -6160,38 +5615,20 @@ mod tests {
         fs::write(&target, b"bytes").unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_refused_as_non_regular(&open_regular_file(&link));
+        assert_refused_as_non_regular(&open_regular_file(&link, FileAccess::Read));
     }
 
-    /// The refusal comes from the open, which never waits for a writer; a
-    /// blocking open would hang until the timeout releases it.
+    /// The refusal comes from the open, which never waits for a writer.
     #[cfg(unix)]
     #[test]
     fn open_regular_file_refuses_a_fifo_without_waiting() {
-        use crate::audit_log::test_fifo::{make_fifo, release_fifo};
-        use std::sync::mpsc::{RecvTimeoutError, channel};
         let dir = TempDir::new().unwrap();
         let fifo = dir.path().join("fifo");
-        make_fifo(&fifo);
-        let (done, opened) = channel();
-        let opener = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                let _ = done.send(open_regular_file(&fifo));
-            })
-        };
-        match opened.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(result) => assert_refused_as_non_regular(&result),
-            Err(RecvTimeoutError::Disconnected) => match opener.join() {
-                Err(panic) => std::panic::resume_unwind(panic),
-                Ok(()) => panic!("the open thread ended without reporting"),
-            },
-            Err(RecvTimeoutError::Timeout) => {
-                release_fifo(&fifo);
-                panic!("opening a FIFO waited for a writer");
-            }
-        }
-        opener.join().unwrap();
+        let opened = fifo.clone();
+        let result = stellar_agent_test_support::fifo::read_planted_fifo(&fifo, move || {
+            open_regular_file(&opened, FileAccess::Read)
+        });
+        assert_refused_as_non_regular(&result);
     }
 
     #[cfg(windows)]
@@ -6202,7 +5639,7 @@ mod tests {
         fs::write(&target, b"bytes").unwrap();
         let link = dir.path().join("link");
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
-        assert_refused_as_non_regular(&open_regular_file(&link));
+        assert_refused_as_non_regular(&open_regular_file(&link, FileAccess::Read));
     }
 
     /// Serves `len` bytes and counts how many a reader asked for.

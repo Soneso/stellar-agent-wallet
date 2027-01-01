@@ -1,111 +1,53 @@
-//! `stellar-agent audit reanchor --profile <name>` with
-//! `--acknowledge-rollback`, `--acknowledge-binding-change`, or both: move the
-//! audit log's keyring-held tip anchor to the log's current tip.
+//! `audit reanchor`: accepts the audit log as it is now, after the operator acknowledged why.
 //!
-//! # When this is needed
+//! The tip anchor keeps the entry count, the tip hash and the end offset of the log in the keyring,
+//! outside the file. The audit binding keeps a digest of the log path and the keyring place of the
+//! audit key.
+//! When the log or the profile no longer matches them, keyed writers refuse with
+//! `audit.tip_anchor_mismatch`, `audit.tip_anchor_missing` or `audit.log_binding_changed`.
 //!
-//! The tip anchor keeps the active log file's entry count, tip hash, and byte
-//! offset in the keyring, outside the log file. A log that no longer contains
-//! the anchored tip (restored from an older copy, truncated, or replaced) makes
-//! every value-moving verb refuse with `audit.tip_anchor_mismatch`, and makes
-//! `audit verify --profile` refuse the same way.
+//! A restored backup and an attack look the same here, so the command cannot decide. It refuses
+//! until the operator names each condition. It also cannot detect a keyring that was restored
+//! together with the log.
 //!
-//! The audit binding records the log path digest and audit-key coordinate a
-//! persisted profile writes under. A profile edited to name another log or key
-//! makes every keyed audit writer refuse with `audit.log_binding_changed`. This
-//! verb is the only way out of either state.
+//! # Required flags
 //!
-//! The anchor, the re-anchor counter, and the audit binding live in the
-//! keyring, outside the log file. Anyone who can restore the keyring's own
-//! storage together with the log can restore an older state. With a headless
-//! keyring backend these entries are kept in a file on the same host. Anyone
-//! who can write that file can restore older entries or delete one, which
-//! needs no key material.
+//! - Binding equal or absent: `--acknowledge-rollback`.
+//! - Binding changed or unreadable: `--acknowledge-binding-change`. If the anchor also disagrees
+//!   with the log, `--acknowledge-rollback` too.
+//! - Last entries without a valid tag in a log whose tags are in force:
+//!   `--acknowledge-unauthenticated-tail` in addition.
 //!
-//! # Why the acknowledgement is required
+//! Flags that are not needed are ignored. A log that only grew past its anchor agrees. An absent
+//! anchor disagrees when [`PriorAnchoring::find`] shows that the log was anchored before.
 //!
-//! Moving the anchor forgives whatever caused the disagreement, and accepting a
-//! binding change forgives whatever changed the profile. Either may have been
-//! the operator or tampering. The verb cannot tell them apart, so it refuses
-//! until the operator acknowledges each condition. A refusal writes nothing and
-//! exits 1.
+//! A missing flag changes no entry, anchor, binding or queued row. At preflight, a missing
+//! `--acknowledge-rollback` or `--acknowledge-binding-change` refuses before the writer opens. That
+//! refusal needs no audit key, creates no file, and also works beside a running server.
 //!
-//! # The acknowledgement matrix
+//! Entries without a valid tag are found only through the writer. Its open creates missing lock
+//! files before that refusal. The same holds when the log changes between the first check of the
+//! flags and the check under the lock.
 //!
-//! - Binding equal or absent: `--acknowledge-rollback` is required and
-//!   `--acknowledge-binding-change` is ignored. The verb re-anchors, bumps the
-//!   counter, appends `rollback_acknowledged`, and records an absent binding.
-//!   This row covers a disagreeing anchor (`audit.tip_anchor_mismatch`) and a
-//!   missing one (`audit.tip_anchor_missing`): an absent anchor on a log that
-//!   shows it was anchored before, through a recorded binding, a chain-root
-//!   sidecar, or an `audit_tip_anchored` row.
-//! - Binding changed or unreadable, anchor agreeing or absent without evidence:
-//!   `--acknowledge-binding-change` is required and `--acknowledge-rollback` is
-//!   ignored. The verb appends one `binding_changed` row.
-//! - Binding changed or unreadable, anchor disagreeing, which includes an
-//!   absent anchor whose log shows prior anchoring: both flags are required.
-//!   The verb appends `rollback_acknowledged`, then `binding_changed`.
-//! - In every row of this matrix, an active file that ends in entries without
-//!   a valid entry tag, on a log whose entry tags are in force, also requires
-//!   `--acknowledge-unauthenticated-tail`. The verb keeps those entries and
-//!   appends an `audit_entries_quarantined` row naming their count directly
-//!   after them, before its `audit_tip_anchored` rows. Without such entries
-//!   the flag is ignored. The count is decided under the writer's lock.
+//! # Order of the repair
 //!
-//! An anchor disagrees when the anchor-against-walk rule of `audit verify`
-//! refuses it, or when it cannot be parsed. A log that moved forward past its
-//! anchor agrees. The binding is checked before the repair writer opens,
-//! because opening creates the directory, the lock sidecar, and the log file.
-//! Disagreement is decided again under the writer's lock, and that decision is
-//! the one acted on.
+//! The whole active file is replayed first, so a log with a broken chain is refused. The entries
+//! without a valid tag stay and get an `audit_entries_quarantined` row directly after them. If the
+//! last of them hands over to the next file, no row can follow it and the repair refuses. Then
+//! the anchor moves, the counter goes up by one, and each other acknowledged condition gets one
+//! `audit_tip_anchored` row. Queued operator rows follow. The new binding is stored last, so a run
+//! that stops earlier leaves the refusal in place and can be repeated.
 //!
-//! An absent anchor disagrees when a chain-root sidecar or an
-//! `audit_tip_anchored` row shows prior anchoring, and agrees otherwise. Both
-//! decisions apply this rule. The decision under the lock reads the rows from
-//! the writer's replay of the active file, the same facts the writer's own
-//! `audit.tip_anchor_missing` refusal reads.
-//!
-//! # What it does
-//!
-//! Replays the whole active file first, so a log whose own hash chain is broken
-//! is refused rather than blessed. Then it writes the current tip as the anchor,
-//! increments the current path's monotonic re-anchor counter once, and appends
-//! one `audit_tip_anchored` row per acknowledged condition, each carrying the
-//! one bumped count. A `rollback_acknowledged` row names this path's superseded
-//! anchor. A `binding_changed` row names the anchor of the log path the
-//! previous binding named, or none when that binding was unreadable. The new
-//! binding is stored last, so a run that stops earlier leaves the refusal in
-//! place and a rerun appends its rows again.
-//!
-//! After the last repair row, and before the new binding is stored, it drains
-//! the audit outbox. Operator rows queued while the log was refused follow the
-//! repair rows. A drain refusal does not undo the repair: the verb succeeds
-//! and lists the refusal under `warnings`, led by its `audit.*` sub-code, and
-//! the rows stay queued. Without a required acknowledgement the log, the
-//! anchors, the binding, and the outbox are left unchanged.
-//!
-//! # Concurrency
-//!
-//! Repair takes the audit writer's exclusive sidecar lock. While an MCP server
-//! holds any audit carrier, this verb refuses with `audit.carriers_busy`.
-//! Stop that server, repair, and start it again. The server acquires its writer
-//! when needed, including for V1 reservation reconciliation during simulation.
-//! The registry normally retains it until exit. A replaced-file refusal during acquisition marks
-//! it for eviction; a later acquisition drops it once callers release it.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 without a required acknowledgement, and on any failure.
+//! The command needs every audit lock and refuses with `audit.carriers_busy` while an MCP server
+//! holds one. Stop that server first.
 
 use clap::Args;
 use serde::Serialize;
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     audit_log::{
         AuditBinding, AuditWriter, BindingHistory, PriorAnchoring, ReanchorAcknowledgement,
-        ReanchorReport, RecordedBinding, StoredTipAnchor, TipAnchor, WriterError,
-        stored_anchor_disagrees_with_walk, verify_log,
+        ReanchorReport, RecordedBinding, StoredTipAnchor, TipAnchor, TipAnchorStore, WriterError,
+        current_tip, stored_anchor_disagrees_with_walk, verify_log,
     },
     envelope::Envelope,
     error::{ValidationError, WalletError},
@@ -115,115 +57,78 @@ use stellar_agent_network::keyring::{
     KeyringAuditBindingStore, KeyringTipAnchorStore, init_platform_keyring_store,
 };
 
-use crate::common::profile_access::load_profile_reconciled;
+use crate::common::help;
 use crate::common::render;
 
-use super::super::profile::audit_emit::load_audit_hmac_key;
+use super::super::profile::audit_emit::{absent_key_as_none, load_audit_hmac_key};
 
-/// Arguments for the `audit reanchor` subcommand.
 #[derive(Debug, Args)]
-#[non_exhaustive]
 pub struct ReanchorArgs {
-    /// Profile whose audit log should be re-anchored.
-    ///
-    /// The anchor is held per log PATH; this names the profile whose configured
-    /// `audit_log_path` and audit keyring coordinate identify it.
-    #[arg(long, value_name = "NAME", required = true)]
+    #[arg(long, value_name = "NAME", required = true, help = help::PROFILE_REQUIRED)]
     pub profile: String,
 
-    /// Accept the log's current tip as authoritative.
-    ///
-    /// Required when the stored anchor disagrees with the log, and whenever the
-    /// audit binding is equal or absent. Without it the verb reports the anchor
-    /// it would replace and the one it would write, changes nothing, and exits
-    /// 1.
+    /// Accept the last entry of the log as it is now. Needed unless only the path or the key
+    /// changed.
     #[arg(long)]
     pub acknowledge_rollback: bool,
 
-    /// Accept a profile whose audit log path or audit key differs from the
-    /// audit binding recorded in the keyring.
-    ///
-    /// Required when the binding changed or cannot be parsed, and ignored
-    /// otherwise. Without it the verb changes nothing and exits 1.
+    /// Accept that the profile names another log path or key than before.
     #[arg(long)]
     pub acknowledge_binding_change: bool,
 
-    /// Keep the entries past the last authenticated entry and quarantine them.
-    ///
-    /// Required when the log's entry tags are in force and its active file
-    /// ends in entries without a valid entry tag, and ignored otherwise.
-    /// Without it the verb changes nothing and exits 1.
+    /// Keep the last entries although the wallet did not sign them, and mark them as unverified.
     #[arg(long)]
     pub acknowledge_unauthenticated_tail: bool,
 }
 
-/// Success payload for the `audit reanchor` envelope.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) struct ReanchorData {
-    /// Profile whose audit log was re-anchored.
     profile: String,
-    /// Coordinates of the replaced anchor as `<entry count>:<end offset>`,
-    /// `None` when the log had never been anchored, or a structural description
-    /// when the stored value could not be parsed.
+    /// The replaced anchor as `<entry count>:<end offset>`. `None` when there was none, or a
+    /// description when the stored value could not be parsed.
     previous_anchor: Option<String>,
-    /// Coordinates of the anchor now in force, or `none` when the repaired log
-    /// has no entries to anchor.
+    /// The anchor stored after the repair and the drain, in the same form, or `none` when none is
+    /// stored.
     current_anchor: String,
-    /// The current path's re-anchor counter after this run. Each run bumps it
-    /// once, whether it acknowledged a rollback, a binding change, or both.
+    /// Goes up by one per run, however many conditions the run acknowledged.
     reanchor_count: u64,
-    /// The conditions this run acknowledged, in the order their rows were
-    /// appended: `unauthenticated_tail`, `rollback`, `binding_change`.
+    /// In the order of their rows: `unauthenticated_tail`, `rollback`, `binding_change`.
     acknowledged: Vec<&'static str>,
-    /// Number of entries the `audit_entries_quarantined` row of this run
-    /// covers; 0 when the run quarantined nothing.
+    /// The number of entries that this run marked as unverified.
     quarantined_rows: u64,
-    /// How the recorded audit binding compared with the profile before this
-    /// run: `absent`, `equal`, `changed`, or `unreadable`.
+    /// The binding before this run: `absent`, `equal`, `changed` or `unreadable`.
     recorded_binding: &'static str,
-    /// For a binding change, the anchor of the log path the previous binding
-    /// named, as `<entry count>:<end offset>`. `None` when nothing was
-    /// anchored there, when the recorded binding was unreadable, or when no
-    /// binding change was acknowledged.
+    /// After a binding change, the anchor of the log that the previous binding named. `None` when
+    /// that log had no anchor, the old binding was unreadable, or the binding did not change.
     previous_binding_anchor: Option<String>,
-    /// Number of queued audit-outbox rows appended after the repair rows.
-    /// Omitted when the drain refused: the rows appended before the refusal
-    /// stay queued and are appended again by the next drain.
+    /// Queued rows that followed the repair rows. Absent when the drain refused. All rows then stay
+    /// queued, and the next drain appends them again.
     #[serde(skip_serializing_if = "Option::is_none")]
     outbox_drained: Option<usize>,
-    /// Conditions the repair stood despite, each led by its `audit.*`
-    /// sub-code: `audit.outbox_unusable`, `audit.outbox_busy`,
-    /// `audit.outbox_rows_missing`, or the
-    /// condition an append of the drain refused on, such as
-    /// `audit.io_error`. Omitted when empty.
+    /// Refusals of the drain, which do not undo the repair. Each starts with its `audit.*` code.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
 
-/// Runs the `audit reanchor` subcommand.
-///
-/// Returns `0` on success, `1` on refusal or failure.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the envelope and exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &ReanchorArgs) -> i32 {
-    run_with_dependencies(args, load_profile, init_platform_keyring_store).await
+/// Runs `audit reanchor` and returns the exit code.
+pub(super) fn run(args: &ReanchorArgs) -> i32 {
+    run_with_dependencies(
+        args,
+        |name| {
+            super::load_profile!(
+                name,
+                "stellar_agent::commands::audit::reanchor",
+                "profile access refused for audit reanchor"
+            )
+        },
+        init_platform_keyring_store,
+    )
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
-///
-/// Production callers use [`run`]. Tests substitute an in-memory profile backed
-/// by a temp-dir audit log and a spy initialiser, so the acknowledgement gate and
-/// the repair itself can be driven against a mock keyring store without touching
-/// the OS keychain or a persisted profile file.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+/// [`run`] with the profile loader and the keyring start injected, so that a test needs neither a
+/// stored profile nor the platform keyring.
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &ReanchorArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -244,10 +149,8 @@ where
     }
 }
 
-/// Performs the repair and returns what the verb renders, or the refusal.
-///
-/// Crate-visible so the key rotation's tests drive the re-anchor that a
-/// lost-key recovery runs between its two rotation attempts.
+/// Repairs the anchor and returns the payload, or the refusal. The tests of the key rotation call
+/// it too.
 pub(crate) fn reanchor<LoadProfile, InitKeyring>(
     args: &ReanchorArgs,
     load_profile: LoadProfile,
@@ -260,9 +163,8 @@ where
     let profile = load_profile(&args.profile)?;
     init_keyring()?;
 
-    // The binding is read before the repair writer opens: opening creates the
-    // directory, the lock sidecar, and the log file at the path the profile
-    // names.
+    // Before the writer opens, because that open creates the directory, the lock files and the log
+    // at the path that the profile names. A changed path needs an acknowledgement first.
     let binding_store = KeyringAuditBindingStore::for_profile(&args.profile);
     let expected = AuditBinding::for_profile(&profile);
     let recorded = binding_store.classify(&expected)?;
@@ -270,27 +172,12 @@ where
         return reanchor_binding_change(args, &profile, &binding_store, &expected, &recorded);
     }
 
-    let mut writer = open_repair_writer(&profile, &args.profile)?;
-    let previous = writer
-        .stored_tip_anchor()
-        .map_err(|e| writer_error(&e, &args.profile))?;
-    let proposed = writer
-        .current_tip_anchor()
-        .map_err(|e| writer_error(&e, &args.profile))?;
-
-    let quarantine = unauthenticated_tail_acknowledged(args, &writer)?;
     if !args.acknowledge_rollback {
-        return Err(WalletError::Validation(
-            ValidationError::AuditReanchorNotAcknowledged {
-                profile: args.profile.clone(),
-                current: previous.coordinates().unwrap_or_else(|| "none".to_owned()),
-                proposed: proposed
-                    .as_ref()
-                    .map_or_else(|| "none".to_owned(), TipAnchor::coordinates),
-            },
-        ));
+        return Err(rollback_not_acknowledged(args, &profile)?);
     }
 
+    let mut writer = open_repair_writer(&profile, &args.profile)?;
+    let quarantine = unauthenticated_tail_acknowledged(args, &writer)?;
     let mut acknowledgements = Vec::with_capacity(2);
     let mut acknowledged = Vec::with_capacity(2);
     if quarantine {
@@ -302,7 +189,7 @@ where
     let report = writer
         .reanchor_acknowledging(&acknowledgements)
         .map_err(|e| writer_error(&e, &args.profile))?;
-    // An absent binding is recorded after a successful repair.
+    // Only after the repair succeeded.
     if recorded == RecordedBinding::Absent {
         binding_store.store(&expected)?;
     }
@@ -315,17 +202,41 @@ where
     ))
 }
 
-/// Whether the repair quarantines an unauthenticated tail, decided under the
-/// lock `writer` holds.
-///
-/// `false` when the active file ends in no entry without a valid entry tag,
-/// whatever the flag says.
+/// The refusal without `--acknowledge-rollback`. It names the stored anchor and the observed tip of
+/// the log, both from reads alone.
 ///
 /// # Errors
 ///
-/// [`ValidationError::AuditUnauthenticatedTailNotAcknowledged`] for such
-/// entries without `--acknowledge-unauthenticated-tail`, and the writer's
-/// failure to count them.
+/// When the stored anchor or the log cannot be read, or when the chain of the log is broken.
+fn rollback_not_acknowledged(
+    args: &ReanchorArgs,
+    profile: &Profile,
+) -> Result<WalletError, WalletError> {
+    let current = stored_anchor(&profile_anchor_store(profile))?.coordinates();
+    let tip = current_tip(&profile.audit_log_path).map_err(|e| writer_error(&e, &args.profile))?;
+    Ok(WalletError::Validation(
+        ValidationError::AuditReanchorNotAcknowledged {
+            profile: args.profile.clone(),
+            current: current.unwrap_or_else(|| NO_ANCHOR.to_owned()),
+            proposed: anchor_coordinates_or_none(tip.anchor.as_ref()),
+            unfinished_row: tip.unfinished_row,
+        },
+    ))
+}
+
+/// A word, so that nobody reads it as a position in the log.
+const NO_ANCHOR: &str = "none";
+
+fn anchor_coordinates_or_none(anchor: Option<&TipAnchor>) -> String {
+    anchor.map_or_else(|| NO_ANCHOR.to_owned(), TipAnchor::coordinates)
+}
+
+/// Whether the repair must quarantine last entries without a valid tag. Call it with the writer
+/// that performs the repair, because its lock keeps the count valid.
+///
+/// # Errors
+///
+/// Refuses when such entries exist and `--acknowledge-unauthenticated-tail` is missing.
 fn unauthenticated_tail_acknowledged(
     args: &ReanchorArgs,
     writer: &AuditWriter,
@@ -347,12 +258,9 @@ fn unauthenticated_tail_acknowledged(
     Ok(true)
 }
 
-/// The arm of [`reanchor`] for a binding that changed or does not parse.
-///
-/// `--acknowledge-binding-change` is required. `--acknowledge-rollback` is
-/// required too when the current path's anchor disagrees with its log, and is
-/// ignored otherwise. A missing flag refuses before the repair writer opens
-/// and writes nothing. The new binding is stored after every row is appended.
+/// [`reanchor`] for a binding that changed or cannot be read. At preflight, a missing
+/// `--acknowledge-binding-change` or `--acknowledge-rollback` refuses before the writer opens, so
+/// nothing is created at the path that the profile now names.
 fn reanchor_binding_change(
     args: &ReanchorArgs,
     profile: &Profile,
@@ -369,7 +277,7 @@ fn reanchor_binding_change(
     reanchor_binding_change_locked(args, binding_store, expected, recorded, &mut writer)
 }
 
-/// Rechecks the acknowledgements and performs the repair under the writer lock.
+/// Checks the flags again under the writer's lock and repairs the log.
 fn reanchor_binding_change_locked(
     args: &ReanchorArgs,
     binding_store: &KeyringAuditBindingStore,
@@ -377,8 +285,7 @@ fn reanchor_binding_change_locked(
     recorded: &RecordedBinding,
     writer: &mut AuditWriter,
 ) -> Result<ReanchorData, WalletError> {
-    // Decided again under the lock from the writer's replay of the active
-    // file; this decision is the one acted on.
+    // The log can change before the lock is held, so this decision counts, not the earlier one.
     let disagreeing = writer
         .stored_anchor_disagrees(recorded.history())
         .map_err(|e| writer_error(&e, &args.profile))?;
@@ -387,9 +294,10 @@ fn reanchor_binding_change_locked(
     }
     let quarantine = unauthenticated_tail_acknowledged(args, writer)?;
 
-    let previous_binding_anchor = match recorded {
-        RecordedBinding::Changed(old) => previous_binding_anchor(old)?,
-        RecordedBinding::Absent | RecordedBinding::Equal | RecordedBinding::Unparseable => None,
+    let previous_binding_anchor = if let RecordedBinding::Changed(old) = recorded {
+        previous_binding_anchor(old)?
+    } else {
+        None
     };
 
     let mut acknowledgements = Vec::with_capacity(3);
@@ -410,8 +318,8 @@ fn reanchor_binding_change_locked(
     let report = writer
         .reanchor_acknowledging(&acknowledgements)
         .map_err(|e| writer_error(&e, &args.profile))?;
-    // Stored last: a run that stops before this write leaves the refusal in
-    // place, and a rerun appends its rows again.
+    // Last, so that a run that stops earlier leaves the refusal in place. A repeated run appends
+    // its rows again.
     binding_store.store(expected)?;
     Ok(reanchor_data(
         &args.profile,
@@ -422,8 +330,6 @@ fn reanchor_binding_change_locked(
     ))
 }
 
-/// The refusal for a changed binding whose required flags are not all given;
-/// `missing` names the flags still needed.
 fn binding_change_not_acknowledged(args: &ReanchorArgs, missing: &'static str) -> WalletError {
     WalletError::Validation(ValidationError::AuditBindingChangeNotAcknowledged {
         profile: args.profile.clone(),
@@ -431,8 +337,7 @@ fn binding_change_not_acknowledged(args: &ReanchorArgs, missing: &'static str) -
     })
 }
 
-/// The acknowledgement flags a changed binding still needs, or `None` when
-/// every required flag is present.
+/// The flags that are still missing for a changed binding, or `None`.
 fn missing_acknowledgements(args: &ReanchorArgs, disagreeing: bool) -> Option<&'static str> {
     let rollback_missing = disagreeing && !args.acknowledge_rollback;
     match (args.acknowledge_binding_change, rollback_missing) {
@@ -443,24 +348,15 @@ fn missing_acknowledgements(args: &ReanchorArgs, disagreeing: bool) -> Option<&'
     }
 }
 
-/// Whether the current path's stored anchor disagrees with its log, decided
-/// without opening a writer.
+/// Whether the stored anchor disagrees with the log, decided without a writer.
 ///
-/// Reads the stored value and walks the log read-only. An absent anchor
-/// disagrees when evidence of prior anchoring survives. An unparseable anchor
-/// disagrees. A log that cannot be walked has no
-/// tip an anchor could agree with, so a present anchor disagrees with it.
+/// An anchor that cannot be parsed disagrees, and so does an anchor of a log that cannot be walked.
+/// An absent anchor disagrees when something shows that the log was anchored before.
 fn anchor_disagrees_with_log(
     profile: &Profile,
     binding: BindingHistory,
 ) -> Result<bool, WalletError> {
-    let store = KeyringTipAnchorStore::new(
-        &profile.audit_log_hash_chain_key_id,
-        &profile.audit_log_path,
-    );
-    let raw = stellar_agent_core::audit_log::TipAnchorStore::load_raw(&store)
-        .map_err(|e| super::tip_anchor_unavailable(&e))?;
-    let stored = StoredTipAnchor::from_raw(raw.as_deref());
+    let stored = stored_anchor(&profile_anchor_store(profile))?;
     let walked = verify_log(&profile.audit_log_path, None)
         .ok()
         .and_then(|ok| ok.active_tip);
@@ -478,23 +374,27 @@ fn anchor_disagrees_with_log(
     )
 }
 
-/// Reads the anchor of the log path a previous binding named, at the
-/// coordinate that binding's audit key and path digest derive.
-///
-/// Returns its `<entry count>:<end offset>` coordinates, a structural
-/// description when the stored value does not parse, or `None` when nothing
-/// was anchored there.
-fn previous_binding_anchor(old: &AuditBinding) -> Result<Option<String>, WalletError> {
-    let store = KeyringTipAnchorStore::for_path_digest(&old.audit_key, &old.log_path_sha256);
-    let raw = stellar_agent_core::audit_log::TipAnchorStore::load_raw(&store)
-        .map_err(|e| super::tip_anchor_unavailable(&e))?;
-    Ok(StoredTipAnchor::from_raw(raw.as_deref()).coordinates())
+fn profile_anchor_store(profile: &Profile) -> KeyringTipAnchorStore {
+    KeyringTipAnchorStore::new(
+        &profile.audit_log_hash_chain_key_id,
+        &profile.audit_log_path,
+    )
 }
 
-/// The success payload for a completed repair.
-///
-/// A drain refusal after the repair is a warning: the repair stands and the
-/// queued rows stay queued.
+fn stored_anchor(store: &KeyringTipAnchorStore) -> Result<StoredTipAnchor, WalletError> {
+    let raw = store
+        .load_raw()
+        .map_err(|e| super::tip_anchor_unavailable(&e))?;
+    Ok(StoredTipAnchor::from_raw(raw.as_deref()))
+}
+
+/// The anchor of the log that the previous binding named, in the form of
+/// [`ReanchorData::previous_anchor`].
+fn previous_binding_anchor(old: &AuditBinding) -> Result<Option<String>, WalletError> {
+    let store = KeyringTipAnchorStore::for_path_digest(&old.audit_key, &old.log_path_sha256);
+    Ok(stored_anchor(&store)?.coordinates())
+}
+
 fn reanchor_data(
     profile: &str,
     report: ReanchorReport,
@@ -505,10 +405,7 @@ fn reanchor_data(
     ReanchorData {
         profile: profile.to_owned(),
         previous_anchor: report.previous.coordinates(),
-        current_anchor: report
-            .current
-            .as_ref()
-            .map_or_else(|| "none".to_owned(), TipAnchor::coordinates),
+        current_anchor: anchor_coordinates_or_none(report.current.as_ref()),
         reanchor_count: report.reanchor_count,
         quarantined_rows: report.quarantined,
         outbox_drained: report.outbox_drained,
@@ -519,27 +416,13 @@ fn reanchor_data(
     }
 }
 
-/// Loads the named profile, reconciled, mapping the failure into the CLI
-/// envelope model.
-fn load_profile(profile_name: &str) -> Result<Profile, WalletError> {
-    load_profile_reconciled(&ResolvedProfileName::from_flag(profile_name)).map_err(|e| {
-        tracing::debug!(error = %e, "profile access refused for audit reanchor");
-        e.to_wallet_error()
-    })
-}
-
-/// Opens the profile's audit writer with the tip-anchor check SKIPPED.
+/// Opens the writer without the tip-anchor check, which would refuse exactly the logs that need
+/// this repair. The locks and the replay of the whole file still apply.
 ///
-/// An ordinary open would refuse on exactly the logs this verb exists to
-/// repair. The writer still takes the exclusive sidecar lock, and
-/// [`AuditWriter::reanchor`] still replays the whole file before moving the
-/// anchor, so a broken chain is refused on its own merits.
-///
-/// A profile with no chain-root key yet opens unkeyed: the anchor is
-/// independent of that key, and refusing would leave an unkeyed log with no
-/// repair path.
+/// Without an audit key the open is unkeyed, because the anchor does not depend on it. Every other
+/// key failure refuses, so a keyed log never gets rows without a tag.
 fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWriter, WalletError> {
-    let hmac_key = load_audit_hmac_key(profile, profile_name).ok();
+    let hmac_key = absent_key_as_none(load_audit_hmac_key(profile, profile_name))?;
     let tip_anchor = KeyringTipAnchorStore::shared(
         &profile.audit_log_hash_chain_key_id,
         &profile.audit_log_path,
@@ -548,16 +431,10 @@ fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWrit
         .map_err(|e| writer_error(&e, profile_name))
 }
 
-/// Maps a writer failure into the CLI envelope model.
-///
-/// Delegates to [`super::audit_writer_error`], which gives a held writer lock
-/// and a tip-anchor mismatch the codes the documentation names for them; every
-/// other failure carries `audit.reanchor_failed`.
+/// Maps a writer failure; see [`super::audit_writer_error`].
 fn writer_error(e: &WriterError, profile_name: &str) -> WalletError {
     super::audit_writer_error(e, "audit.reanchor_failed", profile_name)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -602,7 +479,7 @@ mod tests {
 
     use serial_test::serial;
     use stellar_agent_core::audit_log::{
-        AuditEntry, AuditWriter, NewToolInvocation, PolicyDecision, TipAnchorStore as _,
+        AuditEntry, AuditWriter, NewToolInvocation, PolicyDecision,
     };
     use stellar_agent_network::keyring::KeyringTipAnchorStore as TestAnchorStore;
     use stellar_agent_test_support::keyring_mock;
@@ -615,6 +492,28 @@ mod tests {
             PolicyDecision::Allow,
             uuid::Uuid::new_v4().to_string(),
         ))
+    }
+
+    /// Writes a committed row that is not an operator row to the outbox of
+    /// `profile` and returns the bytes of the outbox. An append refuses such a
+    /// row, and so does the drain.
+    fn queue_undeliverable_row(profile: &Profile) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&sample_entry()).expect("row");
+        bytes.push(b'\n');
+        std::fs::write(
+            stellar_agent_core::audit_log::outbox_path(&profile.audit_log_path),
+            &bytes,
+        )
+        .expect("outbox");
+        stellar_agent_core::audit_log::outbox::test_seam::commit_every_line(
+            &profile.audit_log_path,
+            &stellar_agent_network::keyring::KeyringTipAnchorStore::new(
+                &profile.audit_log_hash_chain_key_id,
+                &profile.audit_log_path,
+            ),
+        )
+        .expect("commitment");
+        bytes
     }
 
     /// Builds a keyed profile over a temp-dir audit log and rolls its log back
@@ -648,9 +547,36 @@ mod tests {
         profile
     }
 
-    #[tokio::test]
+    /// The refusal event for an absent profile names the verb under the
+    /// verb's log target and never the requested profile name. The loader
+    /// receives the requested name, not the default one.
+    #[test]
     #[serial]
-    async fn without_the_acknowledgement_nothing_is_written_and_the_exit_code_is_one() {
+    fn absent_profile_refusal_log_omits_the_requested_name() {
+        use crate::common::refusal_log_fixture::{
+            ABSENT_PROFILE_MARKER, assert_refusal_omits_requested_profile,
+            capture_absent_profile_refusal, write_malformed_default_profile,
+        };
+        let (code, logs) = capture_absent_profile_refusal(|home| {
+            write_malformed_default_profile(home);
+            let args = ReanchorArgs {
+                profile: ABSENT_PROFILE_MARKER.to_owned(),
+                acknowledge_rollback: true,
+                acknowledge_binding_change: false,
+                acknowledge_unauthenticated_tail: false,
+            };
+            async move { run(&args) }
+        });
+        assert_refusal_omits_requested_profile(
+            code,
+            &logs,
+            "stellar_agent::commands::audit::reanchor: profile access refused for audit reanchor",
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn without_the_acknowledgement_nothing_is_written_and_the_exit_code_is_one() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -672,7 +598,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 1, "the verb must refuse without the acknowledgement");
         assert_eq!(
@@ -687,9 +613,242 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// The report names the anchor in force and the one of the log as it is
+    /// now, and says that the repair ends at another one. It needs neither the
+    /// writer lock nor the audit key.
+    #[test]
     #[serial]
-    async fn with_the_acknowledgement_the_log_is_repaired_and_the_counter_advances() {
+    fn the_report_names_both_anchors_beside_a_held_writer() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "reanchor-report";
+        let profile = rolled_back_profile(name, dir.path());
+        let log = std::fs::read(&profile.audit_log_path).expect("read log");
+        let current = anchor_coordinates(&profile);
+        let proposed = format!("{}:{}", log_rows(&profile).len(), log.len());
+        let _writer = open_repair_writer(&profile, name).expect("hold the writer lock");
+        let key = &profile.audit_log_hash_chain_key_id;
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+
+        let refused = run_reanchor(&args_with(name, false, false), &profile).unwrap_err();
+        assert_eq!(refused.code(), "validation.acknowledgement_required");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!(
+                    "stored anchor (entries:bytes): {current}, log on disk (entries:bytes): {proposed}; this accepts"
+                )),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().ends_with(
+                "why the log changed. The proposal describes the log as it is now; the repair \
+                 adds its own entries, may append queued ones, and reports the resulting anchor"
+            ),
+            "{refused}"
+        );
+    }
+
+    /// The report names a last row that is not complete and the way out of it.
+    /// The acknowledged run refuses that log and leaves it as it is. Once the
+    /// file is cut at the named byte, an ordinary open accepts the log without
+    /// a re-anchor.
+    #[test]
+    #[serial]
+    fn the_report_names_an_unfinished_last_row_the_repair_refuses() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "reanchor-report-unfinished";
+        let profile = anchored_profile(name, dir.path(), 2);
+        let report = || {
+            run_reanchor(&args_with(name, false, false), &profile)
+                .unwrap_err()
+                .to_string()
+        };
+        let complete_log = report();
+        assert!(!complete_log.contains("not complete"), "{complete_log}");
+        assert!(
+            complete_log.contains("cannot be undone: re-run with --acknowledge-rollback"),
+            "{complete_log}"
+        );
+
+        let mut log = std::fs::read(&profile.audit_log_path).expect("read log");
+        let complete = log.len();
+        let stored = anchor_coordinates(&profile);
+        let proposed = format!("{}:{complete}", log_rows(&profile).len());
+        log.extend_from_within(..complete / 4);
+        std::fs::write(&profile.audit_log_path, &log).unwrap();
+        let unfinished = report();
+        assert!(
+            unfinished.contains(&format!(
+                "stored anchor (entries:bytes): {stored}, log on disk (entries:bytes): {proposed}; \
+                 the last row, which starts at byte {complete}, is \
+                 not complete, and --acknowledge-rollback refuses such a log: stop the processes"
+            )),
+            "{unfinished}"
+        );
+        for step in [
+            "stop the processes that use this log and run this command again",
+            "keep a copy of the file outside its folder, cut the file at the byte that run names, \
+             then run `stellar-agent audit verify --profile reanchor-report-unfinished`; --acknowledge-rollback is \
+             needed only if that refuses the log",
+        ] {
+            assert!(unfinished.contains(step), "{step}: {unfinished}");
+        }
+        assert!(
+            !unfinished.contains("re-run with --acknowledge-rollback")
+                && !unfinished.contains("The proposal describes"),
+            "{unfinished}"
+        );
+
+        let refused = run_reanchor(&args_with(name, true, false), &profile).unwrap_err();
+        assert!(
+            refused.to_string().contains("audit.partial_rotation"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&profile.audit_log_path).unwrap(), log);
+
+        log.truncate(complete);
+        std::fs::write(&profile.audit_log_path, &log).unwrap();
+        assert!(!report().contains("not complete"), "{}", report());
+        write_anchored(&profile, 1);
+    }
+
+    /// Without a log folder the report names no anchor and creates no folder,
+    /// file, or keyring entry.
+    #[test]
+    #[serial]
+    fn the_report_without_a_log_creates_nothing() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "reanchor-report-empty";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = dir.path().join("missing").join("audit.jsonl");
+        let mutations = keyring_mock::record_mutations().unwrap();
+
+        let refused = run_reanchor(&args_with(name, false, false), &profile).unwrap_err();
+        assert_eq!(refused.code(), "validation.acknowledgement_required");
+        assert!(
+            refused.to_string().contains(
+                "stored anchor (entries:bytes): none, log on disk (entries:bytes): none; this accepts"
+            ),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(mutations.mutations().is_empty());
+    }
+
+    /// The report refuses a log whose chain is broken, and a link at the path
+    /// of the log even when it leads to an intact one.
+    #[test]
+    #[serial]
+    fn the_report_refuses_a_broken_chain_and_a_link() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "reanchor-report-broken";
+        let profile = rolled_back_profile(name, dir.path());
+        let args = args_with(name, false, false);
+        let refused = || {
+            let error = run_reanchor(&args, &profile).unwrap_err();
+            assert_eq!(error.code(), "internal.unexpected_state", "{error}");
+            assert!(
+                error.to_string().contains("audit.reanchor_failed: "),
+                "{error}"
+            );
+        };
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("elsewhere.jsonl");
+            std::fs::rename(&profile.audit_log_path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &profile.audit_log_path).unwrap();
+            refused();
+            std::fs::remove_file(&profile.audit_log_path).unwrap();
+            std::fs::rename(&target, &profile.audit_log_path).unwrap();
+        }
+        let log = std::fs::read_to_string(&profile.audit_log_path).unwrap();
+        std::fs::write(
+            &profile.audit_log_path,
+            log.replacen("stellar_pay_commit", "stellar_pay_forged", 1),
+        )
+        .unwrap();
+        refused();
+    }
+
+    /// Only a missing audit key opens the repair writer unkeyed. A key that
+    /// cannot be read and one the profile must not use refuse with the code of
+    /// the read, and an untagged log gets no untagged repair row.
+    #[test]
+    #[serial]
+    fn only_a_missing_audit_key_repairs_unkeyed() {
+        use base64::Engine as _;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "reanchor-key";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        AuditWriter::open(profile.audit_log_path.clone(), None)
+            .expect("open unkeyed")
+            .write_entry(sample_entry())
+            .expect("append");
+        let args = args_with(name, true, false);
+        let before = snapshot(name, &profile, &profile);
+        let key = &profile.audit_log_hash_chain_key_id;
+
+        let owner_form = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x3e_u8; 32]);
+        let owner = stellar_agent_core::profile::schema::KeyringEntryRef::default_owner_key(name);
+        for entry in [key, &owner] {
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .set_password(&owner_form)
+                .unwrap();
+        }
+        let refused = run_reanchor(&args, &profile).unwrap_err();
+        assert_eq!(
+            refused.code(),
+            "validation.key_matches_owner_public_key",
+            "{refused}"
+        );
+        assert_eq!(snapshot(name, &profile, &profile), before);
+
+        keyring_mock::inject_error(
+            &key.service,
+            &key.account,
+            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("store locked"))),
+        )
+        .expect("inject");
+        let refused = run_reanchor(&args, &profile).unwrap_err();
+        assert_eq!(refused.code(), "auth.keyring_platform_error", "{refused}");
+        assert_eq!(snapshot(name, &profile, &profile), before);
+
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+        run_reanchor(&args, &profile).expect("a log without a key has a repair path");
+        assert_eq!(tip_rows(&profile).len(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn with_the_acknowledgement_the_log_is_repaired_and_the_counter_advances() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -710,7 +869,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 0, "the repair must succeed");
         assert_eq!(
@@ -1574,16 +1733,7 @@ mod tests {
                 roll_back(&new);
             }
             let before = log_rows(&new);
-            let outbox = AuditOutbox::for_log(
-                &new.audit_log_path,
-                stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-                    &new.audit_log_hash_chain_key_id,
-                    &new.audit_log_path,
-                ),
-            );
-            // A committed row that is not an operator row: the drain refuses it.
-            outbox.append(&sample_entry()).expect("queue");
-            let bytes = std::fs::read(outbox.path()).expect("outbox");
+            let bytes = queue_undeliverable_row(&new);
 
             let data = run_reanchor(&args_with("bind-outbox-unusable", rollback, true), &new)
                 .expect("the repair stands");
@@ -1806,9 +1956,9 @@ mod tests {
         .unwrap_or_default()
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn without_the_acknowledgement_the_log_the_anchor_and_the_outbox_are_unchanged() {
+    fn without_the_acknowledgement_the_log_the_anchor_and_the_outbox_are_unchanged() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1839,7 +1989,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
 
         assert_eq!(code, 1);
         assert_eq!(store.load_raw().expect("read anchor"), anchor_before);
@@ -1854,9 +2004,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn with_the_acknowledgement_queued_rows_follow_the_repair_row() {
+    fn with_the_acknowledgement_queued_rows_follow_the_repair_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1891,7 +2041,7 @@ mod tests {
             acknowledge_unauthenticated_tail: false,
         };
         let cloned = profile.clone();
-        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(())).await;
+        let code = run_with_dependencies(&args, move |_| Ok(cloned.clone()), || Ok(()));
         assert_eq!(code, 0);
 
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(&profile.audit_log_path)
@@ -1926,16 +2076,7 @@ mod tests {
         keyring_mock::install().expect("mock keyring store");
         let dir = tempfile::tempdir().expect("tmp dir");
         let profile = rolled_back_profile("reanchor-outbox-unusable", dir.path());
-        let outbox = AuditOutbox::for_log(
-            &profile.audit_log_path,
-            stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-                &profile.audit_log_hash_chain_key_id,
-                &profile.audit_log_path,
-            ),
-        );
-        // A committed row that is not an operator row: the drain refuses it.
-        outbox.append(&sample_entry()).expect("queue");
-        let bytes = std::fs::read(outbox.path()).expect("outbox");
+        let bytes = queue_undeliverable_row(&profile);
 
         let mut writer = open_repair_writer(&profile, "reanchor-outbox-unusable").expect("open");
         let report = writer.reanchor().expect("the repair succeeds");
@@ -1960,7 +2101,10 @@ mod tests {
         );
 
         // Removing the committed row still refuses after a successful tip repair.
-        std::fs::remove_file(outbox.path()).expect("move the outbox aside");
+        std::fs::remove_file(stellar_agent_core::audit_log::outbox_path(
+            &profile.audit_log_path,
+        ))
+        .expect("move the outbox aside");
         let key = load_audit_hmac_key(&profile, "reanchor-outbox-unusable").expect("load key");
         let store = TestAnchorStore::shared(
             &profile.audit_log_hash_chain_key_id,

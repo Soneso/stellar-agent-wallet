@@ -35,7 +35,9 @@ use stellar_agent_network::builder::ClassicOpBuilder;
 use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
 use stellar_agent_network::signing::envelope_signing::attach_signature;
 use stellar_agent_network::signing::software::SoftwareSigningKey;
-use stellar_agent_network::{StellarRpcClient, fund_with_friendbot, submit_transaction_and_wait};
+use stellar_agent_network::{
+    FriendbotError, StellarRpcClient, fund_with_friendbot, submit_transaction_and_wait,
+};
 use stellar_agent_test_support::signed_envelope::{
     account_id_for_seed, get_network_result, ledger_entries_result_for,
 };
@@ -185,9 +187,10 @@ async fn friendbot_mainnet_rejected_zero_http_requests() {
     assert!(
         matches!(
             result,
-            Err(WalletError::Network(
-                NetworkError::FriendbotMainnetForbidden
-            ))
+            Err(FriendbotError {
+                error: WalletError::Network(NetworkError::FriendbotMainnetForbidden),
+                request_sent: false,
+            })
         ),
         "expected FriendbotMainnetForbidden, got: {result:?}"
     );

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Shared retained attempts and test-harness result classification.
+# Shared attempt records, test-harness result classification, and the prebuilt
+# platform and browser-origin executions. Sourced by the testnet acceptance
+# driver, run-provider-preflight.sh and run-oracle-outcome.sh.
 
 case "${BASH_SOURCE[0]}" in
   */*) ATTEMPT_SCRIPT_DIR=${BASH_SOURCE[0]%/*} ;;
@@ -8,7 +10,10 @@ esac
 ATTEMPT_SCRIPT_DIR=$(cd "$ATTEMPT_SCRIPT_DIR" && pwd) || exit 1
 REPO_ROOT=$(cd "$ATTEMPT_SCRIPT_DIR/../.." && pwd) || exit 1
 
-# Only the session coordinator and harness receive their selected credential slots.
+# Unsets every exported variable outside the allowlist of role $1. For role
+# auxiliary the second group goes too, which holds the acceptance slots, so a
+# helper that run_aux starts receives no credential. No shell function stays
+# exported.
 clear_execution_environment() {
   local role="$1" name
   while IFS= read -r name; do
@@ -20,6 +25,7 @@ clear_execution_environment() {
       *) unset "$name" ;;
     esac
   done < <(compgen -e)
+  # shellcheck disable=SC2163 # -f takes the function that name holds.
   while IFS= read -r name; do export -n -f "$name"; done < <(compgen -A function)
 }
 
@@ -31,6 +37,7 @@ run_aux() (
 )
 
 run_harness() (
+  # shellcheck disable=SC2030 # The harness gets a TMPDIR of its own.
   TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME:-$TESTNET_ATTEMPT_DIR}}
   export TMPDIR
   clear_execution_environment harness
@@ -63,16 +70,43 @@ absolutize_path() {
   esac
 }
 
+# Paths that the current shell removes when it ends. A shell that fills the list
+# must set cleanup_temporary_paths as its EXIT trap.
+TEMP_PATHS=()
+cleanup_temporary_paths() {
+  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
+    run_aux rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+
+# Reports $1 as the RECORD_ERROR of an attempt without a usable record. The
+# LAST_* values are numbers, because the callers calculate with them, and
+# status 3 is never retried: an attempt without a record can have paid.
+refuse_record() {
+  RECORD_ERROR="$1"
+  LAST_STATUS=3
+  LAST_SECONDS=0
+  LAST_SKIPS=0
+  echo "error: $RECORD_ERROR" >&2
+  return "$LAST_STATUS"
+}
+
+# Runs run_suite for one suite, streams its output, and records the log, status
+# and metrics under the next free attempt number, so no earlier record is
+# replaced. Returns the suite's status. Returns 3 with RECORD_ERROR set when the
+# directory or the record reservation fails, when the log cannot be written, or
+# when the attempt ends before its record is complete.
+# run_suite must return and must not exit: the subshell writes the status and
+# the metrics only after it.
 record_attempt() {
-  local crate="$1" feature="$2" target="$3" number=1 log status metrics rc
+  local crate="$1" feature="$2" target="$3" number=1 log status metrics rc logged
   local directory="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}"
   LAST_SECONDS=0
   LAST_SKIPS=0
   RECORD_ERROR=""
   if ! run_aux mkdir -p "$directory"; then
-    RECORD_ERROR="attempt directory setup failed: $directory"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
+    refuse_record "attempt directory setup failed: $directory"
+    return
   fi
   while [ -e "$directory/$target.attempt-$number.log" ] || [ -e "$directory/$target.attempt-$number.status" ] || [ -e "$directory/$target.attempt-$number.metrics" ]; do
     number=$((number + 1))
@@ -82,29 +116,49 @@ record_attempt() {
   metrics="$directory/$target.attempt-$number.metrics"
   # Noclobber also refuses a collision with another writer.
   if ! (set -C; : > "$log" && : > "$status" && : > "$metrics"); then
-    RECORD_ERROR="attempt record reservation failed: $log, $status or $metrics"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
+    refuse_record "attempt record reservation failed: $log, $status or $metrics"
+    return
   fi
-  # The pipeline streams output; the sidecar carries its subshell's measurements.
-  {
+  # The metrics file carries the measurements out of the subshell. The subshell is
+  # explicit, because Bash 3.2 skips an EXIT trap at the end of a group. It starts
+  # with an empty list, so the attempt removes its own temporary paths and not
+  # those of the caller.
+  (
+    TEMP_PATHS=()
+    trap cleanup_temporary_paths EXIT
+    trap 'exit 1' HUP INT TERM
     rc=0
     run_suite "$crate" "$feature" "$target" || rc=$?
     printf '%s\n' "$rc" >> "$status"
     printf '%s %s\n' "$LAST_SECONDS" "$LAST_SKIPS" >> "$metrics"
-  } 2>&1 | run_aux tee "$log"
-  read -r LAST_STATUS < "$status"
-  read -r LAST_SECONDS LAST_SKIPS < "$metrics"
+  ) 2>&1 | run_aux tee "$log"
+  logged=${PIPESTATUS[1]}
+  # A log with a gap can lack the line that says that a payment was sent.
+  if [ "$logged" -ne 0 ]; then
+    refuse_record "attempt log could not be written: $log"
+    return
+  fi
+  # A signal or a full disk can leave these files empty or cut. `read` fails on
+  # a line without its newline.
+  if ! read -r LAST_STATUS < "$status" || ! read -r LAST_SECONDS LAST_SKIPS < "$metrics" \
+    || ! [[ "$LAST_STATUS $LAST_SECONDS $LAST_SKIPS" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    refuse_record "attempt ended before it recorded its status and measurements: $status or $metrics"
+    return
+  fi
   ATTEMPT_STATUSES="${ATTEMPT_STATUSES:+$ATTEMPT_STATUSES, }attempt $number: $LAST_STATUS"
   return "$LAST_STATUS"
 }
 
-
+# Classifies one harness log and its exit status $2. Returns 0 for a pass, 1 for
+# a failure, 2 for a zero exit whose log shows no executed test, and 3 for a
+# compile, target or feature error, which a retry cannot change.
+# Sets LAST_SKIPS to the number of log lines that hold the word SKIP.
 assess_attempt() {
   local log="$1" status="$2" crate="$3" target="$4" summary executed deterministic
   # Last harness summary line, e.g.:
   #   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; ...
   summary=$(run_aux grep -E '^test result:' "$log" | run_aux tail -1 || true)
+  # shellcheck disable=SC2016 # $1 and $2 belong to awk.
   executed=$(printf '%s\n' "$summary" | run_aux sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
     | run_aux awk '{ print $1 + $2 }' || true)
   LAST_SKIPS=$(run_aux grep -cE '\bSKIP\b' "$log" || true)
@@ -129,6 +183,7 @@ assess_attempt() {
 # Fixed Linux session adapter. Public validation and actual provider probes run
 # before session storage is allocated. No manifest value is a command or path.
 run_private_session() {
+  # shellcheck disable=SC2031 # This reads the TMPDIR of the caller, not of a subshell.
   local ambient_tmp=${TMPDIR:-/tmp}
   TMPDIR=${ACCEPTANCE_BROWSER_ATTEMPT_ROOT:-${STELLAR_AGENT_HOME-}}
   export TMPDIR
@@ -296,14 +351,15 @@ finally:
                 exited_before_teardown = process.poll() is not None
                 if not exited_before_teardown:
                     process.terminate()
-                result = process.wait(timeout=120)
+                # The worker waits for a payment that may have been sent.
+                result = process.wait(timeout=900 if process is worker else 120)
                 if process is not worker:
                     if exited_before_teardown:
                         # A service that exited before teardown began is a primary failure.
                         if status == 0:
                             status = 1
                     elif result not in (0, -signal.SIGTERM):
-                        # Only a failed or abnormal exit in response to teardown retains state.
+                        # A service that fails while it is torn down retains its state.
                         cleanup_failed = True
             except (OSError, subprocess.TimeoutExpired):
                 cleanup_failed = True
@@ -372,6 +428,10 @@ browser_prerequisite_failure() {
   return 1
 }
 
+# Checks that a bundle fits this run: revision, mainnet state, selection and
+# file hashes. A matching manifest does not prove who built the bundle. The
+# caller must supply its own build, or the bundle that the trusted build job of
+# this workflow run made.
 verify_bundle_manifest() {
   export BUNDLE_TARGET="$1" BUNDLE_HARNESS="$2" BUNDLE_LABEL="$3"
   local checked=0
@@ -420,7 +480,8 @@ PYBUNDLE
   return "$checked"
 }
 
-# The credentialed entrance uses only the current run's checked bundle.
+# Runs the platform harness of a checked bundle with the credentials, once or
+# with recorded attempts.
 platform_prebuilt() {
   if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
     STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
@@ -440,7 +501,8 @@ platform_prebuilt() {
   export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
   export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_PLATFORM_WORKER ACCEPTANCE_APPROVAL_PIN ACCEPTANCE_BROWSER_CHROMIUM_TMP
-  # Empty CI slots represent absent bindings. Nonempty public-role bindings refuse.
+  # An empty CI slot means an absent binding. A nonempty slot stays set, and the
+  # harness refuses one that the manifest declares public.
   local role kind slot
   for role in PRIMARY SECONDARY ORACLE; do
     for kind in SECRET_REF CREDENTIAL; do
@@ -480,7 +542,7 @@ platform_prebuilt() {
   return "$first"
 }
 
-# The credentialed browser-origin entrance uses only the current run's checked bundle.
+# Runs the browser-origin harness of a checked bundle in the same way.
 browser_prebuilt() {
   if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
     STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
@@ -500,7 +562,8 @@ browser_prebuilt() {
   export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
   export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_BROWSER_WORKER ACCEPTANCE_BROWSER_TLS_DIR ACCEPTANCE_BROWSER_ATTEMPT_ROOT ACCEPTANCE_BROWSER_CHROMIUM_TMP ACCEPTANCE_BROWSER_READINESS_CHILD ACCEPTANCE_BROWSER_READINESS_PROFILE ACCEPTANCE_APPROVAL_PIN
-  # Empty CI slots represent absent bindings. Nonempty public-role bindings refuse.
+  # An empty CI slot means an absent binding. A nonempty slot stays set, and the
+  # harness refuses one that the manifest declares public.
   local role kind slot
   for role in PRIMARY SECONDARY ORACLE; do
     for kind in SECRET_REF CREDENTIAL; do
@@ -517,6 +580,8 @@ browser_prebuilt() {
     run_harness "$STELLAR_AGENT_ACCEPTANCE_BUNDLE/browser-origin" protected_testnet_browser_origin_delivers_consent --exact --test-threads=1 --nocapture > "$BROWSER_ATTEMPT_LOG" 2>&1 || status=$?
     run_aux cat "$BROWSER_ATTEMPT_LOG"
     LAST_SECONDS=$((SECONDS - start))
+    # A payment that was sent and not proven must not be repeated.
+    if [ "$status" -ne 0 ] && run_aux grep -q ' field=payment_sent ' "$BROWSER_ATTEMPT_LOG"; then return 3; fi
     assess_attempt "$BROWSER_ATTEMPT_LOG" "$status" "$1" "$3" || assessed=$?
     if [ "$assessed" -ne 0 ]; then return "$assessed"; fi
     if [ "$LAST_SKIPS" -ne 0 ] || ! run_aux grep -q '"evidence":"protected-testnet-browser-origin-delivered"' "$BROWSER_ATTEMPT_LOG"; then

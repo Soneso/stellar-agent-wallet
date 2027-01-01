@@ -1,41 +1,20 @@
-//! Table renderer for the `balances` command.
-//!
-//! Renders an [`AccountView`] as a fixed-column text table for `--output table`.
-//! The column order is stable across versions: `Asset`, `Balance`, `Limit`,
-//! `BuyingLiabilities`, `SellingLiabilities`.
-//!
-//! The `Asset` column width stretches to the longest asset identifier
-//! (`"{code}:{issuer_first4}"`) with a minimum of 20 characters.
-//! Other columns have a minimum of 16 characters.
-//!
-//! This renderer does not depend on any external table-rendering crate: only
-//! the balance shape is needed here, and each future command adds its own
-//! renderer.
+//! Text renderers for `--output table` and the selected-fee line.
 
 use stellar_agent_network::{AccountView, AssetView, FeeStatsView};
 
-// Minimum column widths (characters).
+/// Minimum width of the asset column, in characters.
 const MIN_ASSET_COL: usize = 20;
+/// Minimum width of each other balance column, in characters.
 const MIN_NUM_COL: usize = 16;
 
-/// Renders the balances from an [`AccountView`] as a human-readable table.
-///
-/// Column order: `Asset`, `Balance`, `Limit`, `BuyingLiabilities`,
-/// `SellingLiabilities`. The `Asset` column stretches to the longest entry.
-///
-/// # Examples
-///
-/// ```text
-/// // Given an AccountView with a single native balance of 1000 XLM:
-/// let table = render_balances_table(&view);
-/// // table contains a header row followed by one data row:
-/// // Asset                 Balance           Limit             BuyingLiabilities  SellingLiabilities
-/// // --------------------  ----------------  ----------------  ----------------   ----------------
-/// // native                1000.0000000      -                 0.0000000          0.0000000
-/// ```
+/// Width of the fee table's class column, in characters.
+const FEE_CLASS_COL: usize = 10;
+/// Width of each fee table statistic column, in characters.
+const FEE_STAT_COL: usize = 8;
+
+/// Renders the balances as a table whose asset column stretches to the longest entry.
 #[must_use]
-pub fn render_balances_table(view: &AccountView) -> String {
-    // Compute the Asset column width from the longest entry.
+pub(crate) fn render_balances_table(view: &AccountView) -> String {
     let asset_col_width = view
         .balances
         .iter()
@@ -83,9 +62,8 @@ pub fn render_balances_table(view: &AccountView) -> String {
     lines.join("\n")
 }
 
-/// Renders [`FeeStatsView`] as a compact percentile table.
 #[must_use]
-pub fn render_fee_stats_table(view: &FeeStatsView) -> String {
+pub(crate) fn render_fee_stats_table(view: &FeeStatsView) -> String {
     let lines = [
         format!("Latest ledger: {}", view.latest_ledger),
         String::new(),
@@ -97,22 +75,24 @@ pub fn render_fee_stats_table(view: &FeeStatsView) -> String {
     lines.join("\n")
 }
 
-/// Renders the selected classic fee metadata for CLI table output.
 #[must_use]
-pub fn render_selected_fee_line(per_op_stroops: Option<u32>, percentile: Option<&str>) -> String {
+pub(crate) fn render_selected_fee_line(
+    per_op_stroops: Option<u32>,
+    percentile: Option<&str>,
+) -> String {
     match (per_op_stroops, percentile) {
         (Some(stroops), Some(label)) => format!("Selected fee: {stroops} stroops/op ({label})"),
         _ => "Selected fee: unavailable".to_owned(),
     }
 }
 
-/// Formats an [`AssetView`] into a display string.
+/// Formats an asset as `native` or as `CODE:GABC...WXYZ`.
 ///
-/// Native: `"native"`. Non-native: `"{code}:{issuer_first4...last4}"`.
+/// The shortened issuer is for reading only. Two issuers can share it, so it must not identify an
+/// asset.
 fn format_asset(asset: &AssetView) -> String {
     match (asset.code.as_deref(), asset.issuer.as_deref()) {
         (Some(code), Some(issuer)) => {
-            // Show code + abbreviated issuer: first 4 chars + last 4 chars.
             let abbrev = if issuer.len() > 8 {
                 format!("{}...{}", &issuer[..4], &issuer[issuer.len() - 4..])
             } else {
@@ -124,7 +104,6 @@ fn format_asset(asset: &AssetView) -> String {
     }
 }
 
-/// Formats a single row into aligned columns.
 fn format_row(
     asset: &str,
     balance: &str,
@@ -147,28 +126,39 @@ fn format_row(
 
 fn format_fee_header() -> String {
     format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        "Class", "min", "p50", "p90", "p95", "p99", "max"
+        "{:<class$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}",
+        "Class",
+        "min",
+        "p50",
+        "p90",
+        "p95",
+        "p99",
+        "max",
+        class = FEE_CLASS_COL,
+        stat = FEE_STAT_COL,
     )
 }
 
 fn format_fee_separator() -> String {
-    format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        "----------", "--------", "--------", "--------", "--------", "--------", "--------"
-    )
+    let class = "-".repeat(FEE_CLASS_COL);
+    let stat = "-".repeat(FEE_STAT_COL);
+    format!("{class}  {stat}  {stat}  {stat}  {stat}  {stat}  {stat}")
 }
 
 fn format_fee_row(label: &str, fee: &stellar_agent_network::FeeDistribution) -> String {
     format!(
-        "{:<10}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}",
-        label, fee.min, fee.p50, fee.p90, fee.p95, fee.p99, fee.max
+        "{:<class$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}  {:>stat$}",
+        label,
+        fee.min,
+        fee.p50,
+        fee.p90,
+        fee.p95,
+        fee.p99,
+        fee.max,
+        class = FEE_CLASS_COL,
+        stat = FEE_STAT_COL,
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -249,13 +239,43 @@ mod tests {
             "2.0000000".to_owned(),
         )]);
         let table = render_balances_table(&view);
-        // Find positions of each value in the output.
         let balance_pos = table.find("10.0000000").expect("balance in table");
         let buying_pos = table.find("1.0000000").expect("buying in table");
         let selling_pos = table.find("2.0000000").expect("selling in table");
         assert!(
             balance_pos < buying_pos && buying_pos < selling_pos,
             "column order must be Balance < BuyingLiabilities < SellingLiabilities"
+        );
+    }
+
+    /// The fee table's class column is 10 characters wide, left-aligned, and
+    /// each statistic column 8 characters wide, right-aligned.
+    #[test]
+    fn fee_table_header_and_separator_layout() {
+        assert_eq!(
+            format_fee_header(),
+            concat!(
+                "Class     ",
+                "  ",
+                "     min",
+                "  ",
+                "     p50",
+                "  ",
+                "     p90",
+                "  ",
+                "     p95",
+                "  ",
+                "     p99",
+                "  ",
+                "     max"
+            )
+        );
+        assert_eq!(
+            format_fee_separator(),
+            concat!(
+                "----------",
+                "  --------  --------  --------  --------  --------  --------"
+            )
         );
     }
 

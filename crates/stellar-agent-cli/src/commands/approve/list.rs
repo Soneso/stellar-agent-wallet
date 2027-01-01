@@ -1,186 +1,98 @@
-//! `stellar-agent approve list` — enumerate pending approvals.
+//! `approve list`: shows local approvals and checks protected approvals in the spending window.
 //!
-//! Opens the profile-scoped pending-approvals store read-only and renders a
-//! snapshot of every entry via [`stellar_agent_core::approval::PendingApprovalView`].
-//! No keyring access and no network calls — this command only reads the
-//! on-disk store.
-//!
-//! # Output (JSON envelope, default)
-//!
-//! `data` carries `pending` (non-tombstone entries), `resolved` (`Consumed`
-//! and `Rejected` tombstones, each keeping its `kind_name`), and
-//! `expired_count` (expired entries in the snapshot), alongside `profile`
-//! when a saved profile matches:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "pending": [ /* PendingApprovalView, non-tombstone entries */ ],
-//!     "resolved": [ /* PendingApprovalView, Consumed and Rejected tombstones */ ],
-//!     "expired_count": 1
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Output (`--output table`)
-//!
-//! One row per entry: nonce, kind, a one-line wallet-controlled summary, and
-//! an expiry column showing `(expires in <duration>)` for live entries or
-//! `(expired)` for expired entries. Tombstone entries appear in a separate
-//! section headed `Resolved`. When expired entries are omitted, a trailing
-//! note reports how many were hidden and points to `approve gc`. Every
-//! rendered field is passed through [`escape_for_terminal`]: summary values
-//! are decoded from an agent-built envelope and must not be trusted with raw
-//! terminal output.
-//!
-//! # `--include-expired`
-//!
-//! By default, expired entries are omitted from `pending` and `resolved`
-//! (they no longer grant approval and only remain on disk until the next
-//! `approve gc`). `expired_count` always reports the number of expired entries
-//! in the snapshot, regardless of this flag, so the operator can tell whether
-//! a `gc` is due even when expired entries are hidden. With `--include-expired`,
-//! `--output table` shows those entries as `(expired)` and omits the hidden
-//! entries note.
-//!
-//! # Exit codes
-//!
-//! - `0` on success (zero or more pending entries, including an empty list).
-//! - `1` when the store cannot be opened (I/O error, locked, no approval dir).
+//! Expired entries stay in the file until `approve gc`. The list hides them by default and still
+//! counts them in `expired_count`.
 
 use clap::Args;
 use serde::Serialize;
 
+use stellar_agent_core::amount::amount_with_stroops;
 use stellar_agent_core::approval::view::format_trustline_limit;
-use stellar_agent_core::approval::{
-    ApprovalSummaryView, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView,
-    open_with_retry,
-};
+use stellar_agent_core::approval::{ApprovalKind, ApprovalSummaryView, PendingApprovalView};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
-use stellar_agent_core::timefmt;
+use stellar_agent_core::error::WalletError;
+use stellar_agent_core::profile::name::shell_word;
 
-use crate::common::render::{escape_for_terminal, render_json};
-use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
+use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use crate::common::help;
+use crate::common::render::{escape_for_terminal, print_success, print_table_error, render_json};
 
-/// Arguments for `stellar-agent approve list`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve list
-/// stellar-agent approve list --profile myprofile --output table
-/// stellar-agent approve list --include-expired
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct ListArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct ListArgs {
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 
-    /// Include already-expired entries in `pending` and `resolved` instead of omitting them.
+    /// Also list expired approvals.
     #[arg(long = "include-expired")]
-    pub include_expired: bool,
+    include_expired: bool,
 }
 
-/// Success payload for the `approve list` JSON envelope.
-///
-/// Carries `pending` (non-tombstone entries), `resolved` (`Consumed` and
-/// `Rejected` tombstones, each keeping its `kind_name`), and `expired_count`
-/// (expired entries in the snapshot), plus `profile` when a saved profile
-/// matches.
 #[derive(Debug, Serialize)]
 struct ListData {
-    /// Saved profile the snapshot was taken from; absent when the name
-    /// resolves to no saved profile.
+    /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// Non-tombstone pending entries, filtered per `--include-expired`.
+    /// False when the command could not check for revocations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revocations_checked: Option<bool>,
+    /// Entries that have no known final disposition.
     pending: Vec<PendingApprovalView>,
-    /// Tombstone entries (`Consumed` and `Rejected`), filtered per `--include-expired`.
+    /// Consumed, rejected, revoked, and invalidated entries.
     resolved: Vec<PendingApprovalView>,
-    /// Count of expired entries in the snapshot, independent of the filter.
+    /// Counts the hidden entries too.
     expired_count: usize,
 }
 
-/// Returns `true` when `view` is a terminal tombstone rather than an entry
-/// awaiting a decision.
-fn is_tombstone(view: &PendingApprovalView) -> bool {
-    matches!(
-        view.summary,
-        ApprovalSummaryView::Consumed { .. } | ApprovalSummaryView::Rejected { .. }
-    )
-}
-
-/// Runs `stellar-agent approve list`.
-///
-/// Returns `0` on success, `1` if the store cannot be opened.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: ListArgs) -> i32 {
-    let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-
-    // The name becomes a path component below without passing through the
-    // loader, so it is validated here: these two commands build the approval
-    // path directly and would otherwise write outside the data root.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile_name) {
-        let err = WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "profile",
-            reason: format!("the profile name is not a valid profile name: {reason}"),
-        });
-        render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
-
-    let store_path = match super::common::approval_store_dir() {
-        Ok(dir) => dir.join(format!("{profile_name}.toml")),
+pub(super) async fn run(args: ListArgs) -> i32 {
+    let profile_name = match store_profile_name(args.profile.as_deref()) {
+        Ok(name) => name,
         Err(err) => {
-            print_error(&Envelope::<()>::err(&err), args.output);
+            print_error(&err, args.output);
+            return 1;
+        }
+    };
+    let opened =
+        open_profile_store(&profile_name).and_then(|store| Ok((store, approval_now_unix_ms()?)));
+    let (store, now_ms) = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
+            print_error(&err, args.output);
             return 1;
         }
     };
 
-    let store = match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
-        Ok(s) => s,
-        Err(e) => {
-            let err = super::common::approval_store_open_error(&e);
-            print_error(&Envelope::<()>::err(&err), args.output);
-            return 1;
-        }
+    let mut listed = store.snapshot(now_ms);
+    drop(store);
+    let expired_count = listed.iter().filter(|v| v.expired).count();
+    listed.retain(|v| args.include_expired || !v.expired);
+    let states = if listed.iter().any(|view| !view.is_tombstone()) {
+        super::common::approval_states(&profile_name, Some(&mut listed))
+            .and_then(|result| result.states)
+    } else {
+        Ok(Default::default())
     };
-
-    let now_ms = match timefmt::now_unix_ms() {
-        Ok(n) => n,
-        Err(e) => {
-            let err = WalletError::Approval(ApprovalFailure::ClockError {
-                detail: format!("system clock error: {e}"),
-            });
-            print_error(&Envelope::<()>::err(&err), args.output);
-            return 1;
+    let mut resolved = Vec::new();
+    let mut pending = Vec::new();
+    for view in listed {
+        use stellar_agent_network::policy_state::ApprovalState;
+        let state = states
+            .as_ref()
+            .ok()
+            .and_then(|states| states.get(&view.approval_nonce));
+        if view.is_tombstone()
+            || view.revoked
+            || view.invalidated_reason.is_some()
+            || state == Some(&ApprovalState::Consumed)
+        {
+            resolved.push(view);
+        } else {
+            pending.push(view);
         }
-    };
-
-    let snapshot = store.snapshot(now_ms);
-    let expired_count = snapshot.iter().filter(|v| v.expired).count();
-    let (resolved, pending): (Vec<PendingApprovalView>, Vec<PendingApprovalView>) = snapshot
-        .into_iter()
-        .filter(|v| args.include_expired || !v.expired)
-        .partition(is_tombstone);
+    }
 
     tracing::debug!(
         pending_count = pending.len(),
@@ -189,21 +101,35 @@ pub async fn run(args: ListArgs) -> i32 {
         "approval list completed"
     );
 
-    let envelope = Envelope::ok(ListData {
-        profile: super::common::saved_profile_name(profile_name),
+    let data = ListData {
+        profile: super::common::saved_profile_name(profile_name.clone()),
+        revocations_checked: states.is_err().then_some(false),
         pending,
         resolved,
         expired_count,
-    });
-    print_success(&envelope, args.output, now_ms, args.include_expired);
-    0
+    };
+    print_success(&mut std::io::stdout(), data, args.output, |data| {
+        let mut table = render_table(data, &profile_name, now_ms, args.include_expired);
+        if let Err(error) = &states {
+            table.push_str(&format!(
+                "\n(revoked approvals are not marked: {})",
+                error.code()
+            ));
+        }
+        Ok(table)
+    })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Rendering
-// ─────────────────────────────────────────────────────────────────────────────
+/// A durable spend and its later inbox tombstone have the same table label.
+const SPENT_LABEL: &str = "Spent";
 
-fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
+/// Short causes for requests that cannot be sent even before their deadline.
+const POLICY_RESIGNED_LABEL: &str = "Rules signed again";
+const SIGNER_CHANGED_LABEL: &str = "Signer changed";
+
+/// `store_name` names the store that was read. The command in the note needs it
+/// also when no saved profile has that name and `data.profile` is absent.
+fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired: bool) -> String {
     let mut lines = Vec::new();
     if data.pending.is_empty() {
         match &data.profile {
@@ -219,78 +145,56 @@ fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
         lines.push(String::new());
         lines.push("Resolved".to_owned());
         for view in &data.resolved {
-            lines.push(render_pending_row(view, now_ms));
+            use stellar_agent_core::approval::inspection::InspectionReason;
+            if view.is_tombstone() {
+                lines.push(render_pending_row(view, now_ms));
+                continue;
+            }
+            let label = match view.invalidated_reason {
+                Some(InspectionReason::PolicyResigned) => POLICY_RESIGNED_LABEL,
+                Some(InspectionReason::EnrolledSignerMismatch) => SIGNER_CHANGED_LABEL,
+                _ if view.revoked => "Revoked",
+                _ => SPENT_LABEL,
+            };
+            lines.push(render_row(view, label, None));
         }
     }
     if !include_expired && data.expired_count > 0 {
         lines.push(format!(
-            "({} expired entr{} not shown; run `approve gc` to clear)",
+            "({} expired entr{} not shown; run `stellar-agent approve gc --profile {}` to clear)",
             data.expired_count,
-            if data.expired_count == 1 { "y" } else { "ies" }
+            if data.expired_count == 1 { "y" } else { "ies" },
+            shell_word(store_name)
         ));
     }
     lines.join("\n")
 }
 
-fn print_success(
-    envelope: &Envelope<ListData>,
-    format: OutputFormat,
-    now_ms: u64,
-    include_expired: bool,
-) {
+fn print_error(err: &WalletError, format: OutputFormat) {
     match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(data) = &envelope.data {
-                let table = render_table(data, now_ms, include_expired);
-                #[cfg(test)]
-                RENDERED_TABLES.with(|tables| tables.borrow_mut().push(table.clone()));
-                println!("{table}");
-            }
+        OutputFormat::Table => {
+            print_table_error(err.code(), &escape_for_terminal(&err.message()));
         }
-        // `OutputFormat` is `#[non_exhaustive]`; unrecognised future variants
-        // fall back to JSON rather than silently joining the table branch.
-        _ => render_json(envelope),
+        _ => render_json(&Envelope::<()>::err(err)),
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tables rendered by `print_success` on the calling thread, oldest first.
-    static RENDERED_TABLES: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table =>
-        {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(err) = &envelope.error {
-                let safe_msg = escape_for_terminal(&err.message);
-                println!("Error: {} — {}", err.code, safe_msg);
-            }
-        }
-        _ => render_json(envelope),
-    }
-}
-
-/// Renders one `--output table` row: nonce, kind, one-line summary, expiry.
+/// Renders one table row.
 ///
-/// Live entries show `(expires in <duration>)` relative to `now_ms`, the same
-/// snapshot timestamp used to compute `view.expired`. Expired entries show
-/// `(expired)`.
-///
-/// Every interpolated field passes through [`escape_for_terminal`] before
-/// being written: the summary values are decoded from an agent-built
-/// envelope and the reason comes from the policy, so neither may reach the
-/// terminal unsanitised.
+/// Every stored text passes through [`escape_for_terminal`]. Summary values are untrusted request
+/// data and the reason comes from the policy, so neither may control the terminal.
+/// `now_ms` must be the time of the snapshot, or the row can contradict `view.expired`.
 fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
-    let nonce = escape_for_terminal(&view.approval_nonce);
-    let kind = escape_for_terminal(view.kind_name);
-    let summary = escape_for_terminal(&render_summary_line(view));
-    let expiry = if view.expired {
+    // Inconsistent entries name the original kind in words, spent entries use the label of the
+    // pages. All others keep the kind name of the JSON output.
+    let kind = match &view.summary {
+        ApprovalSummaryView::Inconsistent {
+            original_kind_name, ..
+        } => ApprovalKind::shown_name(original_kind_name),
+        ApprovalSummaryView::Consumed { .. } => SPENT_LABEL,
+        _ => view.kind_name,
+    };
+    let mut expiry = if view.expired {
         "(expired)".to_owned()
     } else {
         format!(
@@ -298,21 +202,38 @@ fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
             format_expires_in(view.expires_at_unix_ms, now_ms)
         )
     };
+    if view.attested {
+        expiry.insert_str(0, "approved  ");
+    }
+    render_row(view, kind, Some(expiry))
+}
+
+fn render_row(view: &PendingApprovalView, kind: &str, expiry: Option<String>) -> String {
+    let nonce = escape_for_terminal(&view.approval_nonce);
+    let kind = escape_for_terminal(kind);
+    let summary = escape_for_terminal(&render_summary_line(view));
     let reason = view
         .reason
         .as_deref()
         .map(|reason| format!("  reason: {}", escape_for_terminal(reason)))
         .unwrap_or_default();
-    format!("{nonce}  {kind:<24}  {summary}{reason}  {expiry}")
+    let mut row = format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}");
+    if let Some(expiry) = expiry {
+        row.push_str("  ");
+        row.push_str(&expiry);
+    }
+    row
 }
 
-/// The base-account note of a muxed destination, or nothing without one.
+/// Width of the kind column, in characters. It is wider than the longest kind name (22).
+const KIND_COLUMN_WIDTH: usize = 24;
+
 fn base_account_note(base: Option<&str>) -> String {
     base.map(|base| format!(" (base account {base})"))
         .unwrap_or_default()
 }
 
-/// Renders a one-line, non-secret summary for a [`PendingApprovalView`].
+/// Renders the summary of one entry. The caller escapes the result.
 fn render_summary_line(view: &PendingApprovalView) -> String {
     match &view.summary {
         ApprovalSummaryView::Payment {
@@ -325,9 +246,10 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay up to {amount_stroops} stroops {asset} to {to}{}, who receives at least \
-             {dest_amount} stroops {dest_asset}, memo {}",
+            "pay up to {} of {asset} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
+            amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
+            amount_with_stroops(i128::from(*dest_amount), dest_asset),
             memo.display()
         ),
         ApprovalSummaryView::Payment {
@@ -338,7 +260,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay {amount_stroops} stroops {asset} to {to}{}, memo {}",
+            "pay {} of {asset} to {to}{}, memo {}",
+            amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             memo.display()
         ),
@@ -351,7 +274,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             ..
         } => {
             let issuer = stellar_agent_core::approval::store::redact_g_strkey(asset_issuer);
-            let limit = format_trustline_limit(*limit_stroops);
+            let limit = format_trustline_limit(*limit_stroops, asset_code);
             format!(
                 "trustline {asset_code}:{issuer} limit {limit} for {holder}, memo {}",
                 memo.display()
@@ -364,7 +287,10 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } => format!("claim {balance_id_strkey}, memo {}", memo.display()),
         ApprovalSummaryView::Inconsistent {
             original_kind_name, ..
-        } => format!("inconsistent {original_kind_name}: cannot be approved"),
+        } => format!(
+            "inconsistent {}: cannot be approved",
+            ApprovalKind::shown_name(original_kind_name)
+        ),
         ApprovalSummaryView::SignWithPasskey {
             smart_account_redacted,
             rp_id,
@@ -389,10 +315,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             base_account_note(destination_base.as_deref())
         ),
         ApprovalSummaryView::TrustlineClawbackOptIn {
-            code,
-            issuer_redacted,
-            ..
-        } => format!("clawback opt-in for {code}:{issuer_redacted}"),
+            code, asset_issuer, ..
+        } => format!("clawback opt-in for {code}:{asset_issuer}"),
         ApprovalSummaryView::RuleProposal {
             smart_account_redacted,
             summary_line,
@@ -407,41 +331,58 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } => format!(
             "authorize {amount} base units {currency} from {payer_redacted} to {recipient_redacted}"
         ),
+        ApprovalSummaryView::X402Payment {
+            payee,
+            amount,
+            asset,
+            ..
+        } => format!("x402 payment of {amount} base units of {asset} to {payee}"),
         ApprovalSummaryView::Rejected { original_kind_name } => {
-            format!("rejected ({original_kind_name})")
+            format!(
+                "rejected ({})",
+                ApprovalKind::shown_name(original_kind_name)
+            )
         }
-        // An x402 tombstone identifies the payment with a network-specific digest.
+        // The digest of an x402 payment is no transaction hash.
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
             outcome,
         } if original_kind_name == "X402Payment" => format!(
-            "spent ({original_kind_name}), payment digest {tx_hash_redacted}, outcome {outcome}"
+            "spent ({}), payment digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
         ),
-        // A rule-proposal tombstone holds the proposal digest the operator
-        // attested, written before the install sends anything.
+        // Written before the install sends anything, so there is no transaction hash.
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
             outcome,
         } if original_kind_name == "RuleProposalSimulated" => format!(
-            "spent ({original_kind_name}), proposal digest {tx_hash_redacted}, outcome {outcome}"
+            "spent ({}), proposal digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
+        ),
+        // An MPP tombstone holds the subject digest of the approval, written
+        // before the charge is signed.
+        ApprovalSummaryView::Consumed {
+            original_kind_name,
+            tx_hash_redacted,
+            outcome,
+        } if original_kind_name == "MppChargeSimulated" => format!(
+            "spent ({}), charge digest {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
         ),
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
             outcome,
-        } => format!("spent ({original_kind_name}) on {tx_hash_redacted}, outcome {outcome}"),
-        // `ApprovalSummaryView` is `#[non_exhaustive]`; a future variant
-        // falls back to the entry's own kind name rather than failing to build.
+        } => format!(
+            "spent ({}) on {tx_hash_redacted}, outcome {outcome}",
+            ApprovalKind::shown_name(original_kind_name)
+        ),
         _ => format!("({} entry)", view.kind_name),
     }
 }
 
-/// Formats the remaining time until `expires_at_unix_ms`, relative to
-/// `reference_unix_ms`, as a compact `"<n>m<n>s"` / `"<n>s"` string.
-///
-/// `reference_unix_ms` is the snapshot timestamp passed by [`render_pending_row`].
 fn format_expires_in(expires_at_unix_ms: u64, reference_unix_ms: u64) -> String {
     let remaining_ms = expires_at_unix_ms.saturating_sub(reference_unix_ms);
     let total_secs = remaining_ms / 1_000;
@@ -453,10 +394,6 @@ fn format_expires_in(expires_at_unix_ms: u64, reference_unix_ms: u64) -> String 
         format!("{seconds}s")
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -470,6 +407,8 @@ mod tests {
     const SOURCE_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
     const DEST_G: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
     const USDC_ISSUER_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    /// A lifetime that a row shows as `expires in 1m00s`.
+    const ONE_MINUTE_MS: u64 = 60_000;
 
     use serial_test::serial;
     use stellar_agent_core::approval::{
@@ -481,6 +420,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::common::render::take_rendered_raw_for_test;
 
     fn uid() -> String {
         process_uid_for_attestation().expect("UID available on test host")
@@ -517,8 +457,6 @@ mod tests {
         assert_eq!(format_expires_in(1_000, 5_000), "0s");
     }
 
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
-
     // ── run(): JSON shape, empty + populated ─────────────────────────────────
 
     #[tokio::test]
@@ -532,14 +470,14 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let dir = default_approval_dir().unwrap();
         assert_eq!(dir, home.path().join("approvals"));
-        let profile = "__stellar_agent_approve_test_list_empty";
-        let path = dir.join(format!("{profile}.toml"));
+        let path = super::super::common::approval_store_path("default").unwrap();
         assert!(!path.exists());
 
         let args = ListArgs {
-            profile: Some(profile.to_owned()),
+            profile: None,
             output: OutputFormat::Json,
             include_expired: false,
         };
@@ -551,6 +489,187 @@ mod tests {
         assert_eq!(rendered[0]["data"]["pending"], serde_json::json!([]));
         assert_eq!(rendered[0]["data"]["resolved"], serde_json::json!([]));
         assert_eq!(rendered[0]["data"]["expired_count"], 0);
+
+        // An unreadable clock refuses through the format-aware error renderer.
+        let clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "system clock is before UNIX_EPOCH".to_owned(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let args = ListArgs {
+            profile: None,
+            output: OutputFormat::Json,
+            include_expired: false,
+        };
+        assert_eq!(run(args).await, 1);
+        drop(clock);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["error"]["code"], "approval.clock_error");
+
+        let args = ListArgs {
+            profile: Some("../escape".to_owned()),
+            output: OutputFormat::Table,
+            include_expired: false,
+        };
+        assert_eq!(run(args).await, 1);
+        let rendered = take_rendered_raw_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert!(
+            rendered[0].starts_with("Error: validation.config_invalid — "),
+            "{rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_refuses_an_unknown_profile() {
+        super::super::common::assert_unknown_profile_refused(async |profile| {
+            run(ListArgs {
+                profile,
+                output: OutputFormat::Json,
+                include_expired: false,
+            })
+            .await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_works_with_a_profile_that_does_not_load() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        crate::common::refusal_log_fixture::write_malformed_default_profile(home.path());
+
+        crate::common::render::take_rendered_for_test();
+        let code = run(ListArgs {
+            profile: Some("default".to_owned()),
+            output: OutputFormat::Json,
+            include_expired: false,
+        })
+        .await;
+        assert_eq!(code, 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["data"]["profile"], "default");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_does_not_refuse_what_it_cannot_inspect() {
+        let args = || ListArgs {
+            profile: Some("unsaved".to_owned()),
+            output: OutputFormat::Json,
+            include_expired: false,
+        };
+        {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            std::fs::write(fixture.sandbox.path().join("profiles"), "").unwrap();
+            assert_eq!(run(args()).await, 0);
+        }
+        #[cfg(unix)]
+        {
+            let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+            std::fs::write(default_approval_dir().unwrap(), "").unwrap();
+            assert_eq!(run(args()).await, 1);
+            fixture.assert_refusal(Some("approval.store_open_failed"), &[]);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(clock)]
+    #[serial]
+    async fn list_marks_revoked_approvals_and_reports_an_unreadable_window() {
+        use super::super::revoke::tests::Fixture;
+        use stellar_agent_approval_ui::decision::RevocationAccess;
+        use stellar_agent_core::timefmt::{MockClock, test_clock};
+
+        for (consented, used) in [(false, false), (true, false), (true, true)] {
+            let mut f = Fixture::new();
+            if consented {
+                f.consent();
+            }
+            if used {
+                f.store
+                    .mint_authorization(f.core.profile(), &f.mint())
+                    .unwrap();
+            }
+            let profile = Some(f.core.name().to_owned());
+            let nonce = &f.entry.approval_nonce;
+            f.access()
+                .revoke(nonce, stellar_agent_core::approval::Surface::Cli, None)
+                .unwrap();
+            let list = async |output, include_expired| {
+                take_rendered_raw_for_test();
+                assert_eq!(
+                    run(ListArgs {
+                        profile: profile.clone(),
+                        output,
+                        include_expired
+                    })
+                    .await,
+                    0
+                );
+                take_rendered_raw_for_test().pop().unwrap()
+            };
+            for expired in [false, true] {
+                let expiry = f.entry.expires_at_unix_ms;
+                let _clock = expired.then(|| {
+                    test_clock::install(std::sync::Arc::new(MockClock::new(move || Ok(expiry))))
+                });
+                let value: serde_json::Value =
+                    serde_json::from_str(&list(OutputFormat::Json, expired).await).unwrap();
+                let data = &value["data"];
+                assert_eq!(data["pending"], serde_json::json!([]), "{value}");
+                assert!(data.get("revocations_checked").is_none());
+                let row = &data["resolved"][0];
+                assert_eq!(row["approval_nonce"], *nonce);
+                assert_eq!(
+                    row.get("revoked"),
+                    (!used).then_some(&serde_json::Value::Bool(true))
+                );
+                assert!(row.get("invalidated_reason").is_none());
+                assert_eq!(row["attested"], consented);
+                assert_eq!(row["expired"], expired);
+                let table = list(OutputFormat::Table, expired).await;
+                let label = if used { "Spent" } else { "Revoked" };
+                assert!(
+                    table.contains(&format!("Resolved\n{nonce}  {label}")),
+                    "{table}"
+                );
+                assert!(!table.contains("expires in"), "{table}");
+                assert!(!table.contains("(expired)"), "{table}");
+            }
+            let key = &f.core.profile().policy_window_state_key_id;
+            let lock = || {
+                stellar_agent_test_support::keyring_mock::inject_error(
+                    &key.service,
+                    &key.account,
+                    keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+                )
+                .unwrap()
+            };
+            lock();
+            let value: serde_json::Value =
+                serde_json::from_str(&list(OutputFormat::Json, false).await).unwrap();
+            assert_eq!(value["data"]["revocations_checked"], false, "{value}");
+            assert_eq!(value["data"]["pending"][0]["approval_nonce"], *nonce);
+            lock();
+            let table = list(OutputFormat::Table, false).await;
+            assert!(
+                table
+                    .ends_with("(revoked approvals are not marked: submission.record_unavailable)"),
+                "{table}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -569,7 +688,7 @@ mod tests {
         let profile = "__stellar_agent_approve_test_list_populated";
         let path = dir.join(format!("{profile}.toml"));
 
-        let now_ms = timefmt::now_unix_ms().unwrap();
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let pending_nonce;
         let rejected_nonce;
         let consumed_nonce;
@@ -616,6 +735,8 @@ mod tests {
             "expected resolved array: {data}"
         );
         let resolved = data["resolved"].as_array().unwrap();
+        assert_eq!(data["revocations_checked"], false, "missing profile");
+        assert!(resolved.iter().all(|row| row.get("revoked").is_none()));
         assert_eq!(pending.len(), 1, "only non-tombstone in pending: {data}");
         assert_eq!(pending[0]["approval_nonce"], pending_nonce);
         assert_eq!(pending[0]["kind_name"], "PaymentSimulated");
@@ -631,6 +752,35 @@ mod tests {
                 .any(|v| v["approval_nonce"] == consumed_nonce && v["kind_name"] == "Consumed")
         );
         assert_eq!(data["expired_count"], 0);
+
+        let standard = stellar_agent_core::profile::Profile::builder_testnet_named(
+            profile, "list", SOURCE_G, "nonce", profile,
+        )
+        .build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            profile,
+            &standard,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+        let trace = home.path().join("trace");
+        let _trace = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            "STELLAR_AGENT_TEST_INIT_TRACE",
+            Some(trace.as_os_str()),
+        );
+        assert_eq!(
+            run(ListArgs {
+                profile: Some(profile.into()),
+                output: OutputFormat::Json,
+                include_expired: false
+            })
+            .await,
+            0
+        );
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert!(rendered[0]["data"].get("revocations_checked").is_none());
+        assert_eq!(rendered[0]["data"]["pending"], data["pending"]);
+        assert!(!trace.exists(), "a standard list needs no keyring");
     }
 
     #[tokio::test]
@@ -649,7 +799,7 @@ mod tests {
         let profile = "__stellar_agent_approve_test_list_expired_filter";
         let path = dir.join(format!("{profile}.toml"));
 
-        let now_ms = timefmt::now_unix_ms().unwrap();
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store.insert(make_payment_entry(1), now_ms).unwrap(); // TTL=1ms
@@ -735,18 +885,18 @@ mod tests {
         for (include_expired, expected) in [
             (
                 false,
-                "No pending approvals.\n(2 expired entries not shown; run `approve gc` to clear)"
+                "No pending approvals.\n(2 expired entries not shown; run `stellar-agent approve gc --profile __stellar_agent_approve_test_list_table` to clear)"
                     .to_owned(),
             ),
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (PaymentSimulated)  (expired)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
         ] {
-            RENDERED_TABLES.with(|tables| tables.borrow_mut().clear());
+            take_rendered_raw_for_test();
             let code = run(ListArgs {
                 profile: Some(profile.to_owned()),
                 output: OutputFormat::Table,
@@ -754,8 +904,11 @@ mod tests {
             })
             .await;
             assert_eq!(code, 0, "include_expired={include_expired}");
-            let tables = RENDERED_TABLES.with(|tables| std::mem::take(&mut *tables.borrow_mut()));
-            assert_eq!(tables, vec![expected], "include_expired={include_expired}");
+            assert_eq!(
+                take_rendered_raw_for_test(),
+                [expected],
+                "include_expired={include_expired}"
+            );
         }
     }
 
@@ -781,11 +934,13 @@ mod tests {
 
         let pending_only = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![pending_view.clone()],
                 resolved: vec![],
                 expired_count: 0,
             },
+            "default",
             now_ms,
             false,
         );
@@ -793,11 +948,13 @@ mod tests {
 
         let both = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![pending_view],
                 resolved: vec![consumed_view.clone(), rejected_view],
                 expired_count: 0,
             },
+            "default",
             now_ms,
             false,
         );
@@ -807,18 +964,20 @@ mod tests {
         );
         let (before, after) = both.split_once("\n\nResolved\n").unwrap();
         assert!(before.contains("PaymentSimulated"), "{before}");
-        assert!(!before.contains("spent (PaymentSimulated)"), "{before}");
-        assert!(!before.contains("rejected (PaymentSimulated)"), "{before}");
-        assert!(after.contains("spent (PaymentSimulated)"), "{after}");
-        assert!(after.contains("rejected (PaymentSimulated)"), "{after}");
+        assert!(!before.contains("spent (payment)"), "{before}");
+        assert!(!before.contains("rejected (payment)"), "{before}");
+        assert!(after.contains("spent (payment)"), "{after}");
+        assert!(after.contains("rejected (payment)"), "{after}");
 
         let resolved_only = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![],
                 resolved: vec![consumed_view],
                 expired_count: 1,
             },
+            "default",
             now_ms,
             false,
         );
@@ -828,17 +987,19 @@ mod tests {
         );
         assert!(resolved_only.contains("\n\nResolved\n"), "{resolved_only}");
         assert!(
-            resolved_only.contains("(1 expired entry not shown; run `approve gc` to clear)"),
+            resolved_only.contains("(1 expired entry not shown; run `stellar-agent approve gc --profile default` to clear)"),
             "{resolved_only}"
         );
 
         let unsaved_plural = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: None,
                 pending: vec![],
                 resolved: vec![],
                 expired_count: 2,
             },
+            stellar_agent_test_support::command_text::NAME_TO_QUOTE,
             now_ms,
             false,
         );
@@ -847,7 +1008,9 @@ mod tests {
             "{unsaved_plural}"
         );
         assert!(
-            unsaved_plural.contains("(2 expired entries not shown; run `approve gc` to clear)"),
+            unsaved_plural.contains(
+                r#"(2 expired entries not shown; run `stellar-agent approve gc --profile 'it'"'"'s mine'` to clear)"#
+            ),
             "{unsaved_plural}"
         );
     }
@@ -924,27 +1087,27 @@ mod tests {
         assert!(expired_rejected.expired);
 
         let expected_live_pending = format!(
-            "{}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
             live_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_expired_pending = format!(
-            "{}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)",
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
-            "{}  {:<24}  spent (PaymentSimulated) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
-            live_consumed.approval_nonce, "Consumed"
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (payment) on {live_tx_redacted}, outcome confirmed  (expires in 1m00s)",
+            live_consumed.approval_nonce, "Spent"
         );
         let expected_expired_consumed = format!(
-            "{}  {:<24}  spent (PaymentSimulated) on {expired_tx_redacted}, outcome confirmed  (expired)",
-            expired_consumed.approval_nonce, "Consumed"
+            "{}  {:<KIND_COLUMN_WIDTH$}  spent (payment) on {expired_tx_redacted}, outcome confirmed  (expired)",
+            expired_consumed.approval_nonce, "Spent"
         );
         let expected_live_rejected = format!(
-            "{}  {:<24}  rejected (PaymentSimulated)  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (payment)  (expires in 1m00s)",
             live_rejected.approval_nonce, "Rejected"
         );
         let expected_expired_rejected = format!(
-            "{}  {:<24}  rejected (PaymentSimulated)  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  rejected (payment)  (expired)",
             expired_rejected.approval_nonce, "Rejected"
         );
 
@@ -975,6 +1138,7 @@ mod tests {
 
         let table = render_table(
             &ListData {
+                revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![live_pending, expired_pending],
                 resolved: vec![
@@ -985,6 +1149,7 @@ mod tests {
                 ],
                 expired_count: 3,
             },
+            "default",
             NOW_MS,
             true,
         );
@@ -1013,12 +1178,12 @@ mod tests {
             (
                 false,
                 1,
-                "No pending approvals for profile 'default'.\n(1 expired entry not shown; run `approve gc` to clear)",
+                "No pending approvals for profile 'default'.\n(1 expired entry not shown; run `stellar-agent approve gc --profile default` to clear)",
             ),
             (
                 false,
                 3,
-                "No pending approvals for profile 'default'.\n(3 expired entries not shown; run `approve gc` to clear)",
+                "No pending approvals for profile 'default'.\n(3 expired entries not shown; run `stellar-agent approve gc --profile default` to clear)",
             ),
             (true, 0, "No pending approvals for profile 'default'."),
             (true, 1, "No pending approvals for profile 'default'."),
@@ -1026,11 +1191,13 @@ mod tests {
         ] {
             let rendered = render_table(
                 &ListData {
+                    revocations_checked: None,
                     profile: Some("default".to_owned()),
                     pending: vec![],
                     resolved: vec![],
                     expired_count,
                 },
+                "default",
                 NOW_MS,
                 include_expired,
             );
@@ -1057,7 +1224,7 @@ mod tests {
         store.insert(entry, created_at_unix_ms).unwrap();
 
         let nine_minutes_later = created_at_unix_ms + 9 * 60 * 1_000;
-        let view = store
+        let mut view = store
             .snapshot(nine_minutes_later)
             .into_iter()
             .next()
@@ -1066,6 +1233,11 @@ mod tests {
         assert!(
             row.contains("1m00s"),
             "row must show ~1 remaining minute, not the full 10-minute TTL: {row}"
+        );
+        view.attested = true;
+        assert_eq!(
+            render_pending_row(&view, nine_minutes_later),
+            row.replace("(expires", "approved  (expires")
         );
     }
 
@@ -1112,7 +1284,7 @@ mod tests {
         for (limit, shown) in [
             (None, "unlimited"),
             (Some(0), "0 stroops (removes the trustline)"),
-            (Some(123456789), "123456789 stroops"),
+            (Some(123456789), "12.3456789 USDC (123456789 stroops)"),
         ] {
             let dir = TempDir::new().unwrap();
             let mut store = PendingApprovalStore::open(dir.path().join("trustline.toml")).unwrap();
@@ -1147,10 +1319,29 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
         store.insert(make_payment_entry(DEFAULT_TTL_MS), 0).unwrap();
-        let view = store.snapshot(0).into_iter().next().unwrap();
+        let mut view = store.snapshot(0).into_iter().next().unwrap();
         assert_eq!(
             render_summary_line(&view),
-            format!("pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"")
+            format!("pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"")
+        );
+
+        // Path payment
+        let received = format!("USDC:{USDC_ISSUER_G}");
+        if let ApprovalSummaryView::Payment {
+            dest_asset,
+            dest_amount_stroops,
+            ..
+        } = &mut view.summary
+        {
+            *dest_asset = Some(received.clone());
+            *dest_amount_stroops = Some(2_500_000);
+        }
+        assert_eq!(
+            render_summary_line(&view),
+            format!(
+                "pay up to 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, who receives at least \
+                 0.25 USDC (2500000 stroops) of {received}, memo text \"hi\""
+            )
         );
 
         // Rejected tombstone
@@ -1280,7 +1471,29 @@ mod tests {
         let (view, redacted) = consumed_view(entry);
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (X402Payment), payment digest {redacted}, outcome confirmed")
+            format!("spent (x402 payment), payment digest {redacted}, outcome confirmed")
+        );
+    }
+
+    /// An open x402 row shows the amount and both addresses in full.
+    #[test]
+    fn an_open_x402_row_shows_its_terms() {
+        let entry = fixtures::x402_pending_on_chain(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            fixtures::sc_contract(4),
+            fixtures::sc_contract(5),
+            ONE_MINUTE_MS,
+        );
+        let now_ms = entry.created_at_unix_ms;
+        let view = PendingApprovalView::from_entry(&entry, now_ms);
+        assert_eq!(
+            render_pending_row(&view, now_ms),
+            format!(
+                "{}  {:<KIND_COLUMN_WIDTH$}  x402 payment of 10 base units of \
+                 CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3 to \
+                 CACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQLC2U  (expires in 1m00s)",
+                entry.approval_nonce, "X402Payment"
+            )
         );
     }
 
@@ -1313,8 +1526,58 @@ mod tests {
         let (view, redacted) = consumed_view(entry);
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (RuleProposalSimulated), proposal digest {redacted}, outcome confirmed")
+            format!("spent (rule proposal), proposal digest {redacted}, outcome confirmed")
         );
+    }
+
+    /// A consumed MPP approval names its value as the charge digest.
+    #[test]
+    fn a_consumed_mpp_approval_names_the_charge_digest() {
+        let (view, redacted) = consumed_view(stellar_agent_core::approval::fixtures::mpp_pending());
+        assert_eq!(
+            render_summary_line(&view),
+            format!("spent (charge), charge digest {redacted}, outcome confirmed")
+        );
+    }
+
+    /// A closed or inconsistent row names the kind in words, and an open row
+    /// keeps the stored name in its column.
+    #[test]
+    fn closed_rows_name_the_kind_in_words() {
+        let dir = TempDir::new().unwrap();
+        let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
+        store.insert(make_payment_entry(DEFAULT_TTL_MS), 0).unwrap();
+        let mut view = store.snapshot(0).remove(0);
+        assert!(render_pending_row(&view, 0).contains("  PaymentSimulated  "));
+        for (name, shown) in fixtures::SHOWN_KIND_NAMES {
+            let shown = if shown.contains('\u{1b}') {
+                r"<b>\u{202e}\u{1b}[2K"
+            } else {
+                shown
+            };
+            let original_kind_name = name.to_owned();
+            view.summary = ApprovalSummaryView::Inconsistent {
+                original_kind_name: original_kind_name.clone(),
+                reason: String::new(),
+            };
+            let row = render_pending_row(&view, 0);
+            let cells = format!(
+                "  {shown:<KIND_COLUMN_WIDTH$}  inconsistent {shown}: cannot be approved  "
+            );
+            assert!(row.contains(&cells), "{row}");
+            view.summary = ApprovalSummaryView::Rejected {
+                original_kind_name: original_kind_name.clone(),
+            };
+            let row = render_pending_row(&view, 0);
+            assert!(row.contains(&format!("  rejected ({shown})  ")), "{row}");
+            view.summary = ApprovalSummaryView::Consumed {
+                original_kind_name,
+                tx_hash_redacted: "abab".to_owned(),
+                outcome: "unknown".to_owned(),
+            };
+            let row = render_pending_row(&view, 0);
+            assert!(row.contains(&format!("  spent ({shown})")), "{row}");
+        }
     }
 
     /// Every other consumed approval keeps the transaction wording.
@@ -1323,7 +1586,7 @@ mod tests {
         let (view, redacted) = consumed_view(make_payment_entry(DEFAULT_TTL_MS));
         assert_eq!(
             render_summary_line(&view),
-            format!("spent (PaymentSimulated) on {redacted}, outcome confirmed")
+            format!("spent (payment) on {redacted}, outcome confirmed")
         );
     }
     #[test]
@@ -1384,7 +1647,7 @@ mod tests {
             0,
             10,
             stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
-            60_000,
+            ONE_MINUTE_MS,
         )
         .unwrap();
         let dir = tempfile::TempDir::new().unwrap();
@@ -1451,12 +1714,12 @@ mod tests {
             .collect()
     }
 
-    /// The digests of [`rendered_list_outputs`] as the base tree renders them.
+    /// The pinned digests of [`rendered_list_outputs`].
     const BASE_LIST_OUTPUTS: &[&str] = &[
-        "187b3d08ab53185bbff73e3a0a7efd228db1acd34e48dbfceb787558b46b5778",
-        "e1be7985f1ecc8301ee9de9a756558519304e597c3e484e2cac0926fa0d94919",
-        "84709417b1bc89d97f0644226f85ad0b64b72fc6ad24735451468e0c0a24f36d",
-        "5c369cfacd99f2d6e5757faed755e35a931e9d00858bd2a2eb5328687bd7b042",
+        "d478e438e02bc230cddb4098a03441e4b29535ba173ea233f0ac16a11363a942",
+        "981c0a6fb81527d3d8f8367cd0d169843dd32957e57ac557ed950b96196f6a77",
+        "143a626ceff7975f1a460ef4a7b0f073e02f385235b039afc80fc9f18f59e004",
+        "72c3fd5db150991a6340f8ea833424d63e7777a30d9f821c69310606667d9fed",
     ];
 
     #[test]
@@ -1641,6 +1904,24 @@ mod tests {
         (view, html, line, String::from_utf8(sink).unwrap())
     }
 
+    /// The `approve list` row of a clawback opt-in shows the whole issuer.
+    #[test]
+    #[serial_test::serial]
+    fn clawback_opt_in_row_shows_the_whole_issuer() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let entry = stellar_agent_core::approval::fixtures::clawback_opt_in_pending(
+            "stellar:testnet",
+            CONSENT_G,
+        );
+        let (_, _, line, _) = rendered(&entry);
+        assert!(
+            line.contains(&format!("clawback opt-in for USDC:{CONSENT_G}")),
+            "{line}"
+        );
+    }
+
     /// A toolset grant to G or to the maximum-ID M shows the complete
     /// address on the page, the list line, and the prompt; M shows its base
     /// row and G shows none.
@@ -1666,6 +1947,10 @@ mod tests {
         assert!(!line.contains("base account"), "{line}");
         assert!(
             run.contains(&format!("  Destination:       {CONSENT_G}\n")),
+            "{run}"
+        );
+        assert!(
+            run.contains(&format!("  Package SHA-256:   {}\n", "d".repeat(12))),
             "{run}"
         );
         assert!(!run.contains("Base account"), "{run}");

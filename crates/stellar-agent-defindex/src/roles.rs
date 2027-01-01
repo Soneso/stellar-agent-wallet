@@ -1,114 +1,66 @@
-//! DeFindex vault role getter reads and self-managed detection.
-//!
-//! # What this module does
-//!
-//! Provides [`read_vault_roles`] — step 3 of the ordered trust gate — which
-//! reads all four role addresses from the vault's instance storage and
-//! constructs a [`VaultRolesSnapshot`].
-//!
-//! # Role data keys
-//!
-//! `RolesDataKey` is a `#[contracttype]` enum with four unit variants
-//! defined by the DeFindex vault access module:
-//!
-//! ```text
-//! enum RolesDataKey {
-//!     EmergencyManager, // Role: 0
-//!     VaultFeeReceiver, // Role: 1
-//!     Manager,          // Role: 2
-//!     RebalanceManager, // Role: 3
-//! }
-//! ```
-//!
-//! Each variant encodes as `ScVal::Vec([Symbol("EmergencyManager")])`, etc.,
-//! per the `soroban-sdk-macros 22.0.3` unit-variant encoding (same as
-//! `DataKey::Upgradable`).
-//!
-//! All four are stored in instance storage (same as `DataKey::Upgradable`).
-//!
-//! # Self-managed detection
-//!
-//! A vault is **self-managed** when the `depositor` address (`from` arg) equals
-//! `Manager` AND neither `EmergencyManager` nor `RebalanceManager` holds a
-//! DIFFERENT address.  `VaultFeeReceiver` is disclose-only.
-//!
-//! If the vault has a third-party `EmergencyManager` or `RebalanceManager`,
-//! it is **delegated** and the wallet emits a disclosure warning.
+//! The roles of a vault, and what they mean for the user.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::scval::scval_variant_name;
-use stellar_agent_network::StellarRpcClient;
-use stellar_agent_xdr_limits::untrusted_decode_limits;
-use stellar_strkey::Contract;
-use stellar_xdr::{
-    ContractDataDurability, Hash, LedgerEntryData, LedgerKey, LedgerKeyContractData, ReadXdr,
-    ScAddress, ScVal,
-};
+use stellar_xdr::{ScMap, ScVal};
 
 use crate::storage::{VaultStorageFetchError, build_unit_variant_scval_key, sc_address_to_strkey};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VaultRolesSnapshot
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of the four DeFindex vault roles, read after the ordered gate passes.
+/// The holders of the four vault roles.
 ///
-/// Holds first-5-last-5 redacted versions of each role address for display,
-/// plus the raw C-strkey for self-managed comparison.
+/// Each address exists in full, for comparison, and shortened, for display.
+/// `None` means that the vault stores no such role.
 #[derive(Debug, Clone)]
 pub struct VaultRolesSnapshot {
-    /// C-strkey address of the Manager role.
+    /// Address that manages the vault.
     pub manager: Option<String>,
-    /// First-5-last-5 redacted Manager address for display.
+    /// Shortened `manager`.
     pub manager_redacted: Option<String>,
-    /// C-strkey address of the EmergencyManager role.
+    /// Address with the EmergencyManager role.
     pub emergency_manager: Option<String>,
-    /// First-5-last-5 redacted EmergencyManager address for display.
+    /// Shortened `emergency_manager`.
     pub emergency_manager_redacted: Option<String>,
-    /// C-strkey address of the RebalanceManager role.
+    /// Address with the RebalanceManager role.
     pub rebalance_manager: Option<String>,
-    /// First-5-last-5 redacted RebalanceManager address for display.
+    /// Shortened `rebalance_manager`.
     pub rebalance_manager_redacted: Option<String>,
-    /// C-strkey address of the VaultFeeReceiver role (disclose-only).
+    /// Address that receives the vault's fees. It does not affect the management
+    /// mode.
     pub vault_fee_receiver: Option<String>,
-    /// First-5-last-5 redacted VaultFeeReceiver address for display.
+    /// Shortened `vault_fee_receiver`.
     pub vault_fee_receiver_redacted: Option<String>,
 }
 
-/// Whether the vault is self-managed or has third-party role holders.
+/// Who controls a vault, seen from the user's address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultManagementMode {
-    /// The depositor is the Manager and no third-party holds EmergencyManager
-    /// or RebalanceManager.
+    /// The user is the Manager, and no other address holds the EmergencyManager
+    /// or RebalanceManager role.
     SelfManaged,
-    /// A third-party address holds EmergencyManager, RebalanceManager, or both.
+    /// The user is the Manager, but another address holds one of these roles.
     Delegated {
-        /// Whether EmergencyManager is held by a third party.
+        /// Another address is EmergencyManager.
         third_party_emergency_manager: bool,
-        /// Whether RebalanceManager is held by a third party.
+        /// Another address is RebalanceManager.
         third_party_rebalance_manager: bool,
     },
-    /// The depositor address does not match the Manager role.
+    /// The user is not the Manager.
     NotManager,
 }
 
 impl VaultRolesSnapshot {
-    /// Determines the management mode for `depositor_address`.
+    /// Returns who controls the vault, seen from `depositor_address`.
     ///
-    /// Returns [`VaultManagementMode::NotManager`] when the depositor is not
-    /// the Manager.  Returns [`VaultManagementMode::SelfManaged`] when the
-    /// depositor is the Manager and neither EmergencyManager nor
-    /// RebalanceManager is held by a different address.
+    /// An absent EmergencyManager or RebalanceManager counts as no other party.
+    /// An absent Manager gives [`VaultManagementMode::NotManager`].
     #[must_use]
     pub fn management_mode(&self, depositor_address: &str) -> VaultManagementMode {
-        // Check if depositor is Manager.
         let is_manager = self.manager.as_deref() == Some(depositor_address);
 
         if !is_manager {
             return VaultManagementMode::NotManager;
         }
 
-        // Check for third-party EmergencyManager or RebalanceManager.
         let third_party_em = self
             .emergency_manager
             .as_deref()
@@ -128,9 +80,7 @@ impl VaultRolesSnapshot {
         }
     }
 
-    /// Returns a human-readable summary of the roles snapshot.
-    ///
-    /// Uses first-5-last-5 redacted addresses so full addresses never appear.
+    /// Returns the four roles as one line, with shortened addresses.
     #[must_use]
     pub fn disclosure_summary(&self) -> String {
         format!(
@@ -149,89 +99,17 @@ impl VaultRolesSnapshot {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// read_vault_roles
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads all four vault role addresses from the vault's instance storage.
-///
-/// This is **step 3** of the ordered trust gate.  Called ONLY after
-/// `verify_defindex_vault_wasm` (step 1) and `read_vault_upgradable_flag`
-/// (step 2) have both passed.
-///
-/// Reads the contract instance entry once via `getLedgerEntries`, then
-/// extracts all four role keys from the instance storage map.
+/// Reads the four roles from the instance storage of a vault.
 ///
 /// # Errors
 ///
-/// Returns [`VaultStorageFetchError`] on any RPC or XDR failure.
-pub async fn read_vault_roles(
-    vault_address: &str,
-    primary_rpc: &StellarRpcClient,
-) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
-    // ── 1. Build instance storage ledger key ─────────────────────────────────
-    let contract = Contract::from_string(vault_address).map_err(|e| {
-        VaultStorageFetchError::InvalidAddress {
-            reason: format!("{e}"),
-        }
-    })?;
-    let instance_key = LedgerKey::ContractData(LedgerKeyContractData {
-        contract: ScAddress::Contract(stellar_xdr::ContractId(Hash(contract.0))),
-        key: ScVal::LedgerKeyContractInstance,
-        durability: ContractDataDurability::Persistent,
-    });
+/// [`VaultStorageFetchError::XdrError`] when a role is not an address.
+pub fn read_vault_roles(storage_map: &ScMap) -> Result<VaultRolesSnapshot, VaultStorageFetchError> {
+    let manager = extract_address_from_map(storage_map, "Manager")?;
+    let emergency_manager = extract_address_from_map(storage_map, "EmergencyManager")?;
+    let rebalance_manager = extract_address_from_map(storage_map, "RebalanceManager")?;
+    let vault_fee_receiver = extract_address_from_map(storage_map, "VaultFeeReceiver")?;
 
-    // ── 2. Get ledger entries (single RPC call) ───────────────────────────────
-    let response = primary_rpc
-        .get_ledger_entries(&[instance_key])
-        .await
-        .map_err(|e| VaultStorageFetchError::LedgerFetchFailed {
-            reason: format!("{e}"),
-        })?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Err(VaultStorageFetchError::InstanceNotFound);
-    }
-
-    // ── 3. Decode the first entry as LedgerEntryData ─────────────────────────
-    // Bound depth + length: the RPC server is untrusted; `untrusted_decode_limits`
-    // bounds depth (500) and length (input byte count), refusing a depth-bomb DoS.
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        &entries[0].xdr,
-        untrusted_decode_limits(entries[0].xdr.len()),
-    )
-    .map_err(|e| VaultStorageFetchError::XdrError {
-        reason: format!("LedgerEntryData decode: {e}"),
-    })?;
-
-    let contract_data = match entry_data {
-        LedgerEntryData::ContractData(cd) => cd,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ContractData".to_owned(),
-            });
-        }
-    };
-
-    let instance = match contract_data.val {
-        ScVal::ContractInstance(ci) => ci,
-        _ => {
-            return Err(VaultStorageFetchError::XdrError {
-                reason: "expected ScVal::ContractInstance".to_owned(),
-            });
-        }
-    };
-
-    let storage_map = instance.storage.unwrap_or_default();
-
-    // ── 4. Extract each role from the instance storage map ──────────────────
-    let manager = extract_address_from_map(&storage_map, "Manager")?;
-    let emergency_manager = extract_address_from_map(&storage_map, "EmergencyManager")?;
-    let rebalance_manager = extract_address_from_map(&storage_map, "RebalanceManager")?;
-    let vault_fee_receiver = extract_address_from_map(&storage_map, "VaultFeeReceiver")?;
-
-    // ── 5. Build snapshot with redacted displays ─────────────────────────────
     Ok(VaultRolesSnapshot {
         manager_redacted: manager.as_deref().map(redact_strkey_first5_last5),
         emergency_manager_redacted: emergency_manager.as_deref().map(redact_strkey_first5_last5),
@@ -246,15 +124,8 @@ pub async fn read_vault_roles(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts an `Address` ScVal from an instance storage map by unit-variant key name.
-///
-/// Returns `None` if the key is absent.
 fn extract_address_from_map(
-    storage_map: &stellar_xdr::ScMap,
+    storage_map: &ScMap,
     variant_name: &str,
 ) -> Result<Option<String>, VaultStorageFetchError> {
     let key = build_unit_variant_scval_key(variant_name)?;
@@ -276,10 +147,6 @@ fn extract_address_from_map(
     }
     Ok(None)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

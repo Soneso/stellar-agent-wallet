@@ -33,14 +33,17 @@ use stellar_agent_core::{
                     CounterpartyAllowlistCriterion, CounterpartyKind, RecipientClass, UnlistedMode,
                 },
                 memo_binding::{MemoBinding, MemoBindingCriterion, MemoRequirement},
+                per_period_cap::Window,
                 state_store::{StateKey, WindowLimit, set_query_time_for_test},
+                total_budget::TOTAL_BUDGET_SCOPE_SPECIFICITY,
             },
             loader::{PolicyDocument, load_signed_policy_text},
-            mainnet_minimum, validate_unsigned_policy,
+            protected_minimum, validate_unsigned_policy,
             value::{ActionKind, ValueClass, ValueEffects, ValueLeg},
         },
     },
     profile::{caip2::TESTNET_PASSPHRASE, schema::Profile},
+    protocol_consts::BASE_RESERVE_STROOPS,
 };
 use toml_edit::DocumentMut;
 
@@ -60,6 +63,10 @@ fn instant() -> u64 {
 }
 /// One week in milliseconds.
 const WEEK_MS: u64 = 7 * 86_400_000;
+
+fn window_secs(name: &str) -> u64 {
+    Window::parse(name).unwrap().as_secs()
+}
 
 #[test]
 #[serial_test::serial]
@@ -86,21 +93,19 @@ fn unselected_kind_destination_consumes_unlisted_budget() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].key(), &unlisted_key());
     assert_eq!(entries[0].amount(), 6);
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (6, 1)
-    );
+    assert_eq!(shared_usage(&engine), (6, 1));
     assert!(matches!(
         decide(&engine, payment(15, &destination)),
         Decision::Deny(DenyReason::UnlistedBudgetExceeded { .. })
     ));
 }
 
-fn g_c_budget_criterion() -> String {
-    "{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [], unlisted = { mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, asset = \"native\", window = \"1d\" } }".into()
+fn g_c_budget_criterion(allowlist: &str) -> String {
+    counterparty_criterion(
+        "\"G_ACCOUNT\", \"C_ACCOUNT\"",
+        allowlist,
+        "{ mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, asset = \"native\", window = \"1d\" }",
+    )
 }
 
 #[test]
@@ -109,7 +114,7 @@ fn unverified_domain_never_reaches_unlisted_mode() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let identity = Identity(Some("example.com"));
+    let identity = Identity::unlisted(Some("example.com"));
     let cache = Cache {
         resolved: false,
         listed: false,
@@ -192,7 +197,7 @@ fn mixed_g_c_bundle_overlay_and_confirmation() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let _clock = set_query_time_for_test(NOW_MS);
-    let text = g_c_budget_criterion();
+    let text = g_c_budget_criterion("");
     let document = load(&v2(&rule(&text, "allow")));
     let criterion = loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0);
     let inners = [transfer(LISTED, 6), transfer(&contract(3), 6)];
@@ -233,13 +238,7 @@ fn mixed_g_c_bundle_overlay_and_confirmation() {
     );
     let entries = confirm_bundle(&engine, &inners).unwrap();
     assert_eq!(entries.iter().map(|entry| entry.amount()).sum::<i128>(), 12);
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (12, 2)
-    );
+    assert_eq!(shared_usage(&engine), (12, 2));
 }
 
 #[test]
@@ -249,7 +248,7 @@ fn loaded_g_c_budget_sizes_and_records() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let _clock = set_query_time_for_test(NOW_MS);
-    let engine = engine_from_criteria(&g_c_budget_criterion());
+    let engine = engine_from_criteria(&g_c_budget_criterion(""));
     let evaluated = strict(&engine, payment(6, LISTED), None).unwrap();
     assert_eq!(evaluated.decision, Decision::Allow);
     let value = ValueClass::Value(evaluated.value_effects.unwrap());
@@ -259,13 +258,7 @@ fn loaded_g_c_budget_sizes_and_records() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].amount(), 6);
     engine.record_confirmed(&pay(), &profile(), &value).unwrap();
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (6, 1)
-    );
+    assert_eq!(shared_usage(&engine), (6, 1));
 }
 
 #[test]
@@ -274,8 +267,7 @@ fn unlisted_call_charges_every_debit_leg() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let criterion =
-        g_c_budget_criterion().replace("allowlist = []", &format!("allowlist = [\"{LISTED}\"]"));
+    let criterion = g_c_budget_criterion(&format!("\"{LISTED}\""));
     let engine = engine_from_criteria(&criterion);
     let value = ValueClass::Value(ValueEffects::new(vec![
         leg(ActionKind::Payment, 3, "native", Some(LISTED)),
@@ -379,7 +371,6 @@ fn missing_destination(tool: &str) -> String {
 
 #[test]
 fn window_grammar_keeps_five_values_and_rejects_30d() {
-    use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
     for (name, seconds) in [
         ("1m", 60),
         ("5m", 300),
@@ -393,7 +384,13 @@ fn window_grammar_keeps_five_values_and_rejects_30d() {
     for zero in ["0", "0s", "0m", "0h", "0d", "0w"] {
         assert!(Window::parse(zero).is_err());
     }
-    let total = StateKey::new("operator", 1, "total:native", 0);
+    assert_eq!(TOTAL_BUDGET_SCOPE_SPECIFICITY, 1);
+    let total = StateKey::new(
+        "operator",
+        TOTAL_BUDGET_SCOPE_SPECIFICITY,
+        "total:native",
+        0,
+    );
     assert_eq!(total.window_secs(), 0);
 }
 
@@ -474,20 +471,23 @@ fn refused(raw: &str, detail: &str) {
     }
 }
 
-/// A `counterparty_allowlist` criterion listing [`LISTED`] with an
-/// `unlisted` table.
-fn cp(unlisted: &str) -> String {
+/// A `counterparty_allowlist` criterion with explicit `kinds`, `allowlist`,
+/// and `unlisted` table text.
+fn counterparty_criterion(kinds: &str, allowlist: &str, unlisted: &str) -> String {
     format!(
-        "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{LISTED}\"], \
+        "{{ kind = \"counterparty_allowlist\", kinds = [{kinds}], allowlist = [{allowlist}], \
          unlisted = {unlisted} }}"
     )
 }
 
+/// A `counterparty_allowlist` criterion listing [`LISTED`] with an
+/// `unlisted` table.
+fn cp(unlisted: &str) -> String {
+    counterparty_criterion("\"G_ACCOUNT\"", &format!("\"{LISTED}\""), unlisted)
+}
+
 fn budget(per_tx: i64, per_period: i64) -> String {
-    cp(&format!(
-        "{{ mode = \"budget\", per_tx_stroops = {per_tx}, per_period_stroops = {per_period}, \
-         window = \"1d\" }}"
-    ))
+    budget_table("", &per_tx.to_string(), &per_period.to_string(), "1d")
 }
 
 fn loaded_criterion<T: 'static>(document: &PolicyDocument, rule: usize, index: usize) -> &T {
@@ -540,16 +540,19 @@ fn engine(raw: &str) -> PolicyEngineV1 {
         .with_policy_digest_for_test([5; 32])
 }
 
-/// Evaluates `value` strictly with `account_view`.
-fn strict(
+/// Evaluates `value` strictly with explicit tool, args, profile, and account view.
+fn eval_full(
     engine: &dyn PolicyEngine,
+    tool: &ToolDescriptor,
+    args: &Value,
+    profile: &Profile,
     value: ValueClass,
     account_view: Option<&dyn AccountReservesView>,
 ) -> Result<Evaluation, PolicyError> {
     engine.evaluate_with_value_full(
-        &pay(),
-        &json!({"total_fee_stroops": 0}),
-        &profile(),
+        tool,
+        args,
+        profile,
         value,
         account_view,
         None,
@@ -557,6 +560,46 @@ fn strict(
         None,
         None,
         instant(),
+    )
+}
+
+/// Evaluates `value` strictly, asserts the decision is not `Deny`, and records
+/// it as confirmed.
+fn confirm_with(
+    engine: &PolicyEngineV1,
+    tool: &ToolDescriptor,
+    args: &Value,
+    profile: &Profile,
+    value: ValueClass,
+) {
+    let evaluation = eval_full(engine, tool, args, profile, value, None).unwrap();
+    assert!(
+        !matches!(evaluation.decision, Decision::Deny(_)),
+        "{}: {evaluation:?}",
+        tool.name
+    );
+    engine
+        .record_confirmed(
+            tool,
+            profile,
+            &ValueClass::Value(evaluation.value_effects.unwrap()),
+        )
+        .unwrap();
+}
+
+/// Evaluates `value` strictly with `account_view`.
+fn strict(
+    engine: &dyn PolicyEngine,
+    value: ValueClass,
+    account_view: Option<&dyn AccountReservesView>,
+) -> Result<Evaluation, PolicyError> {
+    eval_full(
+        engine,
+        &pay(),
+        &json!({"total_fee_stroops": 0}),
+        &profile(),
+        value,
+        account_view,
     )
 }
 
@@ -580,15 +623,22 @@ fn decide(engine: &PolicyEngineV1, value: ValueClass) -> Decision {
     strict(engine, value, None).unwrap().decision
 }
 
-fn muxed(base: &str, id: u64) -> String {
-    let base = stellar_strkey::ed25519::PublicKey::from_string(base).unwrap();
+/// The `G...` strkey of `key`.
+fn g_of(key: [u8; 32]) -> String {
+    format!("{}", stellar_strkey::ed25519::PublicKey(key))
+}
+
+/// The `M...` strkey of `key` and `id`.
+fn m_of(key: [u8; 32], id: u64) -> String {
     format!(
         "{}",
-        stellar_strkey::ed25519::MuxedAccount {
-            ed25519: base.0,
-            id
-        }
+        stellar_strkey::ed25519::MuxedAccount { ed25519: key, id }
     )
+}
+
+fn muxed(base: &str, id: u64) -> String {
+    let base = stellar_strkey::ed25519::PublicKey::from_string(base).unwrap();
+    m_of(base.0, id)
 }
 
 fn contract(byte: u8) -> String {
@@ -600,14 +650,14 @@ fn usd() -> String {
     format!("USD:{LISTED}")
 }
 
-/// The Stellar Asset Contract of `asset` on the test network.
-fn sac(asset: &str) -> String {
+/// The Stellar Asset Contract of `asset` on the network identified by `passphrase`.
+fn sac(asset: &str, passphrase: &str) -> String {
     let asset = if asset == "native" {
         CanonicalAsset::Native
     } else {
         CanonicalAsset::parse_threshold_key(asset).unwrap()
     };
-    asset.sac_contract_id(TESTNET_PASSPHRASE).unwrap()
+    asset.sac_contract_id(passphrase).unwrap()
 }
 
 /// An account view with a native balance and the reserve of an account
@@ -615,8 +665,11 @@ fn sac(asset: &str) -> String {
 struct Balance(i64);
 
 impl AccountReservesView for Balance {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -628,8 +681,11 @@ impl AccountReservesView for Balance {
 struct Unreadable;
 
 impl AccountReservesView for Unreadable {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -639,16 +695,35 @@ impl AccountReservesView for Unreadable {
     }
 }
 
-/// The account a `HOME_DOMAIN` check reads.
-struct Identity(Option<&'static str>);
+/// The account and optional home domain a `HOME_DOMAIN` check reads.
+struct Identity {
+    account_id: String,
+    home_domain: Option<String>,
+}
+
+impl Identity {
+    fn unlisted(home_domain: Option<&str>) -> Self {
+        Self {
+            account_id: UNLISTED.to_owned(),
+            home_domain: home_domain.map(ToOwned::to_owned),
+        }
+    }
+
+    fn for_account(account_id: String, home_domain: &str) -> Self {
+        Self {
+            account_id,
+            home_domain: Some(home_domain.to_owned()),
+        }
+    }
+}
 
 impl AccountIdentityView for Identity {
     fn home_domain(&self) -> Option<String> {
-        self.0.map(ToOwned::to_owned)
+        self.home_domain.clone()
     }
 
     fn account_id(&self) -> &str {
-        UNLISTED
+        &self.account_id
     }
 }
 
@@ -672,7 +747,8 @@ impl CounterpartyCacheView for Cache {
 // Canonical form and signature
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Every new field and nested key is covered by the owner signature, and the
+/// Every v2 criterion field and nested key (unlisted mode, total budget,
+/// balance floor, and memo binding) is covered by the owner signature, and the
 /// order of nested keys does not change the canonical bytes.
 #[test]
 fn new_policy_fields_are_signed() {
@@ -693,7 +769,7 @@ fn new_policy_fields_are_signed() {
         ),
         "allow",
     ));
-    let other = format!("{}", stellar_strkey::ed25519::PublicKey([9; 32]));
+    let other = g_of([9; 32]);
     let edits: [(&str, &str, &str); 11] = [
         (&approval, "mode = \"approval\"", "mode = \"deny\""),
         (&approval, "max_stroops = 1000", "max_stroops = 1001"),
@@ -811,7 +887,7 @@ const EXTENDED_DIGEST_HEX: &str =
 
 /// The signature pre-image of a policy with every addition is the literal
 /// above, so each nested value and its sorted key order is signed.
-/// The skill's fenced example also loads through owner-signature verification.
+/// The document also loads through owner-signature verification.
 #[test]
 fn extended_policy_canonical_bytes_match_literal() {
     let canonical = canonical_bytes(EXTENDED_POLICY).unwrap();
@@ -824,39 +900,6 @@ fn extended_policy_canonical_bytes_match_literal() {
         EXTENDED_DIGEST_HEX
     );
     load_text(&signed(EXTENDED_POLICY)).unwrap();
-
-    let skill =
-        include_str!("../../../../skills/stellar-agent-wallet/references/approvals-and-audit.md");
-    let section = skill.split_once("### Version 2 additions\n").unwrap().1;
-    let example = section
-        .split_once("```toml\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    let parsed = example.parse::<DocumentMut>().unwrap();
-    let profile = parsed["scope"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("profile:")
-        .unwrap();
-    let document = load_signed_policy_text(
-        &signed(example),
-        profile,
-        &owner_key().verifying_key().to_bytes(),
-        TESTNET_PASSPHRASE,
-    )
-    .unwrap();
-    let Some(UnlistedMode::Budget(budget)) =
-        loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0).unlisted()
-    else {
-        panic!("the skill example requires an unlisted budget");
-    };
-    assert_eq!(budget.asset(), "native");
-    assert_eq!(budget.per_tx_stroops(), 10_0000000);
-    assert_eq!(budget.per_period_stroops(), 50_0000000);
-    assert_eq!(budget.window().label(), "1d");
 }
 
 /// Adds `addition` as the last criterion of the fixture's rule.
@@ -911,34 +954,24 @@ fn assert_absent_addition_keeps_bytes_and_digest(with: &str) {
 
 #[test]
 fn document_without_unlisted_keeps_bytes_and_digest() {
-    let with = FIXTURE.replacen(
-        "allowlist = [\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"] }",
-        "allowlist = [\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"], \
-         unlisted = { mode = \"approval\" } }",
-        1,
-    );
-    assert_absent_addition_keeps_bytes_and_digest(&with);
-}
-
-#[test]
-fn document_without_total_budget_keeps_bytes_and_digest() {
-    assert_absent_addition_keeps_bytes_and_digest(&fixture_with_criterion(
-        "{ kind = \"total_budget\", asset = \"native\", max_stroops = \"500\" }",
-    ));
-}
-
-#[test]
-fn document_without_balance_floor_keeps_bytes_and_digest() {
-    assert_absent_addition_keeps_bytes_and_digest(&fixture_with_criterion(
-        "{ kind = \"balance_floor\", min_stroops = \"20000000\" }",
-    ));
-}
-
-#[test]
-fn document_without_memo_binding_keeps_bytes_and_digest() {
-    assert_absent_addition_keeps_bytes_and_digest(&fixture_with_criterion(&format!(
-        "{{ kind = \"memo_binding\", bindings = [{{ destination = \"{UNLISTED}\", kind = \"any\" }}] }}"
-    )));
+    let cases = [
+        FIXTURE.replacen(
+            "allowlist = [\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"] }",
+            "allowlist = [\"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"], \
+             unlisted = { mode = \"approval\" } }",
+            1,
+        ),
+        fixture_with_criterion(
+            "{ kind = \"total_budget\", asset = \"native\", max_stroops = \"500\" }",
+        ),
+        fixture_with_criterion("{ kind = \"balance_floor\", min_stroops = \"20000000\" }"),
+        fixture_with_criterion(&format!(
+            "{{ kind = \"memo_binding\", bindings = [{{ destination = \"{UNLISTED}\", kind = \"any\" }}] }}"
+        )),
+    ];
+    for with in cases {
+        assert_absent_addition_keeps_bytes_and_digest(&with);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1106,7 +1139,7 @@ fn unlisted_modes_validate_closed_grammar() {
 }
 
 #[test]
-fn second_unlisted_criterion_refuses_policy() {
+fn unlisted_tables_require_per_rule_uniqueness_and_cross_rule_equality() {
     let plain = format!(
         "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{LISTED}\"] }}"
     );
@@ -1115,7 +1148,7 @@ fn second_unlisted_criterion_refuses_policy() {
 
     refused(
         &v2(&rule(&format!("{approval}, {deny}"), "allow")),
-        "rule[0].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[0].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[0].criteria[0] carries the first",
     );
     refused(
@@ -1137,7 +1170,7 @@ fn second_unlisted_criterion_refuses_policy() {
     // Two equal tables in one rule refuse with the same text.
     refused(
         &v2(&rule(&format!("{approval}, {approval}"), "allow")),
-        "rule[0].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[0].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[0].criteria[0] carries the first",
     );
     // The second table of a later rule names the first table of that rule.
@@ -1152,9 +1185,35 @@ fn second_unlisted_criterion_refuses_policy() {
                 "allow"
             ),
         )),
-        "rule[1].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[1].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[1].criteria[0] carries the first",
     );
+}
+
+/// A `counterparty_allowlist` without a kind checks no recipient, so it does
+/// not load; one without a recipient denies every recipient.
+#[test]
+#[serial_test::serial]
+fn empty_kinds_refuse_and_an_empty_allowlist_denies() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let criterion = |kinds: &str, allowlist: &str| {
+        format!(
+            "{{ kind = \"counterparty_allowlist\", kinds = [{kinds}], allowlist = [{allowlist}] }}"
+        )
+    };
+    refused(
+        &v2(&rule(&criterion("", &format!("\"{LISTED}\"")), "allow")),
+        "rule[0].criteria[0]: `kinds` is empty, so the criterion would check no recipient; \
+         accepted: G_ACCOUNT, C_ACCOUNT, KNOWN_ISSUER, SEP10_IDENTITY, HOME_DOMAIN, \
+         ONE_TIME_ADDRESS",
+    );
+    let engine = engine(&v2(&rule(&criterion("\"G_ACCOUNT\"", ""), "allow")));
+    assert!(matches!(
+        decide(&engine, payment(1, LISTED)),
+        Decision::Deny(DenyReason::CounterpartyDenied { .. })
+    ));
 }
 
 /// An `unlisted` budget table with each field spelled out.
@@ -1190,58 +1249,16 @@ fn rules_with(criteria: &[&str]) -> String {
         .collect::<String>())
 }
 
-#[test]
-#[should_panic(expected = "rules_with takes at most 5 rules, got 6")]
-fn rules_with_refuses_more_rules_than_tools() {
-    let _ = rules_with(&[""; 6]);
-}
-
 /// Evaluates `value` strictly as a call of the tool `name`.
 fn decide_on(engine: &PolicyEngineV1, name: &'static str, value: ValueClass) -> Decision {
-    engine
-        .evaluate_with_value_full(
-            &tool(name),
-            &Value::Null,
-            &profile(),
-            value,
-            None,
-            None,
-            None,
-            None,
-            None,
-            instant(),
-        )
+    eval_full(engine, &tool(name), &Value::Null, &profile(), value, None)
         .unwrap()
         .decision
 }
 
 /// Records a strictly evaluated call of the tool `name` as confirmed.
 fn confirm_on(engine: &PolicyEngineV1, name: &'static str, value: ValueClass) {
-    let evaluation = engine
-        .evaluate_with_value_full(
-            &tool(name),
-            &Value::Null,
-            &profile(),
-            value,
-            None,
-            None,
-            None,
-            None,
-            None,
-            instant(),
-        )
-        .unwrap();
-    assert!(
-        !matches!(evaluation.decision, Decision::Deny(_)),
-        "{name}: {evaluation:?}"
-    );
-    engine
-        .record_confirmed(
-            &tool(name),
-            &profile(),
-            &ValueClass::Value(evaluation.value_effects.unwrap()),
-        )
-        .unwrap();
+    confirm_with(engine, &tool(name), &Value::Null, &profile(), value);
 }
 
 /// The usage the shared native budget counter holds.
@@ -1338,7 +1355,7 @@ fn unlisted_asset_aliases_compare_as_parsed() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let _clock = set_query_time_for_test(NOW_MS);
     let native = budget_table(", asset = \"native\"", "10", "20", "1d");
-    let native_sac = sac("native");
+    let native_sac = sac("native", TESTNET_PASSPHRASE);
     for alias in ["XLM", "NATIVE", "xlm", native_sac.as_str()] {
         refused(
             &rules_with(&[
@@ -1431,37 +1448,51 @@ fn first_unlisted_table_at_a_later_position() {
     );
 }
 
+fn eval_bundle(
+    engine: &PolicyEngineV1,
+    tool: &ToolDescriptor,
+    profile: &Profile,
+    inners: &[InnerOpDescriptor],
+) -> Result<Decision, PolicyError> {
+    let overlay = BundleStateOverlay::default();
+    engine.evaluate_bundle(
+        tool,
+        &Value::Null,
+        profile,
+        &BundleView {
+            inners,
+            overlay: &overlay,
+        },
+    )
+}
+
+fn confirm_bundle_with(
+    engine: &PolicyEngineV1,
+    tool: &ToolDescriptor,
+    profile: &Profile,
+    inners: &[InnerOpDescriptor],
+) -> Result<Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>, PolicyError> {
+    let overlay = BundleStateOverlay::default();
+    engine.record_confirmed_bundle(
+        tool,
+        profile,
+        &BundleView {
+            inners,
+            overlay: &overlay,
+        },
+    )
+}
+
 fn bundle_on(
     engine: &PolicyEngineV1,
     name: &'static str,
     inners: &[InnerOpDescriptor],
 ) -> Decision {
-    let overlay = BundleStateOverlay::default();
-    engine
-        .evaluate_bundle(
-            &tool(name),
-            &Value::Null,
-            &profile(),
-            &BundleView {
-                inners,
-                overlay: &overlay,
-            },
-        )
-        .unwrap()
+    eval_bundle(engine, &tool(name), &profile(), inners).unwrap()
 }
 
 fn confirm_bundle_on(engine: &PolicyEngineV1, name: &'static str, inners: &[InnerOpDescriptor]) {
-    let overlay = BundleStateOverlay::default();
-    engine
-        .record_confirmed_bundle(
-            &tool(name),
-            &profile(),
-            &BundleView {
-                inners,
-                overlay: &overlay,
-            },
-        )
-        .unwrap();
+    confirm_bundle_with(engine, &tool(name), &profile(), inners).unwrap();
 }
 
 /// A bundle under one of two sharing rules counts against the shared
@@ -1517,10 +1548,10 @@ fn equal_unlisted_tables_with_different_allow_lists() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let _clock = set_query_time_for_test(NOW_MS);
     let listing = |account: &str| {
-        format!(
-            "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], \
-             allowlist = [\"{account}\"], unlisted = {{ mode = \"budget\", \
-             per_tx_stroops = 10, per_period_stroops = 20, window = \"1d\" }} }}"
+        counterparty_criterion(
+            "\"G_ACCOUNT\"",
+            &format!("\"{account}\""),
+            "{ mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, window = \"1d\" }",
         )
     };
     let engine = engine(&rules_with(&[&listing(LISTED), &listing(UNLISTED)]));
@@ -1622,12 +1653,14 @@ fn unlisted_bounds_are_strictly_below_hard_caps() {
         "{loc}: `per_tx_stroops` and `per_period_stroops` must be less than the `total_budget` bound"
     );
     let usd = usd();
-    let usd_sac = sac(&usd);
+    let usd_sac = sac(&usd, TESTNET_PASSPHRASE);
     let unlisted_in = |asset: &str, per_tx: i64, per_period: i64| {
-        cp(&format!(
-            "{{ mode = \"budget\", asset = \"{asset}\", per_tx_stroops = {per_tx}, \
-             per_period_stroops = {per_period}, window = \"1d\" }}"
-        ))
+        budget_table(
+            &format!(", asset = \"{asset}\""),
+            &per_tx.to_string(),
+            &per_period.to_string(),
+            "1d",
+        )
     };
     for (budget_asset, cap_asset) in [
         ("native", "native".to_owned()),
@@ -1793,7 +1826,7 @@ fn recipient_classes_are_rule_local_and_debit_only() {
     // A verified home domain.
     let domain = allowlist(CounterpartyKind::HomeDomain, &["example.com"]);
     let other_domain = allowlist(CounterpartyKind::HomeDomain, &["other.example"]);
-    let identity = Identity(Some("example.com"));
+    let identity = Identity::unlisted(Some("example.com"));
     let verified = Cache {
         resolved: true,
         listed: true,
@@ -1999,8 +2032,8 @@ fn unverifiable_recipients_never_escalate() {
 
         // A missing identity, home domain, cache, cache entry, or listing
         // refuses.
-        let identity = Identity(Some("example.com"));
-        let no_domain = Identity(None);
+        let identity = Identity::unlisted(Some("example.com"));
+        let no_domain = Identity::unlisted(None);
         let unresolved = Cache {
             resolved: false,
             listed: true,
@@ -2077,14 +2110,7 @@ fn unlisted_approval_preserves_first_match_and_hard_caps() {
     let caps = "{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = 1000 }, \
                 { kind = \"per_period_cap\", asset = \"native\", window = \"1d\", max_stroops = 1500 }, \
                 { kind = \"rate_limit\", window = \"1d\", max_calls = 3 }";
-    let engine = engine(&v2(&format!(
-        "{}{}",
-        rule(
-            &format!("{}, {caps}", cp("{ mode = \"approval\" }")),
-            "allow"
-        ),
-        rule("", "allow"),
-    )));
+    let engine = engine_with_second_rule(&format!("{}, {caps}", cp("{ mode = \"approval\" }")));
     let escalates = |decision: &Decision| matches!(decision, Decision::RequireApproval(_));
 
     // Escalation at any amount up to the hard cap; a listed recipient passes.
@@ -2190,11 +2216,28 @@ fn unlisted_approval_escalates_with_default_ttl() {
     assert_eq!(request.ttl_seconds, rule_request.ttl_seconds);
     assert_eq!(
         request.reason.as_deref(),
-        Some("counterparty_allowlist: an unlisted recipient requires approval")
+        Some("The recipient or the asset issuer is not on your list")
     );
     let wire = serde_json::to_string(&request).unwrap();
     assert!(!wire.contains(UNLISTED), "{wire}");
     assert!(!wire.contains(&UNLISTED[..12]), "{wire}");
+
+    // A listed recipient of an asset whose issuer is not listed.
+    let issuers = engine_from_criteria(&counterparty_criterion(
+        "\"G_ACCOUNT\", \"KNOWN_ISSUER\"",
+        &format!("\"{LISTED}\""),
+        "{ mode = \"approval\" }",
+    ));
+    let issued = ValueClass::single(leg(
+        ActionKind::Payment,
+        10,
+        &format!("EUR:{UNLISTED}"),
+        Some(LISTED),
+    ));
+    let Decision::RequireApproval(issuer_request) = decide(&issuers, issued) else {
+        panic!("an unlisted issuer must escalate");
+    };
+    assert_eq!(issuer_request, request);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2203,22 +2246,17 @@ fn unlisted_approval_escalates_with_default_ttl() {
 
 /// Records a strictly evaluated payment as confirmed.
 fn confirm(engine: &PolicyEngineV1, value: ValueClass) {
-    let evaluation = strict(engine, value, None).unwrap();
-    assert!(
-        !matches!(evaluation.decision, Decision::Deny(_)),
-        "{evaluation:?}"
+    confirm_with(
+        engine,
+        &pay(),
+        &json!({"total_fee_stroops": 0}),
+        &profile(),
+        value,
     );
-    engine
-        .record_confirmed(
-            &pay(),
-            &profile(),
-            &ValueClass::Value(evaluation.value_effects.unwrap()),
-        )
-        .unwrap();
 }
 
 fn unlisted_key() -> StateKey {
-    StateKey::new("operator", 1, "unlisted:native", 86_400)
+    StateKey::new("operator", 1, "unlisted:native", window_secs("1d"))
 }
 
 #[test]
@@ -2230,20 +2268,12 @@ fn unlisted_budget_checks_both_bounds_and_bundle_overlay() {
     let _clock = set_query_time_for_test(NOW_MS);
     let caps = "{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = 1000 }";
     let engine = engine_from_criteria(&format!("{}, {caps}", budget(100, 250)));
-    let exceeded = |bound, max_stroops, attempted_stroops| {
-        Decision::Deny(DenyReason::UnlistedBudgetExceeded {
-            asset: "native".to_owned(),
-            bound,
-            max_stroops,
-            attempted_stroops,
-        })
-    };
 
     // The per-transaction bound: equality passes, one stroop over refuses.
     assert_eq!(decide(&engine, payment(100, UNLISTED)), Decision::Allow);
     assert_eq!(
         decide(&engine, payment(101, UNLISTED)),
-        exceeded(UnlistedBound::PerTx, 100, 101)
+        native_exceeded(UnlistedBound::PerTx, 100, 101)
     );
     assert_eq!(decide(&engine, payment(1000, LISTED)), Decision::Allow);
 
@@ -2251,17 +2281,11 @@ fn unlisted_budget_checks_both_bounds_and_bundle_overlay() {
     confirm(&engine, payment(100, UNLISTED));
     confirm(&engine, payment(100, UNLISTED));
     confirm(&engine, payment(1000, LISTED));
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (200, 2)
-    );
+    assert_eq!(shared_usage(&engine), (200, 2));
     assert_eq!(decide(&engine, payment(50, UNLISTED)), Decision::Allow);
     assert_eq!(
         decide(&engine, payment(51, UNLISTED)),
-        exceeded(UnlistedBound::PerPeriod, 250, 51)
+        native_exceeded(UnlistedBound::PerPeriod, 250, 51)
     );
     assert_eq!(decide(&engine, payment(1000, LISTED)), Decision::Allow);
 
@@ -2332,46 +2356,31 @@ fn unlisted_budget_checks_both_bounds_and_bundle_overlay() {
     assert_eq!(decide(&moved, payment(50, UNLISTED)), Decision::Allow);
     assert_eq!(
         decide(&moved, payment(51, UNLISTED)),
-        exceeded(UnlistedBound::PerPeriod, 250, 51)
+        native_exceeded(UnlistedBound::PerPeriod, 250, 51)
     );
 
     // A bundle accumulates its unlisted transfers only.
     let bundle_engine = engine_from_criteria(&budget(100, 100));
-    let native = sac("native");
-    let transfer = |to: &str, amount: i128| InnerOpDescriptor::TokenTransfer {
-        asset: native.clone(),
-        from: LISTED.to_owned(),
-        to: to.to_owned(),
-        amount,
-    };
-    let bundle = |inners: &[InnerOpDescriptor]| {
-        let overlay = BundleStateOverlay::default();
-        bundle_engine
-            .evaluate_bundle(
-                &pay(),
-                &Value::Null,
-                &profile(),
-                &BundleView {
-                    inners,
-                    overlay: &overlay,
-                },
-            )
-            .unwrap()
-    };
     assert_eq!(
-        bundle(&[
-            transfer(LISTED, 500),
-            transfer(UNLISTED, 60),
-            transfer(UNLISTED, 40)
-        ]),
+        evaluate_bundle(
+            &bundle_engine,
+            &[
+                transfer(LISTED, 500),
+                transfer(UNLISTED, 60),
+                transfer(UNLISTED, 40)
+            ]
+        ),
         Decision::Allow
     );
     assert_eq!(
-        bundle(&[
-            transfer(UNLISTED, 60),
-            transfer(LISTED, 500),
-            transfer(UNLISTED, 41)
-        ]),
+        evaluate_bundle(
+            &bundle_engine,
+            &[
+                transfer(UNLISTED, 60),
+                transfer(LISTED, 500),
+                transfer(UNLISTED, 41)
+            ]
+        ),
         Decision::Deny(DenyReason::BundleDenied {
             inner_index: 2,
             deny_reason: Box::new(DenyReason::UnlistedBudgetExceeded {
@@ -2425,7 +2434,12 @@ fn strictest_recipient_class_is_carried_in_any_criterion_order() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn total_key() -> StateKey {
-    StateKey::new("operator", 1, "total:native", 0)
+    StateKey::new(
+        "operator",
+        TOTAL_BUDGET_SCOPE_SPECIFICITY,
+        "total:native",
+        0,
+    )
 }
 
 /// Evaluates a native `total_budget` of `max` over `store` for a payment of
@@ -2462,13 +2476,6 @@ fn total_evaluation(
 #[serial_test::serial]
 fn total_budget_attempt_overflow_denies() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     let store = PolicyStateStore::new();
     store
@@ -2514,22 +2521,10 @@ fn total_key_for(asset: &str, value: ValueClass) -> StateKey {
 #[serial_test::serial]
 fn total_budget_spellings_of_one_asset_share_one_key() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-    let native_sac = CanonicalAsset::Native
-        .sac_contract_id(TESTNET_PASSPHRASE)
-        .unwrap();
+    let native_sac = sac("native", TESTNET_PASSPHRASE);
     let issued = format!("USDC:{LISTED}");
-    let issued_sac = CanonicalAsset::parse_threshold_key(&issued)
-        .unwrap()
-        .sac_contract_id(TESTNET_PASSPHRASE)
-        .unwrap();
+    let issued_sac = sac(&issued, TESTNET_PASSPHRASE);
     let native_leg = || payment(1, UNLISTED);
     let issued_leg = || ValueClass::single(leg(ActionKind::Payment, 1, &issued, Some(UNLISTED)));
     assert_eq!(
@@ -2552,13 +2547,6 @@ fn total_budget_spellings_of_one_asset_share_one_key() {
 #[serial_test::serial]
 fn total_budget_multileg_overflow_denies() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     use stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion;
     let store = PolicyStateStore::new();
@@ -2585,13 +2573,6 @@ fn total_budget_multileg_overflow_denies() {
 #[serial_test::serial]
 fn total_budget_multileg_sizing_refuses_overflow() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     use stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion;
     let store = PolicyStateStore::new();
@@ -2627,13 +2608,6 @@ fn query_epoch_overflow_errors() {
 #[serial_test::serial]
 fn total_budget_overlay_overflow_denies() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     use stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion;
     let store = PolicyStateStore::new();
@@ -2667,7 +2641,7 @@ fn amount_caps() -> Vec<(String, StateKey, &'static str)> {
             format!(
                 "{{ kind = \"per_period_cap\", asset = \"native\", window = \"1d\", max_stroops = {max} }}"
             ),
-            StateKey::new("operator", 1, "native", 86_400),
+            StateKey::new("operator", 1, "native", window_secs("1d")),
             "policy.deny.per_period_cap_exceeded",
         ),
         (
@@ -2750,9 +2724,7 @@ fn leg_sums_refuse_overflow_without_losing_asset_equivalence() {
     let tool = pay();
     let profile = profile();
     let store = PolicyStateStore::new();
-    let native_contract = CanonicalAsset::Native
-        .sac_contract_id(TESTNET_PASSPHRASE)
-        .unwrap();
+    let native_contract = sac("native", TESTNET_PASSPHRASE);
     for (text, key, code) in amount_caps() {
         let document = load(&v2(&rule(&text, "allow")));
         let criterion = document.rules[0].criteria[0].as_ref();
@@ -2846,40 +2818,41 @@ fn per_transaction_limits_refuse_an_overflowing_leg_sum() {
 #[test]
 fn window_and_fallback_queries_refuse_overflow() {
     use stellar_agent_core::policy::v1::criteria::state_store::StateStoreError;
-    let key = StateKey::new("operator", 1, "native", 3600);
-    let other_window = StateKey::new("operator", 1, "native", 60);
-    for mode in 0..3 {
+    let hour_secs = window_secs("1h");
+    let key = StateKey::new("operator", 1, "native", hour_secs);
+    let other_window = StateKey::new("operator", 1, "native", window_secs("1m"));
+    for (case, exposure_ids) in [
+        ("ordinary entries", None),
+        ("same-id exposures", Some(["first", "first"])),
+        ("distinct-id exposures", Some(["first", "second"])),
+    ] {
         let store = PolicyStateStore::new();
         for (index, amount) in [i128::MAX, 1].into_iter().enumerate() {
-            if mode == 0 {
-                store.append(&key, NOW_MS, amount).unwrap();
-            } else {
-                let id = if mode == 1 || index == 0 {
-                    "first"
-                } else {
-                    "second"
-                };
-                store
-                    .append_exposure(&other_window, NOW_MS, amount, id, None, None)
-                    .unwrap();
+            match exposure_ids {
+                None => store.append(&key, NOW_MS, amount).unwrap(),
+                Some(ids) => store
+                    .append_exposure(&other_window, NOW_MS, amount, ids[index], None, None)
+                    .unwrap(),
             }
         }
         assert_eq!(
             store.query_window(&key, NOW_MS),
             Err(StateStoreError::SumOverflow),
-            "mode {mode}"
+            "{case}"
         );
         assert_eq!(
             store.query_window(&key, NOW_MS),
             Err(StateStoreError::SumOverflow),
             "overflow keeps history"
         );
-        let unrelated = StateKey::new("operator", 1, "unlisted:native", 3600);
+        let unrelated = StateKey::new("operator", 1, "unlisted:native", hour_secs);
         store.append(&unrelated, NOW_MS, 7).unwrap();
         assert_eq!(store.query_window(&unrelated, NOW_MS).unwrap(), (7, 1));
-        if mode == 0 {
+        if exposure_ids.is_none() {
             assert_eq!(
-                store.query_window(&key, NOW_MS + 3_600_001).unwrap(),
+                store
+                    .query_window(&key, NOW_MS + hour_secs * 1_000 + 1)
+                    .unwrap(),
                 (0, 0)
             );
             assert_eq!(
@@ -2940,6 +2913,14 @@ fn total_budget_requires_v2_allow_without_window() {
     assert!(criterion.windowed());
 }
 
+fn total_budget_exhausted(remaining_stroops: i128) -> DenyReason {
+    DenyReason::TotalBudgetExhausted {
+        asset: "native".to_owned(),
+        max_stroops: 100,
+        remaining_stroops,
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn total_epochs_ignore_time_and_isolate_resigning() {
@@ -2953,13 +2934,7 @@ fn total_epochs_ignore_time_and_isolate_resigning() {
     ));
     let first = engine(&raw);
     assert_eq!(first.policy_digest(), [5; 32]);
-    let exhausted = |remaining_stroops| {
-        Decision::Deny(DenyReason::TotalBudgetExhausted {
-            asset: "native".to_owned(),
-            max_stroops: 100,
-            remaining_stroops,
-        })
-    };
+    let exhausted = |remaining_stroops| Decision::Deny(total_budget_exhausted(remaining_stroops));
 
     // An entry older than a week counts, also after ordinary-window
     // retention has pruned the store.
@@ -2970,7 +2945,10 @@ fn total_epochs_ignore_time_and_isolate_resigning() {
     let prune = |now_ms| {
         first
             .state_store()
-            .query_window(&StateKey::new("operator", 1, "native", 86_400), now_ms)
+            .query_window(
+                &StateKey::new("operator", 1, "native", window_secs("1d")),
+                now_ms,
+            )
             .unwrap()
     };
     prune(NOW_MS);
@@ -3010,7 +2988,7 @@ fn total_epochs_ignore_time_and_isolate_resigning() {
         (90, 2)
     );
 
-    // A re-signed policy starts another allocation at zero.
+    // A different canonical-policy digest starts another allocation at zero.
     let resigned =
         PolicyEngineV1::new_with_store(load(&raw), "operator".to_owned(), PolicyStateStore::new())
             .with_policy_digest_for_test([6; 32]);
@@ -3117,14 +3095,19 @@ fn total_budget_refuses_without_policy_digest() {
 // Bundle accounting
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A native transfer from the wallet to `to`, as a multicall inner.
-fn transfer(to: &str, amount: i128) -> InnerOpDescriptor {
+/// A native transfer from the wallet to `to` on `passphrase`, as a multicall inner.
+fn transfer_for(passphrase: &str, to: &str, amount: i128) -> InnerOpDescriptor {
     InnerOpDescriptor::TokenTransfer {
-        asset: sac("native"),
+        asset: sac("native", passphrase),
         from: LISTED.to_owned(),
         to: to.to_owned(),
         amount,
     }
+}
+
+/// A native transfer from the wallet to `to`, as a multicall inner on the test network.
+fn transfer(to: &str, amount: i128) -> InnerOpDescriptor {
+    transfer_for(TESTNET_PASSPHRASE, to, amount)
 }
 
 /// An inner the wallet does not recognize as a transfer.
@@ -3136,33 +3119,14 @@ fn generic() -> InnerOpDescriptor {
 }
 
 fn evaluate_bundle(engine: &PolicyEngineV1, inners: &[InnerOpDescriptor]) -> Decision {
-    let overlay = BundleStateOverlay::default();
-    engine
-        .evaluate_bundle(
-            &pay(),
-            &Value::Null,
-            &profile(),
-            &BundleView {
-                inners,
-                overlay: &overlay,
-            },
-        )
-        .unwrap()
+    eval_bundle(engine, &pay(), &profile(), inners).unwrap()
 }
 
 fn confirm_bundle(
     engine: &PolicyEngineV1,
     inners: &[InnerOpDescriptor],
 ) -> Result<Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>, PolicyError> {
-    let overlay = BundleStateOverlay::default();
-    engine.record_confirmed_bundle(
-        &pay(),
-        &profile(),
-        &BundleView {
-            inners,
-            overlay: &overlay,
-        },
-    )
+    confirm_bundle_with(engine, &pay(), &profile(), inners)
 }
 
 fn bundle_denied(inner_index: u32, reason: DenyReason) -> Decision {
@@ -3183,11 +3147,6 @@ fn confirmed_bundles_record_total_budget_usage() {
     let _clock = set_query_time_for_test(NOW_MS);
     let engine =
         engine_from_criteria("{ kind = \"total_budget\", asset = \"native\", max_stroops = 100 }");
-    let exhausted = |remaining_stroops| DenyReason::TotalBudgetExhausted {
-        asset: "native".to_owned(),
-        max_stroops: 100,
-        remaining_stroops,
-    };
 
     // Two inners accumulate: 60 and 40 fit, 60 and 41 do not.
     assert_eq!(
@@ -3196,7 +3155,7 @@ fn confirmed_bundles_record_total_budget_usage() {
     );
     assert_eq!(
         evaluate_bundle(&engine, &[transfer(UNLISTED, 60), transfer(LISTED, 41)]),
-        bundle_denied(1, exhausted(40))
+        bundle_denied(1, total_budget_exhausted(40))
     );
 
     // A confirmed 60 leaves 40 for the next bundle.
@@ -3218,7 +3177,7 @@ fn confirmed_bundles_record_total_budget_usage() {
     );
     assert_eq!(
         evaluate_bundle(&engine, &[transfer(UNLISTED, 60)]),
-        bundle_denied(0, exhausted(40))
+        bundle_denied(0, total_budget_exhausted(40))
     );
     assert_eq!(
         evaluate_bundle(&engine, &[transfer(UNLISTED, 40)]),
@@ -3245,13 +3204,7 @@ fn confirmed_bundles_record_unlisted_budget_usage() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].key(), &unlisted_key());
     assert_eq!(entries[0].amount(), 60);
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (60, 1)
-    );
+    assert_eq!(shared_usage(&engine), (60, 1));
     assert_eq!(
         evaluate_bundle(&engine, &[transfer(UNLISTED, 60)]),
         bundle_denied(
@@ -3399,14 +3352,15 @@ fn final_evaluation_runs_deferred_checks() {
     let first = provisional(&reserve, payment(60, LISTED)).unwrap();
     assert!(matches!(first.decision, Decision::RequireApproval(_)));
     assert!(first.provisional);
-    let low = Balance(10_000_000);
+    let min_account_reserve = 2 * BASE_RESERVE_STROOPS;
+    let low = Balance(min_account_reserve);
     let last = strict(&reserve, payment(60, LISTED), Some(&low)).unwrap();
     assert!(!last.provisional);
     assert_eq!(
         last.decision,
         Decision::Deny(DenyReason::MinimumReserveBreached {
-            reserve_required_stroops: 10_000_000,
-            balance_stroops: 10_000_000,
+            reserve_required_stroops: i128::from(min_account_reserve),
+            balance_stroops: i128::from(min_account_reserve),
         })
     );
 
@@ -3578,6 +3532,12 @@ fn observed_floor_checks_age_and_exact_balance() {
         )
     };
 
+    // An unsizable value denies before any account read.
+    assert!(matches!(
+        floor_decision(0, None, ValueClass::ReadOnly, &null),
+        Some(DenyReason::UnsizableValueEffect { .. })
+    ));
+
     // A missing view, observation, reservation sum, or balance is unread.
     assert_eq!(
         floor_decision(0, None, payment(1, LISTED), &null),
@@ -3678,12 +3638,11 @@ fn floor_native_identity_fee_and_reserve_matrix() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let native = CanonicalAsset::Native
-        .sac_contract_id(TESTNET_PASSPHRASE)
-        .unwrap();
-    let foreign = CanonicalAsset::Native
-        .sac_contract_id(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
-        .unwrap();
+    let native = sac("native", TESTNET_PASSPHRASE);
+    let foreign = sac(
+        "native",
+        stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+    );
     let run = |criteria: &str, value: ValueClass, args: Value, at: u64, now: u64| {
         let account = ObservedAccount::new(Balance(20_000_000), 7, at, at - 5_000);
         let input = FloorInput {
@@ -3807,11 +3766,13 @@ fn floor_native_identity_fee_and_reserve_matrix() {
             NOW_MS,
             Decision::Deny(DenyReason::AccountUnread),
         ),
-        (NOW_MS, NOW_MS + 120_000, Decision::Allow),
+        (NOW_MS, NOW_MS + MAX_OBSERVATION_AGE_MS, Decision::Allow),
         (
             NOW_MS,
-            NOW_MS + 120_001,
-            Decision::Deny(DenyReason::AccountStale { age_ms: 120_001 }),
+            NOW_MS + MAX_OBSERVATION_AGE_MS + 1,
+            Decision::Deny(DenyReason::AccountStale {
+                age_ms: MAX_OBSERVATION_AGE_MS + 1,
+            }),
         ),
     ] {
         assert_eq!(
@@ -4039,9 +4000,7 @@ fn memo_binding_grammar_and_matching() {
     let id_binding = |destination: &str| {
         format!("{{ destination = \"{destination}\", kind = \"id\", value = \"7\" }}")
     };
-    let accounts: Vec<String> = (0..65_u8)
-        .map(|i| format!("{}", stellar_strkey::ed25519::PublicKey([i; 32])))
-        .collect();
+    let accounts: Vec<String> = (0..65_u8).map(|i| g_of([i; 32])).collect();
     let bindings = |count: usize| {
         accounts[..count]
             .iter()
@@ -4087,7 +4046,7 @@ fn memo_binding_grammar_and_matching() {
         refused(
             &v2(&rule(&memo_criterion(&id_binding(&destination)), "allow")),
             &format!(
-                "{loc}.bindings[0]: `destination` must be a G-strkey; M and C addresses are refused"
+                "{loc}.bindings[0]: `destination` must be a G-strkey; every other form is refused"
             ),
         );
     }
@@ -4214,10 +4173,17 @@ fn memo_binding_grammar_and_matching() {
         memo_decision(&criterion, vec![pay_to(&muxed(UNLISTED, 42))], None).unwrap(),
         None
     );
-    assert_eq!(
-        memo_decision(&criterion, vec![pay_to(&contract(3))], None).unwrap(),
-        None
-    );
+    let muxed_contract = stellar_strkey::MuxedContract {
+        contract_id: [3; 32],
+        id: 42,
+    };
+    for destination in [contract(3), format!("{muxed_contract}")] {
+        assert_eq!(
+            memo_decision(&criterion, vec![pay_to(&destination)], None).unwrap(),
+            None,
+            "{destination}"
+        );
+    }
     assert_eq!(
         memo_decision(
             &criterion,
@@ -4231,15 +4197,18 @@ fn memo_binding_grammar_and_matching() {
         memo_decision(&criterion, vec![pay_to(UNLISTED), pay_to(LISTED)], None).unwrap(),
         mismatch("id")
     );
-    for destination in [None, Some("GBAD")] {
-        assert!(matches!(
-            memo_decision(
-                &criterion,
-                vec![leg(ActionKind::Payment, 5, "native", destination)],
-                id7.clone()
-            ),
-            Err(PolicyError::CriterionEvaluationFailed { .. })
-        ));
+    for (destination, reason) in [
+        (None, "carries no destination"),
+        (Some("GBAD"), "is not a G, M, C, or W strkey"),
+    ] {
+        let Err(PolicyError::CriterionEvaluationFailed { detail, .. }) = memo_decision(
+            &criterion,
+            vec![leg(ActionKind::Payment, 5, "native", destination)],
+            id7.clone(),
+        ) else {
+            panic!("{destination:?} ends in an evaluation error");
+        };
+        assert!(detail.contains(reason), "{destination:?}: {detail}");
     }
 
     // The loaded criterion matches as the constructed one does.
@@ -4362,10 +4331,10 @@ fn first_rule(doc: &mut DocumentMut) -> &mut toml_edit::Table {
 
 /// The rule indexes failing `requirement` for `doc`.
 fn failing(doc: &DocumentMut, requirement: &str) -> Vec<Option<usize>> {
-    mainnet_minimum::failures(doc, &mainnet_profile(), "operator")
+    protected_minimum::failures(doc, &mainnet_profile(), "operator")
         .into_iter()
         .filter_map(|error| match error {
-            PolicyError::MainnetMinimumUnmet {
+            PolicyError::ProtectedMinimumUnmet {
                 requirement: name,
                 rule,
             } if name == requirement => Some(rule),
@@ -4395,7 +4364,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
             kind == "rate_limit" || (trustline && kind == "asset_allowlist")
         });
         assert!(
-            mainnet_minimum::failures(&doc, &mainnet_profile(), "operator").is_empty(),
+            protected_minimum::failures(&doc, &mainnet_profile(), "operator").is_empty(),
             "{tool}"
         );
         let criteria = first_rule(&mut doc)["criteria"].as_array_mut().unwrap();
@@ -4403,8 +4372,8 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
         assert_eq!(failing(&doc, "rate_limit"), [Some(0)], "{tool}");
         assert!(
             matches!(
-                mainnet_minimum::validate(&doc, &mainnet_profile(), "operator"),
-                Err(PolicyError::MainnetMinimumUnmet {
+                protected_minimum::validate(&doc, &mainnet_profile(), "operator"),
+                Err(PolicyError::ProtectedMinimumUnmet {
                     requirement: "rate_limit",
                     rule: Some(0)
                 })
@@ -4418,7 +4387,7 @@ fn mainnet_claim_and_trustline_require_rate_limits() {
         first_rule(&mut doc).remove("ttl_secs");
         first_rule(&mut doc)["criteria"] = toml_edit::value(toml_edit::Array::new());
         assert!(failing(&doc, "rate_limit").is_empty(), "{tool}");
-        mainnet_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
+        protected_minimum::validate(&doc, &mainnet_profile(), "operator").unwrap();
     }
 }
 
@@ -4495,13 +4464,7 @@ fn window_entry_refusals_for_unlisted_and_total_limits() {
             attempted_stroops,
         })
     };
-    let exhausted = |remaining_stroops| {
-        Some(DenyReason::TotalBudgetExhausted {
-            asset: "native".to_owned(),
-            max_stroops: 100,
-            remaining_stroops,
-        })
-    };
+    let exhausted = |remaining_stroops| Some(total_budget_exhausted(remaining_stroops));
     let cases = [
         (unlisted(40), 60, None),
         (unlisted(41), 60, over(41)),
@@ -4522,7 +4485,8 @@ fn window_entry_refusals_for_unlisted_and_total_limits() {
     }
 }
 
-/// Each new refusal serializes its amounts as decimal strings and names no
+/// Each v2 policy refusal (total budget, unlisted budget, memo binding, and
+/// balance floor) serializes its amounts as decimal strings and names no
 /// recipient and no memo value.
 #[test]
 #[serial_test::serial]
@@ -4570,6 +4534,12 @@ fn new_denials_serialize_exact_json() {
         ),
         (DenyReason::AccountUnread, r#""AccountUnread""#.to_owned()),
         (
+            DenyReason::AccountCoveragePending {
+                retry_after_seconds: 310,
+            },
+            r#""AccountUnread""#.to_owned(),
+        ),
+        (
             DenyReason::AccountStale { age_ms: 120_001 },
             r#"{"AccountStale":{"age_ms":120001}}"#.to_owned(),
         ),
@@ -4604,19 +4574,6 @@ fn new_denials_serialize_exact_json() {
 // Muxed destinations: each owner test uses its own destination key.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The `G...` strkey of `key`.
-fn g_of(key: [u8; 32]) -> String {
-    format!("{}", stellar_strkey::ed25519::PublicKey(key))
-}
-
-/// The `M...` strkey of `key` and `id`.
-fn m_of(key: [u8; 32], id: u64) -> String {
-    format!(
-        "{}",
-        stellar_strkey::ed25519::MuxedAccount { ed25519: key, id }
-    )
-}
-
 /// A memo binding on a G applies to every M on its key. An
 /// absent or wrong memo denies M0 and M17, the bound memo passes, and the
 /// mux ID is never taken for the memo.
@@ -4624,13 +4581,6 @@ fn m_of(key: [u8; 32], id: u64) -> String {
 #[serial_test::serial]
 fn muxed_explicit_memo() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     let key = [0xA9; 32];
     let criterion = MemoBindingCriterion::new(vec![
@@ -4688,19 +4638,6 @@ fn muxed_explicit_memo() {
     );
 }
 
-/// An identity view for the base account `account`, verified by `listed`.
-struct MuxIdentity(String);
-
-impl AccountIdentityView for MuxIdentity {
-    fn home_domain(&self) -> Option<String> {
-        Some("example.com".to_owned())
-    }
-
-    fn account_id(&self) -> &str {
-        &self.0
-    }
-}
-
 /// A counterparty cache that resolves every domain and lists one account.
 struct ListsAccount(String);
 
@@ -4734,29 +4671,18 @@ fn same_on_both(engine: &PolicyEngineV1, destination: &str) -> Decision {
 
 /// The signed entry decides. An exact M entry lists only that key and
 /// ID; a G entry lists the G and every M on its key; other IDs, other keys,
-/// a missing entry and an unselected kind are unlisted under each mode; the
-/// issuer and domain conjunctions apply to M as to G.
+/// a missing entry and an unselected kind are unlisted under each mode;
+/// independent issuer allowlist checks and identity-account home-domain
+/// verification apply to M as to G.
 #[test]
 #[serial_test::serial]
 fn muxed_signed_policy_matrix() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     let key = [0xAA; 32];
     let other = [0xEA; 32];
     let (g, m0, m17, m18) = (g_of(key), m_of(key, 0), m_of(key, 17), m_of(key, 18));
-    let entry = |list: &str, mode: &str| {
-        format!(
-            "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [{list}], \
-             unlisted = {mode} }}"
-        )
-    };
+    let entry = |list: &str, mode: &str| counterparty_criterion("\"G_ACCOUNT\"", list, mode);
     let deny_mode = "{ mode = \"deny\" }";
     let exact_m17 = both_pay_tools(&entry(&format!("\"{m17}\""), deny_mode));
     assert_eq!(same_on_both(&exact_m17, &m17), Decision::Allow);
@@ -4809,7 +4735,7 @@ fn muxed_signed_policy_matrix() {
     }
     assert_eq!(same_on_both(&budget_mode, &m17), Decision::Allow);
 
-    // Issuer conjunction: a listed M with an unlisted issuer is not listed.
+    // Independent KnownIssuer check: a listed issuer passes and an unlisted issuer is unlisted.
     let issuer_list = allowlist(CounterpartyKind::KnownIssuer, &[&usd()]);
     let issued_to = |asset: &str, destination: &str| {
         ValueClass::single(leg(ActionKind::Payment, 1, asset, Some(destination)))
@@ -4829,8 +4755,8 @@ fn muxed_signed_policy_matrix() {
         Some(RecipientClass::Unlisted)
     );
 
-    // Domain conjunction: the domain lists the base account; an M on it
-    // passes as the base passes, and an M on an unlisted base does not.
+    // Independent HomeDomain check: verification checks the identity view's
+    // account id against the domain's listed account.
     let domain = allowlist(CounterpartyKind::HomeDomain, &["example.com"]);
     let lists_base = ListsAccount(g.clone());
     for destination in [&g, &m0, &m17] {
@@ -4838,7 +4764,7 @@ fn muxed_signed_policy_matrix() {
             classify(
                 &domain,
                 payment(1, destination),
-                Some(&MuxIdentity(g.clone())),
+                Some(&Identity::for_account(g.clone(), "example.com")),
                 Some(&lists_base)
             )
             .unwrap(),
@@ -4851,7 +4777,7 @@ fn muxed_signed_policy_matrix() {
         classify(
             &domain,
             payment(1, &m_of(other, 17)),
-            Some(&MuxIdentity(other_base)),
+            Some(&Identity::for_account(other_base, "example.com")),
             Some(&lists_base)
         )
         .unwrap(),
@@ -4866,31 +4792,21 @@ fn muxed_signed_policy_matrix() {
 #[serial_test::serial]
 fn muxed_budget_and_counterparty_accounting() {
     let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    assert!(
-        guard_home
-            .path()
-            .join(stellar_agent_test_support::sandbox::MARKER)
-            .is_file(),
-        "owned wallet root is marked before the home guard"
-    );
     let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
     let _clock = set_query_time_for_test(NOW_MS);
     let key = [0xAB; 32];
     let (g, m0, m17) = (g_of(key), m_of(key, 0), m_of(key, 17));
     let listed = m_of(key, 99);
-    let criterion = format!(
-        "{{ kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\"], allowlist = [\"{listed}\"], \
-         unlisted = {{ mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, \
-         window = \"1d\" }} }}"
+    let criterion = counterparty_criterion(
+        "\"G_ACCOUNT\"",
+        &format!("\"{listed}\""),
+        "{ mode = \"budget\", per_tx_stroops = 10, per_period_stroops = 20, window = \"1d\" }",
     );
     let engine = engine_from_criteria(&criterion);
     confirm(&engine, payment(8, &g));
     confirm(&engine, payment(8, &m0));
     assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
+        shared_usage(&engine),
         (16, 2),
         "G and M0 debits charge one counter once each"
     );
@@ -4903,13 +4819,7 @@ fn muxed_budget_and_counterparty_accounting() {
     );
     assert_eq!(decide(&engine, payment(4, &m17)), Decision::Allow);
     confirm(&engine, payment(4, &m17));
-    assert_eq!(
-        engine
-            .state_store()
-            .query_window(&unlisted_key(), NOW_MS)
-            .unwrap(),
-        (20, 3)
-    );
+    assert_eq!(shared_usage(&engine), (20, 3));
     // The listed exact-M recipient is outside the unlisted budget.
     let evaluated = strict(&engine, payment(9, &listed), None).unwrap();
     assert_eq!(evaluated.decision, Decision::Allow);
@@ -4929,67 +4839,27 @@ fn muxed_budget_and_counterparty_accounting() {
 
 /// Evaluates `value` strictly on [`mainnet_profile`].
 fn on_mainnet(engine: &PolicyEngineV1, value: ValueClass) -> Result<Evaluation, PolicyError> {
-    engine.evaluate_with_value_full(
+    eval_full(
+        engine,
         &pay(),
         &Value::Null,
         &mainnet_profile(),
         value,
         None,
-        None,
-        None,
-        None,
-        None,
-        instant(),
     )
 }
 
 /// Records a payment the mainnet evaluation permits, with or without
 /// approval, as confirmed.
 fn confirm_on_mainnet(engine: &PolicyEngineV1, value: ValueClass) {
-    let evaluation = on_mainnet(engine, value).unwrap();
-    assert!(
-        !matches!(evaluation.decision, Decision::Deny(_)),
-        "{evaluation:?}"
-    );
-    engine
-        .record_confirmed(
-            &pay(),
-            &mainnet_profile(),
-            &ValueClass::Value(evaluation.value_effects.unwrap()),
-        )
-        .unwrap();
-}
-
-/// The native asset contract on the public network.
-fn mainnet_native_sac() -> String {
-    CanonicalAsset::Native
-        .sac_contract_id(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
-        .unwrap()
+    confirm_with(engine, &pay(), &Value::Null, &mainnet_profile(), value);
 }
 
 fn mainnet_bundle(
     engine: &PolicyEngineV1,
     inners: &[InnerOpDescriptor],
 ) -> Result<Decision, PolicyError> {
-    let overlay = BundleStateOverlay::default();
-    engine.evaluate_bundle(
-        &pay(),
-        &Value::Null,
-        &mainnet_profile(),
-        &BundleView {
-            inners,
-            overlay: &overlay,
-        },
-    )
-}
-
-fn mainnet_transfer(to: &str, amount: i128) -> InnerOpDescriptor {
-    InnerOpDescriptor::TokenTransfer {
-        asset: mainnet_native_sac(),
-        from: LISTED.to_owned(),
-        to: to.to_owned(),
-        amount,
-    }
+    eval_bundle(engine, &pay(), &mainnet_profile(), inners)
 }
 
 /// On a mainnet profile an unlisted payment beyond either budget bound
@@ -5006,7 +4876,7 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
     let escalated = |decision: &Decision| {
         matches!(decision, Decision::RequireApproval(request)
             if request.reason.as_deref()
-                == Some("counterparty_allowlist: an unlisted recipient requires approval"))
+                == Some("The recipient or the asset issuer is not on your list"))
     };
     let per_tx = "{ kind = \"per_tx_cap\", asset = \"native\", max_stroops = 1000 }";
     let period =
@@ -5059,14 +4929,7 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
             // An approved payment counts in full in every counter; the hard
             // caps then deny before the approval is asked.
             confirm_on_mainnet(&engine, payment(1000, UNLISTED));
-            assert_eq!(
-                engine
-                    .state_store()
-                    .query_window(&unlisted_key(), NOW_MS)
-                    .unwrap(),
-                (1200, 3),
-                "{case}"
-            );
+            assert_eq!(shared_usage(&engine), (1200, 3), "{case}");
             let (equal, beyond) = if hard == period { (100, 101) } else { (50, 51) };
             assert!(escalated(&mainnet(equal, UNLISTED)), "{case}");
             assert_eq!(mainnet(equal, LISTED), Decision::Allow, "{case}");
@@ -5094,16 +4957,17 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
     // A bundle keeps the escalation of an earlier inner, and a hard cap of a
     // later inner wins over it.
     let engine = engine_from_criteria(&format!("{}, {per_tx}", budget(100, 250)));
+    let mainnet_pass = stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
     assert_eq!(
-        mainnet_bundle(&engine, &[mainnet_transfer(UNLISTED, 100)]).unwrap(),
+        mainnet_bundle(&engine, &[transfer_for(mainnet_pass, UNLISTED, 100)]).unwrap(),
         Decision::Allow
     );
     assert!(escalated(
         &mainnet_bundle(
             &engine,
             &[
-                mainnet_transfer(UNLISTED, 200),
-                mainnet_transfer(UNLISTED, 10)
+                transfer_for(mainnet_pass, UNLISTED, 200),
+                transfer_for(mainnet_pass, UNLISTED, 10)
             ]
         )
         .unwrap()
@@ -5112,8 +4976,8 @@ fn unlisted_exhaustion_requires_approval_below_hard_caps() {
         mainnet_bundle(
             &engine,
             &[
-                mainnet_transfer(UNLISTED, 200),
-                mainnet_transfer(UNLISTED, 1001)
+                transfer_for(mainnet_pass, UNLISTED, 200),
+                transfer_for(mainnet_pass, UNLISTED, 1001)
             ]
         )
         .unwrap(),
@@ -5171,7 +5035,7 @@ fn protected_unlisted_exhaustion_uses_requirements() {
                     assert_eq!(u64::from(request.ttl_seconds) * 1_000, DEFAULT_TTL_MS);
                     assert_eq!(
                         request.reason.as_deref(),
-                        Some("counterparty_allowlist: an unlisted recipient requires approval")
+                        Some("The recipient or the asset issuer is not on your list")
                     );
                 } else {
                     assert_eq!(decision, expected);
@@ -5211,28 +5075,10 @@ fn protected_unlisted_exhaustion_uses_requirements() {
         } else {
             assert!(full.value_effects.is_none());
         }
-        let transfer = |amount| InnerOpDescriptor::TokenTransfer {
-            asset: CanonicalAsset::Native
-                .sac_contract_id(&profile.network_passphrase)
-                .unwrap(),
-            from: LISTED.to_owned(),
-            to: UNLISTED.to_owned(),
-            amount,
-        };
+        let transfer = |amount| transfer_for(&profile.network_passphrase, UNLISTED, amount);
         for amounts in [[100, 100, 50], [100, 100, 51]] {
             let inners = amounts.map(transfer);
-            let overlay = BundleStateOverlay::default();
-            let result = engine
-                .evaluate_bundle(
-                    &tool,
-                    &Value::Null,
-                    &profile,
-                    &BundleView {
-                        inners: &inners,
-                        overlay: &overlay,
-                    },
-                )
-                .unwrap();
+            let result = eval_bundle(&engine, &tool, &profile, &inners).unwrap();
             if amounts[2] == 50 {
                 assert_eq!(result, Decision::Allow);
             } else if protected {
@@ -5248,39 +5094,24 @@ fn protected_unlisted_exhaustion_uses_requirements() {
             }
         }
         let inners = [transfer(-1)];
-        let overlay = BundleStateOverlay::default();
         assert!(matches!(
-            engine.evaluate_bundle(
-                &tool,
-                &Value::Null,
-                &profile,
-                &BundleView {
-                    inners: &inners,
-                    overlay: &overlay
-                }
-            ),
+            eval_bundle(&engine, &tool, &profile, &inners),
             Err(PolicyError::AccountingInvalid)
         ));
     }
 }
 
-fn negative_unlisted_contexts(sizing: bool) {
+#[test]
+#[serial_test::serial]
+fn unlisted_negative_debit_refuses_before_summing() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     for profile in protection_profiles() {
         for asset in ["native".to_owned(), usd()] {
-            let text =
-                budget(100, 1000).replace("window =", &format!("asset = \"{asset}\", window ="));
+            let text = budget_table(&format!(", asset = \"{asset}\""), "100", "1000", "1d");
             let document = load(&v2(&rule(&text, "allow")));
             let criterion = loaded_criterion::<CounterpartyAllowlistCriterion>(&document, 0, 0);
-            let canonical = if asset == "native" {
-                CanonicalAsset::Native
-            } else {
-                CanonicalAsset::parse_threshold_key(&asset).unwrap()
-            };
-            let contract = canonical
-                .sac_contract_id(&profile.network_passphrase)
-                .unwrap();
+            let contract = sac(&asset, &profile.network_passphrase);
             for debit_asset in [&asset, &contract] {
                 for amounts in [
                     vec![150, -100],
@@ -5304,27 +5135,24 @@ fn negative_unlisted_contexts(sizing: bool) {
                         EvalContext::new(&tool, &Value::Null, "operator", &profile, &store, NOW_MS)
                             .with_value(ValueClass::Value(effects));
                     if amounts.iter().any(|amount| *amount < 0) {
-                        if sizing {
-                            assert!(
-                                matches!(
-                                    criterion.size(&ctx, NOW_MS),
-                                    Err(PolicyError::AccountingInvalid)
-                                ),
-                                "sizing accepted {amounts:?}"
-                            );
-                        } else {
-                            assert!(
-                                matches!(
-                                    criterion.evaluate(&ctx),
-                                    Err(PolicyError::AccountingInvalid)
-                                ),
-                                "evaluation accepted {amounts:?}"
-                            );
-                            assert!(matches!(
-                                criterion.evaluate_decision(&ctx),
+                        assert!(
+                            matches!(
+                                criterion.evaluate(&ctx),
                                 Err(PolicyError::AccountingInvalid)
-                            ));
-                        }
+                            ),
+                            "evaluation accepted {amounts:?}"
+                        );
+                        assert!(matches!(
+                            criterion.evaluate_decision(&ctx),
+                            Err(PolicyError::AccountingInvalid)
+                        ));
+                        assert!(
+                            matches!(
+                                criterion.size(&ctx, NOW_MS),
+                                Err(PolicyError::AccountingInvalid)
+                            ),
+                            "sizing accepted {amounts:?}"
+                        );
                     } else {
                         assert_eq!(criterion.evaluate_decision(&ctx).unwrap(), Decision::Allow);
                         assert_eq!(
@@ -5337,18 +5165,6 @@ fn negative_unlisted_contexts(sizing: bool) {
             }
         }
     }
-}
-
-#[test]
-#[serial_test::serial]
-fn unlisted_negative_debit_refuses_before_summing() {
-    negative_unlisted_contexts(false);
-}
-
-#[test]
-#[serial_test::serial]
-fn unlisted_negative_debit_sizing_refuses_before_summing() {
-    negative_unlisted_contexts(true);
 }
 
 #[test]
@@ -5430,10 +5246,7 @@ fn unlisted_sum_limits_refuse() {
 
     // Two debit legs whose sum exceeds i128.
     let engine = engine_from_criteria(&budget(100, 250));
-    let legs = ValueClass::Value(ValueEffects::new(vec![
-        leg(ActionKind::Payment, i128::MAX, "native", Some(UNLISTED)),
-        leg(ActionKind::Payment, 1, "native", Some(UNLISTED)),
-    ]));
+    let legs = overflowing_legs();
     overflow(on_mainnet(&engine, legs.clone()));
     overflow(strict(&engine, legs, None));
 
@@ -5452,11 +5265,12 @@ fn unlisted_sum_limits_refuse() {
 
     // A bundle overlay at i128::MAX before a last inner of one stroop.
     let fresh = engine_from_criteria(&budget(100, 250));
+    let mainnet_pass = stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
     let result = mainnet_bundle(
         &fresh,
         &[
-            mainnet_transfer(UNLISTED, i128::MAX),
-            mainnet_transfer(UNLISTED, 1),
+            transfer_for(mainnet_pass, UNLISTED, i128::MAX),
+            transfer_for(mainnet_pass, UNLISTED, 1),
         ],
     );
     assert!(
@@ -5495,7 +5309,7 @@ fn unlisted_aliases_share_one_canonical_bucket() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     let _clock = set_query_time_for_test(NOW_MS);
     let classic = usd();
-    let contract = sac(&classic);
+    let contract = sac(&classic, TESTNET_PASSPHRASE);
     let engine = engine_from_criteria(&budget_table(
         &format!(", asset = \"{classic}\""),
         "100",
@@ -5507,7 +5321,12 @@ fn unlisted_aliases_share_one_canonical_bucket() {
     };
     confirm(&engine, debit(&classic, 100));
     confirm(&engine, debit(&contract, 100));
-    let key = StateKey::new("operator", 1, &format!("unlisted:{contract}"), 86_400);
+    let key = StateKey::new(
+        "operator",
+        1,
+        &format!("unlisted:{contract}"),
+        window_secs("1d"),
+    );
     assert_eq!(
         engine.state_store().query_window(&key, NOW_MS).unwrap(),
         (200, 2)

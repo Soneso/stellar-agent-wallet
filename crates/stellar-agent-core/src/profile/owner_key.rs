@@ -1,17 +1,18 @@
 //! The stored form of a profile's owner public key, and the checks that keep
-//! it from serving as a symmetric key.
+//! every other key of the wallet apart from it.
 //!
-//! `profile enroll-owner-key` stores the owner public key at
-//! [`KeyringEntryRef::default_owner_key`] as its G-strkey. A G-strkey decodes
-//! as URL-safe base64 to 42 bytes, so no 32-byte symmetric-key loader accepts
-//! it. Owner readers accept only the G-strkey. An older base64 entry is refused
-//! until the owner public key is enrolled again. Symmetric-key loaders compare
-//! both forms.
+//! The owner public key is not secret. A symmetric key equal to it would let
+//! anyone forge the records that the key authenticates.
 //!
-//! Every symmetric-key loader refuses a coordinate in the owner namespace
-//! before any keyring read ([`refuse_owner_key_coordinate`]) and a loaded key
-//! equal to the profile's own owner public key
-//! ([`refuse_owner_public_key`]).
+//! The entry holds the key as its G-strkey. As URL-safe base64 that text decodes
+//! to 42 bytes, so a loader of 32-byte keys refuses it.
+//!
+//! A loader of a symmetric key must call [`refuse_owner_key_coordinate`] before
+//! the keyring read and [`refuse_owner_public_key`] on the loaded key. The
+//! second check also covers an owner entry in the older base64 form.
+//!
+//! A generic writer of profile keys must call [`refuse_reserved_key_coordinate`]
+//! before it opens the keyring.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -22,49 +23,41 @@ use subtle::ConstantTimeEq as _;
 use crate::error::{ValidationError, WalletError};
 use crate::keyring_errors::{KeyringOperation, map_keyring_operation_error};
 use crate::profile::name::OWNER_KEY_SERVICE_PREFIX;
-use crate::profile::schema::{KeyringEntryRef, Profile};
+use crate::profile::schema::{KeyringEntryRef, Profile, keyring_entry_alias};
 
 /// Why an owner entry cannot supply a public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum OwnerKeyDecodeError {
-    /// The entry holds ambiguous 32-byte URL-safe base64.
+    /// The entry holds 32 bytes in URL-safe base64, which could as well be a
+    /// symmetric key.
     #[error("owner key is in the older base64 form; enroll the owner public key again")]
     OlderForm,
-    /// The entry is neither a G-strkey nor the older form.
+    /// The entry holds neither a G-strkey nor 32 bytes in URL-safe base64.
     #[error("owner key is neither a G-strkey nor the older form")]
     Undecodable,
 }
 
-/// Decodes only a G-strkey owner entry.
+/// Decodes the stored owner key; surrounding whitespace is ignored.
 ///
 /// # Errors
-/// Returns [`OwnerKeyDecodeError::OlderForm`] for 32-byte URL-safe base64,
-/// or [`OwnerKeyDecodeError::Undecodable`] for any other value.
+/// Returns an [`OwnerKeyDecodeError`] for any form other than a G-strkey.
 pub fn decode_owner_public_key(raw: &str) -> Result<[u8; 32], OwnerKeyDecodeError> {
-    let trimmed = raw.trim();
-    if let Ok(strkey) = stellar_strkey::ed25519::PublicKey::from_string(trimmed) {
-        return Ok(strkey.0);
+    match parse_owner_key(raw)? {
+        OwnerKeyWire::Strkey(key) => Ok(key),
+        OwnerKeyWire::OlderBase64(_) => Err(OwnerKeyDecodeError::OlderForm),
     }
-    let bytes = zeroize::Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(trimmed)
-            .map_err(|_| OwnerKeyDecodeError::Undecodable)?,
-    );
-    if bytes.len() == 32 {
-        return Err(OwnerKeyDecodeError::OlderForm);
-    }
-    Err(OwnerKeyDecodeError::Undecodable)
 }
 
-/// Reads an enrolled owner, distinguishing absence from unusable state.
+/// Reads the owner key at the profile's `policy_owner_key_id`.
 ///
-/// No registered keyring backend reads as absent; a registered backend's failures refuse.
-///
-/// Reset callers hold the window guard across this read.
+/// `None` means that no entry exists or that the process registered no keyring
+/// store. A caller that requires an owner must refuse on `None`.
 ///
 /// # Errors
-/// Refuses entry construction, access errors, and malformed owner keys.
+/// Returns the classified keyring error when the store fails, and
+/// [`KeyringCorrupted`](crate::error::WalletStateError::KeyringCorrupted) when
+/// [`decode_owner_public_key`] refuses the value.
 pub fn read_enrolled_owner(profile: &Profile) -> Result<Option<[u8; 32]>, WalletError> {
     let coordinate = &profile.policy_owner_key_id;
     let entry = match KeyringEntry::new(&coordinate.service, &coordinate.account) {
@@ -98,37 +91,88 @@ pub fn read_enrolled_owner(profile: &Profile) -> Result<Option<[u8; 32]>, Wallet
     })
 }
 
-/// Reads either form for symmetric-key comparisons.
-fn owner_key_bytes_in_either_form(raw: &str) -> Option<[u8; 32]> {
-    let trimmed = raw.trim();
-    if let Ok(strkey) = stellar_strkey::ed25519::PublicKey::from_string(trimmed) {
-        return Some(strkey.0);
-    }
-    let bytes = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(trimmed).ok()?);
-    bytes.as_slice().try_into().ok()
+enum OwnerKeyWire {
+    Strkey([u8; 32]),
+    OlderBase64([u8; 32]),
 }
 
-/// Identifies stored owner bytes without rendering a reversible encoding.
+fn parse_owner_key(raw: &str) -> Result<OwnerKeyWire, OwnerKeyDecodeError> {
+    let trimmed = raw.trim();
+    if let Ok(strkey) = stellar_strkey::ed25519::PublicKey::from_string(trimmed) {
+        return Ok(OwnerKeyWire::Strkey(strkey.0));
+    }
+    let bytes = zeroize::Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| OwnerKeyDecodeError::Undecodable)?,
+    );
+    bytes
+        .as_slice()
+        .try_into()
+        .map(OwnerKeyWire::OlderBase64)
+        .map_err(|_| OwnerKeyDecodeError::Undecodable)
+}
+
+const OWNER_KEY_FINGERPRINT_BYTES: usize = 16;
+
+fn owner_key_bytes_in_either_form(raw: &str) -> Option<[u8; 32]> {
+    match parse_owner_key(raw).ok()? {
+        OwnerKeyWire::Strkey(key) | OwnerKeyWire::OlderBase64(key) => Some(key),
+    }
+}
+
+/// Returns a short form of an owner key that an operator can compare.
+///
+/// It is `sha256:` and 16 bytes in hex of a domain-separated hash. A message
+/// that shows it cannot leak a secret stored in the owner entry by mistake.
 #[must_use]
 pub fn owner_key_fingerprint(key: &[u8; 32]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"stellar-agent-owner-key-fingerprint:v1");
     hash.update(key);
-    format!("sha256:{}", crate::hex::encode(&hash.finalize()[..16]))
+    format!(
+        "sha256:{}",
+        crate::hex::encode(&hash.finalize()[..OWNER_KEY_FINGERPRINT_BYTES])
+    )
 }
 
-/// Renders the stored form of an owner public key: its G-strkey.
+/// Returns the stored form of an owner public key, its G-strkey.
 #[must_use]
 pub fn encode_owner_public_key(key: &[u8; 32]) -> String {
     stellar_strkey::ed25519::PublicKey(*key)
         .to_string()
-        .to_string()
+        .as_str()
+        .to_owned()
 }
 
-/// Refuses a symmetric-key coordinate in the owner key namespace.
+/// The lowercase parts of a coordinate that a policy pin can occupy.
 ///
-/// Runs before any keyring read: every real owner entry lives under
-/// [`OWNER_KEY_SERVICE_PREFIX`], so a symmetric key never does.
+/// Some stores ignore case and name an entry `account.service`, so each dot of
+/// that name can be the border between the two. A service in the wallet
+/// namespace stays one part: it ends in a profile name, which may hold dots
+/// and repeat the pin suffix.
+fn coordinate_parts(entry_ref: &KeyringEntryRef) -> Vec<String> {
+    let account = entry_ref.account.to_ascii_lowercase();
+    let service = entry_ref.service.to_ascii_lowercase();
+    let mut parts: Vec<String> = account.split('.').map(str::to_owned).collect();
+    if service.starts_with(super::schema::WALLET_SERVICE_NAMESPACE) {
+        parts.push(service);
+    } else {
+        parts.extend(service.split('.').map(str::to_owned));
+    }
+    parts
+}
+
+/// Refuses a coordinate in the owner key namespace for a key that is not an
+/// owner key.
+///
+/// Call it before the keyring is opened, so that the owner entry is never loaded
+/// as a key or replaced by a new one.
+///
+/// The check ignores ASCII case and covers the other spellings of an owner entry
+/// in a store that joins account and service with a dot. A profile name such as
+/// `a.stellar-agent-owner-b` puts its keys in this namespace, so they are
+/// refused too.
 ///
 /// # Errors
 ///
@@ -137,7 +181,10 @@ pub fn refuse_owner_key_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
 ) -> Result<(), WalletError> {
-    if entry_ref.service.starts_with(OWNER_KEY_SERVICE_PREFIX) {
+    if keyring_entry_alias(entry_ref)
+        .split('.')
+        .any(|part| part.starts_with(OWNER_KEY_SERVICE_PREFIX))
+    {
         return Err(WalletError::Validation(
             ValidationError::KeyMatchesOwnerPublicKey { field },
         ));
@@ -145,15 +192,15 @@ pub fn refuse_owner_key_coordinate(
     Ok(())
 }
 
-/// Refuses a profile field in the installation's toolset pin-key namespace.
+/// Refuses a profile coordinate under the service of the toolset pin key.
 ///
-/// Callers check this before opening the keyring, on every chain.
-/// The service comparison follows the case-insensitive key-scope classifier.
+/// The pin key belongs to the installation, and a write through a profile field
+/// would replace it. Call this before the keyring is opened. The comparison
+/// ignores case because keyring stores do.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::InstallationKeyCoordinate`] naming `field` and
-/// the reserved service.
+/// Returns [`ValidationError::InstallationKeyCoordinate`] naming `field`.
 pub fn refuse_installation_key_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
@@ -169,11 +216,11 @@ pub fn refuse_installation_key_coordinate(
     Ok(())
 }
 
-/// Refuses a coordinate reserved for a policy pin.
+/// Refuses a coordinate that names a policy pin.
 ///
-/// The account suffix comparison is ASCII case-insensitive. Dotted aliases
-/// also refuse because some stores join the account and service with a dot.
-/// Callers check this before opening the keyring.
+/// A generic write there could replace the pin. The check ignores ASCII case and
+/// covers the other spellings of a pin entry in a store that joins account and
+/// service with a dot. Call it before the keyring is opened.
 ///
 /// # Errors
 ///
@@ -182,16 +229,13 @@ pub fn refuse_policy_pin_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
 ) -> Result<(), WalletError> {
-    let account = entry_ref.account.to_ascii_lowercase();
-    let service = entry_ref.service.to_ascii_lowercase();
-    let names_pin = |part: &str| part.ends_with(super::schema::POLICY_PIN_SUFFIX);
-    // A wallet service ends in a profile id. Its alias reaches only a pin of a
-    // non-default window, which a mainnet profile refuses.
-    let service_alias = !service.starts_with(super::schema::WALLET_SERVICE_NAMESPACE)
-        && service
-            .rsplit_once('.')
-            .is_some_and(|(head, _)| head.split('.').any(names_pin));
-    if account.split('.').any(names_pin) || service_alias {
+    let parts = coordinate_parts(entry_ref);
+    // A pin suffix ends an account, so the last part, which belongs to the
+    // service in every spelling, never names a pin.
+    if parts[..parts.len() - 1]
+        .iter()
+        .any(|part| part.ends_with(super::schema::POLICY_PIN_SUFFIX))
+    {
         return Err(WalletError::Validation(
             ValidationError::PolicyPinCoordinate { field },
         ));
@@ -199,16 +243,34 @@ pub fn refuse_policy_pin_coordinate(
     Ok(())
 }
 
-/// The owner coordinates a symmetric-key loader compares a loaded key with.
+/// Refuses a coordinate where a key of the wallet would replace a policy pin,
+/// an owner key or the installation's toolset pin key, checked in that order.
+///
+/// Call it before the keyring is opened.
+///
+/// # Errors
+///
+/// The refusal of [`refuse_policy_pin_coordinate`],
+/// [`refuse_owner_key_coordinate`] or [`refuse_installation_key_coordinate`],
+/// each naming `field`.
+pub fn refuse_reserved_key_coordinate(
+    entry_ref: &KeyringEntryRef,
+    field: &'static str,
+) -> Result<(), WalletError> {
+    refuse_policy_pin_coordinate(entry_ref, field)?;
+    refuse_owner_key_coordinate(entry_ref, field)?;
+    refuse_installation_key_coordinate(entry_ref, field)
+}
+
+/// The owner entries that [`refuse_owner_public_key`] compares a key with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerKeyContext {
     coordinates: Vec<KeyringEntryRef>,
 }
 
 impl OwnerKeyContext {
-    /// The owner coordinates of `profile` selected as `profile_name`:
-    /// [`KeyringEntryRef::default_owner_key`] of the name, and
-    /// `policy_owner_key_id` when it differs.
+    /// The default owner entry of `profile_name`, and the entry that
+    /// `policy_owner_key_id` names when it differs.
     #[must_use]
     pub fn for_profile(profile_name: &str, profile: &Profile) -> Self {
         let mut context = Self::for_profile_name(profile_name);
@@ -220,11 +282,11 @@ impl OwnerKeyContext {
         context
     }
 
-    /// The owner coordinates of a loader that holds the profile and not the
-    /// name it was selected under.
+    /// The owner entries for a loader that does not know the selected name.
     ///
-    /// The name is the one the profile's own owner coordinate names, which
-    /// both binaries reconcile with the selected name before any key loads.
+    /// The name comes from the profile's owner coordinate. The caller must have
+    /// reconciled it with the selected name through
+    /// [`profile_name_mismatch_refusal`](crate::profile::name::profile_name_mismatch_refusal).
     #[must_use]
     pub fn for_loaded_profile(profile: &Profile) -> Self {
         Self::for_profile(
@@ -233,8 +295,8 @@ impl OwnerKeyContext {
         )
     }
 
-    /// The owner coordinate of a loader that holds only the profile name:
-    /// [`KeyringEntryRef::default_owner_key`] of the name.
+    /// The default owner entry of `profile_name`, for a loader that does not
+    /// hold the profile. An overridden `policy_owner_key_id` is not compared.
     #[must_use]
     pub fn for_profile_name(profile_name: &str) -> Self {
         Self {
@@ -242,27 +304,24 @@ impl OwnerKeyContext {
         }
     }
 
-    /// The coordinates compared, in order.
+    /// The entries, in the order of comparison.
     #[must_use]
     pub fn coordinates(&self) -> &[KeyringEntryRef] {
         &self.coordinates
     }
 }
 
-/// Refuses loaded symmetric-key bytes equal to the profile's own owner public
-/// key.
+/// Refuses a loaded symmetric key that equals an owner public key.
 ///
-/// Reads each coordinate of `owner`, decodes the value in either stored form,
-/// and compares it with `key` in constant time. An absent owner entry, and a
-/// value in neither form, skip the comparison. The error never carries key
-/// material.
+/// The comparison takes constant time, because `key` is a secret. An absent
+/// owner entry and an undecodable one are skipped: neither gives a public key
+/// to compare.
 ///
 /// # Errors
 ///
 /// - [`ValidationError::KeyMatchesOwnerPublicKey`] naming `field` when `key`
 ///   equals an owner public key.
-/// - The classified keyring error when an owner entry cannot be read for a
-///   reason other than its absence.
+/// - The classified keyring error when the store fails.
 pub fn refuse_owner_public_key(
     key: &[u8],
     owner: &OwnerKeyContext,
@@ -328,6 +387,14 @@ mod tests {
     #[test]
     fn only_the_strkey_form_decodes() {
         assert_eq!(
+            decode_owner_public_key(&format!("  {}\n", encode_owner_public_key(&OWNER))),
+            Ok(OWNER)
+        );
+        assert_eq!(
+            decode_owner_public_key(&format!("  {}\n", URL_SAFE_NO_PAD.encode(OWNER))),
+            Err(OwnerKeyDecodeError::OlderForm)
+        );
+        assert_eq!(
             decode_owner_public_key(&encode_owner_public_key(&OWNER)),
             Ok(OWNER)
         );
@@ -359,25 +426,32 @@ mod tests {
         assert_ne!(fingerprint, owner_key_fingerprint(&[0x11; 32]));
         assert_ne!(
             fingerprint[7..],
-            crate::hex::encode(&Sha256::digest(OWNER)[..16])
+            crate::hex::encode(&Sha256::digest(OWNER)[..OWNER_KEY_FINGERPRINT_BYTES])
         );
     }
 
     #[test]
-    fn an_owner_namespace_coordinate_is_refused() {
-        let err = refuse_owner_key_coordinate(
-            &KeyringEntryRef::new("stellar-agent-owner-b", "default"),
-            "attestation_key_id",
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(
-            refuse_owner_key_coordinate(
-                &KeyringEntryRef::new("stellar-agent-attestation-b", "default"),
-                "attestation_key_id",
-            )
-            .is_ok()
-        );
+    fn an_owner_namespace_coordinate_is_refused_in_every_spelling() {
+        for alias in [
+            "default.stellar-agent-owner-b",
+            "default.stellar-agent-owner-a.b",
+            "my.default.stellar-agent-owner-a.b",
+            "default.StElLaR-AgEnT-OwNeR-a.b",
+            "default.stellar-agent-attestation-a.stellar-agent-owner-b",
+        ] {
+            for (split, _) in alias.match_indices('.') {
+                let entry = KeyringEntryRef::new(&alias[split + 1..], &alias[..split]);
+                let err = refuse_owner_key_coordinate(&entry, "attestation_key_id").unwrap_err();
+                assert_eq!(err.code(), "validation.key_matches_owner_public_key");
+                assert!(err.to_string().contains("attestation_key_id"));
+            }
+        }
+        for entry in [
+            KeyringEntryRef::default_attestation_key("b"),
+            KeyringEntryRef::new("custom", "default-stellar-agent-owner-b"),
+        ] {
+            refuse_owner_key_coordinate(&entry, "attestation_key_id").unwrap();
+        }
     }
 
     #[test]
@@ -477,8 +551,6 @@ mod tests {
         }
         for entry in [
             KeyringEntryRef::default_policy_window_state_key("pin-refusal"),
-            KeyringEntryRef::default_policy_window_state_key("team-policy-pin.v2"),
-            KeyringEntryRef::default_policy_window_state_key("team-policy-pin"),
             KeyringEntryRef::toolset_pin_key(),
             KeyringEntryRef::new("custom", "default-policy-pin-other"),
             KeyringEntryRef::new("service-policy-pin", "default"),

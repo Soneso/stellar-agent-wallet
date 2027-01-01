@@ -7,16 +7,18 @@
 //! The loader accepts this criterion only on `allow` rules, with a positive
 //! threshold below every `per_tx_cap` on the same asset in that rule.
 
+use crate::policy::explanation::AssetUnit;
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::per_tx_cap::{AssetDebitSum, checked_asset_debit_sum};
 use crate::policy::v1::loader::DEFAULT_APPROVAL_TTL_SECONDS;
 use crate::policy::{ApprovalRequest, Decision, DenyReason, PolicyError};
 
-/// Requests approval when a call exceeds the configured asset threshold.
+/// Requests approval when a call debits more of one asset than the threshold.
 ///
-/// Amount extraction and fail-closed value checks are shared with
-/// [`super::PerTxCapCriterion`]. An amount equal to the threshold passes.
+/// An amount equal to the threshold passes. A debit total that does not fit
+/// `i128` also asks for approval, where [`super::PerTxCapCriterion`] denies.
+/// Both share the amount extraction and its other refusals.
 #[derive(Debug, Clone)]
 pub struct ApprovalAboveCriterion {
     pub(in crate::policy::v1) asset: String,
@@ -24,10 +26,13 @@ pub struct ApprovalAboveCriterion {
 }
 
 impl ApprovalAboveCriterion {
-    /// Constructs an approval threshold in the same units as `per_tx_cap`.
+    /// Constructs a threshold of `max_stroops` in the smallest unit of `asset`.
     ///
-    /// `asset` is `"native"` for XLM or `"CODE:Gissuer"` for a credit asset.
-    /// The policy loader validates that `max_stroops` is positive.
+    /// `asset` is a native alias (`"native"` or `"XLM"`), a `"CODE:Gissuer"`
+    /// asset, or a contract address (C-strkey).
+    /// [`crate::policy::v1::asset_equivalence::assets_equivalent`] decides the
+    /// match. This function does not check that `max_stroops` is positive; the
+    /// policy loader does.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {
         Self { asset, max_stroops }
@@ -65,36 +70,53 @@ impl Criterion for ApprovalAboveCriterion {
                 asset,
                 max_stroops,
                 attempted_stroops,
-            }) => Decision::RequireApproval(
-                ApprovalRequest::new(String::new(), DEFAULT_APPROVAL_TTL_SECONDS).with_reason(
-                    format!(
-                        "approval_above: {attempted_stroops} stroops of {asset} exceeds threshold {max_stroops} stroops"
-                    ),
-                ),
-            ),
+            }) => approval_request(&asset, Some(attempted_stroops), max_stroops),
             Some(DenyReason::ApprovalAboveOverflow { asset, max_stroops }) => {
-                Decision::RequireApproval(
-                    ApprovalRequest::new(String::new(), DEFAULT_APPROVAL_TTL_SECONDS).with_reason(
-                        format!(
-                            "approval_above: the debit total of {asset} exceeds the representable amount and threshold {max_stroops} stroops"
-                        ),
-                    ),
-                )
+                approval_request(&asset, None, max_stroops)
             }
             Some(reason) => Decision::Deny(reason),
         })
     }
 }
 
+/// Asks for approval of a debit above `max`, the owner's limit for `asset`.
+///
+/// `total` is `None` when the debits do not fit `i128`. The reason names the
+/// asset of the rule, never the one of the request.
+fn approval_request(asset: &str, total: Option<i128>, max: i128) -> Decision {
+    let unit = AssetUnit::of(asset);
+    let limit = unit.limit(max);
+    let reason = total.map_or_else(
+        || {
+            format!(
+                "The total in {} is too large to add up. Your approval limit is {limit}.",
+                unit.name()
+            )
+        },
+        |total| {
+            format!(
+                "{} is above your approval limit of {limit}",
+                unit.amount(total)
+            )
+        },
+    );
+    Decision::RequireApproval(
+        ApprovalRequest::new(String::new(), DEFAULT_APPROVAL_TTL_SECONDS).with_reason(reason),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, reason = "test assertions")]
+    #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
 
     use super::*;
+    use crate::policy::ToolValueKind;
+    use crate::policy::tests::{ACCOUNT, CONTRACT};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::v1::value::derive_value_class;
-    use crate::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        ADDR_TO, USDC_ASSET, make_base_ctx, make_derived_ctx, make_profile, make_tool_with_kind,
+    };
+    use crate::policy::v1::value::{ActionKind, ValueClass, ValueEffects, ValueLeg};
 
     #[test]
     #[serial_test::serial]
@@ -103,35 +125,12 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let criterion = ApprovalAboveCriterion::new("native".into(), 100);
-        let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_pay",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        });
-        let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
+        let profile = make_profile();
         let store = PolicyStateStore::new();
         for amount in [25, 100, 150] {
             let args = serde_json::json!({"asset": "native", "amount_stroops": amount.to_string()});
-            let ctx = EvalContext {
-                tool: &tool,
-                args: &args,
-                profile_name: "alice",
-                profile: &profile,
-                value: derive_value_class(&tool.name, &args),
-                account_view: None,
-                identity_view: None,
-                quorum: None,
-                counterparty_cache: None,
-                sep10_sessions: None,
-                sep45_sessions: None,
-                state_store: &store,
-                bundle: None,
-                policy_digest: [0; 32],
-                provisional: false,
-                now_ms: 1_700_000_000_000,
-            };
+            let ctx = make_derived_ctx(&tool, &profile, &args, &store);
             if amount <= 100 {
                 assert_eq!(criterion.evaluate(&ctx).unwrap(), None);
                 assert_eq!(criterion.evaluate_decision(&ctx).unwrap(), Decision::Allow);
@@ -148,12 +147,106 @@ mod tests {
                     Decision::RequireApproval(
                         ApprovalRequest::new(String::new(), DEFAULT_APPROVAL_TTL_SECONDS)
                             .with_reason(
-                            "approval_above: 150 stroops of native exceeds threshold 100 stroops"
-                                .into()
-                        )
+                                "0.000015 XLM is above your approval limit of 0.00001 XLM".into()
+                            )
                     )
                 );
             }
+        }
+    }
+
+    /// Every form of the reason: the units of a classic asset, the base units of
+    /// a contract and of a value that does not parse, and a total that does not
+    /// fit `i128`.
+    #[test]
+    #[serial_test::serial]
+    fn the_reason_names_the_amount_and_the_owner_limit() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
+        let profile = make_profile();
+        let store = PolicyStateStore::new();
+        let args = serde_json::Value::Null;
+        let imitation = format!("XLM:{ACCOUNT}");
+        for (asset, legs, limit, expected) in [
+            (
+                "native",
+                vec![1_500_000_000, 500_000_000],
+                1_000_000_000,
+                "200 XLM is above your approval limit of 100 XLM".to_owned(),
+            ),
+            (
+                USDC_ASSET,
+                vec![2_000_000_000],
+                1_000_000_000,
+                format!("200 USDC is above your approval limit of 100 USDC (issuer {ACCOUNT})"),
+            ),
+            (
+                &imitation,
+                vec![2_000_000_000],
+                1_000_000_000,
+                format!("200 XLM is above your approval limit of 100 XLM (issuer {ACCOUNT})"),
+            ),
+            (
+                &format!("native:{ACCOUNT}"),
+                vec![2_000_000_000],
+                1_000_000_000,
+                format!("200 native is above your approval limit of 100 native (issuer {ACCOUNT})"),
+            ),
+            (
+                CONTRACT,
+                vec![2000],
+                1000,
+                format!("2000 is above your approval limit of 1000 (base units of {CONTRACT})"),
+            ),
+            (
+                "USDC",
+                vec![2000],
+                1000,
+                "2000 is above your approval limit of 1000 (base units of USDC)".to_owned(),
+            ),
+            (
+                "native",
+                vec![i128::MAX, 1],
+                1_000_000_000,
+                "The total in XLM is too large to add up. Your approval limit is 100 XLM."
+                    .to_owned(),
+            ),
+            (
+                USDC_ASSET,
+                vec![i128::MAX, 1],
+                1_000_000_000,
+                format!(
+                    "The total in USDC is too large to add up. Your approval limit is 100 USDC (issuer {ACCOUNT})."
+                ),
+            ),
+            (
+                CONTRACT,
+                vec![i128::MAX, 1],
+                1000,
+                format!(
+                    "The total in base units of {CONTRACT} is too large to add up. Your approval limit is 1000 (base units of {CONTRACT})."
+                ),
+            ),
+        ] {
+            let legs = legs
+                .into_iter()
+                .map(|amount| ValueLeg {
+                    kind: ActionKind::Payment,
+                    amount: Some(amount),
+                    asset: Some(asset.to_owned()),
+                    destination: Some(ADDR_TO.to_owned()),
+                })
+                .collect();
+            let ctx = make_base_ctx(&tool, &profile, &args, &store)
+                .with_value(ValueClass::Value(ValueEffects::new(legs)));
+            let criterion = ApprovalAboveCriterion::new(asset.to_owned(), limit);
+            let Decision::RequireApproval(request) = criterion.evaluate_decision(&ctx).unwrap()
+            else {
+                panic!("{asset} above {limit} must ask for approval");
+            };
+            assert_eq!(request.reason, Some(expected));
         }
     }
 }

@@ -1,78 +1,13 @@
-//! Wallet-owned proc-macro crate for the Stellar agent MCP tool registry.
+//! The attribute macro that registers the MCP tools of an `impl` block.
 //!
-//! Exports the `#[mcp_tool_router]` attribute macro, which is applied to the
-//! same `impl` block as rmcp's `#[tool_router]`.  The macro scans the impl
-//! block for fns carrying `#[mcp_tool_item(...)]` annotations, strips those
-//! annotations (so the Rust compiler does not see unknown attributes), and
-//! emits `inventory::submit!{ McpToolRegistration { ... } }` items at module
-//! scope (outside the impl block), where `inventory`'s linker-section trick
-//! can collect them.
+//! The emitted code names `inventory::submit!` and
+//! `stellar_agent_core::policy::McpToolRegistration` by path, so the crate that
+//! uses the macro depends on both. A proc-macro crate cannot export the type
+//! itself.
 //!
-//! # Attribute syntax
-//!
-//! ```rust,ignore
-//! #[mcp_tool_router]    // scans the impl block, emits inventory::submit!
-//! #[tool_router]        // rmcp's attribute — processes #[tool] fns
-//! impl WalletServer {
-//!     #[mcp_tool_item(
-//!         name = "stellar_balances",
-//!         destructive_hint = false,
-//!         read_only_hint = true,
-//!         chain_id_required = true
-//!     )]
-//!     #[tool(name = "stellar_balances", ...)]
-//!     async fn stellar_balances(&self, ...) { ... }
-//! }
-//! ```
-//!
-//! # Design rationale
-//!
-//! rmcp's `#[tool]` rewrites async fn signatures (`async fn` →
-//! `Pin<Box<Future>>`).  Our `#[mcp_tool_item]` annotations co-exist with
-//! rmcp's machinery without conflict: Rust expands stacked attribute macros
-//! OUTERMOST-FIRST, so `#[mcp_tool_router]` (placed outermost, above rmcp's
-//! `#[tool_router]`) runs FIRST and observes each fn's `#[tool(...)]` and
-//! `#[mcp_tool_item(...)]` markers BEFORE rmcp's fn-level `#[tool]` macro (an
-//! independent attribute macro) consumes them.  It walks the `fn` items, parses
-//! each `#[mcp_tool_item(...)]` annotation, strips the marker so the compiler
-//! does not see an unknown attribute, and emits an `inventory::submit!` registry
-//! entry per stripped marker.  It then re-emits the impl block, after which
-//! `#[tool_router]` and the per-fn `#[tool]` macros expand.  This ordering is
-//! load-bearing: the missing-`#[mcp_tool_item]` guard is reachable only because
-//! the `#[tool]` markers are still present when `#[mcp_tool_router]` walks the
-//! impl, so `#[mcp_tool_router]` MUST stay outermost.
-//!
-//! `inventory::submit!` expands to a `const _: () = { ... }` item containing a
-//! link-section constructor that registers the value at load time.  This is
-//! valid at module scope, which is why the macro emits the submit items OUTSIDE
-//! the impl block in the returned TokenStream.
-//!
-//! The "by construction" property: deleting the fn deletes both `#[tool]` and
-//! `#[mcp_tool_item]` simultaneously, which removes the rmcp-router entry and
-//! the registry submission together.
-//!
-//! # Registry type location
-//!
-//! `McpToolRegistration` lives in `stellar_agent_core::policy`.  Proc-macro
-//! crates cannot export non-macro items; the emitted code references
-//! `stellar_agent_core::policy::McpToolRegistration` by its full path.
-//!
-//! # Trust boundary
-//!
-//! This crate is compile-time host-privileged code (same class as `build.rs`).
-//! Invariants strictly enforced:
-//!
-//! - No `unsafe` (blocked at the crate level via `#![forbid(unsafe_code)]`).
-//! - No env-var reads.
-//! - No filesystem reads.
-//! - No network access.
-//! - No `#[link]` attributes.
-//! - No `extern "C"` declarations.
-//!
-//! # Primary consumer
-//!
-//! The wallet MCP server's tool-router impl block: every tool fn carries both
-//! rmcp's `#[tool(...)]` and a sibling `#[mcp_tool_item(...)]` registration.
+//! The code runs inside the compiler with the rights of the build. It must read no
+//! environment variable, file or socket, and must have no `#[link]` attribute and no
+//! `extern "C"` declaration.
 
 #![forbid(unsafe_code)]
 
@@ -88,78 +23,53 @@ mod args;
 
 use args::McpToolItemArgs;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// #[mcp_tool_router] — impl-block level attribute
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Scans an `impl` block for `#[mcp_tool_item(...)]`-annotated fns and emits
-/// `inventory::submit!{ McpToolRegistration { ... } }` items at module scope.
+/// Registers each `#[mcp_tool_item(...)]` fn of an `impl` block in the tool registry.
 ///
-/// Apply this attribute on the **same `impl` block** as rmcp's `#[tool_router]`.
-/// Each tool fn inside the block carries `#[mcp_tool_item(...)]` to declare its
-/// registration metadata.  This attribute strips the `#[mcp_tool_item]`
-/// annotations (preventing "unknown attribute" compiler errors) and emits the
-/// registry submissions outside the impl block where `inventory` can collect them.
-///
-/// # Usage
+/// Every fn with rmcp's `#[tool(...)]` needs exactly one `#[mcp_tool_item(...)]`,
+/// and the reverse, so neither attribute stands alone on a fn of the block. The
+/// macro strips the markers and emits one `inventory::submit!` item per marker. The
+/// items follow the block, because they are valid at module scope and not inside an
+/// `impl`.
 ///
 /// ```rust,ignore
 /// #[mcp_tool_router]
 /// #[tool_router]
 /// impl WalletServer {
 ///     #[mcp_tool_item(
-///         name = "stellar_balances",
-///         destructive_hint = false,
-///         read_only_hint = true,
-///         chain_id_required = true
+///         name = "stellar_pay_commit",
+///         destructive_hint = true,
+///         read_only_hint = false,
+///         chain_id_required = true,
+///         value_kind = "moves_value"
 ///     )]
-///     #[tool(name = "stellar_balances", description = "...",
-///            annotations(read_only_hint = true, destructive_hint = false))]
-///     async fn stellar_balances(&self, ...) -> Result<...> { ... }
+///     #[tool(name = "stellar_pay_commit", description = "...",
+///            annotations(read_only_hint = false, destructive_hint = true))]
+///     async fn stellar_pay_commit(&self, ...) -> Result<...> { ... }
 /// }
 /// ```
 ///
-/// # Emitted code (per annotated fn)
+/// # Obligations of the caller
 ///
-/// ```text
-/// ::inventory::submit! {
-///     ::stellar_agent_core::policy::McpToolRegistration {
-///         name: "stellar_balances",
-///         destructive_hint: false,
-///         read_only_hint: true,
-///         chain_id_required: true,
-///     }
-/// }
-/// ```
-///
-/// These items are emitted at module scope (outside the impl block), where
-/// `inventory`'s linker-section trick can register them.
-///
-/// # Trust boundary
-///
-/// Compile-time host-privileged code.  Reads only attribute arguments; no env
-/// vars, no filesystem, no network.
+/// - Put the attribute above `#[tool_router]`. It then reads the `#[tool]`
+///   attributes before another macro on the block can change them.
+/// - Repeat the name and the hints of `#[tool]` exactly. The macro does not compare
+///   them.
+/// - Set `value_kind` to `"moves_value"` on a tool that moves value, and to
+///   `"opaque_sign"` on a tool that signs supplied material whose value effect the
+///   wallet cannot resolve. Without it the tool registers as `ReadOnly`, whatever its
+///   hints say. That is right for a tool that signs a message.
+/// - Put no `#[cfg]` on a tool fn. It is not copied to the registration, so the
+///   registry would name a tool that is compiled out.
 ///
 /// # Errors
 ///
-/// Emits a `compile_error!` (via `syn::Error::to_compile_error`) when:
-/// - The annotated item is not a `syn::ItemImpl` (e.g., applied to a `fn`
-///   or `struct`) — the parse fails before `expand_mcp_tool_router` is called.
-/// - A `#[mcp_tool_item(...)]` attribute on a fn inside the impl is malformed:
-///   wrong argument type, missing required field (`name`, `destructive_hint`,
-///   `read_only_hint`, or `chain_id_required`), or non-literal value where a
-///   string or bool literal is required.
-/// - A fn carries more than one `#[mcp_tool_item(...)]` attribute (the binding-integrity
-///   guarantee: each tool fn must have a single registration annotation).
-/// - A fn carries rmcp's `#[tool(...)]` attribute but lacks the sibling
-///   `#[mcp_tool_item(...)]` registration annotation.
-/// - A fn carries `#[mcp_tool_item(...)]` but lacks rmcp's `#[tool(...)]` (a
-///   registry entry must correspond to an actual MCP tool).
-///
-/// # Panics
-///
-/// This macro never panics; all error paths route through `syn::Error` and
-/// `compile_error!`.
+/// The expansion is a compile error when:
+/// - the attribute is not on an `impl` block
+/// - a marker does not parse: a missing or unknown argument, or a value of the
+///   wrong type
+/// - a fn has more than one marker
+/// - a fn has only one of `#[tool(...)]` and `#[mcp_tool_item(...)]`
+/// - `value_kind` is none of `"read_only"`, `"moves_value"` and `"opaque_sign"`
 #[proc_macro_attribute]
 pub fn mcp_tool_router(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut impl_block = parse_macro_input!(item as ItemImpl);
@@ -170,54 +80,37 @@ pub fn mcp_tool_router(_attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Scans the impl block for `#[mcp_tool_item(...)]` attributes, strips them,
-/// and emits `inventory::submit!` items at module scope.
-///
-/// # Errors
-///
-/// Returns a `syn::Error` (which becomes a `compile_error!`) when:
-/// - The annotated item is not a `syn::ItemImpl` (handled by the caller).
-/// - A fn carries more than one `#[mcp_tool_item(...)]` attribute (the
-///   binding-integrity guarantee: silently using the last annotation would allow
-///   one annotation to shadow another with different values).
-/// - A fn carries rmcp's `#[tool(...)]` attribute but lacks the sibling
-///   `#[mcp_tool_item(...)]` registration annotation.
-/// - A fn carries `#[mcp_tool_item(...)]` but lacks rmcp's `#[tool(...)]` (a
-///   registry entry must correspond to an actual MCP tool).
-/// - A `#[mcp_tool_item(...)]` attribute is malformed (wrong arg type, missing
-///   required field, non-bool literal for bool fields, etc.).
 fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2> {
     let mut submit_items: Vec<TokenStream2> = Vec::new();
 
+    let last_segment_is = |attr: &syn::Attribute, name: &str| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == name)
+    };
+
     for item in &mut impl_block.items {
         if let ImplItem::Fn(fn_item) = item {
-            // Collect indices of #[mcp_tool_item] attrs on this fn.
-            let mut tool_item_indices = Vec::new();
-            let mut parsed_args: Vec<McpToolItemArgs> = Vec::new();
+            // Every marker is parsed before the count is checked, so a malformed
+            // marker reports its own parse error.
+            let mut marker: Option<McpToolItemArgs> = None;
+            let mut more_than_one_marker = false;
             let mut has_rmcp_tool_attr = false;
 
-            for (idx, attr) in fn_item.attrs.iter().enumerate() {
-                let path = attr.path();
-                if path.segments.last().is_some_and(|seg| seg.ident == "tool") {
-                    has_rmcp_tool_attr = true;
-                }
-                let is_mcp_tool_item = path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "mcp_tool_item");
-                if is_mcp_tool_item {
-                    tool_item_indices.push(idx);
-                    // Parse the attribute arguments.
+            for attr in &fn_item.attrs {
+                has_rmcp_tool_attr |= last_segment_is(attr, "tool");
+                if last_segment_is(attr, "mcp_tool_item") {
                     let attr_args =
                         NestedMeta::parse_meta_list(attr.meta.require_list()?.tokens.clone())?;
-                    parsed_args.push(McpToolItemArgs::from_list(&attr_args)?);
+                    let args = McpToolItemArgs::from_list(&attr_args)?;
+                    more_than_one_marker |= marker.replace(args).is_some();
                 }
             }
 
-            // More than one #[mcp_tool_item] on the same fn is a compile error.
-            // Silently using the last annotation would allow one annotation to
-            // shadow another with different values.
-            if tool_item_indices.len() > 1 {
+            // With two markers, the values of one would silently replace those of
+            // the other.
+            if more_than_one_marker {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries more than one #[mcp_tool_item(...)] attribute; \
@@ -225,7 +118,7 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
                 ));
             }
 
-            if has_rmcp_tool_attr && tool_item_indices.is_empty() {
+            if has_rmcp_tool_attr && marker.is_none() {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries #[tool(...)] but is missing #[mcp_tool_item(...)]; \
@@ -233,10 +126,7 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
                 ));
             }
 
-            // The reverse direction: a #[mcp_tool_item] with no sibling #[tool]
-            // would emit a registry record for a tool rmcp never dispatches.
-            // Reject it so the registry can never advertise a phantom tool.
-            if !has_rmcp_tool_attr && !tool_item_indices.is_empty() {
+            if !has_rmcp_tool_attr && marker.is_some() {
                 return Err(syn::Error::new_spanned(
                     &fn_item.sig.ident,
                     "fn carries #[mcp_tool_item(...)] but is missing rmcp's #[tool(...)]; \
@@ -244,15 +134,12 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
                 ));
             }
 
-            // Strip the #[mcp_tool_item] attrs so the Rust compiler doesn't
-            // see unknown attributes.
-            // Remove in reverse order so indices stay valid.
-            for idx in tool_item_indices.into_iter().rev() {
-                fn_item.attrs.remove(idx);
-            }
+            // rustc would refuse the marker as an unknown attribute.
+            fn_item
+                .attrs
+                .retain(|attr| !last_segment_is(attr, "mcp_tool_item"));
 
-            // Emit a submit! item for the single found annotation (if any).
-            if let Some(args) = parsed_args.into_iter().next() {
+            if let Some(args) = marker {
                 let McpToolItemArgs {
                     name,
                     destructive_hint,
@@ -261,10 +148,8 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
                     value_kind,
                 } = args;
 
-                // Map the optional value_kind string to the runtime enum path.
-                // Omitted → ReadOnly (back-compatible default); an unrecognised
-                // value is a compile error so a typo cannot silently downgrade
-                // a value-moving tool to ReadOnly.
+                // An unknown value is an error, so that a typo cannot register a
+                // value-moving tool as `ReadOnly`.
                 let value_kind_tokens = match value_kind.as_deref() {
                     None | Some("read_only") => {
                         quote! { ::stellar_agent_core::policy::ToolValueKind::ReadOnly }
@@ -301,7 +186,6 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
         }
     }
 
-    // Emit: impl block (with #[mcp_tool_item] attrs stripped) + submit! items.
     Ok(quote! {
         #impl_block
         #(#submit_items)*
@@ -311,24 +195,6 @@ fn expand_mcp_tool_router(impl_block: &mut ItemImpl) -> syn::Result<TokenStream2
 // ─────────────────────────────────────────────────────────────────────────────
 // Unit tests for expand_mcp_tool_router
 // ─────────────────────────────────────────────────────────────────────────────
-//
-// Design choice: the tests live in a `#[cfg(test)] mod tests` block at the
-// bottom of this file rather than in a separate `tests/` directory.
-// `expand_mcp_tool_router` is a private function; placing the tests in the
-// same file gives access via `super::expand_mcp_tool_router` without requiring
-// a `pub(crate)` re-export.  This avoids exposing the function in the
-// production API surface.
-//
-// These tests cover:
-//   (a) zero `#[mcp_tool_item]` attrs → Ok; submit_items count == 0.
-//   (b) one  `#[mcp_tool_item]` attr  → Ok; submit_items count == 1;
-//       the annotation is stripped from the impl block output.
-//   (c) two  `#[mcp_tool_item]` attrs on the same fn → Err with the
-//       expected message substring (the binding-integrity guarantee).
-//   (d) malformed `#[mcp_tool_item]` (missing required field) → Err.
-//   (e) multiple fns: two annotated fns → two submit! items.
-//   (f) `#[tool]` without `#[mcp_tool_item]` → Err (binding-integrity check).
-//   (g) emitted submit! contains the correct field values.
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -453,7 +319,7 @@ mod tests {
     fn malformed_mcp_tool_item_missing_field_returns_err() {
         let mut impl_block: ItemImpl = parse_quote! {
             impl Dummy {
-                // Missing `chain_id_required` — darling must reject this.
+                // Missing `chain_id_required`: darling must reject this.
                 #[mcp_tool_item(
                     name = "stellar_pay",
                     destructive_hint = true,
@@ -473,6 +339,26 @@ mod tests {
             err_msg.contains("Missing field") && err_msg.contains("chain_id_required"),
             "error message must name the missing field chain_id_required; got: {err_msg}"
         );
+
+        // A malformed second marker reports its parse error, not the
+        // more-than-one error: every marker is parsed before the count check.
+        let mut doubled: ItemImpl = parse_quote! {
+            impl Dummy {
+                #[mcp_tool_item(
+                    name = "stellar_pay",
+                    destructive_hint = true,
+                    read_only_hint = false,
+                    chain_id_required = true
+                )]
+                #[mcp_tool_item(name = "stellar_pay", destructive_hint = true, read_only_hint = false)]
+                #[tool(name = "stellar_pay")]
+                fn stellar_pay(&self) {}
+            }
+        };
+        let err_msg = expand_mcp_tool_router(&mut doubled)
+            .unwrap_err()
+            .to_string();
+        assert!(err_msg.contains("chain_id_required"), "got: {err_msg}");
     }
 
     /// (d2) Control for (d): the same fixture with `chain_id_required` present
@@ -737,15 +623,15 @@ mod tests {
     }
 
     /// (h) The strip removes ONLY `#[mcp_tool_item]` and preserves every other
-    /// attribute on the fn — notably rmcp's `#[tool]` (which wires the router)
-    /// and any `#[doc]`.  A regression that removed the wrong index would
-    /// silently break the rmcp wiring, so this asserts the exact surviving set.
+    /// attribute on the fn, notably rmcp's `#[tool]` (which wires the router)
+    /// and any `#[doc]`.  A strip that removed a sibling would silently break
+    /// the rmcp wiring, so this asserts the exact surviving set.
     #[test]
     fn strip_preserves_sibling_attributes() {
         let mut impl_block: ItemImpl = parse_quote! {
             impl Dummy {
-                // #[mcp_tool_item] is deliberately NOT the first attribute, so
-                // the reverse-order strip is exercised at a non-zero index.
+                // #[mcp_tool_item] sits between its siblings, so the strip
+                // must keep the attributes on both sides of it.
                 #[tool(name = "stellar_pay")]
                 #[mcp_tool_item(
                     name = "stellar_pay",

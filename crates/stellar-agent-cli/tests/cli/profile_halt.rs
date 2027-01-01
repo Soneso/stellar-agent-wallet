@@ -3,7 +3,7 @@
 //!
 //! # What the suite observes
 //!
-//! - Each of the 34 CLI check sites, one invocation per site, refuses a halted
+//! - All 34 CLI check sites, including both MPP charge paths, refuse a halted
 //!   profile with `profile.halted`. The fixture profile holds no signer
 //!   secret: its keyring signer entry is never written, and every
 //!   `--*-secret-env` variable a verb names is removed from the child's
@@ -23,7 +23,7 @@
 //!   whose marker cannot be removed leaves the profile halted.
 //! - `profile show` reports the halt state, a missing profile is refused
 //!   without a marker, and resuming a running profile exits 0.
-//! - An operator key ceremony and read-only verbs keep working while halted.
+//! - An operator key ceremony, MPP recovery and read-only verbs keep working while halted.
 //!
 //! # Hermetic fixtures
 //!
@@ -57,12 +57,15 @@ use stellar_agent_core::profile::loader::save_new_to_dir;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::{KeyringAuditBindingStore, keyed_audit_access};
 use stellar_agent_test_support::ConnectionCounter;
+use stellar_agent_test_support::rejected_value::{assert_no_marker_in_text, seed_marker};
+
+use super::mpp_first_run_vs_unavailable_state as mpp;
 
 /// The headless keyring key of every child and of the in-process store.
 const HEADLESS_KEY: [u8; 32] = [0x6b; 32];
 
 /// The profile every fixture writes and every run names.
-const PROFILE: &str = "halt-cli";
+pub(super) const PROFILE: &str = "halt-cli";
 
 /// A smart account, contract, verifier or timelock address.
 const CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
@@ -102,72 +105,81 @@ fn classic_structural_refusal_precedes_halt() {
         } else {
             halt::write_halt(home.path(), PROFILE, &halt::HaltMarker::now(None).unwrap()).unwrap();
         }
-        for verb in ["pay", "claim", "accounts", "trustline"] {
-            for stage in 0..if matches!(verb, "pay" | "claim") {
-                4
-            } else if verb == "accounts" {
-                2
-            } else {
-                1
-            } {
-                for flags in [false, true] {
-                    let mut args = match verb {
-                        "pay" => vec!["pay", NEW_ACCOUNT_G, "1 XLM"],
-                        "claim" => vec!["claim", HEX32, "--source", ACCOUNT_G],
-                        "accounts" if stage == 1 => vec!["accounts", "create", NEW_ACCOUNT_G],
-                        "accounts" => vec![
-                            "accounts",
-                            "create",
-                            NEW_ACCOUNT_G,
-                            "--sponsor",
-                            ACCOUNT_G,
-                            "--starting-balance",
-                            "1 XLM",
-                        ],
-                        _ => vec!["trustline", "--from", ACCOUNT_G, "--asset", "USDC"],
-                    };
-                    args.extend(["--profile", PROFILE]);
-                    if matches!(verb, "pay" | "claim") {
-                        match stage {
-                            1 => args.extend(["--sign-only", "invalid"]),
-                            2 => args.extend(["--submit-only", "invalid"]),
-                            3 => args.push("--build-only"),
-                            _ => {}
-                        }
-                    } else if verb == "accounts" && stage == 1 {
-                        args.push("--fund-with-friendbot");
-                    }
-                    if flags && verb != "trustline" {
-                        args.extend([
-                            "--network",
-                            "testnet",
-                            "--rpc-url",
-                            "http://override.invalid",
-                        ]);
-                    }
-                    let run = run_in(home.path(), &args);
-                    let expected = if verb == "accounts" && stage == 1 {
-                        "network.friendbot_mainnet_forbidden"
-                    } else if (matches!(verb, "pay" | "claim") && stage > 0)
-                        || !stellar_agent_core::build_info::MAINNET_WRITE
-                    {
-                        "network.mainnet_write_forbidden"
-                    } else if flags && verb != "trustline" {
-                        "profile.network_flag_mismatch"
-                    } else if unreadable {
-                        "profile.halt_unreadable"
-                    } else {
-                        "profile.halted"
-                    };
-                    assert_eq!(run.code, 1, "{}", run.describe());
-                    assert_eq!(
-                        run.error_code(),
-                        Some(expected),
-                        "{args:?}: {}",
-                        run.describe()
-                    );
-                    assert!(!home.path().join("headless-keyring").exists());
+        #[derive(Clone, Copy)]
+        enum Stage {
+            Full,
+            SignOnly,
+            SubmitOnly,
+            BuildOnly,
+            Friendbot,
+        }
+        let cases: &[(&str, Stage)] = &[
+            ("pay", Stage::Full),
+            ("pay", Stage::SignOnly),
+            ("pay", Stage::SubmitOnly),
+            ("pay", Stage::BuildOnly),
+            ("claim", Stage::Full),
+            ("claim", Stage::SignOnly),
+            ("claim", Stage::SubmitOnly),
+            ("claim", Stage::BuildOnly),
+            ("accounts", Stage::Full),
+            ("accounts", Stage::Friendbot),
+            ("trustline", Stage::Full),
+        ];
+        for &(verb, stage) in cases {
+            for flags in [false, true] {
+                let mut args = match (verb, stage) {
+                    ("pay", _) => vec!["pay", NEW_ACCOUNT_G, "1 XLM"],
+                    ("claim", _) => vec!["claim", HEX32, "--source", ACCOUNT_G],
+                    ("accounts", Stage::Friendbot) => vec!["accounts", "create", NEW_ACCOUNT_G],
+                    ("accounts", _) => vec![
+                        "accounts",
+                        "create",
+                        NEW_ACCOUNT_G,
+                        "--sponsor",
+                        ACCOUNT_G,
+                        "--starting-balance",
+                        "1 XLM",
+                    ],
+                    _ => vec!["trustline", "--from", ACCOUNT_G, "--asset", "USDC"],
+                };
+                args.extend(["--profile", PROFILE]);
+                match stage {
+                    Stage::SignOnly => args.extend(["--sign-only", "invalid"]),
+                    Stage::SubmitOnly => args.extend(["--submit-only", "invalid"]),
+                    Stage::BuildOnly => args.push("--build-only"),
+                    Stage::Friendbot => args.push("--fund-with-friendbot"),
+                    Stage::Full => {}
                 }
+                if flags && verb != "trustline" {
+                    args.extend([
+                        "--network",
+                        "testnet",
+                        "--rpc-url",
+                        "http://override.invalid",
+                    ]);
+                }
+                let run = run_in(home.path(), &args);
+                let expected = match stage {
+                    Stage::Friendbot => "network.friendbot_mainnet_forbidden",
+                    Stage::SignOnly | Stage::SubmitOnly | Stage::BuildOnly => {
+                        "network.mainnet_write_forbidden"
+                    }
+                    Stage::Full if !stellar_agent_core::build_info::MAINNET_WRITE => {
+                        "network.mainnet_write_forbidden"
+                    }
+                    Stage::Full if flags && verb != "trustline" => "profile.network_flag_mismatch",
+                    Stage::Full if unreadable => "profile.halt_unreadable",
+                    Stage::Full => "profile.halted",
+                };
+                assert_eq!(run.code, 1, "{}", run.describe());
+                assert_eq!(
+                    run.error_code(),
+                    Some(expected),
+                    "{args:?}: {}",
+                    run.describe()
+                );
+                assert!(!home.path().join("headless-keyring").exists());
             }
         }
     }
@@ -185,8 +197,23 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
         .build();
     save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
     for mut args in [
-        vec!["pay", NEW_ACCOUNT_G, "1 XLM", "--build-only"],
         vec!["claim", HEX32, "--source", ACCOUNT_G, "--build-only"],
+        vec![
+            "claim",
+            HEX32,
+            "--source",
+            ACCOUNT_G,
+            "--sign-only",
+            "invalid",
+        ],
+        vec![
+            "claim",
+            HEX32,
+            "--source",
+            ACCOUNT_G,
+            "--submit-only",
+            "invalid",
+        ],
         vec![
             "accounts",
             "create",
@@ -201,9 +228,14 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
         args.extend(["--profile", PROFILE, "--rpc-url", "http://override.invalid"]);
         let run = run_in(home.path(), &args);
         assert_eq!(run.code, 1);
+        let (expected, detail) = if args[0] == "claim" {
+            ("profile.protected_writes_unavailable", "mainnet-equivalent")
+        } else {
+            ("profile.non_overlayable_field", "rpc_url")
+        };
         assert_eq!(
             run.error_code(),
-            Some("profile.non_overlayable_field"),
+            Some(expected),
             "{args:?}: {}",
             run.describe()
         );
@@ -211,7 +243,7 @@ fn protected_endpoint_overrides_refuse_before_build_only_effects() {
             run.envelope["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("rpc_url")
+                .contains(detail)
         );
         for directory in ["headless-keyring", "policies", "approvals", "operations"] {
             assert!(!home.path().join(directory).exists());
@@ -261,14 +293,14 @@ impl Run {
 
 /// A temporary data root with one saved testnet profile whose endpoints are
 /// a connection counter.
-struct Fixture {
-    home: stellar_agent_test_support::sandbox::StateSandbox,
+pub(super) struct Fixture {
+    pub(super) home: stellar_agent_test_support::sandbox::StateSandbox,
     counter: ConnectionCounter,
     profile: Profile,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let counter = ConnectionCounter::start().unwrap();
         let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
@@ -305,7 +337,7 @@ impl Fixture {
         self.counter.https_uri().replacen("https://", "http://", 1)
     }
 
-    fn marker(&self) -> PathBuf {
+    pub(super) fn marker(&self) -> PathBuf {
         self.home
             .path()
             .join("profiles")
@@ -396,7 +428,7 @@ impl Fixture {
 
 /// The binary in `home` with `args`, under the headless backend and with
 /// every overlay that selects another profile, endpoint or secret removed.
-fn command_in(home: &Path, args: &[&str]) -> Command {
+pub(super) fn command_in(home: &Path, args: &[&str]) -> Command {
     let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home,
@@ -578,7 +610,7 @@ fn run_in(home: &Path, args: &[&str]) -> Run {
     Run::from_output(&output)
 }
 
-/// One invocation per CLI check site, each naming the fixture profile and,
+/// Invocations for each CLI check site, naming the fixture profile and,
 /// where the verb takes one, the unset signer secret. The label names the
 /// verb and the source file of its check.
 fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
@@ -692,7 +724,7 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "vault deposit (vault.rs, run_deposit)",
+            "vault deposit (vault.rs, run_deposit_with_dependencies)",
             owned(&[
                 "vault",
                 "deposit",
@@ -709,7 +741,7 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "vault withdraw (vault.rs, run_withdraw)",
+            "vault withdraw (vault.rs, run_withdraw_with_dependencies)",
             owned(&[
                 "vault",
                 "withdraw",
@@ -726,16 +758,12 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
             ]),
         ),
         (
-            "mpp charge authorize (mpp.rs)",
-            owned(&[
-                "mpp",
-                "charge",
-                "authorize",
-                "--profile",
-                PROFILE,
-                "--approval-id",
-                "halt-test",
-            ]),
+            "mpp charge authorize (fresh)",
+            owned(&mpp::fresh_args(PROFILE)),
+        ),
+        (
+            "mpp charge authorize (resumed)",
+            owned(&mpp::resume_args(PROFILE)),
         ),
         (
             "smart-account multicall (smart_account/multicall.rs)",
@@ -959,8 +987,176 @@ fn checked_site_invocations(rpc_url: &str) -> Vec<(&'static str, Vec<String>)> {
 /// The expected refusal message for a marker stamped `halted_at` with `reason`.
 fn halted_message(halted_at: &str, reason: &str) -> String {
     format!(
-        "profile \"{PROFILE}\" is halted since {halted_at}: {reason}; run \"stellar-agent profile resume --profile {PROFILE}\" to lift it"
+        "profile \"{PROFILE}\" is halted since {halted_at}: {reason}; only the owner lifts the halt, with \"stellar-agent profile resume --profile {PROFILE}\""
     )
+}
+
+#[test]
+#[serial]
+fn every_cli_write_has_a_protected_profile_path() {
+    use super::proof_rows::{CLI_PROOF_ROWS, runnable_commands};
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    let profile = Profile::builder_testnet_named(PROFILE, "s", "a", "n", "a")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url(counter.https_uri())
+        .audit_log_path(home.path().join("audit/halt-cli.jsonl"))
+        .with_noop_engine()
+        .build();
+    save_new_to_dir(PROFILE, &profile, &home.path().join("profiles")).unwrap();
+    let before = crate::support::tree(home.path());
+    let cases = checked_site_invocations(&counter.https_uri());
+    let mut failures = Vec::new();
+    for path in runnable_commands(home.path(), &[]) {
+        match path.as_str() {
+            // Reads.
+            "approve list"
+            | "approve status"
+            | "audit verify"
+            | "balances"
+            | "counterparty list"
+            | "fees stats"
+            | "mpp authorization status"
+            | "pool list"
+            | "pool status"
+            | "profile policy-check"
+            | "profile policy usage"
+            | "profile list"
+            | "profile show"
+            | "credentials list"
+            | "credentials show"
+            | "toolsets list"
+            | "smart-account rules get"
+            | "smart-account rules verify-pins"
+            | "smart-account rules get-spending-limit"
+            | "smart-account rules list"
+            | "smart-account signers list"
+            | "smart-account list-verifiers"
+            | "smart-account list-rules"
+            | "smart-account list-intents"
+            | "smart-account timelock list-pending" => continue,
+            // Operator commands manage local state and consent.
+            "approve"
+            | "approve revoke"
+            | "approve gc"
+            | "approve serve"
+            | "approve operator enroll"
+            | "approve operator remove"
+            | "approve credential enroll"
+            | "audit reanchor"
+            | "audit acknowledge-outbox-loss"
+            | "audit bind-carriers"
+            | "counterparty refresh"
+            | "counterparty evict"
+            | "counterparty warm-up"
+            | "counterparty rotate-hmac-key"
+            | "profile delete"
+            | "profile policy add-counterparty"
+            | "profile policy set-limit"
+            | "profile apply-fragment"
+            | "profile bind-signer"
+            | "profile enable-protections"
+            | "profile init"
+            | "profile migrate"
+            | "profile enroll-signer"
+            | "profile enroll-owner-key"
+            | "profile enroll-rpc-credential"
+            | "profile sign-policy"
+            | "profile rotate-nonce-key"
+            | "profile rotate-attestation-key"
+            | "profile rotate-audit-key"
+            | "profile rotate-counterparty-key"
+            | "profile rotate-policy-state-key"
+            | "profile reset-window-state"
+            | "profile reset-mpp-state"
+            | "profile halt"
+            | "profile resume"
+            | "credentials add-passkey"
+            | "credentials delete"
+            | "toolsets install"
+            | "toolsets uninstall"
+            | "smart-account signers refresh"
+            | "smart-account register-multicall"
+            | "smart-account unregister-multicall" => continue,
+            // Server launch, unprofiled funding and recovery.
+            "accounts generate-key"
+            | "mcp"
+            | "mcp serve"
+            | "toolsets run"
+            | "toolsets pack" // Uses a separate publisher key and no profile.
+            | "friendbot"
+            | "tx status"
+            | "tx receipt clear"
+            | "mpp receipt record"
+            | "mpp settlement reconcile"
+            | "mpp state prune" => continue,
+            _ => {}
+        }
+        let words: Vec<_> = path.split_whitespace().collect();
+        let mut found = false;
+        for (name, args) in &cases {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            if !args.starts_with(&words) {
+                continue;
+            }
+            found = true;
+            let expected = if CLI_PROOF_ROWS.iter().any(|row| row.verb == path)
+                && !args.contains(&"--fund-with-friendbot")
+            {
+                if args.contains(&"--secret-env") {
+                    "validation.protected_secret_env_refused"
+                } else {
+                    "profile.protected_oracle_required"
+                }
+            } else {
+                stellar_agent_core::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
+            };
+            let run = run_in(home.path(), &args);
+            if run.code != 1 || run.error_code() != Some(expected) {
+                failures.push(format!("{name}: expected {expected}, {}", run.describe()));
+            }
+        }
+        assert!(found, "no protected write case for {path}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(counter.accepted().unwrap(), 0);
+    assert_eq!(crate::support::tree(home.path()), before);
+}
+
+#[test]
+#[serial]
+fn unsupported_writes_refuse_mainnet_before_flags_or_effects() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let counter = ConnectionCounter::start().unwrap();
+    super::profile_env_var_resolution::write_mainnet_profile(
+        home.path(),
+        PROFILE,
+        &counter.https_uri(),
+    );
+    let before = crate::support::tree(home.path());
+    let mut checked = 0;
+    for (name, args) in checked_site_invocations(&counter.https_uri()) {
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["smart-account", ..] | ["accounts", "deploy-c", ..] => {
+                args.extend(["--network", "testnet"])
+            }
+            ["pool", "init", ..] => {}
+            _ => continue,
+        }
+        let run = run_in(home.path(), &args);
+        assert_eq!(run.code, 1, "{name}: {}", run.describe());
+        assert_eq!(
+            run.error_code(),
+            Some("network.mainnet_write_forbidden"),
+            "{name}: {}",
+            run.describe()
+        );
+        assert_eq!(counter.accepted().unwrap(), 0, "{name}");
+        assert_eq!(crate::support::tree(home.path()), before, "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 25);
 }
 
 #[test]
@@ -982,7 +1178,7 @@ fn every_check_site_refuses_while_halted_and_proceeds_after_resume() {
         .to_owned();
     let expected = halted_message(&halted_at, "incident");
     let sites = checked_site_invocations(&f.rpc_url());
-    assert_eq!(sites.len(), 34, "one invocation per check site");
+    assert_eq!(sites.len(), 35, "includes fresh and resumed MPP charges");
     let mut failures = Vec::new();
     for (name, args) in &sites {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1043,24 +1239,29 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
     );
     assert!(shown.envelope["data"]["halted_at"].is_null());
 
+    // Every surface that shows the reason shows it without the secret key.
+    let secret = seed_marker();
+    let redacted = "key leak [REDACTED]";
     let halt = f.run(&[
         "profile",
         "halt",
         "--profile",
         PROFILE,
         "--reason",
-        "key leak",
+        &format!("key leak {secret}"),
     ]);
     assert_eq!(halt.code, 0, "{}", halt.describe());
     assert_eq!(halt.envelope["data"]["halted"], true);
-    assert_eq!(halt.envelope["data"]["reason"], "key leak");
+    assert_eq!(halt.envelope["data"]["reason"], redacted);
     assert_eq!(
         halt.envelope["data"]["audit_row"],
         "written",
         "{}",
         halt.describe()
     );
-    assert!(f.marker().is_file());
+    assert_no_marker_in_text(&halt.describe(), &secret);
+    let marker = std::fs::read_to_string(f.marker()).unwrap();
+    assert!(marker.contains(redacted));
     let halted_at = halt.envelope["data"]["halted_at"]
         .as_str()
         .unwrap()
@@ -1077,7 +1278,7 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
         shown.envelope["data"]["halted_at"].as_str(),
         Some(halted_at.as_str())
     );
-    assert_eq!(shown.envelope["data"]["halt_reason"], "key leak");
+    assert_eq!(shown.envelope["data"]["halt_reason"], redacted);
 
     let resume = f.run(&["profile", "resume", "--profile", PROFILE]);
     assert_eq!(resume.code, 0, "{}", resume.describe());
@@ -1116,7 +1317,7 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
         .collect();
     assert_eq!(rows[1]["profile"], PROFILE);
     assert_eq!(rows[1]["halted_at"].as_str(), Some(halted_at.as_str()));
-    assert_eq!(rows[1]["reason"], "key leak");
+    assert_eq!(rows[1]["reason"], redacted);
     assert_eq!(rows[2]["profile"], PROFILE);
     assert_eq!(rows[2]["was_halted"], true);
 
@@ -1201,6 +1402,8 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     let halt = f.run(&["profile", "halt", "--profile", PROFILE]);
     assert_eq!(halt.code, 0, "{}", halt.describe());
 
+    mpp::assert_recovery_available(PROFILE, |args| command_in(f.home.path(), args));
+
     let rotate = f.run(&["profile", "rotate-nonce-key", "--profile", PROFILE]);
     assert_eq!(rotate.code, 0, "{}", rotate.describe());
 
@@ -1210,6 +1413,16 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     let log = f.profile.audit_log_path.to_string_lossy().into_owned();
     let verify = f.run(&["audit", "verify", &log, "--profile", PROFILE]);
     assert_eq!(verify.code, 0, "{}", verify.describe());
+
+    let before = f.counter.accepted().unwrap();
+    let balances = f.run(&["balances", "--account", ACCOUNT_G, "--profile", PROFILE]);
+    assert_eq!(
+        balances.error_code(),
+        Some("network.rpc_unreachable"),
+        "a balance read asks the endpoint of a halted profile: {}",
+        balances.describe()
+    );
+    assert!(f.counter.accepted().unwrap() > before);
 
     let build_only = f.run(&[
         "pay",
@@ -1227,7 +1440,7 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
         "an unsigned build is not refused: {}",
         build_only.describe()
     );
-    let dry_run = f.run(&[
+    let migration = [
         "smart-account",
         "migrate-verifier",
         "--profile",
@@ -1239,7 +1452,8 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
         "--to",
         CONTRACT,
         "--dry-run",
-    ]);
+    ];
+    let dry_run = f.run(&migration);
     assert_ne!(
         dry_run.error_code(),
         Some("profile.halted"),
@@ -1249,6 +1463,20 @@ fn an_operator_ceremony_and_read_only_verbs_work_while_halted() {
     assert!(
         f.marker().is_file(),
         "the read-only verbs leave the marker in place"
+    );
+
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    super::profile_env_var_resolution::write_mainnet_profile(
+        home.path(),
+        PROFILE,
+        &f.counter.https_uri(),
+    );
+    let before = f.counter.accepted().unwrap();
+    let dry_run = run_in(home.path(), &migration);
+    assert!(
+        f.counter.accepted().unwrap() > before,
+        "{}",
+        dry_run.describe()
     );
 }
 
@@ -1274,11 +1502,58 @@ fn an_unreadable_marker_refuses_with_halt_unreadable() {
         "{}",
         shown.describe()
     );
-    assert!(
-        shown.envelope["data"]["halt_marker_error"].is_string(),
-        "{}",
-        shown.describe()
-    );
+    let shown_error = shown.envelope["data"]["halt_marker_error"]
+        .as_str()
+        .unwrap_or_default();
+    let refusal = run.envelope["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    let folder = f.home.path().to_str().unwrap();
+    for text in [shown_error, refusal] {
+        assert!(
+            text.contains(&format!("halt marker {PROFILE}.halt is not a regular file")),
+            "{text}"
+        );
+        assert!(!text.contains(folder), "{text}");
+    }
+}
+
+/// A FIFO and a link at the marker path refuse a verb and a resume without a
+/// wait. `profile halt` replaces each, and `profile resume` then lifts the halt.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_halt_replaces_a_planted_fifo_or_link_and_a_resume_lifts_it() {
+    let f = Fixture::new();
+    let marker = f.marker();
+    let run = |verb: &str| f.run(&["profile", verb, "--profile", PROFILE]);
+    let target = f.home.path().join("planted-target");
+    let valid = "halted_at = \"2026-10-31T12:00:00Z\"\n";
+    let plant_fifo = || stellar_agent_test_support::fifo::make_fifo(&marker);
+    let plant_link = || std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let plant_valid_link = || {
+        std::fs::write(&target, valid).unwrap();
+        plant_link();
+    };
+    let plants: [&dyn Fn(); 3] = [&plant_fifo, &plant_link, &plant_valid_link];
+    for plant in plants {
+        plant();
+        for refused in [f.run_halted_verb(), run("resume")] {
+            assert_eq!(
+                refused.error_code(),
+                Some("profile.halt_unreadable"),
+                "{}",
+                refused.describe()
+            );
+        }
+        let halt = run("halt");
+        assert_eq!(halt.code, 0, "{}", halt.describe());
+        assert!(marker.symlink_metadata().unwrap().is_file());
+        let resume = run("resume");
+        assert_eq!(resume.code, 0, "{}", resume.describe());
+        assert!(!marker.exists());
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), valid);
 }
 
 #[test]

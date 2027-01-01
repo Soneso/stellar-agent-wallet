@@ -11,8 +11,7 @@
 //! - the failed hash returns the code the primary's own answer maps to;
 //! - the applied hash, and a hash that names no transaction, confirm nothing.
 //!
-//! The verifier runs without a grant, so no signed-host scope applies; the
-//! public protected-Testnet routes stay latched. Missing configuration fails
+//! The verifier runs without a grant or signed-host scope. Missing configuration fails
 //! the test. Credentials stay in the process environment and are never
 //! printed.
 //!

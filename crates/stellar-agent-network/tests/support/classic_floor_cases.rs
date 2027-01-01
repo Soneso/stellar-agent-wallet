@@ -119,7 +119,7 @@ impl Fixture {
                     sequence: 100,
                     max_time: None,
                 },
-                consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                consumer: stellar_agent_network::checked::CheckedConsumer::CliPay,
                 policy_sequence: 1,
                 policy_digest,
                 authority: ledger::MintAuthority::Policy(ledger::PolicyAuthorityBinding {
@@ -128,12 +128,12 @@ impl Fixture {
                     rule_index: 0,
                     evaluated_at_ms: now,
                     governing_until_ms: now + 600_000,
-                    scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    scope: stellar_agent_core::protected::decision::AuthorityScope::Classic,
                 }),
                 chain_deadline_ms: None,
                 restriction_end_ms: None,
                 authorization_ttl_ms: 120_000,
-                bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                bindings: stellar_agent_network::checked::digest::BindingFacts {
                     endpoint: None,
                     signer: [2; 32],
                     policy: [3; 32],
@@ -201,9 +201,18 @@ impl Fixture {
         [stellar_agent_network::Asset::parse(&format!("USDC:{OTHER}")).unwrap()]
     }
 
+    pub fn window_exists(&self) -> bool {
+        stellar_agent_network::policy_state::PersistedWindowStore::for_profile("floor-read")
+            .path()
+            .exists()
+    }
+
     pub async fn assert_source(&self, floor: &FloorSource) {
         assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
-        assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
+        assert_eq!(
+            floor.unspendable_native_stroops(5_000_000).unwrap(),
+            10_000_000
+        );
         assert_eq!(
             floor.effective_native_reservations_stroops(),
             Some(3_000_000)

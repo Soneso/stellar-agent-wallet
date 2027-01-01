@@ -62,22 +62,46 @@ pub(crate) fn plain_destination() -> String {
 }
 
 pub(crate) fn payment(to: &str) -> Operation {
+    payment_with_asset(to, Asset::Native)
+}
+
+// Keep the issuer distinct from the transaction source and destination.
+pub(crate) const ISSUER: [u8; 32] = [4; 32];
+
+pub(crate) fn issued_payment(code: [u8; 4]) -> Operation {
+    payment_with_asset(
+        &plain_destination(),
+        Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(code),
+            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(ISSUER))),
+        }),
+    )
+}
+
+pub(super) fn payment_account(address: &str) -> MuxedAccount {
+    stellar_agent_core::payment_accounts::PaymentAccount::parse(address)
+        .unwrap()
+        .to_muxed_account()
+}
+
+fn payment_with_asset(to: &str, asset: Asset) -> Operation {
     Operation {
         source_account: None,
         body: OperationBody::Payment(PaymentOp {
-            destination: stellar_agent_core::payment_accounts::PaymentAccount::parse(to)
-                .unwrap()
-                .to_muxed_account(),
-            asset: Asset::Native,
+            destination: payment_account(to),
+            asset,
             amount: 1,
         }),
     }
 }
 
+// A fixed source lets tests distinguish inherited and explicit operation sources.
+pub(super) const TRANSACTION_SOURCE: [u8; 32] = [9; 32];
+
 pub(crate) fn envelope_for_destinations(operations: Vec<Operation>) -> TransactionEnvelope {
     TransactionEnvelope::Tx(TransactionV1Envelope {
         tx: Transaction {
-            source_account: MuxedAccount::Ed25519(Uint256([9; 32])),
+            source_account: MuxedAccount::Ed25519(Uint256(TRANSACTION_SOURCE)),
             fee: 100,
             seq_num: SequenceNumber(7),
             cond: Preconditions::None,
@@ -97,7 +121,7 @@ pub(crate) fn differing_envelope() -> TransactionEnvelope {
     ])
 }
 
-fn nonpayment() -> Operation {
+pub(super) fn nonpayment() -> Operation {
     Operation {
         source_account: None,
         body: OperationBody::ManageData(ManageDataOp {
@@ -245,22 +269,38 @@ fn payment_destinations_follow_the_operations() {
             _ => unreachable!(),
         }
     );
-    let TransactionEnvelope::Tx(inner) = inner else {
+    let outer = fee_bump(inner.clone());
+    assert_eq!(payment_destinations(&outer), destination_provenance());
+    let legacy = legacy(inner);
+    assert_eq!(payment_destinations(&legacy), PaymentDestinations::None);
+    assert!(payment_operation_destinations(&legacy).is_empty());
+}
+
+fn v1_transaction(envelope: TransactionEnvelope) -> TransactionV1Envelope {
+    let TransactionEnvelope::Tx(inner) = envelope else {
         unreachable!()
     };
-    let outer = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+    inner
+}
+
+pub(super) fn fee_bump(inner: TransactionEnvelope) -> TransactionEnvelope {
+    let inner = v1_transaction(inner);
+    TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
         tx: FeeBumpTransaction {
             fee_source: MuxedAccount::Ed25519(Uint256([10; 32])),
             fee: 1000,
-            inner_tx: FeeBumpTransactionInnerTx::Tx(inner.clone()),
+            inner_tx: FeeBumpTransactionInnerTx::Tx(inner),
             ext: FeeBumpTransactionExt::V0,
         },
         signatures: Default::default(),
-    });
-    assert_eq!(payment_destinations(&outer), destination_provenance());
-    let legacy = TransactionEnvelope::TxV0(TransactionV0Envelope {
+    })
+}
+
+pub(super) fn legacy(inner: TransactionEnvelope) -> TransactionEnvelope {
+    let inner = v1_transaction(inner);
+    TransactionEnvelope::TxV0(TransactionV0Envelope {
         tx: TransactionV0 {
-            source_account_ed25519: Uint256([9; 32]),
+            source_account_ed25519: Uint256(TRANSACTION_SOURCE),
             fee: 100,
             seq_num: SequenceNumber(7),
             time_bounds: None,
@@ -269,7 +309,5 @@ fn payment_destinations_follow_the_operations() {
             ext: TransactionV0Ext::V0,
         },
         signatures: Default::default(),
-    });
-    assert_eq!(payment_destinations(&legacy), PaymentDestinations::None);
-    assert!(payment_operation_destinations(&legacy).is_empty());
+    })
 }

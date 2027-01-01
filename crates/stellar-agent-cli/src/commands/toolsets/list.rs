@@ -1,11 +1,7 @@
-//! `toolsets list` subcommand.
+//! `toolsets list`: shows the installed toolsets and their actions.
 //!
-//! Canonical scriptable enumeration of installed toolsets and their declared
-//! actions.  Emits JSON (not parsed from `--help`).
-//!
-//! Only toolsets whose install record verifies under the installation's
-//! toolset pin key are listed; a record that does not verify is skipped with
-//! a warning, and without a pin key the list is empty.
+//! A toolset whose install record does not verify under the pin key is skipped with a warning.
+//! Without a pin key the list is empty.
 
 use clap::Args;
 use serde::Serialize;
@@ -14,32 +10,23 @@ use stellar_agent_toolsets_runtime::{
     ToolsetListEntry, list_pinned_toolsets, resolve_toolsets_root,
 };
 
+use crate::common::help;
 use crate::common::render::render_json;
 
-/// Arguments for `toolsets list`.
 #[derive(Debug, Args)]
-pub struct ToolsetListArgs {
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
-    pub toolsets_dir: Option<std::path::PathBuf>,
+pub(super) struct ToolsetListArgs {
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
+    toolsets_dir: Option<std::path::PathBuf>,
 }
 
-/// JSON success payload for `toolsets list`, carried under the envelope `data` field.
 #[derive(Debug, Serialize)]
 struct ListSuccess {
-    /// Installed toolsets.
     toolsets: Vec<ToolsetListEntry>,
 }
 
-/// Runs the `toolsets list` subcommand.
-///
-/// # Exit codes
-///
-/// - `0` on success (prints the standard `{ ok: true, data: {...}, request_id }`
-///   envelope to stdout, `data.toolsets` carrying the installed-toolset entries).
-/// - `1` on any error (prints `{ ok: false, error: { code, message }, request_id }`),
-///   including a keyring failure other than an absent pin key.
-pub async fn run(args: &ToolsetListArgs) -> i32 {
+/// Runs `toolsets list` and returns the exit code. An absent pin key is no error, but any other
+/// keyring failure is.
+pub(super) async fn run(args: &ToolsetListArgs) -> i32 {
     let toolsets_root = match resolve_toolsets_root(args.toolsets_dir.as_deref()) {
         Ok(root) => root,
         Err(e) => {

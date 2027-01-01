@@ -3,7 +3,8 @@
 //! inclusion fee in every fee-statistics percentile, and counts the sends.
 //!
 //! It answers the readiness reads `getHealth` and `getLedgers` as a healthy
-//! endpoint whose latest ledger closed at the time of the request.
+//! endpoint whose latest ledger closed at the time of the request, unless
+//! [`ClassicLedger::closed_at`] fixes that time.
 //!
 //! Every server it starts shares its entries and its send counter, so a
 //! primary and an oracle served from one ledger read the same state and
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use stellar_agent_test_support::signed_envelope::{
     TESTNET_PASSPHRASE, get_network_result, send_transaction_hash_hex,
 };
-use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -34,7 +35,7 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
-fn readiness_result_at(rpc_method: &str, latest_ledger: u32) -> Option<Value> {
+fn readiness_result_at(rpc_method: &str, latest_ledger: u32, close_secs: u64) -> Option<Value> {
     match rpc_method {
         "getHealth" => Some(json!({
             "status": "healthy", "latestLedger": latest_ledger, "oldestLedger": 1,
@@ -42,7 +43,7 @@ fn readiness_result_at(rpc_method: &str, latest_ledger: u32) -> Option<Value> {
         })),
         "getLedgers" => Some(json!({
             "latestLedger": latest_ledger, "oldestLedger": 1,
-            "latestLedgerCloseTime": now_unix().to_string(),
+            "latestLedgerCloseTime": close_secs.to_string(),
             "oldestLedgerCloseTime": 1, "cursor": latest_ledger.to_string(), "ledgers": []
         })),
         _ => None,
@@ -54,11 +55,11 @@ fn readiness_result_at(rpc_method: &str, latest_ledger: u32) -> Option<Value> {
 /// reports that ledger closed at the time of the request. `None` for any
 /// other method.
 pub fn readiness_result(rpc_method: &str) -> Option<Value> {
-    readiness_result_at(rpc_method, 2000)
+    readiness_result_at(rpc_method, 2000, now_unix())
 }
 
 /// The native balance of every account the ledger funds: 10 000 XLM.
-pub const ACCOUNT_BALANCE: i64 = 100_000_000_000;
+pub(crate) use crate::classic_rows::ACCOUNT_BALANCE;
 
 /// The inclusion fee a new ledger quotes, in stroops.
 const DEFAULT_INCLUSION_FEE: u32 = 100;
@@ -68,6 +69,7 @@ const DEFAULT_INCLUSION_FEE: u32 = 100;
 pub struct ClassicLedger {
     entries: Arc<Vec<(String, String)>>,
     inclusion_fee: u32,
+    close_secs: Option<u64>,
     sends: Arc<Mutex<usize>>,
 }
 
@@ -76,19 +78,12 @@ impl ClassicLedger {
     /// master key, plus the `extra` `(key, entry)` pairs, quoting a
     /// 100-stroop inclusion fee.
     pub fn new(accounts: &[&str], extra: &[(String, String)]) -> Self {
-        let mut entries: Vec<(String, String)> = accounts
-            .iter()
-            .map(|account| {
-                (
-                    account_ledger_key_xdr(account),
-                    account_entry_xdr(account, ACCOUNT_BALANCE, 0),
-                )
-            })
-            .collect();
+        let mut entries = crate::classic_rows::funded_entries(accounts);
         entries.extend(extra.iter().cloned());
         Self {
             entries: Arc::new(entries),
             inclusion_fee: DEFAULT_INCLUSION_FEE,
+            close_secs: None,
             sends: Arc::new(Mutex::new(0)),
         }
     }
@@ -97,6 +92,12 @@ impl ClassicLedger {
     /// percentile, so `--fee auto` builds one operation at `stroops`.
     pub fn with_inclusion_fee(mut self, stroops: u32) -> Self {
         self.inclusion_fee = stroops;
+        self
+    }
+
+    /// The same ledger, closed at `close_secs` in every readiness answer.
+    pub fn closed_at(mut self, close_secs: u64) -> Self {
+        self.close_secs = Some(close_secs);
         self
     }
 
@@ -169,7 +170,8 @@ impl Respond for ClassicLedger {
                 "createdAt": "1700000005", "latestLedger": 1006, "oldestLedger": 1
             }),
             readiness @ ("getHealth" | "getLedgers") => {
-                readiness_result_at(readiness, 1001).unwrap()
+                readiness_result_at(readiness, 1001, self.close_secs.unwrap_or_else(now_unix))
+                    .unwrap()
             }
             other => panic!("unexpected RPC method {other}"),
         };

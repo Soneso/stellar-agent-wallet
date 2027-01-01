@@ -11,7 +11,7 @@
 //! `SpendingLimitData` and `SpendingEntry` are soroban-sdk `#[contracttype]`
 //! structs. Each encodes to `ScVal::Map` with one entry per field, keyed by
 //! `ScVal::Symbol(field_name)`, in ascending byte-lexicographic key order (the
-//! soroban host's ScMap validity rule — the same convention documented in
+//! soroban host's ScMap validity rule, the same convention documented in
 //! `crate::spending_limit_policy::build_spending_limit_install_param`):
 //!
 //! - `SpendingLimitData`: `cached_total_spent`, `period_ledgers`,
@@ -20,7 +20,7 @@
 //! - `SpendingEntry`: `amount`, `ledger_sequence`.
 //!
 //! [`decode_spending_limit_data`] scans map entries by key regardless of
-//! position, so it does not depend on this ordering for correctness — the
+//! position, so it does not depend on this ordering for correctness. The
 //! ordering is documented here only because it is what a hand-built test
 //! fixture or a `stellar-xdr` CLI dump will show.
 //!
@@ -29,6 +29,7 @@
 //! [`compute_spending_window`] produces a snapshot that is exact only as of
 //! the ledger it is given. See [`SpendingWindow`] for the full caveat.
 
+use stellar_agent_core::scval::scval_variant_name;
 use stellar_xdr::{Int128Parts, ScVal};
 
 use crate::SaError;
@@ -64,7 +65,7 @@ pub struct SpendingLimitData {
     /// History of spending transactions with their ledger sequences.
     ///
     /// `get_spending_limit_data` performs no eviction on read
-    /// (`spending_limit.rs:175-192`, SHA `a9c4216`) — eviction runs lazily
+    /// (`spending_limit.rs:175-192`, SHA `a9c4216`); eviction runs lazily
     /// inside `enforce` (`spending_limit.rs:250`), so this history may
     /// contain entries already outside the rolling window. Use
     /// [`compute_spending_window`] to derive the in-window subset.
@@ -117,7 +118,10 @@ pub struct SpendingEntry {
 ///   (missing `amount` / `ledger_sequence`, wrong type, or non-`Map` shape).
 pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaError> {
     let ScVal::Map(Some(map)) = val else {
-        return Err(shape_err(&format!("expected ScVal::Map, got {val:?}")));
+        return Err(shape_err(&format!(
+            "expected an ScVal::Map with a body, got type {}",
+            scval_variant_name(val)
+        )));
     };
 
     let mut spending_limit: Option<i128> = None;
@@ -139,8 +143,8 @@ pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaEr
             b"spending_history" => {
                 let ScVal::Vec(Some(entries)) = &entry.val else {
                     return Err(shape_err(&format!(
-                        "spending_history field is not ScVal::Vec, got {:?}",
-                        entry.val
+                        "spending_history field is not an ScVal::Vec with a body, got type {}",
+                        scval_variant_name(&entry.val)
                     )));
                 };
                 let mut history = Vec::with_capacity(entries.len());
@@ -174,7 +178,8 @@ pub fn decode_spending_limit_data(val: &ScVal) -> Result<SpendingLimitData, SaEr
 fn decode_spending_entry(val: &ScVal) -> Result<SpendingEntry, SaError> {
     let ScVal::Map(Some(map)) = val else {
         return Err(shape_err(&format!(
-            "spending_history entry is not ScVal::Map, got {val:?}"
+            "spending_history entry is not an ScVal::Map with a body, got type {}",
+            scval_variant_name(val)
         )));
     };
 
@@ -213,7 +218,8 @@ fn decode_spending_entry(val: &ScVal) -> Result<SpendingEntry, SaError> {
 fn decode_i128_field(val: &ScVal, field_name: &'static str) -> Result<i128, SaError> {
     let ScVal::I128(parts) = val else {
         return Err(shape_err(&format!(
-            "{field_name} field is not ScVal::I128, got {val:?}"
+            "{field_name} field is not ScVal::I128, got {}",
+            scval_variant_name(val)
         )));
     };
     Ok(i128_from_parts(parts))
@@ -223,19 +229,31 @@ fn decode_i128_field(val: &ScVal, field_name: &'static str) -> Result<i128, SaEr
 fn decode_u32_field(val: &ScVal, field_name: &'static str) -> Result<u32, SaError> {
     let ScVal::U32(n) = val else {
         return Err(shape_err(&format!(
-            "{field_name} field is not ScVal::U32, got {val:?}"
+            "{field_name} field is not ScVal::U32, got {}",
+            scval_variant_name(val)
         )));
     };
     Ok(*n)
 }
 
-/// Reconstructs an `i128` from its `Int128Parts { hi, lo }` split.
-///
-/// `value == ((hi as i128) << 64) | (lo as i128)` — the same reconstruction
-/// [`crate::spending_limit_policy::build_spending_limit_install_param`]'s
-/// tests already round-trip in the opposite (encode) direction.
-fn i128_from_parts(parts: &Int128Parts) -> i128 {
+/// Reconstructs an `i128` from its `Int128Parts { hi, lo }` split, the
+/// inverse of [`i128_to_parts`]:
+/// `value == ((hi as i128) << 64) | (lo as i128)`.
+pub(crate) fn i128_from_parts(parts: &Int128Parts) -> i128 {
     (i128::from(parts.hi) << 64) | i128::from(parts.lo)
+}
+
+/// Splits an `i128` into `Int128Parts { hi, lo }`: `hi` holds the high 64
+/// bits, `lo` the low 64 bits.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "canonical i128 -> Int128Parts split: hi = high 64 bits, lo = low 64 bits"
+)]
+pub(crate) fn i128_to_parts(value: i128) -> Int128Parts {
+    Int128Parts {
+        hi: (value >> 64) as i64,
+        lo: value as u64,
+    }
 }
 
 /// Builds a [`SaError::DeploymentFailed`] shape-refusal error.
@@ -262,7 +280,7 @@ fn missing_field_err(field_name: &'static str) -> SaError {
 /// [`compute_spending_window`]. Forward ledger movement past that point only
 /// grows headroom (older entries fall out of the window through eviction);
 /// an intervening spend, however, shrinks it. `remaining` is therefore an
-/// estimate, not a guarantee — a transfer sized against a stale snapshot can
+/// estimate, not a guarantee: a transfer sized against a stale snapshot can
 /// still fail on-chain with `SpendingLimitError::SpendingLimitExceeded`
 /// (code 3221).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,12 +303,12 @@ pub struct SpendingWindow {
 /// `a9c4216`): the contract evicts an entry when
 /// `entry.ledger_sequence <= current_ledger.saturating_sub(period_ledgers)`,
 /// so an entry counts toward `in_window_spent` iff
-/// `entry.ledger_sequence > current_ledger.saturating_sub(period_ledgers)`
-/// — the strict-greater-than complement of the eviction condition.
+/// `entry.ledger_sequence > current_ledger.saturating_sub(period_ledgers)`,
+/// the strict-greater-than complement of the eviction condition.
 ///
 /// Deliberately ignores `data.cached_total_spent`: `get_spending_limit_data`
-/// performs no eviction on read (`spending_limit.rs:175-192`, SHA `a9c4216`
-/// — eviction runs lazily inside `enforce`, `spending_limit.rs:250`), so
+/// performs no eviction on read (`spending_limit.rs:175-192`, SHA `a9c4216`;
+/// eviction runs lazily inside `enforce`, `spending_limit.rs:250`), so
 /// `cached_total_spent` can include entries that have already fallen outside
 /// the rolling window. Summing the in-window entries directly avoids
 /// surfacing that stale total.
@@ -463,10 +481,24 @@ mod tests {
 
     #[test]
     fn decode_spending_limit_data_refuses_non_map_scval() {
-        let result = decode_spending_limit_data(&ScVal::Void);
-        match result {
-            Err(SaError::DeploymentFailed { phase, .. }) => assert_eq!(phase, "simulate"),
-            other => panic!("expected DeploymentFailed, got {other:?}"),
+        for (val, variant) in [(ScVal::Void, "Void"), (ScVal::Map(None), "Map")] {
+            let result = decode_spending_limit_data(&val);
+            match result {
+                Err(SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                }) => {
+                    assert_eq!(phase, "simulate");
+                    assert_eq!(
+                        redacted_reason,
+                        format!(
+                            "get_spending_limit_data: expected an ScVal::Map with a body, got \
+                             type {variant}"
+                        )
+                    );
+                }
+                other => panic!("expected DeploymentFailed, got {other:?}"),
+            }
         }
     }
 
@@ -536,7 +568,10 @@ mod tests {
                 redacted_reason,
             }) => {
                 assert_eq!(phase, "simulate");
-                assert!(redacted_reason.contains("period_ledgers"));
+                assert_eq!(
+                    redacted_reason,
+                    "get_spending_limit_data: period_ledgers field is not ScVal::U32, got I128"
+                );
             }
             other => panic!("expected DeploymentFailed, got {other:?}"),
         }
@@ -582,22 +617,41 @@ mod tests {
 
     #[test]
     fn decode_spending_limit_data_refuses_non_map_history_entry() {
-        let val = spending_limit_data_val(500, 100, &[], 0);
-        let ScVal::Map(Some(ScMap(mut outer_entries))) = val else {
-            panic!("fixture must be Map")
-        };
-        for entry in outer_entries.iter_mut() {
-            if entry.key == sym("spending_history") {
-                let bad_history: VecM<ScVal> = vec![ScVal::U32(7)].try_into().unwrap();
-                entry.val = ScVal::Vec(Some(ScVec(bad_history)));
+        let entry_of = |item: ScVal| ScVal::Vec(Some(ScVec(vec![item].try_into().unwrap())));
+        let entry_text = "spending_history entry is not an ScVal::Map with a body, got type";
+        for (history, detail) in [
+            (entry_of(ScVal::U32(7)), format!("{entry_text} U32")),
+            (entry_of(ScVal::Map(None)), format!("{entry_text} Map")),
+            (
+                ScVal::Vec(None),
+                "spending_history field is not an ScVal::Vec with a body, got type Vec".to_owned(),
+            ),
+        ] {
+            let val = spending_limit_data_val(500, 100, &[], 0);
+            let ScVal::Map(Some(ScMap(mut outer_entries))) = val else {
+                panic!("fixture must be Map")
+            };
+            for entry in outer_entries.iter_mut() {
+                if entry.key == sym("spending_history") {
+                    entry.val = history.clone();
+                }
             }
-        }
-        let spliced = ScVal::Map(Some(ScMap(outer_entries)));
+            let spliced = ScVal::Map(Some(ScMap(outer_entries)));
 
-        let result = decode_spending_limit_data(&spliced);
-        match result {
-            Err(SaError::DeploymentFailed { phase, .. }) => assert_eq!(phase, "simulate"),
-            other => panic!("expected DeploymentFailed, got {other:?}"),
+            let result = decode_spending_limit_data(&spliced);
+            match result {
+                Err(SaError::DeploymentFailed {
+                    phase,
+                    redacted_reason,
+                }) => {
+                    assert_eq!(phase, "simulate");
+                    assert_eq!(
+                        redacted_reason,
+                        format!("get_spending_limit_data: {detail}")
+                    );
+                }
+                other => panic!("expected DeploymentFailed, got {other:?}"),
+            }
         }
     }
 

@@ -2,7 +2,8 @@
 
 use super::{TRANSACTION_STATUS_UNMATCHED_ADVISORY_CODE, v1::PolicyEngineV1};
 
-/// Warns when MCP cannot use the policy to reconcile timed-out submissions.
+/// Warns when no rule covers `stellar_transaction_status`. MCP then cannot
+/// settle a submission that timed out.
 pub fn warn_if_transaction_status_unmatched(engine: &PolicyEngineV1, profile_name: &str) {
     if !engine.has_rule_for_tool("stellar_transaction_status") {
         tracing::warn!(

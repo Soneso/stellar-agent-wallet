@@ -1,9 +1,4 @@
-//! Minimal SEP-1 `stellar.toml` parser.
-//!
-//! # What this module does
-//!
-//! [`parse_minimal_sep1`] extracts the [`MinimalSep1`] projection for counterparty callers.
-//! Its validation contract applies to fetched bodies, cache reads and direct calls.
+//! Reads the fields of a `stellar.toml` (SEP-1) that the wallet uses.
 
 use stellar_agent_core::profile::toml_diagnostic::toml_error_position;
 
@@ -58,112 +53,68 @@ const KNOWN_TOP_LEVEL_FIELDS: [&str; 16] = [
     "URI_REQUEST_SIGNING_KEY",
 ];
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MinimalCurrency
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured projection of one SEP-1 `CURRENCIES` entry.
-///
-/// The parser keeps the known discriminator fields structured for downstream
-/// binding checks while retaining the raw string rendering for forensic
-/// correlation and forward-compatible fields.
+/// One entry of the `CURRENCIES` list, read and checked but not evaluated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimalCurrency {
-    /// Optional SEP-1 `kind` discriminator.
     kind: Option<String>,
-    /// Optional asset code declared by the entry.
     code: Option<String>,
-    /// Optional issuer account declared by `KNOWN_ISSUER` entries.
     issuer: Option<String>,
-    /// String rendering of the original TOML table entry.
+    /// The entry as TOML text.
     raw: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MinimalSep1
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The minimal projection of a parsed `stellar.toml` document.
+/// The fields of a `stellar.toml` that the wallet uses.
 ///
-/// No top-level field is required. Absent scalar projections are `None`, and
-/// absent collections are empty vectors. See [`parse_minimal_sep1`] for present-value validation.
+/// No field is required. An absent list is empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimalSep1 {
-    /// The anchor-declared Stellar network passphrase, if declared.
+    /// The network passphrase that the domain declares. It is not checked here.
     pub network_passphrase: Option<String>,
 
-    /// URL of the federation server, if declared.
+    /// `FEDERATION_SERVER`, an HTTPS URL.
     pub federation_server: Option<String>,
 
-    /// URL of the SEP-10 web authentication endpoint, if declared.
+    /// `WEB_AUTH_ENDPOINT` for a SEP-10 login, an HTTPS URL.
     pub web_auth_endpoint: Option<String>,
 
-    /// Account strings declared by the operator; the parser does not validate G-strkeys here.
+    /// The accounts that the domain lists. They are not checked to be Stellar addresses.
     pub accounts: Vec<String>,
 
-    /// Currency tables projected into structured SEP-1 fields.
+    /// The assets that the domain lists.
     pub currencies: Vec<MinimalCurrency>,
 
-    /// The validated `URI_REQUEST_SIGNING_KEY` G-strkey, if declared.
-    ///
-    /// Used for SEP-7 `origin_domain` signature verification.  The key is
-    /// validated as a G-strkey in the parser (via `validate_stellar_public_key`)
-    /// before being stored.
+    /// `URI_REQUEST_SIGNING_KEY`, the G-address that verifies a SEP-7 request.
     pub uri_request_signing_key: Option<String>,
 
-    /// The validated `SIGNING_KEY` G-strkey, if declared.
-    ///
-    /// Used for SEP-10 server-key verification (e.g. passing
-    /// `expected_server_signing_key` to the ephemeral auth path).  The key is
-    /// validated as a G-strkey in the parser (via `validate_stellar_public_key`)
-    /// before being stored.
+    /// `SIGNING_KEY`, the G-address that a SEP-10 server signs with.
     pub signing_key: Option<String>,
 
-    /// The `TRANSFER_SERVER` URL (SEP-6), validated by [`parse_minimal_sep1`] when present.
+    /// `TRANSFER_SERVER` for SEP-6, an HTTPS URL.
     pub transfer_server: Option<String>,
 
-    /// The `TRANSFER_SERVER_SEP0024` URL (SEP-24), validated by [`parse_minimal_sep1`] when present.
+    /// `TRANSFER_SERVER_SEP0024` for SEP-24, an HTTPS URL.
     pub transfer_server_sep0024: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// parse_minimal_sep1
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses a `stellar.toml` body and returns the minimal SEP-1 projection.
+/// Parses a `stellar.toml` and checks the fields that the wallet knows.
 ///
-/// Accepts bodies up to [`MAX_BODY_BYTES`], including the limit.
-/// A non-array `ACCOUNTS` value produces an empty vector.
-/// `CURRENCIES` accepts arrays of tables or inline tables; unsupported shapes
-/// produce an empty vector, and non-table inline-array entries are skipped.
-/// Account strings and currency issuers are not checked as G-strkeys.
+/// A non-string passphrase or an invalid URL, key, or account list refuses the whole file,
+/// even in a field that the wallet does not use. Unknown fields are ignored. A URL must use HTTPS, name a
+/// valid DNS host in any letter case, and carry no user name or password. An IPv4 loopback
+/// address is accepted as a host in every build.
+///
+/// `CURRENCIES` in another form than a list of tables gives an empty list, and entries
+/// that are not tables are skipped. Accounts and currency issuers are not checked to be
+/// Stellar addresses.
 ///
 /// # Errors
 ///
-/// [`CounterpartyError::TomlInvalid`] covers oversized bodies, invalid TOML syntax,
-/// and non-string members of an `ACCOUNTS` array.
-/// Present `NETWORK_PASSPHRASE`, URL and public-key fields must be strings.
-/// `SIGNING_KEY` and `URI_REQUEST_SIGNING_KEY` must be Stellar ed25519 G-strkeys.
-///
-/// URL validation covers `FEDERATION_SERVER`, `WEB_AUTH_ENDPOINT`, `AUTH_SERVER`,
-/// `TRANSFER_SERVER`, `TRANSFER_SERVER_SEP0024`, `KYC_SERVER`, `WEB_AUTH_FOR_CONTRACTS_ENDPOINT`,
-/// `HORIZON_URL`, `DIRECT_PAYMENT_SERVER` and `ANCHOR_QUOTE_SERVER`.
-/// These must parse as HTTPS URLs with a valid host.
-/// The parsed host must satisfy lowercase LDH validation; IPv4 loopback literals
-/// are also accepted in every build. URL or public-key failures return `TomlInvalid`.
-///
-/// [`CounterpartyError::KindParseError`] covers both supported currency table forms.
-/// Present `kind`, `code` and `issuer` values must be strings.
-/// A `kind` outside `G_ACCOUNT`, `C_ACCOUNT`, `KNOWN_ISSUER`, `SEP10_IDENTITY`,
-/// `HOME_DOMAIN` and `ONE_TIME_ADDRESS` returns [`CounterpartyKindParseError::UnknownKind`].
-/// `KNOWN_ISSUER` requires `code` and `issuer`; absence returns
-/// [`CounterpartyKindParseError::MissingField`], and blank values return [`CounterpartyKindParseError::InvalidValue`].
-/// Non-string `kind`, `code` or `issuer` values also return `InvalidValue`.
-/// Kind errors name fields or recognized kinds without including rejected values.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`CounterpartyError::TomlInvalid`] when the text exceeds [`MAX_BODY_BYTES`] or is not
+///   valid TOML, for a non-string passphrase, or when a URL, a key, or `ACCOUNTS` has an
+///   invalid value.
+/// - [`CounterpartyError::KindParseError`] when a currency entry has an unknown `kind`,
+///   has no `code` or `issuer`, or a blank one, for `KNOWN_ISSUER`, or has a `kind`,
+///   `code`, or `issuer` that is not a string.
 ///
 /// # Examples
 ///
@@ -184,7 +135,7 @@ pub struct MinimalSep1 {
 /// assert_eq!(parsed.accounts.len(), 1);
 /// ```
 pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> {
-    // Cache reads and direct callers also need the parser's memory bound.
+    // Cached files and direct callers reach the parser without the limit of the fetch.
     if body.len() > MAX_BODY_BYTES {
         return Err(CounterpartyError::TomlInvalid {
             detail: format!(
@@ -207,7 +158,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
 
     let network_passphrase = optional_string_field(&doc, "NETWORK_PASSPHRASE")?;
 
-    // HTTPS protects the declared federation and authentication endpoints.
     let federation_server = match optional_string_field(&doc, "FEDERATION_SERVER")? {
         None => None,
         Some(raw) => {
@@ -224,7 +174,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     };
 
-    // Transfer-server fields support SEP-6 and SEP-24 resolution.
     let mut transfer_server: Option<String> = None;
     let mut transfer_server_sep0024: Option<String> = None;
     for field in EXTRA_TOP_LEVEL_HTTPS_URL_FIELDS {
@@ -251,8 +200,15 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     }
 
-    // Refuse malformed array members so account evidence cannot be partially accepted.
-    let accounts = if let Some(v) = doc.get("ACCOUNTS").and_then(|v| v.as_array()) {
+    // One bad member refuses the list: a partial list would be false evidence.
+    let accounts = if let Some(item) = doc.get("ACCOUNTS") {
+        let Some(v) = item.as_array() else {
+            return Err(CounterpartyError::TomlInvalid {
+                detail: "ACCOUNTS: is not an array; stellar.toml ACCOUNTS must be an array of \
+                         G-strkeys"
+                    .to_owned(),
+            });
+        };
         let mut result = Vec::with_capacity(v.len());
         for (i, item) in v.iter().enumerate() {
             match item.as_str() {
@@ -274,7 +230,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
 
     let currencies = match doc.get("CURRENCIES") {
         Some(v) if v.is_array_of_tables() => {
-            // `[[CURRENCIES]]` array-of-tables form.
             let mut result = Vec::new();
             if let Some(arr) = v.as_array_of_tables() {
                 for tbl in arr.iter() {
@@ -284,7 +239,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
             result
         }
         Some(v) if v.is_array() => {
-            // Inline array form: `CURRENCIES = [{code = "USDC", ...}]`.
             let mut result = Vec::new();
             if let Some(arr) = v.as_array() {
                 for item in arr.iter() {
@@ -311,10 +265,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal validation helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn optional_string_field(
     doc: &DocumentMut,
     field: &'static str,
@@ -329,9 +279,6 @@ fn optional_string_field(
     }
 }
 
-/// Validates that a URL string from the stellar.toml uses the `https://` scheme.
-///
-/// Applies the URL host rules documented by [`parse_minimal_sep1`].
 fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
     if raw
         .strip_prefix("https://")
@@ -346,7 +293,8 @@ fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
     })?;
     if parsed.scheme() != "https" {
         return Err(CounterpartyError::TomlInvalid {
-            detail: format!("{field}: must be an https:// URL"),
+            // Written without `://`: `quote_server_text` removes a URL scheme.
+            detail: format!("{field}: must be an HTTPS URL"),
         });
     }
     let Some(host) = parsed.host_str() else {
@@ -354,8 +302,12 @@ fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
             detail: format!("{field}: must include a valid host"),
         });
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CounterpartyError::TomlInvalid {
+            detail: format!("{field}: must not contain a username or password"),
+        });
+    }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        // The loopback exception supports local endpoints in every build.
         if ip.is_loopback() {
             return Ok(());
         }
@@ -382,8 +334,7 @@ fn validate_stellar_public_key(raw: &str, field: &str) -> Result<(), Counterpart
 fn log_unknown_top_level_fields(doc: &DocumentMut) {
     for (key, _) in doc.iter() {
         if !KNOWN_TOP_LEVEL_FIELDS.contains(&key) {
-            // A quoted TOML key can hold any character, so the key is the
-            // server's text and is logged escaped and bounded.
+            // A quoted key can hold any character, so untrusted text is escaped here.
             tracing::debug!(
                 field = %crate::redact::escape_server_text(key),
                 "unknown SEP-1 top-level stellar.toml field ignored"
@@ -493,10 +444,6 @@ fn optional_value_str<'a>(
         })
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1132,6 +1079,39 @@ CURRENCIES = [
     }
 
     #[test]
+    fn accounts_must_be_an_array_of_strings() {
+        for body in [
+            "ACCOUNTS = 42",
+            r#"ACCOUNTS = "GABC""#,
+            "ACCOUNTS = true",
+            r#"ACCOUNTS = { key = "GABC" }"#,
+            "[ACCOUNTS]\nkey = \"GABC\"",
+            "[[ACCOUNTS]]\nkey = \"GABC\"",
+        ] {
+            let err = parse_minimal_sep1(body).unwrap_err();
+            assert!(
+                matches!(err, CounterpartyError::TomlInvalid { ref detail } if detail.starts_with("ACCOUNTS:")),
+                "{body:?} must be refused for ACCOUNTS, got: {err:?}"
+            );
+        }
+
+        for (body, expected) in [
+            ("", vec![]),
+            ("ACCOUNTS = []", vec![]),
+            (r#"ACCOUNTS = ["GABC", "GDEF"]"#, vec!["GABC", "GDEF"]),
+        ] {
+            let parsed = parse_minimal_sep1(body).unwrap();
+            assert_eq!(parsed.accounts, expected, "{body:?}");
+        }
+
+        let err = parse_minimal_sep1(r#"ACCOUNTS = ["GABC", 42]"#).unwrap_err();
+        assert!(
+            matches!(err, CounterpartyError::TomlInvalid { ref detail } if detail.starts_with("ACCOUNTS[1]:")),
+            "a non-string member must be refused by index, got: {err:?}"
+        );
+    }
+
+    #[test]
     fn toml_invalid_for_top_level_field_includes_field_name() {
         let body = r#"FEDERATION_SERVER = 42"#;
         let err = parse_minimal_sep1(body).unwrap_err();
@@ -1162,7 +1142,7 @@ CURRENCIES = [
             matches!(
                 err,
                 CounterpartyError::TomlInvalid { ref detail }
-                    if detail == "FEDERATION_SERVER: must be an https:// URL"
+                    if detail == "FEDERATION_SERVER: must be an HTTPS URL"
             ),
             "{err:?}"
         );
@@ -1235,6 +1215,44 @@ DIRECT_PAYMENT_SERVER = "https://payments.example.com"
 ANCHOR_QUOTE_SERVER = "https://quotes.example.com"
 "#;
         parse_minimal_sep1(body).unwrap();
+    }
+
+    #[test]
+    fn url_fields_with_userinfo_are_rejected() {
+        let fields = [
+            "FEDERATION_SERVER",
+            "WEB_AUTH_ENDPOINT",
+            "AUTH_SERVER",
+            "TRANSFER_SERVER",
+            "TRANSFER_SERVER_SEP0024",
+            "KYC_SERVER",
+            "WEB_AUTH_FOR_CONTRACTS_ENDPOINT",
+            "HORIZON_URL",
+            "DIRECT_PAYMENT_SERVER",
+            "ANCHOR_QUOTE_SERVER",
+        ];
+        let username = "userinfo-marker";
+        let password = "password-marker";
+        let urls = [
+            format!("https://{username}@auth.example.com/auth"),
+            format!("https://:{password}@auth.example.com/auth"),
+            format!("https://{username}:{password}@auth.example.com/auth"),
+            format!("https://{username}:{password}@127.0.0.1/auth"),
+        ];
+
+        for field in fields {
+            for url in &urls {
+                let body = format!("{field} = \"{url}\"");
+                let err = parse_minimal_sep1(&body).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "counterparty stellar.toml parse failed: {field}: must not contain a username or password"
+                    ),
+                    "{field} with {url}"
+                );
+            }
+        }
     }
 
     #[test]

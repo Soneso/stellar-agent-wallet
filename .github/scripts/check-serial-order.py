@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Check test serial keys per binary: keyring > mainnet_clock > default.
+"""Check test serial keys per binary: keyring > clock > default.
 
-Every test body naming the ClassicRun token holds mainnet_clock. Comments,
-literals and non-test helpers create no such obligation. Other keys must have
-a consistent order within each binary. Module, path and include edges retain
-the owning binary, including inline tests and macro-generated functions.
+Every test body naming the ClassicRun token holds clock. Comments, literals
+and non-test helpers create no such obligation. The other keys keep one order
+within each binary.
 """
 
 import argparse
@@ -15,7 +14,9 @@ import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 RUST = runpy.run_path(str(HERE / 'check-consolidation.py'))
-ORDER = ('keyring', 'mainnet_clock', 'default')
+ORDER = ('keyring', 'clock', 'default')
+# Mint tests that move the shared clock through a fixture. Their bodies do not
+# name ClassicRun, so the check requires clock for them by name.
 MINT_PATH = 'crates/stellar-agent-network/src/policy_state/approvals/mint_tests.rs'
 MINT_NAMES = {'mint_caps_at_the_record_execution_expiry', 'consent_keeps_waiting_until_first_mint'}
 TOKEN = re.compile(r'"[^"]*"|\' +\'|(?:r#)?[A-Za-z_]\w*|::|\S')
@@ -129,7 +130,7 @@ def roots(root):
         if not manifest.exists():
             continue
         directory = manifest.parent
-        doc = tomllib.loads(manifest.read_text())
+        doc = tomllib.loads(manifest.read_text(encoding='utf-8'))
         for pattern in ('src/lib.rs', 'src/main.rs', 'src/bin/*.rs', 'src/bin/*/main.rs',
                         'tests/*.rs', 'tests/*/main.rs', 'examples/*.rs', 'examples/*/main.rs'):
             found.update(directory.glob(pattern))
@@ -160,17 +161,17 @@ def check(root):
             reached.add(path)
             relative = path.relative_to(root).as_posix()
             if path not in parsed:
-                parsed[path] = inspect(relative, path.read_text())
+                parsed[path] = inspect(relative, path.read_text(encoding='utf-8'))
             tests, edges = parsed[path]
             for name, line, keys, body in tests:
                 needs_clock = 'ClassicRun' in body or relative == MINT_PATH and name in MINT_NAMES
-                if needs_clock and 'mainnet_clock' not in keys:
-                    errors.append(f'{relative}:{line}: {name} requires mainnet_clock')
+                if needs_clock and 'clock' not in keys:
+                    errors.append(f'{relative}:{line}: {name} requires clock')
                 for a, b in zip(keys, keys[1:]):
                     graph.setdefault(a, set()).add(b)
                 known = [ORDER.index(key) for key in keys if key in ORDER]
                 if known != sorted(known):
-                    errors.append(f'{relative}:{line}: serial keys must follow keyring > mainnet_clock > default')
+                    errors.append(f'{relative}:{line}: serial keys must follow keyring > clock > default')
             for kind, value, modules in edges:
                 if kind == 'mod':
                     here = module_dir.joinpath(*modules)
@@ -191,7 +192,7 @@ def check(root):
             done.add(key)
             return False
         if any(cycle(key, set(), set()) for key in graph):
-            errors.append(f'{binary.relative_to(root)}: contradictory serial key order in test binary')
+            errors.append(f'{binary.relative_to(root).as_posix()}: contradictory serial key order in test binary')
     return sorted(set(errors))
 
 
@@ -204,7 +205,7 @@ def main():
     if not mint_path.is_file():
         errors.append(f'{MINT_PATH}: required mint test file is missing')
     else:
-        tests, _ = inspect(MINT_PATH, mint_path.read_text())
+        tests, _ = inspect(MINT_PATH, mint_path.read_text(encoding='utf-8'))
         names = {name for name, _, _, _ in tests}
         for name in sorted(MINT_NAMES - names):
             errors.append(f'{MINT_PATH}: required mint test {name} is missing')

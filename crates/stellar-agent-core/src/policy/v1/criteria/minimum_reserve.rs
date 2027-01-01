@@ -1,99 +1,33 @@
 //! Minimum-reserve guard criterion.
 //!
-//! [`MinimumReserveCriterion`] refuses to allow a transaction that would leave
-//! the source account below its Stellar minimum reserve plus a configured safety
-//! margin.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "minimum_reserve", margin_stroops = 5_0000000 }
 //! ```
 //!
-//! # Logic
-//!
-//! `amount_stroops` is the sum of the call's native-XLM debit (outflow) legs,
-//! read from the typed value descriptor ([`EvalContext::value`]); a token-only
-//! move is not a native debit and does not reduce the native reserve (§7.4).
-//!
 //! ```text
-//! reserve_required = account.reserves_stroops(BASE_RESERVE_STROOPS)
+//! reserve_required = account.unspendable_native_stroops(BASE_RESERVE_STROOPS)
 //!                  + opened_subentries * BASE_RESERVE_STROOPS
 //!                  + margin_stroops
-//! post_balance     = pre_balance - (amount_stroops + total_fee_stroops) [checked]
+//! post_balance     = pre_balance - (native_debit + total_fee)
 //!
 //! if post_balance < reserve_required → DenyReason::MinimumReserveBreached
 //! ```
-//!
-//! `opened_subentries` counts the trustline legs whose asset the account
-//! view does not show a trustline for, including a view that cannot tell.
-//! A trustline that already exists adds no reserve.
-//!
-//! # Missing account view (fail-closed)
-//!
-//! A call whose value cannot be sized is denied with
-//! `DenyReason::UnsizableValueEffect` before the account view is read.
-//! Otherwise, when `ctx.account_view` is `None`, the criterion returns
-//! `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing.
-//! The correct posture is fail-closed: if the guard is configured and the
-//! required account state is absent, the transaction is rejected.
-//!
-//! The `AccountViewAdapter` wiring at per-tool dispatch sites is required
-//! before any policy that includes `kind = "minimum_reserve"` can succeed at
-//! runtime.
-//!
-//! # CAP-0073 note
-//!
-//! If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-//! `(2 + subentries) * base_reserve` may change.  Update
-//! `AccountReservesView::reserves_stroops` at protocol release.
 
-use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::value::{ActionKind, ValueEffects, ValueGate, classify_value};
-use crate::policy::v1::{AccountReservesView, EvalContext};
+use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
 use crate::policy::{DenyReason, PolicyError};
 use crate::protocol_consts::BASE_RESERVE_STROOPS;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MinimumReserveCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Minimum-reserve guard criterion.
+/// Refuses a call that would leave the source account below its Stellar minimum
+/// reserve plus a margin.
 ///
-/// Checks that the account balance after the transaction will be at least
-/// `reserves_stroops(BASE_RESERVE_STROOPS) + margin_stroops`, plus one
-/// `BASE_RESERVE_STROOPS` for each trustline the call opens.
+/// The reserve term includes sponsored entries and selling liabilities, which
+/// the network does not let the account spend
+/// ([`AccountReservesView::unspendable_native_stroops`]).
 ///
-/// # Missing account view (fail-closed)
-///
-/// A call whose value cannot be sized is denied with
-/// `DenyReason::UnsizableValueEffect` before the account view is read.
-/// Otherwise, when `ctx.account_view` is `None`, the criterion returns
-/// `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing.
-/// If the minimum-reserve guard is configured and the account state is
-/// unavailable, the call is rejected.
-///
-/// The `AccountViewAdapter` wiring at per-tool dispatch sites is required
-/// before policies containing `kind = "minimum_reserve"` can succeed at
-/// runtime.
-///
-/// # CAP-0073 note
-///
-/// If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-/// `(2 + subentries) * base_reserve` may change.  Update
-/// `AccountReservesView::reserves_stroops` at protocol release.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = MinimumReserveCriterion::new(5_0000000);
-/// assert_eq!(criterion.kind(), "minimum_reserve");
-/// assert_eq!(criterion.margin_stroops(), 5_0000000);
-/// ```
+/// A contract has no classic account entry and so no reserve. The strict
+/// evaluation therefore refuses the calls of a smart account.
 #[derive(Debug, Clone)]
 pub struct MinimumReserveCriterion {
     /// Safety margin in stroops added to the protocol minimum reserve.
@@ -101,20 +35,9 @@ pub struct MinimumReserveCriterion {
 }
 
 impl MinimumReserveCriterion {
-    /// Constructs a new [`MinimumReserveCriterion`].
-    ///
-    /// `margin_stroops` is added to the protocol-computed
-    /// `(2 + subentries + opened_subentries) * BASE_RESERVE_STROOPS` floor,
-    /// where `opened_subentries` counts the trustlines the call opens.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
-    ///
-    /// let criterion = MinimumReserveCriterion::new(1_0000000); // 1 XLM margin
-    /// assert_eq!(criterion.margin_stroops(), 1_0000000);
-    /// ```
+    /// Constructs a guard that adds `margin_stroops` to the protocol reserve.
+    /// This function does not check that the margin is nonnegative; the policy
+    /// loader does.
     #[must_use]
     pub fn new(margin_stroops: i64) -> Self {
         Self { margin_stroops }
@@ -132,47 +55,33 @@ impl Criterion for MinimumReserveCriterion {
         "minimum_reserve"
     }
 
-    /// Evaluates the minimum-reserve guard.
+    /// Compares the balance after the native debit and the fee with the
+    /// required reserve. Equality passes.
     ///
-    /// Returns `Ok(None)` when the post-transaction balance is at or above the
-    /// required reserve (`reserves_stroops + opened_subentries *
-    /// BASE_RESERVE_STROOPS + margin_stroops`), where `opened_subentries`
-    /// counts the trustlines the call opens.
-    ///
-    /// Returns `Ok(Some(DenyReason::MinimumReserveBreached))` when the
-    /// post-transaction balance would fall below the required reserve.
-    ///
-    /// Returns `Ok(Some(DenyReason::UnsizableValueEffect))` first when the
-    /// call's value cannot be sized.
-    ///
-    /// Returns `Ok(None)` without reading the account when the evaluation is
-    /// provisional.
+    /// A provisional evaluation passes without reading the account; the strict
+    /// evaluation before signing applies this check. A strict evaluation denies
+    /// a call whose value cannot be sized before it reads the account.
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.account_view`
-    ///   is `None` for a call whose value is sized or read only.
-    /// - [`PolicyError::CriterionEvaluationFailed`] when
-    ///   `account_view.balance_stroops()` returns an error (balance
-    ///   unreadable or parse failure).
-    /// - [`PolicyError::CriterionEvaluationFailed`] when a native-XLM debit leg
-    ///   of the value descriptor carries no resolvable amount — an unresolvable
-    ///   native debit refuses rather than passing as a zero debit.
-    /// - [`PolicyError::AccountingInvalid`] for negative debit or fee facts,
-    ///   or a malformed or missing classic fee.
-    /// - [`PolicyError::AccountingOverflow`] when native arithmetic overflows.
+    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.account_view` is
+    ///   `None`, its balance or reserve is unreadable, or a native debit leg
+    ///   has no resolvable amount. A missing view is a fault of the dispatch
+    ///   site and must not bypass the check.
+    /// - [`PolicyError::AccountingInvalid`] for a negative native debit, and
+    ///   for a fee that is negative, malformed, or missing. A call without
+    ///   value effects and an x402 authorization may omit the fee.
+    /// - [`PolicyError::AccountingOverflow`] when the debit, the balance after
+    ///   it, or the required reserve does not fit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        // A provisional evaluation reads no account; the strict evaluation
-        // before signing applies this check.
         if ctx.provisional {
             return Ok(None);
         }
-        if let ValueGate::Deny(reason) = classify_value(ctx) {
-            return Ok(Some(reason));
-        }
-        // Fail-closed: account_view = None means the dispatch site has not
-        // wired up the account state.  Silently passing would allow every
-        // call to bypass the reserve guard when the wiring is absent.
+        let effects = match classify_value(ctx) {
+            ValueGate::Deny(reason) => return Ok(Some(reason)),
+            ValueGate::NotApplicable => None,
+            ValueGate::Effects(effects) => Some(effects),
+        };
         let account_view =
             ctx.account_view
                 .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
@@ -184,26 +93,23 @@ impl Criterion for MinimumReserveCriterion {
                     ),
                 })?;
 
-        let pre_balance =
-            account_view
-                .balance_stroops()
-                .map_err(|e| PolicyError::CriterionEvaluationFailed {
-                    detail: format!(
-                        "minimum_reserve: failed to read account balance for tool '{}': {e}",
-                        ctx.tool.name
-                    ),
-                })?;
+        let read_failed =
+            |what: &str, e: AccountReserveLookupError| PolicyError::CriterionEvaluationFailed {
+                detail: format!(
+                    "minimum_reserve: failed to read account {what} for tool '{}': {e}",
+                    ctx.tool.name
+                ),
+            };
+        let pre_balance = account_view
+            .balance_stroops()
+            .map_err(|e| read_failed("balance", e))?;
+        let unspendable_stroops = account_view
+            .unspendable_native_stroops(BASE_RESERVE_STROOPS)
+            .map_err(|e| read_failed("reserve", e))?;
 
-        let amount_stroops = match extract_amount_stroops(ctx)? {
-            AmountOutcome::Debit(amount) => amount,
-            AmountOutcome::Deny(reason) => return Ok(Some(reason)),
-        };
+        let amount_stroops = extract_amount_stroops(ctx, effects)?;
         let total_fee_stroops = extract_total_fee_stroops(ctx)?;
 
-        // The reserve compare and the `DenyReason` payload are i128 end to end.
-        // `amount_stroops` may carry an i128 token quantity. The balance, the fee,
-        // and the reserve requirement are i64 at their sources and are promoted
-        // here, so the debit is never narrowed.
         let pre_balance = i128::from(pre_balance);
         let debit = amount_stroops
             .checked_add(i128::from(total_fee_stroops))
@@ -212,21 +118,17 @@ impl Criterion for MinimumReserveCriterion {
             .checked_sub(debit)
             .ok_or(PolicyError::AccountingOverflow)?;
 
-        let opened = match classify_value(ctx) {
-            ValueGate::Effects(effects) => opened_subentries(
+        let opened = effects.map_or(0, |effects| {
+            opened_subentries(
                 effects,
                 account_view,
                 ctx.profile.chain_id.network_passphrase(),
-            ),
-            _ => 0,
-        };
-        let opened_reserve_stroops = opened.saturating_mul(BASE_RESERVE_STROOPS);
-        let reserve_required_stroops = i128::from(
-            account_view
-                .reserves_stroops(BASE_RESERVE_STROOPS)
-                .saturating_add(opened_reserve_stroops)
-                .saturating_add(self.margin_stroops),
-        );
+            )
+        });
+        let reserve_required_stroops = unspendable_stroops
+            .checked_add(i128::from(opened) * i128::from(BASE_RESERVE_STROOPS))
+            .and_then(|required| required.checked_add(i128::from(self.margin_stroops)))
+            .ok_or(PolicyError::AccountingOverflow)?;
 
         if post_balance < reserve_required_stroops {
             return Ok(Some(DenyReason::MinimumReserveBreached {
@@ -239,63 +141,29 @@ impl Criterion for MinimumReserveCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The outcome of resolving the transaction's native debit for the reserve
-/// check.
-pub(super) enum AmountOutcome {
-    /// The resolved native-XLM debit in stroops (0 for a genuinely value-less
-    /// call; the reserve check still fires on the fee alone).
-    ///
-    /// `i128` because a native debit leg's amount can exceed `i64::MAX`.
-    Debit(i128),
-    /// The call's value effect cannot be sized; refuse fail-closed with this
-    /// reason instead of computing a debit.
-    Deny(DenyReason),
-}
-
-/// Extracts the transaction's native-XLM debit in stroops.
+/// Sums the native debit legs of a call in stroops.
 ///
-/// Drives off the shared [`classify_value`] gate (design §7.4, native-only):
-///
-/// - [`ValueGate::NotApplicable`] → [`AmountOutcome::Debit(0)`]: a genuinely
-///   value-less call; the reserve check still fires on the decoded envelope fee
-///   alone via [`extract_total_fee_stroops`].
-/// - [`ValueGate::Deny`] → [`AmountOutcome::Deny`]: the call's value effect
-///   cannot be sized (an unpopulated `MovesValue` tool, or an opaque-sign call
-///   under a matched rule); the criterion returns this reason directly rather
-///   than computing a debit.
-/// - [`ValueGate::Effects`] → sums the debit legs whose asset is native,
-///   including aliases and the current network's native asset contract.
-///   A non-native leg (a token-only move) contributes 0 to the reserve debit —
-///   it does not reduce the native reserve. A native debit leg with an
-///   unresolvable (`None`) amount is refused fail-closed: an unresolvable
-///   server-derived amount must not be sized as a zero debit that would
-///   silently bypass the reserve guard.
+/// The native asset contract of the network counts as native. A leg in another
+/// asset does not reduce the native balance and adds nothing. Without value
+/// effects the debit is `0`, and the caller still compares the fee.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::CriterionEvaluationFailed`] when a native debit leg
-/// carries no resolvable amount, [`PolicyError::AccountingInvalid`] for a
-/// negative native debit, and [`PolicyError::AccountingOverflow`] on overflow.
-pub(super) fn extract_amount_stroops(ctx: &EvalContext<'_>) -> Result<AmountOutcome, PolicyError> {
-    let effects = match classify_value(ctx) {
-        ValueGate::NotApplicable => return Ok(AmountOutcome::Debit(0)),
-        ValueGate::Deny(reason) => return Ok(AmountOutcome::Deny(reason)),
-        ValueGate::Effects(effects) => effects,
+/// has no resolvable amount, so an unknown debit is never counted as zero.
+/// Returns [`PolicyError::AccountingInvalid`] for a negative debit and
+/// [`PolicyError::AccountingOverflow`] when the sum does not fit.
+pub(super) fn extract_amount_stroops(
+    ctx: &EvalContext<'_>,
+    effects: Option<&ValueEffects>,
+) -> Result<i128, PolicyError> {
+    let Some(effects) = effects else {
+        return Ok(0);
     };
 
     let mut sum: i128 = 0;
     for leg in effects.legs() {
-        if !leg.kind.carries_debit()
-            || !leg.asset.as_deref().is_some_and(|asset| {
-                assets_equivalent(asset, "native", ctx.profile.chain_id.network_passphrase())
-            })
-        {
-            // A non-native debit (or a non-debit leg such as Claim/Trustline)
-            // does not reduce the native reserve.
+        if !leg.is_native_debit(ctx.profile.chain_id.network_passphrase()) {
             continue;
         }
         let amount = leg
@@ -306,23 +174,21 @@ pub(super) fn extract_amount_stroops(ctx: &EvalContext<'_>) -> Result<AmountOutc
                     ctx.tool.name
                 ),
             })?;
-        if amount < 0 {
-            return Err(PolicyError::AccountingInvalid);
-        }
-        sum = sum
-            .checked_add(amount)
-            .ok_or(PolicyError::AccountingOverflow)?;
+        sum = super::add_debit(sum, amount)?.ok_or(PolicyError::AccountingOverflow)?;
     }
 
-    Ok(AmountOutcome::Debit(sum))
+    Ok(sum)
 }
 
-/// Counts the subentries the legs of `effects` open on the account of
-/// `account_view`, with assets compared under `network_passphrase`.
+/// Counts the trustlines that the legs of `effects` open on the account of
+/// `account_view`.
 ///
-/// A trustline leg opens one unless the account view shows a trustline for
-/// its asset. A view that cannot tell, or a leg without an asset, counts as
-/// opening one. Every other leg kind opens no subentry on the source.
+/// A trustline leg counts unless the view shows a trustline for its asset. A
+/// view that cannot tell counts as opening one.
+///
+/// A pool share trustline has no asset and counts once, although it takes two
+/// subentries (CAP-38). The account view must add the second one, as the view
+/// of the SEP-43 effects gate does.
 #[must_use]
 pub fn opened_subentries(
     effects: &ValueEffects,
@@ -343,11 +209,15 @@ pub fn opened_subentries(
     i64::try_from(opened).unwrap_or(i64::MAX)
 }
 
-/// Extracts the decoded envelope's total transaction fee in stroops.
+/// Reads the total transaction fee in stroops from the arguments.
 ///
-/// `decode_authoritative_args` and the CLI full-mode argument maps write this
-/// value as a JSON number. A missing fee is allowed only for a value-less
-/// action or x402 authorization, whose payer pays no envelope fee here.
+/// A missing fee counts as zero only for a call without value effects and for
+/// an x402 authorization, whose payer pays no envelope fee.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::AccountingInvalid`] when the fee is missing for any
+/// other call, is not a JSON integer in the `i64` range, or is negative.
 pub(super) fn extract_total_fee_stroops(ctx: &EvalContext<'_>) -> Result<i64, PolicyError> {
     let fee = match ctx.args.get("total_fee_stroops") {
         Some(value) => value.as_i64().ok_or(PolicyError::AccountingInvalid)?,
@@ -370,10 +240,6 @@ pub(super) fn extract_total_fee_stroops(ctx: &EvalContext<'_>) -> Result<i64, Po
     Ok(fee)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -385,9 +251,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::policy::ToolDescriptor;
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
-    use crate::policy::{McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        make_derived_ctx, make_profile, make_tool, make_tool_with_kind,
+    };
     use crate::profile::schema::Profile;
 
     // ── Test double ──────────────────────────────────────────────────────────
@@ -396,31 +264,34 @@ mod tests {
     struct MockAccountView {
         balance: i64,
         subentries: i64,
+        trust: Option<bool>,
+    }
+
+    impl MockAccountView {
+        const fn new(balance: i64, subentries: i64) -> Self {
+            Self {
+                balance,
+                subentries,
+                trust: None,
+            }
+        }
     }
 
     impl AccountReservesView for MockAccountView {
-        fn reserves_stroops(&self, base_reserve: i64) -> i64 {
-            (2 + self.subentries).saturating_mul(base_reserve)
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from((2 + self.subentries) * base_reserve))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
             Ok(self.balance)
         }
-    }
 
-    fn make_tool(tool_name: &'static str) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        fn holds_trustline(&self, _asset: &str, _network_passphrase: &str) -> Option<bool> {
+            self.trust
+        }
     }
 
     fn make_ctx<'a>(
@@ -430,25 +301,10 @@ mod tests {
         store: &'a PolicyStateStore,
         account_view: Option<&'a dyn AccountReservesView>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            // Mirror the dispatch gate: derive the value descriptor the
-            // criterion now reads through ctx.value for pay/create.
-            value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
-            account_view,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: None,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
+        let ctx = make_derived_ctx(tool, profile, args, store);
+        match account_view {
+            Some(view) => ctx.with_account_view(view),
+            None => ctx,
         }
     }
 
@@ -481,15 +337,12 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
-        let criterion = MinimumReserveCriterion::new(5_0000000); // 0.5 XLM margin
+        let criterion = MinimumReserveCriterion::new(5_0000000); // 5 XLM margin
 
         // Account: balance 200 XLM, 0 subentries.
-        // Reserve: (2+0) * 5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000 stroops.
-        // Sending 100 XLM: post_balance = 2_000_000_000 - 1_000_000_000 = 1_000_000_000 > 15_000_000.
-        let view = MockAccountView {
-            balance: 2_000_000_000, // 200 XLM
-            subentries: 0,
-        };
+        // Reserve: (2+0) * 5_000_000 = 10_000_000 + 50_000_000 margin = 60_000_000 stroops.
+        // Sending 100 XLM: post_balance = 2_000_000_000 - 1_000_000_000 = 1_000_000_000 > 60_000_000.
+        let view = MockAccountView::new(2_000_000_000, 0); // 200 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "100 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -508,15 +361,12 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
-        let criterion = MinimumReserveCriterion::new(5_0000000); // 0.5 XLM margin
+        let criterion = MinimumReserveCriterion::new(5_0000000); // 5 XLM margin
 
         // Account: balance 12 XLM, 0 subentries.
-        // Reserve: 15_000_000 stroops (10_000_000 protocol + 5_000_000 margin).
-        // Sending 11 XLM: post_balance = 120_000_000 - 110_000_000 = 10_000_000 < 15_000_000.
-        let view = MockAccountView {
-            balance: 120_000_000, // 12 XLM
-            subentries: 0,
-        };
+        // Reserve: 60_000_000 stroops (10_000_000 protocol + 50_000_000 margin).
+        // Sending 11 XLM: post_balance = 120_000_000 - 110_000_000 = 10_000_000 < 60_000_000.
+        let view = MockAccountView::new(120_000_000, 0); // 12 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "11 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -539,10 +389,7 @@ mod tests {
 
         // Sending more than the balance leaves a negative result, below
         // the protocol reserve of 10_000_000 stroops.
-        let view = MockAccountView {
-            balance: 50_000_000, // 5 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(50_000_000, 0); // 5 XLM
         let args = json!({ "total_fee_stroops": 0, "amount": "100 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -567,10 +414,7 @@ mod tests {
         // Balance 30 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 50_000_000 margin = 60_000_000.
         // Sending 10 XLM: post = 300_000_000 - 100_000_000 = 200_000_000 > 60_000_000 → passes.
-        let view = MockAccountView {
-            balance: 300_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(300_000_000, 0);
         let args = json!({ "total_fee_stroops": 0, "amount": "10 XLM", "asset": "native" });
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
@@ -588,10 +432,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         // Balance 12 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
         // Sending 104_990_000 bare stroops + 10_000 decoded envelope fee leaves
@@ -620,10 +461,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({ "total_fee_stroops": 0, "starting_balance": "11 XLM" });
         let tool = make_tool("stellar_create_account");
         let profile = make_profile();
@@ -644,10 +482,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         // Balance 12 XLM, 0 subentries.
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
         // Sending 104_990_000 bare stroops + 10_001 decoded envelope fee leaves
@@ -728,10 +563,7 @@ mod tests {
                 .unwrap();
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(margin);
-        let view = MockAccountView {
-            balance: amount + 10_000_000 + margin,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(amount + 2 * BASE_RESERVE_STROOPS + margin, 0);
         let tool = make_tool("stellar_pay_commit");
         let profile = make_profile();
         let ctx = make_ctx(&tool, &profile, &args, &store, Some(&view));
@@ -768,13 +600,10 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000, // 12 XLM
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0); // 12 XLM
         // Reserve: (2+0)*5_000_000 = 10_000_000 + 5_000_000 margin = 15_000_000.
-        // Sending 11 XLM (110_000_000 stroops): post = 120_000_000 - 110_000_000
-        // = 10_000_000 < 15_000_000 → breach.
+        // Sending 11 XLM (110_000_000 stroops) plus 100-stroop fee:
+        // post = 120_000_000 - 110_000_100 = 9_999_900 < 15_000_000 -> breach.
         let args = json!({
             "source": "GAAA",
             "total_fee_stroops": 100u32,
@@ -806,10 +635,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({ "total_fee_stroops": 0,
             "chain_id": "stellar:testnet",
             "source": "GAAA",
@@ -836,10 +662,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({
             "source": "GAAA",
             "total_fee_stroops": 100u32,
@@ -856,32 +679,6 @@ mod tests {
         );
     }
 
-    /// Regression: the legacy unit-string-only shape must still evaluate to
-    /// the identical verdict as before this re-point.
-    #[test]
-    #[serial_test::serial]
-    fn legacy_starting_balance_only_shape_still_evaluates_identically() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let store = PolicyStateStore::new();
-        let criterion = MinimumReserveCriterion::new(5_000_000);
-
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
-        let args = json!({ "total_fee_stroops": 0, "starting_balance": "11 XLM" });
-        let tool = make_tool("stellar_create_account");
-        let profile = make_profile();
-        let ctx = make_ctx(&tool, &profile, &args, &store, Some(&view));
-        let result = criterion.evaluate(&ctx).unwrap();
-        assert!(
-            matches!(result, Some(DenyReason::MinimumReserveBreached { .. })),
-            "legacy-only shape must still breach identically to before this re-point"
-        );
-    }
-
     /// Version-crossing: a resolved key carrying a legacy JSON number must
     /// still parse correctly.
     #[test]
@@ -893,10 +690,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args =
             json!({ "total_fee_stroops": 0, "amount_stroops": 110_000_000i64, "asset": "native" });
         let tool = make_tool("stellar_pay");
@@ -921,10 +715,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool("stellar_balances");
         let profile = make_profile();
@@ -948,10 +739,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
 
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({
             "source": "GAAA",
             "total_fee_stroops": 100u32,
@@ -973,22 +761,6 @@ mod tests {
 
     // ── Fail-closed value-descriptor matrix ─────────────────────────────────
 
-    /// Constructs a `ToolDescriptor` with an explicit `value_kind` (rather
-    /// than the fixed `ReadOnly` of [`make_tool`]).
-    fn make_tool_with_kind(
-        tool_name: &'static str,
-        value_kind: crate::policy::ToolValueKind,
-    ) -> ToolDescriptor {
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind,
-        };
-        ToolDescriptor::from_registration(&reg)
-    }
-
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
     /// its match arms) must deny fail-closed rather than passing silently.
@@ -1000,10 +772,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool_with_kind(
             "stellar_dex_trade",
@@ -1052,10 +821,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
         let criterion = MinimumReserveCriterion::new(5_000_000);
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let args = json!({});
         let tool = make_tool("stellar_sep43_sign_transaction");
         let profile = make_profile();
@@ -1087,10 +853,7 @@ mod tests {
         // (post = 10_000_000 < 15_000_000); a non-native debit of the same
         // size must NOT be counted, leaving post = pre_balance (120_000_000)
         // which passes.
-        let view = MockAccountView {
-            balance: 120_000_000,
-            subentries: 0,
-        };
+        let view = MockAccountView::new(120_000_000, 0);
         let leg = ValueLeg {
             kind: ActionKind::Payment,
             amount: Some(110_000_000),
@@ -1118,28 +881,6 @@ mod tests {
     /// The reserve of an account without subentries.
     const RESERVE: i64 = 2 * BASE_RESERVE_STROOPS;
 
-    /// An account view without subentries that answers `trust` for every
-    /// trustline question.
-    #[derive(Debug)]
-    struct TrustlineView {
-        balance: i64,
-        trust: Option<bool>,
-    }
-
-    impl AccountReservesView for TrustlineView {
-        fn reserves_stroops(&self, base_reserve: i64) -> i64 {
-            2 * base_reserve
-        }
-
-        fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
-            Ok(self.balance)
-        }
-
-        fn holds_trustline(&self, _asset: &str, _network_passphrase: &str) -> Option<bool> {
-            self.trust
-        }
-    }
-
     /// Evaluates one leg of `kind` over `asset` and `amount` against a view of
     /// `balance` answering `trust`, with margin 0.
     fn evaluate_leg(
@@ -1154,7 +895,11 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let store = PolicyStateStore::new();
-        let view = TrustlineView { balance, trust };
+        let view = MockAccountView {
+            balance,
+            subentries: 0,
+            trust,
+        };
         let leg = ValueLeg {
             kind,
             amount,

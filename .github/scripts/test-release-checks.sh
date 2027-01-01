@@ -131,11 +131,13 @@ expect package-copy-differs 1 env PATH="$corrupt:$PATH" "${check[@]}"
 expect_output package-copy-differs "cmp: EOF on"
 
 # Fixture archives hold the release layout: one directory with README.md,
-# LICENSE, and the executable under both names.
+# LICENSE, THIRD-PARTY-LICENSES, and the executable under both names.
 stem=stellar-agent-1.0.0-x86_64-unknown-linux-gnu
 mkdir "$tmp/$stem"
 printf 'readme\n' > "$tmp/$stem/README.md"
 printf 'license\n' > "$tmp/$stem/LICENSE"
+notice=THIRD-PARTY-LICENSES
+printf 'third-party texts\n' > "$tmp/$stem/$notice"
 # Places $1 under both names as equal regular files and packs the archive.
 pack_equal() {
   cp "$1" "$tmp/$stem/stellar-agent"
@@ -272,6 +274,38 @@ if [ -n "$(ls -A "$tmp/derive-victimdir")" ] || [ -L "$signed/stellar-agent-mcp"
   exit 1
 fi
 
+# The input name and mode differ from those required in the archive.
+mac_target=aarch64-apple-darwin
+mac_stem=stellar-agent-1.0.0-$mac_target
+pack_mac=(env -u THIRD_PARTY_LICENSES RUNNER_TEMP="$tmp" GITHUB_WORKSPACE="$root"
+  GITHUB_OUTPUT="$tmp/mac-output" BINARY_DIR="$signed" VERSION=1.0.0 TARGET="$mac_target")
+pack_script=(bash .github/actions/macos-sign-notarize/archive.sh)
+expect pack-unset 1 "${pack_mac[@]}" "${pack_script[@]}"
+expect_output pack-unset "required variable THIRD_PARTY_LICENSES is empty"
+input="$tmp/notices"
+pack_mac+=(THIRD_PARTY_LICENSES="$input" "${pack_script[@]}")
+ln -s "$tmp/$stem/$notice" "$input"
+expect pack-link 1 "${pack_mac[@]}"
+expect_output pack-link "$input is not a regular file"
+rm "$input"
+mkdir "$input"
+expect pack-folder 1 "${pack_mac[@]}"
+expect_output pack-folder "$input is not a regular file"
+rmdir "$input"
+: > "$input"
+expect pack-empty 1 "${pack_mac[@]}"
+expect_output pack-empty "$input is empty"
+cp "$tmp/$stem/$notice" "$input"
+chmod 0600 "$input"
+expect pack-notices 0 "${pack_mac[@]}"
+python3 - "$tmp/release-archive/$mac_stem.tar.xz" "$mac_stem/$notice" "$input" <<'PY'
+import pathlib, sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    member = archive.getmember(sys.argv[2])
+    assert member.isfile() and member.mode == 0o644, oct(member.mode)
+    assert archive.extractfile(member).read() == pathlib.Path(sys.argv[3]).read_bytes()
+PY
+
 # The Windows archive is a ZIP that the stub 7z extracts.
 mkdir "$tmp/bin" "$tmp/runner"
 cat > "$tmp/bin/7z" <<'STUB'
@@ -292,13 +326,43 @@ make_binary "$tmp/$windows/stellar-agent.exe"
 cp "$tmp/$windows/stellar-agent.exe" "$tmp/$windows/stellar-agent-mcp.exe"
 printf 'readme\n' > "$tmp/$windows/README.md"
 printf 'license\n' > "$tmp/$windows/LICENSE"
-python3 - "$tmp/$windows.zip" "$tmp" "$windows" <<'PY'
+pack_windows() {
+  python3 - "$tmp/$windows.zip" "$tmp" "$windows" <<'PY'
 import pathlib, sys, zipfile
 root = pathlib.Path(sys.argv[2])
 with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     for path in sorted((root / sys.argv[3]).iterdir()):
         archive.write(path, path.relative_to(root).as_posix())
 PY
+}
+for platform in linux windows; do
+  for fault in missing empty irregular; do
+    folder=$stem
+    if [ "$platform" = windows ]; then folder=$windows; fi
+    path="$tmp/$folder/$notice"
+    rm -f "$path"
+    case "$fault" in
+      missing) message=missing ;;
+      empty) message=empty; : > "$path" ;;
+      irregular)
+        message='not a regular file'
+        if [ "$platform" = windows ]; then mkdir "$path"; else ln -s absent "$path"; fi ;;
+    esac
+    label="archive-$platform-$fault"
+    if [ "$platform" = windows ]; then
+      pack_windows
+      expect "$label" 1 env PATH="$tmp/bin:$PATH" "${archive[@]}" x86_64-pc-windows-msvc off
+    else
+      pack_equal "$cli"
+      expect "$label" 1 "${archive[@]}" x86_64-unknown-linux-gnu off
+    fi
+    expect_output "$label" "$notice is $message"
+  done
+  if [ "$platform" = windows ]; then rmdir "$path"; else rm "$path"; fi
+  cp "$input" "$path"
+done
+pack_equal "$cli"
+pack_windows
 expect archive-windows 0 env PATH="$tmp/bin:$PATH" "${archive[@]}" x86_64-pc-windows-msvc off
 expect_output archive-windows "/stellar-agent.exe is off"
 expect_output archive-windows "/stellar-agent-mcp.exe is off"

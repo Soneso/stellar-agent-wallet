@@ -266,17 +266,16 @@ async fn classic_server(
 const LEDGER_AGE_SECONDS: u64 = 30;
 
 /// Answers `getLedgers` with a latest ledger that closed
-/// [`LEDGER_AGE_SECONDS`] before the answer.
+/// [`LEDGER_AGE_SECONDS`] before the answer, on the clock that a test can fix.
 struct AgedLedgers;
 
 impl Respond for AgedLedgers {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        ResponseTemplate::new(200).set_body_json(json!({
-            "jsonrpc": "2.0",
-            "id": body["id"],
-            "result": crate::common::ledgers_result(LEDGER_AGE_SECONDS),
-        }))
+        let now_secs = stellar_agent_network::clock::now_ms().unwrap() / 1_000;
+        let result = crate::common::ledgers_result(now_secs, LEDGER_AGE_SECONDS);
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
     }
 }
 
@@ -363,7 +362,6 @@ async fn pay_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -405,7 +403,6 @@ async fn create_account_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -448,7 +445,6 @@ async fn trustline_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -471,6 +467,7 @@ async fn claim_wire_text() {
     let before = host_seconds();
     let prepare = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: BALANCE_ID_HEX64.to_owned(),
             source_account: Some(claimant.clone()),
@@ -484,13 +481,12 @@ async fn claim_wire_text() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: BALANCE_ID_HEX64.to_owned(),
+            balance_id: Some(BALANCE_ID_HEX64.to_owned()),
             source_account: Some(claimant),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -656,7 +652,6 @@ async fn x402_create_payment_wire_text() {
     let result = server
         .call_stellar_x402_create_payment(X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:testnet".into(),
             address: None,
             payment_required: payment_required(),
@@ -677,7 +672,6 @@ async fn x402_authenticated_payment_wire_text() {
             chain_id: "stellar:testnet".into(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             home_domain: "merchant.example".into(),
             payment_required: payment_required(),
             business_id: None,
@@ -894,10 +888,13 @@ async fn check_pay_refusal(refusal: PayRefusal) {
     let window_before = std::fs::read(&window_path).ok();
     signer_reads.store(0, Ordering::SeqCst);
 
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let _obs_clock = refusal
-        .stale_observation()
-        .then(|| stellar_agent_network::clock::set_now_ms_for_test(now));
+    // The marker of the unread case and the close time are whole seconds apart.
+    let now = host_seconds() * 1_000;
+    let _obs_clock = matches!(
+        refusal,
+        PayRefusal::AccountUnread | PayRefusal::AccountStale
+    )
+    .then(|| stellar_agent_network::clock::set_now_ms_for_test(now));
     let _policy_clock = refusal.stale_observation().then(|| {
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
             now + STALE_OBSERVATION_AGE_MS,
@@ -923,7 +920,6 @@ async fn check_pay_refusal(refusal: PayRefusal) {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -956,7 +952,20 @@ async fn check_pay_refusal(refusal: PayRefusal) {
         "unexpected receipt store file at {}",
         receipt_path.display()
     );
-    assert_eq!(std::fs::read(&window_path).ok(), window_before);
+    let window = std::fs::read(&window_path).ok();
+    if matches!(refusal, PayRefusal::AccountUnread) {
+        assert_eq!(window_before, None);
+        let mut body =
+            stellar_agent_test_support::window_file::body_without_coverage(&window.unwrap());
+        body["chain_scope"].take();
+        assert_eq!(
+            body,
+            serde_json::json!({"chain_scope": null, "entries": []}),
+            "the first refusal writes the coverage marker and nothing else"
+        );
+    } else {
+        assert_eq!(window, window_before);
+    }
     assert!(
         PersistedWindowStore::for_profile(account)
             .pending_reservations(&profile)
@@ -966,42 +975,42 @@ async fn check_pay_refusal(refusal: PayRefusal) {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_total_budget_exhausted_wire_text() {
     check_pay_refusal(PayRefusal::TotalBudgetExhausted).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_unlisted_budget_exceeded_wire_text() {
     check_pay_refusal(PayRefusal::UnlistedBudgetExceeded).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_memo_binding_mismatch_wire_text() {
     check_pay_refusal(PayRefusal::MemoBindingMismatch).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_floor_refused_wire_text() {
     check_pay_refusal(PayRefusal::AccountFloorRefused).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_unread_wire_text() {
     check_pay_refusal(PayRefusal::AccountUnread).await;
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
 async fn pay_account_stale_wire_text() {
     check_pay_refusal(PayRefusal::AccountStale).await;
@@ -1130,9 +1139,9 @@ fn assert_no_floor_read(methods: &[String], expected_ledger_entry_reads: usize) 
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
-async fn pay_commit_skips_prepare_only_floor_off_mainnet() {
+async fn pay_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
     let account = "acct-h1-pay-noread";
     let seed = [0xe4; 32];
@@ -1186,7 +1195,6 @@ async fn pay_commit_skips_prepare_only_floor_off_mainnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1197,9 +1205,9 @@ async fn pay_commit_skips_prepare_only_floor_off_mainnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
-async fn pay_commit_evaluates_commit_floor_off_mainnet() {
+async fn pay_commit_evaluates_commit_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
     let account = "acct-h1-pay-commit-floor";
     let seed = [0xe4; 32];
@@ -1253,7 +1261,6 @@ async fn pay_commit_evaluates_commit_floor_off_mainnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1268,9 +1275,9 @@ async fn pay_commit_evaluates_commit_floor_off_mainnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
-async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
+async fn claim_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
     let account = "acct-h1-claim-noread";
     let seed = [0xe7; 32];
@@ -1279,6 +1286,7 @@ async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
     let (_prep_rpc, prep_server) = classic_server(account, seed, entries.clone()).await;
     let prepared_res = prep_server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: BALANCE_ID_HEX64.to_owned(),
             source_account: Some(claimant.clone()),
@@ -1302,13 +1310,12 @@ async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: BALANCE_ID_HEX64.to_owned(),
+            balance_id: Some(BALANCE_ID_HEX64.to_owned()),
             source_account: Some(claimant),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1319,9 +1326,9 @@ async fn claim_commit_skips_prepare_only_floor_off_mainnet() {
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
-async fn trustline_commit_skips_prepare_only_floor_off_mainnet() {
+async fn trustline_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
     let account = "acct-h1-trustline-noread";
     let seed = [0xe6; 32];
@@ -1360,20 +1367,20 @@ async fn trustline_commit_skips_prepare_only_floor_off_mainnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
         .unwrap();
     assert_text(Text::TrustlineCommit, &commit);
     let methods = crate::common::received_methods(&rpc).await;
-    assert_no_floor_read(&methods, 3);
+    // The source, the issuer, the source's trustline, and the submit reread.
+    assert_no_floor_read(&methods, 4);
 }
 
 #[tokio::test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial]
-async fn create_account_commit_skips_prepare_only_floor_off_mainnet() {
+async fn create_account_commit_skips_prepare_only_floor_on_standard_testnet() {
     let _root = crate::common::isolated_data_root();
     let account = "acct-h1-create-noread";
     let seed = [0xe5; 32];
@@ -1415,7 +1422,6 @@ async fn create_account_commit_skips_prepare_only_floor_off_mainnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await

@@ -1,8 +1,7 @@
 //! Typed signing payloads: the 32-byte values a [`Signer`] signs.
 //!
-//! Every ed25519 method of [`Signer`] takes one of these types, never raw
-//! bytes, so the type of a payload names its domain and the constructor that
-//! produced it checked the network it commits to.
+//! The type of a payload names its domain, and its constructor has checked the
+//! network that the payload commits to.
 //!
 //! | Type | Bytes | Signed by | Constructors |
 //! |---|---|---|---|
@@ -11,55 +10,28 @@
 //! | [`SmartAccountAuthDigest`] | `SHA-256(signature_payload ‖ context_rule_ids_xdr)` | [`Signer::sign_auth_digest`], [`Signer::sign_webauthn_assertion`] | [`SmartAccountAuthDigest::new`] |
 //! | [`MessagePayload`] | the SEP-53 digest, `SHA-256("Stellar Signed Message:\n" ‖ message)` | [`Signer::sign_message`] | [`MessagePayload::sep53`] |
 //!
-//! Each type wraps a private `[u8; 32]`. No type has a constructor from raw
-//! bytes, and none implements `From`, `Default`, `Deref`, `AsRef`, or serde,
-//! so a value exists only as its constructor computed it.
+//! No type has a constructor from raw bytes, a conversion from them, or serde
+//! support, so a value exists only as its constructor computed it.
 //!
-//! # Checked chains and Mainnet
+//! # Mainnet
 //!
-//! The public raw constructors of a transaction payload, a Soroban payload,
-//! and a smart-account digest refuse the mainnet network with
-//! `network.mainnet_write_forbidden`. They keep ordinary non-mainnet
-//! compatibility for standard testnet, Futurenet, and custom networks.
-//!
-//! A checked-chain payload exists only under a checked authorization of its
-//! sealed chain `C: CheckedChain`:
-//!
-//! - A checked transaction payload is built by `pub(in crate::signing)`
-//!   `TxSigningPayload::authorized` under an
-//!   [`Authorization<C, Transaction>`](crate::mainnet::authorization::Authorization).
-//!   It hashes under `C::CHAIN.network_passphrase()` and checks the bound
-//!   transaction hash. Public authorized transaction signing
-//!   (`attach_signature_authorized`) remains specialized to mainnet here.
-//! - A checked Soroban payload is built by [`SorobanAuthPayload::authorized`],
-//!   which takes an
-//!   [`Authorization<C, SorobanIntent>`](crate::mainnet::authorization::Authorization)
-//!   by value. It returns an [`AuthorizedSorobanAuthPayload<C>`](AuthorizedSorobanAuthPayload)
-//!   ([`MainnetSorobanAuthPayload`] is its mainnet type alias). The wrapper is
-//!   neither `Copy` nor `Clone`, retains the authorization by value, and
-//!   exposes no inner payload, digest, or authorization accessor.
-//! - [`MainnetSorobanAuthPayload::sign`] consumes the mainnet wrapper once and
-//!   signs the one preimage its authorization binds. Testnet wrapper
-//!   construction works in both builds, while signing remains specialized to
-//!   [`MainnetSorobanAuthPayload`]. Without `mainnet-write`, the `Mainnet`
-//!   marker is empty, so no mainnet authorization or
-//!   [`MainnetSorobanAuthPayload`] value can exist.
+//! The constructors that take a network and no authorization refuse mainnet with
+//! `network.mainnet_write_forbidden`. A mainnet transaction or Soroban payload
+//! therefore exists only under a mainnet [`Authorization`]. A build without the
+//! `mainnet-write` feature cannot create that value. This holds for every
+//! [`Signer`], also one outside this crate.
 //!
 //! A smart-account digest has no checked-chain constructor: the smart-account
 //! manager refuses mainnet before it signs. A SEP-53 message digest carries no
 //! network; the wallet's message-signing paths refuse a mainnet profile before
 //! they build one.
 //!
-//! So every [`Signer`], the public keyring handle included, signs a mainnet
-//! transaction or Soroban authorization payload only under a mainnet
-//! authorization.
-//!
 //! # Domains
 //!
-//! The four domains are separate types, so a message digest cannot be signed
-//! as a transaction hash and the reverse. The bytes are domain-separated as
-//! well: a SEP-23 or Soroban preimage opens with a 32-byte network id or an
-//! envelope type, and a SEP-53 preimage with its 24-byte ASCII prefix.
+//! A message digest cannot be signed as a transaction hash, or the reverse, because
+//! the types differ. The hashed bytes differ as well: a transaction preimage opens
+//! with a 32-byte network id, a Soroban preimage with an envelope type, and a
+//! message with a 24-byte ASCII prefix.
 //!
 //! # Compile-time contract
 //!
@@ -72,7 +44,7 @@
 //! }
 //! ```
 //!
-//! Neither do the other ed25519 methods of the trait take raw bytes:
+//! The other ed25519 methods take no raw bytes either:
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::signing::{Signer, SoftwareSigningKey};
@@ -97,7 +69,7 @@
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
-//! let _ = SorobanAuthPayload { bytes: [0u8; 32], authorized_signer: None };
+//! let _ = SorobanAuthPayload { bytes: [0u8; 32], binding: None };
 //! ```
 //!
 //! ```compile_fail,E0423
@@ -208,7 +180,7 @@
 //! both mainnet and testnet:
 //!
 //! ```compile_fail,E0624
-//! use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
+//! use stellar_agent_network::checked::authorization::MainnetTxSignAuthorization;
 //! use stellar_agent_network::signing::payload::TxSigningPayload;
 //! fn build(envelope: &stellar_xdr::TransactionEnvelope, authorization: &MainnetTxSignAuthorization) {
 //!     let _ = TxSigningPayload::authorized(envelope, authorization);
@@ -217,7 +189,7 @@
 //!
 //! ```compile_fail,E0624
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, Transaction};
+//! use stellar_agent_network::checked::authorization::{Authorization, Transaction};
 //! use stellar_agent_network::signing::payload::TxSigningPayload;
 //! fn build(
 //!     envelope: &stellar_xdr::TransactionEnvelope,
@@ -229,8 +201,8 @@
 //!
 //! An authorized Soroban payload is neither `Clone`, `Copy`, `Default`, nor
 //! serde, is not built from its private fields, exposes no inner payload or
-//! authorization escape, preserves its checked chain and use, and only
-//! [`MainnetSorobanAuthPayload`] exposes one-shot `sign`:
+//! authorization escape, preserves its checked chain and use, and exposes
+//! one-shot `sign`:
 //!
 //! ```compile_fail,E0277
 //! use stellar_agent_network::signing::payload::MainnetSorobanAuthPayload;
@@ -273,7 +245,7 @@
 //! ```
 //!
 //! ```compile_fail,E0451
-//! use stellar_agent_network::mainnet::authorization::MainnetSorobanIntentAuthorization;
+//! use stellar_agent_network::checked::authorization::MainnetSorobanIntentAuthorization;
 //! use stellar_agent_network::signing::payload::{MainnetSorobanAuthPayload, SorobanAuthPayload};
 //! fn build(payload: SorobanAuthPayload, authorization: MainnetSorobanIntentAuthorization) {
 //!     let _ = MainnetSorobanAuthPayload { payload, authorization };
@@ -282,7 +254,7 @@
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
 //! use stellar_agent_network::signing::payload::{AuthorizedSorobanAuthPayload, SorobanAuthPayload};
 //! fn build(
 //!     payload: SorobanAuthPayload,
@@ -352,8 +324,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
 //! use stellar_agent_network::signing::payload::{
 //!     AuthorizedPayloadError, MainnetSorobanAuthPayload, SorobanAuthPayload,
 //! };
@@ -361,14 +333,14 @@
 //!     preimage: &stellar_xdr::HashIdPreimage,
 //!     authorization: Authorization<Testnet, SorobanIntent>,
 //! ) -> Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> {
-//!     SorobanAuthPayload::authorized(preimage, MainnetConsumer::X402Create, &[0; 32], authorization)
+//!     SorobanAuthPayload::authorized(preimage, CheckedConsumer::X402Create, &[0; 32], authorization)
 //! }
 //! ```
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, Transaction};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, Transaction};
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
 //! fn wrong_use(
 //!     preimage: &stellar_xdr::HashIdPreimage,
@@ -376,7 +348,7 @@
 //! ) {
 //!     let _ = SorobanAuthPayload::authorized(
 //!         preimage,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         &[0; 32],
 //!         authorization,
 //!     );
@@ -385,8 +357,8 @@
 //!
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
 //! fn signed_use(
 //!     preimage: &stellar_xdr::HashIdPreimage,
@@ -394,22 +366,10 @@
 //! ) {
 //!     let _ = SorobanAuthPayload::authorized(
 //!         preimage,
-//!         MainnetConsumer::X402Create,
+//!         CheckedConsumer::X402Create,
 //!         &[0; 32],
 //!         authorization,
 //!     );
-//! }
-//! ```
-//!
-//! ```compile_fail,E0599
-//! use stellar_agent_network::Testnet;
-//! use stellar_agent_network::signing::Signer;
-//! use stellar_agent_network::signing::payload::AuthorizedSorobanAuthPayload;
-//! fn testnet_cannot_sign(
-//!     payload: AuthorizedSorobanAuthPayload<Testnet>,
-//!     signer: &(dyn Signer + Send + Sync),
-//! ) {
-//!     let _ = payload.sign(signer);
 //! }
 //! ```
 //!
@@ -428,8 +388,8 @@
 //!
 //! ```
 //! use stellar_agent_network::keyring::KeyringSignHandle;
-//! use stellar_agent_network::mainnet::MainnetConsumer;
-//! use stellar_agent_network::mainnet::authorization::{
+//! use stellar_agent_network::checked::CheckedConsumer;
+//! use stellar_agent_network::checked::authorization::{
 //!     Authorization, MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
 //!     SignedSorobanIntent, SorobanIntent, Transaction as TxUse,
 //! };
@@ -454,17 +414,20 @@
 //!     _tx_t: Option<&Authorization<Testnet, TxUse>>,
 //!     _signed_t: Option<&Authorization<Testnet, SignedSorobanIntent>>,
 //! ) {
-//!     let _: Result<AuthorizedSorobanAuthPayload<Testnet>, AuthorizedPayloadError> =
+//!     let testnet_payload: Result<AuthorizedSorobanAuthPayload<Testnet>, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             &[0; 32],
 //!             testnet_auth,
 //!         );
+//!     if let Ok(payload) = testnet_payload {
+//!         let _ = payload.sign(signer);
+//!     }
 //!     let mainnet_payload: Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
-//!             MainnetConsumer::X402Create,
+//!             CheckedConsumer::X402Create,
 //!             &[0; 32],
 //!             mainnet_auth,
 //!         );
@@ -514,36 +477,32 @@ use stellar_xdr::{
     TransactionSignaturePayloadTaggedTransaction, WriteXdr,
 };
 
-use crate::mainnet::authorization::{
-    Authorization, MainnetSignedSorobanIntent, SorobanIntent, Transaction, check_validity,
+use crate::checked::authorization::{
+    Authorization, SignedSorobanIntent, SorobanIntent, Transaction, check_validity,
 };
-use crate::mainnet::refusal::{AuthorizedPathError, require};
-use crate::mainnet::soroban::{
+use crate::checked::refusal::{AuthorizedPathError, require};
+use crate::checked::soroban::{
     chain_network_id, check_preimage_against_authorization, check_signer_address,
 };
-use crate::mainnet::{
-    MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition as P, SignerRole,
+use crate::checked::{
+    CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition as P, SignerRole,
 };
 use crate::signing::Signer;
 use crate::signing::verify_binding::signature_verifies;
 use crate::submit::MAINNET_PASSPHRASE;
 use crate::{CheckedChain, Mainnet};
 
-/// The SEP-53 message prefix: exactly 24 ASCII bytes,
-/// `"Stellar Signed Message:\n"`.
+/// The prefix that SEP-53 puts before a message: exactly 24 ASCII bytes.
 pub const SEP53_MESSAGE_PREFIX: &[u8] = b"Stellar Signed Message:\n";
 
-/// The SEP-23 signing payload of a transaction: the transaction hash under
-/// the network the payload was built for.
+/// The hash of a transaction for the network it was built for (SEP-23).
 ///
-/// Built by [`TxSigningPayload::for_envelope`] or
-/// [`TxSigningPayload::for_tagged`], which refuse mainnet. An authorized
-/// payload is built only under a checked transaction authorization. It binds
-/// the authorization's agent signer public key and validity interval. The
-/// keyring, software, and hardware signers refuse a binding to another key or
-/// outside that interval. The payload is neither `Copy` nor `Clone`.
+/// An authorized payload also holds the authorized signer key and the validity
+/// interval. The keyring, software, and hardware signers refuse to sign it with
+/// another key or outside that interval.
 ///
-/// A signer callback cannot retain an owned copy of the borrowed payload:
+/// A signer callback cannot keep an owned copy of the borrowed payload, which it
+/// could sign again later:
 ///
 /// ```compile_fail,E0507
 /// use stellar_agent_network::signing::{Signer, SoftwareSigningKey, TxSigningPayload};
@@ -576,14 +535,12 @@ pub const SEP53_MESSAGE_PREFIX: &[u8] = b"Stellar Signed Message:\n";
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct TxSigningPayload {
-    /// The digest computed from the domain preimage.
     bytes: [u8; 32],
-    /// The authorized agent key and validity interval for an authorized payload.
+    /// `None` for a payload that needs no authorization.
     binding: Option<AuthorizedTxBinding>,
 }
 
-/// What an authorized transaction payload keeps from its authorization: the
-/// agent key and the interval in which a signature may be produced.
+/// The key that may sign an authorized payload, and when. Times are Unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuthorizedTxBinding {
     signer: [u8; 32],
@@ -591,17 +548,26 @@ struct AuthorizedTxBinding {
     expires_at_ms: u64,
 }
 
+impl AuthorizedTxBinding {
+    fn check_interval(self, path: &'static str) -> Result<(), WalletError> {
+        check_validity(
+            self.issued_at_ms,
+            self.expires_at_ms,
+            crate::clock::now_ms()?,
+        )
+        .map_err(|error| error.report(path))
+    }
+}
+
 impl TxSigningPayload {
-    /// The SEP-23 payload of a V1 `Tx` or a `TxFeeBump` envelope under
-    /// `network_passphrase`.
+    /// Builds the payload of a `Tx` or `TxFeeBump` envelope.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Network`] wrapping
-    ///   [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase,
-    ///   before the envelope is read.
-    /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-    ///   for a legacy `TxV0` envelope, or when the payload does not encode.
+    /// - [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase, before
+    ///   the envelope is read.
+    /// - [`ProtocolError::XdrCodecFailed`] for a legacy `TxV0` envelope, or when the
+    ///   payload does not encode.
     pub fn for_envelope(
         envelope: &TransactionEnvelope,
         network_passphrase: &str,
@@ -613,15 +579,13 @@ impl TxSigningPayload {
         })
     }
 
-    /// The SEP-23 payload of a tagged transaction under `network_passphrase`:
-    /// the outer payload of a fee bump, which is built before its envelope.
+    /// Builds the payload of a tagged transaction, such as a fee bump that has no
+    /// envelope yet.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Network`] wrapping
-    ///   [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase.
-    /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-    ///   when the payload does not encode.
+    /// - [`NetworkError::MainnetWriteForbidden`] for the mainnet passphrase.
+    /// - [`ProtocolError::XdrCodecFailed`] when the payload does not encode.
     pub fn for_tagged(
         tagged: &TransactionSignaturePayloadTaggedTransaction,
         network_passphrase: &str,
@@ -633,13 +597,10 @@ impl TxSigningPayload {
         })
     }
 
-    /// The checked-chain payload of a `Tx` envelope, under `authorization`.
+    /// Builds the payload of the `Tx` envelope that `authorization` names.
     ///
-    /// Refuses a fee bump, which is a domain of its own, as a binding mismatch.
-    /// Checks `authorization` against `C::CHAIN`, hashes the envelope under
-    /// `C::CHAIN.network_passphrase()` (refusing legacy `TxV0` or encoding
-    /// errors as XDR codec failures), and checks the bound transaction hash.
-    /// The caller runs the authorization's remaining checks.
+    /// Only the envelope kind, the chain, and the transaction hash are checked here. The caller
+    /// checks the consumer, expiry, source, and sequence, and claims the authorization.
     pub(in crate::signing) fn authorized<C: CheckedChain>(
         envelope: &TransactionEnvelope,
         authorization: &Authorization<C, Transaction>,
@@ -660,13 +621,13 @@ impl TxSigningPayload {
         })
     }
 
-    /// The 32 payload bytes.
+    /// Returns the payload bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.bytes
     }
 
-    /// Checks the binding before the keyring, software, or hardware signer signs.
+    /// Refuses a signer whose key is not the authorized one, before it signs.
     pub(crate) async fn check_authorized_signer(
         &self,
         signer: &dyn Signer,
@@ -679,29 +640,21 @@ impl TxSigningPayload {
         .await
     }
 
-    /// Requires an authorized payload's interval to be valid on a fresh
-    /// trusted clock: issued at or before now and not yet expired.
+    /// Refuses an authorized payload outside its validity interval.
     ///
-    /// Each terminal signer calls it once its key or device is ready and
-    /// immediately before it starts signing. The check runs after key or
-    /// public-key access and before starting signing; the envelope path
-    /// discards late results. An unbound payload passes without reading the
-    /// clock.
+    /// A signer calls this before it reaches its key, and again after an access that
+    /// can block, such as a device or keyring request. An unbound payload passes
+    /// without reading the clock.
     ///
     /// # Errors
     ///
-    /// `network.mainnet_authorization_refused` with the `not_yet_valid` or
-    /// `expired` precondition logged, or the clock's error.
+    /// `network.protected_authorization_refused` outside the interval, or the
+    /// clock's error.
     pub(crate) fn check_authorization_interval(&self) -> Result<(), WalletError> {
         let Some(binding) = self.binding else {
             return Ok(());
         };
-        check_validity(
-            binding.issued_at_ms,
-            binding.expires_at_ms,
-            crate::clock::now_ms()?,
-        )
-        .map_err(|error| error.report("sign_tx_payload"))
+        binding.check_interval("sign_tx_payload")
     }
 
     /// A payload bound to `signer` and valid at every instant, for this
@@ -740,17 +693,14 @@ impl TxSigningPayload {
     }
 }
 
-/// The signature payload of a Soroban address-credentials authorization
-/// entry: `SHA-256` of its `HashIdPreimage` XDR, envelope type 9 or 10.
+/// The hash of a Soroban authorization preimage, envelope type 9 or 10.
 ///
-/// Built by [`SorobanAuthPayload::from_preimage`], which refuses mainnet. An
-/// authorized payload lives inside [`AuthorizedSorobanAuthPayload`] and binds
-/// the authorization's agent signer public key on either checked chain. A
-/// mainnet payload is borrowed only during [`MainnetSorobanAuthPayload::sign`].
-/// The keyring, software, and hardware signers refuse a binding to another
-/// key. The payload is neither `Copy` nor `Clone`.
+/// An authorized payload also holds the authorized signer key and the validity
+/// interval, as [`TxSigningPayload`] does. It is lent to a signer only during
+/// [`AuthorizedSorobanAuthPayload::sign`].
 ///
-/// A signer callback cannot retain an owned copy of the borrowed payload:
+/// A signer callback cannot keep an owned copy of the borrowed payload, which it
+/// could sign again later:
 ///
 /// ```compile_fail,E0507
 /// use stellar_agent_network::signing::{Signer, SoftwareSigningKey, SorobanAuthPayload};
@@ -783,80 +733,50 @@ impl TxSigningPayload {
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct SorobanAuthPayload {
-    /// The digest computed from the domain preimage.
     bytes: [u8; 32],
-    /// The authorized agent key for an authorized payload.
-    authorized_signer: Option<[u8; 32]>,
+    /// `None` for a payload that needs no authorization.
+    binding: Option<AuthorizedTxBinding>,
 }
 
 impl SorobanAuthPayload {
-    /// `SHA-256` of the XDR of `preimage`, a Soroban authorization preimage
-    /// (envelope type 9 `SorobanAuthorization` or type 10
-    /// `SorobanAuthorizationWithAddress`) for a network other than mainnet.
+    /// Builds the payload of a Soroban authorization preimage, envelope type 9 or 10.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-    ///   for a preimage of another type, or when the preimage does not encode.
-    /// - [`WalletError::Network`] wrapping
-    ///   [`NetworkError::MainnetWriteForbidden`] when the preimage's network
-    ///   id is mainnet's.
+    /// - [`ProtocolError::XdrCodecFailed`] for a preimage of another type, or when it
+    ///   does not encode.
+    /// - [`NetworkError::MainnetWriteForbidden`] when the preimage names mainnet.
     pub fn from_preimage(preimage: &HashIdPreimage) -> Result<Self, WalletError> {
         refuse_mainnet_preimage(preimage)?;
         Ok(Self {
             bytes: preimage_hash(preimage)?,
-            authorized_signer: None,
+            binding: None,
         })
     }
 
-    /// The checked-chain payload of `preimage` under `authorization`, which it
-    /// takes by value.
+    /// Builds the payload of `preimage` under `authorization`, which it consumes.
     ///
-    /// In order, before any key access and without reading a caller-supplied
-    /// time:
+    /// The preimage has to match the authorization in chain, intent, nonce, and
+    /// signature expiration ledger, and a type 10 preimage also in its account.
+    /// `consumer` and `expected_signer` have to be the authorized ones, and the
+    /// authorization has to be valid on the wallet's own clock.
     ///
-    /// 1. `preimage` must be envelope type 9 or 10
-    ///    ([`MainnetPrecondition::BindingMismatch`]).
-    /// 2. Its network id must equal `SHA-256` of `C::CHAIN.network_passphrase()`
-    ///    and `authorization`'s stored chain must equal `C::CHAIN`
-    ///    ([`MainnetPrecondition::ChainNotMainnet`] for a mainnet foreign chain,
-    ///    otherwise [`MainnetPrecondition::ChainMismatch`]).
-    /// 3. A type 10 preimage must be bound to the account of the
-    ///    authorization's signer ([`MainnetPrecondition::PreimageAddress`]).
-    /// 4. `expected_signer` must be the authorization's signer
-    ///    ([`MainnetPrecondition::SignerKeyMismatch`]).
-    /// 5. The trusted clock [`crate::clock::now_ms`] is read.
-    /// 6. [`check_preimage_against_authorization`] verifies the preimage
-    ///    against `authorization` for `consumer`, the `C::CHAIN`-derived
-    ///    network id, and the clock instant: type, network, chain, type 10
-    ///    address, consumer, expiry, invocation intent digest, nonce, and
-    ///    signature expiration ledger.
-    ///
-    /// On refusal the authorization is dropped without consuming or releasing
-    /// its durable record. On success the returned
-    /// [`AuthorizedSorobanAuthPayload<C>`](AuthorizedSorobanAuthPayload) owns the authorization unchanged
-    /// and binds the agent signer key on its inner payload.
+    /// No key is accessed. A refusal drops the authorization and neither claims nor
+    /// releases its stored record.
     ///
     /// # Errors
     ///
-    /// - [`AuthorizedPayloadError::Refused`] naming the broken precondition.
-    /// - [`AuthorizedPayloadError::Wallet`] with `wallet.clock_error` when the
-    ///   clock cannot be read, or with
-    ///   [`ProtocolError::XdrCodecFailed`] when the preimage does not encode.
-    ///
-    /// [`MainnetPrecondition::BindingMismatch`]: crate::mainnet::MainnetPrecondition::BindingMismatch
-    /// [`MainnetPrecondition::ChainMismatch`]: crate::mainnet::MainnetPrecondition::ChainMismatch
-    /// [`MainnetPrecondition::ChainNotMainnet`]: crate::mainnet::MainnetPrecondition::ChainNotMainnet
-    /// [`MainnetPrecondition::PreimageAddress`]: crate::mainnet::MainnetPrecondition::PreimageAddress
-    /// [`MainnetPrecondition::SignerKeyMismatch`]: crate::mainnet::MainnetPrecondition::SignerKeyMismatch
+    /// - [`AuthorizedPayloadError::Refused`] naming the failed check.
+    /// - [`AuthorizedPayloadError::Wallet`] when the clock cannot be read or the
+    ///   preimage does not encode.
     pub fn authorized<C: CheckedChain>(
         preimage: &HashIdPreimage,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         expected_signer: &[u8; 32],
         authorization: Authorization<C, SorobanIntent>,
     ) -> Result<AuthorizedSorobanAuthPayload<C>, AuthorizedPayloadError> {
         let Some((_, network_id, bound_address)) = preimage_parts(preimage) else {
-            return Err(MainnetAuthorizationError::Refused(P::BindingMismatch).into());
+            return Err(CheckedAuthorizationError::Refused(P::BindingMismatch).into());
         };
         let expected_network_id = chain_network_id(C::CHAIN);
         require(
@@ -884,29 +804,41 @@ impl SorobanAuthPayload {
         Ok(AuthorizedSorobanAuthPayload {
             payload: Self {
                 bytes: preimage_hash(preimage)?,
-                authorized_signer: Some(bound_key),
+                binding: Some(AuthorizedTxBinding {
+                    signer: bound_key,
+                    issued_at_ms: authorization.issued_at_ms(),
+                    expires_at_ms: authorization.expires_at_ms(),
+                }),
             },
             authorization,
         })
     }
 
-    /// The 32 payload bytes.
+    /// Returns the payload bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.bytes
     }
 
-    /// Checks the binding before the keyring, software, or hardware signer signs.
+    /// Refuses a signer whose key is not the authorized one, before it signs.
     pub(crate) async fn check_authorized_signer(
         &self,
         signer: &dyn Signer,
     ) -> Result<(), WalletError> {
         check_authorized_signer(
-            self.authorized_signer,
+            self.binding.map(|binding| binding.signer),
             signer,
             "sign_soroban_address_auth_payload",
         )
         .await
+    }
+
+    /// Works as [`TxSigningPayload::check_authorization_interval`].
+    pub(crate) fn check_authorization_interval(&self) -> Result<(), WalletError> {
+        let Some(binding) = self.binding else {
+            return Ok(());
+        };
+        binding.check_interval("sign_soroban_address_auth_payload")
     }
 
     /// A payload over `bytes`, for this crate's tests of the signers.
@@ -914,85 +846,82 @@ impl SorobanAuthPayload {
     pub(crate) fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
         Self {
             bytes,
-            authorized_signer: None,
+            binding: None,
         }
     }
 
     /// A payload bound to `signer`, for this crate's trusted-signer tests.
     #[cfg(test)]
     pub(crate) fn bound_for_test(bytes: [u8; 32], signer: [u8; 32]) -> Self {
+        Self::bound_between_for_test(bytes, signer, 0, u64::MAX)
+    }
+
+    /// A payload with a bounded interval for signer-boundary tests.
+    #[cfg(test)]
+    pub(crate) fn bound_between_for_test(
+        bytes: [u8; 32],
+        signer: [u8; 32],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Self {
         Self {
             bytes,
-            authorized_signer: Some(signer),
+            binding: Some(AuthorizedTxBinding {
+                signer,
+                issued_at_ms,
+                expires_at_ms,
+            }),
         }
     }
 }
 
-/// A checked-chain Soroban authorization payload together with the
-/// authorization it was checked against.
+/// A Soroban authorization payload that can be signed once.
 ///
-/// Built only by [`SorobanAuthPayload::authorized`]. It is neither `Copy` nor
-/// `Clone`, exposes no inner payload, digest, or authorization accessor, and
-/// retains the checked chain `C`.
-///
-/// [`MainnetSorobanAuthPayload`] is its mainnet specialization and exposes the
-/// consuming [`MainnetSorobanAuthPayload::sign`] method.
+/// It holds the authorization that it was checked against. It gives out neither the
+/// payload nor the authorization, so the signature comes only from
+/// [`AuthorizedSorobanAuthPayload::sign`], which consumes it.
 pub struct AuthorizedSorobanAuthPayload<C: CheckedChain> {
     payload: SorobanAuthPayload,
     authorization: Authorization<C, SorobanIntent>,
 }
 
-/// Source-compatible specialization for a checked mainnet Soroban
-/// authorization payload.
+/// The payload for a Soroban authorization on mainnet.
 pub type MainnetSorobanAuthPayload = AuthorizedSorobanAuthPayload<Mainnet>;
 
 impl<C: CheckedChain> AuthorizedSorobanAuthPayload<C> {
-    /// Returns the retained authorization by value, for this crate's
-    /// uninhabitedness and ownership tests.
-    #[cfg(test)]
-    pub(crate) fn into_authorization_for_test(self) -> Authorization<C, SorobanIntent> {
-        self.authorization
-    }
-}
-
-impl MainnetSorobanAuthPayload {
-    /// Signs the payload once with `signer` and returns the signature with
-    /// the [`MainnetSignedSorobanIntent`] that takes the authorization's
-    /// place.
+    /// Signs the payload and returns the signature with the signed authorization.
     ///
-    /// The signer's reported public key must be the authorization's agent
-    /// signer before it is asked to sign; that is the first call on `signer`,
-    /// and the signature is the second. The signature must verify under that
-    /// key over the payload before it is returned. The authorization must
-    /// also be fresh on the trusted clock immediately before signing. The store
-    /// durably claims it after these checks and before the signing call. A signature
-    /// returned after its lifetime is discarded; the claim keeps its spend counted.
+    /// The store claims the authorization durably before the first call on `signer`.
+    /// Without this order, a crash could leave a signature that no spend limit
+    /// counts. The signer then has to report the authorized key.
+    ///
+    /// A signature that arrives after expiry, or that does not verify, is discarded.
+    /// Any failure after the claim keeps the spend counted, because the signature may already
+    /// exist outside the wallet.
     ///
     /// # Errors
     ///
-    /// - [`AuthorizedPayloadError::Refused`] naming
-    ///   [`MainnetPrecondition::SignerKeyMismatch`],
-    ///   [`MainnetPrecondition::SignerRoleMismatch`], or
-    ///   [`MainnetPrecondition::SignatureInvalid`].
-    /// - [`AuthorizedPayloadError::Refused`] when the authorization is expired,
-    ///   not yet valid, or has inconsistent expiry bounds.
-    /// - [`AuthorizedPayloadError::Refused`] when the window store refuses the claim:
-    ///   `NotOpen`, `UnknownAuthorization`, a mismatched header fact, or `StoreUnavailable`.
-    /// - [`AuthorizedPayloadError::Wallet`] with the signer's or clock's error.
-    ///
-    /// [`MainnetPrecondition::SignerKeyMismatch`]: crate::mainnet::MainnetPrecondition::SignerKeyMismatch
-    /// [`MainnetPrecondition::SignerRoleMismatch`]: crate::mainnet::MainnetPrecondition::SignerRoleMismatch
-    /// [`MainnetPrecondition::SignatureInvalid`]: crate::mainnet::MainnetPrecondition::SignatureInvalid
+    /// - [`AuthorizedPayloadError::Refused`] when the authorization is not valid now,
+    ///   the store refuses the claim, the signer holds another key, or the signature
+    ///   does not verify.
+    /// - [`AuthorizedPayloadError::Wallet`] with the error of the signer or the clock.
     pub async fn sign(
         self,
         signer: &(dyn Signer + Send + Sync),
-    ) -> Result<([u8; 64], MainnetSignedSorobanIntent), AuthorizedPayloadError> {
-        let public_key = signer.public_key().await?;
-        self.authorization
-            .check_signer(&public_key.0, SignerRole::AgentSigner)?;
+    ) -> Result<([u8; 64], Authorization<C, SignedSorobanIntent>), AuthorizedPayloadError> {
+        self.sign_authorized(signer).await
+    }
+
+    pub(crate) async fn sign_authorized(
+        self,
+        signer: &(dyn Signer + Send + Sync),
+    ) -> Result<([u8; 64], Authorization<C, SignedSorobanIntent>), AuthorizedPayloadError> {
         self.authorization
             .check_not_expired(crate::clock::now_ms()?)?;
         self.authorization.claim()?;
+        let public_key = signer.public_key().await?;
+        self.authorization
+            .check_signer(&public_key.0, SignerRole::AgentSigner)?;
         let signature = signer
             .sign_soroban_address_auth_payload(&self.payload)
             .await?;
@@ -1004,11 +933,17 @@ impl MainnetSorobanAuthPayload {
         )?;
         Ok((signature, self.authorization.into_signed()))
     }
+
+    /// Returns the retained authorization by value, for this crate's
+    /// uninhabitedness and ownership tests.
+    #[cfg(test)]
+    pub(crate) fn into_authorization_for_test(self) -> Authorization<C, SorobanIntent> {
+        self.authorization
+    }
 }
 
 impl<C: CheckedChain> std::fmt::Debug for AuthorizedSorobanAuthPayload<C> {
-    /// The chain-specific type name and the authorization's redacted identity
-    /// prefix; payload, digest, and signer bytes are not shown.
+    /// Leaves out the payload and the signer key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = if C::CHAIN.is_mainnet() {
             "MainnetSorobanAuthPayload"
@@ -1021,23 +956,25 @@ impl<C: CheckedChain> std::fmt::Debug for AuthorizedSorobanAuthPayload<C> {
     }
 }
 
-/// The failure of building an [`AuthorizedSorobanAuthPayload`] or signing a
-/// [`MainnetSorobanAuthPayload`].
+/// Why an [`AuthorizedSorobanAuthPayload`] could not be built or signed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthorizedPayloadError {
     /// A check of the authorization refused.
     #[error(transparent)]
-    Refused(#[from] MainnetAuthorizationError),
+    Refused(#[from] CheckedAuthorizationError),
     /// The clock, the encoding, or the signer failed.
     #[error(transparent)]
     Wallet(#[from] WalletError),
 }
 
 impl AuthorizedPayloadError {
-    /// The agent-facing error. A refused precondition is logged under `path`
-    /// with its label and becomes `network.mainnet_authorization_refused`; a
-    /// wallet error passes through unchanged.
+    /// Logs a refused check under `path` and returns the error for the user.
+    ///
+    /// A broken precondition becomes `network.protected_authorization_refused`, or
+    /// `simulation.divergence` for an intent that the simulation does not match; the log names
+    /// it. A refusal by a policy, a limit, or the store keeps its own code. A wallet error
+    /// passes through unchanged.
     #[must_use]
     pub fn report(self, path: &'static str) -> WalletError {
         match self {
@@ -1097,17 +1034,14 @@ impl SmartAccountAuthDigest {
     }
 }
 
-/// The SEP-53 digest of a message:
-/// `SHA-256("Stellar Signed Message:\n" ‖ message)`.
+/// The SEP-53 digest of a message.
 ///
-/// The digest carries no network. The prefix separates it from every SEP-23
-/// and Soroban preimage, which open with a network id or an envelope type.
+/// The digest carries no network, so a caller refuses mainnet before it builds one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessagePayload([u8; 32]);
 
 impl MessagePayload {
-    /// The SEP-53 digest of `message`, single-round `SHA-256` over
-    /// [`SEP53_MESSAGE_PREFIX`] followed by the message bytes.
+    /// Hashes [`SEP53_MESSAGE_PREFIX`] followed by `message`.
     #[must_use]
     pub fn sep53(message: &[u8]) -> Self {
         let mut hasher = Sha256::new();
@@ -1116,14 +1050,13 @@ impl MessagePayload {
         Self(hasher.finalize().into())
     }
 
-    /// The 32 digest bytes.
+    /// Returns the digest bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
-/// Checks a payload's authorized signer binding. Unbound payloads need no key lookup.
 async fn check_authorized_signer(
     authorized_signer: Option<[u8; 32]>,
     signer: &dyn Signer,
@@ -1137,7 +1070,6 @@ async fn check_authorized_signer(
     Ok(())
 }
 
-/// Refuses the mainnet passphrase.
 fn refuse_mainnet_passphrase(network_passphrase: &str) -> Result<(), WalletError> {
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
@@ -1145,8 +1077,6 @@ fn refuse_mainnet_passphrase(network_passphrase: &str) -> Result<(), WalletError
     Ok(())
 }
 
-/// Requires `preimage` to be a Soroban authorization preimage whose network
-/// id is not mainnet's.
 fn refuse_mainnet_preimage(preimage: &HashIdPreimage) -> Result<(), WalletError> {
     let Some((_, network_id, _)) = preimage_parts(preimage) else {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -1161,7 +1091,6 @@ fn refuse_mainnet_preimage(preimage: &HashIdPreimage) -> Result<(), WalletError>
     Ok(())
 }
 
-/// `SHA-256` of the XDR of `preimage`.
 fn preimage_hash(preimage: &HashIdPreimage) -> Result<[u8; 32], WalletError> {
     auth_signature_payload(preimage).map_err(|error| {
         let detail = match error {
@@ -1174,8 +1103,6 @@ fn preimage_hash(preimage: &HashIdPreimage) -> Result<[u8; 32], WalletError> {
     })
 }
 
-/// The SEP-23 hash of a V1 `Tx` or `TxFeeBump` envelope; a legacy `TxV0`
-/// envelope is refused.
 fn envelope_hash(
     envelope: &TransactionEnvelope,
     network_passphrase: &str,
@@ -1198,8 +1125,6 @@ fn envelope_hash(
     tagged_hash(&tagged, network_passphrase)
 }
 
-/// The SEP-23 hash of `tagged` under `network_id`:
-/// `SHA-256(TransactionSignaturePayload)`.
 pub(in crate::signing) fn tagged_hash_for_network_id(
     network_id: &Hash,
     tagged: &TransactionSignaturePayloadTaggedTransaction,
@@ -1216,8 +1141,6 @@ pub(in crate::signing) fn tagged_hash_for_network_id(
     Ok(Sha256::digest(&bytes).into())
 }
 
-/// The SEP-23 hash of `tagged` under `network_passphrase`:
-/// `SHA-256(TransactionSignaturePayload)`.
 fn tagged_hash(
     tagged: &TransactionSignaturePayloadTaggedTransaction,
     network_passphrase: &str,
@@ -1226,6 +1149,5 @@ fn tagged_hash(
     tagged_hash_for_network_id(&network_id, tagged)
 }
 
-// The fixtures and refusal cases live separately to keep the signing boundary readable.
 #[cfg(test)]
 mod tests;

@@ -3,7 +3,7 @@
 # order. A member with `publish = false`, such as the smart-account
 # acceptance member, is never published and belongs to no tier.
 #
-# The publishable members form an 8-tier dependency DAG; each tier must be
+# The publishable members form a tiered dependency DAG; each tier must be
 # live on the registry before cargo can package the next tier against it.
 # Within a tier, order is free. The script uploads each crate with
 # `cargo publish --no-verify`: the verify job built every crate without
@@ -21,7 +21,8 @@
 # Resumable: re-running after a partial failure uploads only what is missing
 # and checks the checksum of everything already published.
 # Rate-limit aware: crates.io throttles publishes; on HTTP 429 the loop
-# sleeps past the refill window and retries the same crate.
+# sleeps past the refill window and retries the same crate, at most
+# RETRY_WAIT_LIMIT times.
 #
 # Usage: publish-crates.sh --check
 #        publish-crates.sh --sums <SHA256SUMS>
@@ -47,19 +48,32 @@ else
   usage
 fi
 
-TIER0="stellar-agent-loopback-http stellar-agent-mcp-macros stellar-agent-sep5 stellar-agent-soroban-auth stellar-agent-test-support stellar-agent-toolsets stellar-agent-windows-identity stellar-agent-xdr-limits"
+TIER0="stellar-agent-loopback-http stellar-agent-mcp-macros stellar-agent-sep5 stellar-agent-soroban-auth stellar-agent-test-support stellar-agent-windows-identity stellar-agent-xdr-limits"
 TIER1="stellar-agent-core stellar-agent-headless-keyring"
-TIER2="stellar-agent-network stellar-agent-sep45 stellar-agent-toolsets-install"
-TIER3="stellar-agent-anchor stellar-agent-claimable stellar-agent-defi stellar-agent-nonce stellar-agent-pool stellar-agent-sep10 stellar-agent-sep48 stellar-agent-sep53 stellar-agent-sep7 stellar-agent-smart-account stellar-agent-stablecoin stellar-agent-toolsets-runtime"
-TIER4="stellar-agent-approval-ui stellar-agent-defindex stellar-agent-dex stellar-agent-sep43 stellar-agent-webauthn-bridge stellar-agent-x402-identity"
-TIER5="stellar-agent-approval-remote stellar-agent-mpp stellar-agent-x402"
-TIER6="stellar-agent-mcp"
-TIER7="stellar-agent-cli"
+TIER2="stellar-agent-network stellar-agent-toolsets"
+TIER3="stellar-agent-anchor stellar-agent-claimable stellar-agent-defi stellar-agent-nonce stellar-agent-pool stellar-agent-sep10 stellar-agent-sep45 stellar-agent-sep48 stellar-agent-sep53 stellar-agent-sep7 stellar-agent-smart-account stellar-agent-stablecoin stellar-agent-toolsets-install"
+TIER4="stellar-agent-defindex stellar-agent-dex stellar-agent-sep43 stellar-agent-toolsets-runtime stellar-agent-webauthn-bridge stellar-agent-x402-identity"
+TIER5="stellar-agent-approval-ui stellar-agent-mpp stellar-agent-x402"
+TIER6="stellar-agent-approval-remote"
+TIER7="stellar-agent-mcp"
+TIER8="stellar-agent-cli"
 
 CRATES_IO_API="https://crates.io/api/v1/crates"
 USER_AGENT="stellar-agent-wallet (https://github.com/Soneso/stellar-agent-wallet)"
 VERIFY_INTERVAL=30
 VERIFY_TIMEOUT=600
+# The registry admits one new crate every ten minutes; 20 seconds of margin
+# put the retry past the refill.
+RATE_LIMIT_WAIT=620
+# Seconds for the registry index to serve a dependency from an earlier tier.
+INDEX_WAIT=60
+# The last attempt of a crate that may wait for the rate limit or the index, so
+# a failure that repeats ends the run. Every attempt counts, whatever ended it.
+RETRY_WAIT_LIMIT=6
+# Seconds between attempts while crates.io or the network is unavailable.
+NETWORK_RETRY_WAIT=120
+# The same limit for a wait on the network.
+NETWORK_RETRY_LIMIT=8
 
 if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
   echo "cargo metadata failed" >&2
@@ -78,7 +92,7 @@ fi
 # exactly the tier lists above, and no other name may. A publishable crate
 # added to the workspace without a tier assignment, or an unpublished member
 # placed in a tier, fails the run here, before anything is uploaded.
-ALL_TIERED=$(echo "$TIER0 $TIER1 $TIER2 $TIER3 $TIER4 $TIER5 $TIER6 $TIER7" | tr ' ' '\n' | sort)
+ALL_TIERED=$(echo "$TIER0 $TIER1 $TIER2 $TIER3 $TIER4 $TIER5 $TIER6 $TIER7 $TIER8" | tr ' ' '\n' | sort)
 ALL_WORKSPACE=$(printf '%s\n' "$MEMBERS" | awk '{print $1}' | sort)
 if [ "$ALL_TIERED" != "$ALL_WORKSPACE" ]; then
   echo "Tier lists do not match the publishable workspace members:" >&2
@@ -86,9 +100,10 @@ if [ "$ALL_TIERED" != "$ALL_WORKSPACE" ]; then
   exit 2
 fi
 
-# Read normal and build dependencies, including target-specific tables.
-# Development dependencies do not participate in cargo publish --no-verify.
-if ! python3 - "$TIER0" "$TIER1" "$TIER2" "$TIER3" "$TIER4" "$TIER5" "$TIER6" "$TIER7" 3<<<"$METADATA" <<'PYTIERS'
+# Requires each normal and build dependency on a workspace member, in target
+# tables too, to be in an earlier tier. Development dependencies are not
+# compared.
+if ! python3 - "$TIER0" "$TIER1" "$TIER2" "$TIER3" "$TIER4" "$TIER5" "$TIER6" "$TIER7" "$TIER8" 3<<<"$METADATA" <<'PYTIERS'
 import json
 import os
 import pathlib
@@ -247,19 +262,23 @@ publish_one() {
       verify_published "$name" "$version" "$expected" existing
       return $?
     fi
-    if grep -qiE "429|rate limit|too many" "$log"; then
-      echo "RATE-LIMITED $name (attempt $attempt), sleeping 620s"
-      sleep 620
-      continue
-    fi
-    if grep -qiE "no matching package named|failed to select a version" "$log" && [ "$attempt" -le 6 ]; then
-      echo "INDEX-WAIT $name (attempt $attempt), sleeping 60s"
-      sleep 60
-      continue
-    fi
-    if grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le 8 ]; then
-      echo "NET-RETRY $name (attempt $attempt), sleeping 120s"
-      sleep 120
+    # The first matching branch decides: a crate whose waits are used up
+    # fails, also when its log matches a later branch.
+    if grep -qiE "status 429|too many requests|rate limit" "$log"; then
+      if [ "$attempt" -le "$RETRY_WAIT_LIMIT" ]; then
+        echo "RATE-LIMITED $name (attempt $attempt), sleeping ${RATE_LIMIT_WAIT}s"
+        sleep "$RATE_LIMIT_WAIT"
+        continue
+      fi
+    elif grep -qiE "no matching package named|failed to select a version" "$log"; then
+      if [ "$attempt" -le "$RETRY_WAIT_LIMIT" ]; then
+        echo "INDEX-WAIT $name (attempt $attempt), sleeping ${INDEX_WAIT}s"
+        sleep "$INDEX_WAIT"
+        continue
+      fi
+    elif grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le "$NETWORK_RETRY_LIMIT" ]; then
+      echo "NET-RETRY $name (attempt $attempt), sleeping ${NETWORK_RETRY_WAIT}s"
+      sleep "$NETWORK_RETRY_WAIT"
       continue
     fi
     echo "FAIL $name rc=$rc (attempt $attempt)"
@@ -269,7 +288,7 @@ publish_one() {
 }
 
 tier_index=0
-for tier in "$TIER0" "$TIER1" "$TIER2" "$TIER3" "$TIER4" "$TIER5" "$TIER6" "$TIER7"; do
+for tier in "$TIER0" "$TIER1" "$TIER2" "$TIER3" "$TIER4" "$TIER5" "$TIER6" "$TIER7" "$TIER8"; do
   echo "=== tier $tier_index start $(date -u '+%H:%M:%S') ==="
   for name in $tier; do
     if ! publish_one "$name"; then

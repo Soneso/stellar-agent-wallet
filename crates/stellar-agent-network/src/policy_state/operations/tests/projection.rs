@@ -33,7 +33,7 @@ fn hex(n: u8) -> Option<String> {
 /// bucket hold, and a tombstone's empty attempts. No amount is serialized
 /// and nothing is written.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_projection_state_matrix() {
     let (_guard, _home) = homed();
@@ -190,9 +190,10 @@ fn operation_projection_state_matrix() {
 /// An operation parked by a durable approval names the approval by its
 /// public nonce, and the view at a later clock reports it expired.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn operation_projection_awaiting_approval() {
+    use super::super::projection::ApprovalLinkState;
     let mut fx = super::super::super::approvals::tests::Fx::new(300_000);
     let opened = fx.open();
     let status = OperationStatus::new(&fx.store, fx.fixture.profile());
@@ -202,7 +203,8 @@ fn operation_projection_awaiting_approval() {
         parked.approval,
         Some(ApprovalLink {
             id: opened.record.nonce.clone(),
-            state: "pending",
+            state: ApprovalLinkState::Pending,
+            reason: None,
         })
     );
     fx.clock.set(opened.record.waiting_expires_at_ms);
@@ -214,18 +216,74 @@ fn operation_projection_awaiting_approval() {
             .approval
             .unwrap()
             .state,
-        "expired",
+        ApprovalLinkState::Expired,
         "the exclusive waiting boundary"
     );
 }
 
+/// A retry has no hash until exposure. An explicit hash still selects the
+/// earlier attempt, including while its successor is open.
+#[test]
+#[serial(clock)]
+#[serial]
+fn status_selection_during_a_retry() {
+    let (_guard, _home) = homed();
+    for expose in [false, true] {
+        let mut fx = Fx::new();
+        let handle = projected_not_included(&mut fx, 1);
+        let id = handle.business_id().unwrap();
+        let before = view(&fx, handle.id()).result.unwrap();
+        let first = before.tx_hash.unwrap();
+        assert!(before.error_code.is_some());
+
+        let mint = fx.operation_mint_request(&handle, tx(2), fx.policy(), vec![]);
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert!(status.owns_transaction(&first).unwrap());
+        let projection = view(&fx, handle.id());
+        let replay = crate::operation_entry::replay_json(&status.view(id).unwrap().unwrap());
+        assert_eq!(projection.state, OperationState::Sending);
+        let operation = &replay["operation"];
+        assert_eq!(operation["state"], "sending");
+        assert_eq!(replay["next"], "wait");
+        let fields = ["tx_hash", "ledger", "error_code"].map(|field| operation.get(field));
+        assert_eq!(
+            (projection.result, fields),
+            (None, [Some(&serde_json::Value::Null); 3])
+        );
+
+        let check = |fx: &Fx, expected: Option<String>| {
+            let business = Some(id.as_str());
+            assert_eq!(select(fx, None, business).unwrap().tx_hash, expected);
+            for selector in [None, business] {
+                let target = select(fx, Some(first), selector).unwrap();
+                assert_eq!(target.operation_id, Some(handle.id()));
+                assert_eq!(target.tx_hash, hex(1));
+            }
+        };
+        check(&fx, None);
+        if expose {
+            claim_and_expose(&mut fx, &handle, &mint, &started, &classic_exposure(2));
+            check(&fx, hex(2));
+        } else {
+            step(
+                &mut fx,
+                &handle,
+                Some(started.attempt_index),
+                OperationState::NotSent,
+            );
+            check(&fx, hex(1));
+        }
+    }
+}
+
 /// The selectors resolve from one read: a business id targets its latest
-/// exposed hash, a hash of an earlier attempt agrees with its business id, a
+/// exposed hash unless an open attempt has none, a hash of an earlier attempt agrees with its business id, a
 /// hash of another operation refuses, an unknown or differently cased id is
 /// unknown, a hash alone finds its operation or none, and an operation
 /// without an exposed hash or a tombstone targets no hash.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn status_selection_matrix() {
     let (_guard, _home) = homed();
@@ -351,7 +409,7 @@ fn status_selection_matrix() {
 /// return `None` provenance for unowned hashes, leave files unchanged, and
 /// support ephemeral status reads.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn status_selects_retained_provenance() {
     use stellar_agent_core::profile::ProtectionSetting;
@@ -380,6 +438,10 @@ fn status_selects_retained_provenance() {
     let other_hash = [0x22; 32];
     let tomb_hash = [0x33; 32];
     let unowned_hash = [0x44; 32];
+    let detached_hash = [9 ^ 0x80; 32];
+    let mint = fx.mint_request(tx(9), fx.policy(), vec![]);
+    let minted = fx.store.mint_authorization(&fx.profile, &mint).unwrap();
+    fx.claim(&mint, &minted);
 
     fx.rewrite(|wire| {
         let section = wire.operations.as_mut().unwrap();
@@ -562,6 +624,12 @@ fn status_selects_retained_provenance() {
         );
     }
     let unowned = sel(Some(unowned_hash), None).unwrap();
+    let detached = sel(Some(detached_hash), None).unwrap();
+    assert!(detached.provenance.is_none());
+    assert_eq!(
+        crate::submission_flow::status_requirements(&standard, &fx.store, &detached).unwrap(),
+        protected_requirements
+    );
     assert_eq!(
         crate::submission_flow::status_requirements(&standard, &fx.store, &unowned).unwrap(),
         standard.protection_requirements()

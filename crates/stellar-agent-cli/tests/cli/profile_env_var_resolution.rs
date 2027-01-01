@@ -1,13 +1,17 @@
 //! `--profile` beats `STELLAR_AGENT_PROFILE`, which beats `"default"` — pinned
 //! per verb family through the release BINARY.
 //!
-//! `docs/cli-reference/index.md` documents that order for every command. A
-//! subcommand whose `--profile` carries a clap `default_value` can never
-//! observe the environment variable, because clap has already substituted the
-//! literal, so this order is only real if each verb takes an `Option<String>`
-//! and resolves it. Driving `env!("CARGO_BIN_EXE_stellar-agent")` as a
-//! subprocess is what makes the assertion cover real clap dispatch rather than
-//! a re-implementation of it.
+//! That order holds for every command whose `--profile` may be left out for a
+//! default. Commands that require the flag never read the variable, and
+//! `audit verify` without `--profile` checks no signatures. A subcommand whose
+//! `--profile` carries a clap `default_value` can never observe the environment
+//! variable, because clap has already substituted the literal, so this order is
+//! only real if each verb takes an `Option<String>` and resolves it. Driving
+//! `env!("CARGO_BIN_EXE_stellar-agent")` as a subprocess is what makes the
+//! assertion cover real clap dispatch rather than a re-implementation of it.
+//!
+//! `balances` and `fees stats` do not fall back to `"default"` for their
+//! endpoint. The startup advisory of the same run still does.
 //!
 //! # What each test observes
 //!
@@ -17,6 +21,8 @@
 //!
 //! - `trustline` trusts `profile.rpc_url`, so two fixtures carrying distinct
 //!   unreachable endpoints name the loaded profile in the RPC-failure message.
+//! - `balances` asks the endpoint of the selected profile, so its failure
+//!   message names the loaded profile in the same way.
 //! - `counterparty list` echoes the resolved name in its success envelope.
 //! - `pool list` refuses an uninitialised pool only once the profile loads, so
 //!   the wire code distinguishes "loaded the named profile" from "looked for
@@ -370,14 +376,15 @@ fn pool_list_uses_the_profile_named_by_the_environment_variable() {
 
     assert_eq!(run.code, 1, "an uninitialised pool exits 1: {json}");
     assert_eq!(
-        json["error"]["code"], "internal.unexpected_state",
+        json["error"]["code"], "validation.config_invalid",
         "the variable's profile must load and refuse on the pool config, not on the \
          profile lookup: {json}"
     );
     assert!(
         json["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("pool.not_initialised")),
+            .is_some_and(|m| m == "configuration invalid for 'pool': pool.not_initialised: \
+                the profile has no pool; create one with `stellar-agent pool init --profile NAME --size N`"),
         "the refusal must be the pool-not-initialised one: {json}"
     );
 }
@@ -397,7 +404,7 @@ fn pool_list_profile_flag_beats_the_environment_variable() {
     let json = run.json();
 
     assert_eq!(
-        json["error"]["code"], "internal.unexpected_state",
+        json["error"]["code"], "validation.config_invalid",
         "`--profile` must win over the variable: {json}"
     );
 }
@@ -510,6 +517,17 @@ fn startup_advisory_scans_the_audit_log_of_the_environment_variable_profile() {
     write_profile(home.path(), ENV_PROFILE, ENV_PROFILE_RPC, None);
     write_malformed_audit_log(home.path(), ENV_PROFILE);
     write_malformed_audit_log(home.path(), "default");
+
+    for args in [
+        &["accounts", "generate-key"][..],
+        &["toolsets", "pack", "missing", "1.0.0"],
+    ] {
+        let offline = run_cli(home.path(), Some(ENV_PROFILE), args);
+        assert!(
+            !offline.stderr.contains(&audit_parse_error_for(ENV_PROFILE)),
+            "{args:?} scanned the environment profile"
+        );
+    }
 
     // `counterparty list` resolves the variable, so the advisory must too.
     let run = run_cli(home.path(), Some(ENV_PROFILE), &["counterparty", "list"]);
@@ -687,7 +705,7 @@ fn the_moved_verbs_let_the_profile_flag_beat_the_environment_variable() {
 /// endpoint contact passes a
 /// [`ConnectionCounter`]'s URL and checks its count: a plaintext HTTP mock
 /// records no request for a TLS attempt.
-fn write_mainnet_profile(home: &Path, name: &str, rpc_url: &str) {
+pub(super) fn write_mainnet_profile(home: &Path, name: &str, rpc_url: &str) {
     let profile = Profile::builder_mainnet_named(name, rpc_url, "s", "a", "n", "a")
         .audit_log_path(home.join("audit").join(format!("{name}.jsonl")))
         .with_noop_engine()
@@ -846,7 +864,7 @@ fn trustline_mainnet_environment_refuses_before_endpoint_contact() {
     assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
     assert_eq!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile"
+        "profile.protected_requires_explicit_profile"
     );
     assert_no_contact(&endpoint);
 }
@@ -890,7 +908,7 @@ fn value_verbs_refuse_a_mainnet_profile_named_by_the_environment() {
         assert_eq!(run.code, 1, "`{verb}`: {} {}", run.stdout, run.stderr);
         assert_eq!(
             run.json()["error"]["code"],
-            "profile.mainnet_requires_explicit_profile",
+            "profile.protected_requires_explicit_profile",
             "`{verb}`: {}",
             run.stdout
         );
@@ -918,7 +936,7 @@ fn value_verbs_refuse_a_mainnet_profile_saved_as_default() {
         assert_eq!(run.code, 1, "`{verb}`: {} {}", run.stdout, run.stderr);
         assert_eq!(
             run.json()["error"]["code"],
-            "profile.mainnet_requires_explicit_profile",
+            "profile.protected_requires_explicit_profile",
             "`{verb}`: {}",
             run.stdout
         );
@@ -949,10 +967,52 @@ fn trustline_mainnet_flag_passes_selection() {
     let run = run_trustline(home.path(), Some("mainnet"), &["--profile", "mainnet"]);
     assert_ne!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile",
+        "profile.protected_requires_explicit_profile",
         "{}",
         run.stdout
     );
+}
+
+/// A value that is not UTF-8 refuses although a `default` profile exists, and
+/// an explicit `--profile` still wins over it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_environment_value_refuses_instead_of_selecting_default() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    write_profile(home.path(), "default", DEFAULT_PROFILE_RPC, None);
+    write_profile(home.path(), FLAG_PROFILE, FLAG_PROFILE_RPC, None);
+    let list = |args: &[&str]| {
+        let output = stellar_agent_test_support::cli_child::cli_command(
+            env!("CARGO_BIN_EXE_stellar-agent"),
+            home.path(),
+        )
+        .unwrap()
+        .args(["counterparty", "list"])
+        .args(args)
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
+        .env(
+            "STELLAR_AGENT_PROFILE",
+            std::ffi::OsStr::from_bytes(b"def\xffault"),
+        )
+        .output()
+        .unwrap();
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), envelope)
+    };
+    let (code, refused) = list(&[]);
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must contain only printable ASCII characters"),
+        "{refused}"
+    );
+    let (code, listed) = list(&["--profile", FLAG_PROFILE]);
+    assert_eq!(code, Some(0), "{listed}");
+    assert!(listed.to_string().contains(FLAG_PROFILE), "{listed}");
 }
 
 fn assert_registration_environment_refuses(verb: &str, extra: &[&str]) {
@@ -973,7 +1033,7 @@ fn assert_registration_environment_refuses(verb: &str, extra: &[&str]) {
     assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
     assert_eq!(
         run.json()["error"]["code"],
-        "profile.mainnet_requires_explicit_profile"
+        "profile.protected_requires_explicit_profile"
     );
     assert!(!registry.exists(), "refusal must precede registry writes");
 }
@@ -1167,23 +1227,46 @@ fn mainnet_signers_list_rpc_flag_refuses_before_endpoint_contact() {
     assert_no_contact(&rpc);
 }
 
+/// `balances` asks the endpoint of the profile that the variable or the flag
+/// names, and its error shows host and port of that endpoint, not the path.
 #[test]
-fn fees_stats_mainnet_rpc_flag_refuses() {
+fn balances_reads_the_endpoint_of_the_selected_profile() {
+    let home = home_with_all_fixtures();
+    for (flag, authority) in [(None, "127.0.0.1:9"), (Some(FLAG_PROFILE), "127.0.0.1:19")] {
+        let mut args = vec!["balances", "--account", SOURCE_G];
+        args.extend(flag.into_iter().flat_map(|name| ["--profile", name]));
+        let run = run_cli(home.path(), Some(ENV_PROFILE), &args);
+        let json = run.json();
+        assert_eq!(run.code, 1, "{json}");
+        assert_eq!(json["error"]["code"], "network.rpc_unreachable", "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(
+            message
+                .split(|c: char| !(c.is_ascii_digit() || ".:".contains(c)))
+                .any(|word| word.trim_end_matches([':', '.']) == authority),
+            "{authority}: {message}"
+        );
+        assert!(!run.stdout.contains("/i113"), "{message}");
+    }
+}
+
+#[test]
+fn plain_reads_refuse_an_rpc_flag_on_mainnet() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let endpoint = "https://mainnet.sorobanrpc.com";
     write_mainnet_profile(home.path(), "mainnet", endpoint);
-    for url in [endpoint, "http://custom-rpc.example"] {
-        let run = run_cli(
-            home.path(),
-            None,
-            &["fees", "stats", "--profile", "mainnet", "--rpc-url", url],
-        );
-        assert_eq!(run.code, 1, "{url}: {} {}", run.stdout, run.stderr);
-        assert_eq!(
-            run.json()["error"]["code"],
-            "profile.non_overlayable_field",
-            "{url}"
-        );
+    let reads: [&[&str]; 2] = [&["fees", "stats"], &["balances", "--account", SOURCE_G]];
+    for read in reads {
+        for url in [endpoint, "http://custom-rpc.example"] {
+            let args = [read, &["--profile", "mainnet", "--rpc-url", url]].concat();
+            let run = run_cli(home.path(), None, &args);
+            assert_eq!(run.code, 1, "{args:?}: {} {}", run.stdout, run.stderr);
+            assert_eq!(
+                run.json()["error"]["code"],
+                "profile.non_overlayable_field",
+                "{args:?}"
+            );
+        }
     }
 }
 
@@ -1286,12 +1369,20 @@ const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
 /// carry `--secret-env`. A build with mainnet writes refuses the environment
 /// seed at the signer choice, the first step of their mainnet pipeline.
 #[cfg(feature = "mainnet-write")]
-const SECRET_ENV_ROW_CODE: &str = "validation.mainnet_secret_env_refused";
+const SECRET_ENV_ROW_CODE: &str = "validation.protected_secret_env_refused";
 /// The code of the `pay`, `claim` and sponsored `accounts create` rows that
 /// carry `--secret-env`. A build without mainnet writes refuses them
 /// structurally before the signer choice.
 #[cfg(not(feature = "mainnet-write"))]
 const SECRET_ENV_ROW_CODE: &str = MAINNET_WRITE_FORBIDDEN;
+/// The code of the `trustline` row and of the `pay`, `claim` and sponsored
+/// `accounts create` rows without a signer flag. A build with mainnet writes
+/// refuses the Noop engine of the profile, a build without them the write.
+const KEYRING_ROW_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    MAINNET_WRITE_FORBIDDEN
+};
 
 /// One guarded verb. It holds the name a failing row reports and its argv,
 /// which carries the required arguments and no profile, network, or endpoint
@@ -1334,7 +1425,7 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
     let friendbot_url = format!("{endpoint}/friendbot");
     // `pay`, `claim` and sponsored `accounts create` each have two rows: one
     // with `--secret-env`, and one without a signer flag, which chooses the
-    // keyring and so meets the structural refusal in either build.
+    // keyring and so meets the engine check in a build with mainnet writes.
     let signer_choice_verbs: [(&'static str, &'static str, &[&str]); 3] = [
         (
             "pay",
@@ -1373,7 +1464,10 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
             mainnet_code: SECRET_ENV_ROW_CODE,
             ..guarded(name, &with_secret_env)
         });
-        verbs.push(guarded(no_signer_flag_name, argv));
+        verbs.push(GuardedVerb {
+            mainnet_code: KEYRING_ROW_CODE,
+            ..guarded(no_signer_flag_name, argv)
+        });
     }
     verbs.extend([
         GuardedVerb {
@@ -1684,10 +1778,13 @@ fn guarded_verbs(endpoint: &str) -> Vec<GuardedVerb> {
                 "native",
             ],
         ),
-        guarded_profile_only(
-            "trustline",
-            &["trustline", "--from", SOURCE_G, "--asset", "USDC"],
-        ),
+        GuardedVerb {
+            mainnet_code: KEYRING_ROW_CODE,
+            ..guarded_profile_only(
+                "trustline",
+                &["trustline", "--from", SOURCE_G, "--asset", "USDC"],
+            )
+        },
         guarded_profile_only("pool init", &["pool", "init", "--size", "1"]),
     ]);
     verbs
@@ -1743,11 +1840,11 @@ fn guarded_table_failures(
 /// code; `pay`, `claim` and sponsored `accounts create` meet that refusal
 /// before their signer choice. In a build with mainnet writes, their rows
 /// with `--secret-env` are refused first by their pipeline with
-/// `validation.mainnet_secret_env_refused`. Their rows without a signer flag
+/// `validation.protected_secret_env_refused`. Their rows without a signer flag
 /// choose the keyring and, like `trustline`, run the mainnet pipeline, where
-/// the fixture's `noop` engine refuses with the structural code at the
-/// engine-kind check, before the keyring and every endpoint read. The fixture
-/// names an oracle, so that check is reached.
+/// the fixture's `noop` engine refuses with `network.protected_write_refused`
+/// at the engine-kind check, before the keyring and every endpoint read. The
+/// fixture names an oracle, so that check is reached.
 #[test]
 fn every_guarded_path_refuses_a_mainnet_profile_before_endpoint_contact() {
     let endpoint = connection_counter();
@@ -1829,6 +1926,70 @@ fn every_guarded_path_refuses_a_mainnet_flag_without_a_profile() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A `deploy-*` verb renders `--output table`: a refusal as one
+/// `Error: <code> — <message>` line, and a dry run as the derived address,
+/// the WASM hash, and the dry-run transaction marker.
+#[test]
+fn deploy_verbs_render_the_table_output() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let refused = run_cli(
+        home.path(),
+        None,
+        &[
+            "smart-account",
+            "deploy-policy",
+            "--kind",
+            "simple-threshold",
+            "--deployer-secret-env",
+            UNSET_SEED,
+            "--network",
+            "mainnet",
+            "--output",
+            "table",
+        ],
+    );
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stdout
+            .starts_with("Error: profile.network_flag_mismatch — "),
+        "{}",
+        refused.stdout
+    );
+
+    let seed = stellar_strkey::ed25519::PrivateKey([0x42; 32])
+        .as_unredacted()
+        .to_string()
+        .to_string();
+    let dry_run = run_cli_with_env(
+        home.path(),
+        None,
+        &[
+            "smart-account",
+            "deploy-ed25519-verifier",
+            "--deployer-secret-env",
+            "DEPLOY_TABLE_SEED",
+            "--dry-run",
+            "--output",
+            "table",
+        ],
+        &[("DEPLOY_TABLE_SEED", &seed)],
+    );
+    assert_eq!(dry_run.code, 0, "{}", dry_run.stderr);
+    let lines: Vec<&str> = dry_run.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("Ed25519 verifier dry_run: C"),
+        "{}",
+        dry_run.stdout
+    );
+    assert!(
+        lines[1].starts_with("  wasm_sha256    "),
+        "{}",
+        dry_run.stdout
+    );
+    assert_eq!(lines[2], "  tx_hash        (dry-run)", "{}", dry_run.stdout);
+}
+
 /// Both rule-list spellings require explicit selection of a protected profile.
 /// An environment-only mainnet or protected-testnet profile is refused before
 /// source validation or any connection to the profile's endpoint.
@@ -1867,14 +2028,14 @@ fn list_rules_refuses_a_mainnet_profile_named_by_the_environment() {
             assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
             assert_eq!(
                 run.json()["error"]["code"],
-                "profile.mainnet_requires_explicit_profile"
+                "profile.protected_requires_explicit_profile"
             );
             assert_no_contact(&endpoint);
         }
     }
 }
 
-/// On a V1 profile whose audit key is unminted, `--secondary-rpc-url`
+/// On a V1 profile without an audit key, `--secondary-rpc-url`
 /// reaches the audit pre-flight, which refuses before any endpoint is
 /// contacted. The profile's endpoint and the secondary flag name the same
 /// mock, so the zero-request assertion observes both.
@@ -1883,7 +2044,12 @@ async fn multicall_secondary_flag_reaches_writer_without_rpc_contact() {
     let rpc = wiremock::MockServer::start().await;
     let endpoint = rpc.uri();
     let home = crate::v1_ceremony::IsolatedHome::new();
-    home.init_profile("testnet", &["--rpc-url", &endpoint]);
+    crate::v1_ceremony::write_keyless_profile(
+        home.path(),
+        "testnet",
+        stellar_agent_core::profile::schema::PolicyEngineKind::V1,
+        &endpoint,
+    );
     home.write_multicall_registry(ACCOUNT_C);
     let mut args = multicall_base();
     args.extend(["--profile", "testnet", "--secondary-rpc-url", &endpoint]);

@@ -1,12 +1,10 @@
-//! Revocation of existing authenticated approval records by inbox nonce.
-
-use std::sync::{Arc, Mutex};
+//! `approve revoke` and the revocations of the inbox, on the durable approval records.
 
 use clap::Args;
 use stellar_agent_approval_ui::decision::{RevocationAccess, RevocationFailure, RevocationView};
 use stellar_agent_core::WalletError;
-use stellar_agent_core::approval::Surface;
-use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, BindingCheck};
+use stellar_agent_core::approval::{OperatorRowSinkSource, Surface};
+use stellar_agent_core::audit_log::{AuditEntry, BindingCheck};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 use stellar_agent_core::profile::{Profile, name::profile_name_for_approval};
@@ -18,30 +16,28 @@ use stellar_agent_network::policy_state::approvals::{
 use stellar_agent_network::policy_state::operations::OperationAudit;
 use stellar_agent_network::policy_state::{PersistedWindowStore, WindowStoreError};
 
-use crate::commands::smart_account::common::open_audit_writer;
-use crate::common::profile_access::{
-    ProfileOrigin, load_profile_reconciled, profile_access_envelope,
+use crate::common::consent::{
+    OperatorRowOutcome, WriterHold, acquire_operator_row_sink, append_operator_row,
 };
-use crate::common::render::{escape_for_terminal, render_json};
+use crate::common::help;
+use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
+use crate::common::render::{escape_for_terminal, print_error, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `approve revoke`.
 #[derive(Debug, Args)]
-pub struct RevokeArgs {
-    /// The existing approval's inbox nonce; a nonce may begin with `-`.
-    #[arg(long, value_name = "NONCE", allow_hyphen_values = true)]
-    pub id: String,
-    /// The profile name, resolved through the standard profile selection.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
-    /// Output format: `json` or one field per line with `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+pub(crate) struct RevokeArgs {
+    #[arg(long, value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
+    pub(crate) id: String,
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
+    pub(crate) profile: Option<String>,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    pub(crate) output: OutputFormat,
 }
 
 fn project(view: &ApprovalView) -> RevocationView {
     let record = &view.record;
     RevocationView {
+        business_id: view.business_id.as_ref().map(|id| id.as_str().to_owned()),
         state: match record.state {
             ApprovalState::Revoked => "revoked",
             _ if view.expired => "expired",
@@ -55,6 +51,7 @@ fn project(view: &ApprovalView) -> RevocationView {
         consent_at_ms: record.consent.as_ref().map(|c| c.consent_at_ms),
         revoked_at_ms: record.revoked_at_ms,
         closed_at_ms: record.closed_at_ms,
+        audit_row: None,
     }
 }
 
@@ -72,18 +69,30 @@ fn store_failure(error: &WindowStoreError) -> RevocationFailure {
     )
 }
 
+/// The answer for a committed revocation whose row neither the log nor the outbox takes.
+fn unrecorded_failure(error: &WalletError) -> RevocationFailure {
+    failure(
+        error.code(),
+        &format!(
+            "The approval record is revoked, but its audit row cannot be appended: {}. \
+             Retrying does not repair the audit row.",
+            error.message()
+        ),
+    )
+}
+
 trait RevocationCalls {
     fn lookup(&mut self, nonce: &str) -> Result<ApprovalView, RevocationFailure>;
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure>;
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure>;
-    /// Releases the consent evidence of the committed revoked `record`.
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError>;
+    /// Releases the consent evidence of a record whose revocation is committed.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError>;
 }
 
-/// Whether `record`, which reached the inbox gate as a pending record, holds
-/// no consent and is closed at most by the end of its waiting window. The
-/// inspection closes an unconsented record at its waiting expiry, and an
-/// operation closure at the operation's own time.
+/// Whether a record that was live when the inbox admitted the request has only expired since.
+///
+/// An expiry closes a record at its waiting expiry. Any other closing time comes from its
+/// operation, so the inbox must refuse.
 fn expired_while_admitted(record: &WireApproval) -> bool {
     record.consent.is_none()
         && record
@@ -91,6 +100,16 @@ fn expired_while_admitted(record: &WireApproval) -> bool {
             .is_none_or(|at| at == record.waiting_expires_at_ms)
 }
 
+/// Revokes the record that `nonce` names, then appends its audit row, then releases its evidence.
+///
+/// The revocation comes first because it only takes authority away, so a process that holds the
+/// audit log cannot stop it. A failed append leaves the record revoked without a row, and a second
+/// run adds none.
+///
+/// # Errors
+///
+/// The lookup and store refusals, `approval.denied` for a record that the inbox cannot revoke, and
+/// the code of a refused append. The message of the last one says that the record is revoked.
 fn revoke_with(
     calls: &mut impl RevocationCalls,
     nonce: &str,
@@ -99,20 +118,16 @@ fn revoke_with(
 ) -> Result<RevocationView, RevocationFailure> {
     let before = calls.lookup(nonce)?;
     let view = project(&before);
-    // A pending record is revoked at any time: a receipt verified before its
-    // waiting expiry can still commit consent until a revocation. A consumed
-    // record is revoked inside its window whatever the state of its
-    // operation, so every later mint under it refuses. A revoked record, and
-    // a consumed one whose window ended, return their view without a write.
+    // A pending record is revoked at any time, because a receipt verified before its expiry could
+    // still commit consent. A consumed one is revoked while its window is open, so that every later
+    // mint under it refuses. Otherwise there is nothing left to stop and nothing is written.
     if before.record.state == ApprovalState::Revoked
         || (before.record.state != ApprovalState::Pending && before.expired)
     {
         return Ok(view);
     }
-    // Inbox authority covers only live, unconsented pending durable records.
-    // The inbox admitted the request on a live record, so a waiting expiry
-    // that passes before this lookup still revokes; consent, a consumption,
-    // or an operation closure still refuses.
+    // The inbox may revoke only a live record without consent. One that expired after the inbox
+    // admitted the request still counts.
     if origin != Surface::Cli
         && !view.permits_inbox_revocation()
         && !expired_while_admitted(&before.record)
@@ -123,19 +138,22 @@ fn revoke_with(
         ));
     }
     let after = calls.revoke(before.record.id)?;
+    let mut view = project(&after);
     if after.record.state == ApprovalState::Revoked {
-        // The row names the authenticated record's kind on every surface.
-        calls.append(AuditEntry::new_approval_revoked(
-            before.record.kind.kind_name(),
-            nonce,
-            origin,
-            attribution,
-            uuid::Uuid::new_v4().to_string(),
-        )).map_err(|_| failure(
-            "audit.append_failed",
-            "The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row.",
-        ))?;
-        // The committed revocation stands whether or not its evidence leaves.
+        // The kind comes from the authenticated record, not from the inbox entry.
+        let outcome = calls
+            .append(AuditEntry::new_approval_revoked(
+                before.record.kind.kind_name(),
+                nonce,
+                origin,
+                attribution,
+                uuid::Uuid::new_v4().to_string(),
+            ))
+            .map_err(|error| unrecorded_failure(&error))?;
+        if outcome == OperatorRowOutcome::Queued {
+            view.audit_row = Some(outcome.label());
+        }
+        // The committed revocation stands even when its evidence stays.
         if let Err(error) = calls.release(&after.record) {
             tracing::warn!(
                 code = error.code(),
@@ -143,10 +161,10 @@ fn revoke_with(
             );
         }
     }
-    Ok(project(&after))
+    Ok(view)
 }
 
-/// The facade performs no operation transition during revocation.
+/// A revocation moves no operation, so an operation row here would be a defect.
 struct NoOperationRows;
 impl OperationAudit for NoOperationRows {
     fn append(&mut self, _: AuditEntry) -> Result<(), String> {
@@ -157,16 +175,17 @@ impl OperationAudit for NoOperationRows {
 pub(super) struct DurableRevocations {
     store: PersistedWindowStore,
     profile: Profile,
-    writer: Option<Arc<Mutex<AuditWriter>>>,
+    /// The sink of one inbox decision, or `None` in `approve revoke`.
+    row_sink: Option<OperatorRowSinkSource>,
     name: String,
 }
 
 impl DurableRevocations {
-    pub(super) fn new(name: &str, profile: &Profile, writer: Arc<Mutex<AuditWriter>>) -> Self {
+    pub(super) fn new(name: &str, profile: &Profile, row_sink: OperatorRowSinkSource) -> Self {
         Self {
             store: PersistedWindowStore::for_profile(name),
             profile: profile.clone(),
-            writer: Some(writer),
+            row_sink: Some(row_sink),
             name: name.to_owned(),
         }
     }
@@ -177,7 +196,12 @@ impl RevocationCalls for &DurableRevocations {
         ApprovalStatus::new(&self.store, &self.profile)
             .find_by_nonce(nonce)
             .map_err(|error| store_failure(&error))?
-            .ok_or_else(|| failure("approval.not_found", "No durable approval has that nonce."))
+            .ok_or_else(|| {
+                failure(
+                    "approval.not_found",
+                    "No durable approval has that approval ID.",
+                )
+            })
     }
 
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure> {
@@ -191,26 +215,15 @@ impl RevocationCalls for &DurableRevocations {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
-        let writer = match &self.writer {
-            Some(writer) => writer.clone(),
-            None => {
-                open_audit_writer(&self.profile, ProfileOrigin::Persisted, &self.name)
-                    .map_err(|_| {
-                        failure("audit.append_failed", "The audit writer is unavailable.")
-                    })?
-                    .0
-            }
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
+        let sink = match &self.row_sink {
+            Some(row_sink) => row_sink()?,
+            None => acquire_operator_row_sink(&self.profile, &self.name, WriterHold::Process)?,
         };
-        writer
-            .lock()
-            .map_err(|_| failure("audit.append_failed", "The audit writer is unavailable."))?
-            .append(entry)
-            .map_err(|_| failure("audit.append_failed", "The audit row cannot be appended."))
+        append_operator_row(&sink, &self.name, entry)
     }
 
-    /// Releases `record`'s evidence, then sweeps every other retained ended
-    /// record the same outbox still holds.
+    /// Also sweeps the evidence of every other ended record.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError> {
         let name = profile_name_for_approval(&self.profile);
         if !delivery_enforced(&name, record.kind) {
@@ -252,8 +265,8 @@ impl RevocationAccess for DurableRevocations {
     }
 }
 
-/// The durable calls of a request that holds the exclusive policy-state
-/// guard `lock`: the write runs under it and takes no lock.
+/// Revocation calls for a caller that already holds the policy-state lock. The write uses that
+/// lock. Taking it again would block.
 struct HeldRevocations<'a> {
     inner: &'a DurableRevocations,
     lock: &'a WindowStoreLock,
@@ -275,12 +288,11 @@ impl RevocationCalls for HeldRevocations<'_> {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
         RevocationCalls::append(&mut self.inner, entry)
     }
 
-    /// The caller still holds the window guard, so release waits for the
-    /// next admission, recovery or revocation sweep.
+    /// Leaves the evidence for a later sweep, because the caller still holds the window lock.
     fn release(&mut self, _: &WireApproval) -> Result<(), WalletError> {
         Ok(())
     }
@@ -288,7 +300,7 @@ impl RevocationCalls for HeldRevocations<'_> {
 
 fn render_view(view: &RevocationView) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
-    [
+    let mut fields = vec![
         ("state", view.state.clone()),
         ("expired", view.expired.to_string()),
         (
@@ -302,53 +314,47 @@ fn render_view(view: &RevocationView) -> String {
         ("consent_at_ms", optional(view.consent_at_ms)),
         ("revoked_at_ms", optional(view.revoked_at_ms)),
         ("closed_at_ms", optional(view.closed_at_ms)),
-    ]
-    .into_iter()
-    .map(|(key, value)| format!("{key}: {}", escape_for_terminal(&value)))
-    .collect::<Vec<_>>()
-    .join("\n")
+    ];
+    if let Some(audit_row) = view.audit_row {
+        fields.push(("audit_row", audit_row.to_owned()));
+    }
+    fields
+        .into_iter()
+        .map(|(key, value)| format!("{key}: {}", escape_for_terminal(&value)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn print_result(result: Result<RevocationView, RevocationFailure>, output: OutputFormat) -> i32 {
     match result {
-        Ok(view) => {
-            if output == OutputFormat::Table {
-                #[allow(clippy::print_stdout, reason = "CLI output")]
-                {
-                    println!("{}", render_view(&view));
-                }
-            } else {
-                render_json(&Envelope::ok(view));
-            }
-            0
-        }
+        Ok(view) => print_success(&mut std::io::stdout(), view, output, |view| {
+            Ok(render_view(view))
+        }),
         Err(error) => {
-            render_json(&Envelope::<()>::err_raw(error.code, error.message));
+            print_error(&Envelope::err_raw(error.code, error.message), output);
             1
         }
     }
 }
 
-/// Revokes an existing durable approval in the selected profile.
-///
-/// Returns zero for a view, including no-ops, and one for a refusal.
-pub async fn run(args: RevokeArgs) -> i32 {
+/// Revokes a durable approval. Returns `0` for a view, also when nothing changed.
+pub(crate) fn run(args: &RevokeArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {
         Ok(profile) => profile,
         Err(error) => {
-            render_json(&profile_access_envelope(&error));
+            print_error(&profile_access_envelope(&error), args.output);
             return 1;
         }
     };
     if let Err(error) = stellar_agent_network::keyring::init_platform_keyring_store() {
-        render_json(&Envelope::<()>::err(&error));
+        print_error(&Envelope::err(&error), args.output);
         return 1;
     }
     let access = DurableRevocations {
         store: PersistedWindowStore::for_profile(&resolved.name),
         profile,
-        writer: None,
+        row_sink: None,
         name: resolved.name,
     };
     print_result(
@@ -366,6 +372,8 @@ pub(super) mod tests {
         reason = "test assertions"
     )]
 
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use clap::Parser;
@@ -373,14 +381,15 @@ pub(super) mod tests {
     use stellar_agent_core::approval::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore,
         attest_and_persist,
-        mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture},
+        protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture},
         subject::{SubjectKind, approval_subject_classic},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
-    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
-    use stellar_agent_network::mainnet::{
-        MainnetConsumer, MainnetPrecondition, digest::BindingFacts,
+    use stellar_agent_core::audit_log::AuditWriter;
+    use stellar_agent_network::checked::{
+        CheckedConsumer, CheckedPrecondition, digest::BindingFacts,
     };
+    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
     use stellar_agent_network::policy_state::{
         approvals::{ConsentPayload, PendingApprovalFacts},
         ledger::{DomainBinding, MintAuthority, MintRequest},
@@ -427,7 +436,7 @@ pub(super) mod tests {
     /// A mainnet profile with one pending durable record and its inbox entry,
     /// shared with the other `approve` command tests.
     pub(in crate::commands::approve) struct Fixture {
-        pub(in crate::commands::approve) core: MainnetConsentFixture,
+        pub(in crate::commands::approve) core: ProtectedConsentFixture,
         pub(in crate::commands::approve) store: PersistedWindowStore,
         pub(in crate::commands::approve) clock: TestClockGuard,
         pub(in crate::commands::approve) entry: PendingApproval,
@@ -453,15 +462,18 @@ pub(super) mod tests {
         }
         /// A fixture whose entry and record are of `kind`.
         pub(in crate::commands::approve) fn of(kind: ApprovedKind) -> Self {
-            Self::from_core_of(MainnetConsentFixture::new("revocation"), kind)
+            Self::from_core_of(ProtectedConsentFixture::new("revocation"), kind)
         }
-        fn from_core(core: MainnetConsentFixture) -> Self {
+        pub(in crate::commands::approve) fn from_core(core: ProtectedConsentFixture) -> Self {
             Self::from_core_of(core, ApprovedKind::Payment)
         }
         pub(in crate::commands::approve) fn from_core_of(
-            core: MainnetConsentFixture,
+            core: ProtectedConsentFixture,
             kind: ApprovedKind,
         ) -> Self {
+            // An earlier test of this name can leave its writer cached, and the
+            // registry refuses this fixture's log under it.
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(core.name());
             let unpublished =
                 stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
                     core.name(),
@@ -551,9 +563,10 @@ pub(super) mod tests {
                     intent: stellar_agent_network::policy_state::X402Intent {
                         network: profile.chain_id.to_string(),
                         asset: asset.clone(),
-                        payer: MainnetConsentFixture::x402_payer(),
+                        payer: ProtectedConsentFixture::x402_payer(),
                         pay_to: payee.clone(),
                         amount: amount.clone(),
+                        home_domain: None,
                     },
                 },
             ),
@@ -620,10 +633,24 @@ pub(super) mod tests {
             DurableRevocations::new(
                 self.core.name(),
                 self.core.profile(),
-                Arc::new(Mutex::new(self.core.audit_writer())),
+                stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+                    self.core.audit_writer(),
+                ))),
             )
         }
         fn base_context(&self) -> stellar_agent_approval_ui::DecisionContext {
+            self.context_over(stellar_agent_approval_ui::decision::shared_writer(
+                Arc::new(Mutex::new(if self.keyed {
+                    self.keyed_writer()
+                } else {
+                    self.core.audit_writer()
+                })),
+            ))
+        }
+        fn context_over(
+            &self,
+            row_sink: OperatorRowSinkSource,
+        ) -> stellar_agent_approval_ui::DecisionContext {
             stellar_agent_approval_ui::DecisionContext::new(
                 ApprovalContext::from_profile(self.core.name(), self.core.profile()),
                 self.core.store_path(),
@@ -632,14 +659,25 @@ pub(super) mod tests {
                     self.core.name(),
                     self.core.profile(),
                 ),
-                Arc::new(Mutex::new(if self.keyed {
-                    self.keyed_writer()
-                } else {
-                    self.core.audit_writer()
-                })),
+                row_sink,
                 None,
             )
-            .with_mainnet_authority(self.core.authority())
+            .with_presence_authority(self.core.authority())
+        }
+        /// The context of a served inbox: every decision acquires its sink as
+        /// `approve serve` does.
+        pub(in crate::commands::approve) fn serving_context(
+            &self,
+        ) -> stellar_agent_approval_ui::DecisionContext {
+            use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+            let (profile, name) = (self.core.profile().clone(), self.core.name().to_owned());
+            super::super::serve::install_durable_access(
+                self.context_over(Arc::new(move || {
+                    acquire_operator_row_sink(&profile, &name, WriterHold::Decision)
+                })),
+                self.core.name(),
+                self.core.profile(),
+            )
         }
         pub(in crate::commands::approve) fn context(
             &self,
@@ -662,7 +700,7 @@ pub(super) mod tests {
                 inner: DurableRevocations::new(
                     self.core.name(),
                     self.core.profile(),
-                    context.audit_writer.clone(),
+                    context.row_sink.clone(),
                 ),
                 calls: std::sync::atomic::AtomicUsize::new(0),
             });
@@ -672,23 +710,22 @@ pub(super) mod tests {
             let policy = self.core.current_policy();
             let presence = self.presence();
             let mut store = PendingApprovalStore::open(self.core.store_path()).unwrap();
-            let blob = attest_and_persist(
+            attest_and_persist(
                 &mut store,
                 &self.entry,
                 &ATTESTATION_KEY,
                 &self.core.binding(),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut self.core.audit_writer()),
-                ConsentAuthorization::Mainnet {
+                ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 },
                 |_, _| Err("unsupported grant".to_owned()),
             )
-            .unwrap()
             .unwrap();
-            let attestation = B64.decode(blob).unwrap().try_into().unwrap();
             let entry = store.get(&self.entry.approval_nonce).unwrap();
+            let attestation = entry.decoded_attestation_blob().unwrap();
             let payload = ConsentPayload::new(
                 attestation,
                 entry.mainnet_presence.clone().unwrap(),
@@ -722,17 +759,16 @@ pub(super) mod tests {
         }
         pub(in crate::commands::approve) fn presence(
             &self,
-        ) -> stellar_agent_core::approval::VerifiedMainnetPresence {
+        ) -> stellar_agent_core::approval::VerifiedPresence {
             use stellar_agent_core::approval::presence::{
-                ListenerIdentity, PresenceListener, issue_mainnet_intent_presence,
-                verify_mainnet_presence,
+                ListenerIdentity, PresenceListener, issue_intent_presence, verify_presence,
             };
             let policy = self.core.current_policy();
-            if policy.mainnet().unwrap().approval_origin.is_none() {
+            if policy.protections().unwrap().approval_origin.is_none() {
                 return self.core.presence(&self.entry, &policy);
             }
             let identity = ListenerIdentity::capture(&policy).unwrap();
-            let pending = issue_mainnet_intent_presence(
+            let pending = issue_intent_presence(
                 &self.entry,
                 &self.core.binding(),
                 &policy,
@@ -742,13 +778,13 @@ pub(super) mod tests {
                 std::time::Instant::now(),
             )
             .unwrap();
-            let assertion = MainnetConsentFixture::sign_issued(
+            let assertion = ProtectedConsentFixture::sign_issued(
                 &stellar_agent_test_support::webauthn::fixture_authenticator(),
                 &pending,
             );
-            verify_mainnet_presence(
+            verify_presence(
                 pending,
-                MainnetConsentFixture::input(&assertion),
+                ProtectedConsentFixture::input(&assertion),
                 stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                 std::time::Instant::now(),
             )
@@ -771,7 +807,7 @@ pub(super) mod tests {
                 predecessor: None,
                 approval_operation: None,
                 chain: self.core.profile().chain_id,
-                consumer: MainnetConsumer::CliPay,
+                consumer: CheckedConsumer::CliPay,
                 binding: DomainBinding::Transaction {
                     unsigned_envelope_sha256: [1; 32],
                     tx_hash: [2; 32],
@@ -825,14 +861,9 @@ pub(super) mod tests {
     }
     /// Mints the audit chain key that CLI and serve audit writers require.
     pub(in crate::commands::approve) async fn mint_audit_key(name: &str) {
-        let args = crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs {
-            name: Some(name.to_owned()),
-            profile: None,
-        };
-        assert_eq!(
-            crate::commands::profile::rotate_audit_key::run(&args).await,
-            0
-        );
+        let args =
+            crate::commands::profile::rotate_audit_key::RotateAuditKeyArgs::for_profile(name);
+        assert_eq!(crate::commands::profile::rotate_audit_key::run(&args), 0);
     }
 
     async fn dispatch(f: &Fixture, id: &str) -> i32 {
@@ -867,17 +898,17 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn revocation_cli_selects_the_profile_and_record() {
         // A profile name of its own keeps earlier audit keys out of this test.
-        let f = Fixture::from_core(MainnetConsentFixture::new("revocation-select"));
+        let f = Fixture::from_core(ProtectedConsentFixture::new("revocation-select"));
         mint_audit_key(f.core.name()).await;
         // The keyed log refuses an unkeyed writer, so lookups open none.
         let access = DurableRevocations {
             store: PersistedWindowStore::for_profile(f.core.name()),
             profile: f.core.profile().clone(),
-            writer: None,
+            row_sink: None,
             name: f.core.name().to_owned(),
         };
         assert_eq!(
@@ -950,7 +981,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn cli_revocation_persists_through_the_facade() {
         let f = Fixture::new();
@@ -990,7 +1021,7 @@ pub(super) mod tests {
     /// sweep, which the next admission, recovery pass or CLI revocation runs.
     /// Stacked serial attributes acquire bottom first: default, then clock.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn cli_revocation_releases_enforced_evidence() {
         use stellar_agent_network::policy_state::approvals::{
@@ -1001,7 +1032,7 @@ pub(super) mod tests {
             // key out of the other revocation fixtures' keyring entries. Each
             // case that dispatches the CLI has its own name, because the
             // process keeps one keyed audit writer per profile name.
-            let f = Fixture::from_core(MainnetConsentFixture::new(if next_cli {
+            let f = Fixture::from_core(ProtectedConsentFixture::new(if next_cli {
                 "revocation-sweep"
             } else {
                 "revocation-release"
@@ -1032,8 +1063,13 @@ pub(super) mod tests {
                     &profile.policy_window_state_key_id,
                 )
                 .unwrap();
-                let revocations =
-                    DurableRevocations::new(&name, &profile, Arc::new(Mutex::new(writer)));
+                let revocations = DurableRevocations::new(
+                    &name,
+                    &profile,
+                    stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+                        writer,
+                    ))),
+                );
                 let view = revocations
                     .revoke_held(&f.entry.approval_nonce, Surface::Cli, None, &lock)
                     .unwrap();
@@ -1145,8 +1181,8 @@ pub(super) mod tests {
                 .collect();
             assert_eq!(
                 guards,
-                ["(mainnet_clock)]", "]"],
-                "{name}: default must acquire before mainnet_clock"
+                ["(clock)]", "]"],
+                "{name}: default must acquire before clock"
             );
         }
 
@@ -1185,17 +1221,20 @@ pub(super) mod tests {
             }
             RevocationCalls::revoke(&mut self.real, id)
         }
-        fn append(&mut self, entry: AuditEntry) -> Result<(), RevocationFailure> {
+        fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
             self.calls.push("append");
             let nonce = self.real_nonce();
             assert_eq!(
-                RevocationCalls::lookup(&mut self.real, &nonce)?
+                RevocationCalls::lookup(&mut self.real, &nonce)
+                    .unwrap()
                     .record
                     .state,
                 ApprovalState::Revoked
             );
             if self.fail_append {
-                return Err(failure("audit.append_failed", "test append refusal"));
+                return Err(
+                    stellar_agent_network::audit_acquisition::writer_open_failed(&self.real.name),
+                );
             }
             RevocationCalls::append(&mut self.real, entry)
         }
@@ -1228,7 +1267,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_audit_single_call_order_and_failures() {
         for (consented, scenario) in [false, true].into_iter().flat_map(|consented| {
@@ -1359,8 +1398,17 @@ pub(super) mod tests {
                 }
                 "append-error" => {
                     let error = result.unwrap_err();
-                    assert_eq!(error.code, "audit.append_failed");
-                    assert!(error.message.contains("record is revoked"));
+                    assert_eq!(error.code, "audit.chain_key_unavailable");
+                    let cause =
+                        stellar_agent_network::audit_acquisition::writer_open_failed(f.core.name());
+                    assert_eq!(
+                        error.message,
+                        format!(
+                            "The approval record is revoked, but its audit row cannot be \
+                             appended: {}. Retrying does not repair the audit row.",
+                            cause.message()
+                        )
+                    );
                     assert_eq!(f.view().record.state, ApprovalState::Revoked);
                 }
                 _ => assert_eq!(result.unwrap().state, "revoked"),
@@ -1381,7 +1429,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_surfaces_preserve_windows_and_noops() {
         for state in ["pending", "consented", "consumed"] {
@@ -1452,7 +1500,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn surface_revocation_blocks_first_mint_and_remint() {
         for carrier in [false, true] {
@@ -1470,7 +1518,7 @@ pub(super) mod tests {
                 assert!(matches!(
                     f.store.mint_authorization(f.core.profile(), &request),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ));
                 f.clock
@@ -1485,7 +1533,7 @@ pub(super) mod tests {
                     matches!(
                         earlier,
                         Err(WindowStoreError::AuthorizationRefused {
-                            precondition: MainnetPrecondition::ApprovalRevoked
+                            precondition: CheckedPrecondition::ApprovalRevoked
                         })
                     ),
                     "{earlier:?}"
@@ -1515,7 +1563,7 @@ pub(super) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ),
                 "{result:?}"
@@ -1526,7 +1574,7 @@ pub(super) mod tests {
                 assert!(matches!(
                     f.store.mint_authorization(f.core.profile(), &request),
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ));
             }
@@ -1546,17 +1594,17 @@ pub(super) mod tests {
         assert!(matches!(
             f.store.mint_authorization(f.core.profile(), &f.mint()),
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn revocation_survives_restart_and_inbox_collection() {
         // A profile name of its own keeps earlier audit keys out of this test.
-        let mut f = Fixture::from_core(MainnetConsentFixture::new("revocation-collected"));
+        let mut f = Fixture::from_core(ProtectedConsentFixture::new("revocation-collected"));
         f.consent();
         mint_audit_key(f.core.name()).await;
         f.store
@@ -1625,7 +1673,7 @@ pub(super) mod tests {
         assert!(matches!(
             remint,
             Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ApprovalRevoked
+                precondition: CheckedPrecondition::ApprovalRevoked
             })
         ));
     }
@@ -1713,7 +1761,15 @@ pub(super) mod tests {
     pub(in crate::commands::approve) fn signed_fixture_of(
         kind: ApprovedKind,
     ) -> (Fixture, tempfile::TempDir) {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        signed_fixture_with(kind, |_| {})
+    }
+
+    /// [`signed_fixture_of`] whose profile `edit` changes before it is saved.
+    pub(in crate::commands::approve) fn signed_fixture_with(
+        kind: ApprovedKind,
+        edit: impl FnOnce(&mut Profile),
+    ) -> (Fixture, tempfile::TempDir) {
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let files = tempfile::tempdir().unwrap();
         let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
         let cert = files.path().join("cert.pem");
@@ -1728,8 +1784,9 @@ pub(super) mod tests {
         let remote = json!({
             "enabled":true,"bind":"127.0.0.1:0","rp_id":SIGNED_RP_ID,"cert_path":cert,"key_path":key
         });
-        let mut core = MainnetConsentFixture::with_profile("revocation", |profile| {
+        let mut core = ProtectedConsentFixture::with_profile("revocation", |profile| {
             profile.remote_approval = Some(serde_json::from_value(remote).unwrap());
+            edit(profile);
         });
         core.sign_signed_origin_policy(
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -1739,7 +1796,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn consumed_revocation_enforces_the_selected_authority() {
         use stellar_agent_approval_ui::decision::{
@@ -1898,10 +1955,10 @@ pub(super) mod tests {
     /// refuses as revoked. The inbox refuses the same record.
     #[cfg(feature = "mainnet-write")]
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn a_closed_consumed_record_is_revoked_and_its_child_mint_refuses() {
-        use stellar_agent_network::mainnet::{MainnetConsumer, MessageDomain};
+        use stellar_agent_network::checked::{CheckedConsumer, MessageDomain};
         use stellar_agent_network::policy_state::{ConsumptionBinding, DomainBinding};
         for origin in [Surface::Cli, Surface::Serve] {
             let mut f = Fixture::new();
@@ -1912,7 +1969,7 @@ pub(super) mod tests {
                 server_key: [3; 32],
             };
             let mut message = f.mint();
-            message.consumer = MainnetConsumer::X402Authenticated;
+            message.consumer = CheckedConsumer::X402Authenticated;
             message.binding = DomainBinding::Message {
                 domain: domain.clone(),
                 content_digest: [4; 32],
@@ -1924,7 +1981,7 @@ pub(super) mod tests {
                 .store
                 .mint_authorization(f.core.profile(), &message)
                 .unwrap();
-            stellar_agent_network::mainnet::test_support::consume_minted(
+            stellar_agent_network::checked::test_support::consume_minted(
                 &f.store,
                 f.core.profile(),
                 &message,
@@ -1985,7 +2042,7 @@ pub(super) mod tests {
                 matches!(
                     result,
                     Err(WindowStoreError::AuthorizationRefused {
-                        precondition: MainnetPrecondition::ApprovalRevoked
+                        precondition: CheckedPrecondition::ApprovalRevoked
                     })
                 ),
                 "{result:?}"
@@ -1994,7 +2051,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_entry_and_profile_binding_refuse_before_lookup() {
         use stellar_agent_approval_ui::decision::{
@@ -2063,7 +2120,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn inbox_revocation_without_listener_persists_through_the_facade() {
         use stellar_agent_approval_ui::decision::{
@@ -2163,7 +2220,8 @@ pub(super) mod tests {
         /// own report of it.
         async fn login_signed(&mut self, address: std::net::SocketAddr) {
             self.address = format!("https://{address}");
-            self.origin = stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN.to_owned();
+            self.origin =
+                stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN.to_owned();
             let options: Value = self
                 .request("POST", "/login/challenge")
                 .send()
@@ -2175,7 +2233,7 @@ pub(super) mod tests {
             let assertion = self.signed_assertion(
                 &options,
                 0,
-                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
             );
             let body = json!({"assertion":{"id":assertion["credential_id_b64url"],"response":{
                 "authenticator_data":assertion["authenticator_data_b64url"],"client_data_json":assertion["client_data_json_b64url"],"signature":assertion["signature_der_b64url"]}}});
@@ -2264,7 +2322,11 @@ pub(super) mod tests {
                 (Listener::Local(handle), browser)
             }
         }
-        fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        pub(in crate::commands::approve) fn request(
+            &self,
+            method: &str,
+            path: &str,
+        ) -> reqwest::RequestBuilder {
             self.client
                 .request(method.parse().unwrap(), format!("{}{path}", self.address))
                 .header("host", self.origin.split_once("://").unwrap().1)
@@ -2317,6 +2379,17 @@ pub(super) mod tests {
         }
         async fn assertion(&self, nonce: &str, count: u32, rp: &str) -> (String, Value) {
             let page = island(&self.page(nonce).await, "presence-data");
+            self.assertion_over(&page, nonce, count, rp).await
+        }
+        /// [`Self::assertion`] from the data island of a page that is already open. The page of a
+        /// blocked request has none.
+        async fn assertion_over(
+            &self,
+            page: &Value,
+            nonce: &str,
+            count: u32,
+            rp: &str,
+        ) -> (String, Value) {
             let csrf = page["csrf"].as_str().unwrap().to_owned();
             let response = self
                 .action(
@@ -2332,11 +2405,38 @@ pub(super) mod tests {
             let options: Value = response.json().await.unwrap();
             assert_eq!(
                 options["rp_id"],
-                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID
+                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID
             );
             (csrf, self.signed_assertion(&options, count, rp))
         }
-        async fn revoke(&self, nonce: &str) -> reqwest::Response {
+        /// Posts `action` from the data island of an open page, `bare` or with a fresh assertion,
+        /// and returns the HTTP status and the body.
+        pub(in crate::commands::approve) async fn decide(
+            &self,
+            page: &Value,
+            action: &str,
+            bare: bool,
+        ) -> (u16, Value) {
+            let (nonce, csrf) = (
+                page["nonce"].as_str().unwrap(),
+                page["csrf"].as_str().unwrap(),
+            );
+            let body = if bare {
+                json!({})
+            } else {
+                let view = json!({"consent_view_digest": page["consent_view_digest"]});
+                let options = self.action(nonce, csrf, "challenge", &view);
+                let options: Value = options.send().await.unwrap().json().await.unwrap();
+                self.signed_assertion(&options, 0, options["rp_id"].as_str().unwrap())
+            };
+            let response = self.action(nonce, csrf, action, &body);
+            let response = response.send().await.unwrap();
+            (
+                response.status().as_u16(),
+                response.json::<Value>().await.unwrap(),
+            )
+        }
+        pub(in crate::commands::approve) async fn revoke(&self, nonce: &str) -> reqwest::Response {
             let (csrf, body) = if self.proof.is_some() {
                 (
                     island(&self.page(nonce).await, "revoke-data")["csrf"]
@@ -2349,7 +2449,7 @@ pub(super) mod tests {
                 self.assertion(
                     nonce,
                     0,
-                    stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                    stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                 )
                 .await
             };
@@ -2361,10 +2461,10 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn inbox_revocation_persists_through_the_facade() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         // The child process runs `approve serve --remote` itself.
         let Some((stdout, _)) = crate::common::test_support::capture_within(
             "commands::approve::revoke::tests::inbox_revocation_persists_through_the_facade",
@@ -2396,11 +2496,218 @@ pub(super) mod tests {
             assert!(matches!(
                 f.store.mint_authorization(f.core.profile(), &f.mint()),
                 Err(WindowStoreError::AuthorizationRefused {
-                    precondition: MainnetPrecondition::ApprovalRevoked
+                    precondition: CheckedPrecondition::ApprovalRevoked
                 })
             ));
             listener.shutdown().await;
         }
+    }
+
+    /// The inbox's revocation of the fixture's entry in `context`.
+    fn revoke_in(
+        f: &Fixture,
+        context: &stellar_agent_approval_ui::DecisionContext,
+    ) -> stellar_agent_approval_ui::decision::Outcome {
+        use stellar_agent_approval_ui::decision::{Decision, RequestIdentity, apply_decision};
+        let nonce = f.entry.approval_nonce.clone();
+        apply_decision(context, Decision::Revoke { nonce }, RequestIdentity::Local)
+    }
+
+    /// A revocation holds the log only while it writes its row: another
+    /// writer opens it afterwards while the inbox stays open.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn another_writer_opens_the_log_after_an_inbox_revocation() {
+        use stellar_agent_approval_ui::decision::Outcome;
+        let f = Fixture::new();
+        mint_audit_key(f.core.name()).await;
+        let context = f.serving_context();
+        let outcome = revoke_in(&f, &context);
+        assert!(matches!(outcome, Outcome::Revocation(_)), "{outcome:?}");
+        assert_eq!(f.view().record.state, ApprovalState::Revoked);
+        drop(f.keyed_writer());
+        let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+        assert_eq!(log.matches("\"approval_revoked\"").count(), 1);
+    }
+
+    /// The surfaces a revocation answers on: the command in both formats, and
+    /// the inbox over HTTP.
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        Json,
+        Table,
+        Inbox,
+    }
+
+    impl Answer {
+        const ALL: [Self; 3] = [Self::Json, Self::Table, Self::Inbox];
+
+        /// Revokes the fixture's entry and returns whether the surface reports
+        /// success, with the text it answers.
+        async fn revoke(self, f: &Fixture) -> (bool, String) {
+            let format = match self {
+                Self::Inbox => {
+                    let (listener, browser) =
+                        Browser::start_with_context(f, false, f.serving_context()).await;
+                    let response = browser.revoke(&f.entry.approval_nonce).await;
+                    let answer = (response.status() == 200, response.text().await.unwrap());
+                    listener.shutdown().await;
+                    return answer;
+                }
+                Self::Json => "json",
+                Self::Table => "table",
+            };
+            crate::common::render::take_rendered_raw_for_test();
+            let parsed = Command::try_parse_from([
+                "approve",
+                "revoke",
+                "--id",
+                &f.entry.approval_nonce,
+                "--profile",
+                f.core.name(),
+                "--output",
+                format,
+            ])
+            .unwrap();
+            let code = super::super::dispatch(parsed.args).await;
+            let rendered = crate::common::render::take_rendered_raw_for_test();
+            (code == 0, rendered.join("\n"))
+        }
+
+        /// The answer's line or field for a queued row.
+        fn queued(self) -> &'static str {
+            match self {
+                Self::Table => "audit_row: queued",
+                Self::Json | Self::Inbox => "\"audit_row\":\"queued\"",
+            }
+        }
+    }
+
+    /// The JSON text without whitespace, so one pattern matches both the
+    /// command's and the inbox's layout.
+    fn compact(text: &str) -> String {
+        serde_json::from_str::<Value>(text)
+            .map_or_else(|_| text.to_owned(), |value| value.to_string())
+    }
+
+    /// Beside a draining holder a revocation takes effect and queues its row,
+    /// and its answer says so. A second run writes no row and names none. The
+    /// holder then writes the row.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_revocation_beside_a_draining_holder_queues_its_row() {
+        for answer in Answer::ALL {
+            let f = Fixture::new();
+            mint_audit_key(f.core.name()).await;
+            let mut holder = f.keyed_writer();
+            let outbox =
+                crate::common::consent::consent_outbox(f.core.profile(), f.core.name()).unwrap();
+            outbox
+                .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
+                .unwrap();
+            let (revoked, text) = answer.revoke(&f).await;
+            assert!(revoked, "{answer:?}: {text}");
+            assert!(
+                compact(&text).contains(answer.queued()),
+                "{answer:?}: {text}"
+            );
+            assert_eq!(f.view().record.state, ApprovalState::Revoked);
+            let queue = std::fs::read(outbox.path()).unwrap();
+            // The page of a revoked request offers no second revocation.
+            let again = match answer {
+                Answer::Inbox => Answer::Json,
+                command => command,
+            };
+            let (revoked, text) = again.revoke(&f).await;
+            assert!(revoked, "{answer:?}: {text}");
+            assert!(!text.contains("audit_row"), "{answer:?}: {text}");
+            assert_eq!(std::fs::read(outbox.path()).unwrap(), queue);
+            assert_eq!(holder.drain_outbox().unwrap(), 2);
+            let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+            let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(row["kind"], "approval_revoked");
+            assert_eq!(
+                row["origin"],
+                if matches!(answer, Answer::Inbox) {
+                    "serve"
+                } else {
+                    "cli"
+                }
+            );
+        }
+    }
+
+    /// When neither the log nor the outbox takes the row, the approval is
+    /// revoked, and the answer names the code and the cause of the failure: a
+    /// failed write to the outbox, or a full one.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_revocation_without_a_row_names_the_cause() {
+        use stellar_agent_core::audit_log::outbox::{MAX_OUTBOX_ROWS, test_seam};
+        for (queued, code, cause) in [
+            (0, "audit.chain_key_unavailable", "cannot be audited"),
+            (
+                MAX_OUTBOX_ROWS,
+                "audit.outbox_full",
+                "the audit outbox holds ",
+            ),
+        ] {
+            for answer in Answer::ALL {
+                let f = Fixture::new();
+                mint_audit_key(f.core.name()).await;
+                let mut holder = f.keyed_writer();
+                let outbox =
+                    crate::common::consent::consent_outbox(f.core.profile(), f.core.name())
+                        .unwrap();
+                for _ in 0..queued {
+                    outbox
+                        .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
+                        .unwrap();
+                }
+                if queued == 0 {
+                    test_seam::arm_partial_write(outbox.path(), 5);
+                }
+                let (revoked, text) = answer.revoke(&f).await;
+                test_seam::disarm(outbox.path());
+                assert!(!revoked, "{answer:?}: {text}");
+                for part in [
+                    code,
+                    "The approval record is revoked, but its audit row cannot be appended: ",
+                    cause,
+                    ". Retrying does not repair the audit row.",
+                ] {
+                    assert!(text.contains(part), "{answer:?} {part}: {text}");
+                }
+                assert_eq!(f.view().record.state, ApprovalState::Revoked);
+                assert_eq!(holder.drain_outbox().unwrap(), queued);
+            }
+        }
+    }
+
+    /// A payment proves its audit log ready before it signs. That proof drains
+    /// the queued revocation row and stands.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_payment_after_a_queued_revocation_passes_the_outbox_check() {
+        let f = Fixture::from_core(ProtectedConsentFixture::new("revocation-then-payment"));
+        let name = f.core.name();
+        mint_audit_key(name).await;
+        let holder = f.keyed_writer();
+        let (revoked, text) = Answer::Json.revoke(&f).await;
+        assert!(revoked, "{text}");
+        assert!(compact(&text).contains(Answer::Json.queued()), "{text}");
+        drop(holder);
+        let ready = stellar_agent_network::checked::audit_readiness::audit_readiness(
+            f.core.profile(),
+            name,
+        );
+        assert!(ready.is_ok(), "{ready:?}");
+        let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+        assert_eq!(log.matches("\"approval_revoked\"").count(), 1);
     }
 
     /// Revokes through the listener that `serve::run` starts and installs.
@@ -2423,7 +2730,7 @@ pub(super) mod tests {
         let browser = async {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let address = loop {
-                if let Some(address) = crate::common::mainnet_presence::bound_listener::take() {
+                if let Some(address) = crate::common::presence::bound_listener::take() {
                     break address;
                 }
                 assert!(std::time::Instant::now() < deadline, "serve binds");
@@ -2460,10 +2767,10 @@ pub(super) mod tests {
     /// the counter, the session, the pending store and the durable record
     /// stay byte-identical, and the same body then revokes.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_busy_revocation_changes_nothing_and_retries() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let (f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
         let Listener::Signed(handle) = &listener else {
@@ -2500,7 +2807,11 @@ pub(super) mod tests {
         assert_eq!(response.status(), 503);
         assert_eq!(
             response.json::<Value>().await.unwrap(),
-            json!({"error": "store_busy", "retriable": true})
+            json!({
+                "error": "store_busy",
+                "message": stellar_agent_approval_ui::STORE_BUSY_MESSAGE,
+                "retriable": true,
+            })
         );
         assert_eq!(snapshot(), before);
         drop(writer);
@@ -2524,12 +2835,12 @@ pub(super) mod tests {
     /// take it. When it takes the lock after the response, the durable
     /// record is already revoked.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_writer_waits_for_the_durable_revocation() {
         use std::sync::mpsc;
         use stellar_agent_approval_ui::decision::revoke_hook;
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         use stellar_agent_core::policy::state_lock::StateLockError;
         let (f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
@@ -2576,8 +2887,21 @@ pub(super) mod tests {
         listener.shutdown().await;
     }
 
+    pub(in crate::commands::approve) const BLOCKED: &str =
+        "Blocked. This request can no longer be approved.";
+
+    /// The page of a blocked request says so and holds nothing of the request.
+    pub(in crate::commands::approve) fn assert_blocked_page(html: &str, nonce: &str) {
+        for shown in ["<h1>Request blocked</h1>", BLOCKED, "href=\"/inbox\""] {
+            assert!(html.contains(shown), "{shown}: {html}");
+        }
+        for absent in ["<script", "<button", nonce] {
+            assert!(!html.contains(absent), "{absent}: {html}");
+        }
+    }
+
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn revocation_control_matches_record_eligibility() {
         for signed in [false, true] {
@@ -2615,21 +2939,41 @@ pub(super) mod tests {
                 assert_eq!(response.status(), 200);
                 assert_eq!(response.text().await.unwrap(), source);
             }
-            let response = browser.revoke(&f.entry.approval_nonce).await;
+            let nonce = &f.entry.approval_nonce;
+            assert!(!html.contains(BLOCKED), "{html}");
+            let open = island(&html, "presence-data");
+            let response = browser.revoke(nonce).await;
             assert_eq!(response.status(), 200);
             assert_eq!(f.view().record.state, ApprovalState::Revoked);
-            assert!(
-                !browser
-                    .page(&f.entry.approval_nonce)
-                    .await
-                    .contains("revoke-data")
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["message"], BLOCKED);
+
+            assert_blocked_page(&browser.page(nonce).await, nonce);
+
+            // A page that was open before the block can still post. The loopback page posts a block
+            // and a rejection alone; every other request carries an assertion.
+            let (status, body) = browser.decide(&open, "revoke", !signed).await;
+            assert_eq!((status, &body["message"]), (200, &json!(BLOCKED)));
+            let (status, body) = browser.decide(&open, "assertion", false).await;
+            assert_eq!(
+                (status, body),
+                (200, json!({"status": "revoked", "message": BLOCKED}))
             );
+            assert!(f.view().record.consent.is_none());
+            let (status, body) = browser.decide(&open, "reject", !signed).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["status"], "rejected");
+            assert_eq!(
+                body["message"],
+                "Rejected. The wallet does not carry out this request."
+            );
+            assert_eq!(f.view().record.state, ApprovalState::Revoked);
             listener.shutdown().await;
         }
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn revocation_authentication_matrix() {
         for signed in [false, true] {
@@ -2657,7 +3001,7 @@ pub(super) mod tests {
                             .assertion(
                                 nonce,
                                 0,
-                                stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                                stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                             )
                             .await
                     } else {
@@ -2699,7 +3043,7 @@ pub(super) mod tests {
                     .assertion(
                         nonce,
                         0,
-                        stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID,
+                        stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID,
                     )
                     .await;
                 assert!(
@@ -2738,10 +3082,10 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn signed_revocation_keeps_origin_policy_and_counter_checks() {
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_RP_ID;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let (mut f, _files) = signed_fixture();
         let (listener, browser) = Browser::start(&f, true).await;
         let nonce = f.entry.approval_nonce.clone();
@@ -2789,6 +3133,7 @@ pub(super) mod tests {
                 .unwrap()
                 .credentials_path()
                 .to_owned();
+        let open = island(&browser.page(&nonce).await, "presence-data");
         for (count, accepted) in [
             (0, true),
             (0, true),
@@ -2798,7 +3143,9 @@ pub(super) mod tests {
             (0, false),
             (3, true),
         ] {
-            let (csrf, body) = browser.assertion(&nonce, count, SIGNED_RP_ID).await;
+            let (csrf, body) = browser
+                .assertion_over(&open, &nonce, count, SIGNED_RP_ID)
+                .await;
             let bytes = std::fs::read(&credentials).unwrap();
             let response = browser
                 .action(&nonce, &csrf, "revoke", &body)
@@ -2831,7 +3178,7 @@ pub(super) mod tests {
         // Its own durable record makes the removal refusal a policy refusal,
         // not a missing record.
         open_record(&f.store, f.core.profile(), &second, "revocation-second");
-        let (stale_csrf, stale) = browser.assertion(&nonce, 4, SIGNED_RP_ID).await;
+        let (stale_csrf, stale) = browser.assertion_over(&open, &nonce, 4, SIGNED_RP_ID).await;
         let (removed_csrf, removed) = browser
             .assertion(&second.approval_nonce, 5, SIGNED_RP_ID)
             .await;
@@ -2881,9 +3228,9 @@ pub(super) mod tests {
     /// and the served link redirects to that page alone.
     ///
     /// The ceremony prints through `eprintln!` with no capturable writer;
-    /// `cli/tests/cli/mainnet_presence.rs:753` guards the printed line.
+    /// `cli/tests/cli/presence.rs:872` guards the printed line.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn revocation_link_formatter_and_served_location_use_the_signed_origin() {
         let (f, _files) = signed_fixture();
@@ -2891,11 +3238,10 @@ pub(super) mod tests {
         let Listener::Signed(handle) = &listener else {
             panic!("signed listener")
         };
-        use stellar_agent_core::approval::mainnet_fixtures::SIGNED_ORIGIN;
+        use stellar_agent_core::approval::protected_fixtures::SIGNED_ORIGIN;
         let nonce = &f.entry.approval_nonce;
         // The line the ceremony prints, from the listener's public origin.
-        let link =
-            crate::common::mainnet_presence::signed_approval_link(handle.public_origin(), nonce);
+        let link = crate::common::presence::signed_approval_link(handle.public_origin(), nonce);
         assert_eq!(link, format!("{SIGNED_ORIGIN}/approvals/{nonce}"));
         assert!(!link.contains(&handle.local_addr().to_string()));
         assert!(!link.contains('?'));
@@ -2920,7 +3266,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_status_is_revoked_and_read_only() {
         let f = Fixture::new();
@@ -2939,7 +3285,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_results_expose_no_consent_payload() {
         let mut f = Fixture::new();
@@ -2953,6 +3299,11 @@ pub(super) mod tests {
         hostile.state = "pending\nforged\u{1b}[31m".to_owned();
         let escaped = render_view(&hostile);
         assert_eq!(escaped.lines().count(), 7);
+        hostile.audit_row = Some(OperatorRowOutcome::Queued.label());
+        assert_eq!(
+            render_view(&hostile),
+            format!("{escaped}\naudit_row: queued")
+        );
         assert!(!escaped.contains('\u{1b}'));
         let output = format!(
             "{}{}{}",

@@ -23,7 +23,8 @@
 //! 4. `tools/call stellar_balances` with an absent account → failed tool envelope.
 //! 5. Invalid account arguments and unknown tools → protocol invalid-params errors.
 //! 6. `initialize` with a supported known version → echoes the requested version.
-//! 7. `initialize` with an unknown version → returns `2024-11-05`.
+//! 7. `initialize` with an unknown version, or with the revision that has no
+//!    handshake → returns `2024-11-05`.
 //!
 //! # Policy-engine gate assertion
 //!
@@ -192,57 +193,60 @@ fn initialize_returns_capabilities() {
     }
 }
 
-/// 6. `initialize` echoes each supported known protocol version.
+/// Opens a session that requests `version`, and returns the version the server
+/// answers. The session answers `tools/list` after the handshake.
+fn negotiated_version(poisoned: bool, version: &str) -> serde_json::Value {
+    let mut driver = spawn_server(poisoned, false);
+    let mut response = driver.request(
+        "initialize",
+        &serde_json::json!({
+            "protocolVersion": version,
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "0.1.0" }
+        }),
+    );
+    driver.send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+    let listed = driver.request("tools/list", &serde_json::json!({}));
+    assert!(
+        listed["result"]["tools"].is_array(),
+        "requested {version}, poisoned={poisoned}: {listed}"
+    );
+    response["result"]["protocolVersion"].take()
+}
+
+/// 6. `initialize` echoes each supported known protocol version, and the
+/// session answers `tools/list`.
 #[test]
 #[serial]
 fn initialize_protocol_version_echoes_known_versions() {
     for poisoned in [false, true] {
         for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
-            let mut driver = spawn_server(poisoned, false);
-
-            driver.send(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": version,
-                    "capabilities": {},
-                    "clientInfo": { "name": "test-client", "version": "0.1.0" }
-                }
-            }));
-
-            let response = driver.response(1);
             assert_eq!(
-                response["result"]["protocolVersion"], version,
+                negotiated_version(poisoned, version),
+                version,
                 "requested {version}, poisoned={poisoned}"
             );
         }
     }
 }
 
-/// 7. `initialize` falls back to `2024-11-05` for an unknown protocol version.
+/// 7. `initialize` falls back to `2024-11-05` for an unknown protocol version
+/// and for `2026-07-28`, which has no handshake. The session answers
+/// `tools/list`.
 #[test]
 #[serial]
 fn initialize_protocol_version_falls_back_for_unknown_version() {
     for poisoned in [false, true] {
-        let mut driver = spawn_server(poisoned, false);
-
-        driver.send(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2099-01-01",
-                "capabilities": {},
-                "clientInfo": { "name": "test-client", "version": "0.1.0" }
-            }
-        }));
-
-        let response = driver.response(1);
-        assert_eq!(
-            response["result"]["protocolVersion"], "2024-11-05",
-            "unknown version, poisoned={poisoned}"
-        );
+        for version in ["2099-01-01", "2026-07-28"] {
+            assert_eq!(
+                negotiated_version(poisoned, version),
+                "2024-11-05",
+                "requested {version}, poisoned={poisoned}"
+            );
+        }
     }
 }
 

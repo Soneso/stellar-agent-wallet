@@ -1,7 +1,12 @@
-//! Safe, operation-aware classification of credential store failures.
+//! Classifies credential store failures without exposing what the store says.
 //!
-//! Diagnostics use fixed labels and numeric OS codes. Upstream error and
-//! credential formatting can contain secrets and must never reach the detail.
+//! The error text of a store and the `Debug` form of a credential can contain
+//! secrets. Each classified error therefore holds fixed labels, a count, and
+//! numeric OS codes only.
+//!
+//! Callers outside core use `stellar_agent_network::keyring`. Its functions of
+//! the same names keep the text of three errors of the headless store: a held
+//! lock, a store folder that the system denies, and a failed DPAPI protect.
 
 use crate::error::{AuthError, KeyringMissingCause, WalletError};
 
@@ -19,7 +24,7 @@ pub enum KeyringOperation {
 }
 
 impl KeyringOperation {
-    /// Fixed label used in safe diagnostics.
+    /// Fixed label for diagnostics.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -31,10 +36,12 @@ impl KeyringOperation {
     }
 }
 
-/// Returns a fixed label for the currently registered credential store.
+/// Returns a fixed label for the registered default credential store.
 ///
-/// Vendor values match the pinned platform backends exactly. Unknown metadata
-/// is never rendered, since a store can include credentials in those strings.
+/// A store can put credentials into its vendor and ID strings, so a store that
+/// matches none of the expected values gets a generic label. The expected
+/// vendor strings are those of the pinned platform backends; an update of a
+/// backend that changes its string also changes this match.
 #[must_use]
 pub fn keyring_store_label() -> &'static str {
     let Some(store) = keyring_core::get_default_store() else {
@@ -83,11 +90,13 @@ pub fn classify_keyring_error(e: &keyring_core::Error, service: &str) -> AuthErr
     classify_keyring_operation_error(e, KeyringOperation::Read, service)
 }
 
-/// Classifies a credential operation failure without exposing upstream data.
+/// Classifies a credential operation failure as an [`AuthError`].
 ///
-/// Only missing reads use [`AuthError::KeyringNotFound`]. Windows no-logon
-/// failures keep their interactive-session guidance for every operation.
-/// The service stays out of the classified error.
+/// A missing entry or store gives [`AuthError::KeyringNotFound`] only for a
+/// read. On another operation it is a store failure. A Windows account without
+/// a logon session gives [`AuthError::KeyringInteractiveSessionRequired`] on
+/// every operation. The service name stays out of the error, so `_service` is
+/// unused.
 #[must_use]
 pub fn classify_keyring_operation_error(
     e: &keyring_core::Error,
@@ -143,17 +152,10 @@ fn os_cause(cause: &str, inner: &keyring_core::error::PlatformError) -> String {
     }
 }
 
-/// Detects whether a `keyring_core::Error::NoStorageAccess` inner error is the
-/// Windows `ERROR_NO_SUCH_LOGON_SESSION` (1312) case.
+/// Whether `inner` is the Windows `ERROR_NO_SUCH_LOGON_SESSION` failure.
 ///
-/// `windows-native-keyring-store` v1.1.0 maps that Win32 error to
-/// `NoStorageAccess(Box<PlatformError(1312)>)` (`utils.rs::decode_error`),
-/// where `PlatformError`'s `Display` renders the fixed text
-/// `"Windows ERROR_NO_SUCH_LOGON_SESSION"` (`utils.rs::PlatformError::fmt`).
-/// The concrete `PlatformError` type is private to that crate (`mod utils;`,
-/// not `pub mod utils;`), so a string match on the `Display` text is the only
-/// signal available across the crate boundary — there is no numeric error
-/// code or public type to downcast to.
+/// The `windows-native-keyring-store` crate keeps its error type private, so
+/// its fixed `Display` text is the only signal.
 fn is_windows_no_logon_session(inner: &keyring_core::error::PlatformError) -> bool {
     inner.to_string().contains("ERROR_NO_SUCH_LOGON_SESSION")
 }

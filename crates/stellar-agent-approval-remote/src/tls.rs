@@ -1,50 +1,19 @@
-//! TLS certificate provisioning for the remote-approval listener.
+//! The TLS certificate and key of a listener.
 //!
-//! [`provision_or_load`] serves a testnet profile without configured certificate
-//! files. [`load_pinned`] serves a certificate pinned by its SubjectPublicKeyInfo
-//! hash, as an owner-signed approval origin names it, and never generates
-//! one.
+//! There is no plaintext listener: a start without a usable pair refuses.
+//! A running listener does not reload its pair, so a replaced certificate takes effect after a restart.
 //!
-//! # Generated certificates
+//! # Configured and generated pairs
 //!
-//! On first standard-testnet start without configured TLS paths, generates a self-signed
-//! `rcgen` key + certificate for the configured `rp_id` under the profile
-//! state directory (private key mode `0600` on Unix; the process refuses to
-//! start if an existing key file has looser permissions). Subsequent starts
-//! reuse the same key + certificate. The certificate's SAN is the `rp_id`
-//! hostname, so the browser origin the WebAuthn ceremony binds to matches
-//! the TLS certificate's subject.
+//! [`select_tls`] chooses between the configured files and the generated, self-signed pair of [`provision_or_load`].
 //!
-//! TLS is mandatory in remote mode: there is no plaintext remote path, and
-//! `--remote` without a provisionable certificate is a hard start error.
+//! # Pin, fingerprint and browser trust
 //!
-//! # Certificate lifetime
+//! The SPKI pin is the SHA-256 of the leaf's `subjectPublicKeyInfo`, so it survives a renewal with the same key.
+//! The fingerprint is the SHA-256 of the whole certificate; see [`ProvisionedTls::fingerprint_sha256_hex`].
+//! The browser checks neither: it trusts a public CA, or a private CA or certificate that the operator installed.
 //!
-//! `rcgen::generate_simple_self_signed`'s default validity window
-//! (`1975-01-01` to `4096-01-01`) is used as-is: a long fixed validity so a
-//! silently-expired cert is not a foreseeable failure mode. Re-provisioning
-//! (deleting the stored key + cert files and restarting) is the documented
-//! rotation path if the operator ever needs to force a new certificate
-//! (e.g. suspected key compromise).
-//!
-//! # Pinned certificates
-//!
-//! [`load_pinned`] reads an operator-provided certificate file and key file.
-//! The leaf is the first `CERTIFICATE` block of the certificate file, the
-//! end-entity certificate a TLS server sends first. A bounded walk over its
-//! DER reads `Certificate`, `tbsCertificate`, the optional `[0]` version,
-//! `serialNumber`, `signature`, `issuer`, `validity` and `subject`, and stops
-//! at `subjectPublicKeyInfo`. SHA-256 over that element's whole encoding must
-//! equal the pin, else the load refuses with
-//! [`TlsProvisionError::CertPinMismatch`]. The walk accepts definite minimal
-//! lengths within their enclosing element and the expected tag at each step,
-//! and no byte after the certificate. A missing or unreadable file names its
-//! field, and nothing is generated in its place.
-//! Protected listeners require both configured paths, even when default files exist.
-//! The SPKI pin differs from a fingerprint of the complete certificate.
-//! Browsers separately trust a public CA or an installed private CA.
-//! Policy signing and certificate replacement require restart; TLS never reloads in place.
-//! Issuance, renewal automation and TLS-terminating proxies are outside this module's scope.
+//! Issuance, renewal and TLS-terminating proxies are outside this module.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,64 +21,75 @@ use std::path::{Path, PathBuf};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::ApprovalFailure;
+#[cfg(unix)]
+use stellar_agent_core::constants::PRIVATE_DIR_MODE;
+use stellar_agent_core::constants::PRIVATE_FILE_MODE;
 
-/// Errors provisioning or loading the remote-approval TLS certificate.
+/// Others may read the certificate, because the listener sends it to every client.
+const CERT_FILE_MODE: u32 = 0o644;
+
+/// Why a TLS pair cannot be served.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TlsProvisionError {
-    /// An I/O error occurred reading or writing the cert/key files.
+    /// A generated file or its folder could not be read or written, or the mode of a key file could not be read.
     #[error("remote-approval TLS I/O error: {kind:?}")]
     Io {
         /// The I/O error kind.
         kind: std::io::ErrorKind,
-        /// The source error (not shown in Display; may embed a path).
+        /// The source error. It can name a path, so the display text omits it.
         #[source]
         source: std::io::Error,
     },
 
-    /// Certificate generation via `rcgen` failed.
-    #[error("remote-approval TLS certificate generation failed: {detail}")]
+    /// The generated pair cannot be created or reused.
+    ///
+    /// Generation failed, `rp_id` is not a DNS name, or the stored certificate cannot be parsed.
+    #[error("remote-approval TLS certificate provisioning failed: {detail}")]
     Generation {
-        /// Non-secret diagnostic detail string.
+        /// Non-secret diagnostic detail.
         detail: String,
     },
 
-    /// The existing private-key file has permissions looser than `0600` on
-    /// Unix. The process refuses to start rather than silently trust a
-    /// key file other local users may be able to read.
+    /// Group or other users have access to the private-key file on Unix.
+    ///
+    /// Such a key may already be known to another local user, so the listener refuses to serve it.
     #[error(
         "remote-approval TLS private key at {path:?} has permissions {mode:o}, \
          which is looser than the required 0600; refusing to start"
     )]
     KeyPermissionsTooOpen {
-        /// The offending key file path.
+        /// The key file.
         path: PathBuf,
-        /// The actual mode bits observed.
+        /// Its permission bits.
         mode: u32,
     },
 
-    /// The OS-conventional state directory could not be determined.
+    /// The data directory of the wallet could not be determined.
     #[error("could not determine the remote-approval TLS state directory")]
     StateDirUnavailable,
 
-    /// A configured certificate or key file cannot be used.
-    /// Nothing is generated in its place.
+    /// A certificate or key file cannot be used. Nothing is generated in its place.
+    ///
+    /// A generated pair with an unusable key also reports this, as `key_path`.
     #[error("remote-approval TLS {field} {problem}")]
     FileUnavailable {
         /// The configuration field that names the file.
         field: TlsFileField,
-        /// What is wrong with the file.
+        /// What is wrong with it.
         problem: TlsFileProblem,
     },
 
-    /// The leaf certificate's SubjectPublicKeyInfo does not hash to the
-    /// pin. Its approval code is `approval.cert_pin_mismatch`.
+    /// The key of the leaf certificate is not the pinned one.
     #[error("{}", ApprovalFailure::CertPinMismatch)]
     CertPinMismatch,
 }
 
 impl TlsProvisionError {
-    /// Renders configuration refusals while retaining the provisioning permission mapping.
+    /// The wallet error to report.
+    ///
+    /// A pin mismatch is `approval.cert_pin_mismatch` and an unusable file `approve.remote_tls_unavailable`.
+    /// Every other variant is `internal.unexpected_state` naming `approve.remote_tls_provision_failed`.
     #[must_use]
     pub fn wallet_error(&self) -> stellar_agent_core::WalletError {
         use stellar_agent_core::{WalletError, error::InternalError};
@@ -132,33 +112,21 @@ impl TlsProvisionError {
             source: e,
         }
     }
-
-    /// The approval failure this refusal reports, for a refusal that has
-    /// an approval code: [`ApprovalFailure::CertPinMismatch`] for
-    /// [`Self::CertPinMismatch`].
-    #[must_use]
-    pub fn approval_failure(&self) -> Option<ApprovalFailure> {
-        match self {
-            Self::CertPinMismatch => Some(ApprovalFailure::CertPinMismatch),
-            _ => None,
-        }
-    }
 }
 
 /// The configuration field that names a TLS file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TlsFileField {
-    /// `cert_path`: the PEM certificate file, leaf first.
+    /// The PEM certificate chain, leaf first.
     CertPath,
-    /// `key_path`: the PEM private key file.
+    /// The PEM private key.
     KeyPath,
 }
 
 impl TlsFileField {
-    /// The field name.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::CertPath => "cert_path",
             Self::KeyPath => "key_path",
@@ -172,19 +140,19 @@ impl std::fmt::Display for TlsFileField {
     }
 }
 
-/// Why a configured TLS file cannot be used.
+/// Why a TLS file cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TlsFileProblem {
-    /// No file exists at the path.
+    /// No file exists at the path, or the field is not set.
     Missing,
-    /// The file exists but cannot be read.
+    /// The file cannot be read, or the key path is not a regular file.
     Unreadable,
     /// The certificate file holds no `CERTIFICATE` block.
     NoCertificate,
-    /// The first `CERTIFICATE` block is not a certificate the walk reads.
+    /// The certificate file is not valid PEM, or its first certificate has an unexpected structure.
     MalformedCertificate,
-    /// The certificate and key cannot form a TLS server configuration.
+    /// The certificate and key do not form a server configuration. It is always reported for `key_path`.
     InvalidPair,
 }
 
@@ -200,23 +168,18 @@ impl std::fmt::Display for TlsFileProblem {
     }
 }
 
-/// A provisioned (freshly generated or reused) TLS certificate and key, in
-/// PEM form, plus the certificate's SHA-256 fingerprint for out-of-band
-/// operator verification.
+/// A certificate and key in PEM form, with the fingerprint of the certificate.
 ///
-/// `Debug` is hand-implemented to redact `cert_pem` and `key_pem` (the key
-/// PEM is secret material; the cert PEM is not secret but is long and
-/// uninformative in a log line — the fingerprint already carries the useful
-/// summary).
+/// `Debug` redacts both PEM fields; the key is secret.
 pub struct ProvisionedTls {
-    /// PEM-encoded certificate chain, leaf first.
+    /// PEM certificate chain, leaf first.
     pub cert_pem: Vec<u8>,
-    /// PEM-encoded private key.
+    /// PEM private key.
     pub key_pem: Vec<u8>,
-    /// Lowercase-hex SHA-256 fingerprint of the DER certificate bytes, for
-    /// the operator to verify out-of-band before trusting the certificate on
-    /// the approving device (or to pin if not importing it into a trust
-    /// store).
+    /// Lowercase-hex SHA-256 of the leaf's DER.
+    ///
+    /// The operator compares it over a separate channel before they trust a self-signed certificate
+    /// on the approving device.
     pub fingerprint_sha256_hex: String,
 }
 
@@ -230,50 +193,71 @@ impl std::fmt::Debug for ProvisionedTls {
     }
 }
 
-/// Returns `<dir>/<profile>-cert.pem` and `<dir>/<profile>-key.pem` paths
-/// under the OS-conventional remote-approval TLS state directory.
+/// The paths of the generated certificate and key of `profile_name`.
 ///
 /// # Errors
 ///
-/// Returns [`TlsProvisionError::StateDirUnavailable`] if the platform
-/// directories library cannot determine the state directory.
+/// Returns [`TlsProvisionError::StateDirUnavailable`] when the data directory cannot be determined.
 pub fn tls_file_paths(profile_name: &str) -> Result<(PathBuf, PathBuf), TlsProvisionError> {
     let root = stellar_agent_core::profile::schema::canonical_data_root()
         .map_err(|_| TlsProvisionError::StateDirUnavailable)?;
-    let dir = root.join("remote-approval-tls");
-    Ok((
-        dir.join(format!("{profile_name}-cert.pem")),
-        dir.join(format!("{profile_name}-key.pem")),
+    Ok(stellar_agent_core::profile::ownership::generated_tls_paths(
+        &root,
+        profile_name,
     ))
 }
 
-/// Provisions (generating on first use) the TLS certificate and key for
-/// `rp_id` under `profile_name`'s state directory.
+/// Loads the generated pair of `profile_name`, or generates a new one for `rp_id`.
+///
+/// It generates a pair when either file is missing, when the stored certificate does not name `rp_id`,
+/// because a browser refuses a certificate for another host, and when the stored key belongs to another certificate,
+/// because no listener can serve such a pair.
+/// The new pair replaces the stored files and has a new fingerprint.
+///
+/// It returns a pair with a malformed key as it is. [`select_tls`] and the start of a listener refuse that pair.
+///
+/// A generated certificate is valid until the year 4096, the default of `rcgen`, so no expiry forces a renewal.
+/// To replace the pair, for example after a key leak, delete both files and restart.
 ///
 /// # Errors
 ///
-/// - [`TlsProvisionError::KeyPermissionsTooOpen`] if an existing key file is
-///   not mode `0600` on Unix.
-/// - [`TlsProvisionError::Generation`] if certificate generation fails.
-/// - [`TlsProvisionError::Io`] on read/write failure.
-/// - [`TlsProvisionError::StateDirUnavailable`] if the state directory
-///   cannot be resolved.
+/// - [`TlsProvisionError::KeyPermissionsTooOpen`] when both files exist and group or others have access to the key on Unix.
+/// - [`TlsProvisionError::Generation`] when `rp_id` is not a DNS name, the stored certificate cannot be parsed,
+///   or generation fails. The stored files stay as they are.
+/// - [`TlsProvisionError::Io`] when a file cannot be read or written.
+/// - [`TlsProvisionError::StateDirUnavailable`] when the data directory cannot be determined.
 pub fn provision_or_load(
     profile_name: &str,
     rp_id: &str,
 ) -> Result<ProvisionedTls, TlsProvisionError> {
     let (cert_path, key_path) = tls_file_paths(profile_name)?;
+    let name = rustls_pki_types::DnsName::try_from(rp_id)
+        .map(rustls_pki_types::ServerName::DnsName)
+        .map_err(|_| TlsProvisionError::Generation {
+            detail: "remote_approval.rp_id is not a DNS name".to_owned(),
+        })?;
 
     if cert_path.exists() && key_path.exists() {
         enforce_key_permissions(&key_path)?;
         let cert_pem = fs::read(&cert_path).map_err(TlsProvisionError::from_io)?;
         let key_pem = fs::read(&key_path).map_err(TlsProvisionError::from_io)?;
-        let fingerprint_sha256_hex = fingerprint_from_pem(&cert_pem)?;
-        return Ok(ProvisionedTls {
+        let invalid = || TlsProvisionError::Generation {
+            detail: format!(
+                "the stored certificate at {} is not a valid certificate; \
+                 remove it and its key to create a new pair",
+                cert_path.display()
+            ),
+        };
+        let leaf = served_leaf(&cert_pem).map_err(|_| invalid())?;
+        let names_rp_id = names_host(&leaf, &name).map_err(|_| invalid())?;
+        let stored = ProvisionedTls {
+            fingerprint_sha256_hex: hex_sha256(&leaf),
             cert_pem,
             key_pem,
-            fingerprint_sha256_hex,
-        });
+        };
+        if names_rp_id && !matches!(rustls_config(&stored), Err(PairFault::Mismatch)) {
+            return Ok(stored);
+        }
     }
 
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![rp_id.to_owned()])
@@ -293,25 +277,33 @@ pub fn provision_or_load(
     })
 }
 
-/// Loads the certificate at `cert_path` and the key at `key_path`, whose
-/// leaf certificate's SubjectPublicKeyInfo must hash to `pin`.
+/// `Ok(false)` lets the caller replace the pair. An error means that `leaf` cannot be parsed,
+/// so the caller refuses and the stored file stays.
+fn names_host(
+    leaf: &rustls_pki_types::CertificateDer<'_>,
+    name: &rustls_pki_types::ServerName<'_>,
+) -> Result<bool, rustls::Error> {
+    use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+    let leaf = rustls::server::ParsedCertificate::try_from(leaf)?;
+    match rustls::client::verify_server_name(&leaf, name) {
+        Ok(()) => Ok(true),
+        Err(rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Loads a configured pair whose leaf key must hash to `pin`, and never generates one.
 ///
-/// Never generates a certificate. The pin check and the signed-origin
-/// listener read the certificate file with one parse: the listener serves its
-/// certificates as the chain, and the leaf is the first of them. The key
-/// file must pass the same permission check as a generated key. The
-/// fingerprint is the SHA-256 of the leaf's whole DER, as
-/// [`provision_or_load`] reports it.
+/// It does not parse the key. [`select_tls`] and the start of a listener check that key and certificate form a pair.
 ///
 /// # Errors
 ///
-/// - [`TlsProvisionError::FileUnavailable`] naming `cert_path` or
-///   `key_path` for a missing or unreadable file. It names `cert_path` for
-///   a missing `CERTIFICATE` block or a first certificate the walk refuses.
-/// - [`TlsProvisionError::KeyPermissionsTooOpen`] if the key file is not
-///   mode `0600` on Unix.
-/// - [`TlsProvisionError::CertPinMismatch`] if the leaf's
-///   SubjectPublicKeyInfo does not hash to `pin`.
+/// - [`TlsProvisionError::FileUnavailable`] when a file is missing or unreadable, or the certificate is malformed.
+/// - [`TlsProvisionError::KeyPermissionsTooOpen`] when group or others have access to the key on Unix.
+/// - [`TlsProvisionError::Io`] when the mode of the key file cannot be read.
+/// - [`TlsProvisionError::CertPinMismatch`] when the leaf has another key.
 pub fn load_pinned(
     cert_path: &Path,
     key_path: &Path,
@@ -322,10 +314,6 @@ pub fn load_pinned(
     Ok(tls)
 }
 
-/// Loads an explicit PEM pair without generating files.
-///
-/// # Errors
-/// Returns the configured field refusal or private-key permission refusal.
 fn load_configured(cert_path: &Path, key_path: &Path) -> Result<ProvisionedTls, TlsProvisionError> {
     let cert_pem = read_configured(cert_path, TlsFileField::CertPath)?;
     let leaf = served_leaf(&cert_pem)?;
@@ -348,7 +336,7 @@ fn load_configured(cert_path: &Path, key_path: &Path) -> Result<ProvisionedTls, 
     })
 }
 
-/// Checks the actual served leaf against the startup pin.
+/// Guards against serving the signed origin with a key the owner did not approve.
 pub(crate) fn verify_pin(tls: &ProvisionedTls, pin: &[u8; 32]) -> Result<(), TlsProvisionError> {
     let leaf = served_leaf(&tls.cert_pem)?;
     let spki = leaf_spki(&leaf).ok_or_else(|| {
@@ -360,12 +348,15 @@ pub(crate) fn verify_pin(tls: &ProvisionedTls, pin: &[u8; 32]) -> Result<(), Tls
     Ok(())
 }
 
-/// Selects explicit files, or standard-testnet provisioning when both paths are absent.
+/// Selects the TLS pair of a profile and checks that it forms a server configuration.
 ///
-/// A signed pin requires both paths. An incomplete pair always refuses.
+/// Both configured paths select those files. With neither path, an unpinned listener uses the generated pair.
+/// One path alone, or a `pin` without both paths, refuses.
 ///
 /// # Errors
-/// Returns missing-field, file, permission, provisioning, or pin refusals.
+///
+/// Returns the errors of [`load_pinned`] and [`provision_or_load`], or
+/// [`TlsProvisionError::FileUnavailable`] for a missing path or an unusable pair.
 pub async fn select_tls(
     profile_name: &str,
     config: &stellar_agent_core::profile::schema::RemoteApprovalConfig,
@@ -383,65 +374,71 @@ pub async fn select_tls(
         )),
         (_, None) => Err(file_problem(TlsFileField::KeyPath, TlsFileProblem::Missing)),
     }?;
-    let server = match pin {
-        Some(_) => signed_server_config(&tls)?,
-        None => server_config(&tls).await?,
-    };
+    let server = server_config(&tls)?;
     Ok((tls, server))
 }
 
-pub(crate) async fn server_config(
-    tls: &ProvisionedTls,
-) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
-    axum_server::tls_rustls::RustlsConfig::from_pem(tls.cert_pem.clone(), tls.key_pem.clone())
-        .await
-        .map_err(|_| file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair))
-}
-
-/// The ALPN list of a signed-origin listener.
+/// The only protocol a listener of this crate offers.
 ///
-/// The signed `Host` check reads the HTTP/1.1 `Host` header, and an HTTP/2
-/// request carries its authority in `:authority` instead. A signed listener
-/// therefore offers only HTTP/1.1; a client that offers only `h2` fails the
-/// handshake.
-const SIGNED_ALPN: &[&[u8]] = &[b"http/1.1"];
+/// The `Host` check reads the HTTP/1.1 header, and HTTP/2 sends `:authority` instead.
+/// A client that offers only `h2` fails the handshake.
+const LISTENER_ALPN: &[&[u8]] = &[b"http/1.1"];
 
-/// The TLS configuration of a signed-origin listener: the PEM pair of `tls`
-/// with [`SIGNED_ALPN`]. `RustlsConfig::from_pem` always offers `h2`, so this
-/// builds the `rustls` configuration itself.
-pub(crate) fn signed_server_config(
+/// The server configuration of a listener. Every [`PairFault`] is reported as `InvalidPair` of `key_path`.
+pub(crate) fn server_config(
     tls: &ProvisionedTls,
 ) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
-    use rustls_pki_types::pem::PemObject as _;
-    let invalid = || file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair);
-    let chain = served_chain(&tls.cert_pem).map_err(|_| invalid())?;
-    let mut keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(&tls.key_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
-    let key = match keys.pop() {
-        Some(key) if keys.is_empty() => key,
-        _ => return Err(invalid()),
-    };
-    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| invalid())?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(|_| invalid())?;
-    config.alpn_protocols = SIGNED_ALPN
-        .iter()
-        .map(|protocol| protocol.to_vec())
-        .collect();
+    let config = rustls_config(tls)
+        .map_err(|_| file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair))?;
     Ok(axum_server::tls_rustls::RustlsConfig::from_config(
         std::sync::Arc::new(config),
     ))
 }
 
-/// The certificates of the PEM file `cert_pem` in file order: the chain a
-/// signed-origin listener serves. A section starts only at a line that begins
-/// with `-----BEGIN `.
+/// Why a PEM pair forms no `rustls` configuration.
+enum PairFault {
+    /// The key is well formed and belongs to another certificate.
+    Mismatch,
+    /// The chain or the key is malformed, or `rustls` cannot use it.
+    Unusable,
+}
+
+/// The `rustls` configuration of `tls` with [`LISTENER_ALPN`].
+///
+/// It is built here because `RustlsConfig::from_pem` always offers `h2`.
+/// A `key_pem` without exactly one private key refuses.
+fn rustls_config(tls: &ProvisionedTls) -> Result<rustls::ServerConfig, PairFault> {
+    use rustls_pki_types::pem::PemObject as _;
+    let chain = served_chain(&tls.cert_pem).map_err(|_| PairFault::Unusable)?;
+    let mut keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(&tls.key_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| PairFault::Unusable)?;
+    let key = match keys.pop() {
+        Some(key) if keys.is_empty() => key,
+        _ => return Err(PairFault::Unusable),
+    };
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| PairFault::Unusable)?
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .map_err(|error| match error {
+        rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch) => {
+            PairFault::Mismatch
+        }
+        _ => PairFault::Unusable,
+    })?;
+    config.alpn_protocols = LISTENER_ALPN
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect();
+    Ok(config)
+}
+
+/// The host and pin checks and [`server_config`] all parse PEM bytes with it, so the same bytes give the same leaf.
+/// A section starts only at a line that begins with `-----BEGIN `.
 fn served_chain(
     cert_pem: &[u8],
 ) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::pem::Error> {
@@ -449,11 +446,6 @@ fn served_chain(
     rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem).collect()
 }
 
-/// The first certificate of [`served_chain`], the leaf the listener presents.
-///
-/// # Errors
-/// Names `cert_path` with `MalformedCertificate` for a file the chain parse
-/// refuses, and with `NoCertificate` for a file without a certificate.
 fn served_leaf(
     cert_pem: &[u8],
 ) -> Result<rustls_pki_types::CertificateDer<'static>, TlsProvisionError> {
@@ -464,12 +456,10 @@ fn served_leaf(
         .ok_or_else(|| file_problem(TlsFileField::CertPath, TlsFileProblem::NoCertificate))
 }
 
-/// The bytes of the configured file at `path`, refusing with `field`.
 fn read_configured(path: &Path, field: TlsFileField) -> Result<Vec<u8>, TlsProvisionError> {
     fs::read(path).map_err(|e| file_error(field, &e))
 }
 
-/// The refusal of a file `field` names whose read failed with `error`.
 fn file_error(field: TlsFileField, error: &std::io::Error) -> TlsProvisionError {
     let problem = if error.kind() == std::io::ErrorKind::NotFound {
         TlsFileProblem::Missing
@@ -483,28 +473,21 @@ fn file_problem(field: TlsFileField, problem: TlsFileProblem) -> TlsProvisionErr
     TlsProvisionError::FileUnavailable { field, problem }
 }
 
-/// The DER tag of a `SEQUENCE`.
 const DER_SEQUENCE: u8 = 0x30;
-/// The DER tag of an `INTEGER`.
 const DER_INTEGER: u8 = 0x02;
-/// The DER tag of the explicit `[0]` version of a `tbsCertificate`.
+/// The tag of the optional explicit version in a `tbsCertificate`.
 const DER_VERSION: u8 = 0xa0;
-/// The most length octets the walk reads; a four-octet length already
-/// exceeds any certificate a listener serves.
+/// Most length octets accepted: four already exceed any certificate a listener serves.
 const DER_LENGTH_OCTETS_MAX: usize = 4;
 
-/// One DER element: its contents and its whole encoding.
 struct DerElement<'a> {
     contents: &'a [u8],
     encoding: &'a [u8],
 }
 
-/// Reads the element at the start of `input` when its tag is `tag`, and
-/// returns it with the bytes after it.
+/// Splits the element with `tag` off the start of `input` and returns it with the rest.
 ///
-/// The length must be definite and minimal, with the short form below 128.
-/// The long form has one to four octets, no leading zero octet and a value
-/// of at least 128. The contents must lie within `input`.
+/// It refuses an indefinite or non-minimal length, which DER forbids, and contents that exceed `input`.
 fn der_element(input: &[u8], tag: u8) -> Option<(DerElement<'_>, &[u8])> {
     let (&found, rest) = input.split_first()?;
     if found != tag {
@@ -544,14 +527,10 @@ fn der_element(input: &[u8], tag: u8) -> Option<(DerElement<'_>, &[u8])> {
     ))
 }
 
-/// The whole encoding of the `subjectPublicKeyInfo` of the certificate
-/// `der`, or `None` when the walk refuses its shape.
+/// The whole encoding of the `subjectPublicKeyInfo` of the certificate `der`.
 ///
-/// The certificate must be the whole input. Within it the walk reads
-/// `tbsCertificate`, then the optional `[0]` version, `serialNumber`,
-/// `signature`, `issuer`, `validity` and `subject`, each with its own tag,
-/// and returns the next `SEQUENCE`. Nothing after `subjectPublicKeyInfo` is
-/// read.
+/// Returns `None` when an element up to it has a wrong tag or length, or when bytes follow the certificate.
+/// The contents of these elements are not checked, and fields after it are not read.
 fn leaf_spki(der: &[u8]) -> Option<&[u8]> {
     let (certificate, trailing) = der_element(der, DER_SEQUENCE)?;
     if !trailing.is_empty() {
@@ -571,8 +550,10 @@ fn leaf_spki(der: &[u8]) -> Option<&[u8]> {
     Some(spki.encoding)
 }
 
-/// Writes freshly-generated cert and key files atomically, the key at mode
-/// `0600` on Unix.
+/// Writes each file atomically. On Unix the key has mode `0600` and a folder created here `0700`.
+///
+/// The certificate comes last, so a stop between the two writes leaves no certificate or the old one.
+/// Two starts at the same time can leave files of different pairs. In each case the next start creates a new pair.
 fn persist_new_cert_and_key(
     cert_path: &Path,
     key_path: &Path,
@@ -588,7 +569,7 @@ fn persist_new_cert_and_key(
         use std::os::unix::fs::DirBuilderExt as _;
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(PRIVATE_DIR_MODE)
             .create(parent)
             .map_err(TlsProvisionError::from_io)?;
     }
@@ -597,14 +578,14 @@ fn persist_new_cert_and_key(
         fs::create_dir_all(parent).map_err(TlsProvisionError::from_io)?;
     }
 
-    write_atomic(cert_path, cert_pem, 0o644)?;
-    write_atomic(key_path, key_pem, 0o600)?;
+    write_atomic(key_path, key_pem, PRIVATE_FILE_MODE)?;
+    write_atomic(cert_path, cert_pem, CERT_FILE_MODE)?;
 
     Ok(())
 }
 
-/// Writes `bytes` to `path` atomically (temp-file + rename), setting Unix
-/// mode `mode` before the rename.
+/// Replaces `path` atomically with `bytes`. On Unix `mode` is set before the content is
+/// written, so a key is at no time readable to others.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsProvisionError> {
     use std::io::Write as _;
 
@@ -630,10 +611,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsProvision
     Ok(())
 }
 
-/// Refuses to proceed if `key_path`'s Unix mode is looser than `0600`.
-///
-/// A no-op on non-Unix platforms — Windows ACL enforcement is out of scope
-/// for this check.
+/// Refuses a key file that group or others can access. It checks nothing on other platforms than Unix.
 fn enforce_key_permissions(key_path: &Path) -> Result<(), TlsProvisionError> {
     #[cfg(unix)]
     {
@@ -654,39 +632,8 @@ fn enforce_key_permissions(key_path: &Path) -> Result<(), TlsProvisionError> {
     Ok(())
 }
 
-/// Computes the SHA-256 fingerprint of a PEM certificate's DER bytes.
-fn fingerprint_from_pem(cert_pem: &[u8]) -> Result<String, TlsProvisionError> {
-    let pem_str = std::str::from_utf8(cert_pem).map_err(|_| TlsProvisionError::Generation {
-        detail: "stored certificate PEM is not valid UTF-8".to_owned(),
-    })?;
-    let der = pem_decode_first_block(pem_str).ok_or_else(|| TlsProvisionError::Generation {
-        detail: "stored certificate PEM has no CERTIFICATE block".to_owned(),
-    })?;
-    Ok(hex_sha256(&der))
-}
-
-/// Minimal single-block PEM decoder (base64 body between `-----BEGIN
-/// CERTIFICATE-----` and `-----END CERTIFICATE-----`), avoiding a dependency
-/// on a general-purpose PEM crate for this one read path.
-fn pem_decode_first_block(pem_str: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let start = pem_str.find("-----BEGIN CERTIFICATE-----")?;
-    let end = pem_str.find("-----END CERTIFICATE-----")?;
-    let body_start = start + "-----BEGIN CERTIFICATE-----".len();
-    if end <= body_start {
-        return None;
-    }
-    let body: String = pem_str[body_start..end]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD.decode(body).ok()
-}
-
-/// Lowercase-hex SHA-256 of `bytes`.
 fn hex_sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -744,7 +691,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 let (_, key_path) = tls_file_paths("test-profile-a").unwrap();
                 let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "key file must be mode 0600, got {mode:o}");
+                assert_eq!(mode, PRIVATE_FILE_MODE, "key file mode, got {mode:o}");
             }
         });
     }
@@ -753,11 +700,126 @@ mod tests {
     #[serial]
     fn reuses_existing_cert_and_key_across_calls() {
         with_isolated_home(|_home| {
+            let (cert_path, key_path) = tls_file_paths("test-profile-b").unwrap();
             let first = provision_or_load("test-profile-b", "wallet.internal").unwrap();
             let second = provision_or_load("test-profile-b", "wallet.internal").unwrap();
             assert_eq!(first.fingerprint_sha256_hex, second.fingerprint_sha256_hex);
             assert_eq!(first.cert_pem, second.cert_pem);
             assert_eq!(first.key_pem, second.key_pem);
+            assert_eq!(fs::read(&cert_path).unwrap(), first.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), first.key_pem);
+        });
+    }
+
+    /// A changed `rp_id` gets a new pair whose certificate names the new host.
+    #[test]
+    #[serial]
+    fn a_changed_host_name_replaces_the_pair() {
+        with_isolated_home(|_home| {
+            let old = provision_or_load("renamed", "old.internal").unwrap();
+            let new = provision_or_load("renamed", "new.internal").unwrap();
+            assert_ne!(old.fingerprint_sha256_hex, new.fingerprint_sha256_hex);
+            assert_ne!(old.key_pem, new.key_pem);
+            let leaf = served_leaf(&new.cert_pem).unwrap();
+            for (host, named) in [("new.internal", true), ("old.internal", false)] {
+                let name = rustls_pki_types::ServerName::try_from(host).unwrap();
+                assert_eq!(names_host(&leaf, &name).unwrap(), named, "{host}");
+            }
+            let (cert_path, key_path) = tls_file_paths("renamed").unwrap();
+            assert_eq!(fs::read(&cert_path).unwrap(), new.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), new.key_pem);
+            assert!(server_config(&new).is_ok(), "the stored pair matches");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, PRIVATE_FILE_MODE, "key file mode, got {mode:o}");
+            }
+        });
+    }
+
+    /// A stored key of another certificate gets a new pair that a listener
+    /// serves, and the next start keeps that pair.
+    #[test]
+    #[serial]
+    fn a_key_of_another_certificate_replaces_the_pair() {
+        with_isolated_home(|_home| {
+            let old = provision_or_load("mixed", "wallet.internal").unwrap();
+            let other = provision_or_load("other", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("mixed").unwrap();
+            fs::write(&key_path, &other.key_pem).unwrap();
+
+            let new = provision_or_load("mixed", "wallet.internal").unwrap();
+            assert!(server_config(&new).is_ok(), "the new pair matches");
+            assert_ne!(new.fingerprint_sha256_hex, old.fingerprint_sha256_hex);
+            assert_ne!(new.key_pem, other.key_pem);
+            assert_eq!(fs::read(&cert_path).unwrap(), new.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), new.key_pem);
+
+            let kept = provision_or_load("mixed", "wallet.internal").unwrap();
+            assert_eq!(kept.fingerprint_sha256_hex, new.fingerprint_sha256_hex);
+        });
+    }
+
+    /// A stored key file with no key, a damaged key or two keys is no key of
+    /// another certificate: the listener refuses it, and the files stay.
+    #[test]
+    #[serial]
+    fn a_malformed_stored_key_refuses_and_stays() {
+        with_isolated_home(|_home| {
+            let stored = provision_or_load("damaged-key", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("damaged-key").unwrap();
+            for damaged in [
+                b"not a key".to_vec(),
+                b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_vec(),
+                stored.key_pem.repeat(2),
+            ] {
+                fs::write(&key_path, &damaged).unwrap();
+                let loaded = provision_or_load("damaged-key", "wallet.internal").unwrap();
+                assert_eq!(
+                    server_config(&loaded).unwrap_err().to_string(),
+                    "remote-approval TLS key_path contains malformed PEM or does not match \
+                     cert_path"
+                );
+                assert_eq!(fs::read(&key_path).unwrap(), damaged);
+                assert_eq!(fs::read(&cert_path).unwrap(), stored.cert_pem);
+            }
+        });
+    }
+
+    /// A stored file that is no PEM, or whose block is no certificate, refuses
+    /// with its path and stays, and so does an `rp_id` that is no DNS name.
+    #[test]
+    #[serial]
+    fn an_invalid_stored_certificate_refuses_and_stays() {
+        with_isolated_home(|_home| {
+            let stored = provision_or_load("damaged", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("damaged").unwrap();
+            for damaged in [
+                "not a certificate",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            ] {
+                fs::write(&cert_path, damaged).unwrap();
+                let error = provision_or_load("damaged", "wallet.internal").unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "remote-approval TLS certificate provisioning failed: the stored \
+                         certificate at {} is not a valid certificate; remove it and its key \
+                         to create a new pair",
+                        cert_path.display()
+                    )
+                );
+                assert_eq!(fs::read_to_string(&cert_path).unwrap(), damaged);
+                assert_eq!(fs::read(&key_path).unwrap(), stored.key_pem);
+            }
+            fs::write(&cert_path, &stored.cert_pem).unwrap();
+            let error = provision_or_load("damaged", "192.0.2.1").unwrap_err();
+            assert!(
+                error.to_string().contains("rp_id is not a DNS name"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&cert_path).unwrap(), stored.cert_pem);
         });
     }
 
@@ -789,7 +851,7 @@ mod tests {
 
         /// The DER of the first `CERTIFICATE` block of `pem`.
         fn der_of(pem: &str) -> Vec<u8> {
-            pem_decode_first_block(pem).unwrap()
+            served_leaf(pem.as_bytes()).unwrap().to_vec()
         }
 
         /// Writes `cert` and `key` into `dir`, the key at mode `0600`, and
@@ -802,7 +864,8 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::set_permissions(&key_path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+                    .unwrap();
             }
             (cert_path, key_path)
         }
@@ -1045,7 +1108,7 @@ mod tests {
                 let (cert_path, key_path) = write_pair(dir.path(), &pem, &served.key_pem);
                 let error = load_pinned(&cert_path, &key_path, &signed.pin).unwrap_err();
                 assert!(matches!(error, TlsProvisionError::CertPinMismatch));
-                let failure = error.approval_failure().unwrap();
+                let failure = error.wallet_error();
                 assert_eq!(failure.code(), "approval.cert_pin_mismatch");
                 assert_eq!(
                     error.to_string(),
@@ -1088,7 +1151,7 @@ mod tests {
                     hex_sha256(&der_of(&other.cert_pem)),
                     "prefix {prefix:?}"
                 );
-                assert!(signed_server_config(&tls).is_ok(), "prefix {prefix:?}");
+                assert!(server_config(&tls).is_ok(), "prefix {prefix:?}");
             }
         }
 
@@ -1154,7 +1217,10 @@ mod tests {
                         other => panic!("{field} {problem:?}: {other:?}"),
                     }
                     assert!(error.to_string().contains(field.as_str()), "{error}");
-                    assert!(error.approval_failure().is_none());
+                    assert_eq!(
+                        error.wallet_error().code(),
+                        "approve.remote_tls_unavailable"
+                    );
                 }
                 let (generated_cert, generated_key) = tls_file_paths("default").unwrap();
                 assert!(generated_cert.starts_with(home));

@@ -14,6 +14,7 @@ fn counters(store: &MppAuthorizationStore) -> (Option<u64>, Option<u64>) {
     )
 }
 
+#[cfg(unix)]
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -671,7 +672,7 @@ async fn crash_boundaries_preserve_records_and_burn_generations() {
             .insert_prepared(record, now)
             .expect("acknowledged record");
         let bytes = fs::read(&store.path).expect("snapshot");
-        arm(hook, || Err(state_error()));
+        arm(hook, || Err(MppError::state_unavailable()));
         assert!(store.prune(now).is_err(), "crash boundary refuses");
         assert_eq!(counters(&store), (Some(1), Some(2)));
         if !publishes {
@@ -840,7 +841,7 @@ fn initialization_refuses_a_counter_that_appears() {
     stellar_agent_test_support::keyring_mock::install().expect("keyring");
     let directory = TempDir::new().expect("directory");
     let key_ref = state_key_coordinates("initialization-compare");
-    let anchor = generation_entry_ref(&key_ref);
+    let anchor = mpp_generation_entry(&key_ref);
     let entry = anchor.clone();
     arm(&BEFORE_GENERATION_WRITE, move || {
         put_raw(&entry, "0");

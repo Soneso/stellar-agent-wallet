@@ -1,106 +1,96 @@
-//! The approve/reject decision seam.
+//! Applies one operator decision (approve, reject or revoke) to the
+//! pending-approval store.
 //!
-//! [`apply_decision`] is the entry point for HTTP action handlers. The HTTP
-//! layer authenticates the session and checks CSRF and session proof.
-//! Approve resolves the requester and rechecks remote authorization before
-//! consent admission, then validates the entry's binding to that identity.
+//! The HTTP layer authenticates the request first. [`apply_decision`] then checks
+//! that the requester may decide the entry. It does not check the halt marker, so
+//! the operator can still decide while a profile is halted.
 //!
-//! # Concurrency model
+//! # Locks
 //!
-//! The server never holds a resident
-//! [`PendingApprovalStore`].
-//! Every call here opens the store via [`open_with_retry`], performs the one
-//! action, and lets the store drop — releasing the advisory file lock — before
-//! returning. Lock contention that survives the bounded retry surfaces as
-//! [`Outcome::Busy`] rather than an error or a panic.
+//! A decision closes the pending store before it answers. A store that another
+//! process locks through the bounded retry answers [`Outcome::Busy`] when the
+//! decision opens it. A held policy-state lock, or a store held while a durable
+//! consent completes, answers `approval.presence_policy_busy`. With a presence
+//! authority, an approve on a protected profile and a revocation take the
+//! policy-state guard before the store.
 //!
 //! # Audit rows
 //!
-//! An approve or a reject takes effect only after its row is durable. The row
-//! is written through [`DecisionContext::audit_writer`] first. A refused row,
-//! or a poisoned writer mutex, answers [`Outcome::Unavailable`] with the store
-//! unchanged. A poisoned mutex keeps refusing every decision until the
-//! inbox restarts.
+//! An approve or a reject takes effect only after its row is durable in the
+//! audit log, or in the log's outbox while another process drains the log. A
+//! refused sink, a row that is not confirmed or a poisoned writer answers
+//! [`Outcome::Unavailable`] and leaves the store unchanged. After an
+//! unconfirmed row or a store failure, the log can hold a row for a decision
+//! that did not take effect. The sink is released before a durable consent
+//! completes and before the answer, so the log is free between decisions.
+//!
+//! A revocation takes effect before its row, because it only takes authority
+//! away ([`RevocationAccess::revoke`]).
 //!
 //! # Remote authorization
 //!
 //! A [`RequestIdentity::Remote`] decision reads the profile's current
-//! remote-approval authorization from disk through its
-//! [`RemoteApprovalAuthority`]: once when the request is resolved, and an
-//! approve again after the attestation key is loaded, immediately before its
-//! consent row and attestation are persisted, so a credential removed while
-//! the keyring prompt waits cannot approve. A credential the current files do
-//! not admit answers [`Outcome::Unauthorized`] with the store unchanged.
+//! authorization when it resolves the requester. It reads it again once the
+//! audit row is prepared, after every wait for the keyring and the log. A
+//! credential removed during these waits therefore cannot approve or reject.
 //!
 //! # Protected consent
 //!
-//! Protected consent needs a verified WebAuthn assertion from an approval
-//! credential in the owner-signed policy, which neither a local session nor
-//! a remote listener's allowlist supplies. After requester authentication,
-//! an ordinary remote approve on a protected profile refuses with
-//! `approval.mainnet_remote_unsupported`. A local approve without verified
-//! presence refuses with `approval.presence_required` before opening the
-//! store. Both answer [`Outcome::PresenceRefused`] with the store unchanged.
-//! A loopback reject needs no presence.
-//!
-//! The listener of an owner-signed approval origin decides as
-//! [`RequestIdentity::SignedOrigin`]. Its approve carries verified presence
-//! as authorization, attributed to [`Surface::ServeRemote`] with a mainnet
-//! passkey approver. Its reject carries verified presence for the same entry.
-//! The entry binding is the
-//! process UID, as for the local inbox.
-//!
-//! A protected payment, claim, trustline or x402 approval also needs durable
-//! consent, which the context's [`ConsentRecording`] completes. A context
-//! without one refuses such an approve with [`Outcome::Unavailable`] before
-//! any row. A protected approve takes the shared policy guard before the
-//! pending store. After the attestation persists, it releases the audit
-//! writer mutex and verifies the stored proof under that guard. It then
-//! releases the pending store and the guard before it calls
-//! [`ConsentRecording::complete`]. It reports
-//! [`Outcome::Attested`] only after that succeeds. A failed completion
-//! answers [`Outcome::Unavailable`] and keeps the attested entry. An approve
-//! that finds the entry attested, before or after its keyring wait,
-//! completes the consent the same way before its existing answer. Other
-//! kinds never complete durable consent. Standard profiles use its read-only
-//! origin probe for value entries before ordinary consent or blob responses.
-//! Protected value decisions check durable revocation after keyring and writer
-//! waits, before the attestation row, including for unpublished kinds.
-//!
-//! For a kind the recording publishes, the approve reacquires the record's
-//! evidence reservation through [`ConsentRecording::precheck`] before the
-//! row, and attests through the strict attester, which stores a publication
-//! handoff. Every completion verifies that handoff under the guard and
-//! passes it to [`ConsentRecording::complete`] in [`VerifiedConsent`].
+//! - An approve on a protected profile needs a verified passkey assertion from
+//!   a credential of the owner-signed policy. A local approve without one
+//!   refuses with `approval.presence_required`, and an authorized remote
+//!   approve with `approval.presence_remote_unsupported`. Both refuse before
+//!   the store is opened.
+//! - A loopback reject or revocation needs no assertion. At a signed approval
+//!   origin both carry one for the same entry.
+//! - A protected payment, claim, trustline or x402 approval also completes its
+//!   consent through the context's [`ConsentRecording`]. Without one the
+//!   approve refuses before any row. Such an approve checks durable revocation
+//!   again once the row is prepared.
+//! - After the attestation persists, the stored proof is verified under the
+//!   policy guard. The store and then the guard are released, because
+//!   [`ConsentRecording::complete`] takes the window lock. The approve answers
+//!   [`Outcome::Attested`] only after that call succeeds.
+//! - A failed completion keeps the attested entry. A repeated approve or the
+//!   stored page retries it.
 //!
 //! # What the page showed
 //!
-//! An approve attests only the terms its page rendered. Every approval page
-//! carries the [`approval_view_digest`] of the entry it renders, and
-//! [`Decision::Approve`] carries the digest the request returned. After the
-//! entry is validated, the approve compares that digest with the digest of
-//! the entry it holds and refuses with `approval.presence_changed`
-//! ([`consent_changed`]) when the request named none or another one. The
-//! attester then refuses an entry that changed between that comparison and
-//! the persist. A reject attests nothing and carries no digest.
+//! An approve attests only the terms that its page rendered. A standard page
+//! carries the `approval_view_digest` of its entry and the approve returns it.
+//! A protected inbox page sends its consent view digest instead; the server
+//! checks it and then computes the `approval_view_digest` itself. The approve compares
+//! that digest with the one of the stored entry, before the keyring wait and
+//! again after it. A missing or different digest refuses ([`consent_changed`]).
+//! Another process of the same user can therefore replace an entry while its
+//! page is open, but the approve attests nothing.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-helpers"))]
+use std::sync::Mutex;
 
+use crate::templates::ConsentState;
+#[cfg(any(test, feature = "test-helpers"))]
+use stellar_agent_core::approval::approval_view_digest;
 use stellar_agent_core::approval::error::ApprovalError;
-use stellar_agent_core::approval::presence::MainnetPresenceReceipt;
+use stellar_agent_core::approval::presence::PresenceReceipt;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::witness::{
     ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval_admitted,
 };
 use stellar_agent_core::approval::{
-    ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit, ConsentAuthorization,
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApproval, PendingApprovalStore,
-    RemoteApprovalAuthority, Surface, VerifiedConsentPublication, approval_view_digest,
-    attest::attest_and_persist_with_row, attest_and_persist, decode_sha256_hex,
-    load_and_validate_entry, load_attestation_key, open_with_retry, process_uid_for_attestation,
-    verify_consent_publication,
+    ApprovalKind, ApprovalSummaryView, ApproverIdentity, AttestedApprover, ConsentAudit,
+    ConsentAuthorization, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
+    OperatorRowSinkSource, PROTECTED_ATTESTATION_VERSION, PROTECTED_INTENT_ATTESTATION_VERSION,
+    PendingApproval, PendingApprovalStore, PendingApprovalView, PreparedConsentAudit,
+    RemoteApprovalAuthority, Surface, VerifiedConsentPublication,
+    attest::attest_and_persist_with_row, attest::record_error, attest_and_persist,
+    check_shown_terms, decode_sha256_hex, load_and_validate_entry, load_attestation_key,
+    load_open_entry, open_with_retry, process_uid_for_attestation, reload_shown_entry,
+    store_busy_or, verify_consent_publication,
 };
+use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::error::WalletError;
@@ -109,19 +99,11 @@ use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_core::timefmt;
 
-/// TTL applied to a `Rejected` tombstone written by the approval-inbox server.
-///
-/// One hour: long enough that a re-issued or replayed nonce resolves to the
-/// tombstone (idempotent reject) rather than reappearing as pending, short
-/// enough to be swept by the normal expiry/gc path.
+/// Keep a rejection for at least one hour so retries still see a settled
+/// decision even when the owner rejects the request near or after expiry.
 pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 
-/// The authenticated identity behind a decision, supplied by the HTTP layer
-/// that already performed authentication.
-///
-/// This type identifies the requester and carries any verified presence.
-/// [`apply_decision`] rechecks ordinary remote authorization before consent
-/// admission without repeating the HTTP session and CSRF checks.
+/// Who decides, as authenticated by the HTTP layer.
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
@@ -129,31 +111,33 @@ pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 )]
 #[non_exhaustive]
 pub enum RequestIdentity {
-    /// Verified consent from the owner-signed protected policy.
-    Mainnet(stellar_agent_core::approval::VerifiedMainnetPresence),
-    /// Verified consent from the owner-signed protected policy, at the listener
-    /// of its signed approval origin. The decision is attributed to
-    /// [`Surface::ServeRemote`] with a mainnet passkey approver; the entry
-    /// binding is `ApproverIdentity::OsUid(process_uid_for_attestation())`.
-    /// A reject requires the presence to name the rejected entry.
-    SignedOrigin(stellar_agent_core::approval::VerifiedMainnetPresence),
-    /// The loopback approval-inbox server: derive
-    /// `ApproverIdentity::OsUid(process_uid_for_attestation())` internally.
-    /// The remote-approval allowlist is never consulted, and the attestation
-    /// names [`AttestedApprover::Local`].
-    Local,
-    /// A passkey-authenticated identity from the remote-approval HTTP
-    /// surface, already verified by the caller (see
-    /// `ApproverIdentity::from_verified_passkey_assertion`), plus where the
-    /// profile's current authorization lives.
+    /// The loopback page of a protected profile, with a verified assertion of a
+    /// credential in the owner-signed policy.
+    Presence(stellar_agent_core::approval::VerifiedPresence),
+    /// The listener of the signed approval origin, with a verified assertion of a
+    /// credential in the owner-signed policy.
     ///
-    /// The identity must be an `ApproverIdentity::PasskeyCredential`; any
-    /// other identity answers [`Outcome::Unauthorized`]. The attestation
-    /// names [`AttestedApprover::Remote`] with its credential ID.
+    /// The decision is attributed to [`Surface::ServeRemote`], and its audit
+    /// row names the passkey. The entry must belong to the user of this
+    /// process. A reject or revocation requires the assertion to name the
+    /// entry.
+    SignedOrigin(stellar_agent_core::approval::VerifiedPresence),
+    /// The loopback inbox.
+    ///
+    /// The entry must belong to the user of this process. The remote-approval
+    /// allowlist is not consulted, and the attestation names
+    /// [`AttestedApprover::Local`].
+    Local,
+    /// A passkey identity of the remote approval listener, which verified its
+    /// assertion (see [`ApproverIdentity::from_verified_passkey_assertion`]).
+    ///
+    /// An identity other than [`ApproverIdentity::PasskeyCredential`] is never
+    /// authorized. The attestation names [`AttestedApprover::Remote`] with the
+    /// credential ID.
     Remote {
-        /// The verified `PasskeyCredential` identity.
+        /// The passkey identity.
         identity: ApproverIdentity,
-        /// The serving profile's remote-approval authority, read again at
+        /// The remote-approval authority of the serving profile, read again at
         /// every check.
         authority: Arc<RemoteApprovalAuthority>,
         /// The chain the listener serves.
@@ -163,56 +147,68 @@ pub enum RequestIdentity {
     },
 }
 
-/// A single operator decision on one pending approval.
+/// One operator decision on one pending approval.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Decision {
-    /// Approve (attest / record consent) the approval with this nonce.
+    /// Approve the entry.
     Approve {
-        /// The approval nonce from the URL path.
+        /// The approval nonce.
         nonce: String,
-        /// The [`approval_view_digest`] the approving page rendered, as its
-        /// request returned it; `None` when the request carried none or a
-        /// malformed one (see [`shown_view_digest`]). The approve refuses
-        /// unless it is the digest of the entry being attested.
+        /// The `approval_view_digest` from the page, as [`shown_view_digest`]
+        /// reads it from the request.
+        ///
+        /// `None` for a missing or malformed digest. The approve refuses unless
+        /// it is the digest of the current entry.
         shown_view_digest: Option<[u8; 32]>,
     },
-    /// Reject the approval with this nonce (write a tombstone).
+    /// Reject the entry and leave a tombstone.
     Reject {
-        /// The approval nonce from the URL path.
+        /// The approval nonce.
         nonce: String,
     },
-    /// Revoke the existing durable approval selected by this nonce.
+    /// Revoke the durable approval that the entry's nonce selects.
     Revoke {
-        /// The approval nonce from the URL path.
+        /// The approval nonce.
         nonce: String,
     },
 }
 
-/// A secret-free projection of an authenticated durable approval.
+/// What a page may show of a durable approval; it holds no secret.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RevocationView {
-    /// The displayed state; revocation takes precedence over expiry.
+    /// Display only. The agent's reference never enters a revocation response.
+    #[serde(skip)]
+    pub business_id: Option<String>,
+    /// The displayed state, such as `pending`; `revoked` takes precedence over
+    /// expiry.
     pub state: String,
-    /// Whether the applicable exclusive window has ended.
+    /// Whether the window that applies to the state has ended.
     pub expired: bool,
-    /// The exclusive waiting boundary.
+    /// When the waiting time ends (exclusive), in Unix milliseconds.
     pub waiting_expires_at_ms: u64,
-    /// The exclusive execution boundary, when consent exists.
+    /// When the execution time ends (exclusive), in Unix milliseconds; `None`
+    /// before consent.
     pub execution_expires_at_ms: Option<u64>,
-    /// The immutable consent time.
+    /// When consent was recorded, in Unix milliseconds.
     pub consent_at_ms: Option<u64>,
-    /// The revocation time, when revoked.
+    /// When the approval was revoked, in Unix milliseconds.
     pub revoked_at_ms: Option<u64>,
-    /// The durable record's closure time, when closed.
+    /// When the durable record was closed, in Unix milliseconds.
     pub closed_at_ms: Option<u64>,
+    /// `"queued"` when this request revoked the record and its audit row waits
+    /// in the audit outbox. Absent after a direct write and in a view that
+    /// wrote no row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_row: Option<&'static str>,
 }
 
 impl RevocationView {
-    /// Whether an eligible inbox entry can change this durable record: a live,
-    /// unconsented, pending record. A record the inbox admitted on this test
-    /// is still revoked when its waiting expiry passes before the adapter
-    /// reads it again.
+    /// Whether the inbox may revoke the record: a pending one that has no consent
+    /// and is neither expired nor closed.
+    ///
+    /// A record that passes this test and expires before the adapter reads it is
+    /// still revoked.
     #[must_use]
     pub fn permits_inbox_revocation(&self) -> bool {
         self.state == "pending"
@@ -221,39 +217,65 @@ impl RevocationView {
             && self.closed_at_ms.is_none()
     }
 
-    /// Whether the view shows a revoked, expired or closed record. The inbox
-    /// returns such a view without another write. The owner's revocation
-    /// decides on the stored record instead: it revokes a pending record at
-    /// any time and a consumed record inside its window, and returns the view
-    /// without a write for a revoked record and a consumed one whose window
-    /// ended.
+    /// Whether the record is revoked, so nothing can be approved under it.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.state == "revoked"
+    }
+
+    /// Whether the record is already revoked, expired or closed, so the inbox
+    /// answers with this view and writes nothing.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.state == "revoked" || self.expired || self.closed_at_ms.is_some()
+        self.is_revoked() || self.expired || self.closed_at_ms.is_some()
     }
 }
 
-/// A surface refusal with no consent material or underlying storage diagnostic.
+/// What the page of a pending entry shows of the revocation of its durable
+/// record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevocationControl {
+    /// The page has no access to durable records, or the inbox may not revoke this one.
+    Absent,
+    /// The lookup failed. A consent that needs a record must say so.
+    Unreadable,
+    /// The button that revokes the record.
+    Offered,
+    /// The record is revoked, so the page of a blocked request is served
+    /// instead.
+    Revoked,
+}
+
+/// A refused or failed revocation, without consent material or storage details.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationFailure {
-    /// The mapped error code.
+    /// The stable error code, such as `approval.not_found`.
     pub code: String,
-    /// A secret-free diagnostic, including whether revocation succeeds before an audit failure.
+    /// The text for the operator. After an audit failure it says that the record
+    /// is revoked.
     pub message: String,
 }
 
-/// Access to authenticated durable approvals, supplied by the serving binary.
+/// Access to the durable approvals, supplied by the serving binary.
 pub trait RevocationAccess: Send + Sync {
-    /// Reads an existing record through its nonce.
+    /// Reads the record that `nonce` selects.
     ///
     /// # Errors
-    /// Returns a mapped lookup refusal, including `approval.not_found`.
+    /// Refuses a record that is absent (`approval.not_found`) or cannot be read
+    /// and authenticated.
     fn lookup(&self, nonce: &str) -> Result<RevocationView, RevocationFailure>;
 
-    /// Revokes an existing record and appends its surface audit row.
+    /// Revokes the record and then appends the audit row of `origin`.
+    ///
+    /// The revocation comes first, because it only takes authority away and a
+    /// held audit log must not stop it.
+    ///
+    /// A record that needs no revocation returns its view without a row.
     ///
     /// # Errors
-    /// Returns a mapped facade refusal or an audit failure stating that the record is revoked.
+    /// Returns the refusal of the durable store, or an audit failure. After an
+    /// audit failure the record stays revoked, and a retry does not write the
+    /// missing row.
     fn revoke(
         &self,
         nonce: &str,
@@ -262,9 +284,11 @@ pub trait RevocationAccess: Send + Sync {
     ) -> Result<RevocationView, RevocationFailure>;
 
     /// [`Self::revoke`] for a request that holds `lock`, the exclusive
-    /// policy-state guard. An adapter whose write takes that lock writes
-    /// under `lock` instead. The default suits an adapter that takes no
-    /// policy-state lock.
+    /// policy-state guard.
+    ///
+    /// An adapter whose write takes that lock must write under `lock` instead,
+    /// because its own request holds the lock. The default suits an adapter that
+    /// takes no policy-state lock.
     ///
     /// # Errors
     /// As [`Self::revoke`].
@@ -280,17 +304,18 @@ pub trait RevocationAccess: Send + Sync {
     }
 }
 
-/// Where the consent audit row of a completed inbox consent went.
+/// Where the audit row of a completed consent is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentRowSource {
-    /// The approve that attested the entry wrote the row to the audit log.
+    /// This request wrote the row to the audit log or its outbox. The publication
+    /// handoff names a queued row.
     Written,
-    /// The entry was attested before this request, which writes no row.
+    /// An earlier request attested the entry; this one writes no row.
     Recovered,
 }
 
-/// The stored consent of an attested value entry, verified under the policy
-/// guard of the request while it held the pending store.
+/// The stored consent of an attested value entry, verified under the policy guard
+/// while the request held the pending store.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct VerifiedConsent {
@@ -299,96 +324,126 @@ pub struct VerifiedConsent {
     /// The stored attestation bytes.
     pub attestation: [u8; 32],
     /// The stored presence receipt.
-    pub receipt: MainnetPresenceReceipt,
-    /// The entry's signed process identifier.
+    pub receipt: PresenceReceipt,
+    /// The operating-system user that the entry is bound to.
     pub process_uid: String,
-    /// The entry's verified publication handoff. It is present exactly when
-    /// the recording publishes the entry's kind.
+    /// The verified publication handoff, which [`ConsentRecording::complete`]
+    /// gets exactly when the recording publishes the entry's kind.
     pub publication: Option<VerifiedConsentPublication>,
 }
 
 /// Durable consent of protected value approvals, supplied by the serving binary.
 ///
-/// A protected payment, claim, trustline or x402 approval reports its
-/// attestation only after [`Self::complete`] succeeds.
+/// A protected payment, claim, trustline or x402 approval answers as approved
+/// only after [`Self::complete`] succeeds.
+///
+/// A method that is called while the request holds the pending store must not
+/// take the window lock. The window lock is the policy-state lock: a request
+/// takes it before the pending store, and may already hold it.
 pub trait ConsentRecording: Send + Sync {
-    /// Reads authenticated durable origin without reserving or recording evidence.
+    /// Mark revocations and proven invalidations on inbox rows for display.
+    /// Recorders without durable state have none.
     ///
     /// # Errors
-    /// Integrity and unavailable inspection refuse; only authenticated absence is false.
-    fn has_protected_origin(&self, nonce: &str) -> Result<bool, WalletError>;
-    /// Reads durable revocation before attestation, without reserving evidence.
-    /// Authenticated absence leaves the existing compatibility path unchanged.
     ///
-    /// # Errors
-    /// Revoked records and unavailable or corrupt durable state refuse.
-    fn check_revocation(&self, nonce: &str) -> Result<(), WalletError>;
-    /// Checks that a durable record names this value entry before presence,
-    /// and for a published kind again before the row and before
-    /// [`Self::complete`], there through [`Self::precheck_completion`]. For a
-    /// kind the recording publishes, it also reacquires the record's consent
-    /// evidence reservation. The caller holds the inbox;
-    /// implementations inspect state without taking the window lock.
-    ///
-    /// # Errors
-    /// Returns `approval.not_found` without a record, the store refusal, and
-    /// for a published kind the scope readiness, evidence and capacity
-    /// refusals.
-    fn precheck(&self, entry: &PendingApproval) -> Result<(), WalletError>;
+    /// Returns the durable store's read error.
+    fn mark_inbox(&self, _views: &mut [PendingApprovalView]) -> Result<(), WalletError> {
+        Ok(())
+    }
 
-    /// Checks a published entry before [`Self::complete`]: [`Self::precheck`]
-    /// while its durable record holds no consent, and nothing more once the
-    /// record holds it, since the commit is already durable. The default runs
-    /// [`Self::precheck`].
+    /// Whether an authenticated durable record gives `nonce` a protected origin.
+    /// It records nothing.
     ///
     /// # Errors
-    /// The refusals of [`Self::precheck`].
+    /// Refuses a record that cannot be read or authenticated, so `false` always
+    /// means that no such record exists.
+    fn has_protected_origin(&self, nonce: &str) -> Result<bool, WalletError>;
+    /// Refuses a nonce whose durable record is revoked. A nonce without a
+    /// record passes.
+    ///
+    /// The check only reads: it reserves no evidence and writes nothing.
+    ///
+    /// # Errors
+    /// Refuses a revoked record with `approval.revoked`, and durable state that
+    /// is unavailable or corrupt.
+    fn check_revocation(&self, nonce: &str) -> Result<(), WalletError>;
+    /// Checks that a durable record names `entry`.
+    ///
+    /// It runs before the passkey ceremony, and for a published kind again before
+    /// the row. For a published kind it also reacquires the evidence reservation
+    /// of the record and returns it for a queued consent row. The caller holds
+    /// the pending store.
+    ///
+    /// # Errors
+    /// Returns `approval.not_found` without a record, or the refusal of the
+    /// store. A published kind also refuses for its scope readiness, evidence and
+    /// capacity.
+    fn precheck(&self, entry: &PendingApproval)
+    -> Result<Option<EvidenceReservation>, WalletError>;
+
+    /// Checks a published entry before [`Self::complete`]. The caller holds the
+    /// pending store.
+    ///
+    /// An implementation may skip [`Self::precheck`] once the record holds the
+    /// consent, because the commit is then durable.
+    ///
+    /// # Errors
+    /// As [`Self::precheck`].
     fn precheck_completion(&self, entry: &PendingApproval) -> Result<(), WalletError> {
-        self.precheck(entry)
+        self.precheck(entry).map(drop)
     }
 
     /// Whether consent to `kind` is published with its verified delivery.
-    /// Such a consent uses the strict attester, and [`Self::complete`]
-    /// receives its verified publication handoff.
+    ///
+    /// Such a consent uses the strict attester, and [`Self::complete`] receives
+    /// its publication handoff.
     fn publishes(&self, kind: ApprovedKind) -> bool;
 
-    /// Records `consent` in the durable record that names its nonce. The
-    /// request holds neither the pending store nor the policy guard, so the
+    /// Records `consent` in the durable record that names its nonce.
+    ///
+    /// A published consent needs that record. An unpublished consent without a
+    /// record may succeed without a write, for compatibility.
+    ///
+    /// The request holds neither the pending store nor the policy guard, so the
     /// implementation may take the window lock.
     ///
     /// # Errors
-    /// Returns the refusal of the durable read or commit.
+    /// Returns the refusal of the durable read or commit. A commit that another
+    /// process stops with the window lock must return
+    /// `approval.presence_policy_busy`, because a repeated request can succeed.
     fn complete(&self, consent: VerifiedConsent, row: ConsentRowSource) -> Result<(), WalletError>;
 }
 
-/// Authenticated intent lookup supplied by the serving binary.
+/// Authenticated lookup of the intent that an approval signs, supplied by the
+/// serving binary.
 pub trait IntentLookup: Send + Sync {
-    /// Reads the nonce's durable approval and operation under the current policy.
-    /// The caller holds no inbox lock. Missing canonical records must refuse.
+    /// Reads the intent of `nonce` under the policy `current`.
+    ///
+    /// `None` for an absent entry or one that signs no intent. An entry whose
+    /// canonical record is missing must refuse, because its consent would not
+    /// cover the intent. The caller does not hold the pending store.
     ///
     /// # Errors
-    /// Returns the typed refusal of the authenticated lookup.
+    /// Returns the refusal of the authenticated lookup.
     fn lookup(
         &self,
         nonce: &str,
-        current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+        current: &stellar_agent_core::approval::CurrentPresencePolicy,
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError>;
 }
 
-/// Whether consent to `kind` needs a durable record on this context's chain:
-/// a protected payment, claim, trustline or x402 approval.
-pub(crate) fn needs_durable_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    ctx.context.requirements().is_protected()
-        && matches!(
-            kind,
-            ApprovalKind::PaymentSimulated { .. }
-                | ApprovalKind::ClaimSimulated { .. }
-                | ApprovalKind::TrustlineSimulated { .. }
-                | ApprovalKind::X402Payment { .. }
-        )
+/// Whether consent to `kind` under `context` completes through
+/// [`ConsentRecording`]: a protected payment, claim, trustline or x402
+/// approval.
+pub(crate) fn needs_durable_consent(
+    context: &stellar_agent_core::approval::ApprovalContext,
+    kind: &ApprovalKind,
+) -> bool {
+    context.requirements().is_protected() && approved_kind(kind).is_some()
 }
 
-/// The durable record kind of a value approval kind.
+/// The durable record kind of a value approval; `None` for a kind without a
+/// durable record.
 fn approved_kind(kind: &ApprovalKind) -> Option<ApprovedKind> {
     match kind {
         ApprovalKind::PaymentSimulated { .. } => Some(ApprovedKind::Payment),
@@ -399,13 +454,17 @@ fn approved_kind(kind: &ApprovalKind) -> Option<ApprovedKind> {
     }
 }
 
-/// Whether retained entry metadata requires protected consent handling.
-/// These markers deny ordinary consent and floor-based collection; they do
-/// not authenticate the entry or authorize an approval.
+/// Whether `entry` holds traces of protected consent.
+///
+/// A trace denies ordinary consent and keeps a spent entry from being collected on
+/// its expiry alone. It does not authenticate the entry and never authorizes an
+/// approval.
 #[must_use]
 pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
-    matches!(entry.attestation_version, 5 | 6)
-        || entry.mainnet_presence.is_some()
+    matches!(
+        entry.attestation_version,
+        PROTECTED_ATTESTATION_VERSION | PROTECTED_INTENT_ATTESTATION_VERSION
+    ) || entry.mainnet_presence.is_some()
         || entry.consent_publication.is_some()
         || matches!(
             entry.attested_approver,
@@ -414,11 +473,17 @@ pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
         || entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest
 }
 
-/// Refuses ordinary consent when retained evidence requires protected handling.
-/// Evidence is a denial signal, never authority to approve.
+/// Refuses consent when the entry, its durable record or the stored profile calls
+/// for other protection than `context`.
+///
+/// On a standard context it reads the stored profile. A profile that gained
+/// protection while the server runs therefore refuses with
+/// `approval.presence_required`. Without a stored file the context decides.
 ///
 /// # Errors
-/// Refuses scope disagreement, unavailable origin inspection and retained protection.
+/// Refuses a scope mismatch and any protection that these sources show. Also
+/// refuses a stored profile that is unreadable or invalid, and a durable record
+/// that cannot be inspected.
 pub fn check_consent_origin(
     context: &stellar_agent_core::approval::ApprovalContext,
     store: &PendingApprovalStore,
@@ -445,12 +510,27 @@ pub fn check_consent_origin(
     {
         return Err(unavailable());
     }
+    if !context.requirements().is_protected() {
+        let stored = stellar_agent_core::profile::loader::default_profile_dir()
+            .map_err(stellar_agent_core::profile::loader::ProfileLoadError::NoStateDir)
+            .and_then(|dir| {
+                stellar_agent_core::profile::loader::read_stored_protections_on_disk(
+                    &context.profile_name,
+                    &dir,
+                )
+            })
+            .map_err(|error| WalletError::Validation(error.to_validation_error()))?;
+        if stored.is_some_and(stellar_agent_core::profile::ProtectionRequirements::is_protected) {
+            return Err(WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceRequired,
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Whether the context's recording publishes consent to `kind`.
 fn publishes_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    needs_durable_consent(ctx, kind)
+    needs_durable_consent(&ctx.context, kind)
         && ctx
             .consent
             .as_ref()
@@ -458,30 +538,40 @@ fn publishes_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
             .is_some_and(|(recording, kind)| recording.publishes(kind))
 }
 
-/// Checks the inbox's durable prerequisite without taking a window lock.
+/// Runs [`ConsentRecording::precheck`] for an entry that needs durable consent;
+/// any other entry passes with `None`.
 pub(crate) fn precheck_consent(
     ctx: &DecisionContext,
     entry: &PendingApproval,
-) -> Result<(), WalletError> {
-    if needs_durable_consent(ctx, &entry.kind) {
-        ctx.consent
-            .as_ref()
-            .ok_or(WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
-            ))?
-            .precheck(entry)?;
+) -> Result<Option<EvidenceReservation>, WalletError> {
+    if !needs_durable_consent(&ctx.context, &entry.kind) {
+        return Ok(None);
     }
-    Ok(())
+    ctx.consent
+        .as_ref()
+        .ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+        ))?
+        .precheck(entry)
 }
 
-/// Rechecks revocation for every protected durable kind, including unpublished consent.
-fn check_consent_revocation(
-    ctx: &DecisionContext,
+/// Refuses an entry whose durable record is revoked, also of a kind that is not
+/// published. An entry that needs no durable consent passes.
+///
+/// The caller runs it after its last wait for the audit log, so a revocation
+/// during that wait still counts.
+///
+/// # Errors
+/// Returns the refusal of [`ConsentRecording::check_revocation`], or
+/// `approval.presence_unavailable` when the entry needs durable consent and
+/// `recording` is `None`.
+pub fn check_consent_revocation(
+    context: &stellar_agent_core::approval::ApprovalContext,
     entry: &PendingApproval,
+    recording: Option<&dyn ConsentRecording>,
 ) -> Result<(), WalletError> {
-    if needs_durable_consent(ctx, &entry.kind) {
-        ctx.consent
-            .as_ref()
+    if needs_durable_consent(context, &entry.kind) {
+        recording
             .ok_or(WalletError::Approval(
                 stellar_agent_core::ApprovalFailure::PresenceUnavailable,
             ))?
@@ -490,36 +580,31 @@ fn check_consent_revocation(
     Ok(())
 }
 
-/// Verifies the stored attestation of the value entry `nonce` in `store`
-/// under `admission`, which the request took before the store. The check
-/// takes no lock of its own.
+/// Verifies the stored attestation of the value entry `nonce` under `admission`.
+///
+/// The caller took `admission` before `store`. The check takes no lock of its
+/// own.
 ///
 /// # Errors
-/// `approval.presence_invalid` for an entry without a decodable stored
-/// attestation and receipt or of another kind, and the refusals of
+/// Returns `approval.presence_invalid` for an entry of another kind or without a
+/// decodable attestation and receipt, and the refusals of
 /// [`verify_approval_admitted`].
 pub(crate) fn verified_consent(
     context: &stellar_agent_core::approval::ApprovalContext,
     store: &PendingApprovalStore,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
     nonce: &str,
     admission: &PolicyAdmission,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
 ) -> Result<VerifiedConsent, WalletError> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let invalid = || WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceInvalid);
     let entry = store.get(nonce).ok_or_else(invalid)?;
-    let attestation: [u8; 32] = entry
-        .attestation_blob_b64
-        .as_deref()
-        .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(invalid)?;
+    let attestation = entry.decoded_attestation_blob().ok_or_else(invalid)?;
     let receipt = entry.mainnet_presence.clone().ok_or_else(invalid)?;
     let kind = approved_kind(&entry.kind).ok_or_else(invalid)?;
     let expected = ApprovalExpectation {
         kind,
-        subject: stellar_agent_core::approval::mainnet_consent_subject(entry, &context.binding())?,
+        subject: stellar_agent_core::approval::presence_consent_subject(entry, &context.binding())?,
     };
     let now = timefmt::now_unix_ms().map_err(|_| {
         WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceUnavailable)
@@ -558,27 +643,30 @@ pub(crate) fn verified_consent(
     })
 }
 
-/// Completes the durable consent of the attested value entry `nonce` before
-/// its attestation is shown. It releases `store` for the context's intent
-/// lookup, which opens the inbox itself, and reopens the inbox after it. It
-/// verifies the stored proof under `admission`, as a consent to the looked-up
-/// intent when there is one.
-/// For a published kind it then runs [`ConsentRecording::precheck_completion`],
-/// which for a consent not yet committed proves the scope ready and
-/// reacquires the record's reservation, and verifies the entry's publication
-/// handoff. It then releases `store` and `admission` in that order and calls
-/// the context's [`ConsentRecording`].
+/// Completes the durable consent of the attested value entry `nonce`, before it
+/// is shown as approved.
+///
+/// The steps have a fixed order:
+///
+/// - `store` closes for the intent lookup, which opens the store itself. Then the
+///   store opens again.
+/// - The stored proof is verified under `admission`, for the looked-up intent
+///   when there is one. A published kind also passes
+///   [`ConsentRecording::precheck_completion`] and the check of its publication
+///   handoff.
+/// - The store and then `admission` are released, because
+///   [`ConsentRecording::complete`] takes the window lock.
 ///
 /// # Errors
-/// The refusals of [`verified_consent`], for a published kind those of
-/// [`ConsentRecording::precheck_completion`], the attestation key's refusals and
-/// `approval.attestation_invalid` for a missing, edited or foreign handoff,
-/// `approval.presence_unavailable` on a context without a
-/// [`ConsentRecording`], and the refusals of [`ConsentRecording::complete`].
+/// Returns the refusal of the step that failed; the entry stays attested. A
+/// pending store or window lock that another request holds refuses with
+/// `approval.presence_policy_busy`. A context without a [`ConsentRecording`]
+/// refuses with `approval.presence_unavailable`. A missing, edited or foreign
+/// handoff refuses with `approval.attestation_invalid`.
 pub(crate) fn complete_consent(
     ctx: &DecisionContext,
     store: PendingApprovalStore,
-    current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+    current: &stellar_agent_core::approval::CurrentPresencePolicy,
     nonce: &str,
     admission: PolicyAdmission,
     row: ConsentRowSource,
@@ -590,7 +678,7 @@ pub(crate) fn complete_consent(
         DEFAULT_RETRY_ATTEMPTS,
         DEFAULT_RETRY_BACKOFF,
     )
-    .map_err(|error| stellar_agent_core::approval::attest::record_error(&error))?;
+    .map_err(|error| store_busy_or(&error, record_error))?;
     let consent = check_consent_origin(
         &ctx.context,
         &store,
@@ -634,34 +722,78 @@ pub(crate) fn complete_consent(
     recording.complete(consent?, row)
 }
 
-/// [`complete_consent`] under the request's policy guard `admission`, which a
-/// mainnet approve always holds.
+/// Whether `error` reports a lock that another request holds, so a later
+/// request can succeed.
+#[must_use]
+pub fn is_policy_busy(error: &WalletError) -> bool {
+    matches!(
+        error,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::PresencePolicyBusy)
+    )
+}
+
+/// [`complete_consent`] of an attested entry under the guard that a protected
+/// approve holds. An entry that needs no durable consent passes.
+///
+/// A refusal leaves the entry attested, so a repeated approve or the stored
+/// page retries the completion.
 ///
 /// # Errors
-/// `approval.presence_policy_unavailable` without a guard, the refusals of
-/// the policy read, and those of [`complete_consent`].
+/// Returns `approval.presence_policy_busy` while another request holds the
+/// pending store or the window lock, and [`Outcome::Revoked`] for a
+/// revoked record. A missing guard and any other refusal answer
+/// [`Outcome::Unavailable`].
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Outcome"
+)]
 fn complete_admitted(
     ctx: &DecisionContext,
     store: PendingApprovalStore,
     nonce: &str,
     admission: Option<PolicyAdmission>,
     row: ConsentRowSource,
-) -> Result<(), WalletError> {
-    let admission = admission.ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
-    ))?;
-    let current = current_policy(ctx, Some(&admission))?;
-    complete_consent(ctx, store, &current, nonce, admission, row)
+) -> Result<(), Outcome> {
+    if !store
+        .get(nonce)
+        .is_some_and(|entry| needs_durable_consent(&ctx.context, &entry.kind))
+    {
+        return Ok(());
+    }
+    let completed = admission
+        .ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+        ))
+        .and_then(|admission| {
+            let current = current_policy(ctx, Some(&admission))?;
+            complete_consent(ctx, store, &current, nonce, admission, row)
+        });
+    completed.map_err(|error| {
+        tracing::warn!(code = %error.code(), "approve: consent completion failed");
+        match &error {
+            WalletError::Approval(stellar_agent_core::ApprovalFailure::Revoked { .. }) => {
+                Outcome::Revoked
+            }
+            error if is_policy_busy(error) => {
+                presence_refusal(error).unwrap_or(Outcome::Unavailable)
+            }
+            _ => Outcome::Unavailable,
+        }
+    })
 }
 
-/// The current policy, read through `admission` when the request holds one.
+/// The current policy, read through `admission` when the request holds one, so
+/// the request never takes the lock twice.
 fn current_policy(
     ctx: &DecisionContext,
     admission: Option<&PolicyAdmission>,
-) -> Result<stellar_agent_core::approval::CurrentMainnetApprovalPolicy, WalletError> {
-    let authority = ctx.mainnet_authority.as_ref().ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
-    ))?;
+) -> Result<stellar_agent_core::approval::CurrentPresencePolicy, WalletError> {
+    let authority = ctx
+        .presence_authority
+        .as_ref()
+        .ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+        ))?;
     let current = match admission {
         Some(admission) => authority.load_admitted(admission),
         None => authority.load_current_compare_only(),
@@ -670,46 +802,101 @@ fn current_policy(
     Ok(current)
 }
 
-/// The immutable inputs [`apply_decision`] needs to act on the store.
+/// What [`apply_decision`] needs to act on the store of one profile.
 ///
-/// The keyring store must already be initialised process-wide (via
-/// `stellar_agent_network::keyring::init_platform_keyring_store` or the test
-/// mock) before the first [`apply_decision`] call.
+/// The caller initializes the process-wide keyring store before the first
+/// [`apply_decision`] call, with
+/// `stellar_agent_network::keyring::init_platform_keyring_store` or a test mock.
 #[non_exhaustive]
 pub struct DecisionContext {
     revocation: Option<Arc<dyn RevocationAccess>>,
     consent: Option<Arc<dyn ConsentRecording>>,
     intent_lookup: Option<Arc<dyn IntentLookup>>,
-    /// Current signed authority for protected consent.
-    pub mainnet_authority: Option<stellar_agent_core::approval::MainnetApprovalAuthority>,
-    /// Serving profile context: the store name, the chain id, the endpoint host and
-    /// the enrolled signer; its binding enters every attestation.
+    /// The owner-signed approval policy of a protected profile. A protected
+    /// approve and a signed-origin reject or revocation read it again.
+    pub presence_authority: Option<stellar_agent_core::approval::PresenceApprovalAuthority>,
+    /// The serving profile. Its binding enters every attestation.
     pub context: stellar_agent_core::approval::ApprovalContext,
     /// Path to the profile's pending-approval store file.
     pub store_path: PathBuf,
     /// Keyring reference for the profile's attestation HMAC key.
     pub attestation_key_entry_ref: KeyringEntryRef,
-    /// The profile's owner coordinates. The attestation key load refuses a
-    /// key equal to the owner public key at any of them.
+    /// The owner keys of the profile. The attestation key load refuses a key
+    /// equal to one of them.
     pub owner: OwnerKeyContext,
-    /// Shared audit-log writer for the profile.
+    /// Acquires the audit sink of one decision.
     ///
-    /// Every approve and reject writes its row through this writer before the
-    /// decision is persisted, and a refused row refuses the decision with
-    /// [`Outcome::Unavailable`]. A poisoned mutex is never recovered: every
-    /// later decision refuses until the inbox restarts.
-    pub audit_writer: Arc<Mutex<AuditWriter>>,
-    /// Optional grant-store path override for the `ToolsetFirstInvokeGate`
-    /// branch. Production passes `None` (the path is resolved from the profile
-    /// name); integration tests pass `Some(temp_dir_path)` for isolation.
-    pub grant_store_path_override: Option<PathBuf>,
+    /// An approve or reject whose sink or row is refused answers
+    /// [`Outcome::Unavailable`]. A revocation writes its row through
+    /// [`RevocationAccess`] instead.
+    pub row_sink: OperatorRowSinkSource,
+    /// Where the toolset grants are stored; `None` derives the path from the
+    /// profile name.
+    grant_store_path_override: Option<PathBuf>,
+}
+
+/// Splits the inbox after the caller drops the pending store lock.
+/// A failed read leaves the display unchanged. Decisions check the record again.
+#[must_use]
+pub fn split_snapshot(
+    ctx: Option<&DecisionContext>,
+    mut snapshot: Vec<PendingApprovalView>,
+    include_expired: bool,
+) -> (Vec<PendingApprovalView>, Vec<PendingApprovalView>) {
+    snapshot.retain(|view| include_expired || !view.expired);
+    if let Some(recording) = ctx.and_then(|ctx| ctx.consent.as_ref())
+        && let Err(error) = recording.mark_inbox(&mut snapshot)
+    {
+        tracing::debug!(
+            code = error.code(),
+            "could not mark revoked and invalidated inbox requests"
+        );
+    }
+    snapshot
+        .into_iter()
+        .partition(PendingApprovalView::awaits_decision)
 }
 
 impl DecisionContext {
-    pub(crate) fn consent_recording(&self) -> Option<&dyn ConsentRecording> {
-        self.consent.as_deref()
+    /// What the page of the entry `nonce`, or the answer to a repeated decision,
+    /// says about its consent.
+    ///
+    /// It is settled when the entry is attested and unexpired, its attestation
+    /// decodes, its stored terms agree and its origin admits ordinary consent.
+    /// The attestation key is not read, because its keyring can ask the owner for
+    /// a password. The state therefore does not prove that the attestation
+    /// verifies.
+    #[must_use]
+    pub fn attested_consent_state(
+        &self,
+        store: &PendingApprovalStore,
+        nonce: &str,
+    ) -> ConsentState {
+        let now_ms = match timefmt::now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => {
+                tracing::warn!(%error, "consent state: system clock read failed");
+                return ConsentState::NotSettled;
+            }
+        };
+        store
+            .get(nonce)
+            .filter(|entry| {
+                let view = PendingApprovalView::from_entry(entry, now_ms);
+                view.attested
+                    && !view.expired
+                    && !matches!(view.summary, ApprovalSummaryView::Inconsistent { .. })
+                    && entry.decoded_attestation_blob().is_some()
+                    && check_consent_origin(&self.context, store, entry, self.consent.as_deref())
+                        .is_ok()
+            })
+            .map_or(ConsentState::NotSettled, |entry| {
+                ConsentState::settled(entry.attestation_for_agent())
+            })
     }
-    /// Installs the authenticated intent source used before opening the inbox.
+
+    /// Sets the intent lookup. Without one, no entry has an intent to show or
+    /// to consent to.
     #[must_use]
     pub fn with_intent_lookup(mut self, lookup: Arc<dyn IntentLookup>) -> Self {
         self.intent_lookup = Some(lookup);
@@ -719,214 +906,325 @@ impl DecisionContext {
     pub(crate) fn lookup_intent(
         &self,
         nonce: &str,
-        current: &stellar_agent_core::approval::CurrentMainnetApprovalPolicy,
+        current: &stellar_agent_core::approval::CurrentPresencePolicy,
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError> {
         self.intent_lookup
             .as_ref()
             .map_or(Ok(None), |lookup| lookup.lookup(nonce, current))
     }
 
-    /// Installs authenticated durable approval access for inbox revocation.
+    /// Sets the access to durable approvals. Without it every revocation answers
+    /// [`Outcome::Unavailable`].
     #[must_use]
     pub fn with_revocation_access(mut self, access: Arc<dyn RevocationAccess>) -> Self {
         self.revocation = Some(access);
         self
     }
 
-    /// Whether an authenticated pending page offers revocation.
+    /// What the durable record of the pending entry `nonce` lets its page offer.
     #[must_use]
-    pub fn permits_revocation(&self, nonce: &str) -> bool {
-        self.revocation.as_ref().is_some_and(|access| {
-            access
-                .lookup(nonce)
-                .is_ok_and(|view| view.permits_inbox_revocation())
-        })
+    pub(crate) fn revocation_control(&self, nonce: &str) -> (RevocationControl, Option<String>) {
+        let Some(access) = &self.revocation else {
+            return (RevocationControl::Absent, None);
+        };
+        match access.lookup(nonce) {
+            Ok(view) => {
+                let control = if view.is_revoked() {
+                    RevocationControl::Revoked
+                } else if view.permits_inbox_revocation() {
+                    RevocationControl::Offered
+                } else {
+                    RevocationControl::Absent
+                };
+                (control, view.business_id)
+            }
+            Err(error) => {
+                tracing::debug!(code = %error.code, "approval reference lookup failed");
+                (RevocationControl::Unreadable, None)
+            }
+        }
     }
 
-    /// Installs the durable consent of protected value approvals. A context
-    /// without it refuses their consent.
+    /// Sets the durable consent of protected value approvals. A context without
+    /// it refuses their consent.
     #[must_use]
     pub fn with_consent_recording(mut self, recording: Arc<dyn ConsentRecording>) -> Self {
         self.consent = Some(recording);
         self
     }
 
-    /// Supplies the authority that mainnet decisions reload before persistence.
+    /// Sets the owner-signed policy that a protected approve and a
+    /// signed-origin reject or revocation read again.
     #[must_use]
-    pub fn with_mainnet_authority(
+    pub fn with_presence_authority(
         mut self,
-        authority: stellar_agent_core::approval::MainnetApprovalAuthority,
+        authority: stellar_agent_core::approval::PresenceApprovalAuthority,
     ) -> Self {
-        self.mainnet_authority = Some(authority);
+        self.presence_authority = Some(authority);
         self
     }
 
-    /// Construct a decision context. Production callers pass `None` for
-    /// `grant_store_path_override`, and build `owner` with
-    /// [`OwnerKeyContext::for_profile`] from the serving profile and its name.
+    /// A context without revocation, durable consent, intent lookup or presence
+    /// authority.
+    ///
+    /// `owner` comes from [`OwnerKeyContext::for_profile`] for the serving
+    /// profile. `grant_store_path_override` is `None` in production; a test
+    /// passes its own path.
     #[must_use]
     pub fn new(
         context: stellar_agent_core::approval::ApprovalContext,
         store_path: PathBuf,
         attestation_key_entry_ref: KeyringEntryRef,
         owner: OwnerKeyContext,
-        audit_writer: Arc<Mutex<AuditWriter>>,
+        row_sink: OperatorRowSinkSource,
         grant_store_path_override: Option<PathBuf>,
     ) -> Self {
         Self {
             revocation: None,
             consent: None,
             intent_lookup: None,
-            mainnet_authority: None,
+            presence_authority: None,
             context,
             store_path,
             attestation_key_entry_ref,
             owner,
-            audit_writer,
+            row_sink,
             grant_store_path_override,
         }
     }
 }
 
-/// The outcome of an [`apply_decision`] call.
+/// A [`DecisionContext::row_sink`] that returns `writer` for every decision.
+#[cfg(any(test, feature = "test-helpers"))]
+#[must_use]
+pub fn shared_writer(writer: Arc<Mutex<AuditWriter>>) -> OperatorRowSinkSource {
+    Arc::new(move || Ok(OperatorRowSink::Writer(Arc::clone(&writer))))
+}
+
+/// A remote operator of a standard testnet profile, for tests that decide
+/// without a passkey ceremony.
+#[cfg(any(test, feature = "test-helpers"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::missing_panics_doc,
+    reason = "test fixture; a failed setup fails the test"
+)]
+pub mod remote_fixture {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use stellar_agent_core::approval::{
+        ApproverIdentity, OperatorApprovalCredential, OperatorApprovalCredentialStore,
+        OperatorCredentialSource, RemoteApprovalAuthority, VerifiedPasskeyAssertion,
+    };
+    use stellar_agent_core::profile::caip2::Caip2;
+    use stellar_agent_core::profile::schema::Profile;
+
+    use super::RequestIdentity;
+
+    const RP_ID: &str = "wallet.test.internal";
+
+    /// The credential id of `seed`.
+    #[must_use]
+    pub fn credential_id(seed: u8) -> String {
+        URL_SAFE_NO_PAD.encode([seed; 16])
+    }
+
+    /// Enables remote approval for the credentials `ids` in `profile` and
+    /// saves it as `name` in `dir`.
+    pub fn allow(name: &str, profile: &mut Profile, dir: &Path, ids: &[String]) {
+        profile.remote_approval = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "bind": "127.0.0.1:8443",
+                "rp_id": RP_ID,
+                "allowed_credentials": ids,
+            }))
+            .unwrap(),
+        );
+        stellar_agent_core::profile::loader::save_to_dir(name, profile, dir).unwrap();
+    }
+
+    /// Enrolls the credential `id` in the store at `path`.
+    pub fn enroll(path: &Path, id: &str) {
+        let mut key = [0x04; 65];
+        key[1] = 7;
+        OperatorApprovalCredentialStore::new(path.to_owned())
+            .enroll(OperatorApprovalCredential {
+                credential_id_b64url: id.to_owned(),
+                public_key_sec1_b64: URL_SAFE_NO_PAD.encode(key),
+                rp_id: RP_ID.to_owned(),
+                label: "device".to_owned(),
+                registered_at_unix_ms: 1,
+                sign_count: None,
+                source: OperatorCredentialSource::Enrolled,
+            })
+            .unwrap();
+    }
+
+    /// A requester whose assertion for `nonce` was verified for the credential
+    /// `id`, with its authorization read through `authority`.
+    #[must_use]
+    pub fn requester(authority: RemoteApprovalAuthority, id: &str, nonce: &str) -> RequestIdentity {
+        let assertion = VerifiedPasskeyAssertion::new_verified(nonce, Ok::<(), ()>(())).unwrap();
+        RequestIdentity::Remote {
+            identity: ApproverIdentity::from_verified_passkey_assertion(id, assertion),
+            authority: Arc::new(authority),
+            chain: Caip2::Testnet,
+            rp_id: RP_ID.to_owned(),
+        }
+    }
+}
+
+/// Approves `entry` under a fresh verified presence of the fixture
+/// credential, as the loopback inbox's assertion route does.
+#[cfg(any(test, feature = "test-helpers"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::missing_panics_doc,
+    reason = "test fixture; a failed setup fails the test"
+)]
+pub fn presence_approve(
+    ctx: &DecisionContext,
+    fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+    entry: &PendingApproval,
+) -> Outcome {
+    apply_decision(
+        ctx,
+        Decision::Approve {
+            nonce: entry.approval_nonce.clone(),
+            shown_view_digest: Some(approval_view_digest(entry, &ctx.context.binding()).unwrap()),
+        },
+        RequestIdentity::Presence(fixture.presence(entry, &fixture.current_policy())),
+    )
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl DecisionContext {
+    /// The writer of a context whose sink is a writer.
+    ///
+    /// # Panics
+    /// Panics when the sink refuses or is an outbox.
+    #[must_use]
+    #[allow(clippy::panic, reason = "a test fixture without a writer is a bug")]
+    pub fn writer_for_test(&self) -> Arc<Mutex<AuditWriter>> {
+        match (self.row_sink)() {
+            Ok(OperatorRowSink::Writer(writer)) => writer,
+            _ => panic!("the context's sink is a writer"),
+        }
+    }
+}
+
+/// The result of [`apply_decision`].
 ///
-/// All variants are terminal, non-secret status values the HTTP layer maps onto
-/// a JSON response. No raw error strings from the core approval layer are
-/// propagated to the client.
+/// Only [`Self::RevocationRefused`] carries the text of a lower layer, which its
+/// adapter keeps free of secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Outcome {
-    /// The durable record's secret-free revocation result, including a successful no-op.
-    Revocation(RevocationView),
-    /// A durable revocation or audit refusal.
+    /// The durable record after the revocation, or as it was when it needed none.
+    Revocation(Box<RevocationView>),
+    /// The waiting action belongs to an earlier signature of the policy.
+    PolicyResigned,
+    /// The stored action belongs to a former signer.
+    EnrolledSignerMismatch,
+    /// The durable store or its audit row refused the revocation.
     RevocationRefused(RevocationFailure),
-    /// The approval was attested (or, for gate/consent kinds, consent was
-    /// recorded). `attestation` is `Some` for payment-style kinds and `None`
-    /// for `ToolsetFirstInvokeGate` / `TrustlineClawbackOptIn`.
+    /// The approval is attested and, for a protected value entry, its durable
+    /// consent is complete.
     Attested {
-        /// The base64url attestation blob to surface to the agent, when any.
+        /// [`PendingApproval::attestation_for_agent`] of the entry.
         attestation: Option<String>,
-        /// Unix-ms expiry of the approved entry.
+        /// When the entry expires, in Unix milliseconds.
         expires_at_unix_ms: u64,
     },
-    /// A reject wrote (or confirmed) a tombstone for the nonce.
+    /// The grant of a toolset gate is recorded.
+    GrantActive,
+    /// The reject wrote a tombstone.
     Rejected,
-    /// The nonce was already resolved: attested, rejected, or absent. Carries
-    /// the previously-stored attestation blob when one exists, so a lost
-    /// success response can be re-shown without re-attesting.
+    /// The entry was already attested, rejected or spent. A reject of an absent
+    /// nonce answers this too.
     AlreadyResolved {
-        /// The already-stored attestation blob, when present.
-        attestation: Option<String>,
+        /// What the page of the entry shows, so a repeated approve recovers a
+        /// lost answer without a second attestation.
+        consent: ConsentState,
     },
-    /// The entry has expired and can no longer be approved.
+    /// The waiting time of the entry has ended.
     Expired,
-    /// The store is locked by another writer after the bounded retry window.
+    /// Another process holds the store lock through the bounded retry; the
+    /// request can be repeated.
     Busy,
-    /// The store or a dependency could not be reached (I/O, keyring, clock).
+    /// The store, keyring, audit log, clock or another dependency failed.
+    ///
+    /// A failed durable consent also answers this, unless a lock is busy or the
+    /// record is revoked. Its entry stays attested.
     Unavailable,
-    /// The entry was created by a different OS user than the caller.
+    /// The entry belongs to another operating-system user, or the credential of a
+    /// remote requester is not authorized for it.
     UserMismatch,
-    /// This request belongs to another profile or network.
+    /// The request belongs to another profile, network or entry.
     BindingMismatch,
-    /// No entry with this nonce exists.
+    /// No entry has this nonce. A reject answers [`Self::AlreadyResolved`]
+    /// instead.
     NotFound,
-    /// The entry's kind is not one the attest path supports (for example a
-    /// passkey kind, whose interactive flow lives in the WebAuthn bridge).
+    /// The durable record of the entry is revoked, so nothing can be approved
+    /// under it.
+    ///
+    /// The request attested nothing and wrote no row, unless the revocation came
+    /// between the attestation and its durable consent.
+    Revoked,
+    /// An approve cannot attest this kind, for example a passkey request, which
+    /// the WebAuthn bridge handles.
     WrongKind,
-    /// The entry's stored digest is not the digest of what it shows, or its
-    /// envelope does not decode, so no surface can show what an attestation
-    /// would approve. Nothing is attested and no row is written.
+    /// The stored digest does not match what the entry shows, or its envelope
+    /// does not decode. No page can then show what an attestation would approve,
+    /// so nothing is attested and no row is written.
     Inconsistent,
-    /// A remote requester the profile's current authorization does not
-    /// admit: its credential is absent from `allowed_credentials` or from the
-    /// operator-credential store, remote approval is disabled, or the
-    /// authorization cannot be read. Nothing was attested and no row written.
+    /// The requester may not make this decision; nothing changed and no row was
+    /// written.
+    ///
+    /// A remote credential is not in the current allowlist and credential store,
+    /// or its authorization is disabled or unreadable. A revocation also answers
+    /// this for a requester other than the inbox or the signed origin, and for a
+    /// record that it may not revoke.
     Unauthorized,
-    /// Protected consent this surface cannot record, or an approve on any
-    /// chain whose page showed other terms than the current entry holds
-    /// (`approval.presence_changed`, see [`consent_changed`]). `code` is the
-    /// stable `approval.*` code and `message` its fixed text, both from the
-    /// fixed presence refusal table. Nothing was attested and no row written.
+    /// A refusal of protected consent, or an approve whose page showed other
+    /// terms than the entry holds ([`consent_changed`]).
+    ///
+    /// The request attested nothing and wrote no row, with one exception: a
+    /// busy refusal can also mean that the entry is attested and its durable
+    /// consent is still open. A repeated approve then retries it.
     PresenceRefused {
         /// The stable `approval.*` code.
         code: &'static str,
-        /// The fixed operator-facing message of the code.
+        /// The fixed message of the code.
         message: &'static str,
     },
 }
 
-/// The mainnet presence refusal of `error`, when it is one: its stable code
-/// and fixed message.
+/// The presence refusal that `error` reports; `None` for any other error.
 ///
-/// The table is fixed text, so a refusal carries no detail of the failure
-/// and needs no `Clone` or `Eq` on the error.
+/// The message is fixed text
+/// ([`stellar_agent_core::ApprovalFailure::presence_refusal_message`]), so the
+/// answer carries no detail of the failure.
 #[must_use]
 pub(crate) fn presence_refusal(error: &WalletError) -> Option<Outcome> {
-    use stellar_agent_core::ApprovalFailure as F;
     let WalletError::Approval(failure) = error else {
         return None;
     };
-    let message = match failure {
-        F::PresenceRequired => {
-            "Mainnet consent requires a verified assertion from an approval credential in the \
-             owner-signed policy; use the local passkey approval page."
-        }
-        F::PresenceInvalid => {
-            "The mainnet presence assertion is invalid; start a new approval ceremony."
-        }
-        F::PresenceChanged => {
-            "The consent details have changed; reload the approval page and review them again."
-        }
-        F::PresenceExpired => {
-            "The mainnet presence challenge has expired; start a new approval ceremony."
-        }
-        F::PresenceConsumed => {
-            "The mainnet presence challenge is unavailable or already used; start a new \
-             approval ceremony."
-        }
-        F::PresencePolicyUnavailable => {
-            "The current owner-signed mainnet approval policy cannot be verified; restore a \
-             valid policy and start a new approval ceremony."
-        }
-        F::PresencePolicyBusy => {
-            "The owner-signed mainnet approval policy is in use by another request; retry the \
-             request."
-        }
-        F::PresenceBrowserRequired => {
-            "Mainnet consent requires a local browser with WebAuthn user verification; no \
-             approval is recorded."
-        }
-        F::PresenceUnavailable => {
-            "The mainnet presence ceremony cannot start or complete; no approval is recorded."
-        }
-        F::PresenceCanceled => "Mainnet consent is canceled; no approval is recorded.",
-        F::MainnetRemoteUnsupported => {
-            "Mainnet consent uses the local passkey page; remote approval is \
-             unavailable for mainnet."
-        }
-        F::ListenerPolicyStale => {
-            "The approval listener serves an earlier owner-signed mainnet policy; restart it \
-             under the current policy."
-        }
-        F::OriginSignedRemote => {
-            "The owner-signed policy serves mainnet consent at its approval origin; approve \
-             there."
-        }
-        _ => return None,
-    };
     Some(Outcome::PresenceRefused {
         code: failure.code(),
-        message,
+        message: failure.presence_refusal_message()?,
     })
 }
 
-/// The refusal of an approve whose page showed other terms than the entry
-/// it would attest: `approval.presence_changed`, with its fixed text.
+/// The refusal `approval.presence_changed` of an approve whose view digest is
+/// missing, malformed or not that of the current entry.
 ///
-/// Both inboxes answer it, before any keyring read, row or store write, for
-/// a view digest that is absent, malformed, or not the digest of the
-/// current entry. Reloading the page renders the current entry and its
-/// digest.
+/// An approve answers it before its audit row. A reload of the page shows the
+/// current entry and its digest.
 #[must_use]
 pub fn consent_changed() -> Outcome {
     tracing::warn!("approve: the page showed other terms than the pending entry holds");
@@ -936,19 +1234,17 @@ pub fn consent_changed() -> Outcome {
     .unwrap_or(Outcome::Unavailable)
 }
 
-/// The body of an approve request: the digest its page rendered.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShownViewDigest {
     view_digest: String,
 }
 
-/// The view digest an approve request body names: the JSON object
+/// Reads the view digest from an approve request, the JSON object
 /// `{"view_digest":"<64 hex>"}`.
 ///
-/// Any other body, including an empty one, a `null` digest, an unknown
-/// member or a digest that is not 64 hex characters, is `None`, which the
-/// approve refuses.
+/// An empty body, a `null` digest, an unknown member and a digest that is not
+/// 64 hex digits all give `None`, which the approve refuses.
 #[must_use]
 pub fn shown_view_digest(body: &[u8]) -> Option<[u8; 32]> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -959,8 +1255,7 @@ pub fn shown_view_digest(body: &[u8]) -> Option<[u8; 32]> {
     decode_sha256_hex(&request.view_digest).ok()
 }
 
-/// The mainnet presence refusals, each with the stable code
-/// [`presence_refusal`] answers it with.
+/// Every failure that [`presence_refusal`] answers.
 fn presence_refusals() -> [stellar_agent_core::ApprovalFailure; 13] {
     use stellar_agent_core::ApprovalFailure as F;
     [
@@ -974,14 +1269,13 @@ fn presence_refusals() -> [stellar_agent_core::ApprovalFailure; 13] {
         F::PresenceBrowserRequired,
         F::PresenceUnavailable,
         F::PresenceCanceled,
-        F::MainnetRemoteUnsupported,
+        F::PresenceRemoteUnsupported,
         F::ListenerPolicyStale,
         F::OriginSignedRemote,
     ]
 }
 
-/// The presence refusal whose stable code is `code`, or `None` for a code
-/// that is not one.
+/// The presence refusal whose stable code is `code`.
 #[must_use]
 pub(crate) fn presence_refusal_failure(code: &str) -> Option<stellar_agent_core::ApprovalFailure> {
     presence_refusals()
@@ -989,40 +1283,46 @@ pub(crate) fn presence_refusal_failure(code: &str) -> Option<stellar_agent_core:
         .find(|failure| failure.code() == code)
 }
 
-/// The outcome of an entry check that refused a mainnet presence request, as
-/// the inbox decision routes answer it.
+/// The outcome of an entry check that refused.
 ///
-/// An unknown, expired, rejected, spent, mismatched or inconsistent entry
-/// keeps its decision outcome; an entry that already holds a consent cannot
-/// take another ceremony; any other failure is unavailable.
+/// An attested, rejected or spent entry answers [`Outcome::AlreadyResolved`]
+/// without its approval, which only a repeated approve recovers. A failure
+/// without its own outcome answers [`Outcome::Unavailable`].
 #[must_use]
 pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
     use stellar_agent_core::ApprovalFailure as F;
-    let WalletError::Approval(failure) = error else {
-        return Outcome::Unavailable;
+    let failure = match error {
+        WalletError::Validation(
+            stellar_agent_core::error::ValidationError::OperationPolicyResigned,
+        ) => return Outcome::PolicyResigned,
+        WalletError::Auth(stellar_agent_core::error::AuthError::EnrolledSignerMismatch {
+            ..
+        }) => return Outcome::EnrolledSignerMismatch,
+        WalletError::Approval(failure) => failure,
+        _ => return Outcome::Unavailable,
     };
     match failure {
         F::NotFound { .. } => Outcome::NotFound,
+        F::Revoked { .. } => Outcome::Revoked,
         F::Expired { .. } => Outcome::Expired,
-        F::Rejected { .. } | F::Consumed { .. } => Outcome::AlreadyResolved { attestation: None },
+        F::AlreadyAttested { .. } | F::Rejected { .. } | F::Consumed { .. } => {
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled,
+            }
+        }
         F::UserMismatch { .. } => Outcome::UserMismatch,
         F::BindingMismatch { .. } => Outcome::BindingMismatch,
         F::WrongKind { .. } => Outcome::WrongKind,
         F::EntryInconsistent { .. } => Outcome::Inconsistent,
-        F::AlreadyAttested { .. } => presence_refusal(&WalletError::Approval(F::PresenceConsumed))
-            .unwrap_or(Outcome::Unavailable),
         _ => Outcome::Unavailable,
     }
 }
 
-/// Apply one operator [`Decision`] against the profile's approval store, on
-/// behalf of `requester`.
+/// Applies `decision` on behalf of `requester`.
 ///
-/// This is synchronous file/keyring I/O plus at most one audit write — no
-/// network — matching the CLI `approve` command's in-async-fn synchronous
-/// house style. All authentication and CSRF checks happen at the HTTP boundary
-/// before this is called; `requester` says WHO is deciding, not whether they
-/// were authenticated.
+/// The caller has authenticated the request as `requester` and checked its CSRF
+/// value; this function checks neither. It blocks the thread on file and
+/// keyring access.
 ///
 /// # Panics
 ///
@@ -1043,15 +1343,12 @@ pub fn apply_decision(
     }
 }
 
-/// [`apply_decision`] for a request that holds `admission`, from
-/// [`stellar_agent_core::approval::MainnetApprovalAuthority::admit`] or,
-/// for a revocation,
-/// [`stellar_agent_core::approval::MainnetApprovalAuthority::admit_exclusive`].
+/// [`apply_decision`] for a request that holds `admission`, which must be
+/// exclusive for a revocation.
 ///
-/// Every policy read of the decision runs through the guard, and a
-/// revocation writes its durable record under the exclusive guard. An
-/// approve releases the guard before its durable consent commit, which
-/// takes the window lock. The decision takes no other policy-state lock.
+/// Every policy read and the write of a revocation run under that guard, so the
+/// request never takes the policy-state lock twice. An approve releases the guard
+/// before its durable consent commit, which takes the window lock.
 pub(crate) fn apply_admitted_decision(
     ctx: &DecisionContext,
     decision: Decision,
@@ -1069,9 +1366,12 @@ pub(crate) fn apply_admitted_decision(
 }
 
 /// Revokes `nonce` under one exclusive policy-state guard, taken before the
-/// pending store. A request that holds `admission` passes it; otherwise a
-/// mainnet decision takes its own. The policy read and the durable write both
-/// run under that guard, so the lock is taken once and held throughout.
+/// pending store.
+///
+/// Without `admission` it takes its own guard when the context has a presence
+/// authority. The guard covers the policy read and the durable write, so no
+/// other writer changes the policy pin or the durable state between them. It
+/// does not stop an edit of the policy file, which each policy read verifies.
 fn apply_revoke(
     ctx: &DecisionContext,
     nonce: &str,
@@ -1094,7 +1394,7 @@ fn apply_revoke(
     #[cfg(any(test, feature = "test-helpers"))]
     revoke_hook::fire();
     let owned;
-    let admission = match (admission, &ctx.mainnet_authority) {
+    let admission = match (admission, &ctx.presence_authority) {
         (Some(admission), _) => Some(admission),
         (None, Some(authority)) => match authority.admit_exclusive() {
             Ok(admission) => {
@@ -1114,16 +1414,10 @@ fn apply_revoke(
         Ok(store) => store,
         Err(outcome) => return outcome,
     };
-    // The inbox entry gates authority; only the adapter selects the durable record.
-    let entry = match load_and_validate_entry(&store, nonce, &resolved.identity, &[]) {
-        Ok(entry) => entry,
-        Err(error) => return entry_outcome(&error),
-    };
-    if matches!(
-        entry.kind,
-        ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
-    ) {
-        return Outcome::Unauthorized;
+    // The pending entry decides who may revoke; the adapter alone selects the
+    // durable record.
+    if let Err(error) = load_open_entry(&store, nonce, &resolved.identity, &[]) {
+        return entry_outcome(&error);
     }
     let attribution = if let RequestIdentity::SignedOrigin(presence) = requester {
         if !ctx.context.requirements().is_protected() || presence.approval_nonce() != nonce {
@@ -1144,7 +1438,7 @@ fn apply_revoke(
         Err(error) => return Outcome::RevocationRefused(error),
     };
     if view.is_noop() {
-        return Outcome::Revocation(view);
+        return Outcome::Revocation(Box::new(view));
     }
     if !view.permits_inbox_revocation() {
         return Outcome::Unauthorized;
@@ -1154,7 +1448,7 @@ fn apply_revoke(
         None => access.revoke(nonce, resolved.surface, attribution.as_deref()),
     };
     match revoked {
-        Ok(view) => Outcome::Revocation(view),
+        Ok(view) => Outcome::Revocation(Box::new(view)),
         Err(error) => Outcome::RevocationRefused(error),
     }
 }
@@ -1192,21 +1486,23 @@ pub mod revoke_hook {
     }
 }
 
-/// A requester resolved against the current authorization.
+/// A requester with its current authorization.
 struct Resolved {
-    /// The identity the entry binding is checked against.
+    /// The identity that the entry must be bound to.
     identity: ApproverIdentity,
-    /// The allowlist as read for this decision; empty for a local requester.
+    /// The remote allowlist as read for this decision; empty for any other
+    /// requester.
     allowed_credentials: Vec<String>,
-    /// The surface the decision is attributed to.
     surface: Surface,
-    /// The approver the attestation authenticates.
     approver: AttestedApprover,
 }
 
 impl Resolved {
-    /// The operator credential ID the audit row redacts, for a remote
-    /// requester.
+    /// The credential ID that the `approval_attested_remote` row names in
+    /// redacted form.
+    ///
+    /// An approval by a passkey of the policy gives `None`: its row carries the
+    /// ceremony, which names the credential.
     fn operator_credential_id(&self) -> Option<&str> {
         match &self.approver {
             AttestedApprover::Remote {
@@ -1217,22 +1513,14 @@ impl Resolved {
     }
 }
 
-/// Resolves `requester` into the identity and allowlist to gate with, the
-/// surface to attribute the action to, and the approver to attest.
-///
-/// For [`RequestIdentity::Local`] and [`RequestIdentity::Mainnet`] this
-/// derives `ApproverIdentity::OsUid(process_uid_for_attestation())`, on the
-/// loopback surface. [`RequestIdentity::SignedOrigin`] derives the same
-/// identity on [`Surface::ServeRemote`] with the presence's mainnet passkey
-/// approver; its verified presence is the authorization. For
-/// [`RequestIdentity::Remote`] it reads the current authorization through
-/// [`authorize_remote`].
+/// Resolves who decides, on which surface, and which approver the attestation
+/// names.
 ///
 /// # Errors
 ///
-/// Returns `Err(Outcome::Unavailable)` if process-UID derivation fails for
-/// a requester bound by it, and `Err(Outcome::Unauthorized)` for a remote
-/// requester the current authorization does not admit.
+/// Returns [`Outcome::Unavailable`] when the user of this process cannot be
+/// determined, and [`Outcome::Unauthorized`] for a remote requester that the
+/// current authorization does not admit.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Outcome for a derivation failure"
@@ -1247,7 +1535,7 @@ fn resolve_requester(requester: &RequestIdentity) -> Result<Resolved, Outcome> {
             })
     };
     match requester {
-        RequestIdentity::Local | RequestIdentity::Mainnet(_) => Ok(Resolved {
+        RequestIdentity::Local | RequestIdentity::Presence(_) => Ok(Resolved {
             identity: process_identity()?,
             allowed_credentials: Vec::new(),
             surface: Surface::Serve,
@@ -1275,15 +1563,16 @@ fn resolve_requester(requester: &RequestIdentity) -> Result<Resolved, Outcome> {
     }
 }
 
-/// Reads a remote requester's authorization from disk now and returns its
-/// credential ID and the current allowlist. A local requester needs none and
-/// returns an empty ID and list.
+/// Reads the authorization of a remote requester from disk and returns its
+/// credential ID and the current allowlist.
+///
+/// Any other requester needs none and gets an empty ID and list.
 ///
 /// # Errors
 ///
-/// `Err(Outcome::Unauthorized)` when the identity is not a passkey
-/// credential, or when the current profile and operator-credential store do
-/// not admit it for the listener's chain and relying-party ID.
+/// Returns [`Outcome::Unauthorized`] for an identity that is not a passkey. It
+/// returns the same when the current profile and credential store do not admit
+/// the credential for the listener's chain and relying-party ID.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Outcome"
@@ -1320,35 +1609,41 @@ fn authorize_remote(requester: &RequestIdentity) -> Result<(String, Vec<String>)
 
 #[cfg(test)]
 pub(crate) mod wait_hook {
-    //! Runs a test action where a decision waits: right after approve's
-    //! attestation key loads, standing in for an interactive keyring prompt,
-    //! and after reject prepares its audit row, before its final authorization
-    //! read. A revocation during writer acquisition, drain, or rotation must
-    //! refuse the rejection.
+    //! Runs a test action right after a decision waited, before the checks
+    //! that follow the wait.
 
     use std::cell::RefCell;
 
+    type Action = Box<dyn FnOnce()>;
+
+    /// A wait of a decision.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Wait {
+        /// The keyring read of an approve's attestation key, which can ask
+        /// the owner for a password.
+        Key,
+        /// The acquisition, drain or rotation of the audit sink, which an
+        /// approve and a reject share.
+        AuditSink,
+    }
+
     thread_local! {
-        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static HOOK: RefCell<Option<(Wait, Action)>> = const { RefCell::new(None) };
     }
 
-    /// Installs `action` for the next decision wait on this thread.
-    pub(crate) fn install(action: impl FnOnce() + 'static) {
-        HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(action)));
+    /// Installs `action` for the end of the next `wait` on this thread.
+    pub(crate) fn install(wait: Wait, action: impl FnOnce() + 'static) {
+        HOOK.with(|hook| *hook.borrow_mut() = Some((wait, Box::new(action))));
     }
 
-    pub(super) fn fire() {
-        if let Some(action) = HOOK.with(|hook| hook.borrow_mut().take()) {
+    pub(super) fn fire(ended: Wait) {
+        let action = HOOK.with(|hook| hook.borrow_mut().take_if(|(wait, _)| *wait == ended));
+        if let Some((_, action)) = action {
             action();
         }
     }
 }
 
-/// Opens the profile's approval store, mapping [`ApprovalError::WriterLocked`]
-/// and any other open failure directly onto a terminal [`Outcome`].
-///
-/// Every store open in this module goes through this helper so the two
-/// action paths share one lock-contention / unavailable mapping.
 fn open_store(ctx: &DecisionContext, op: &'static str) -> Result<PendingApprovalStore, Outcome> {
     open_with_retry(
         &ctx.store_path,
@@ -1364,9 +1659,27 @@ fn open_store(ctx: &DecisionContext, op: &'static str) -> Result<PendingApproval
     })
 }
 
-/// Compares the structured approval code independently of operator-facing text.
-fn approval_code_is(err: &WalletError, code: &str) -> bool {
-    err.code() == code
+fn is_already_attested(err: &WalletError) -> bool {
+    matches!(
+        err,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::AlreadyAttested { .. })
+    )
+}
+
+/// The answer when the entry is not, or no longer, the pending entry that the
+/// page showed.
+fn shown_entry_refusal(error: &WalletError) -> Outcome {
+    if matches!(
+        error,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceChanged)
+    ) {
+        return consent_changed();
+    }
+    let outcome = presence_refusal(error).unwrap_or_else(|| entry_outcome(error));
+    if outcome == Outcome::Unavailable {
+        tracing::warn!(%error, "approve: entry validation failed");
+    }
+    outcome
 }
 
 fn apply_approve(
@@ -1384,13 +1697,13 @@ fn apply_approve(
         && matches!(requester, RequestIdentity::Remote { .. })
     {
         return presence_refusal(&WalletError::Approval(
-            stellar_agent_core::ApprovalFailure::MainnetRemoteUnsupported,
+            stellar_agent_core::ApprovalFailure::PresenceRemoteUnsupported,
         ))
         .unwrap_or(Outcome::Unavailable);
     }
     let presence_bearing = matches!(
         requester,
-        RequestIdentity::Mainnet(_) | RequestIdentity::SignedOrigin(_)
+        RequestIdentity::Presence(_) | RequestIdentity::SignedOrigin(_)
     );
     if ctx.context.requirements().is_protected() && !presence_bearing {
         return presence_refusal(&WalletError::Approval(
@@ -1398,9 +1711,9 @@ fn apply_approve(
         ))
         .unwrap_or(Outcome::Unavailable);
     }
-    // A protected approve reads the policy and verifies consent under one
-    // shared guard, taken before the pending store.
-    let admission = match (admission, &ctx.mainnet_authority) {
+    // One shared guard, taken before the pending store, covers the policy read
+    // and the verification of the consent.
+    let admission = match (admission, &ctx.presence_authority) {
         (None, Some(authority)) if ctx.context.requirements().is_protected() => {
             match authority.admit() {
                 Ok(admission) => Some(admission),
@@ -1420,8 +1733,8 @@ fn apply_approve(
     };
 
     if let Some(entry) = store.get(nonce) {
-        // Missing recording refuses before origin inspection or any key read.
-        if ctx.consent.is_none() && needs_durable_consent(ctx, &entry.kind) {
+        // Without a recording the approve refuses before any keyring read.
+        if ctx.consent.is_none() && needs_durable_consent(&ctx.context, &entry.kind) {
             tracing::warn!("approve: no durable consent recording for a protected value approval");
             return Outcome::Unavailable;
         }
@@ -1439,74 +1752,43 @@ fn apply_approve(
     ) {
         Ok(e) => e,
         Err(e) => {
-            if approval_code_is(&e, "approval.user_mismatch") {
-                return Outcome::UserMismatch;
+            if !is_already_attested(&e) {
+                return shown_entry_refusal(&e);
             }
-            if approval_code_is(&e, "approval.expired") {
-                return Outcome::Expired;
+            // The stored approval answers again, so a lost response needs no
+            // second attestation.
+            let consent = ctx.attested_consent_state(&store, nonce);
+            if !ctx.context.requirements().is_protected() {
+                return Outcome::AlreadyResolved { consent };
             }
-            if approval_code_is(&e, "approval.not_found") {
-                return Outcome::NotFound;
+            // A repeated approve completes the durable consent that an earlier
+            // approve left open.
+            if let Err(outcome) =
+                complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Recovered)
+            {
+                return outcome;
             }
-            if approval_code_is(&e, "approval.already_attested") {
-                if ctx.context.requirements().is_protected() {
-                    // A repeated approve of a value entry completes the
-                    // durable consent an earlier approve may have left.
-                    if store
-                        .get(nonce)
-                        .is_some_and(|entry| needs_durable_consent(ctx, &entry.kind))
-                    {
-                        let completed = complete_admitted(
-                            ctx,
-                            store,
-                            nonce,
-                            admission,
-                            ConsentRowSource::Recovered,
-                        );
-                        if let Err(error) = completed {
-                            tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                            return Outcome::Unavailable;
-                        }
-                    }
-                    return presence_refusal(&WalletError::Approval(
-                        stellar_agent_core::ApprovalFailure::PresenceConsumed,
-                    ))
-                    .unwrap_or(Outcome::Unavailable);
-                }
-                // Recoverable lost-response re-show: return the already-stored
-                // blob without re-attesting.
-                let attestation = store
-                    .get(nonce)
-                    .and_then(|e| e.attestation_blob_b64.clone());
-                return Outcome::AlreadyResolved { attestation };
-            }
-            tracing::warn!(error = %e, "approve: entry validation failed");
-            return Outcome::Unavailable;
+            return presence_refusal(&WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceConsumed,
+            ))
+            .unwrap_or(Outcome::Unavailable);
         }
     };
 
-    // The approve attests only what the page rendered: the digest the request
-    // returned must be the digest of the entry validated above. No digest
-    // refuses as a stale one does.
-    match approval_view_digest(&entry, &ctx.context.binding()) {
-        Ok(current) if shown_view_digest == Some(current) => {}
-        Ok(_) => return consent_changed(),
-        Err(error) => return entry_outcome(&error),
+    // Attest only what the page rendered. A missing digest refuses like a stale
+    // one.
+    if let Err(error) = check_shown_terms(&entry, &ctx.context.binding(), shown_view_digest) {
+        return shown_entry_refusal(&error);
     }
     if publishes_consent(ctx, &entry.kind)
         && let Err(error) = precheck_consent(ctx, &entry)
     {
         return entry_outcome(&error);
     }
-    // Release the store lock BEFORE the keyring read: `load_attestation_key`
-    // can block on an interactive platform-keychain prompt, and holding the
-    // advisory file lock across that wait would starve the agent's own
-    // simulate/insert calls on this profile's store for the prompt's
-    // duration. The entry is already validated, compared with the page and
-    // cloned above; a concurrent mutation of this exact nonce between here
-    // and the re-open below (attest, reject, replacement or removal by
-    // another process) is caught by `attest_and_persist`'s own store-level
-    // re-check, never silently overwritten.
+    // Release the store lock before the keyring read. The keyring can prompt
+    // the owner, and the lock would block the agent's own requests on this
+    // store until the prompt ends. Another process can change the entry in that
+    // time, so every check runs again on the entry read after the wait.
     drop(store);
 
     let key = match load_attestation_key(&ctx.attestation_key_entry_ref, &ctx.owner) {
@@ -1521,7 +1803,7 @@ fn apply_approve(
         }
     };
     #[cfg(test)]
-    wait_hook::fire();
+    wait_hook::fire(wait_hook::Wait::Key);
 
     let mut store = match open_store(ctx, "approve-persist") {
         Ok(s) => s,
@@ -1533,66 +1815,89 @@ fn apply_approve(
     {
         return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
     }
-    // A published consent attests only while its evidence reservation still
-    // holds: the precheck reacquires it before the row.
-    let publishes = publishes_consent(ctx, &entry.kind);
-    if publishes && let Err(error) = precheck_consent(ctx, &entry) {
-        tracing::warn!(code = %error.code(), "approve: consent admission refused");
-        return entry_outcome(&error);
-    }
-
-    // The consent row is written before the attestation is persisted, so a
-    // writer that cannot be used refuses the decision. A poisoned mutex may
-    // guard a writer left mid-append; it is never recovered, and every later
-    // decision refuses until the inbox restarts.
-    let Ok(mut writer) = ctx.audit_writer.lock() else {
-        tracing::error!(
-            event_kind = audit_event_kind(resolved.operator_credential_id(), true),
-            "approve: audit writer mutex poisoned; refusing the decision until the inbox \
-             restarts"
-        );
-        return Outcome::Unavailable;
+    let entry = match reload_shown_entry(
+        &store,
+        nonce,
+        &resolved.identity,
+        &resolved.allowed_credentials,
+        &ctx.context.binding(),
+        shown_view_digest,
+    ) {
+        Ok(entry) => entry,
+        Err(error) if is_already_attested(&error) => {
+            // Another process attested the entry during the key wait, so this
+            // request writes no row. The stored approval is the answer once the
+            // durable consent is complete.
+            let consent = ctx.attested_consent_state(&store, nonce);
+            return match complete_admitted(
+                ctx,
+                store,
+                nonce,
+                admission,
+                ConsentRowSource::Recovered,
+            ) {
+                Ok(()) => Outcome::AlreadyResolved { consent },
+                Err(outcome) => outcome,
+            };
+        }
+        Err(error) => return shown_entry_refusal(&error),
     };
-
-    // The key load above may have waited on a keyring prompt, and the writer
-    // lock on other decisions: read the authorization again, immediately
-    // before the row and the attestation are persisted.
-    if let Err(outcome) = authorize_remote(&requester) {
-        return outcome;
-    }
-
-    if let Some(entry) = store.get(nonce)
-        && let Err(error) =
-            check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
-    {
-        return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
-    }
-    // Keyring and writer waits may outlive a durable revocation.
-    if let Err(error) = check_consent_revocation(ctx, &entry) {
-        return entry_outcome(&error);
-    }
-    let grant_override = ctx.grant_store_path_override.clone();
-    let profile_name = ctx.context.profile_name.as_str();
-    let current = if presence_bearing {
-        match current_policy(ctx, admission.as_ref()) {
-            Ok(current) => Some(current),
-            Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
+    // A published consent attests only while its evidence reservation holds, so
+    // the precheck reacquires it before the row.
+    let publishes = publishes_consent(ctx, &entry.kind);
+    let reservation = if publishes {
+        match precheck_consent(ctx, &entry) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                tracing::warn!(code = %error.code(), "approve: consent admission refused");
+                return entry_outcome(&error);
+            }
         }
     } else {
         None
     };
+
+    // The attester writes the row before it persists the attestation, so a sink
+    // that cannot be used refuses the decision.
+    let event_kind = audit_event_kind(resolved.operator_credential_id(), true);
+    let sink = match acquire_sink(ctx, event_kind) {
+        Ok(sink) => sink.with_evidence_reservation(reservation),
+        Err(outcome) => return outcome,
+    };
+    let mut guard = None;
+    let audit = match prepare_row(&sink, &mut guard, event_kind) {
+        Ok(audit) => audit,
+        Err(outcome) => return outcome,
+    };
+
+    // The remote credential, the profile and the durable record can change
+    // while the keyring and the audit log wait. The row is prepared, so no wait
+    // for the log follows these checks.
+    if let Err(outcome) = authorize_remote(&requester) {
+        return outcome;
+    }
+    if let Err(error) = check_consent_origin(&ctx.context, &store, &entry, ctx.consent.as_deref()) {
+        return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
+    }
+    if let Err(error) = check_consent_revocation(&ctx.context, &entry, ctx.consent.as_deref()) {
+        return entry_outcome(&error);
+    }
+    let grant_override = ctx.grant_store_path_override.clone();
+    let profile_name = ctx.context.profile_name.as_str();
+    let current;
     let authorization = match requester {
-        RequestIdentity::Mainnet(presence) | RequestIdentity::SignedOrigin(presence) => {
-            let Some(current) = &current else {
-                return Outcome::Unavailable;
+        RequestIdentity::Presence(presence) | RequestIdentity::SignedOrigin(presence) => {
+            current = match current_policy(ctx, admission.as_ref()) {
+                Ok(current) => current,
+                Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
             };
             match &admission {
-                Some(admission) => ConsentAuthorization::MainnetAdmitted {
+                Some(admission) => ConsentAuthorization::PresenceAdmitted {
                     presence,
                     policy: current.policy(),
                     admission,
                 },
-                None => ConsentAuthorization::Mainnet {
+                None => ConsentAuthorization::Presence {
                     presence,
                     policy: current.policy(),
                 },
@@ -1600,8 +1905,8 @@ fn apply_approve(
         }
         _ => ConsentAuthorization::Standard(&resolved.approver),
     };
-    // A published consent needs the strict attester's anchored row and its
-    // publication handoff.
+    // A published consent needs an anchored row and a publication handoff, which
+    // only the strict attester writes.
     let attester = if publishes {
         attest_strictly
     } else {
@@ -1613,11 +1918,12 @@ fn apply_approve(
         &key,
         &ctx.context.binding(),
         resolved.surface,
-        ConsentAudit::Writer(&mut writer),
+        ConsentAudit::Prepared(audit),
         authorization,
         |req: &stellar_agent_core::approval::ToolsetGrantRequest<'_>, grant_key: &[u8; 32]| {
             stellar_agent_toolsets_runtime::record_first_invoke_grant(
                 profile_name,
+                req.grant_id,
                 req.toolset_name,
                 req.install_id,
                 req.package_version,
@@ -1638,82 +1944,43 @@ fn apply_approve(
         },
     );
 
+    // Release both parts, so the log is free for the next writer while the
+    // consent completes.
+    drop(guard);
+    drop(sink);
+
     match result {
         Ok(attestation) => {
-            drop(writer);
-            if needs_durable_consent(ctx, &entry.kind) {
-                let completed =
-                    complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Written);
-                if let Err(error) = completed {
-                    // The entry stays attested; a repeated approve or the
-                    // stored page completes the consent.
-                    tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                    return Outcome::Unavailable;
-                }
+            if let Err(outcome) =
+                complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Written)
+            {
+                return outcome;
             }
-            Outcome::Attested {
-                attestation,
-                expires_at_unix_ms: entry.expires_at_unix_ms,
+            match entry.kind {
+                ApprovalKind::ToolsetFirstInvokeGate { .. } => Outcome::GrantActive,
+                _ => Outcome::Attested {
+                    attestation,
+                    expires_at_unix_ms: entry.expires_at_unix_ms,
+                },
             }
         }
         Err(e) => {
             if let Some(refusal) = presence_refusal(&e) {
                 return refusal;
             }
-            if approval_code_is(&e, "approval.binding_mismatch") {
-                return Outcome::BindingMismatch;
-            }
-            if approval_code_is(&e, "approval.wrong_kind") {
-                return Outcome::WrongKind;
-            }
-            if approval_code_is(&e, "approval.entry_inconsistent") {
-                return Outcome::Inconsistent;
-            }
-            if approval_code_is(&e, "approval.not_found") {
-                return Outcome::NotFound;
-            }
-            if approval_code_is(&e, "approval.expired") {
-                return Outcome::Expired;
-            }
-            if approval_code_is(&e, "approval.rejected")
-                || approval_code_is(&e, "approval.consumed")
-            {
-                // A rejected or spent tombstone is already resolved, and its
-                // attestation is not handed back.
-                return Outcome::AlreadyResolved { attestation: None };
-            }
-            if approval_code_is(&e, "approval.already_attested") {
-                // Another handle attested this entry since it was validated:
-                // no row was written here, and the stored attestation is the
-                // one to re-show once a value entry's consent is durable.
-                let attestation = store
-                    .get(nonce)
-                    .and_then(|e| e.attestation_blob_b64.clone());
-                if needs_durable_consent(ctx, &entry.kind) {
-                    drop(writer);
-                    let completed = complete_admitted(
-                        ctx,
-                        store,
-                        nonce,
-                        admission,
-                        ConsentRowSource::Recovered,
-                    );
-                    if let Err(error) = completed {
-                        tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                        return Outcome::Unavailable;
-                    }
+            match entry_outcome(&e) {
+                // No attestation is confirmed. If the store write or the grant
+                // failed, the consent row is already written.
+                Outcome::UserMismatch | Outcome::Unavailable => {
+                    tracing::warn!(error = %e, "approve: attest_and_persist failed");
+                    Outcome::Unavailable
                 }
-                return Outcome::AlreadyResolved { attestation };
+                outcome => outcome,
             }
-            // A refused consent row lands here: nothing was persisted.
-            tracing::warn!(error = %e, "approve: attest_and_persist failed");
-            Outcome::Unavailable
         }
     }
 }
 
-/// [`attest_and_persist_with_row`] answering with the surfaced attestation;
-/// a direct writer returns no queued reference.
 #[allow(
     clippy::too_many_arguments,
     reason = "the signature of attest_and_persist, which this attester replaces"
@@ -1735,15 +2002,77 @@ fn attest_strictly(
         .map(|(attestation, _)| attestation)
 }
 
-/// The audit event kind a decision writes, for the `error` log of a decision
-/// refused before its row.
-fn audit_event_kind(operator_credential_id: Option<&str>, approve: bool) -> &'static str {
-    match (operator_credential_id.is_some(), approve) {
+/// The audit event kind for the log line of a decision that is refused before
+/// its row; `credential_id` is the credential that the row would name.
+fn audit_event_kind(credential_id: Option<&str>, approve: bool) -> &'static str {
+    match (credential_id.is_some(), approve) {
         (false, true) => "approval_attested",
         (true, true) => "approval_attested_remote",
         (false, false) => "approval_rejected",
         (true, false) => "approval_rejected_remote",
     }
+}
+
+/// Acquires the audit sink of one decision; the caller drops it before it
+/// answers.
+///
+/// # Errors
+/// Returns [`Outcome::Unavailable`] when the log and its outbox refuse.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Outcome"
+)]
+fn acquire_sink(
+    ctx: &DecisionContext,
+    event_kind: &'static str,
+) -> Result<OperatorRowSink, Outcome> {
+    (ctx.row_sink)().map_err(|error| {
+        tracing::warn!(
+            code = %error.code(),
+            event_kind,
+            "decision: the audit sink refuses; the entry stays pending"
+        );
+        Outcome::Unavailable
+    })
+}
+
+/// Completes every wait of the audit row, so the caller's next checks are the
+/// last ones before the row.
+///
+/// A decision that these checks refuse drops the prepared row and writes no
+/// decision row. `guard` holds the writer until the decision drops it.
+///
+/// # Errors
+/// Returns [`Outcome::Unavailable`] for a sink that cannot take the row and for
+/// a poisoned writer mutex. That mutex may guard a writer that stopped in the
+/// middle of a row, so it is never recovered.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Outcome"
+)]
+fn prepare_row<'g, 's: 'g>(
+    sink: &'s OperatorRowSink,
+    guard: &'g mut Option<std::sync::MutexGuard<'s, AuditWriter>>,
+    event_kind: &'static str,
+) -> Result<PreparedConsentAudit<'g>, Outcome> {
+    let Some(audit) = sink.audit(guard) else {
+        tracing::error!(
+            event_kind,
+            "decision: audit writer mutex poisoned; the entry stays pending"
+        );
+        return Err(Outcome::Unavailable);
+    };
+    let prepared = audit.prepare().map_err(|error| {
+        tracing::warn!(
+            %error,
+            event_kind,
+            "decision: the audit row cannot be written; the entry stays pending"
+        );
+        Outcome::Unavailable
+    })?;
+    #[cfg(test)]
+    wait_hook::fire(wait_hook::Wait::AuditSink);
+    Ok(prepared)
 }
 
 fn apply_reject(
@@ -1752,8 +2081,8 @@ fn apply_reject(
     requester: &RequestIdentity,
     admission: Option<&PolicyAdmission>,
 ) -> Outcome {
-    // A signed-origin reject stands on the assertion that verified for this
-    // entry; one for another entry or without protection decides nothing.
+    // The assertion of a signed-origin reject must name this entry, or it decides
+    // nothing.
     if let RequestIdentity::SignedOrigin(presence) = requester {
         if !ctx.context.requirements().is_protected() {
             return Outcome::BindingMismatch;
@@ -1767,54 +2096,31 @@ fn apply_reject(
         Err(outcome) => return outcome,
     };
 
-    // Idempotency + capture-before-mutate: read what we need, then mutate.
-    // The full entry is cloned (not just its fields) because the
-    // ApproverIdentity check below needs `process_uid` and `approval_nonce`.
-    let entry = store.get(nonce).cloned();
-    let (already_resolved, resolved_attestation, original_kind_name) = match &entry {
-        None => (true, None, None),
-        Some(e) => match &e.kind {
-            ApprovalKind::Rejected { .. } => (true, None, None),
-            // A spent approval is resolved, and its attestation is not handed
-            // back: the blob is retained so the commit gate can tell a retry
-            // from a first attempt, not so a second flow can present it again.
-            ApprovalKind::Consumed { .. } => (true, None, None),
-            _ if e.attestation_blob_b64.is_some() => (true, e.attestation_blob_b64.clone(), None),
-            _ => (false, None, Some(e.kind.kind_name().to_owned())),
-        },
-    };
-
-    if already_resolved {
-        if let Some(entry) = &entry
-            && (ctx.context.requirements().is_protected()
-                || check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
-                    .is_err())
-        {
-            return Outcome::AlreadyResolved { attestation: None };
-        }
+    let Some(entry) = store.get(nonce).cloned() else {
         return Outcome::AlreadyResolved {
-            attestation: resolved_attestation,
+            consent: ConsentState::NotSettled,
         };
+    };
+    if matches!(
+        entry.kind,
+        ApprovalKind::Rejected { .. } | ApprovalKind::Consumed { .. }
+    ) || entry.attestation_blob_b64.is_some()
+    {
+        // A protected consent counts only once it is durable, which a reject does
+        // not check.
+        let consent = if ctx.context.requirements().is_protected() {
+            ConsentState::NotSettled
+        } else {
+            ctx.attested_consent_state(&store, nonce)
+        };
+        return Outcome::AlreadyResolved { consent };
     }
 
-    // Same ApproverIdentity gate `apply_approve` enforces via
-    // `load_and_validate_entry`: without it, a caller reachable over HTTP but
-    // not authorized for this entry could inject a terminal "no" the
-    // operator never gave — reject is not exempt from the identity binding
-    // just because it carries no attestation. Threaded symmetrically with
-    // `apply_approve` via `is_authorized_for_entry`, so a `RequestIdentity::Remote`
-    // reject is gated by the same allowlist + entry-binding checks as an
-    // approve. A remote requester's authorization is read here, after the
-    // store lock is held, and again once the audit-writer lock is held.
+    // A reject needs the same authorization for the entry as an approve. A remote
+    // authorization is read here and again once the audit row is prepared.
     let resolved = match resolve_requester(requester) {
         Ok(resolved) => resolved,
         Err(outcome) => return outcome,
-    };
-    // `entry` is `Some` here: `already_resolved` is `true` for every arm
-    // above where it is `None`.
-    let Some(entry) = entry else {
-        tracing::warn!("reject: entry unexpectedly absent after not-already-resolved check");
-        return Outcome::Unavailable;
     };
     if !resolved.identity.is_authorized_for_entry(
         &entry.process_uid,
@@ -1832,38 +2138,32 @@ fn apply_reject(
         }
     };
 
-    // The rejection row is written before the rejection is persisted, so a
-    // rejection never takes effect without its row. The entry was read above
-    // from this store, which holds its lock until it drops, so it is still the
-    // entry being rejected. A poisoned mutex is never recovered: every later
-    // decision refuses until the inbox restarts.
-    let operator_credential_id = resolved.operator_credential_id();
-    let event_kind = audit_event_kind(operator_credential_id, false);
-    let Ok(mut writer) = ctx.audit_writer.lock() else {
-        tracing::error!(
-            event_kind,
-            "reject: audit writer mutex poisoned; refusing the decision until the inbox restarts"
-        );
-        return Outcome::Unavailable;
-    };
-
-    let prepared = match writer.prepare_entry() {
-        Ok(prepared) => prepared,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                event_kind,
-                "reject: the rejection row was not written; the entry stays pending"
-            );
-            return Outcome::Unavailable;
+    // The row is written before the rejection, so no rejection takes effect
+    // without its row. The store lock is held throughout, so the entry stays
+    // the one read above.
+    let credential_id = match &resolved.approver {
+        AttestedApprover::Remote {
+            credential_id_b64url,
         }
+        | AttestedApprover::MainnetPasskey {
+            credential_id_b64url,
+        } => Some(credential_id_b64url.as_str()),
+        _ => None,
+    };
+    let event_kind = audit_event_kind(credential_id, false);
+    let sink = match acquire_sink(ctx, event_kind) {
+        Ok(sink) => sink,
+        Err(outcome) => return outcome,
+    };
+    let mut guard = None;
+    let prepared = match prepare_row(&sink, &mut guard, event_kind) {
+        Ok(prepared) => prepared,
+        Err(outcome) => return outcome,
     };
 
-    // Writer acquisition, drain, anchor repair, and rotation precede revalidation.
-    // Current authorization, listener pin, credential, and both signed-presence
-    // deadlines must hold before the row, with no intervening drain or rotation.
-    #[cfg(test)]
-    wait_hook::fire();
+    // The authorization, the policy and the deadlines of the assertion are
+    // checked after the row is prepared, with no wait for the log before the
+    // row.
     if let Err(outcome) = authorize_remote(requester) {
         return outcome;
     }
@@ -1875,8 +2175,8 @@ fn apply_reject(
             return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
         }
     }
-    let kind_name = original_kind_name.unwrap_or_else(|| "unknown".to_owned());
-    let audit_entry = match operator_credential_id {
+    let kind_name = entry.kind.kind_name().to_owned();
+    let audit_entry = match credential_id {
         Some(cred_id) => AuditEntry::new_approval_rejected_remote(
             kind_name,
             nonce,
@@ -1894,19 +2194,26 @@ fn apply_reject(
         tracing::warn!(
             error = %e,
             event_kind,
-            "reject: the rejection row was not written; the entry stays pending"
+            "reject: the rejection row was not confirmed; the entry stays pending"
         );
         return Outcome::Unavailable;
     }
-    drop(writer);
+    drop(guard);
+    drop(sink);
 
-    // A persist failure here leaves a row recording a rejection that did not
-    // take effect; the entry stays pending.
-    match store.reject(nonce, now_ms, REJECT_TOMBSTONE_TTL_MS) {
+    // If the store fails here, the row can record a rejection that did not take
+    // effect.
+    let ttl_ms = entry
+        .expires_at_unix_ms
+        .saturating_sub(now_ms)
+        .max(REJECT_TOMBSTONE_TTL_MS);
+    match store.reject(nonce, now_ms, ttl_ms) {
         Ok(true) => Outcome::Rejected,
         Ok(false) => {
-            // The store lock keeps the validated entry present through this call.
-            Outcome::AlreadyResolved { attestation: None }
+            // Not expected: the store lock is held since the entry was read.
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled,
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, "reject: store reject failed after the rejection row");
@@ -1924,19 +2231,20 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
+    use super::remote_fixture::credential_id;
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use keyring_core::Entry as KeyringEntry;
     use serial_test::serial;
     use stellar_agent_core::approval::attestation::{compute_attestation_v4, verify_attestation};
-    use stellar_agent_core::approval::operator_credentials::{
-        OperatorApprovalCredential, OperatorApprovalCredentialStore,
-    };
+    use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
+    use stellar_agent_core::approval::store::{ConsumedOutcome, PaymentRecoveryContext};
     use stellar_agent_core::approval::{
         DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, decode_sha256_hex, fixtures,
         process_uid_for_attestation,
     };
+    use stellar_agent_core::profile::{Profile, ProtectionSetting};
     use tempfile::TempDir;
 
     const SOURCE_G: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
@@ -1953,6 +2261,12 @@ mod tests {
         let entry = KeyringEntry::new(service, "default").unwrap();
         entry.set_password(&URL_SAFE_NO_PAD.encode(key)).unwrap();
         key
+    }
+
+    fn testnet_profile(setting: ProtectionSetting) -> Profile {
+        Profile::builder_testnet("svc", "default", "nonce", "default")
+            .protections(setting)
+            .build()
     }
 
     fn fixture(tag: &str) -> Fixture {
@@ -1976,7 +2290,7 @@ mod tests {
             store_path,
             KeyringEntryRef::new(svc, "default"),
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
-            audit_writer,
+            shared_writer(audit_writer),
             Some(grant_path),
         )
         .with_consent_recording(Arc::new(crate::tests::RecordingConsent::default()));
@@ -2009,7 +2323,7 @@ mod tests {
         ] {
             let mut f = fixture("retained-consent");
             let core = matches!(evidence, "v5" | "v6" | "clawback-v5").then(|| {
-                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                     "ui-test",
                     stellar_agent_core::profile::caip2::Caip2::Testnet,
                 )
@@ -2063,6 +2377,8 @@ mod tests {
                     };
                     entry = store.get(&entry.approval_nonce).unwrap().clone();
                     f.ctx.store_path = core.store_path();
+                    let standard = testnet_profile(ProtectionSetting::Standard);
+                    stellar_agent_core::profile::loader::save(core.name(), &standard).unwrap();
                 }
                 "missing-probe" => f.ctx.consent = None,
                 "unavailable-probe" => {
@@ -2132,9 +2448,9 @@ mod tests {
     fn retained_marker_case(markers: &[&str]) {
         use std::sync::atomic::Ordering;
         use stellar_agent_core::approval::{
-            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+            ApprovalContext, protected_fixtures::ProtectedConsentFixture,
         };
-        let core = MainnetConsentFixture::on_chain("origin-markers", Caip2::Testnet);
+        let core = ProtectedConsentFixture::on_chain("origin-markers", Caip2::Testnet);
         let ordinary = core.payment(DEFAULT_TTL_MS);
         let (store, _) = core.consent(&ordinary);
         let receipt = store
@@ -2143,12 +2459,11 @@ mod tests {
             .mainnet_presence
             .clone();
         drop(store);
+        let policy = core.current_policy();
         let path = core.home().join("marker-probe.toml");
         let mut store = PendingApprovalStore::open(path).unwrap();
-        let standard = stellar_agent_core::profile::Profile::builder_testnet(
-            "svc", "default", "nonce", "default",
-        )
-        .build();
+        let standard = testnet_profile(ProtectionSetting::Standard);
+        stellar_agent_core::profile::loader::save(core.name(), &standard).unwrap();
         let context = ApprovalContext::from_profile(core.name(), &standard);
         let recorder = crate::tests::RecordingConsent::default();
         for &marker in markers {
@@ -2195,7 +2510,6 @@ mod tests {
             "protected admission skips origin lookup"
         );
         assert!(check_consent_origin(&protected, &store, &ordinary, None).is_ok());
-        let policy = core.current_policy();
         let recovered = store
             .bind_payment(
                 stellar_agent_core::approval::store::PaymentRecoveryContext {
@@ -2223,6 +2537,36 @@ mod tests {
     #[test]
     #[serial]
     fn retained_origin_scope() {
+        {
+            let core = ProtectedConsentFixture::on_chain("stored-protections", Caip2::Testnet);
+            let entry = core.payment(DEFAULT_TTL_MS);
+            let store = PendingApprovalStore::open(core.home().join("stored-probe.toml")).unwrap();
+            let standard = testnet_profile(ProtectionSetting::Standard);
+            let context =
+                stellar_agent_core::approval::ApprovalContext::from_profile(core.name(), &standard);
+            let recorder = crate::tests::RecordingConsent::default();
+
+            assert_eq!(
+                check_consent_origin(&context, &store, &entry, Some(&recorder))
+                    .unwrap_err()
+                    .code(),
+                "approval.presence_required"
+            );
+
+            let profile_path = stellar_agent_core::profile::loader::default_profile_dir()
+                .unwrap()
+                .join(format!("{}.toml", core.name()));
+            std::fs::write(&profile_path, "not valid toml [").unwrap();
+            assert_eq!(
+                check_consent_origin(&context, &store, &entry, Some(&recorder))
+                    .unwrap_err()
+                    .code(),
+                "validation.config_invalid"
+            );
+
+            std::fs::remove_file(&profile_path).unwrap();
+            assert!(check_consent_origin(&context, &store, &entry, Some(&recorder)).is_ok());
+        }
         retained_marker_case(&["ordinary", "clawback"]);
     }
 
@@ -2263,11 +2607,7 @@ mod tests {
                     )
                     .build()
                 } else {
-                    stellar_agent_core::profile::Profile::builder_testnet(
-                        "svc", "default", "nonce", "default",
-                    )
-                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
-                    .build()
+                    testnet_profile(ProtectionSetting::MainnetEquivalent)
                 };
                 f.ctx.context = stellar_agent_core::approval::ApprovalContext::from_profile(
                     "ui-test", &profile,
@@ -2310,16 +2650,9 @@ mod tests {
         let nonce = insert(&f.ctx, entry);
         let before = std::fs::read(&f.ctx.store_path).unwrap();
         let audit = std::fs::read(f._dir.path().join("audit.log")).unwrap();
-        assert!(!f.ctx.permits_revocation(&nonce));
-        let page = "<body>pending</body>".to_owned();
         assert_eq!(
-            crate::templates::with_revocation_control(
-                page.clone(),
-                &f.ctx,
-                &nonce,
-                &serde_json::json!({})
-            ),
-            page
+            f.ctx.revocation_control(&nonce).0,
+            RevocationControl::Absent
         );
         assert_eq!(
             apply_decision(&f.ctx, Decision::Revoke { nonce }, RequestIdentity::Local),
@@ -2391,77 +2724,71 @@ mod tests {
     }
 
     #[test]
-    fn approval_classifications_use_wire_codes() {
-        use stellar_agent_core::ApprovalFailure;
-        let cases = [
-            (
-                ApprovalFailure::UserMismatch {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.user_mismatch",
-            ),
-            (
-                ApprovalFailure::Expired {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.expired",
-            ),
-            (
-                ApprovalFailure::NotFound {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.not_found",
-            ),
-            (
-                ApprovalFailure::AlreadyAttested {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.already_attested",
-            ),
-            (
-                ApprovalFailure::BindingMismatch {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.binding_mismatch",
-            ),
-            (
-                ApprovalFailure::WrongKind {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.wrong_kind",
-            ),
-            (
-                ApprovalFailure::Rejected {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.rejected",
-            ),
-            (
-                ApprovalFailure::Consumed {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.consumed",
-            ),
-            (
-                ApprovalFailure::EntryInconsistent {
-                    detail: "plain diagnostic".to_owned(),
-                },
-                "approval.entry_inconsistent",
-            ),
+    fn entry_outcomes_follow_the_failure_variant() {
+        use stellar_agent_core::ApprovalFailure as F;
+        type Expected = fn(&Outcome) -> bool;
+        let detail = || "plain diagnostic".to_owned();
+        let cases: [(F, Expected); 10] = [
+            (F::UserMismatch { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::UserMismatch)
+            }),
+            (F::Expired { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Expired)
+            }),
+            (F::NotFound { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::NotFound)
+            }),
+            (F::Revoked { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Revoked)
+            }),
+            (F::AlreadyAttested { detail: detail() }, |outcome| {
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
+            }),
+            (F::BindingMismatch { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::BindingMismatch)
+            }),
+            (F::WrongKind { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::WrongKind)
+            }),
+            (F::Rejected { detail: detail() }, |outcome| {
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
+            }),
+            (F::Consumed { detail: detail() }, |outcome| {
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
+            }),
+            (F::EntryInconsistent { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Inconsistent)
+            }),
         ];
-        for (failure, code) in cases {
+        for (failure, expected) in cases {
             let error = WalletError::Approval(failure);
             assert_eq!(error.message(), "plain diagnostic");
-            assert!(approval_code_is(&error, code));
+            assert!(expected(&entry_outcome(&error)), "{error:?}");
         }
     }
 
     #[test]
-    fn approval_classifications_ignore_message_tokens() {
+    fn entry_outcomes_ignore_message_tokens() {
         for code in [
             "approval.user_mismatch",
             "approval.expired",
             "approval.not_found",
+            "approval.revoked",
             "approval.already_attested",
             "approval.binding_mismatch",
             "approval.wrong_kind",
@@ -2473,7 +2800,7 @@ mod tests {
                 WalletError::Internal(stellar_agent_core::InternalError::UnexpectedState {
                     detail: format!("unrelated diagnostic contains {code}: quoted text"),
                 });
-            assert!(!approval_code_is(&unrelated, code));
+            assert!(matches!(entry_outcome(&unrelated), Outcome::Unavailable));
         }
     }
 
@@ -2531,12 +2858,15 @@ mod tests {
             approve_shown(&fx.ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        let attestation = match outcome {
-            Outcome::Attested { attestation, .. } => attestation.expect("payment surfaces a blob"),
-            other => panic!("expected Attested, got {other:?}"),
-        };
+        assert_eq!(
+            outcome,
+            Outcome::Attested {
+                attestation: None,
+                expires_at_unix_ms: attested.expires_at_unix_ms,
+            }
+        );
 
-        // Independently verify the surfaced blob against the attestation key.
+        // Independently verify the recorded blob against the attestation key.
         let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
         let expected = compute_attestation_v4(
             &fx.raw_key,
@@ -2547,14 +2877,10 @@ mod tests {
             &attested.attested_lifetime(),
             &AttestedApprover::Local,
         );
-        let blob: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&attestation)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert_eq!(blob, expected);
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         let persisted = store.get(&nonce).unwrap();
+        let blob = persisted.decoded_attestation_blob().unwrap();
+        assert_eq!(blob, expected);
         assert!(persisted.attested_approver == Some(AttestedApprover::Local));
         assert!(verify_attestation(
             &fx.raw_key,
@@ -2683,7 +3009,7 @@ mod tests {
             F::PresenceBrowserRequired,
             F::PresenceUnavailable,
             F::PresenceCanceled,
-            F::MainnetRemoteUnsupported,
+            F::PresenceRemoteUnsupported,
             F::ListenerPolicyStale,
             F::OriginSignedRemote,
         ] {
@@ -2736,7 +3062,7 @@ mod tests {
             outcome,
             Outcome::PresenceRefused {
                 code: "approval.presence_required",
-                message: "Mainnet consent requires a verified assertion from an approval \
+                message: "Protected consent requires a verified assertion from an approval \
                           credential in the owner-signed policy; use the local passkey approval page.",
             }
         );
@@ -2773,21 +3099,14 @@ mod tests {
         assert!(matches!(
             outcome,
             Outcome::Attested {
-                attestation: Some(_),
+                attestation: None,
                 ..
             }
         ));
     }
 
-    #[test]
-    #[serial]
-    fn approve_toolset_gate_consumes_entry_and_surfaces_no_blob() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fx = fixture("toolset");
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
+    fn toolset_gate_entry() -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
             "my-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -2800,22 +3119,129 @@ mod tests {
             uid(),
             DEFAULT_TTL_MS,
         )
-        .unwrap();
-        let nonce = insert(&fx.ctx, entry);
+        .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn approve_toolset_gate_consumes_entry_and_answers_the_grant() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("toolset");
+        let nonce = insert(&fx.ctx, toolset_gate_entry());
         let outcome = apply_decision(
             &fx.ctx,
             approve_shown(&fx.ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        assert!(matches!(
-            outcome,
-            Outcome::Attested {
-                attestation: None,
-                ..
-            }
-        ));
+        assert_eq!(outcome, Outcome::GrantActive);
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         assert!(store.get(&nonce).is_none(), "gate entry must be consumed");
+    }
+
+    /// When the entry cannot be removed after the grant is stored, the owner can
+    /// approve again. The second grant replaces the first under the entry's
+    /// nonce. An older grant with a random ID stands beside it until one
+    /// revocation of the toolset removes both.
+    #[test]
+    #[serial]
+    fn a_repeated_toolset_approval_leaves_one_grant() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+        use stellar_agent_core::approval::{GrantQuery, ToolsetGrantStore};
+        use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
+        const APPROVAL_STEP_MS: u64 = 1_000;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("toolset-twice");
+        let nonce = insert(&fx.ctx, toolset_gate_entry());
+        fail_call(
+            &fx.ctx.store_path,
+            PersistCall::Rename,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let ApprovalKind::ToolsetFirstInvokeGate {
+            toolset_name,
+            install_id,
+            package_version,
+            package_shasum,
+            capability,
+            destination,
+            asset,
+            amount_min_stroops,
+            amount_max_stroops,
+        } = toolset_gate_entry().kind
+        else {
+            panic!("a toolset request");
+        };
+        let start = now_unix_ms().unwrap();
+        let path = fx.ctx.grant_store_path_override.clone().unwrap();
+        let binding = fx.ctx.context.binding();
+        let older = stellar_agent_toolsets_runtime::record_first_invoke_grant(
+            binding.profile_name,
+            &fixtures::approval_nonce(),
+            &toolset_name,
+            &install_id,
+            &package_version,
+            &package_shasum,
+            &capability,
+            SOURCE_G,
+            &asset,
+            amount_min_stroops,
+            amount_max_stroops,
+            &uid(),
+            start,
+            &fx.raw_key,
+            &binding,
+            Some(path.clone()),
+        )
+        .unwrap();
+        for (approval, entry_left) in [(1, true), (2, false)] {
+            let now = start + approval * APPROVAL_STEP_MS;
+            let _clock = test_clock::install(Arc::new(MockClock::new(move || Ok(now))));
+            let outcome = apply_decision(
+                &fx.ctx,
+                approve_shown(&fx.ctx, nonce.clone()),
+                RequestIdentity::Local,
+            );
+            assert_eq!(outcome, Outcome::GrantActive);
+            let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            assert_eq!(store.get(&nonce).is_some(), entry_left);
+        }
+        let second = start + 2 * APPROVAL_STEP_MS;
+        let mut grants = ToolsetGrantStore::open(path, second).unwrap();
+        assert_eq!(grants.len(), 2);
+        let query = |destination| GrantQuery {
+            toolset_name: &toolset_name,
+            install_id: &install_id,
+            package_version: &package_version,
+            package_shasum: &package_shasum,
+            capability: &capability,
+            destination,
+            asset: &asset,
+            amount_stroops: amount_max_stroops,
+            now_unix_ms: second,
+            not_before_unix_ms: start,
+        };
+        let authorizing = |grants: &ToolsetGrantStore, destination| {
+            grants
+                .find_matching(&query(destination), &fx.raw_key, &binding)
+                .cloned()
+        };
+        assert_eq!(authorizing(&grants, SOURCE_G).as_ref(), Some(&older));
+        let renewed = authorizing(&grants, &destination).unwrap();
+        assert_eq!(renewed.grant_id, nonce);
+        assert_eq!(
+            renewed.expires_at_unix_ms,
+            older.expires_at_unix_ms + 2 * APPROVAL_STEP_MS,
+            "the lifetime of the second approval"
+        );
+        assert_eq!(grants.revoke_toolset(&toolset_name).unwrap(), 2);
+        assert_eq!(authorizing(&grants, SOURCE_G), None);
+        assert_eq!(authorizing(&grants, &destination), None);
     }
 
     #[test]
@@ -2916,13 +3342,15 @@ mod tests {
 
     #[test]
     #[serial]
-    fn approve_already_attested_reshows_blob() {
+    fn approve_already_attested_rule_reshows_blob() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("reshow");
-        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let mut entry = fixtures::rule_proposal_pending();
+        entry.process_uid = uid();
+        let nonce = insert(&fx.ctx, entry);
         let first = apply_decision(
             &fx.ctx,
             approve_shown(&fx.ctx, nonce.clone()),
@@ -2940,12 +3368,12 @@ mod tests {
             approve_shown(&fx.ctx, nonce),
             RequestIdentity::Local,
         );
-        match second {
+        assert_eq!(
+            second,
             Outcome::AlreadyResolved {
-                attestation: Some(b),
-            } => assert_eq!(b, first_blob),
-            other => panic!("expected AlreadyResolved with blob, got {other:?}"),
-        }
+                consent: ConsentState::SettledWithAttestation(first_blob)
+            }
+        );
     }
 
     /// A stored payment summary whose destination fails its checksum is an
@@ -3004,24 +3432,45 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("reject");
-        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
-        let outcome = apply_decision(
-            &fx.ctx,
-            Decision::Reject {
-                nonce: nonce.clone(),
-            },
-            RequestIdentity::Local,
-        );
-        assert_eq!(outcome, Outcome::Rejected);
+        // A short request ends well before the minimum retention time.
+        const TEN_MINUTES_MS: u64 = 10 * 60 * 1_000;
+        let mut expired = payment_entry(TEN_MINUTES_MS);
+        expired.expires_at_unix_ms = expired.created_at_unix_ms - 1;
+        expired.created_at_unix_ms = expired.expires_at_unix_ms - TEN_MINUTES_MS;
+        for request in [
+            payment_entry(DEFAULT_TTL_MS),
+            payment_entry(TEN_MINUTES_MS),
+            expired,
+        ] {
+            let deadline = request.expires_at_unix_ms;
+            let nonce = insert(&fx.ctx, request);
+            let outcome = apply_decision(
+                &fx.ctx,
+                Decision::Reject {
+                    nonce: nonce.clone(),
+                },
+                RequestIdentity::Local,
+            );
+            assert_eq!(outcome, Outcome::Rejected);
 
-        let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
-        let entry = store.get(&nonce).expect("tombstone present");
-        assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
-        drop(store);
+            let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            let entry = store.get(&nonce).expect("tombstone present");
+            assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
+            assert_eq!(
+                entry.expires_at_unix_ms,
+                deadline.max(entry.created_at_unix_ms + REJECT_TOMBSTONE_TTL_MS)
+            );
+            drop(store);
 
-        // Second reject is idempotent.
-        let again = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
-        assert_eq!(again, Outcome::AlreadyResolved { attestation: None });
+            // Second reject is idempotent.
+            let again = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
+            assert_eq!(
+                again,
+                Outcome::AlreadyResolved {
+                    consent: ConsentState::NotSettled
+                }
+            );
+        }
     }
 
     #[test]
@@ -3048,7 +3497,90 @@ mod tests {
             approve_shown(&fx.ctx, nonce),
             RequestIdentity::Local,
         );
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
+    }
+
+    /// A page opened before the request was resolved answers the entry's
+    /// outcome when the entry has a payment recovery binding.
+    #[test]
+    #[serial]
+    fn approve_after_a_bound_payment_was_resolved_names_the_outcome() {
+        type Resolve = fn(&DecisionContext, &str);
+        let resolved = Outcome::AlreadyResolved {
+            consent: ConsentState::NotSettled,
+        };
+        let cases: [(&str, Resolve, Outcome); 3] = [
+            (
+                "bound-rejected",
+                |ctx, nonce| {
+                    let nonce = nonce.to_owned();
+                    let reject = Decision::Reject { nonce };
+                    assert_eq!(
+                        apply_decision(ctx, reject, RequestIdentity::Local),
+                        Outcome::Rejected
+                    );
+                },
+                resolved.clone(),
+            ),
+            (
+                "bound-consumed",
+                |ctx, nonce| {
+                    let mut store = PendingApprovalStore::open(ctx.store_path.clone()).unwrap();
+                    assert!(
+                        store
+                            .consume(nonce, &"ab".repeat(32), ConsumedOutcome::Confirmed)
+                            .unwrap()
+                    );
+                },
+                resolved,
+            ),
+            (
+                "bound-payload-missing",
+                |ctx, _| {
+                    let body = std::fs::read_to_string(&ctx.store_path).unwrap();
+                    let bindings = body.find("[[payment_recovery]]").unwrap();
+                    std::fs::write(&ctx.store_path, &body[bindings..]).unwrap();
+                },
+                Outcome::Inconsistent,
+            ),
+        ];
+        let policy_fixture = ProtectedConsentFixture::new("bound-payment");
+        let policy = policy_fixture.current_policy();
+        for (tag, resolve, expected) in cases {
+            let fx = fixture(tag);
+            let entry = payment_entry(DEFAULT_TTL_MS);
+            let nonce = entry.approval_nonce.clone();
+            let created = entry.created_at_unix_ms;
+            let mut store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            store
+                .bind_payment(
+                    PaymentRecoveryContext {
+                        profile: &fx.ctx.context.profile_name,
+                        chain: Caip2::Testnet,
+                        requirements: fx.ctx.context.requirements(),
+                        policy: &policy,
+                        operation: None,
+                    },
+                    entry,
+                    created,
+                )
+                .unwrap();
+            drop(store);
+            let shown = approve_shown(&fx.ctx, nonce.clone());
+
+            resolve(&fx.ctx, &nonce);
+
+            assert_eq!(
+                apply_decision(&fx.ctx, shown, RequestIdentity::Local),
+                expected,
+                "{tag}"
+            );
+        }
     }
 
     #[test]
@@ -3067,7 +3599,12 @@ mod tests {
             },
             RequestIdentity::Local,
         );
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
     }
 
     #[test]
@@ -3110,9 +3647,8 @@ mod tests {
         );
         assert_eq!(outcome, Outcome::UserMismatch);
 
-        // Without the ApproverIdentity gate, a cross-user caller could inject
-        // a terminal "no" the operator never gave: assert the entry was NOT
-        // turned into a `Rejected` tombstone.
+        // A reject requires the requester to be authorized for the entry: the
+        // entry was NOT turned into a `Rejected` tombstone.
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         let entry = store.get(&nonce).unwrap();
         assert!(
@@ -3122,7 +3658,7 @@ mod tests {
     }
 
     /// `open_store`'s non-`WriterLocked` error arm (a genuinely corrupt store
-    /// file, not lock contention) maps to `Outcome::Unavailable` — distinct
+    /// file, not lock contention) maps to `Outcome::Unavailable`, distinct
     /// from the `WriterLocked` -> `Outcome::Busy` path exercised elsewhere.
     #[test]
     #[serial]
@@ -3331,7 +3867,7 @@ mod tests {
             ))
             .unwrap();
         std::fs::write(&path, b"").unwrap();
-        fx.ctx.audit_writer = Arc::new(Mutex::new(writer));
+        fx.ctx.row_sink = shared_writer(Arc::new(Mutex::new(writer)));
     }
 
     fn still_pending(fx: &Fixture, nonce: &str) -> bool {
@@ -3339,6 +3875,222 @@ mod tests {
         let entry = store.get(nonce).expect("the entry stays");
         matches!(entry.kind, ApprovalKind::PaymentSimulated { .. })
             && entry.attestation_blob_b64.is_none()
+    }
+
+    const AUDIT_KEY: [u8; 32] = [0x24; 32];
+
+    /// Opens a keyed, anchored log at `path`.
+    fn open_anchored(
+        path: &std::path::Path,
+        anchor: &Arc<MemAnchor>,
+    ) -> Result<AuditWriter, stellar_agent_core::audit_log::WriterError> {
+        AuditWriter::open_with_tip_anchor(
+            path.to_path_buf(),
+            Some(AUDIT_KEY.into()),
+            Arc::clone(anchor) as Arc<dyn TipAnchorStore>,
+            stellar_agent_core::audit_log::BindingHistory::NotRecorded,
+        )
+    }
+
+    /// A sink that opens the log at `path` for each decision.
+    fn anchored_sink(path: &std::path::Path, anchor: &Arc<MemAnchor>) -> OperatorRowSinkSource {
+        let (path, anchor) = (path.to_path_buf(), Arc::clone(anchor));
+        Arc::new(move || {
+            let writer = open_anchored(&path, &anchor).unwrap();
+            Ok(OperatorRowSink::Writer(Arc::new(Mutex::new(writer))))
+        })
+    }
+
+    /// A fixture whose decisions queue their rows in the keyed outbox of a
+    /// held log, with the path of that log and the outbox. The last value
+    /// keeps the holder, the storage home and the sandbox alive.
+    fn queueing_fixture(
+        tag: &str,
+    ) -> (
+        Fixture,
+        std::path::PathBuf,
+        stellar_agent_core::audit_log::AuditOutbox,
+        impl Sized,
+    ) {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fx = fixture(tag);
+        let path = fx.ctx.store_path.parent().unwrap().join("held.log");
+        let anchor = Arc::new(MemAnchor::default());
+        let holder = open_anchored(&path, &anchor).unwrap();
+        let outbox = stellar_agent_core::audit_log::AuditOutbox::for_log_keyed(
+            &path,
+            anchor,
+            AUDIT_KEY.into(),
+        );
+        let sink = outbox.clone();
+        fx.ctx.row_sink = Arc::new(move || Ok(OperatorRowSink::Outbox(sink.clone())));
+        (fx, path, outbox, (holder, home, sandbox))
+    }
+
+    /// A decision holds the log only while it decides: another writer opens it
+    /// after an approve, a reject and a refused reject, and not during one.
+    #[test]
+    #[serial]
+    fn another_writer_opens_the_log_after_every_decision() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fx = fixture("free-log");
+        allow(&fx, &[credential_id(1)]);
+        enroll(&fx, &credential_id(1));
+        let path = fx.ctx.store_path.parent().unwrap().join("free.log");
+        let anchor = Arc::new(MemAnchor::default());
+        fx.ctx.row_sink = anchored_sink(&path, &anchor);
+
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let approve = approve_shown(&fx.ctx, nonce);
+        let outcome = apply_decision(&fx.ctx, approve, RequestIdentity::Local);
+        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+        drop(open_anchored(&path, &anchor).expect("the approve releases the log"));
+
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let outcome = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
+        assert_eq!(outcome, Outcome::Rejected);
+        drop(open_anchored(&path, &anchor).expect("the reject releases the log"));
+
+        // The reject refuses while it holds its sink: the authorization ends
+        // after the row is prepared.
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let remote = remote_requester(&fx, &credential_id(1), &nonce);
+        let (profiles, credentials) = (profile_dir(&fx), credentials_path(&fx));
+        let held = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (hook_held, hook_path, hook_anchor) =
+            (std::rc::Rc::clone(&held), path.clone(), Arc::clone(&anchor));
+        wait_hook::install(wait_hook::Wait::AuditSink, move || {
+            hook_held.set(matches!(
+                open_anchored(&hook_path, &hook_anchor),
+                Err(stellar_agent_core::audit_log::WriterError::FileLocked)
+            ));
+            revoke_first_credential(&profiles, &credentials, "enrollment");
+        });
+        let refused = Decision::Reject {
+            nonce: nonce.clone(),
+        };
+        assert_eq!(
+            apply_decision(&fx.ctx, refused, remote),
+            Outcome::Unauthorized
+        );
+        assert!(held.get(), "the refused decision held the log");
+        assert!(still_pending(&fx, &nonce));
+        drop(open_anchored(&path, &anchor).expect("the refused reject releases the log"));
+        assert_eq!(rows_of_kind(&path, "approval_attested"), 1);
+        assert_eq!(rows_of_kind(&path, "approval_rejected"), 1);
+    }
+
+    /// Beside a draining holder whose outbox is full, no decision takes
+    /// effect: the entry stays pending without attestation, grant or tombstone.
+    #[test]
+    #[serial]
+    fn a_full_outbox_refuses_every_decision() {
+        use stellar_agent_core::audit_log::outbox::{MAX_OUTBOX_ROWS, inspect_outbox};
+
+        let (fx, path, outbox, _guards) = queueing_fixture("full-outbox");
+        for _ in 0..MAX_OUTBOX_ROWS {
+            outbox
+                .append(&AuditEntry::new_approval_rejected(
+                    "PaymentSimulated",
+                    "AAAAAAAAAAAAAAAAAAAAAA",
+                    "serve",
+                    "queued-row",
+                ))
+                .unwrap();
+        }
+        let queued = std::fs::read(outbox.path()).unwrap();
+
+        let payment = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let approve = approve_shown(&fx.ctx, payment.clone());
+        assert_eq!(
+            apply_decision(&fx.ctx, approve, RequestIdentity::Local),
+            Outcome::Unavailable
+        );
+        assert!(still_pending(&fx, &payment), "no attestation");
+
+        let (_, gate) = every_inbox_kind()
+            .into_iter()
+            .find(|(kind, _)| *kind == "ToolsetFirstInvokeGate")
+            .unwrap();
+        let gate = insert(&fx.ctx, gate);
+        let approve = approve_shown(&fx.ctx, gate.clone());
+        assert_eq!(
+            apply_decision(&fx.ctx, approve, RequestIdentity::Local),
+            Outcome::Unavailable
+        );
+        let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+        assert!(
+            matches!(
+                store.get(&gate).expect("the gate entry stays").kind,
+                ApprovalKind::ToolsetFirstInvokeGate { .. }
+            ),
+            "the gate entry stays pending"
+        );
+        drop(store);
+        assert!(
+            !fx.ctx.grant_store_path_override.as_ref().unwrap().exists(),
+            "no grant"
+        );
+
+        let reject = Decision::Reject {
+            nonce: payment.clone(),
+        };
+        assert_eq!(
+            apply_decision(&fx.ctx, reject, RequestIdentity::Local),
+            Outcome::Unavailable
+        );
+        assert!(still_pending(&fx, &payment), "no tombstone");
+        assert_eq!(std::fs::read(outbox.path()).unwrap(), queued);
+        assert_eq!(inspect_outbox(&path).unwrap().pending, MAX_OUTBOX_ROWS);
+    }
+
+    /// A log that gives no sink refuses the approve and the reject: the entry
+    /// stays pending.
+    #[test]
+    #[serial]
+    fn a_refused_sink_refuses_every_decision() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fx = fixture("refused-sink");
+        fx.ctx.row_sink = Arc::new(|| {
+            Err(stellar_agent_core::audit_log::audit_writer_refusal(
+                "ui-test",
+                &stellar_agent_core::audit_log::WriterError::FileLocked,
+            ))
+        });
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let reject = Decision::Reject {
+            nonce: nonce.clone(),
+        };
+        for decision in [approve_shown(&fx.ctx, nonce.clone()), reject] {
+            let outcome = apply_decision(&fx.ctx, decision, RequestIdentity::Local);
+            assert_eq!(outcome, Outcome::Unavailable);
+            assert!(still_pending(&fx, &nonce));
+        }
+    }
+
+    /// A reject whose row fails at the write, after a successful prepare,
+    /// leaves the entry pending. The next reject takes effect.
+    #[test]
+    #[serial]
+    fn a_failed_row_write_refuses_the_reject() {
+        let (fx, _, outbox, _guards) = queueing_fixture("failed-write");
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let reject = || {
+            let nonce = nonce.clone();
+            apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local)
+        };
+        stellar_agent_core::audit_log::outbox::test_seam::arm_partial_write(outbox.path(), 5);
+        assert_eq!(reject(), Outcome::Unavailable);
+        assert!(still_pending(&fx, &nonce));
+        assert_eq!(reject(), Outcome::Rejected, "the write alone failed");
     }
 
     /// The rejection revalidates only after the queued row is durable and the outbox is empty.
@@ -3363,7 +4115,7 @@ mod tests {
             BindingHistory::NotRecorded,
         )
         .unwrap();
-        fx.ctx.audit_writer = Arc::new(Mutex::new(writer));
+        fx.ctx.row_sink = shared_writer(Arc::new(Mutex::new(writer)));
         let outbox = AuditOutbox::for_log(&path, anchor);
         outbox
             .append(&AuditEntry::new_approval_attested(
@@ -3381,7 +4133,7 @@ mod tests {
         let fired = std::rc::Rc::new(std::cell::Cell::new(false));
         let hook_fired = std::rc::Rc::clone(&fired);
         let hook_path = path.clone();
-        wait_hook::install(move || {
+        wait_hook::install(wait_hook::Wait::AuditSink, move || {
             hook_fired.set(true);
             assert_eq!(inspect_outbox(&hook_path).unwrap().pending, 0);
             let rows = verified_audit_entries_from_path(&hook_path);
@@ -3412,11 +4164,10 @@ mod tests {
     }
 
     /// Another handle attests the entry after the inbox validated it and
-    /// before it attests: the inbox answers with the stored attestation and
-    /// writes no row.
+    /// before it attests: the inbox answers as approved and writes no row.
     #[test]
     #[serial]
-    fn approving_an_entry_attested_by_another_handle_reshows_the_stored_blob_with_no_row() {
+    fn approving_an_entry_attested_by_another_handle_answers_approved_with_no_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3468,7 +4219,7 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::AlreadyResolved {
-                attestation: Some(URL_SAFE_NO_PAD.encode([0x01; 32])),
+                consent: ConsentState::Settled
             }
         );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
@@ -3543,7 +4294,12 @@ mod tests {
                     )
                     .unwrap();
             });
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
     }
 
@@ -3561,7 +4317,12 @@ mod tests {
                     .reject(nonce, timefmt::now_unix_ms().unwrap(), DEFAULT_TTL_MS)
                     .unwrap();
             });
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
     }
 
@@ -3574,21 +4335,13 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("poison-approve");
         let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
-        poison(&fx.ctx.audit_writer);
+        poison(&fx.ctx.writer_for_test());
         let outcome = apply_decision(
             &fx.ctx,
             approve_shown(&fx.ctx, nonce.clone()),
             RequestIdentity::Local,
         );
         assert_eq!(outcome, Outcome::Unavailable);
-        assert!(still_pending(&fx, &nonce));
-        // A poisoned mutex keeps refusing until the inbox restarts.
-        let again = apply_decision(
-            &fx.ctx,
-            approve_shown(&fx.ctx, nonce.clone()),
-            RequestIdentity::Local,
-        );
-        assert_eq!(again, Outcome::Unavailable);
         assert!(still_pending(&fx, &nonce));
     }
 
@@ -3601,7 +4354,7 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("poison-reject");
         let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
-        poison(&fx.ctx.audit_writer);
+        poison(&fx.ctx.writer_for_test());
         let outcome = apply_decision(
             &fx.ctx,
             Decision::Reject {
@@ -3659,6 +4412,38 @@ mod tests {
         );
     }
 
+    /// An approve that cannot confirm its write in the store it opened again
+    /// after the key wait is not answered as approved. The next approve reads
+    /// the stored attestation from the file.
+    #[test]
+    #[serial]
+    fn an_unconfirmed_write_after_the_key_wait_refuses_the_approve() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("approve-unconfirmed");
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let path = fx.ctx.store_path.clone();
+        wait_hook::install(wait_hook::Wait::Key, move || {
+            fail_call(
+                &path,
+                PersistCall::OpenParentDir,
+                std::io::ErrorKind::PermissionDenied,
+            );
+        });
+        let approve = || {
+            apply_decision(
+                &fx.ctx,
+                approve_shown(&fx.ctx, nonce.clone()),
+                RequestIdentity::Local,
+            )
+        };
+        assert_eq!(approve(), Outcome::Unavailable);
+        assert!(matches!(approve(), Outcome::AlreadyResolved { .. }));
+    }
+
     #[test]
     #[serial]
     fn approve_and_reject_write_their_rows() {
@@ -3689,12 +4474,6 @@ mod tests {
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_rejected"), 1);
     }
 
-    const RP_ID: &str = "wallet.test.internal";
-
-    fn credential_id(seed: u8) -> String {
-        URL_SAFE_NO_PAD.encode([seed; 16])
-    }
-
     fn profile_dir(fx: &Fixture) -> std::path::PathBuf {
         fx.ctx.store_path.parent().unwrap().join("profiles")
     }
@@ -3707,63 +4486,25 @@ mod tests {
             .join("operator-credentials.toml")
     }
 
-    /// Writes the fixture's profile to disk with remote approval enabled for
-    /// `ids`.
+    /// Saves the fixture's profile with remote approval enabled for `ids`.
     fn allow(fx: &Fixture, ids: &[String]) {
-        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
-            "svc", "default", "nonce", "default",
-        )
-        .build();
-        profile.remote_approval = Some(
-            serde_json::from_value(serde_json::json!({
-                "enabled": true,
-                "bind": "127.0.0.1:8443",
-                "rp_id": RP_ID,
-                "allowed_credentials": ids,
-            }))
-            .unwrap(),
-        );
-        stellar_agent_core::profile::loader::save_to_dir("ui-test", &profile, &profile_dir(fx))
-            .unwrap();
+        let mut profile = testnet_profile(ProtectionSetting::Standard);
+        remote_fixture::allow("ui-test", &mut profile, &profile_dir(fx), ids);
     }
 
     fn enroll(fx: &Fixture, id: &str) {
-        let mut key = vec![0x04u8; 65];
-        key[1] = 7;
-        OperatorApprovalCredentialStore::new(credentials_path(fx))
-            .enroll(OperatorApprovalCredential {
-                credential_id_b64url: id.to_owned(),
-                public_key_sec1_b64: URL_SAFE_NO_PAD.encode(key),
-                rp_id: RP_ID.to_owned(),
-                label: "device".to_owned(),
-                registered_at_unix_ms: 1,
-                sign_count: None,
-                source: stellar_agent_core::approval::OperatorCredentialSource::Enrolled,
-            })
-            .unwrap();
+        remote_fixture::enroll(&credentials_path(fx), id);
     }
 
-    /// A remote requester whose assertion for `nonce` was verified for the
-    /// credential `id`, reading its authorization from the fixture's files.
+    /// The remote requester of the fixture's profile and credential files.
     fn remote_requester(fx: &Fixture, id: &str, nonce: &str) -> RequestIdentity {
-        let witness = stellar_agent_core::approval::VerifiedPasskeyAssertion::new_verified(
-            nonce,
-            Ok::<(), ()>(()),
+        let authority = RemoteApprovalAuthority::from_paths(
+            "ui-test".to_owned(),
+            profile_dir(fx),
+            credentials_path(fx),
         )
         .unwrap();
-        RequestIdentity::Remote {
-            identity: ApproverIdentity::from_verified_passkey_assertion(id, witness),
-            authority: Arc::new(
-                RemoteApprovalAuthority::from_paths(
-                    "ui-test".to_owned(),
-                    profile_dir(fx),
-                    credentials_path(fx),
-                )
-                .unwrap(),
-            ),
-            chain: Caip2::Testnet,
-            rp_id: RP_ID.to_owned(),
-        }
+        remote_fixture::requester(authority, id, nonce)
     }
 
     /// An authorized remote approval persists a version 4 attestation that
@@ -3834,9 +4575,9 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::PresenceRefused {
-                code: "approval.mainnet_remote_unsupported",
-                message: "Mainnet consent uses the local passkey page; remote \
-                          approval is unavailable for mainnet.",
+                code: "approval.presence_remote_unsupported",
+                message: "Protected consent uses the local passkey page; remote \
+                          approval requires a signed approval origin.",
             }
         );
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
@@ -3878,7 +4619,7 @@ mod tests {
             let credentials = credentials_path(&fx);
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 hook_fired.set(true);
                 revoke_first_credential(&profiles, &credentials, revoke);
             });
@@ -3934,63 +4675,64 @@ mod tests {
         }
     }
 
-    /// The credential is revoked while the reject waits for the audit-writer
-    /// lock: the rejection refuses after the wait, and neither the rejection
-    /// row nor the tombstone is written. The credential the edit left
-    /// authorized still rejects.
+    /// The credential is revoked while the decision waits for the audit log:
+    /// the approve and the reject refuse after the wait, and neither the row nor
+    /// the attestation or tombstone is written. The credential the edit left
+    /// authorized still decides.
     #[test]
     #[serial]
-    fn revocation_while_reject_waits_for_the_writer_refuses() {
+    fn revocation_while_a_decision_waits_for_the_writer_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for revoke in ["allowlist", "enrollment"] {
+        for (revoke, approve) in [
+            ("allowlist", false),
+            ("enrollment", false),
+            ("allowlist", true),
+            ("enrollment", true),
+        ] {
+            let case = format!("{revoke}, approve: {approve}");
             stellar_agent_test_support::keyring_mock::install().unwrap();
-            let fx = fixture(&format!("remote-reject-wait-{revoke}"));
+            let fx = fixture(&format!("remote-writer-wait-{revoke}-{approve}"));
             allow(&fx, &[credential_id(1), credential_id(2)]);
             enroll(&fx, &credential_id(1));
             enroll(&fx, &credential_id(2));
             let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+            let row = audit_event_kind(Some(&credential_id(1)), approve);
+            let decide = |id: &str| {
+                let decision = if approve {
+                    approve_shown(&fx.ctx, nonce.clone())
+                } else {
+                    Decision::Reject {
+                        nonce: nonce.clone(),
+                    }
+                };
+                apply_decision(&fx.ctx, decision, remote_requester(&fx, id, &nonce))
+            };
             let profiles = profile_dir(&fx);
             let credentials = credentials_path(&fx);
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::AuditSink, move || {
                 hook_fired.set(true);
                 revoke_first_credential(&profiles, &credentials, revoke);
             });
-            let outcome = apply_decision(
-                &fx.ctx,
-                Decision::Reject {
-                    nonce: nonce.clone(),
-                },
-                remote_requester(&fx, &credential_id(1), &nonce),
-            );
-            assert!(fired.get(), "{revoke}");
-            assert_eq!(outcome, Outcome::Unauthorized, "{revoke}");
-            assert!(still_pending(&fx, &nonce), "{revoke}");
-            assert_eq!(
-                rows_of_kind(&audit_path(&fx), "approval_rejected_remote"),
-                0
-            );
+            assert_eq!(decide(&credential_id(1)), Outcome::Unauthorized, "{case}");
+            assert!(fired.get(), "{case}");
+            assert!(still_pending(&fx, &nonce), "{case}");
+            assert_eq!(rows_of_kind(&audit_path(&fx), row), 0, "{case}");
 
-            let outcome = apply_decision(
-                &fx.ctx,
-                Decision::Reject {
-                    nonce: nonce.clone(),
-                },
-                remote_requester(&fx, &credential_id(2), &nonce),
-            );
-            assert_eq!(outcome, Outcome::Rejected, "{revoke}");
-            assert_eq!(
-                rows_of_kind(&audit_path(&fx), "approval_rejected_remote"),
-                1
-            );
+            let outcome = decide(&credential_id(2));
+            assert_eq!(rows_of_kind(&audit_path(&fx), row), 1, "{case}");
             let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
-            assert!(matches!(
-                store.get(&nonce).unwrap().kind,
-                ApprovalKind::Rejected { .. }
-            ));
+            let entry = store.get(&nonce).unwrap();
+            if approve {
+                assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+                assert!(entry.attestation_blob_b64.is_some());
+            } else {
+                assert_eq!(outcome, Outcome::Rejected, "{case}");
+                assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
+            }
         }
     }
 
@@ -4255,7 +4997,7 @@ mod tests {
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
             let hook_nonce = nonce.clone();
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 hook_fired.set(true);
                 let mut store = PendingApprovalStore::open(store_path).unwrap();
                 assert!(store.remove(&hook_nonce).unwrap());
@@ -4289,6 +5031,77 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn protecting_the_profile_during_the_key_wait_attests_nothing() {
+        assert_profile_switch_refuses(|_, protect| {
+            wait_hook::install(wait_hook::Wait::Key, protect)
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn protecting_the_profile_during_the_final_origin_read_attests_nothing() {
+        assert_profile_switch_refuses(|fx, protect| {
+            fx.ctx.consent = Some(Arc::new(crate::tests::RecordingConsent {
+                on_origin_read: Some(Box::new(move |read| {
+                    // Admission, after the key wait, then under the audit writer.
+                    if read == 3 {
+                        protect();
+                    }
+                })),
+                ..Default::default()
+            }));
+        });
+    }
+
+    fn assert_profile_switch_refuses(
+        install: impl FnOnce(&mut Fixture, Box<dyn Fn() + Send + Sync>),
+    ) {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let mut fx = fixture("profile-switch");
+        let standard = testnet_profile(ProtectionSetting::Standard);
+        stellar_agent_core::profile::loader::save(&fx.ctx.context.profile_name, &standard).unwrap();
+        let shown_entry = payment_entry(DEFAULT_TTL_MS);
+        let nonce = insert(&fx.ctx, shown_entry.clone());
+        let profile_name = fx.ctx.context.profile_name.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        install(
+            &mut fx,
+            Box::new(move || {
+                let protected = testnet_profile(ProtectionSetting::MainnetEquivalent);
+                stellar_agent_core::profile::loader::save(&profile_name, &protected).unwrap();
+                hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let outcome = apply_decision(
+            &fx.ctx,
+            approve_shown(&fx.ctx, nonce.clone()),
+            RequestIdentity::Local,
+        );
+        assert_eq!(
+            outcome,
+            presence_refusal(&WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceRequired,
+            ))
+            .unwrap()
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the profile switch ran"
+        );
+        let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+        let stored = store.get(&nonce).unwrap();
+        assert_eq!(stored.kind, shown_entry.kind);
+        assert!(stored.attestation_blob_b64.is_none());
+        drop(store);
+        assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
+    }
+
+    #[test]
     fn a_page_digest_is_read_only_from_its_exact_body() {
         let hex = "ab".repeat(32);
         let digest = decode_sha256_hex(&hex).unwrap();
@@ -4309,11 +5122,11 @@ mod tests {
         }
     }
 
-    use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+    use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 
     /// The decision context of a mainnet inbox over `fixture`, without a
     /// consent recording.
-    fn mainnet_context(fixture: &MainnetConsentFixture) -> DecisionContext {
+    fn mainnet_context(fixture: &ProtectedConsentFixture) -> DecisionContext {
         DecisionContext::new(
             stellar_agent_core::approval::ApprovalContext::from_profile(
                 fixture.name(),
@@ -4322,29 +5135,10 @@ mod tests {
             fixture.store_path(),
             fixture.profile().attestation_key_id.clone(),
             OwnerKeyContext::for_profile(fixture.name(), fixture.profile()),
-            Arc::new(Mutex::new(fixture.audit_writer())),
+            shared_writer(Arc::new(Mutex::new(fixture.audit_writer()))),
             None,
         )
-        .with_mainnet_authority(fixture.authority())
-    }
-
-    /// Approves `entry` under a fresh verified presence of the fixture
-    /// credential, as the loopback inbox's assertion route does.
-    fn mainnet_approve(
-        ctx: &DecisionContext,
-        fixture: &MainnetConsentFixture,
-        entry: &PendingApproval,
-    ) -> Outcome {
-        apply_decision(
-            ctx,
-            Decision::Approve {
-                nonce: entry.approval_nonce.clone(),
-                shown_view_digest: Some(
-                    approval_view_digest(entry, &ctx.context.binding()).unwrap(),
-                ),
-            },
-            RequestIdentity::Mainnet(fixture.presence(entry, &fixture.current_policy())),
-        )
+        .with_presence_authority(fixture.authority())
     }
 
     fn presence_consumed() -> Outcome {
@@ -4360,14 +5154,14 @@ mod tests {
     #[test]
     #[serial]
     fn context_without_an_adapter_refuses_mainnet_value_consent() {
-        let fixture = MainnetConsentFixture::new("no-recording");
+        let fixture = ProtectedConsentFixture::new("no-recording");
         let ctx = mainnet_context(&fixture);
         let entry = fixture.payment(600_000);
         insert(&ctx, entry.clone());
         let store = std::fs::read(&ctx.store_path).unwrap();
         let audit = std::fs::read(fixture.audit_path()).unwrap_or_default();
         assert_eq!(
-            mainnet_approve(&ctx, &fixture, &entry),
+            presence_approve(&ctx, &fixture, &entry),
             Outcome::Unavailable
         );
         assert_eq!(std::fs::read(&ctx.store_path).unwrap(), store);
@@ -4377,18 +5171,48 @@ mod tests {
         );
     }
 
+    /// The log is free before a protected consent completes: the completion
+    /// opens it.
+    #[test]
+    #[serial]
+    fn a_protected_consent_completes_with_the_log_free() {
+        let fixture = ProtectedConsentFixture::new("free-completion");
+        let path = fixture.audit_path().with_file_name("free.log");
+        let anchor = Arc::new(MemAnchor::default());
+        let row_sink = anchored_sink(&path, &anchor);
+        let recording = Arc::new(crate::tests::RecordingConsent {
+            on_complete: Some(Box::new(move || {
+                drop(open_anchored(&path, &anchor).expect("the approve released the log"));
+            })),
+            ..Default::default()
+        });
+        let mut ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
+        ctx.row_sink = row_sink;
+        let entry = fixture.payment(600_000);
+        insert(&ctx, entry.clone());
+        let outcome = presence_approve(&ctx, &fixture, &entry);
+        assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+        assert_eq!(
+            recording.calls(),
+            [(entry.approval_nonce, ConsentRowSource::Written)]
+        );
+    }
+
     /// A repeated mainnet approve of an attested value entry completes its
     /// consent as recovered, then keeps its `approval.presence_consumed`
     /// refusal. A refused completion answers unavailable.
     #[test]
     #[serial]
     fn inbox_repeated_approve_recovers_consent() {
-        let fixture = MainnetConsentFixture::new("repeated");
+        let fixture = ProtectedConsentFixture::new("repeated");
         let entry = fixture.payment(600_000);
         drop(fixture.consent(&entry));
         let recording = Arc::new(crate::tests::RecordingConsent::default());
         let ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
-        assert_eq!(mainnet_approve(&ctx, &fixture, &entry), presence_consumed());
+        assert_eq!(
+            presence_approve(&ctx, &fixture, &entry),
+            presence_consumed()
+        );
         assert_eq!(
             recording.calls(),
             [(entry.approval_nonce.clone(), ConsentRowSource::Recovered)]
@@ -4397,23 +5221,23 @@ mod tests {
             .refuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            mainnet_approve(&ctx, &fixture, &entry),
+            presence_approve(&ctx, &fixture, &entry),
             Outcome::Unavailable
         );
     }
 
     /// Another handle attests the entry while the approve waits on the
     /// keyring. The approve then completes the durable consent as recovered
-    /// before it answers: a refused completion answers unavailable with no
-    /// attestation, and a completed one keeps the re-shown stored blob.
+    /// before it answers: a refused completion answers unavailable, and a
+    /// completed one answers as approved. Neither returns the attestation.
     #[test]
     #[serial]
-    fn a_raced_approve_completes_consent_before_it_reshows_the_blob() {
+    fn a_raced_approve_completes_consent_before_it_answers() {
         use stellar_agent_core::approval::{
-            AttestationBinding, ConsentAuthorization, mainnet_fixtures::ATTESTATION_KEY,
+            AttestationBinding, ConsentAuthorization, protected_fixtures::ATTESTATION_KEY,
         };
         for (refuse, publish) in [(true, false), (false, false), (true, true), (false, true)] {
-            let fixture = MainnetConsentFixture::new("raced");
+            let fixture = ProtectedConsentFixture::new("raced");
             let entry = fixture.payment(600_000);
             let recording = Arc::new(crate::tests::RecordingConsent::default());
             recording
@@ -4429,11 +5253,11 @@ mod tests {
             let (path, name, writer, raced) = (
                 ctx.store_path.clone(),
                 fixture.name().to_owned(),
-                ctx.audit_writer.clone(),
+                ctx.writer_for_test(),
                 entry.clone(),
             );
             // A published competitor attests strictly and stores its handoff.
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 let mut store = PendingApprovalStore::open(path).unwrap();
                 let binding = AttestationBinding::new(
                     &name,
@@ -4441,7 +5265,7 @@ mod tests {
                 );
                 let mut writer = writer.lock().unwrap();
                 let audit = ConsentAudit::Writer(&mut writer);
-                let authorization = ConsentAuthorization::Mainnet {
+                let authorization = ConsentAuthorization::Presence {
                     presence,
                     policy: &policy,
                 };
@@ -4475,7 +5299,7 @@ mod tests {
                     .unwrap();
                 }
             });
-            let outcome = mainnet_approve(&ctx, &fixture, &entry);
+            let outcome = presence_approve(&ctx, &fixture, &entry);
             let stored = PendingApprovalStore::open(ctx.store_path.clone())
                 .unwrap()
                 .get(&entry.approval_nonce)
@@ -4489,7 +5313,7 @@ mod tests {
                     Outcome::Unavailable
                 } else {
                     Outcome::AlreadyResolved {
-                        attestation: stored,
+                        consent: ConsentState::Settled,
                     }
                 },
                 "{refuse}"
@@ -4513,21 +5337,18 @@ mod tests {
         use std::sync::atomic::Ordering;
         use stellar_agent_core::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
-            let fixture = MainnetConsentFixture::on_chain("revocation-wait", chain);
+            let fixture = ProtectedConsentFixture::on_chain("revocation-wait", chain);
             let entry = fixture.payment(DEFAULT_TTL_MS);
             let recording = Arc::new(crate::tests::RecordingConsent::default());
             let ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
             insert(&ctx, entry.clone());
             let before = std::fs::read(fixture.store_path()).unwrap();
             let changed = recording.clone();
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 assert_eq!(changed.revocation_calls.load(Ordering::SeqCst), 0);
                 changed.revoked.store(true, Ordering::SeqCst);
             });
-            assert_eq!(
-                mainnet_approve(&ctx, &fixture, &entry),
-                Outcome::Unavailable
-            );
+            assert_eq!(presence_approve(&ctx, &fixture, &entry), Outcome::Revoked);
             assert_eq!(recording.revocation_calls.load(Ordering::SeqCst), 1);
             assert!(recording.calls().is_empty());
             assert_eq!(rows_of_kind(&fixture.audit_path(), "approval_attested"), 0);
@@ -4564,17 +5385,14 @@ mod tests {
             approve_shown(&ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        let Outcome::Attested {
-            attestation: Some(blob),
-            ..
-        } = outcome
-        else {
-            panic!("a testnet payment attests: {outcome:?}")
-        };
+        assert!(
+            matches!(outcome, Outcome::Attested { .. }),
+            "a testnet payment attests: {outcome:?}"
+        );
         assert_eq!(
             apply_decision(&ctx, approve_shown(&ctx, nonce), RequestIdentity::Local),
             Outcome::AlreadyResolved {
-                attestation: Some(blob)
+                consent: ConsentState::Settled
             }
         );
         assert!(recording.calls().is_empty());
@@ -4593,7 +5411,7 @@ mod tests {
     #[serial]
     fn excluded_entries_keep_their_consent_path() {
         for recorded in [false, true] {
-            let fixture = MainnetConsentFixture::new("excluded");
+            let fixture = ProtectedConsentFixture::new("excluded");
             let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
                 "stellar:mainnet".to_owned(),
                 "USDC".to_owned(),
@@ -4608,7 +5426,7 @@ mod tests {
                 ctx = ctx.with_consent_recording(recording.clone());
             }
             insert(&ctx, entry.clone());
-            let outcome = mainnet_approve(&ctx, &fixture, &entry);
+            let outcome = presence_approve(&ctx, &fixture, &entry);
             assert!(
                 matches!(
                     outcome,
@@ -4619,7 +5437,10 @@ mod tests {
                 ),
                 "{recorded}: {outcome:?}"
             );
-            assert_eq!(mainnet_approve(&ctx, &fixture, &entry), presence_consumed());
+            assert_eq!(
+                presence_approve(&ctx, &fixture, &entry),
+                presence_consumed()
+            );
             assert!(recording.calls().is_empty(), "{recorded}");
         }
     }

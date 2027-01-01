@@ -1,9 +1,11 @@
-//! Subprocess tests for the bound on the panic message the panic hook logs.
+//! Subprocess tests for the panic message the panic hook reports: its bound,
+//! and its redaction with and without an installed subscriber.
 //!
 //! The panic hook is process-global, so each scenario runs in a freshly
-//! spawned copy of this test binary. The child installs the JSON subscriber
+//! spawned copy of this test binary. The child initializes the JSON subscriber
 //! with the panic hook, panics inside `catch_unwind`, and the parent reads the
-//! `panic_message` field from the JSON event the child wrote to stderr.
+//! `panic_message` field from the JSON event the child wrote to stderr, or the
+//! line the hook writes there when no subscriber of the wallet takes the event.
 
 #![allow(
     clippy::expect_used,
@@ -14,21 +16,37 @@
 use std::process::Command;
 
 use serde_json::Value;
+use stellar_agent_core::observability::env_var;
 
+/// Holds the scenario the spawned copy of this test binary runs.
 const HELPER_ENV: &str = "STELLAR_AGENT_PANIC_HOOK_HELPER";
 
-/// The hook's message cap in bytes (`PANIC_MESSAGE_MAX_BYTES`).
+/// The hook's message cap in bytes, repeated here because the hook's constant is
+/// private.
 const PANIC_MESSAGE_MAX_BYTES: usize = 256;
 
-/// Marker appended to a message longer than the cap.
+/// Marker the hook appends to a message longer than the cap.
 const TRUNCATION_MARKER: &str = "...[TRUNCATED]";
 
 /// Message that fits under the cap.
 const SHORT_MESSAGE: &str = "short panic message";
 
 /// Byte offset at which the secret strkey starts in the straddle scenario;
-/// the 56-byte strkey spans the cap at 256.
+/// the 56-byte strkey spans the cap at [`PANIC_MESSAGE_MAX_BYTES`].
 const STRADDLE_OFFSET: usize = 236;
+
+/// The text that replaces a masked value.
+const MASK: &str = "[REDACTED]";
+
+/// An [`env_var::LOG_LEVEL`] value that is no log filter.
+const INVALID_FILTER: &str = "a=b=c";
+
+/// Prefix of a scenario that installs the subscriber with the filter behind it.
+const FILTER_SCENARIO: &str = "filter ";
+
+/// A mnemonic of 12 words from the BIP-39 list.
+const PHRASE: &str =
+    "abandon ability able about above absent absorb abstract absurd abuse access accident";
 
 fn secret_strkey() -> String {
     stellar_strkey::Unredacted(&stellar_strkey::ed25519::PrivateKey([7u8; 32]))
@@ -44,8 +62,19 @@ fn straddle_message() -> String {
     msg
 }
 
-/// Runs the helper scenario and returns the JSON panic event it logged.
-fn logged_panic_event(scenario: &str) -> Value {
+/// A message with a line break, a terminal code, a secret strkey, and a quoted
+/// mnemonic that starts at [`STRADDLE_OFFSET`] once the strkey is masked and
+/// spans the cap at [`PANIC_MESSAGE_MAX_BYTES`] while it is not masked itself.
+fn secrets_message(strkey: &str, phrase: &str) -> String {
+    let mut msg = format!("first line\n\u{1b}[31m{strkey} ");
+    let masked_len = msg.len() - strkey.len() + MASK.len();
+    msg.push_str(&"x".repeat(STRADDLE_OFFSET - masked_len));
+    msg.push_str(&format!("\"{phrase}\""));
+    msg
+}
+
+/// Runs the helper scenario and returns its stderr.
+fn helper_stderr(scenario: &str) -> String {
     let current_exe = std::env::current_exe().expect("current test binary path");
     let output = Command::new(current_exe)
         .args([
@@ -54,11 +83,19 @@ fn logged_panic_event(scenario: &str) -> Value {
             "--nocapture",
         ])
         .env(HELPER_ENV, scenario)
+        // Read only by the scenario without a filter override.
+        .env(env_var::LOG_LEVEL, INVALID_FILTER)
+        .env_remove(env_var::RUST_LOG_FALLBACK)
         .output()
         .expect("helper process runs");
     let stderr = String::from_utf8(output.stderr).expect("helper stderr is UTF-8");
     assert!(output.status.success(), "helper failed; stderr:\n{stderr}");
+    stderr
+}
 
+/// Runs the helper scenario and returns the JSON panic event it logged.
+fn logged_panic_event(scenario: &str) -> Value {
+    let stderr = helper_stderr(scenario);
     stderr
         .lines()
         .filter(|line| line.starts_with('{'))
@@ -131,6 +168,31 @@ fn panic_hook_logs_a_short_message_whole_without_the_truncation_flag() {
     );
 }
 
+/// The hook masks the message by the same rules whether it logs the panic or
+/// writes its one line to stderr itself: after a failed initialization, and when
+/// the filter drops the event.
+#[test]
+fn panic_hook_redacts_with_and_without_a_subscriber() {
+    let masked = secrets_message(MASK, MASK);
+
+    assert_eq!(panic_message(&logged_panic_event("secrets")), masked);
+
+    let filtered = ["off", "stellar_agent_cli=debug", "[{request_id}]=error"]
+        .map(|filter| format!("{FILTER_SCENARIO}{filter}"));
+    for scenario in ["invalid filter", "foreign subscriber", "second logger"]
+        .into_iter()
+        .chain(filtered.iter().map(String::as_str))
+    {
+        let stderr = helper_stderr(scenario);
+        assert!(stderr.starts_with("panic at "), "{scenario}: {stderr}");
+        assert!(
+            stderr.ends_with(&format!(": {masked:?}\n")),
+            "{scenario}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{scenario}: {stderr}");
+    }
+}
+
 #[test]
 fn helper_entrypoint() {
     let Ok(scenario) = std::env::var(HELPER_ENV) else {
@@ -140,16 +202,56 @@ fn helper_entrypoint() {
         "long" => "q".repeat(10 * 1024),
         "short" => SHORT_MESSAGE.to_owned(),
         "straddle" => straddle_message(),
+        other
+            if other.starts_with(FILTER_SCENARIO)
+                || [
+                    "secrets",
+                    "invalid filter",
+                    "foreign subscriber",
+                    "second logger",
+                ]
+                .contains(&other) =>
+        {
+            secrets_message(&secret_strkey(), PHRASE)
+        }
         other => panic!("unknown scenario {other}"),
     };
 
-    let config = stellar_agent_core::observability::SubscriberConfig::default()
+    let mut config = stellar_agent_core::observability::SubscriberConfig::default()
         .with_format_override(Some(stellar_agent_core::observability::FormatChoice::Json))
         .with_filter_override(Some(tracing_subscriber::EnvFilter::new("info")))
         .with_install_log_bridge(false)
         .with_install_panic_hook(true);
-    stellar_agent_core::observability::init_subscriber_with(config)
-        .expect("subscriber installs in a fresh process");
+    let installs = match scenario.as_str() {
+        "invalid filter" => {
+            config = config.with_filter_override(None);
+            false
+        }
+        "foreign subscriber" => {
+            // Writes to stderr, so an event of the hook would add a line there.
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::stderr)
+                    .finish(),
+            )
+            .expect("the foreign subscriber installs first");
+            false
+        }
+        "second logger" => {
+            tracing_log::LogTracer::init().expect("the other logger installs first");
+            config = config.with_install_log_bridge(true);
+            false
+        }
+        other => {
+            if let Some(filter) = other.strip_prefix(FILTER_SCENARIO) {
+                config =
+                    config.with_filter_override(Some(tracing_subscriber::EnvFilter::new(filter)));
+            }
+            true
+        }
+    };
+    let installed = stellar_agent_core::observability::init_subscriber_with(config);
+    assert_eq!(installed.is_ok(), installs, "{scenario}: {installed:?}");
 
     let caught = std::panic::catch_unwind(move || panic!("{message}"));
     assert!(caught.is_err(), "the helper closure panics");

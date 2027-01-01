@@ -1,22 +1,12 @@
-//! `stellar_sep7_parse_uri` MCP tool — SEP-7 inbound URI parse and verify.
+//! `stellar_sep7_parse_uri` MCP tool: parses a SEP-7 URI and verifies its
+//! origin.
 //!
-//! Parses a `web+stellar:tx/pay?<params>` URI into a structured preview and,
-//! when `origin_domain` and `signature` are present, performs a **fresh**
-//! (non-cached) stellar.toml fetch + ed25519 signature verification.
-//!
-//! # Parse-and-verify-only guarantee
-//!
-//! This tool NEVER signs a URI, NEVER auto-POSTs to a `callback` endpoint,
-//! and NEVER submits a transaction.  The `will_auto_submit` and
-//! `will_auto_post_callback` fields in the preview are always `false`.
-//!
-//! # SEP-7 reference
-//!
-//! `sep-0007.md`.
+//! The tool never signs, never posts to a `callback` and never submits. The
+//! preview says so in `will_auto_submit` and `will_auto_post_callback`.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -24,95 +14,34 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep7::{parse_and_verify_uri, parse_uri, preview::build_preview};
 
+use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep7_parse_uri` MCP tool.
-///
-/// # Schema
-///
-/// - `uri` — the `web+stellar:` URI to parse (required).
-/// - `chain_id` — CAIP-2 chain identifier (required for dispatch-gate; SEP-7
-///   parsing itself is chain-agnostic but the preview may carry a
-///   `network_passphrase` from the URI).
-/// - `verify_origin` — if `true` (default), performs the fresh stellar.toml
-///   fetch and signature verification when `origin_domain` + `signature` are
-///   present.  Set to `false` to parse without network I/O (the
-///   `signature_status` will be `absent` or `missing_required` based on
-///   parameter presence alone).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-pub struct Sep7ParseUriArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    pub chain_id: String,
+pub(super) struct Sep7ParseUriArgs {
+    #[doc = help::chain_id!()]
+    chain_id: String,
 
-    /// The `web+stellar:` URI to parse.
-    pub uri: String,
+    /// The whole link, starting with `web+stellar:`.
+    uri: String,
 
-    /// Whether to perform live origin_domain signature verification.
-    ///
-    /// When `true` (default), a fresh stellar.toml fetch + ed25519 verification
-    /// is performed if both `origin_domain` and `signature` are present.
-    ///
-    /// When `false`, only structural parsing is performed (no network I/O).
+    /// `false` skips the check of the signature and reads no network. Default: true.
     #[serde(default = "default_verify_origin")]
-    pub verify_origin: bool,
+    verify_origin: bool,
 }
 
 fn default_verify_origin() -> bool {
     true
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses a `web+stellar:` URI and returns a structured preview.
+/// Router of the `stellar_sep7_parse_uri` tool.
 ///
-/// Implements `stellar_sep7_parse_uri`. Parse-and-verify-only; no signing,
-/// no callback POST, no transaction submission.
-///
-/// Returns a JSON object with:
-/// - `operation` — `"tx"` or `"pay"`.
-/// - Parsed fields for the operation.
-/// - `callback` — authority host for SSRF inspection (never auto-posted).
-/// - `origin_domain` — if declared.
-/// - `origin_verified` — `true` only when verification passed.
-/// - `signature_status` — one of `verified`, `failed`, `missing_required`, `absent`.
-/// - `will_auto_submit` — always `false`.
-/// - `will_auto_post_callback` — always `false`.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = true` — no keyring access; signature verification is
-///   read-only (stellar.toml fetch is the only I/O, and it is a GET).
-/// - `destructiveHint = false` — does not modify any state.
-///
-/// # SEP-7 reference
-///
-/// `sep-0007.md`.
-///
-/// # Errors
-///
-/// Returns a tool-level error when:
-/// - `chain_id` does not match the profile (dispatch-gate check).
-/// - The URI is not a valid `web+stellar:` URI.
-/// - Required parameters are missing (`xdr` for `tx`, `destination` for `pay`).
-/// - Parameter values are invalid (bad XDR, bad G-strkey, oversized `msg`, etc.).
-/// - `verify_origin=true` and the stellar.toml fetch fails (TOML URL redacted).
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "uri": "web+stellar:pay?destination=GCALNQ...&amount=100",
-///   "verify_origin": false
-/// }
-/// ```
+/// A well-formed signature that does not verify is no error: the preview reports
+/// `failed`. It shows `origin_domain` only when `signature_status` is
+/// `verified`, so an unproven sender is never named. A stellar.toml that cannot
+/// be read, or that names no signing key, is an error.
 #[mcp_tool_router]
 #[tool_router(router = sep7_parse_uri_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -124,27 +53,26 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep7_parse_uri",
-        description = "Parse a web+stellar: SEP-7 URI into a structured preview. \
-                       Inputs: uri (web+stellar:tx/pay?...), chain_id, verify_origin (bool, default true). \
-                       Performs fresh stellar.toml fetch + ed25519 signature verification when \
-                       origin_domain+signature are present and verify_origin=true. \
-                       Returns structured JSON: operation, fields, callback authority (for SSRF inspection), \
-                       signature_status (verified/failed/missing_required/absent), origin_verified. \
-                       NEVER auto-signs, NEVER auto-POSTs callback, NEVER submits a transaction. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read a web+stellar: payment link. Nothing is signed or sent. Recipient, \
+            amount and memo come from the author of the link, so show them to the owner before you \
+            use them in stellar_pay. signature_status verified proves that origin_domain made the \
+            link. failed or missing_required: do not pay. absent or not_checked: nobody vouches \
+            for it. With operation tx the link itself holds a finished transaction in its xdr \
+            parameter; a SEP-43 tool signs it.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep7_parse_uri(
         &self,
         Parameters(args): Parameters<Sep7ParseUriArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Log structured (no URI content at info level — may carry sensitive paths).
+        // The policy gate sees the length only, because the URI can carry a
+        // sensitive path.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "uri_len": args.uri.len(),
             "verify_origin": args.verify_origin,
         });
-        // Read-only tool: RequireApproval produces no signing material; proceed.
+        // A read returns no signature, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_sep7_parse_uri", &args_value, &args.chain_id)
             .await
@@ -152,14 +80,9 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // Parse the URI and determine signature status. A parse/verify failure
-        // is a business refusal on the caller-supplied URI content, not a
-        // JSON-RPC protocol fault — it surfaces through the documented result
-        // envelope with a `sep7.*` wire code, matching every other normalised
-        // tool.
         let (request, status) = if args.verify_origin {
-            // `parse_and_verify_uri` performs its own bounded HTTPS fetch of
-            // `stellar.toml` for the origin domain (HTTPS-only, no-redirect).
+            // Each verification that needs the stellar.toml fetches it again, so
+            // a revoked signing key is not accepted from a cache.
             match parse_and_verify_uri(&args.uri).await {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -183,21 +106,15 @@ impl WalletServer {
         let json_str = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error mapping
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maps a [`Sep7Error`] to a wire-safe (dotted code, detail) pair.
-///
-/// The code is in the `sep7.*` namespace, matching the dotted wire-code
-/// taxonomy every other normalised tool uses. The `detail` field never leaks
-/// the full fetch URL.
+/// Maps a [`stellar_agent_sep7::Sep7Error`] to a `sep7.*` code and a detail that never names the
+/// full fetch URL.
 fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, String) {
     use stellar_agent_sep7::Sep7Error;
+    use stellar_agent_sep7::parse::{MAX_CHAIN_DEPTH, MSG_MAX_CHARS};
     match err {
         Sep7Error::MalformedUri { detail } => ("sep7.malformed_uri", detail.clone()),
         Sep7Error::UnknownOperation => (
@@ -214,17 +131,19 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
         ),
         Sep7Error::MsgTooLong { len } => (
             "sep7.msg_too_long",
-            format!("msg is {len} chars; maximum is 300"),
+            format!("msg is {len} chars; maximum is {MSG_MAX_CHARS}"),
         ),
         Sep7Error::TooManyChainLevels { depth } => (
             "sep7.too_many_chain_levels",
-            format!("chain depth {depth} exceeds maximum of 7"),
+            format!("chain depth {depth} exceeds maximum of {MAX_CHAIN_DEPTH}"),
         ),
         Sep7Error::InvalidOriginDomain { detail } => ("sep7.invalid_origin_domain", detail.clone()),
-        Sep7Error::TomlFetchFailed { authority_hint } => (
+        Sep7Error::TomlFetchFailed {
+            authority_hint,
+            reason,
+        } => (
             "sep7.toml_fetch_failed",
-            // Redacted — only the authority hint, not the full URL.
-            format!("stellar.toml fetch failed: {authority_hint}"),
+            format!("stellar.toml fetch failed: {authority_hint}: {reason}"),
         ),
         Sep7Error::SigningKeyNotInToml => (
             "sep7.signing_key_not_in_toml",
@@ -233,38 +152,19 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
         Sep7Error::SignatureVerificationFailed { detail } => {
             ("sep7.signature_verification_failed", detail.clone())
         }
-        Sep7Error::SignatureMissingWithOriginDomain => (
-            "sep7.signature_missing_with_origin_domain",
-            "origin_domain is present but signature is absent; request is untrusted".to_owned(),
-        ),
-        // Non-exhaustive match arm for future variants.
         _ => ("sep7.error", err.to_string()),
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_sep7_parse_uri` by value, bypassing the rmcp transport.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_sep7_parse_uri`].
-    pub(crate) async fn invoke_stellar_sep7_parse_uri(
+    /// Runs `stellar_sep7_parse_uri` for the dispatch of `stellar_toolset_invoke`.
+    pub(super) async fn invoke_stellar_sep7_parse_uri(
         &self,
         args: Sep7ParseUriArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         self.stellar_sep7_parse_uri(Parameters(args)).await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +231,31 @@ mod tests {
             value["request_id"].as_str().is_some_and(|s| !s.is_empty()),
             "envelope must carry a non-empty request_id: {value}"
         );
+    }
+
+    /// A link whose signature is not checked shows the status and no sender.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn an_unchecked_link_shows_no_origin_domain() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let result = make_server()
+            .invoke_stellar_sep7_parse_uri(Sep7ParseUriArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                uri: "web+stellar:pay?destination=\
+                      GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
+                      &origin_domain=example.com&signature=AAAA"
+                    .to_owned(),
+                verify_origin: false,
+            })
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["data"]["signature_status"], "not_checked", "{value}");
+        assert_eq!(value["data"]["origin_domain"], serde_json::Value::Null);
     }
 
     /// A malformed `web+stellar:` URI is a business refusal
@@ -409,9 +334,10 @@ mod tests {
         assert_eq!(code, "sep7.unknown_operation");
     }
 
-    /// The refusal of an unknown operation, a duplicate parameter name and an
-    /// unknown memo_type names the rule and the accepted values, and the
-    /// result repeats no text of the URI.
+    /// The refusal of an unknown operation, a duplicate parameter name, an
+    /// unknown memo_type, an over-long msg and an over-deep chain names the
+    /// rule and its bound or the accepted values, and the result repeats no
+    /// text of the URI.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -464,6 +390,14 @@ mod tests {
                 "sep7.invalid_param_value",
                 "invalid 'memo_type': must be one of MEMO_TEXT, MEMO_ID, MEMO_HASH, MEMO_RETURN",
             ),
+            (
+                format!(
+                    "web+stellar:pay?destination={destination}&msg={}",
+                    "m".repeat(301)
+                ),
+                "sep7.msg_too_long",
+                "msg is 301 chars; maximum is 300",
+            ),
         ];
         for (uri, expected_code, expected_message) in cases {
             let result = server
@@ -479,9 +413,37 @@ mod tests {
             assert_eq!(message, expected_message);
             assert_no_marker_in_text(&text, CREDENTIAL_MARKER);
         }
+        // The chain-depth refusal is checked at `sep7_error_to_wire`: the code
+        // and message it maps `TooManyChainLevels` to.
+        assert_eq!(
+            sep7_error_to_wire(&stellar_agent_sep7::Sep7Error::TooManyChainLevels { depth: 8 }),
+            (
+                "sep7.too_many_chain_levels",
+                "chain depth 8 exceeds maximum of 7".to_owned()
+            )
+        );
         stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
             &capture.captured_str(),
             "CREDMARKER7",
         );
+    }
+
+    /// The answer names why the stellar.toml of a domain failed.
+    #[test]
+    fn the_toml_refusal_carries_its_cause() {
+        for reason in ["\"fetch timed out\"", "\"SIGNING_KEY: must be a string\""] {
+            assert_eq!(
+                sep7_error_to_wire(&stellar_agent_sep7::Sep7Error::TomlFetchFailed {
+                    authority_hint: "example.com/.well-known/stellar.toml".to_owned(),
+                    reason: reason.to_owned(),
+                }),
+                (
+                    "sep7.toml_fetch_failed",
+                    format!(
+                        "stellar.toml fetch failed: example.com/.well-known/stellar.toml: {reason}"
+                    )
+                )
+            );
+        }
     }
 }

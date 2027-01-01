@@ -8,8 +8,10 @@
 )]
 
 use super::common::tests::mainnet::{
-    Fixture, RpcControl, Tool, authorizations, classic_policy, install_wall_clock, mount_rpc, wire,
+    Fixture, RpcControl, Tool, authorizations, classic_policy, mount_rpc, wire,
 };
+use super::common::tests::{FrozenInstant, install_wall_clock};
+use super::common::{FIRST_INVOKE_UNAVAILABLE_TEXT, assert_business_envelope};
 use super::toolsets::StellarToolsetInvokeArgs;
 use serde_json::Value;
 use std::sync::Arc;
@@ -33,10 +35,11 @@ include!("toolsets_canonical_fold_tests.rs");
 include!("toolsets_canonical_mismatch_tests.rs");
 
 const TOOLSET: &str = "unattended-payments";
+const CONTRACT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
 const INSTALL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_budget_escalates_after_retained_spend_without_sockets() {
     use super::common::DispatchOutcome;
@@ -132,7 +135,7 @@ fn commit_clock_failure_flag_is_restored_on_unwind() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
     for first in [false, true] {
@@ -167,21 +170,20 @@ async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
                         }
                         .to_owned(),
                     ),
-                    args: run.commit_args(args, &prepared),
+                    // A missing invocation proof would refuse at the resolver.
+                    args: if changed == "chain" {
+                        args
+                    } else {
+                        run.commit_args(args, &prepared)
+                    },
                 })
                 .await;
             if changed == "policy" {
-                let result = wire(&result.unwrap());
-                assert_eq!(
-                    result["error"]["code"], "operation.business_id_conflict",
-                    "{result}"
-                );
+                super::canonical_commit_tests::assert_resigned(&wire(&result.unwrap()));
             } else {
                 assert!(
-                    result
-                        .unwrap_err()
-                        .message
-                        .starts_with("chain_id mismatch:")
+                    matches!(&result, Err(error) if error.message.starts_with("chain_id mismatch:")),
+                    "toolset chain must precede invocation proof: {result:?}"
                 );
             }
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -193,7 +195,7 @@ async fn public_refreshed_policy_and_chain_mismatch_sign_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_commit_clock_failure_is_a_business_refusal() {
     for first in [false, true] {
@@ -252,7 +254,7 @@ async fn public_refreshed_commit_clock_failure_is_a_business_refusal() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_commit_at_send_by_sends_nothing() {
     static SEND_BY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -272,7 +274,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
         let entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let now = now_unix_ms().unwrap();
         let _policy_clock = install_wall_clock(Arc::new(
@@ -296,7 +298,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
         let result = run.commit_route(commit, true).await;
         *run.f.on_seed_read.lock().unwrap() = None;
         assert_eq!(
-            result["error"]["code"], "network.mainnet_authorization_refused",
+            result["error"]["code"], "network.protected_authorization_refused",
             "{result}"
         );
         assert!(
@@ -312,7 +314,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn canonical_toolset_queue_preserves_interval_and_operation_without_sockets() {
     let mut f = Fixture::new(|raw| classic_policy(&raw));
@@ -329,7 +331,7 @@ async fn canonical_toolset_queue_preserves_interval_and_operation_without_socket
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_proofless_toolset_queue_after_restart_refuses() {
     for first in [false, true] {
@@ -358,7 +360,7 @@ async fn public_proofless_toolset_queue_after_restart_refuses() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_identical_envelopes_cannot_queue_another_operation() {
     for first in [false, true] {
@@ -402,7 +404,7 @@ async fn public_identical_envelopes_cannot_queue_another_operation() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_refreshed_unknown_payment_keeps_one_hold() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -463,7 +465,7 @@ async fn public_refreshed_unknown_payment_keeps_one_hold() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_nonce_clock_failure_is_business_wallet_clock_error() {
     let run = Run::with_recording(
@@ -523,7 +525,7 @@ async fn restricted_nonce_clock_failure_is_business_wallet_clock_error() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_grant_expiry_during_nonce_wait_consumes_nothing() {
     for first in [false, true] {
@@ -568,7 +570,7 @@ async fn public_refreshed_grant_expiry_during_nonce_wait_consumes_nothing() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_refreshed_candidate_waiting_for_replay_lock_consumes_nothing() {
     for grant_expired in [false, true] {
@@ -621,7 +623,7 @@ async fn public_refreshed_candidate_waiting_for_replay_lock_consumes_nothing() {
             if grant_expired {
                 "toolset.grant_expired"
             } else {
-                "network.mainnet_authorization_refused"
+                "network.protected_authorization_refused"
             },
             "{result}"
         );
@@ -634,7 +636,7 @@ async fn public_refreshed_candidate_waiting_for_replay_lock_consumes_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() {
     use stellar_xdr::{
@@ -697,7 +699,7 @@ async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() 
                 .commit_route(run.commit_args(args, &prepared), true)
                 .await;
             assert_eq!(
-                result["error"]["code"], "network.mainnet_authorization_refused",
+                result["error"]["code"], "network.protected_authorization_refused",
                 "{case}: {result}"
             );
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -708,7 +710,7 @@ async fn public_refreshed_toolset_deadline_respects_authority_and_send_margin() 
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_toolset_commit_keeps_proof_lease_and_single_effect() {
     for first in [false, true] {
@@ -736,7 +738,7 @@ async fn public_refreshed_toolset_commit_keeps_proof_lease_and_single_effect() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args, &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             match alteration {
                 "proof-chain" | "proof-tool" | "proof-bytes" => {
                     let original = prepared["data"]["envelope_xdr"].as_str().unwrap();
@@ -812,8 +814,46 @@ async fn public_refreshed_toolset_commit_keeps_proof_lease_and_single_effect() {
     }
 }
 
+/// `raw` with the native allowances of every rule repeated for the issued
+/// `asset`, compared from 100 base units on.
+fn allow_issued(raw: &str, asset: &str) -> String {
+    let mut doc = raw
+        .replace(
+            "assets = [\"native\"]",
+            &format!("assets = [\"native\", \"{asset}\"]"),
+        )
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    doc["mainnet"]["cross_check_thresholds"][asset] = toml_edit::value("100");
+    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+        let criteria = rule["criteria"].as_array_mut().unwrap();
+        let issued_caps: Vec<_> = criteria
+            .iter()
+            .filter(|criterion| {
+                criterion
+                    .as_inline_table()
+                    .and_then(|table| table.get("asset"))
+                    .and_then(toml_edit::Value::as_str)
+                    == Some("native")
+            })
+            .cloned()
+            .map(|mut criterion| {
+                criterion
+                    .as_inline_table_mut()
+                    .unwrap()
+                    .insert("asset", toml_edit::Value::from(asset));
+                criterion
+            })
+            .collect();
+        for criterion in issued_caps {
+            criteria.push(criterion);
+        }
+    }
+    doc.to_string()
+}
+
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
     use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
@@ -824,45 +864,15 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         "require_approval",
         &["propose-transaction", "sign-payment"],
         |raw| {
-            let mut doc = raw
-                .replace("max_calls = 10", "max_calls = 100")
-                .replace(
-                    "assets = [\"native\"]",
-                    &format!("assets = [\"native\", \"{issued_asset}\"]"),
-                )
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            doc["mainnet"]["cross_check_thresholds"][&issued_asset] = toml_edit::value("100");
-            for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
-                let criteria = rule["criteria"].as_array_mut().unwrap();
-                let issued_caps: Vec<_> = criteria
-                    .iter()
-                    .filter(|criterion| {
-                        criterion
-                            .as_inline_table()
-                            .and_then(|table| table.get("asset"))
-                            .and_then(toml_edit::Value::as_str)
-                            == Some("native")
-                    })
-                    .cloned()
-                    .map(|mut criterion| {
-                        criterion
-                            .as_inline_table_mut()
-                            .unwrap()
-                            .insert("asset", toml_edit::Value::from(issued_asset.clone()));
-                        criterion
-                    })
-                    .collect();
-                for criterion in issued_caps {
-                    criteria.push(criterion);
-                }
-            }
-            doc.to_string()
+            allow_issued(
+                &raw.replace("max_calls = 10", "max_calls = 100"),
+                &issued_asset,
+            )
         },
         true,
     )
     .await;
-    run.issued_entries();
+    run.issued_entries("USD", &issuer);
     run.grant_asset(DESTINATIONS[0].0, "XLM");
     run.grant_asset(DESTINATIONS[0].0, &issued_asset);
     let mut cases = Vec::new();
@@ -942,7 +952,7 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         assert!(now_unix_ms().unwrap() < entry.expires_at_unix_ms);
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let commit_at = entry.created_at_unix_ms + 61_000;
         move_to(commit_at);
         if virtual_clock.is_none() {
@@ -1063,7 +1073,7 @@ async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Val
         .server
         .classic_prepare_entry(
             BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap(),
-            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+            stellar_agent_network::checked::CheckedConsumer::McpPay,
             run.f.envelope.source(),
             stellar_agent_network::fees::ClassicFeeChoice::Explicit(100),
             &stellar_xdr::Memo::None,
@@ -1088,123 +1098,213 @@ async fn retained_envelope_payment(run: &Run, bound: Option<u64>) -> (Value, Val
     (args, prepared)
 }
 
+/// After the witness a commit reads the clock, then opens the audit writer,
+/// then finds its record, and parses the nonce last. With several faults the
+/// first of these answers, by nonce, by business ID and through a toolset, and
+/// nothing is spent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn legacy_pay_commit_clock_failure_is_business_wallet_clock_error() {
-    let run = Run::with_recording(
-        "allow",
-        "allow",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        true,
-    )
-    .await;
-    run.grant(DESTINATIONS[0].0);
-    let (args, prepared) = retained_envelope_payment(&run, None).await;
-    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = fail.clone();
-    run.oracle_control.on_request(move |method| {
-        if method == "getLedgerEntries" {
-            observed.store(true, Ordering::SeqCst);
-        }
-    });
-    let now = now_unix_ms().unwrap();
-    let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
-    let failure = fail.clone();
-    let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
-        move || {
-            if failure.load(Ordering::SeqCst) {
-                Err(
-                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
-                        detail: "legacy commit clock failed after witness".to_owned(),
-                        source: None,
-                    },
-                )
-            } else {
-                Ok(now)
-            }
-        },
-    )));
-    let result = run
-        .f
-        .server
-        .call_stellar_pay_commit(serde_json::from_value(run.commit_args(args, &prepared)).unwrap())
+async fn late_pay_commit_refusals_keep_their_order() {
+    const CORRUPTED: &[u8] = b"not a window file";
+    for (route, faults, code) in [
+        (
+            "nonce",
+            &["clock", "audit", "record", "nonce"][..],
+            "wallet.clock_error",
+        ),
+        (
+            "nonce",
+            &["audit", "record", "nonce"],
+            "auth.keyring_not_found",
+        ),
+        (
+            "nonce",
+            &["record", "nonce"],
+            "submission.record_unavailable",
+        ),
+        ("nonce", &["nonce"], "nonce.expired"),
+        ("id", &["clock", "audit"], "wallet.clock_error"),
+        ("id", &["audit"], "auth.keyring_not_found"),
+        ("toolset", &["clock", "audit"], "wallet.clock_error"),
+        ("toolset", &["audit"], "auth.keyring_not_found"),
+    ] {
+        let label = format!("{route} {faults:?}");
+        let toolset = route == "toolset";
+        let run = Run::with_recording(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
         .await;
-    assert!(
-        fail.load(Ordering::SeqCst),
-        "the witness boundary was reached"
-    );
-    let result = wire(&result.expect("legacy clock failure must be a business result"));
-    assert_eq!(result["error"]["code"], "wallet.clock_error", "{result}");
-    assert!(run.f.server.replay_window.lock().await.is_empty());
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
-    assert!(run.control.sent().is_empty());
-    assert!(authorizations(&run.f).is_empty());
+        run.grant(DESTINATIONS[0].0);
+        let commit = if route == "nonce" {
+            let (args, prepared) = retained_envelope_payment(&run, None).await;
+            let mut commit = run.commit_args(args, &prepared);
+            commit["nonce"] = "not a nonce".into();
+            commit
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, toolset).await;
+            assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+            if toolset {
+                run.commit_args(args, &prepared)
+            } else {
+                args
+            }
+        };
+        let window = run.f.server.window_store.path().to_owned();
+        let audit_key = run
+            .f
+            .server
+            .security_profile()
+            .audit_log_hash_chain_key_id
+            .clone();
+        let witnessed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = witnessed.clone();
+        run.oracle_control.on_request(move |method| {
+            if method != "getLedgerEntries" || observed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if faults.contains(&"audit") {
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
+                keyring_core::Entry::new(&audit_key.service, &audit_key.account)
+                    .unwrap()
+                    .delete_credential()
+                    .unwrap();
+            }
+            if faults.contains(&"record") {
+                std::fs::write(&window, CORRUPTED).unwrap();
+            }
+        });
+        let now = now_unix_ms().unwrap();
+        let _network = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let failure = witnessed.clone();
+        let _clock = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+            move || {
+                if faults.contains(&"clock") && failure.load(Ordering::SeqCst) {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "the commit's clock failed after the witness".to_owned(),
+                            source: None,
+                        },
+                    )
+                } else {
+                    Ok(now)
+                }
+            },
+        )));
+        let result = run.commit_route(commit, toolset).await;
+        assert!(
+            witnessed.load(Ordering::SeqCst),
+            "{label}: the witness boundary was reached"
+        );
+        assert_eq!(result["error"]["code"], code, "{label}: {result}");
+        if faults.contains(&"record") {
+            let left = std::fs::read(run.f.server.window_store.path()).unwrap();
+            assert_eq!(left, CORRUPTED, "{label}: the window stays as injected");
+        } else {
+            assert!(
+                authorizations(&run.f).is_empty(),
+                "{label}: the refusal precedes the mint"
+            );
+        }
+        assert!(run.f.server.replay_window.lock().await.is_empty());
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+    }
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_live_legacy_toolset_record_keeps_envelope_commit() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
     use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
-    let mut run = Run::with_recording(
-        "allow",
-        "require_approval",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        true,
-    )
-    .await;
-    run.grant(DESTINATIONS[0].0);
-    let (args, prepared) = retained_envelope_payment(&run, None).await;
-    let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
-    let entry = run
-        .pending()
-        .into_iter()
-        .find(|e| e.approval_nonce == prepared["data"]["approval"]["approval_nonce"])
-        .unwrap();
-    assert_eq!(
-        entry.subject_kind,
-        stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
-    );
-    let mut commit = run.commit_args(args, &prepared);
-    run.restart();
-    commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
-    let result = run.commit_route(commit, true).await;
-    assert_eq!(result["ok"], true, "{result}");
-    let sent = run.control.sent();
-    assert_eq!(sent.len(), 1);
-    let TransactionEnvelope::Tx(sent) =
-        TransactionEnvelope::from_xdr_base64(&sent[0], Limits::none()).unwrap()
-    else {
-        panic!("classic")
-    };
-    let TransactionEnvelope::Tx(original) = TransactionEnvelope::from_xdr_base64(
-        prepared["data"]["envelope_xdr"].as_str().unwrap(),
-        Limits::none(),
-    )
-    .unwrap() else {
-        panic!("classic")
-    };
-    assert_eq!(sent.tx, original.tx);
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
-            .view(&id)
-            .unwrap()
-            .unwrap()
-            .slot_kind,
-        SlotKind::Envelope
-    );
+    for send_rejected in [false, true] {
+        let mut run = Run::with_recording(
+            "allow",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
+        .await;
+        run.grant(DESTINATIONS[0].0);
+        let (args, prepared) = retained_envelope_payment(&run, None).await;
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let entry = run
+            .pending()
+            .into_iter()
+            .find(|e| e.approval_nonce == prepared["data"]["approval"]["approval_nonce"])
+            .unwrap();
+        assert_eq!(
+            entry.subject_kind,
+            stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
+        );
+        let mut commit = run.commit_args(args, &prepared);
+        run.restart();
+        if send_rejected {
+            run.control.send_rejected.store(true, Ordering::SeqCst);
+        }
+        commit["approval_nonce"] = entry.approval_nonce.clone().into();
+        run.f.attest(&entry);
+        let result = run.commit_route(commit, true).await;
+        if send_rejected {
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(
+                result["error"]["code"], "submission.tx_timeout",
+                "rejected send must keep timeout error: {result}"
+            );
+            assert!(
+                super::common::tests::mainnet::is_consumed(
+                    &super::common::tests::mainnet::stored_approval(&run.f, &entry.approval_nonce)
+                        .unwrap(),
+                ),
+                "owed approval must complete after a failed restricted send"
+            );
+            let receipts = super::common::tests::mainnet::receipts();
+            assert_eq!(receipts.len(), 1);
+            assert!(
+                receipts[0].approval_consumed,
+                "receipt must record completed owed approval after a failed restricted send"
+            );
+        } else {
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        let sent = run.control.sent();
+        assert_eq!(sent.len(), 1);
+        let TransactionEnvelope::Tx(sent) =
+            TransactionEnvelope::from_xdr_base64(&sent[0], Limits::none()).unwrap()
+        else {
+            panic!("classic")
+        };
+        let TransactionEnvelope::Tx(original) = TransactionEnvelope::from_xdr_base64(
+            prepared["data"]["envelope_xdr"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap() else {
+            panic!("classic")
+        };
+        assert_eq!(sent.tx, original.tx);
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                .view(&id)
+                .unwrap()
+                .unwrap()
+                .slot_kind,
+            SlotKind::Envelope
+        );
+    }
 }
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_expired_legacy_toolset_record_signs_nothing() {
     use stellar_agent_network::policy_state::{
@@ -1274,7 +1374,7 @@ async fn public_expired_legacy_toolset_record_signs_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
     use stellar_agent_core::approval::{ToolsetGrantStore, build_attested_grant};
@@ -1301,6 +1401,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
             let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
             let grant = build_attested_grant(
+                stellar_agent_core::approval::fixtures::approval_nonce(),
                 TOOLSET.into(),
                 INSTALL.into(),
                 "1.0.0".into(),
@@ -1358,7 +1459,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 );
                 assert!(run.f.server.replay_window.lock().await.is_empty());
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    result["error"]["code"], "network.protected_authorization_refused",
                     "{result}"
                 );
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -1370,7 +1471,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_delayed_outer_approval_keeps_canonical_interval_and_nonce_audit() {
     for first in [false, true] {
@@ -1458,7 +1559,7 @@ async fn public_delayed_outer_approval_keeps_canonical_interval_and_nonce_audit(
         run.restart();
         let mut commit = proofless;
         commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+        run.f.attest(&entries[0]);
         run.source_sequence(8);
         let result = run.commit_route(commit, true).await;
         assert_eq!(result["ok"], true, "{result}");
@@ -1479,7 +1580,7 @@ async fn public_delayed_outer_approval_keeps_canonical_interval_and_nonce_audit(
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_endpoint_refusal_precedes_canonical_id_conflict() {
     for first in [false, true] {
@@ -1530,7 +1631,7 @@ async fn public_toolset_endpoint_refusal_precedes_canonical_id_conflict() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_refreshed_toolset_fee_cap_drop_signs_nothing() {
     for first in [false, true] {
@@ -1544,12 +1645,22 @@ async fn public_refreshed_toolset_fee_cap_drop_signs_nothing() {
         .await;
         run.grant(DESTINATIONS[0].0);
         let mut args = Tool::Pay.prepare_args(&run.f);
+        args["fee"] = "501".into();
+        let refused = run.prepare_route(&args, first).await;
+        assert_eq!(
+            refused["error"]["code"], "fees.percentile_exceeds_cap",
+            "{refused}"
+        );
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+        assert!(authorizations(&run.f).is_empty());
         args["fee"] = "200".into();
         let prepared = run.prepare_route(&args, first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
         assert_eq!(
             stellar_agent_network::operation_entry::envelope_facts(
-                prepared["data"]["envelope_xdr"].as_str().unwrap()
+                prepared["data"]["envelope_xdr"].as_str().unwrap(),
+                None,
             )
             .unwrap()
             .fee_per_op_stroops,
@@ -1584,7 +1695,7 @@ async fn public_refreshed_toolset_fee_cap_drop_signs_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
     use stellar_xdr::{
@@ -1699,7 +1810,7 @@ async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
                 true,
             )
             .await;
-            run.issued_entries();
+            run.issued_entries("USD", &issuer);
             let destination = DESTINATIONS[usize::from(label == "mux-id")].0;
             run.grant_asset(destination, &asset);
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -1722,11 +1833,11 @@ async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
             if edit.is_some() {
                 let (code, precondition) = match label {
                     "amount" | "destination" | "mux-id" | "issuer" | "code" | "asset-kind" => (
-                        "network.mainnet_authorization_refused",
+                        "network.protected_authorization_refused",
                         "toolset_restriction_mismatch",
                     ),
-                    "source" => ("network.mainnet_authorization_refused", "source_account"),
-                    "fee" => ("network.mainnet_authorization_refused", "fee_above_cap"),
+                    "source" => ("network.protected_authorization_refused", "source_account"),
+                    "fee" => ("network.protected_authorization_refused", "fee_above_cap"),
                     _ => ("simulation.divergence", "intent_divergence"),
                 };
                 assert_eq!(result["error"]["code"], code, "{label}: {result}");
@@ -1750,7 +1861,7 @@ async fn public_toolset_rebuilt_intent_mismatch_signs_nothing() {
 }
 
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn public_toolset_preparation_retains_approved_intent_across_routes() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
@@ -1763,8 +1874,18 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
         .await;
         run.grant(DESTINATIONS[0].0);
         let args = Tool::Pay.prepare_args(&run.f);
+        let reads = [
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getLedgerEntries",
+            "getLedgerEntries",
+            "getLedgerEntries",
+        ];
         let prepared = run.prepare_route(&args, toolset_first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(run.control.methods(), reads);
+        run.control.clear();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
@@ -1775,6 +1896,12 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
             "toolset first {toolset_first}"
         );
         let resumed = run.prepare_route(&args, !toolset_first).await;
+        assert_eq!(run.control.methods(), reads);
+        assert_eq!(
+            resumed["data"]["envelope_xdr"],
+            prepared["data"]["envelope_xdr"]
+        );
+        assert_ne!(resumed["data"]["nonce"], prepared["data"]["nonce"]);
         assert_eq!(resumed["ok"], true, "{resumed}");
         assert_eq!(
             status.view(&id).unwrap().unwrap().operation_id,
@@ -1811,13 +1938,13 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
         run.restart();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let result = run.commit_route(commit.clone(), true).await;
         assert_eq!(result["ok"], true, "{result}");
         let sent = run.control.sent();
         assert_eq!(sent.len(), 1);
-        let facts = stellar_agent_network::operation_entry::envelope_facts(&sent[0]).unwrap();
+        let facts = stellar_agent_network::operation_entry::envelope_facts(&sent[0], None).unwrap();
         let decoded = stellar_agent_core::envelope_decode::decode_authoritative_args(
             &sent[0],
             "stellar_pay_commit",
@@ -1991,8 +2118,8 @@ impl Run {
 
     /// Attests `entry` and records direct-anchored consent and delivery evidence
     /// through the shared canonical fixture helper without any consent-evidence opt-out.
-    fn deliver_approval(&self, entry: &stellar_agent_core::approval::PendingApproval) -> String {
-        let blob = self.f.attest_unrecorded(entry);
+    fn deliver_approval(&self, entry: &stellar_agent_core::approval::PendingApproval) {
+        self.f.attest_unrecorded(entry);
         super::common::tests::mainnet::ClassicRun::deliver_canonical_consent(
             &self.f,
             &entry.approval_nonce,
@@ -2000,7 +2127,6 @@ impl Run {
             false,
             false,
         );
-        blob
     }
 
     fn grant(&self, destination: &str) -> stellar_agent_core::approval::ToolsetGrant {
@@ -2015,6 +2141,7 @@ impl Run {
         let key = super::common::load_attestation_key(self.f.server.security_profile()).unwrap();
         record_first_invoke_grant(
             "operator",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET,
             INSTALL,
             "1.0.0",
@@ -2033,31 +2160,15 @@ impl Run {
         .unwrap()
     }
 
-    fn issued_entries(&self) {
+    fn issued_entries(&self, code: &str, issuer: &str) {
         use stellar_agent_test_support::xdr_fixtures::{
-            account_ledger_key_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
+            trustline_entry_xdr, trustline_ledger_key_xdr,
         };
-        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
-        let mut entries = super::common::tests::mainnet::fixture_entries(&self.f);
-        let source_key = account_ledger_key_xdr(self.f.envelope.source());
-        for entry in &mut entries {
-            if entry["key"] == source_key {
-                let mut data = LedgerEntryData::from_xdr_base64(
-                    entry["xdr"].as_str().unwrap(),
-                    Limits::none(),
-                )
-                .unwrap();
-                let LedgerEntryData::Account(account) = &mut data else {
-                    panic!("the source key must hold an account");
-                };
-                account.num_sub_entries += 1;
-                entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
-            }
-        }
-        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+        self.edit_source(|account| account.num_sub_entries += 1);
+        let mut entries = self.control.entries.lock().unwrap().clone().unwrap();
         entries.push(serde_json::json!({
-            "key": trustline_ledger_key_xdr(self.f.envelope.source(), "USD", &issuer),
-            "xdr": trustline_entry_xdr(self.f.envelope.source(), "USD", &issuer, 1_000_000),
+            "key": trustline_ledger_key_xdr(self.f.envelope.source(), code, issuer),
+            "xdr": trustline_entry_xdr(self.f.envelope.source(), code, issuer, 1_000_000),
             "lastModifiedLedgerSeq": 100
         }));
         *self.control.entries.lock().unwrap() = Some(entries.clone());
@@ -2065,8 +2176,23 @@ impl Run {
     }
 
     fn source_sequence(&self, sequence: i64) {
+        self.edit_source(|account| account.seq_num = stellar_xdr::SequenceNumber(sequence));
+    }
+
+    /// Applies `edit` to the source account that both endpoints report.
+    fn edit_source(&self, edit: impl Fn(&mut stellar_xdr::AccountEntry)) {
+        let entries = self.edited_entries(edit);
+        *self.control.entries.lock().unwrap() = Some(entries.clone());
+        *self.oracle_control.entries.lock().unwrap() = Some(entries);
+    }
+
+    /// The primary's entries with `edit` applied to the source account.
+    fn edited_entries(
+        &self,
+        edit: impl Fn(&mut stellar_xdr::AccountEntry),
+    ) -> Vec<serde_json::Value> {
         use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
-        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, SequenceNumber, WriteXdr};
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
         let key = account_ledger_key_xdr(self.f.envelope.source());
         let mut entries = self
             .control
@@ -2085,28 +2211,28 @@ impl Run {
                 let LedgerEntryData::Account(account) = &mut data else {
                     panic!("the source key must hold an account");
                 };
-                account.seq_num = SequenceNumber(sequence);
+                edit(account);
                 entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
             }
         }
-        *self.control.entries.lock().unwrap() = Some(entries.clone());
-        *self.oracle_control.entries.lock().unwrap() = Some(entries);
+        entries
+    }
+
+    async fn invoke_raw(&self, action: &str, args: Value) -> rmcp::model::CallToolResult {
+        self.f
+            .server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: TOOLSET.to_owned(),
+                action: action.to_owned(),
+                chain_id: Some("stellar:mainnet".to_owned()),
+                args,
+            })
+            .await
+            .unwrap()
     }
 
     async fn invoke(&self, action: &str, args: Value) -> Value {
-        wire(
-            &self
-                .f
-                .server
-                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
-                    toolset: TOOLSET.to_owned(),
-                    action: action.to_owned(),
-                    chain_id: Some("stellar:mainnet".to_owned()),
-                    args,
-                })
-                .await
-                .unwrap(),
-        )
+        wire(&self.invoke_raw(action, args).await)
     }
 
     fn pending(&self) -> Vec<stellar_agent_core::approval::PendingApproval> {
@@ -2178,7 +2304,7 @@ impl Run {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_preparation_composes_before_exposure() {
     for outer in ["allow", "require_approval", "deny"] {
@@ -2278,7 +2404,7 @@ fn fail_read(
 /// include a failure that stops the call.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_payment_clock_failures_are_business_results() {
     let mut failures = Vec::new();
@@ -2349,9 +2475,9 @@ async fn mainnet_payment_clock_failures_are_business_results() {
 
 /// Each admitted mainnet clock boundary returns the complete wallet clock
 /// envelope and leaves the effects captured at the failed read unchanged.
-/// C1 may retain staging and C2 may retain an approval written before it.
+/// C1, C2 and C9 may retain staging; none of them retains an approval.
 /// C5 is excluded by mainnet rule-proposal admission; C8 is off-mainnet only.
-async fn assert_mainnet_clock_boundary(label: &str, routed: &str, stage: u8, failing: usize) {
+async fn assert_clock_boundary(label: &str, routed: &str, stage: u8, failing: usize) {
     #[derive(Debug, PartialEq, Eq)]
     struct Effects {
         files: Vec<Option<Vec<u8>>>,
@@ -2478,205 +2604,367 @@ async fn assert_mainnet_clock_boundary(label: &str, routed: &str, stage: u8, fai
 }
 
 // Each case is independently runnable so a mapper probe pins its read ordinal.
-macro_rules! mainnet_clock_case {
+macro_rules! clock_case {
     ($name:ident, $label:literal, $routed:literal, $stage:literal, $read:literal) => {
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(keyring)]
-        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn $name() {
-            assert_mainnet_clock_boundary($label, $routed, $stage, $read).await;
+            assert_clock_boundary($label, $routed, $stage, $read).await;
         }
     };
 }
 
-mainnet_clock_case!(
-    mainnet_clock_c7_direct_protected_deadline,
+clock_case!(
+    clock_c7_direct_protected_deadline,
     "C7 direct protected deadline",
     "require_approval",
     0,
     7
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c1_direct_canonical_deadline,
+clock_case!(
+    clock_c1_direct_canonical_deadline,
     "C1 direct canonical deadline",
     "require_approval",
     0,
     8
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c9_direct_preparation_insertion,
+clock_case!(
+    clock_c9_direct_preparation_insertion,
     "C9 direct preparation insertion",
+    "require_approval",
+    0,
+    13
+);
+
+clock_case!(
+    clock_c2_direct_nonce_mint,
+    "C2 direct nonce mint",
     "require_approval",
     0,
     12
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c2_direct_nonce_mint,
-    "C2 direct nonce mint",
-    "require_approval",
-    0,
-    18
-);
-
-mainnet_clock_case!(
-    mainnet_clock_c7_toolset_protected_deadline,
+clock_case!(
+    clock_c7_toolset_protected_deadline,
     "C7 toolset protected deadline",
     "require_approval",
     1,
     7
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c1_toolset_canonical_deadline,
+clock_case!(
+    clock_c1_toolset_canonical_deadline,
     "C1 toolset canonical deadline",
     "require_approval",
     1,
     8
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c9_toolset_preparation_insertion,
+clock_case!(
+    clock_c9_toolset_preparation_insertion,
     "C9 toolset preparation insertion",
+    "require_approval",
+    1,
+    13
+);
+
+clock_case!(
+    clock_c2_toolset_nonce_mint,
+    "C2 toolset nonce mint",
     "require_approval",
     1,
     12
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c2_toolset_nonce_mint,
-    "C2 toolset nonce mint",
-    "require_approval",
-    1,
-    18
-);
-
-mainnet_clock_case!(
-    mainnet_clock_c9_mainnet_queue_insertion,
+clock_case!(
+    clock_c9_mainnet_queue_insertion,
     "C9 mainnet queue insertion",
     "require_approval",
     2,
     20
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c4_sign_payment_router,
+clock_case!(
+    clock_c4_sign_payment_router,
     "C4 sign-payment router",
     "allow",
     3,
     1
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c6_canonical_restriction,
+clock_case!(
+    clock_c6_canonical_restriction,
     "C6 canonical restriction",
     "allow",
     3,
-    24
+    28
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c3_toolset_envelope_commit,
+clock_case!(
+    clock_c3_toolset_envelope_commit,
     "C3 toolset envelope commit",
     "allow",
     4,
     16
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c6_envelope_restriction,
+clock_case!(
+    clock_c6_envelope_restriction,
     "C6 envelope restriction",
+    "allow",
+    4,
+    25
+);
+
+clock_case!(
+    clock_envelope_nonce_expiry,
+    "envelope commit nonce expiry",
+    "allow",
+    4,
+    24
+);
+
+clock_case!(
+    clock_envelope_lease_resolution,
+    "envelope commit grant lease read",
     "allow",
     4,
     20
 );
 
-mainnet_clock_case!(
-    mainnet_clock_envelope_lease_resolution,
-    "envelope commit grant lease read",
-    "allow",
-    4,
-    18
-);
-
-mainnet_clock_case!(
-    mainnet_clock_envelope_lease_recheck,
+clock_case!(
+    clock_envelope_lease_recheck,
     "envelope commit grant lease recheck",
     "allow",
     4,
-    19
+    21
 );
 
-mainnet_clock_case!(
-    mainnet_clock_c3_direct_envelope_commit,
+clock_case!(
+    clock_c3_direct_envelope_commit,
     "C3 direct envelope commit",
     "allow",
     5,
     15
 );
 
-/// On an admitted mainnet profile both toolset payment actions refuse a C
-/// recipient after admission and before the outer gate, any approval, record,
-/// nonce read, or send.
+/// On an admitted mainnet profile both toolset payment actions pay a C
+/// recipient: the commit takes the preparation's proof, sends the prepared
+/// transaction once under the signed total cap, and records the C address.
+/// The classic cap of the same policy lies below the total.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn public_contract_payment_refuses_after_mainnet_admission() {
-    use stellar_xdr::WriteXdr as _;
-    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+async fn public_contract_payment_commits_after_mainnet_admission() {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+    const RESOURCE_FEE: u32 = 40_000;
+    let run = Run::with_policy_enforced(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| {
+            stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                &raw,
+                CONTRACT,
+                2 * RESOURCE_FEE,
+            )
+        },
+    )
+    .await;
+    for control in [&run.control, &run.oracle_control] {
+        control
+            .sac_resource_fee
+            .store(RESOURCE_FEE, Ordering::SeqCst);
+    }
+    run.grant(CONTRACT);
     let mut args = Tool::Pay.prepare_args(&run.f);
-    args["destination"] = format!("{}", stellar_strkey::Contract([2; 32])).into();
-    let context = stellar_agent_core::sac_payment::SacPaymentContext::new(
-        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-        stellar_agent_core::approval::IntentAsset::Native,
-    )
-    .unwrap();
-    let mut commit = args.clone();
-    commit["envelope_xdr"] = stellar_xdr::TransactionEnvelope::Tx(
-        stellar_agent_core::approval::fixtures::sac_transfer(&context),
-    )
-    .to_xdr_base64(stellar_xdr::Limits::none())
-    .unwrap()
-    .into();
-    commit["nonce"] = "A".repeat(64).into();
-    commit["expires_at_unix_ms"] = 9_999_999_999_u64.into();
-    let nonce_reads = run.f.nonce_reads.load(Ordering::SeqCst);
-    for (action, presented) in [("stellar_pay", args), ("stellar_pay_commit", commit)] {
-        let code = match run
-            .f
-            .server
-            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
-                toolset: TOOLSET.to_owned(),
-                action: action.to_owned(),
-                chain_id: Some("stellar:mainnet".to_owned()),
-                args: presented,
-            })
-            .await
-        {
-            Ok(result) => wire(&result)["error"]["code"].to_string(),
-            Err(error) => format!("protocol error: {}", error.message),
-        };
+    args["destination"] = CONTRACT.into();
+    let prepared = run.prepare_route(&args, true).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        prepared["data"]["simulation"]["fee_stroops"],
+        (RESOURCE_FEE + 100).to_string()
+    );
+    // The arguments of a G address do not match the prepared envelope.
+    let mut account = run.commit_args(args.clone(), &prepared);
+    account["destination"] = DESTINATIONS[0].0.into();
+    let reads = run.control.methods().len() + run.oracle_control.methods().len();
+    let refused = run.commit_route(account, true).await;
+    assert_eq!(
+        refused["error"]["code"], "validation.contract_payment_invalid",
+        "{refused}"
+    );
+    assert_eq!(
+        run.control.methods().len() + run.oracle_control.methods().len(),
+        reads,
+        "no request"
+    );
+    let committed = run
+        .commit_route(run.commit_args(args.clone(), &prepared), true)
+        .await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["data"]["destination"], CONTRACT);
+    assert_eq!(run.control.count("simulateTransaction"), 1);
+    let sent = run.control.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+    let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+    let view = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+        .view(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.destinations,
+        stellar_agent_core::profile::receipt::PaymentDestinations::Single(CONTRACT.to_owned())
+    );
+}
+
+/// A parked toolset payment answers the approval block of `stellar_pay`. For a
+/// contract recipient it leaves out the fees that only the simulation knows.
+/// The same call with the nonce of that block succeeds after the approval.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_parked_toolset_payment_answers_the_direct_approval_block() {
+    const RESOURCE_FEE: u32 = 40_000;
+    for (destination, simulated_fees) in [
+        (DESTINATIONS[0].0, &[][..]),
+        (
+            CONTRACT,
+            &[
+                "inclusion_bid_stroops",
+                "resource_fee_stroops",
+                "total_fee_cap_stroops",
+            ][..],
+        ),
+    ] {
+        let run = Run::with_policy(
+            "allow",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| {
+                stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                    &raw,
+                    CONTRACT,
+                    2 * RESOURCE_FEE,
+                )
+            },
+        )
+        .await;
+        for control in [&run.control, &run.oracle_control] {
+            control
+                .sac_resource_fee
+                .store(RESOURCE_FEE, Ordering::SeqCst);
+        }
+        run.grant(destination);
+        let mut args = Tool::Pay.prepare_args(&run.f);
+        args["destination"] = destination.into();
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let mut direct = prepared["data"]["approval"].clone();
+        let summary = direct["summary"].as_object_mut().unwrap();
+        for fee in simulated_fees {
+            assert!(summary.remove(*fee).is_some(), "{fee}: {prepared}");
+        }
+        let mut commit = run.commit_args(args, &prepared);
+        let parked = run.commit_route(commit.clone(), true).await;
         assert_eq!(
-            code, "\"validation.contract_payment_unavailable\"",
-            "{action}"
+            parked["error"]["code"], "policy.approval_required",
+            "{parked}"
+        );
+        let block = &parked["error"]["details"]["approval"];
+        assert_eq!(*block, direct);
+        let nonce = block["approval_nonce"].as_str().unwrap();
+        assert!(
+            parked["error"]["message"].as_str().unwrap().contains(nonce),
+            "{parked}"
+        );
+        commit["approval_nonce"] = nonce.into();
+        let entries = run.pending();
+        assert_eq!(entries.len(), 1);
+        run.f.attest(&entries[0]);
+        let committed = run.commit_route(commit, true).await;
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(run.control.sent().len(), 1);
+    }
+}
+
+/// The issuer of an asset pays it without a trustline on the direct and the
+/// toolset route. The commit compares the observed absence of the line with the
+/// second endpoint, and a payer without XLM for the fee is refused. The policy
+/// has no total cap, so that payer's payment to a C address refuses for the cap.
+#[tokio::test]
+#[serial_test::serial(keyring, clock)]
+#[serial_test::serial]
+async fn public_issuer_payment_needs_no_trustline() {
+    use stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr;
+    let source = &stellar_agent_test_support::signed_envelope::account_id_for_seed([42; 32]);
+    let asset = format!("USD:{source}");
+    for toolset in [false, true] {
+        let run = Run::with_policy_enforced(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| allow_issued(&raw, &asset),
+        )
+        .await;
+        assert_eq!(run.f.envelope.source(), source);
+        run.grant_asset(DESTINATIONS[0].0, &asset);
+        let mut args = Tool::Pay.prepare_args(&run.f);
+        args["asset"] = asset.clone().into();
+        let prepared = run.prepare_route(&args, toolset).await;
+        assert_eq!(prepared["ok"], true, "toolset {toolset}: {prepared}");
+        let committed = run
+            .commit_route(run.commit_args(args.clone(), &prepared), toolset)
+            .await;
+        assert_eq!(committed["ok"], true, "toolset {toolset}: {committed}");
+        assert_eq!(run.control.sent().len(), 1);
+        let line = trustline_ledger_key_xdr(source, "USD", source);
+        assert!(
+            run.oracle_control
+                .ledger_keys
+                .lock()
+                .unwrap()
+                .contains(&line),
+            "toolset {toolset}: the second endpoint is asked for the line"
+        );
+
+        // The account keeps its reserve and lacks one stroop of the fee.
+        run.edit_source(|account| {
+            account.balance = 10_000_099 + 5_000_000 * i64::from(account.num_sub_entries);
+        });
+        args["business_id"] = "issuer-without-fee".into();
+        let refused = run.prepare_route(&args, toolset).await;
+        assert_eq!(
+            refused["error"]["code"], "ledger.insufficient_balance",
+            "toolset {toolset}: {refused}"
+        );
+
+        run.grant(CONTRACT);
+        args["destination"] = CONTRACT.into();
+        args["asset"] = "native".into();
+        args["amount_in_stroops"] = "100".into();
+        args["business_id"] = "contract-without-cap".into();
+        let refused = run.prepare_route(&args, toolset).await;
+        assert_eq!(
+            refused["error"]["code"], "validation.contract_transfer_fee_cap_required",
+            "toolset {toolset}: {refused}"
         );
     }
-    assert!(run.pending().is_empty(), "nothing is queued");
-    assert!(run.control.sent().is_empty(), "nothing is sent");
-    assert!(authorizations(&run.f).is_empty(), "no authorization");
-    assert_eq!(run.f.nonce_reads.load(Ordering::SeqCst), nonce_reads);
 }
 
 /// A mainnet server that is not admitted, or whose admission is stale,
-/// answers a C recipient with its mainnet refusal, not the contract code, on
-/// the toolset route and on direct commit.
+/// answers a contract call that no intake accepts with its mainnet refusal, not
+/// the contract code, on the toolset route and on direct commit.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_refusals_precede_the_contract_payment_refusal() {
     use stellar_xdr::WriteXdr as _;
@@ -2685,15 +2973,15 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
         stellar_agent_core::approval::IntentAsset::Native,
     )
     .unwrap();
-    let envelope = stellar_xdr::TransactionEnvelope::Tx(
-        stellar_agent_core::approval::fixtures::sac_transfer(&context),
-    )
-    .to_xdr_base64(stellar_xdr::Limits::none())
-    .unwrap();
+    let mut transfer = stellar_agent_core::approval::fixtures::sac_transfer(&context);
+    transfer.tx.memo = stellar_xdr::Memo::Id(1);
+    let envelope = stellar_xdr::TransactionEnvelope::Tx(transfer)
+        .to_xdr_base64(stellar_xdr::Limits::none())
+        .unwrap();
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: mainnet writes require verified enablement",
+            "network.protected_write_refused: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -2703,14 +2991,14 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
             run.f.server.enablement = None;
         } else {
             super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",
             );
         }
         let mut commit = Tool::Pay.prepare_args(&run.f);
-        commit["destination"] = format!("{}", stellar_strkey::Contract([2; 32])).into();
+        commit["destination"] = CONTRACT.into();
         commit["envelope_xdr"] = envelope.clone().into();
         commit["nonce"] = "A".repeat(64).into();
         commit["expires_at_unix_ms"] = 9_999_999_999_u64.into();
@@ -2740,7 +3028,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
             };
             assert_eq!(
                 refusal,
-                format!("\"network.mainnet_write_forbidden\" \"{expected}\""),
+                format!("\"network.protected_write_refused\" \"{expected}\""),
                 "{case}, {route}"
             );
         }
@@ -2753,7 +3041,7 @@ async fn mainnet_refusals_precede_the_contract_payment_refusal() {
 /// before the outer gate, any approval, record, nonce read, or send.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_muxed_contract_payment_refuses_after_mainnet_admission() {
     let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
@@ -2801,7 +3089,7 @@ async fn public_muxed_contract_payment_refuses_after_mainnet_admission() {
 /// the toolset route and on direct commit.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
     let destination =
@@ -2809,7 +3097,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
     for (case, expected) in [
         (
             "not admitted",
-            "network.mainnet_write_forbidden: mainnet writes require verified enablement",
+            "network.protected_write_refused: protected writes require verified enablement",
         ),
         ("stale", "enablement or policy changed, restart the server"),
     ] {
@@ -2819,7 +3107,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
             run.f.server.enablement = None;
         } else {
             super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",
@@ -2855,7 +3143,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
             };
             assert_eq!(
                 refusal,
-                format!("\"network.mainnet_write_forbidden\" \"{expected}\""),
+                format!("\"network.protected_write_refused\" \"{expected}\""),
                 "{case}, {route}"
             );
         }
@@ -2868,7 +3156,7 @@ async fn mainnet_refusals_precede_the_muxed_contract_payment_refusal() {
 /// is sent or minted; equal floors on both names commit and submit once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_commit_keeps_the_commit_floor_rule() {
     use super::common::tests::mainnet::{cover_native_history, with_floor};
@@ -2914,7 +3202,7 @@ async fn toolset_commit_keeps_the_commit_floor_rule() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_resolution_binds_inner_and_outer_floors() {
     use super::common::tests::mainnet::{cover_native_history, with_floor};
@@ -3004,7 +3292,7 @@ async fn restricted_resolution_binds_inner_and_outer_floors() {
 /// no native history coverage, the direct commit succeeds with no floor read.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn direct_canonical_commit_does_not_select_outer_toolset_floor() {
     use super::common::tests::mainnet::with_floor;
@@ -3040,7 +3328,7 @@ async fn direct_canonical_commit_does_not_select_outer_toolset_floor() {
 /// `account.floor_refused` when the balance cannot cover it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_canonical_commit_refuses_unfunded_outer_floor() {
     use super::common::tests::mainnet::{cover_native_history, with_floor};
@@ -3078,12 +3366,74 @@ async fn restricted_canonical_commit_refuses_unfunded_outer_floor() {
     }
 }
 
+/// A primary that inflates the balance in every floor read, and reports the
+/// true one only for the witness of the commit, moves nothing below the floor. The confirmed balance decides, on the direct route and under the
+/// outer rule of the toolset route.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_commit_floor_decides_on_the_confirmed_balance() {
+    use super::common::tests::mainnet::{cover_native_history, with_floor};
+    // 100 000 000 000 stroops minus the payment of 10 and its fee of 100.
+    const LEFT: i64 = 99_999_999_890;
+    /// The readiness check of the canonical rebuild, whose account read the
+    /// witness compares. The entry check precedes it; the floor reads of the
+    /// surface and of the signing resolution follow.
+    const REBUILD_CHECK: usize = 2;
+    for toolset in [false, true] {
+        for (minimum, code) in [(LEFT + 1, Some("account.floor_refused")), (LEFT, None)] {
+            let label = format!("toolset {toolset}, minimum {minimum}");
+            let tool = if toolset {
+                "stellar_toolset_invoke"
+            } else {
+                "stellar_pay_commit"
+            };
+            let run = Run::with_policy(
+                "allow",
+                "allow",
+                &["propose-transaction", "sign-payment"],
+                |raw| with_floor(&raw, tool, minimum),
+            )
+            .await;
+            cover_native_history(&run.f);
+            let honest = run.edited_entries(|_| {});
+            let inflated = run.edited_entries(|account| account.balance *= 2);
+            *run.control.entries.lock().unwrap() = Some(inflated.clone());
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, false).await;
+            assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+            run.grant(args["destination"].as_str().unwrap());
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let primary = run.control.clone();
+            run.control.on_request(move |method| {
+                if method == "getHealth" {
+                    let entries = if checks.fetch_add(1, Ordering::SeqCst) + 1 == REBUILD_CHECK {
+                        &honest
+                    } else {
+                        &inflated
+                    };
+                    *primary.entries.lock().unwrap() = Some(entries.clone());
+                }
+            });
+            let result = run
+                .commit_route(run.commit_args(args, &prepared), toolset)
+                .await;
+            assert_eq!(result["error"]["code"].as_str(), code, "{label}: {result}");
+            let effects = usize::from(code.is_none());
+            assert_eq!(authorizations(&run.f).len(), effects, "{label}");
+            assert_eq!(run.control.sent().len(), effects, "{label}");
+            assert_eq!(run.oracle_control.count("getLedgerEntries"), 1, "{label}");
+        }
+    }
+}
+
 /// A later matching rule's balance floor is shadowed once the first matching
 /// rule decides: neither toolset preparation nor restricted commit reads or
 /// checks the shadowed floor.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_shadowed_later_rule_floor_adds_no_read_or_refusal() {
     const SHADOWED_FLOOR: i64 = 1_000_000_000_000;
@@ -3152,7 +3502,7 @@ async fn restricted_shadowed_later_rule_floor_adds_no_read_or_refusal() {
 /// floor refuses with `account.floor_refused`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn restricted_legacy_envelope_commit_enforces_outer_toolset_floor() {
     use super::common::tests::mainnet::{cover_native_history, with_floor};
@@ -3199,7 +3549,7 @@ async fn restricted_legacy_envelope_commit_enforces_outer_toolset_floor() {
             .server
             .classic_prepare_entry(
                 id.clone(),
-                stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                stellar_agent_network::checked::CheckedConsumer::McpPay,
                 run.f.envelope.source(),
                 stellar_agent_network::fees::ClassicFeeChoice::Explicit(100),
                 &stellar_xdr::Memo::None,
@@ -3281,7 +3631,7 @@ async fn restricted_legacy_envelope_commit_enforces_outer_toolset_floor() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_commit_is_unattended_or_queues_before_nonce_use() {
     for outer in ["allow", "require_approval", "deny"] {
@@ -3327,11 +3677,43 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
                 assert_eq!(result["error"]["code"], "nonce.expired", "{case}: {result}");
                 assert_eq!(
                     result["error"]["message"],
-                    "nonce expired or invalid; re-simulate to obtain a fresh nonce",
+                    crate::tools::common::tests::EXPIRED_NONCE_MESSAGE,
                     "{case}: queue lookup keeps the ordinary commit refusal"
                 );
                 assert!(run.pending().is_empty(), "{case}: nothing is queued");
             }
+        }
+        if outer == "allow" {
+            let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &run.f.server.security_profile().mcp_signer_default,
+            );
+            let entry = keyring_core::Entry::new(&identity.service, &identity.account).unwrap();
+            let enrolled = entry.get_password().unwrap();
+            entry.delete_credential().unwrap();
+            let refused = run.invoke("stellar_pay_commit", commit.clone()).await;
+            assert!(
+                refused["error"]["code"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("auth."),
+                "{refused}"
+            );
+            assert!(run.f.server.replay_window.lock().await.is_empty());
+            entry.set_password(&enrolled).unwrap();
+        }
+        // An unknown nonce refuses on both routes alike and queues nothing.
+        for toolset in [false, true] {
+            let mut unknown = commit.clone();
+            unknown["approval_nonce"] = "A".repeat(43).into();
+            let refused = run.commit_route(unknown, toolset).await;
+            let expected = if toolset && outer == "deny" {
+                "policy.deny.explicit_rule_deny"
+            } else {
+                "policy.approval_required"
+            };
+            assert_eq!(refused["error"]["code"], expected, "{refused}");
+            assert!(refused["error"]["details"].is_null(), "{refused}");
+            assert!(run.pending().is_empty(), "nothing is queued");
         }
         let result = run.invoke("stellar_pay_commit", commit.clone()).await;
         if outer == "deny" {
@@ -3386,13 +3768,11 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
             assert!(run.control.sent().is_empty());
             commit["approval_nonce"] = first[0].approval_nonce.clone().into();
-            let attestation = run.f.attest(&first[0]);
-            commit["approval_attestation"] = "A".repeat(43).into();
             assert_eq!(
                 run.invoke("stellar_pay_commit", commit.clone()).await["error"]["code"],
                 "policy.approval_required"
             );
-            commit["approval_attestation"] = attestation.into();
+            run.f.attest(&first[0]);
             let sent = run.invoke("stellar_pay_commit", commit.clone()).await;
             assert_eq!(sent["ok"], true, "{sent}");
         } else {
@@ -3502,7 +3882,7 @@ fn prepared_operation(run: &Run, args: &Value) -> stellar_agent_network::policy_
 /// that record while consent evidence is enforced.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
     use stellar_agent_core::approval::witness::ApprovedKind;
@@ -3575,7 +3955,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
     assert!(authorizations(&run.f).is_empty());
 
     commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+    run.f.attest(&entries[0]);
     assert!(
         status()
             .find_by_nonce(&entries[0].approval_nonce)
@@ -3597,10 +3977,9 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         )
         .unwrap();
         // A direct preparation opens a canonical record, so the approval is
-        // the consent to its stored intent (business_entry.rs:509-514), which
-        // the commit verifies with the intent and its decision
-        // (canonical_commit.rs:249-262).
-        let policy = run.f.server.current_mainnet_policy().unwrap();
+        // the consent to its stored intent, which the commit verifies with the
+        // intent and its decision.
+        let policy = run.f.server.current_protected_policy().unwrap();
         let id = stellar_agent_network::policy_state::BusinessId::parse(
             args["business_id"].as_str().unwrap(),
         )
@@ -3619,11 +3998,18 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
         let intent = run
             .f
             .server
-            .canonical_commit_target(policy, id, args["source"].as_str().unwrap(), |_| true)
+            .canonical_commit_target(
+                policy,
+                id,
+                args["source"].as_str().unwrap(),
+                stellar_agent_network::policy_state::OperationKind::Pay,
+                |_| true,
+                |_| true,
+            )
             .unwrap_or_else(|_| panic!("the canonical record resumes"))
             .intent;
         assert_eq!(*intent.digest().as_bytes(), stored.intent_digest);
-        let decision = stellar_agent_core::mainnet::decision::MainnetDecision::for_test(
+        let decision = stellar_agent_core::protected::decision::ProtectedDecision::for_test(
             stellar_agent_core::policy::Decision::RequireApproval(
                 stellar_agent_core::policy::ApprovalRequest::new(String::new(), 0),
             ),
@@ -3635,7 +4021,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
             run.f.server.security_profile().chain_id.caip2_str(),
             now_unix_ms().unwrap(),
             entries[0].expires_at_unix_ms - entries[0].created_at_unix_ms,
-            stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+            stellar_agent_core::protected::decision::AuthorityScope::Classic,
         );
         stellar_agent_core::approval::witness::verify_intent_approval(
             &inbox,
@@ -3643,7 +4029,14 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
             &name,
             &entries[0].approval_nonce,
             &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(commit["approval_attestation"].as_str().unwrap())
+                .decode(
+                    inbox
+                        .get(&entries[0].approval_nonce)
+                        .unwrap()
+                        .attestation_blob_b64
+                        .as_ref()
+                        .unwrap(),
+                )
                 .unwrap()
                 .try_into()
                 .unwrap(),
@@ -3703,7 +4096,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
 /// refuses with the direct preparation's store refusal and queues nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_commit_queue_store_failure_refuses_without_queueing() {
     let run = Run::new(
@@ -3788,7 +4181,7 @@ async fn public_commit_queue_store_failure_refuses_without_queueing() {
 /// returns.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_mainnet_commit_holds_the_lease_through_submission() {
     use stellar_agent_network::policy_state::{BusinessId, OperationState, OperationStatus};
@@ -3879,7 +4272,7 @@ async fn public_mainnet_commit_holds_the_lease_through_submission() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn exact_payment_actions_require_complete_mainnet_context() {
     for missing in [
@@ -3912,7 +4305,7 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
             }
             "policy" => run.f.server.verified_policy = None,
             "enablement" => run.f.server.enablement = None,
-            "context" => run.f.server.mainnet_context = None,
+            "context" => run.f.server.write_context = None,
             "profiles" => run.f.server.profiles_dir = None,
             "oracle" => {
                 let mut profile = (*run.f.server.profile).clone();
@@ -3925,20 +4318,21 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
                     &profile,
                     run.f.server.selection.as_ref().unwrap(),
                     profiles,
-                    stellar_agent_network::MainnetEndpointFlags {
+                    stellar_agent_network::CheckedEndpointFlags {
                         network: None,
                         rpc_url: false,
                         secondary_rpc_url: false,
                     },
                 )
                 .unwrap();
-                run.f.server.mainnet_context = Some(Arc::new(context));
+                run.f.server.write_context =
+                    Some(Arc::new(crate::server::WriteContext::Mainnet(context)));
             }
             "profile selection" => {
                 run.f.server.selection.as_mut().unwrap().name = "different-profile".to_owned();
             }
             "rotated enablement" => super::common::tests::mainnet::put(
-                &stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                &stellar_agent_core::profile::schema::protections_enablement_entry_ref(
                     &run.f.server.profile.policy_window_state_key_id,
                 ),
                 "rotated-installation",
@@ -3981,9 +4375,9 @@ async fn exact_payment_actions_require_complete_mainnet_context() {
             assert_eq!(
                 result["error"]["code"],
                 if missing == "oracle" {
-                    "profile.mainnet_oracle_required"
+                    "profile.protected_oracle_required"
                 } else {
-                    "network.mainnet_write_forbidden"
+                    "network.protected_write_refused"
                 },
                 "{missing}/{action}: {result}"
             );
@@ -4172,7 +4566,7 @@ fn recorded_amount(run: &Run, bucket: &str) -> (i128, usize) {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_composed_cap_debits_once_and_preserves_exact_headroom() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -4248,7 +4642,7 @@ async fn public_composed_cap_debits_once_and_preserves_exact_headroom() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_outer_unlisted_classification_controls_threshold_and_holds() {
     use super::common::tests::mainnet::{ledger, observe};
@@ -4365,7 +4759,7 @@ async fn public_outer_unlisted_classification_controls_threshold_and_holds() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn exact_muxed_mainnet_grant_preserves_its_id() {
     for first in [false, true] {
@@ -4380,7 +4774,7 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
             args["destination"] = wrong.into();
             let prepared = run.prepare_route(&args, first).await;
             assert_eq!(prepared["ok"], true, "{prepared}");
-            let error = run
+            let refused = run
                 .f
                 .server
                 .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
@@ -4390,18 +4784,11 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
                     args: run.commit_args(args, &prepared),
                 })
                 .await
-                .expect_err("a different M ID requires its own first-invoke consent");
-            assert!(
-                error
-                    .message
-                    .starts_with("toolset.first_invoke_approval_required"),
-                "{error}"
-            );
-            let pending = run.pending();
-            assert_eq!(pending.len(), 1);
-            assert!(
-                matches!(&pending[0].kind, stellar_agent_core::approval::ApprovalKind::ToolsetFirstInvokeGate { destination, .. } if destination == wrong)
-            );
+                .unwrap();
+            let (code, message, _) = assert_business_envelope(&refused);
+            assert_eq!(code, "toolset.first_invoke_unavailable", "{message}");
+            assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT);
+            assert!(run.pending().is_empty());
             assert!(run.control.sent().is_empty());
             assert!(authorizations(&run.f).is_empty());
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -4430,94 +4817,118 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
     }
 }
 
+/// Two commits that verified the same live approval at the same time have one
+/// effect: of a stored intent with a nonce each, of a stored intent by nonce and
+/// by business id, and of an envelope record with one nonce.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn simultaneous_public_proofs_have_one_payment_effect() {
-    let mut run = Run::with_timeout(
-        "require_approval",
-        "require_approval",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        false,
-        30,
-    )
-    .await;
-    let args = Tool::Pay.prepare_args(&run.f);
-    let first = run.invoke("stellar_pay", args.clone()).await;
-    let second = wire(&Tool::Pay.prepare(&run.f.server, &args).await);
-    assert_eq!(first["ok"], true, "{first}");
-    assert_eq!(second["ok"], true, "{second}");
-    assert_eq!(
-        first["data"]["envelope_xdr"],
-        second["data"]["envelope_xdr"]
-    );
-    assert_ne!(first["data"]["nonce"], second["data"]["nonce"]);
-    assert_eq!(
-        first["data"]["approval"]["approval_nonce"],
-        second["data"]["approval"]["approval_nonce"]
-    );
-    run.grant(args["destination"].as_str().unwrap());
-    let entry = run.pending().pop().unwrap();
-    let attestation = run.f.attest(&entry);
-    let mut first_args = run.commit_args(args.clone(), &first);
-    let mut second_args = run.commit_args(args, &second);
-    for commit in [&mut first_args, &mut second_args] {
-        commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = attestation.clone().into();
-    }
-    let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    run.f.server.payment_proof_barrier = Some((
-        Arc::new(tokio::sync::Barrier::new(2)),
-        Arc::clone(&arrivals),
-    ));
-    // Keep confirmation pending until the loser observes the open attempt.
-    run.control
-        .transaction_unknown
-        .store(true, Ordering::SeqCst);
-    let finished = tokio::sync::Notify::new();
-    let (toolset, direct, ()) = tokio::join!(
-        async {
-            let result = run.invoke("stellar_pay_commit", first_args).await;
-            finished.notify_one();
-            result
-        },
-        async {
-            let result = Tool::Pay.commit(&run.f.server, second_args).await;
-            finished.notify_one();
-            result
-        },
-        async {
-            finished.notified().await;
-            run.control
-                .transaction_unknown
-                .store(false, Ordering::SeqCst);
+    for (envelope, by_id) in [(false, false), (false, true), (true, false)] {
+        let mut run = Run::with_timeout(
+            "require_approval",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            false,
+            30,
+        )
+        .await;
+        let (args, prepared) = if envelope {
+            let (args, prepared) = retained_envelope_payment(&run, None).await;
+            (args, [prepared.clone(), prepared])
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let first = run.prepare_route(&args, true).await;
+            let second = run.prepare_route(&args, false).await;
+            assert_ne!(first["data"]["nonce"], second["data"]["nonce"]);
+            (args, [first, second])
+        };
+        let [first, second] = &prepared;
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(
+            first["data"]["envelope_xdr"],
+            second["data"]["envelope_xdr"]
+        );
+        assert_eq!(
+            first["data"]["approval"]["approval_nonce"],
+            second["data"]["approval"]["approval_nonce"]
+        );
+        run.grant(args["destination"].as_str().unwrap());
+        let entry = run
+            .pending()
+            .into_iter()
+            .find(|entry| first["data"]["approval"]["approval_nonce"] == entry.approval_nonce)
+            .unwrap();
+        run.f.attest(&entry);
+        let mut first_args = run.commit_args(args.clone(), first);
+        let mut second_args = if by_id {
+            args
+        } else {
+            run.commit_args(args, second)
+        };
+        for commit in [&mut first_args, &mut second_args] {
+            commit["approval_nonce"] = entry.approval_nonce.clone().into();
         }
-    );
-    run.f.server.payment_proof_barrier = None;
-    let direct = wire(&direct.unwrap());
-    assert_eq!(
-        arrivals.load(Ordering::SeqCst),
-        2,
-        "both calls verified the same live proof before either could mint"
-    );
-    let results = [toolset, direct];
-    assert_eq!(
-        results.iter().filter(|result| result["ok"] == true).count(),
-        1,
-        "{results:?}"
-    );
-    let loser = results.iter().find(|result| result["ok"] == false).unwrap();
-    assert_eq!(loser["error"]["code"], "operation.attempt_open", "{loser}");
-    assert_eq!(run.control.sent().len(), 1);
-    assert_eq!(authorizations(&run.f).len(), 1);
-    assert_eq!(recorded_amount(&run, "native"), (10, 1));
+        let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        run.f.server.payment_proof_barrier = Some((
+            Arc::new(tokio::sync::Barrier::new(2)),
+            Arc::clone(&arrivals),
+        ));
+        // Keep confirmation pending until the loser observes the open attempt.
+        run.control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+        let finished = tokio::sync::Notify::new();
+        let (toolset, direct, ()) = tokio::join!(
+            async {
+                let result = run.invoke("stellar_pay_commit", first_args).await;
+                finished.notify_one();
+                result
+            },
+            async {
+                let result = Tool::Pay.commit(&run.f.server, second_args).await;
+                finished.notify_one();
+                result
+            },
+            async {
+                finished.notified().await;
+                run.control
+                    .transaction_unknown
+                    .store(false, Ordering::SeqCst);
+            }
+        );
+        run.f.server.payment_proof_barrier = None;
+        let direct = wire(&direct.unwrap());
+        assert_eq!(
+            arrivals.load(Ordering::SeqCst),
+            2,
+            "both calls verified the same live proof before either could mint"
+        );
+        let results = [toolset, direct];
+        assert_eq!(
+            results.iter().filter(|result| result["ok"] == true).count(),
+            1,
+            "{results:?}"
+        );
+        let loser = results.iter().find(|result| result["ok"] == false).unwrap();
+        let code = if envelope {
+            "nonce.replayed"
+        } else {
+            "operation.attempt_open"
+        };
+        assert_eq!(loser["error"]["code"], code, "{loser}");
+        assert_eq!(run.control.sent().len(), 1);
+        assert_eq!(authorizations(&run.f).len(), 1);
+        assert_eq!(recorded_amount(&run, "native"), (10, 1));
+    }
 }
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_outer_cap_uses_payment_value_at_both_boundaries() {
     for cap in [9, 10] {
@@ -4580,7 +4991,7 @@ async fn public_outer_cap_uses_payment_value_at_both_boundaries() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn signed_policy_composition_reuses_consent_across_public_routes() {
     for (outer, routed, outer_ttl, routed_ttl, reason, ttl) in [
@@ -4670,7 +5081,7 @@ async fn signed_policy_composition_reuses_consent_across_public_routes() {
         assert_eq!(retained[0].approval_nonce, first[0].approval_nonce);
         assert_eq!(retained[0].expires_at_unix_ms, first[0].expires_at_unix_ms);
         commit["approval_nonce"] = first[0].approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&first[0]).into();
+        run.f.attest(&first[0]);
         let sent = run.invoke("stellar_pay_commit", commit.clone()).await;
         assert_eq!(sent["ok"], true, "{sent}");
         let records = authorizations(&run.f);
@@ -4719,7 +5130,7 @@ async fn signed_policy_composition_reuses_consent_across_public_routes() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn granted_mainnet_payment_preserves_six_complete_destinations() {
     for (outer, routed) in [
@@ -4764,7 +5175,7 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             let grant = run.grant_asset(DESTINATIONS[0].0, if issued { &asset } else { "XLM" });
             let grant_bytes = std::fs::read(&run.grants).unwrap();
@@ -4803,7 +5214,7 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
                 assert!(authorizations(&run.f).is_empty());
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
                 commit["approval_nonce"] = pending[0].approval_nonce.clone().into();
-                commit["approval_attestation"] = run.f.attest(&pending[0]).into();
+                run.f.attest(&pending[0]);
             }
             let result = run
                 .f
@@ -4912,7 +5323,7 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_links() {
     for case in ["duplicate", "missing", "unknown", "broken link"] {
@@ -5006,7 +5417,7 @@ async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_lin
             run.grant(independent["destination"].as_str().unwrap());
             let mut commit = run.commit_args(independent, &next);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             assert_eq!(
                 run.invoke("stellar_pay_commit", commit).await["ok"],
                 true,
@@ -5041,7 +5452,7 @@ async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_lin
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_payment_reuses_consent_at_approval_capacity() {
     let run = Run::new("require_approval", "allow", &["propose-transaction"]).await;
@@ -5122,7 +5533,7 @@ async fn public_payment_reuses_consent_at_approval_capacity() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_muxed_business_conflict_keeps_the_original_payment() {
     let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
@@ -5164,7 +5575,7 @@ async fn public_muxed_business_conflict_keeps_the_original_payment() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_classic_payments_share_contract_named_accounting_in_both_route_orders() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -5209,7 +5620,7 @@ async fn public_classic_payments_share_contract_named_accounting_in_both_route_o
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             run.f
                 .server
@@ -5284,7 +5695,7 @@ async fn public_classic_payments_share_contract_named_accounting_in_both_route_o
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
     use stellar_agent_test_support::xdr_fixtures::{
@@ -5323,7 +5734,7 @@ async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
             )
             .await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             let mut entries = run
                 .control
@@ -5410,7 +5821,7 @@ async fn public_outer_reserve_uses_authoritative_fee_for_native_and_issued() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent() {
     async fn account_reads(rpc: &wiremock::MockServer, account: &str) -> usize {
@@ -5495,7 +5906,7 @@ async fn public_toolset_pairs_share_one_frame_and_leave_direct_calls_independent
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operations() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -5568,7 +5979,7 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
     let entry = run.pending().pop().unwrap();
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let reset_after_gate = async {
         while arrivals.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -5596,7 +6007,7 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
     };
     assert_eq!(
         result["ok"], true,
-        "the public commit refreshes stale shared history before final resolution: {result}"
+        "the public commit evaluates durable history, not the stale engine store: {result}"
     );
     assert_eq!(arrivals.load(Ordering::SeqCst), 1);
     assert_eq!(run.control.sent().len(), 1);
@@ -5625,7 +6036,7 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
     use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
@@ -5658,7 +6069,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args.clone(), &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let path = run
                 .f
                 .server
@@ -5764,14 +6175,15 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
             let state_before = stored();
             let window_before = std::fs::read(run.f.server.window_store.path()).unwrap();
             let refused = run.commit_route(commit, !first_toolset).await;
-            if mode == "consumed" {
-                // The inbox tombstone is inbox material and decides nothing
-                // on mainnet, so the commit meets the uniform refusal of a
-                // proof that does not verify against the durable record.
+            if mode != "expired" {
+                // The inbox decides nothing once the durable record holds a
+                // consent, so the commit meets the uniform refusal of a proof
+                // that does not verify against that record.
                 assert_eq!(
                     refused["error"],
                     wire(&super::common::approval_required_indistinguishable(
-                        "operator"
+                        "operator",
+                        super::common::SENDS_NONCE
                     ))["error"],
                     "{mode}: public commit refuses uniformly: {refused}"
                 );
@@ -5820,7 +6232,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
                 .unwrap();
             let mut commit = run.commit_args(independent, &prepared);
             commit["approval_nonce"] = nonce.into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let proof_now = now_unix_ms().unwrap();
             policy_clock.set(proof_now);
             network_clock.set(proof_now);
@@ -5841,7 +6253,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_direct_and_toolset_payment_audit_bodies_match() {
     let now = now_unix_ms().unwrap();
@@ -5910,7 +6322,7 @@ async fn public_direct_and_toolset_payment_audit_bodies_match() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_composed_rate_counts_once_across_routes_and_restart() {
     for first_toolset in [false, true] {
@@ -5966,7 +6378,7 @@ async fn public_composed_rate_counts_once_across_routes_and_restart() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
     use stellar_xdr::{Limits, OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
@@ -5977,7 +6389,10 @@ async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
     let valid_commit = run.commit_args(args.clone(), &prepared);
     let reads = run.f.nonce_reads.load(Ordering::SeqCst);
     for (amount, message) in [
-        ("0", "amount_in_stroops must be positive"),
+        (
+            "0",
+            "validation.amount_malformed: amount_in_stroops is below the minimum of 1 stroops",
+        ),
         (
             "-1",
             "amount_in_stroops: not a valid non-negative decimal u64 (stroops)",
@@ -6069,7 +6484,7 @@ async fn public_amount_boundaries_refuse_before_consent_or_nonce_use() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
     use stellar_agent_core::approval::ToolsetGrantStore;
@@ -6165,16 +6580,24 @@ async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
             );
             assert!(store.is_empty());
         } else {
-            let error = outcome.expect_err("an unusable grant cannot authorize payment");
-            assert!(
-                error.message.starts_with(if case == "missing required" {
-                    "toolset.enforcement_error: toolset.grant_store_error:"
-                } else {
-                    "toolset.first_invoke_approval_required:"
-                }),
-                "{case}: {}",
-                error.message
-            );
+            if case == "missing required" {
+                let error = outcome.expect_err("an unreadable grant store is an internal error");
+                assert!(
+                    error
+                        .message
+                        .starts_with("toolset.enforcement_error: toolset.grant_store_error:"),
+                    "{case}: {}",
+                    error.message
+                );
+            } else {
+                let (code, message, _) = assert_business_envelope(&outcome.unwrap());
+                assert_eq!(
+                    code, "toolset.first_invoke_unavailable",
+                    "{case}: {message}"
+                );
+                assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT, "{case}");
+            }
+            assert!(run.pending().is_empty(), "{case}");
             assert_eq!(run.f.nonce_reads.load(Ordering::SeqCst), nonce_reads);
             assert!(run.control.sent().is_empty());
             assert!(authorizations(&run.f).is_empty());
@@ -6237,7 +6660,7 @@ async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_composed_total_epoch_survives_aging_reset_and_restart() {
     use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -6347,12 +6770,11 @@ async fn public_composed_total_epoch_survives_aging_reset_and_restart() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
-    let mut run =
-        Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
     run.grant(DESTINATIONS[0].0);
     let original = Tool::Pay.prepare_args(&run.f);
     let prepared = run.invoke("stellar_pay", original.clone()).await;
@@ -6391,12 +6813,7 @@ async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty
     assert_eq!(recorded_amount(&run, "native"), (10, 1));
     assert_eq!(status.view(&original_id).unwrap().unwrap(), protected);
     let later = waiting_end + 1;
-    let _clock = stellar_agent_network::clock::set_now_ms_for_test(later);
-    let _policy =
-        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(later);
-    run.f.server.clock = Arc::new(stellar_agent_core::timefmt::MockClock::new(move || {
-        Ok(later)
-    }));
+    let _clock = FrozenInstant::at(later);
     run.source_sequence(2);
     let next = run.invoke("stellar_pay", independent.clone()).await;
     assert_eq!(
@@ -6423,7 +6840,7 @@ async fn public_operation_capacity_expires_waiting_without_releasing_uncertainty
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
     use stellar_agent_core::approval::ToolsetGrantStore;
@@ -6452,7 +6869,7 @@ async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args, &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let reads = run.f.nonce_reads.load(Ordering::SeqCst);
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6527,7 +6944,7 @@ async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
     for issued in [false, true] {
@@ -6552,7 +6969,7 @@ async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
                 doc.to_string()
             }).await;
             if issued {
-                run.issued_entries();
+                run.issued_entries("USD", &issuer);
             }
             run.grant_asset(DESTINATIONS[0].0, if issued { &asset } else { "XLM" });
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -6601,16 +7018,21 @@ async fn public_toolset_memo_policy_applies_to_every_destination_and_asset() {
 
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_tombstone_replay_is_status_only() {
+    use super::operation_replay_tests::assert_closed_payment;
+    use serde_json::json;
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     for first_toolset in [false, true] {
-        let run =
+        let mut run =
             Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         run.grant(DESTINATIONS[0].0);
         let mut args = Tool::Pay.prepare_args(&run.f);
         args["destination"] = DESTINATIONS[2].0.into();
+        if first_toolset {
+            args.as_object_mut().unwrap().remove("fee");
+        }
         let prepared = run.prepare_route(&args, first_toolset).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
         let commit = run.commit_args(args.clone(), &prepared);
@@ -6623,6 +7045,9 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
             now + 10_000,
         ));
+        let policy = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+            now + 10_000,
+        );
         let advance = Arc::downgrade(&clock);
         let hook_store = run.f.server.window_store.clone();
         let hook_profile = run.f.server.security_profile().clone();
@@ -6642,9 +7067,12 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             }
         });
         let refused = run.commit_route(commit.clone(), first_toolset).await;
+        // The RPC hook moves the network clock on another thread; the policy
+        // override must move on this test thread before its next evaluation.
+        policy.set(now + 3_600_000);
         run.oracle_control.clear();
         assert_eq!(
-            refused["error"]["code"], "network.mainnet_authorization_refused",
+            refused["error"]["code"], "network.protected_authorization_refused",
             "{refused}"
         );
         let status =
@@ -6653,14 +7081,61 @@ async fn public_toolset_tombstone_replay_is_status_only() {
             status.view(&id).unwrap().unwrap().state.wire_name(),
             "not_sent"
         );
-        clock.set(
-            now + 3_600_000
-                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
-                + 60_000,
-        );
+        let after_retention = now
+            + 3_600_000
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000;
+        let advance = clock.clone();
+        super::business_entry::AFTER_STATUS
+            .set(Some(Box::new(move || advance.set(after_retention))));
+        let mut changed = commit.clone();
+        changed["amount_in_stroops"] = "11".into();
+        assert_closed_payment(&run.commit_route(changed, first_toolset).await);
+        policy.set(after_retention);
         assert!(status.view(&id).unwrap().unwrap().compacted);
+        // Tombstones retain no operation kind. The route supplies the conflict wording.
+        let Err(conflict) = run.f.server.canonical_commit_target(
+            run.f.server.current_protected_policy().unwrap(),
+            id.clone(),
+            args["source"].as_str().unwrap(),
+            stellar_agent_network::policy_state::OperationKind::Claim,
+            |_| false,
+            |_| unreachable!(),
+        ) else {
+            panic!("compacted mismatch resumed")
+        };
+        let conflict = wire(&conflict);
+        assert_eq!(conflict["error"]["code"], "operation.business_id_conflict");
+        assert!(
+            !conflict["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("may have paid")
+        );
         let before = std::fs::read(run.f.server.window_store.path()).unwrap();
+        let other = stellar_agent_test_support::signed_envelope::account_id_for_seed([9; 32]);
+        let without_envelope = run.commit_route(args.clone(), false).await;
+        if first_toolset {
+            assert_eq!(
+                without_envelope["data"]["status"], "replayed",
+                "default fee: {without_envelope}"
+            );
+        } else {
+            assert_closed_payment(&without_envelope);
+        }
         for route in [!first_toolset, first_toolset] {
+            for (field, value) in [
+                ("amount_in_stroops", json!("11")),
+                ("destination", json!(other)),
+                ("destination", json!(DESTINATIONS[1].0)),
+                ("source", json!(other)),
+                ("asset", json!(format!("USD:{other}"))),
+                ("memo_id", json!(7)),
+            ] {
+                let mut changed = commit.clone();
+                changed[field] = value;
+                assert_closed_payment(&run.commit_route(changed, route).await);
+            }
             let result = run.commit_route(commit.clone(), route).await;
             assert_eq!(result["ok"], true, "{result}");
             assert_eq!(result["data"]["status"], "replayed", "{result}");
@@ -6677,7 +7152,23 @@ async fn public_toolset_tombstone_replay_is_status_only() {
                 before
             );
         }
-        drop(clock);
+        if first_toolset {
+            Arc::make_mut(&mut run.f.server.profile).classic_max_fee_per_op_stroops = Some(200);
+            stellar_agent_core::profile::loader::save_to_dir(
+                "operator",
+                &run.f.server.profile,
+                run.f.server.profiles_dir.as_ref().unwrap(),
+            )
+            .unwrap();
+        } else {
+            Fixture::write_policy(&run.f.raw.replace("sequence = 7", "sequence = 8"));
+        }
+        run.restart();
+        for route in [false, true] {
+            assert_closed_payment(&run.commit_route(commit.clone(), route).await);
+            assert_closed_payment(&run.prepare_route(&args, route).await);
+        }
+        drop((clock, policy));
         let mut independent = Tool::Pay.prepare_args(&run.f);
         independent["memo_id"] = 7.into();
         let prepared = run.invoke("stellar_pay", independent.clone()).await;
@@ -6721,16 +7212,17 @@ async fn public_toolset_tombstone_replay_is_status_only() {
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
-        let clock = stellar_agent_network::clock::set_now_ms_for_test(
-            now_unix_ms().unwrap()
-                + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
-                + 60_000,
-        );
+        let now = now_unix_ms().unwrap()
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000;
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let policy =
+            stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
         assert!(
             !status.view(&id).unwrap().unwrap().compacted,
             "a post-claim NotSent keeps unresolved pair material and must not compact"
         );
-        drop(clock);
+        drop((clock, policy));
         let mut blocked = Tool::Pay.prepare_args(&run.f);
         blocked["memo_id"] = 9.into();
         let prep_blocked = run.invoke("stellar_pay", blocked.clone()).await;
@@ -6749,13 +7241,33 @@ async fn public_toolset_tombstone_replay_is_status_only() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn canonical_toolset_commit_names_missing_proof_fields() {
+    let run = Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    run.grant(DESTINATIONS[0].0);
+    let mut args = Tool::Pay.prepare_args(&run.f);
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    args["envelope_xdr"] = prepared["data"]["envelope_xdr"].clone();
+    let result = run.invoke_raw("stellar_pay_commit", args).await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        crate::tools::common::tests::mainnet::answer_text(&result),
+        "stellar_pay_commit: missing fields: nonce, expires_at_unix_ms"
+    );
+    assert!(run.control.sent().is_empty());
+}
+
 /// On a canonical record a toolset commit signs only an envelope of the
 /// stored intent: an envelope this server prepared for another intent, under
 /// another id, refuses the conflict with either commit arguments and sends
 /// nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_of_another_intent_under_a_canonical_id_refuses() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus, SlotKind};
@@ -6810,25 +7322,77 @@ async fn public_toolset_commit_of_another_intent_under_a_canonical_id_refuses() 
     }
 }
 
-/// One payment keeps one open attempt across both routes: after a commit on
-/// either route sends and leaves its outcome unknown, a commit of the same id
-/// on the other route sends nothing and keeps the one attempt.
+/// The requests on the primary after the first `skip`, in order; a ledger read
+/// names its entry.
+async fn primary_requests(run: &Run, skip: usize) -> Vec<String> {
+    use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
+    let source = account_ledger_key_xdr(run.f.envelope.source());
+    let destination = account_ledger_key_xdr(DESTINATIONS[0].0);
+    let requests = run._primary.received_requests().await.unwrap();
+    requests
+        .iter()
+        .skip(skip)
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            match body["params"]["keys"][0].as_str() {
+                Some(key) if key == source => "source".to_owned(),
+                Some(key) if key == destination => "destination".to_owned(),
+                Some(_) => "memo".to_owned(),
+                None => body["method"].as_str().unwrap().to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// One payment keeps one open attempt across every route and record kind:
+/// after a commit sends and leaves its outcome unknown, a commit of the same
+/// id on the other route sends nothing and keeps the one attempt. Each first
+/// commit reads the primary in its record's fixed order.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_open_attempt_is_one_across_routes() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
-    for first_toolset in [false, true] {
+    for (envelope, first_toolset) in [(false, false), (false, true), (true, false), (true, true)] {
+        let label = format!("envelope={envelope} first_toolset={first_toolset}");
         let run =
             Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         run.grant(DESTINATIONS[0].0);
-        let args = Tool::Pay.prepare_args(&run.f);
-        let prepared = run.prepare_route(&args, first_toolset).await;
-        assert_eq!(prepared["ok"], true, "{prepared}");
-        let commit = run.commit_args(args.clone(), &prepared);
-        let sent = run.commit_route(commit.clone(), first_toolset).await;
-        assert_eq!(sent["ok"], true, "{sent}");
+        let (args, prepared) = if envelope {
+            retained_envelope_payment(&run, None).await
+        } else {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, first_toolset).await;
+            (args, prepared)
+        };
+        assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+        let commit = |toolset: bool| {
+            // A direct commit of a stored intent names only its business id.
+            if envelope || toolset {
+                run.commit_args(args.clone(), &prepared)
+            } else {
+                args.clone()
+            }
+        };
+        let prepared_requests = primary_requests(&run, 0).await.len();
+        let sent = run.commit_route(commit(first_toolset), first_toolset).await;
+        assert_eq!(sent["ok"], true, "{label}: {sent}");
+        // The envelope route reads the source first; a stored intent is rebuilt
+        // from a source read after the payment facts and a second readiness check.
+        let facts = if envelope {
+            "source destination memo"
+        } else {
+            "destination memo getHealth getLedgers source"
+        };
+        assert_eq!(
+            primary_requests(&run, prepared_requests).await.join(" "),
+            format!(
+                "getNetwork getHealth getLedgers {facts} getHealth getLedgers \
+                 getNetwork source getNetwork source sendTransaction getTransaction"
+            ),
+            "{label}"
+        );
         let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
         let status =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile());
@@ -6836,19 +7400,14 @@ async fn public_open_attempt_is_one_across_routes() {
         assert_eq!(open.state.wire_name(), "sent_outcome_unknown");
         assert_eq!(open.attempts, 1);
         assert_eq!(run.control.sent().len(), 1);
-        let again = run.commit_route(commit, !first_toolset).await;
-        assert_ne!(
-            again["data"]["status"], "submitted",
-            "first_toolset={first_toolset}: {again}"
-        );
-        assert_eq!(
-            run.control.sent().len(),
-            1,
-            "first_toolset={first_toolset}: {again}"
-        );
+        let again = run
+            .commit_route(commit(!first_toolset), !first_toolset)
+            .await;
+        assert_ne!(again["data"]["status"], "submitted", "{label}: {again}");
+        assert_eq!(run.control.sent().len(), 1, "{label}: {again}");
         assert_eq!(authorizations(&run.f).len(), 1);
         let kept = status.view(&id).unwrap().unwrap();
-        assert_eq!(kept.attempts, 1, "first_toolset={first_toolset}: {again}");
+        assert_eq!(kept.attempts, 1, "{label}: {again}");
         assert_eq!(kept.state.wire_name(), "sent_outcome_unknown");
     }
 }
@@ -6885,7 +7444,7 @@ fn fill_inbox(run: &Run) -> (std::path::PathBuf, String) {
 /// ends with the window.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_retry_after_a_lost_first_entry_completes() {
     use stellar_agent_network::policy_state::{
@@ -7006,7 +7565,7 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         );
         let mut commit = run.commit_args(args.clone(), &prepared);
         commit["approval_nonce"] = nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let sent = run.commit_route(commit, retry_toolset).await;
         assert_eq!(sent["ok"], true, "{label}: {sent}");
         assert_eq!(run.control.sent().len(), 1, "{label}");
@@ -7025,14 +7584,20 @@ async fn public_retry_after_a_lost_first_entry_completes() {
 
 /// The canonical toolset continuation keeps its authority and readiness
 /// barriers before any signing-key read, send or mint: a revoked grant, an
-/// unready endpoint, and a consumed continuation presented again.
+/// unready endpoint, and a consumed continuation presented again. After the
+/// revoked grant, the direct commit sends the toolset's preparation once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_toolset_continuation_preserves_authority_and_readiness_barriers() {
-    for case in ["revoked_grant", "unready", "consumed"] {
-        let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    for (case, routed) in [
+        ("revoked_grant", "allow"),
+        ("revoked_grant", "require_approval"),
+        ("unready", "allow"),
+        ("consumed", "allow"),
+    ] {
+        let run = Run::new("allow", routed, &["propose-transaction", "sign-payment"]).await;
         let args = Tool::Pay.prepare_args(&run.f);
         let prepared = run.prepare_route(&args, true).await;
         assert_eq!(prepared["ok"], true, "{case}: {prepared}");
@@ -7059,6 +7624,14 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
         let seeds = run.f.seed_reads.load(Ordering::SeqCst);
         let sent = run.control.sent().len();
         let minted = authorizations(&run.f).len();
+        let pending_nonces = || {
+            run.pending()
+                .into_iter()
+                .map(|entry| entry.approval_nonce)
+                .collect::<Vec<_>>()
+        };
+        let waiting = pending_nonces();
+        assert_eq!(waiting.len(), usize::from(routed == "require_approval"));
         let raw = run
             .f
             .server
@@ -7066,19 +7639,19 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
                 toolset: TOOLSET.to_owned(),
                 action: "stellar_pay_commit".to_owned(),
                 chain_id: Some("stellar:mainnet".to_owned()),
-                args: commit,
+                args: commit.clone(),
             })
             .await;
         match case {
-            // A revoked grant requires the first-invoke approval again.
+            // Without its grant the toolset cannot pay, and nothing is queued.
             "revoked_grant" => {
-                let error = raw.unwrap_err();
-                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                assert!(
-                    error
-                        .message
-                        .starts_with("toolset.first_invoke_approval_required"),
-                    "{error:?}"
+                let (code, message, _) = assert_business_envelope(&raw.unwrap());
+                assert_eq!(code, "toolset.first_invoke_unavailable", "{message}");
+                assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT);
+                assert_eq!(
+                    pending_nonces(),
+                    waiting,
+                    "the approval of the preparation stays, and none is added"
                 );
             }
             "unready" => {
@@ -7106,6 +7679,12 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
         );
         assert_eq!(run.control.sent().len(), sent, "{case}: nothing sent");
         assert_eq!(authorizations(&run.f).len(), minted, "{case}: no mint");
+        if (case, routed) == ("revoked_grant", "allow") {
+            // The refused call left the toolset's preparation usable.
+            let paid = run.commit_route(commit, false).await;
+            assert_eq!(paid["ok"], true, "{paid}");
+            assert_eq!(run.control.sent().len(), 1, "one send");
+        }
     }
 }
 
@@ -7129,7 +7708,7 @@ fn envelope_deadline(xdr: &str) -> u64 {
 /// commit refreshes that deadline under the consent's execution window.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_refreshes() {
     let run = Run::new(
@@ -7154,7 +7733,7 @@ async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_refre
     assert!(deadline * 1_000 < end_ms);
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
@@ -7168,7 +7747,7 @@ async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_refre
 /// deadline is that second minus one, strictly before the end.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_canonical_preparation_ending_on_a_whole_second_stores_the_second_before() {
     let run = Run::new(
@@ -7202,7 +7781,7 @@ async fn public_canonical_preparation_ending_on_a_whole_second_stores_the_second
 /// Direct-first preparation allows; toolset-first preparation already queues consent.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn public_toolset_commit_clips_to_consent_execution_end() {
     for first in [false, true] {
@@ -7235,7 +7814,7 @@ async fn public_toolset_commit_clips_to_consent_execution_end() {
         )));
         let mut commit = proofless.clone();
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let sent = run.commit_route(commit, true).await;
         assert_eq!(sent["ok"], true, "{sent}");
@@ -7265,7 +7844,7 @@ async fn public_toolset_commit_clips_to_consent_execution_end() {
 /// `SentOutcomeUnknown` with held accounting and zero checked decisions.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_primary_success_keeps_receipt_unresolved() {
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -7293,7 +7872,7 @@ async fn toolset_primary_success_keeps_receipt_unresolved() {
         let approval_nonce = if approval {
             let entry = run.pending().pop().unwrap();
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.deliver_approval(&entry).into();
+            run.deliver_approval(&entry);
             Some(entry.approval_nonce)
         } else {
             None
@@ -7347,7 +7926,7 @@ async fn toolset_primary_success_keeps_receipt_unresolved() {
 /// returning owner-only details naming only A's transaction hash.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_unresolved_pair_refuses_before_signing() {
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
@@ -7358,6 +7937,8 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
     run.grant(DESTINATIONS[0].0);
     let base_ms = now_unix_ms().unwrap();
     let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+    let policy =
+        stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(base_ms);
     run.control
         .clock_secs
         .store(base_ms / 1_000, Ordering::SeqCst);
@@ -7371,6 +7952,7 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
     assert_eq!(a_prep["ok"], true, "{a_prep}");
 
     clock.set(base_ms + 5_000);
+    policy.set(base_ms + 5_000);
     run.control
         .clock_secs
         .store((base_ms + 5_000) / 1_000, Ordering::SeqCst);
@@ -7439,14 +8021,14 @@ async fn toolset_unresolved_pair_refuses_before_signing() {
         .unwrap()
         .unwrap();
     assert_eq!(b_view.attempts, 0);
-    drop(clock);
+    drop((clock, policy));
 }
 
 /// Synchronized concurrent toolset payment commit vs direct payment commit at
 /// the same `(source, sequence)` admits exactly one signer and one send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_vs_direct_pair_admission_is_atomic_before_signing() {
     use std::sync::atomic::AtomicUsize;
@@ -7549,13 +8131,14 @@ async fn toolset_vs_direct_pair_admission_is_atomic_before_signing() {
 /// so fresh toolset payment B3 succeeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn toolset_primary_success_sequence_counterexample() {
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
     use stellar_agent_network::policy_state::{BusinessId, OperationState, OperationStatus};
     use stellar_xdr::WriteXdr as _;
 
+    let clock = FrozenInstant::at(now_unix_ms().unwrap());
     let mut run = Run::with_policy_enforced(
         "allow",
         "allow",
@@ -7568,14 +8151,6 @@ async fn toolset_primary_success_sequence_counterexample() {
     )
     .await;
     run.grant(DESTINATIONS[0].0);
-    let base_ms = now_unix_ms().unwrap() + 5_000;
-    let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
-    run.control
-        .clock_secs
-        .store(base_ms / 1_000, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(base_ms / 1_000, Ordering::SeqCst);
     run.oracle_control
         .transaction_unknown
         .store(true, Ordering::SeqCst);
@@ -7631,12 +8206,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(run.control.sent().len(), 1);
 
     // 4. Real agreeing inclusion via stellar_transaction_status at due time projects A & frees pair.
-    let due_secs = a_max_time + 6;
-    clock.set(due_secs * 1_000);
-    run.control.clock_secs.store(due_secs, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(due_secs, Ordering::SeqCst);
+    clock.set((a_max_time + 6) * 1_000);
     let result_xdr = stellar_xdr::TransactionResult {
         fee_charged: 100,
         result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
@@ -7684,14 +8254,7 @@ async fn toolset_primary_success_sequence_counterexample() {
     // 5. Fresh toolset payment B3 now signs and sends!
     *run.control.transaction_override.lock().unwrap() = None;
     *run.oracle_control.transaction_override.lock().unwrap() = None;
-    let now_ms = now_unix_ms().unwrap() + 5_000;
-    clock.set(now_ms);
-    run.control
-        .clock_secs
-        .store(now_ms / 1_000, Ordering::SeqCst);
-    run.oracle_control
-        .clock_secs
-        .store(now_ms / 1_000, Ordering::SeqCst);
+    clock.set((a_max_time + 11) * 1_000);
     let mut b3_args = Tool::Pay.prepare_args(&run.f);
     b3_args["fee"] = "103".into();
     let b3_prep = run.prepare_route(&b3_args, true).await;
@@ -7702,5 +8265,31 @@ async fn toolset_primary_success_sequence_counterexample() {
     assert_eq!(b3_ok["ok"], true, "{b3_ok}");
     assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 2);
     assert_eq!(run.control.sent().len(), 2);
-    drop(clock);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, clock)]
+#[serial_test::serial]
+async fn pay_short_code_commits_by_business_id_against_the_mainnet_cap() {
+    use stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER;
+    let asset = format!("USDC:{USDC_MAINNET_ISSUER}");
+    let run = Run::with_policy_enforced(
+        "allow",
+        "allow",
+        &["propose-transaction", "sign-payment"],
+        |raw| allow_issued(&raw, &asset),
+    )
+    .await;
+    run.issued_entries("USDC", USDC_MAINNET_ISSUER);
+    let mut args = Tool::Pay.prepare_args(&run.f);
+    args["asset"] = "USDC".into();
+    let prepared = run.prepare_route(&args, false).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        prepared["data"]["simulation"]["operation"]["asset"]["issuer"],
+        USDC_MAINNET_ISSUER
+    );
+    let committed = run.commit_route(args, false).await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(recorded_amount(&run, &asset), (10, 1));
 }

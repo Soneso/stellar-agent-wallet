@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import itertools
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -30,7 +31,7 @@ def fixture(checker, files, refusal=False):
         for path, text in {'Cargo.toml': '[package]\nname="fixture"\nversion="0.0.0"\n', **files}.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text)
+            target.write_text(text, encoding='utf-8', newline='\n')
         errors = checker['check'](root)
         assert bool(errors) == refusal, (files, errors, refusal)
         return errors
@@ -38,12 +39,12 @@ def fixture(checker, files, refusal=False):
 
 @case('order')
 def order(checker):
-    for keys in itertools.permutations(('keyring', 'mainnet_clock', 'default')):
+    for keys in itertools.permutations(('keyring', 'clock', 'default')):
         for attrs in ('\n'.join(f'#[serial({key})]' for key in keys),
                       '#[serial_test::serial(' + ','.join(keys) + ')]',
                       '#[cfg_attr(test, serial(' + ','.join(keys) + '))]'):
             fixture(checker, {'tests/keys.rs': '#[test]\n' + attrs + '\nfn sample() {}'},
-                    keys != ('keyring', 'mainnet_clock', 'default'))
+                    keys != ('keyring', 'clock', 'default'))
     fixture(checker, {'tests/keys.rs': '#[test] #[serial] #[serial(keyring)] fn f() {}'}, True)
     fixture(checker, {'tests/keys.rs': '#[test] #[serial()] #[serial(keyring)] fn f() {}'}, True)
 
@@ -51,8 +52,8 @@ def order(checker):
 @case('order-diagnostic')
 def order_diagnostic(checker):
     errors = fixture(checker, {'tests/keys.rs':
-                     '#[test]\n#[serial(mainnet_clock,keyring)]\nfn sample() {}'}, True)
-    assert 'tests/keys.rs:3: serial keys must follow keyring > mainnet_clock > default' in errors, errors
+                     '#[test]\n#[serial(clock,keyring)]\nfn sample() {}'}, True)
+    assert 'tests/keys.rs:3: serial keys must follow keyring > clock > default' in errors, errors
 
 
 @case('classic')
@@ -60,12 +61,12 @@ def classic(checker):
     for body in ('ClassicRun;', 'super::ClassicRun::new();', 'use crate::tools::ClassicRun;',
                  'ClassicRun { field: 1 };', 'ClassicRun::deliver_consent();'):
         for path in ('tests/newly_named.rs', 'crates/a/src/lib.rs'):
-            for key in ('', '#[serial_test::serial(mainnet_clock)]'):
+            for key in ('', '#[serial_test::serial(clock)]'):
                 files = {path: '#[tokio::test]\n' + key + '\nasync fn moved_name() {' + body + '}'}
                 fixture(checker, files, not key)
     fixture(checker, {'tests/x.rs': '#[test] fn arbitrary_name() { ClassicRun; }'}, True)
     fixture(checker, {'tests/x.rs': '#[cfg_attr(test, tokio::test)] fn conditional() { ClassicRun; }'}, True)
-    fixture(checker, {'tests/x.rs': '#[test] #[unrelated::serial(mainnet_clock)] fn f() { ClassicRun; }'}, True)
+    fixture(checker, {'tests/x.rs': '#[test] #[unrelated::serial(clock)] fn f() { ClassicRun; }'}, True)
 
 
 @case('literals')
@@ -85,7 +86,7 @@ def literals(checker):
 
 @case('macro')
 def macro(checker):
-    for key in ('', '#[serial(mainnet_clock)]'):
+    for key in ('', '#[serial(clock)]'):
         fixture(checker, {'tests/x.rs': 'macro_rules! make { ($name:ident) => { #[test] '
                  + key + ' fn $name() { ClassicRun::new(); } }; }'}, not key)
 
@@ -93,7 +94,7 @@ def macro(checker):
 @case('mint')
 def mint(checker):
     for name in ('mint_caps_at_the_record_execution_expiry', 'consent_keeps_waiting_until_first_mint'):
-        for key in ('', '#[serial(mainnet_clock)]'):
+        for key in ('', '#[serial(clock)]'):
             fixture(checker, {'crates/stellar-agent-network/src/policy_state/approvals/mint_tests.rs':
                              '#[test]' + key + 'fn ' + name + '() {}'}, not key)
 
@@ -106,7 +107,7 @@ def routes(checker):
                                ('#[path = "elsewhere.rs"] pub(super) mod child;', 'tests/elsewhere.rs'),
                                ('include!("included.rs");', 'tests/included.rs'),
                                ('mod nested { mod child; }', 'tests/nested/child.rs')):
-        for key in ('', '#[serial(mainnet_clock)]'):
+        for key in ('', '#[serial(clock)]'):
             fixture(checker, {'tests/a.rs': declaration,
                              child: '#[test]' + key + 'fn included() { ClassicRun::deliver_consent(); }'}, not key)
         # Contradiction only exists when both files share one binary.
@@ -126,8 +127,8 @@ def mint_presence(checker):
         target.parent.mkdir(parents=True)
         for absent in ('file', *names, None):
             if absent != 'file':
-                target.write_text('\n'.join('#[test] #[serial(mainnet_clock)] fn ' + name + '() {}'
-                                            for name in names if name != absent))
+                target.write_text('\n'.join('#[test] #[serial(clock)] fn ' + name + '() {}'
+                                            for name in names if name != absent), encoding='utf-8', newline='\n')
             output = io.StringIO()
             with patch.object(sys, 'argv', ['check-serial-order.py', '--root', str(root)]), \
                     contextlib.redirect_stdout(output):
@@ -143,8 +144,8 @@ MUTATIONS = {
     'classic-token': ('classic', "'ClassicRun' in body", 'False'),
     'first-mint': ('mint', "'mint_caps_at_the_record_execution_expiry', ", ''),
     'waiting-mint': ('mint', ", 'consent_keeps_waiting_until_first_mint'", ''),
-    'clock-required': ('classic', "if needs_clock and 'mainnet_clock' not in keys:", 'if False:'),
-    'order': ('order', "ORDER = ('keyring', 'mainnet_clock', 'default')", 'ORDER = ()'),
+    'clock-required': ('classic', "if needs_clock and 'clock' not in keys:", 'if False:'),
+    'order': ('order', "ORDER = ('keyring', 'clock', 'default')", 'ORDER = ()'),
     'order-diagnostic': ('order-diagnostic', 'if known != sorted(known):', 'if False:'),
     'visibility-attributes': ('routes', "if word == 'pub' and", "if word == 'absent' and"),
     'mint-file-presence': ('mint-presence',
@@ -180,12 +181,13 @@ def main():
             target = directory / 'check-serial-order.py'
             for name, (case_name, old, new) in MUTATIONS.items():
                 assert original.decode().count(old) == 1, name
-                target.write_text(original.decode().replace(old, new, 1))
+                target.write_text(original.decode().replace(old, new, 1), encoding='utf-8', newline='\n')
                 command = [sys.executable, __file__, '--checker', str(target), '--case', case_name]
-                result = subprocess.run(command, capture_output=True, text=True)
+                env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+                result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', env=env)
                 assert result.returncode != 0 and 'AssertionError' in result.stderr, (name, result)
                 target.write_bytes(original)
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', env=env)
                 assert result.returncode == 0, (name, result)
                 print(f'ok mutation {name}: red, restored behavior green')
 

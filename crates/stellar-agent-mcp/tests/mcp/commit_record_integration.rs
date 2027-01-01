@@ -108,22 +108,25 @@ fn claim_entry_xdr(id: &BalanceId, claimant_g: &str, amount: i64) -> String {
         .expect("claimable-balance entry XDR encode")
 }
 
-/// Seeds the signer key and returns `(profile, server, source G-strkey)` for a
-/// profile whose submissions time out.
-fn timeout_server(
-    mock_uri: &str,
-    account: &str,
-    seed: [u8; 32],
-) -> (Profile, WalletServer, String) {
-    let source_g = gstrkey_for_seed(seed);
+/// Seeds the signer key and returns a profile whose submissions time out.
+fn seeded_timeout_profile(mock_uri: &str, account: &str, seed: [u8; 32]) -> Profile {
     keyring_core::Entry::new("svc", account)
         .expect("Entry::new")
         .set_password(&sstrkey_for_seed(seed))
         .expect("set_password");
     crate::common::store_signer_identity("svc", account, seed);
-    let profile = crate::common::timeout_profile(mock_uri, account);
+    crate::common::timeout_profile(mock_uri, account)
+}
+
+/// [`seeded_timeout_profile`] with its server and the source G-strkey.
+fn timeout_server(
+    mock_uri: &str,
+    account: &str,
+    seed: [u8; 32],
+) -> (Profile, WalletServer, String) {
+    let profile = seeded_timeout_profile(mock_uri, account, seed);
     let server = WalletServer::new(profile.clone()).expect("WalletServer::new");
-    (profile, server, source_g)
+    (profile, server, gstrkey_for_seed(seed))
 }
 
 /// Asserts the three records a timed-out commit leaves, and returns
@@ -215,6 +218,7 @@ async fn a_timed_out_claim_records_the_submission_and_reports_the_hash() {
 
     let sim = server
         .call_stellar_claim(StellarClaimArgs {
+            classic_base: None,
             chain_id: "stellar:testnet".to_owned(),
             balance_id: "ab".repeat(32),
             source_account: Some(claimant_g.clone()),
@@ -233,13 +237,12 @@ async fn a_timed_out_claim_records_the_submission_and_reports_the_hash() {
     let commit = server
         .call_stellar_claim_commit(StellarClaimCommitArgs {
             chain_id: "stellar:testnet".to_owned(),
-            balance_id: "ab".repeat(32),
+            balance_id: Some("ab".repeat(32)),
             source_account: Some(claimant_g),
             nonce: Some(data["nonce"].as_str().expect("nonce").to_owned()),
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -308,7 +311,6 @@ async fn a_timed_out_trustline_records_the_submission_and_reports_the_hash() {
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -374,7 +376,6 @@ async fn a_timed_out_create_account_records_the_submission_and_reports_the_hash(
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -409,7 +410,8 @@ async fn a_timed_out_create_account_records_the_submission_and_reports_the_hash(
 /// The envelope is the caller's, so the policy engine sizes no value and no
 /// spending-window reservation is taken. The receipt and the pending row are
 /// what make the timeout reconcilable and the sequence protected, and the
-/// tool's `status: "pending"` response contract is unchanged.
+/// tool's `status: "pending"` response contract is unchanged. Every request of
+/// the call, the send included, carries the profile's RPC credential.
 #[tokio::test]
 #[serial]
 async fn a_timed_out_sep43_submission_is_recorded_and_reconcilable() {
@@ -433,20 +435,28 @@ async fn a_timed_out_sep43_submission_is_recorded_and_reconcilable() {
 
     // The tool checks the loaded signing key against the profile's signer
     // account, so that account is the source's own address here.
-    let (profile, server, _) = timeout_server(&mock_server.uri(), &source_g, seed);
+    let mut profile = seeded_timeout_profile(&mock_server.uri(), &source_g, seed);
+    crate::common::bind_rpc_credential(
+        &mut profile,
+        stellar_agent_core::profile::schema::ProviderRole::Primary,
+        true,
+    );
+    let server = WalletServer::new(profile.clone()).expect("WalletServer::new");
     let profile_name = server.profile_name_for_approval();
 
-    let result = server
-        .call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
+    let (result, clients) = crate::common::clients_built_by(
+        server.call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
             chain_id: "stellar:testnet".to_owned(),
             transaction_xdr: envelope.envelope_xdr().to_owned(),
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
-        })
-        .await
-        .expect("the tool must not error");
+        }),
+    )
+    .await;
+    let result = result.expect("the tool must not error");
+    assert_eq!(clients, 1, "the gates and the send share one client");
+    crate::common::assert_every_request_carried_the_credential(&mock_server).await;
 
     let json = call_result_json(&result);
     assert_eq!(
@@ -497,11 +507,69 @@ async fn a_timed_out_sep43_submission_is_recorded_and_reconcilable() {
     );
 }
 
-/// A muxed transaction source reaches the send through the SEP-43 tool.
-#[tokio::test]
+/// The log of a reported SEP-43 submission names the ledger of a confirmed
+/// transaction and no ledger for a pending one.
+#[test]
 #[serial]
-async fn a_muxed_source_reaches_the_send_through_sep43() {
+fn a_sep43_submission_logs_the_ledger_only_when_confirmed() {
     let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    for (seed, confirmed_in, status) in [
+        ([0x79_u8; 32], Some(1_001), "success"),
+        ([0x7A_u8; 32], None, "pending"),
+    ] {
+        let envelope =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder(seed)
+                .sequence(SOURCE_SEQ + 1)
+                .build();
+        let mut rpc = crate::common::TimeoutRpc::new(vec![(
+            account_ledger_key_xdr(envelope.source()),
+            account_entry_xdr_with_seq(envelope.source(), SOURCE_BALANCE_STROOPS, 0, SOURCE_SEQ),
+        )]);
+        if let Some(ledger) = confirmed_in {
+            rpc = rpc.confirming_in(ledger);
+        }
+        let logs = stellar_agent_test_support::with_captured_logs(|| {
+            runtime.block_on(async {
+                let mock_server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(rpc)
+                    .mount(&mock_server)
+                    .await;
+                let (_, server, _) = timeout_server(&mock_server.uri(), envelope.source(), seed);
+                let result = server
+                    .call_stellar_sep43_sign_and_submit_transaction(
+                        Sep43SignAndSubmitTransactionArgs {
+                            chain_id: "stellar:testnet".to_owned(),
+                            transaction_xdr: envelope.envelope_xdr().to_owned(),
+                            network_passphrase: None,
+                            address: None,
+                            approval_nonce: None,
+                        },
+                    )
+                    .await
+                    .expect("the tool must not error");
+                assert_eq!(call_result_json(&result)["data"]["status"], status);
+            });
+        });
+        let event = logs
+            .lines()
+            .find(|line| line.contains("sep43_sign_and_submit: submission reported"))
+            .unwrap_or_else(|| panic!("the submission is logged: {logs}"));
+        match confirmed_in {
+            Some(ledger) => assert!(event.contains(&format!("ledger={ledger}")), "{event}"),
+            None => assert!(!event.contains("ledger="), "{event}"),
+        }
+    }
+}
+
+async fn submit_muxed_source(mock_server: &MockServer) -> rmcp::model::CallToolResult {
     keyring_mock::install().expect("mock keyring store init");
     install_test_nonce_key();
 
@@ -511,34 +579,52 @@ async fn a_muxed_source_reaches_the_send_through_sep43() {
         .muxed_source_id(42)
         .build();
     let source_g = envelope.source().to_owned();
-    let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(crate::common::TimeoutRpc::new(vec![(
             account_ledger_key_xdr(&source_g),
             account_entry_xdr_with_seq(&source_g, SOURCE_BALANCE_STROOPS, 0, SOURCE_SEQ),
         )]))
-        .mount(&mock_server)
+        .mount(mock_server)
         .await;
 
     let (_profile, server, _) = timeout_server(&mock_server.uri(), &source_g, seed);
 
-    let result = server
+    server
         .call_stellar_sep43_sign_and_submit_transaction(Sep43SignAndSubmitTransactionArgs {
             chain_id: "stellar:testnet".to_owned(),
             transaction_xdr: envelope.envelope_xdr().to_owned(),
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
-        .expect("the tool must not error");
+        .expect("the tool must not error")
+}
 
+/// A muxed transaction source reaches the send through the SEP-43 tool.
+#[tokio::test]
+#[serial]
+async fn a_muxed_source_reaches_the_send_through_sep43() {
+    let _data_root = crate::common::isolated_data_root();
+    let result = submit_muxed_source(&MockServer::start().await).await;
     let json = call_result_json(&result);
     assert_eq!(
         json["data"]["status"], "pending",
         "a muxed source must not be refused before the send: {json}"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_failed_sep43_submission_names_the_transaction_and_envelope() {
+    let _data_root = crate::common::isolated_data_root();
+    let rpc = MockServer::start().await;
+    crate::common::report_failed_transaction(&rpc, None).await;
+    let result = submit_muxed_source(&rpc).await;
+    crate::common::assert_failed_submission(
+        &rpc, &result, "sep43.rpc_error",
+        "rpc error: submission_failed: operation 'unknown' failed with result code 'unknown (no result XDR)'",
+    ).await;
 }
 
 /// A SEP-43 submission the endpoint reports as successful writes no submitted
@@ -580,7 +666,6 @@ async fn a_reported_sep43_success_keeps_its_pending_row_owed() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect("the tool must not error");
@@ -758,17 +843,15 @@ async fn an_approved_sep43_submission_reports_success_and_spends_the_approval() 
         },
         name.clone(),
     )));
-    let args =
-        |nonce: Option<String>, attestation: Option<String>| Sep43SignAndSubmitTransactionArgs {
-            chain_id: "stellar:testnet".into(),
-            transaction_xdr: xdr.clone(),
-            network_passphrase: None,
-            address: None,
-            approval_nonce: nonce,
-            approval_attestation: attestation,
-        };
+    let args = |nonce: Option<String>| Sep43SignAndSubmitTransactionArgs {
+        chain_id: "stellar:testnet".into(),
+        transaction_xdr: xdr.clone(),
+        network_passphrase: None,
+        address: None,
+        approval_nonce: nonce,
+    };
     let first = server
-        .call_stellar_sep43_sign_and_submit_transaction(args(None, None))
+        .call_stellar_sep43_sign_and_submit_transaction(args(None))
         .await
         .expect("first call");
     let first = call_result_json(&first);
@@ -793,10 +876,7 @@ async fn an_approved_sep43_submission_reports_success_and_spends_the_approval() 
         .expect("attestation");
     drop(store);
     let second = server
-        .call_stellar_sep43_sign_and_submit_transaction(args(
-            Some(nonce.clone()),
-            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)),
-        ))
+        .call_stellar_sep43_sign_and_submit_transaction(args(Some(nonce.clone())))
         .await
         .expect("approved call");
     let second = call_result_json(&second);
@@ -888,7 +968,6 @@ async fn profile_chain_sep43_accounting_persists_rate_limit() {
         network_passphrase: None,
         address: None,
         approval_nonce: None,
-        approval_attestation: None,
     };
     let submitted = server
         .call_stellar_sep43_sign_and_submit_transaction(args(&first))

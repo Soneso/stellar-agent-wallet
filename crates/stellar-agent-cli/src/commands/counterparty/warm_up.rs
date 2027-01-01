@@ -1,16 +1,10 @@
-//! `stellar-agent counterparty warm-up [--profile <name>]` — refresh all
-//! HOME_DOMAIN entries from the profile's counterparty allowlist.
-//!
-//! The command reads the owner-signed policy TOML from the conventional policy
-//! directory and extracts `counterparty_allowlist` criteria that include
-//! `HOME_DOMAIN`. It skips strkeys and `CODE:ISSUER` values, refreshes the
-//! remaining domain candidates, and emits a JSON summary.
+//! `counterparty warm-up`: refreshes the cached `stellar.toml` of the domains
+//! in the policy's `counterparty_allowlist` criteria.
 //!
 //! A binding is evidence for one hour from its fetch, so operators schedule
-//! warm-up more often than hourly. Warm-up covers only the domains named in
-//! `counterparty_allowlist` criteria that contain `HOME_DOMAIN`. A policy that
-//! uses `home_domain_resolved` keeps each domain it relies on live with a
-//! scheduled `stellar-agent counterparty refresh <domain>`.
+//! warm-up more often than hourly. A domain that only a `home_domain_resolved`
+//! criterion names is not covered and needs its own scheduled `counterparty
+//! refresh`.
 
 use std::collections::BTreeSet;
 
@@ -20,26 +14,20 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_core::profile::schema::default_policy_dir;
 use stellar_agent_core::profile::toml_diagnostic::toml_error_position;
-use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
-use crate::commands::counterparty::list::{counterparty_cache_dir, format_system_time};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty warm-up`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct WarmUpArgs {
-    /// Profile name whose counterparty allowlist should be refreshed.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+pub(super) struct WarmUpArgs {
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,31 +48,47 @@ struct WarmUpData {
     entries: Vec<WarmUpEntry>,
 }
 
-fn warm_up_envelope(profile: &str, entries: Vec<WarmUpEntry>) -> Envelope<WarmUpData> {
+/// Prints the envelope for `entries` and returns the exit code.
+///
+/// One failed domain makes the whole result an error under the code of the
+/// first failure. The data still lists the outcome of each domain.
+fn report(profile: &str, entries: Vec<WarmUpEntry>) -> i32 {
+    let total = entries.len();
     let refreshed = entries.iter().filter(|entry| entry.ok).count();
-    let failed = entries.len().saturating_sub(refreshed);
-    Envelope::ok(WarmUpData {
+    let failed = total.saturating_sub(refreshed);
+    let first_code = entries.iter().find_map(|entry| entry.error_code.clone());
+    let mut envelope = Envelope::ok(WarmUpData {
         profile: profile.to_owned(),
-        total: entries.len(),
+        total,
         refreshed,
         failed,
         entries,
-    })
+    });
+    if let Some(code) = first_code {
+        envelope.ok = false;
+        envelope.error = Envelope::err_raw(
+            code,
+            format!("{failed} of {total} home domains could not be refreshed"),
+        )
+        .error;
+    }
+    render::render_json(&envelope);
+    i32::from(!envelope.ok)
 }
 
-// The typed `load_signed_policy` + `CounterpartyAllowlistCriterion` path is
-// not reusable here: `CounterpartyAllowlistCriterion::kinds` and
-// `CounterpartyAllowlistCriterion::allowlist` are private fields with no public
-// accessor. Using `toml_edit` structural extraction avoids duplicating the
-// deserialization logic or adding an accessor that would widen the criterion's
-// public API.
-//
-// Warm-up obtains evidence from the domain through the resolver's fetch and
-// validation path. Authorization still uses the signed policy at evaluation,
-// so this extraction needs no separate signature verification.
-/// Extracts domain candidates from criteria containing `HOME_DOMAIN`.
-/// Stellar strkeys and values containing `:` belong to other allowlist kinds.
-/// All other values remain candidates so malformed domains fail during refresh.
+/// Extracts the domain candidates from the `counterparty_allowlist` criteria
+/// that contain `HOME_DOMAIN`.
+///
+/// Values that are strkeys or contain `:` belong to other allowlist kinds and
+/// are skipped. All other strings stay candidates, so that a malformed domain
+/// fails visibly during its refresh.
+///
+/// The signature of the policy is not checked here. A forged file can only
+/// cause fetches, cache entries and the creation of a missing cache key, because
+/// authorization evaluates the signed policy.
+///
+/// The text is read directly because the typed criterion has no public accessor
+/// for its kinds and its allowlist.
 fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<String>, WalletError> {
     let doc: DocumentMut = body.parse().map_err(|e: toml_edit::TomlError| {
         WalletError::Internal(InternalError::UnexpectedState {
@@ -141,17 +145,15 @@ fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<Stri
     Ok(domains.into_iter().collect())
 }
 
-/// Runs `stellar-agent counterparty warm-up [--profile <name>]`.
+/// Runs the subcommand.
 ///
-/// Returns `0` when all discovered domains refresh successfully, `1` when
-/// profile loading, policy parsing, resolver construction, or any refresh fails.
-pub async fn run(args: &WarmUpArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
+/// A profile without a policy file, or with a policy that names no domain, is a
+/// success with no entries, once the resolver is ready. A domain that fails
+/// does not stop the domains after it.
+pub(super) async fn run(args: &WarmUpArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -173,50 +175,32 @@ pub async fn run(args: &WarmUpArgs) -> i32 {
         }
     };
     let policy_path = policy_dir.join(format!("{profile_name}.toml"));
-    let domains = if policy_path.exists() {
-        match std::fs::read_to_string(&policy_path)
-            .map_err(|e| {
-                WalletError::Internal(InternalError::UnexpectedState {
-                    detail: format!("could not read policy file: {}", e.kind()),
-                })
-            })
-            .and_then(|body| extract_home_domain_allowlist_from_policy_toml(&body))
-        {
-            Ok(domains) => domains,
-            Err(e) => {
-                render::render_json(&Envelope::err(&e));
-                return 1;
-            }
-        }
-    } else {
-        Vec::new()
+    // Only a missing file means no domains. Any other failure leaves the
+    // domains unknown, and an `ok` would let their bindings expire unnoticed.
+    let domains = match std::fs::read_to_string(&policy_path) {
+        Ok(body) => extract_home_domain_allowlist_from_policy_toml(&body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(WalletError::Internal(InternalError::UnexpectedState {
+            detail: format!("could not read policy file: {}", e.kind()),
+        })),
     };
-
-    let cache_dir = match counterparty_cache_dir(&profile_name) {
-        Ok(d) => d,
+    let domains = match domains {
+        Ok(domains) => domains,
         Err(e) => {
             render::render_json(&Envelope::err(&e));
             return 1;
         }
     };
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-        tracing::debug!(error = %e, "failed to create counterparty cache directory");
-        render::render_json(&Envelope::<()>::err_raw(
-            "counterparty.io",
-            "could not create cache directory".to_owned(),
-        ));
-        return 1;
-    }
 
-    let resolver = match StellarTomlResolver::new(
+    let resolver = match super::prepare_resolver(
         &profile_name,
-        profile.counterparty_cache_key_id.clone(),
-        &cache_dir,
-        DEFAULT_TTL,
+        &profile,
+        |e| tracing::debug!(error = %e, "failed to create counterparty cache directory"),
+        |e| tracing::debug!(error = %e, "failed to restrict the mode of the cache directory"),
     ) {
         Ok(r) => r,
-        Err(e) => {
-            render::render_json(&to_counterparty_envelope(&e));
+        Err(envelope) => {
+            render::render_json(&envelope);
             return 1;
         }
     };
@@ -227,8 +211,8 @@ pub async fn run(args: &WarmUpArgs) -> i32 {
             Ok(binding) => entries.push(WarmUpEntry {
                 home_domain: binding.home_domain,
                 ok: true,
-                fetched_at: Some(format_system_time(binding.fetched_at)),
-                expires_at: Some(format_system_time(binding.expires_at)),
+                fetched_at: Some(format_rfc3339_utc(binding.fetched_at)),
+                expires_at: Some(format_rfc3339_utc(binding.expires_at)),
                 error_code: None,
             }),
             Err(e) => {
@@ -243,9 +227,7 @@ pub async fn run(args: &WarmUpArgs) -> i32 {
             }
         }
     }
-    let failed = entries.iter().any(|entry| !entry.ok);
-    render::render_json(&warm_up_envelope(&profile_name, entries));
-    if failed { 1 } else { 0 }
+    report(&profile_name, entries)
 }
 
 #[cfg(test)]
@@ -281,24 +263,95 @@ criteria = [
         assert_eq!(domains, vec!["circle.com", "stellar.org"]);
     }
 
+    /// Runs [`report`] for the profile `alice` and returns the exit code and
+    /// the printed envelope.
+    fn reported(entries: Vec<WarmUpEntry>) -> (i32, serde_json::Value) {
+        render::take_rendered_for_test();
+        let code = report("alice", entries);
+        (code, crate::test_rpc::last_rendered())
+    }
+
+    fn refreshed(home_domain: &str) -> WarmUpEntry {
+        WarmUpEntry {
+            home_domain: home_domain.to_owned(),
+            ok: true,
+            fetched_at: Some("2026-04-30T12:34:56Z".to_owned()),
+            expires_at: Some("2026-04-30T13:34:56Z".to_owned()),
+            error_code: None,
+        }
+    }
+
+    fn failed(home_domain: &str, code: &str) -> WarmUpEntry {
+        WarmUpEntry {
+            home_domain: home_domain.to_owned(),
+            ok: false,
+            fetched_at: None,
+            expires_at: None,
+            error_code: Some(code.to_owned()),
+        }
+    }
+
     #[test]
-    fn warm_up_envelope_shape() {
-        let env = warm_up_envelope(
-            "alice",
-            vec![WarmUpEntry {
-                home_domain: "circle.com".to_owned(),
-                ok: true,
-                fetched_at: Some("2026-04-30T12:34:56Z".to_owned()),
-                expires_at: Some("2026-04-30T13:34:56Z".to_owned()),
-                error_code: None,
-            }],
+    fn a_warm_up_without_a_failure_is_ok() {
+        for (entries, total) in [(vec![], 0), (vec![refreshed("circle.com")], 1)] {
+            let (code, envelope) = reported(entries);
+            assert_eq!(code, 0, "{envelope}");
+            assert_eq!(envelope["ok"], true);
+            assert!(envelope.get("error").is_none(), "{envelope}");
+            assert_eq!(envelope["data"]["profile"], "alice");
+            assert_eq!(envelope["data"]["total"], total);
+            assert_eq!(envelope["data"]["refreshed"], total);
+            assert_eq!(envelope["data"]["failed"], 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_fails_the_warm_up_with_the_first_code() {
+        let (code, envelope) = reported(vec![
+            refreshed("a.example"),
+            failed("b.example", "counterparty.fetch_failed"),
+            failed("c.example", "counterparty.toml_invalid"),
+        ]);
+
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["error"],
+            serde_json::json!({
+                "code": "counterparty.fetch_failed",
+                "message": "2 of 3 home domains could not be refreshed",
+            })
         );
-        assert!(env.ok);
-        let data = env.data.unwrap();
-        assert_eq!(data.profile, "alice");
-        assert_eq!(data.total, 1);
-        assert_eq!(data.refreshed, 1);
-        assert_eq!(data.failed, 0);
+        let data = &envelope["data"];
+        assert_eq!(data["total"], 3);
+        assert_eq!(data["refreshed"], 1);
+        assert_eq!(data["failed"], 2);
+        assert_eq!(
+            data["entries"],
+            serde_json::json!([
+                {
+                    "home_domain": "a.example",
+                    "ok": true,
+                    "fetched_at": "2026-04-30T12:34:56Z",
+                    "expires_at": "2026-04-30T13:34:56Z",
+                    "error_code": null,
+                },
+                {
+                    "home_domain": "b.example",
+                    "ok": false,
+                    "fetched_at": null,
+                    "expires_at": null,
+                    "error_code": "counterparty.fetch_failed",
+                },
+                {
+                    "home_domain": "c.example",
+                    "ok": false,
+                    "fetched_at": null,
+                    "expires_at": null,
+                    "error_code": "counterparty.toml_invalid",
+                },
+            ])
+        );
     }
 
     #[test]

@@ -1,102 +1,45 @@
-//! Transaction submission and confirmation polling.
+//! Sends a signed transaction and waits for its result.
 //!
-//! `submit_transaction_and_wait` accepts an already-signed, base64-encoded
-//! `TransactionEnvelope` XDR string, submits it via `stellar-rpc-client`
-//! `sendTransaction`, and polls `getTransaction` every 2 seconds until the
-//! transaction is confirmed (`SUCCESS`) or the timeout elapses.
+//! [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`] and
+//! [`submit_authorized_transaction_and_wait`] share one workflow. It takes
+//! signed bytes and no key, so a resend repeats the same bytes and never signs
+//! again. The order protects the caller:
 //!
-//! # One workflow
+//! 1. The endpoint reports which network it serves, on the client that will
+//!    send.
+//! 2. Each signature must verify for that network. This stops an envelope
+//!    signed for one network from reaching another.
+//! 3. The recorder, when the caller passes one, stores the submission. A send
+//!    whose answer is lost is then still known to the wallet.
+//! 4. The envelope is sent and its confirmation polled.
 //!
-//! [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`]
-//! and [`submit_authorized_transaction_and_wait`] run one private workflow:
-//! decode, endpoint probe, signature binding, local hash, pre-send record or
-//! grant consumption, send, and confirmation poll. A submission under a
-//! [`SubmitGrant`] uses the grant's actual chain for the probe, every
-//! signature, the bound signer, the hash and the recorded intent. Its anchor
-//! moves into the consumption. Its toolset restriction is detached before the
-//! consumption and stays held through the send, the confirmation, any oracle
-//! reads and the awaited outcome report; it drops when the workflow returns
-//! or its future is dropped. Checked Testnet grants
-//! exist in both builds. Mainnet grants are uninhabited without
-//! `mainnet-write`. Public protected-Testnet writes stay latched.
-//!
-//! # Negative answers
-//!
-//! An ordinary submission reports the endpoint's own `FAILED` answer and
-//! send refusal as definitive. An authorized submission, on Mainnet or
-//! protected Testnet, reports a primary `FAILED` as failed on chain only when
-//! the oracle at the authorization's signed oracle host confirms it. The
-//! oracle must report the grant's chain under the protected protocol rule,
-//! then answer `FAILED` for the same hash with a failure result, all before
-//! the send deadline. Every other negative answer, and every authorized send
-//! refusal, is an unknown outcome under the timeout shape. No report
-//! releases the receipt, the reservation or the pending audit row.
-//!
-//! # Signing discipline
-//!
-//! Submission accepts already-signed, base64-encoded envelope XDR and no signing key.
-//! Retries reuse the decoded signed envelope; they invoke no signer.
-//!
-//! # Retry policy
-//!
-//! Sends use bounded exponential backoff for `TransactionSubmissionTimeout`,
-//! `JsonRpc(_)` and `TRY_AGAIN_LATER`.
-//! `TransactionSubmissionFailed` is not retried.
-//! Outcome handling separately distinguishes the no-response marker;
-//! `is_definitive_send_refusal` documents that dependency coupling.
-//!
-//! Confirmation tolerates transient `JsonRpc(_)` errors and polls again
-//! at `POLL_INTERVAL`, with sleeps and requests bounded by the send deadline.
-//!
-//! # Deadlines
-//!
-//! The reads before the send, the endpoint identity probe and the signer-set
-//! read, share [`PRE_SEND_BUDGET`], which starts when the first of them
-//! starts. A read the budget cuts refuses with `network.pre_send_timeout`,
-//! and nothing is sent. The caller's `timeout` is armed when the send phase
-//! begins, right after the pre-send record, and bounds exactly the send and
-//! the confirmation poll: each poll request is cut at the deadline, each
-//! sleep between polls ends at it at the latest, and an answer that completes
-//! after it is not accepted.
-//!
-//! `submit_transaction_and_wait_sent_by` adds a send-by instant: the reads
-//! end at it when it comes before the budget's end, and no send attempt
-//! starts after it, so a caller whose signature rests on a deadline sends
-//! nothing after it. The send phase keeps the submission's own timeout.
-//!
-//! A `sendTransaction` answer of `TRY_AGAIN_LATER` resends the same bytes
-//! under the same backoff, while neither the send-by instant nor the send
-//! deadline has passed.
-//!
-//! [Retry-After](crate::retry#retry-after-upstream-limitation) is not honored.
-//!
-//! Caller timeouts must fit a monotonic deadline before any recording.
-//! Unrepresentable durations return `validation.config_invalid` for `timeout`.
-//! Authorized `maxTime` must fit milliseconds; overflow returns `DeadlineTooFar`.
-//!
-//! # RPC transport
-//!
-//! Submission uses `sendTransaction` / `getTransaction` RPC only (no Horizon).
+//! An error returned after a send attempt is wrapped in
+//! [`WalletError::AfterSignedRequest`]; [`WalletError::inner`] gives the cause.
+//! The exception is [`SentByError::Elapsed`], which names the sent transaction
+//! itself. The `submission.record_unavailable` refusal of an exposed intent is
+//! wrapped too, because its signatures may be in use although nothing was sent.
+//! [`Retry-After`](crate::retry#retry-after-upstream-limitation) is not honored.
 
 use std::time::Duration;
 use stellar_agent_core::profile::receipt::{OperationDestination, PaymentDestinations};
 
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::envelope_decode::TRANSACTION_ENVELOPE_XDR_FORM;
+use stellar_agent_core::envelope_decode::{TRANSACTION_ENVELOPE_XDR_FORM, strict_asset_string};
 use stellar_agent_core::error::{
     LedgerError, NetworkError, ProtocolError, SubmissionError, WalletError,
 };
+use stellar_agent_core::observability::redact::redact_strkey_first5_last5;
 use stellar_xdr::{
-    InnerTransactionResultResult, OperationResult, OperationResultTr, PaymentResult, ReadXdr,
-    TransactionEnvelope, TransactionResult, TransactionResultResult,
+    InnerTransactionResultResult, Operation, OperationBody, OperationResult, OperationResultTr,
+    PaymentResult, ReadXdr, TransactionEnvelope, TransactionResult, TransactionResultResult,
 };
 
-use crate::client::{RpcEndpoint, StellarRpcClient, rpc_unreachable, unexpected_status};
+use crate::checked::authorization::{Authorization, Transaction as TransactionUse};
+use crate::checked::consumed::AuthorizationConsumed;
+use crate::checked::refusal::AuthorizedPathError;
+use crate::checked::{AuthorizationDomain, CheckedConsumer, CheckedPrecondition};
+use crate::client::{RpcEndpoint, SendRefusal, StellarRpcClient, rpc_call_error};
 use crate::endpoint_identity::SubmitOracle;
-use crate::mainnet::authorization::{Authorization, Transaction as TransactionUse};
-use crate::mainnet::consumed::AuthorizationConsumed;
-use crate::mainnet::refusal::AuthorizedPathError;
-use crate::mainnet::{AuthorizationDomain, MainnetConsumer, MainnetPrecondition};
 use crate::retry::{
     RetryPolicy, StartedByError, is_retryable_poll_error, is_retryable_send_error,
     retry_with_backoff_started_by,
@@ -110,150 +53,95 @@ use crate::{CheckedChain, Mainnet, Testnet};
 
 pub(crate) use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Poll interval
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// How often to poll `getTransaction` for status in confirmation and retention
-/// poll loops.
+/// The wait between two `getTransaction` polls.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long the reads before a send may take together, counted from the
-/// start of the first.
+/// The wait before a read asks again an endpoint that can be a ledger behind.
+pub const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The time the reads before a send may take together, from the start of the
+/// first.
 ///
-/// The endpoint identity probe and the signer-set read run under this one
-/// fixed budget, never under the caller's timeout, which bounds only the
-/// send and the confirmation poll. A short timeout therefore cannot refuse a
-/// submission before its send. A read the budget cuts, or one that fails at
-/// or after its end, refuses with [`NetworkError::PreSendTimeout`], and
-/// nothing is sent. The CLI value verbs check their endpoint under the same
-/// budget.
+/// It is separate from the caller's timeout, so a short timeout cannot end a
+/// submission before its send. A read that is cut at its end, or fails at or
+/// after it, refuses with [`NetworkError::PreSendTimeout`] and nothing is sent.
 pub const PRE_SEND_BUDGET: Duration = Duration::from_secs(30);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionResult
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The result of a successful transaction submission and ledger confirmation.
+/// A transaction the endpoint reported as applied. It holds no secret.
 ///
-/// All fields are non-secret public identifiers / attribution. `tx_hash` is the
-/// canonical 64-character hex representation of the SHA-256 transaction hash;
-/// `signer_kind` is non-secret signer attribution (no key material).
+/// The report is that of one endpoint. A protected outcome is settled only by
+/// the checked status recovery.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmissionResult {
-    /// The transaction hash (64-character hex string).
+    /// The locally computed transaction hash, 64 hex characters.
     pub tx_hash: String,
 
-    /// The ledger sequence number in which the transaction was included.
+    /// The ledger the endpoint reported, or zero when it reported none.
     pub ledger: u32,
 
-    /// The kind of signer that produced the submitted envelope signature, when
-    /// the signing path is known at the submit call site.
+    /// How the envelope was signed, when the caller knows it.
     pub signer_kind: Option<SubmissionSignerKind>,
 }
 
-/// Non-secret signer attribution for successful transaction submission.
+/// Where the key that signed an envelope lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubmissionSignerKind {
-    /// A software ed25519 signing key held in process memory signed the envelope.
+    /// In process memory.
     Software,
-    /// A platform keyring-backed software key signed the envelope.
+    /// In the registered keyring store.
     Keyring,
-    /// A hardware signer signed the envelope.
+    /// On a hardware device.
     Hardware,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// submit_transaction_and_wait
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Submits a signed `TransactionEnvelope` and polls until confirmed.
+/// Sends a signed envelope and polls until it is confirmed or `timeout` passes.
 ///
-/// `envelope_xdr` must be a base64-encoded, already-signed
-/// `TransactionEnvelope`. The function decodes it, calls `sendTransaction`,
-/// then polls `getTransaction` every 2 seconds until the status is
-/// `"SUCCESS"` or the `timeout` has elapsed.
-///
-/// `timeout` bounds the send and the confirmation poll, and nothing before
-/// them. The endpoint identity probe and the signer-set fetch that precede
-/// the send run under [`PRE_SEND_BUDGET`], and each of their retries is cut
-/// off at its end. The deadline is armed when the send phase begins, right
-/// after the pre-send record. A status that arrives after it is not
-/// accepted, and the call returns the timeout.
+/// `envelope_xdr` is base64 `TransactionEnvelope` XDR. `timeout` starts after
+/// the pre-send record and bounds the send and the poll. A confirmation that
+/// completes after it is not accepted. The reads before the send run under
+/// [`PRE_SEND_BUDGET`].
 ///
 /// # Which network the transaction reaches
 ///
-/// `network_passphrase` is the caller's declaration, not the authority. A
-/// declared mainnet passphrase, and a URL matching a known mainnet host, are
-/// refused immediately at no network cost. Otherwise the endpoint is asked
-/// which network it serves and must agree with the declaration, and every
-/// signature on the envelope must verify under that network's id. An envelope
-/// signed for one network therefore cannot be submitted under another's
-/// passphrase, and an endpoint that turns out to serve mainnet is refused
-/// however the call was declared.
+/// `network_passphrase` is only the caller's claim. [`refuse_mainnet_write`]
+/// checks it before any request. The endpoint must then report the same
+/// network, and an endpoint that serves mainnet is refused whatever the caller
+/// declared.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Validation`] wrapping `ConfigInvalid` for component
-///   `timeout` (`validation.config_invalid`) if `timeout` cannot be added to
-///   the current instant, before any record or request.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   `envelope_xdr` cannot be decoded or is a legacy `TxV0` envelope.
-/// - [`WalletError::Network`] wrapping [`NetworkError::MainnetWriteForbidden`]
-///   if `network_passphrase` matches the mainnet passphrase, the URL appears
-///   to target mainnet, or the endpoint reports the mainnet passphrase.
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::EndpointNetworkMismatch`] if the endpoint serves a
-///   different network, or [`NetworkError::EndpointIdentityUnavailable`] if
-///   its identity cannot be established.
-/// - [`WalletError::Network`] wrapping [`NetworkError::PreSendTimeout`] if a
-///   read before the send does not answer within [`PRE_SEND_BUDGET`].
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::EnvelopeSignedForMainnet`],
+/// Before a send attempt, and with nothing sent:
+///
+/// - `validation.config_invalid` for a `timeout` that is too large for a
+///   deadline.
+/// - [`ProtocolError::XdrCodecFailed`] for an envelope that does not decode or
+///   is a legacy `TxV0` envelope.
+/// - [`NetworkError::MainnetWriteForbidden`] for a mainnet passphrase, URL or
+///   endpoint.
+/// - [`NetworkError::EndpointNetworkMismatch`] or
+///   [`NetworkError::EndpointIdentityUnavailable`] from the endpoint check.
+/// - [`NetworkError::PreSendTimeout`] when a read exceeds [`PRE_SEND_BUDGET`].
+/// - [`NetworkError::EnvelopeSignedForMainnet`],
 ///   [`NetworkError::EnvelopeSignatureUnverifiable`] or
-///   [`NetworkError::EnvelopeUnsigned`] if the envelope's signatures are not
-///   bound to the network the endpoint serves.
-/// - [`WalletError::Submission`] wrapping [`SubmissionError::TxMalformed`]
-///   if the network rejects the transaction immediately.
-/// - [`WalletError::Ledger`] wrapping [`LedgerError::InsufficientBalance`],
-///   [`LedgerError::TrustlineMissing`], or [`LedgerError::OpFailed`] on
-///   on-chain failure.
+///   [`NetworkError::EnvelopeUnsigned`] for signatures not bound to the
+///   network.
+/// - The refusal of [`SubmissionRecorder::pre_send`].
 ///
-/// After sending, an unknown outcome requires reconciliation using the locally
-/// computed transaction hash. [`SubmissionError::TxTimeout`] carries that hash
-/// when confirmation exceeds `timeout`.
-/// With a recorder, unknown send outcomes and nonretryable poll failures also
-/// return `TxTimeout`; without one, transport errors are mapped directly.
+/// After a send attempt, wrapped in [`WalletError::AfterSignedRequest`]:
 ///
-/// [`SubmissionError::HashMismatch`] means the send response names another
-/// transaction. It reports an unknown outcome to the recorder; reconcile
-/// the local hash, not the endpoint's returned hash.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::time::Duration;
-/// use stellar_agent_network::{StellarRpcClient, submit::submit_transaction_and_wait};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// let result = submit_transaction_and_wait(
-///     &client,
-///     "AAAAAA...", // base64 signed envelope
-///     Duration::from_secs(60),
-///     "Test SDF Network ; September 2015",
-///     Some(stellar_agent_network::SubmissionSignerKind::Software),
-///     None, // no durable-submission recorder
-/// ).await?;
-/// println!("confirmed in ledger {}", result.ledger);
-/// # Ok(()) }
-/// ```
+/// - [`SubmissionError::TxMalformed`] when the endpoint refuses the transaction
+///   with a failure result.
+/// - A [`LedgerError`], [`SubmissionError::SequenceNumberStale`] or
+///   [`SubmissionError::FeeBumpInnerRejected`] when it reports a failure on
+///   chain.
+/// - [`SubmissionError::TxTimeout`] with the local hash when the outcome is
+///   unknown: the send got no usable answer, the poll failed, or no confirmation
+///   came in time. Reconcile that hash; do not build a new transaction.
+/// - [`SubmissionError::HashMismatch`] when the endpoint names another
+///   transaction. The outcome is unknown. Reconcile the local hash, not the
+///   endpoint's.
 pub async fn submit_transaction_and_wait(
     client: &StellarRpcClient,
     envelope_xdr: &str,
@@ -284,11 +172,9 @@ pub async fn submit_transaction_and_wait(
 pub enum PreSendStage {
     /// The probe that asks the endpoint which network it serves.
     EndpointIdentity,
-    /// The signer-set read that binds the envelope's signatures to that
-    /// network.
+    /// The signer-set read that binds the signatures to that network.
     SignatureBinding,
-    /// The instant immediately before a `sendTransaction` attempt, after the
-    /// pre-send record: the first send and every resend of the same bytes.
+    /// The moment before a `sendTransaction` attempt, a resend included.
     Send,
 }
 
@@ -304,30 +190,23 @@ impl PreSendStage {
     }
 }
 
-/// Why [`submit_transaction_and_wait_sent_by`] returned without a result.
+/// Why [`submit_transaction_and_wait_sent_by`] returned no result.
 #[derive(Debug)]
 pub enum SentByError {
-    /// The send-by instant passed at `stage`, before a `sendTransaction`
-    /// attempt, and no attempt starts after it.
+    /// The send-by instant passed before a `sendTransaction` attempt. No
+    /// attempt follows.
     ///
-    /// Before the first attempt, `sent_tx_hash` is `None`, even when an
-    /// [`crate::ExposedIntent`] exists. An exposed read refusal attempts to
-    /// bind and retain the record. After recording, an unexposed submission
-    /// reports [`SubmissionOutcome::NotSent`] and permits unsent cleanup.
-    /// Any exposed intent, including one without durable identity, reports
-    /// [`SubmissionOutcome::Rejected`] and retains its recorded state.
-    /// Send expiry does not invalidate signatures usable outside this send.
-    /// Before a resend the earlier send may have reached the network:
-    /// `sent_tx_hash` names the transaction, and its record stands unresolved
-    /// for reconciliation.
+    /// With `sent_tx_hash` the earlier send may have reached the network. Its
+    /// record stays for reconciliation. Without it this submission sent
+    /// nothing, but signatures of an [`crate::ExposedIntent`] can still be used
+    /// elsewhere, so the record of an exposed intent stays as well.
     Elapsed {
         /// The step the instant passed at.
         stage: PreSendStage,
-        /// The hash of the transaction an earlier attempt sent, whose outcome
-        /// is unknown; `None` when nothing was sent.
+        /// The transaction an earlier attempt sent, whose outcome is unknown.
         sent_tx_hash: Option<String>,
     },
-    /// Every other failure, as [`submit_transaction_and_wait`] reports it.
+    /// Any other failure, as [`submit_transaction_and_wait`] reports it.
     Failed(WalletError),
 }
 
@@ -338,10 +217,6 @@ impl From<WalletError> for SentByError {
 }
 
 impl SentByError {
-    /// The wallet error for this failure. A send-by instant that passed
-    /// before anything was sent reads as the submission's timeout at
-    /// `client`; one that passed after a send reads as the unresolved
-    /// [`SubmissionError::TxTimeout`] of the transaction sent.
     fn into_wallet_error(self, client: &StellarRpcClient, timeout: Duration) -> WalletError {
         match self {
             Self::Elapsed {
@@ -359,7 +234,6 @@ impl SentByError {
     }
 }
 
-/// The timeout error of a submission at `url` whose send-by instant passed.
 fn send_by_elapsed(url: &RpcEndpoint, timeout: Duration) -> WalletError {
     WalletError::Network(NetworkError::RpcTimeout {
         url: url.authority(),
@@ -367,46 +241,27 @@ fn send_by_elapsed(url: &RpcEndpoint, timeout: Duration) -> WalletError {
     })
 }
 
-/// A supplied exposure requires a recorder and binds before the pending row and send.
-/// Binding and envelope cancellation retain the admitted intent's charge.
+/// [`submit_transaction_and_wait`] that starts no send attempt after `send_by`.
 ///
-/// Submits a signed `TransactionEnvelope` only while `send_by` has not
-/// passed, and polls until confirmed.
+/// A caller whose signature rests on a deadline passes that deadline. The
+/// instant is checked before each attempt, a resend included, and it also ends
+/// the reads before the send. An attempt that already started, and the poll,
+/// run under `timeout`.
 ///
-/// [`submit_transaction_and_wait`] with one more bound: the endpoint
-/// identity probe and the signer-set fetch end at the earlier of `send_by`
-/// and the end of [`PRE_SEND_BUDGET`], an answer that completes at or after
-/// that instant is not read, and `send_by` is checked again immediately
-/// before every `sendTransaction` attempt, after the pre-send record: the
-/// first send and every resend of the same bytes after a transport failure
-/// or a `TRY_AGAIN_LATER` answer. A sleep between attempts ends at `send_by`
-/// at the latest. A caller whose signature rests on a deadline passes that
-/// deadline, so nothing it signed is sent after it. An attempt that started
-/// before the instant, and the confirmation poll, run under `timeout`, armed
-/// when the send phase begins, as in [`submit_transaction_and_wait`].
+/// An `exposure` needs a `recorder`. The final envelope is bound to the
+/// admitted intent before the pre-send record. A refusal after that record keeps
+/// it, and the charge of the intent stays.
 ///
 /// # Errors
 ///
-/// - [`SentByError::Failed`] with `submission.intent_record_unavailable` and
-///   class `missing_recorder` when exposure has no recorder. This refusal
-///   precedes envelope decoding and network access.
-/// - [`SentByError::Elapsed`] when `send_by` passes before a
-///   `sendTransaction` attempt. Before the first attempt nothing was sent.
-///   An exposed read refusal attempts binding and retention. After recording,
-///   the recorder receives [`SubmissionOutcome::NotSent`] under
-///   [`NetworkError::RpcTimeout`] for an unexposed submission, permitting
-///   cleanup. Any `exposure`, with or without durable identity, reports
-///   [`SubmissionOutcome::Rejected`] with that code and retains the record.
-///   Before a resend it is told
-///   [`SubmissionOutcome::TransportAfterSend`]: the earlier send's outcome is
-///   unknown, the error names its transaction hash, and the record is
-///   retained for reconciliation.
-/// - [`SentByError::Failed`] with every error of
-///   [`submit_transaction_and_wait`].
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`SentByError::Failed`] with `submission.intent_record_unavailable`, class
+///   `missing_recorder`, for an exposure without a recorder. No other step runs
+///   before this refusal.
+/// - [`SentByError::Elapsed`] when `send_by` passes before an attempt. A signed
+///   simulation may already have reached the endpoint.
+/// - [`SentByError::Failed`] with an error of [`submit_transaction_and_wait`].
+///   With an exposure, `submission.record_unavailable` is wrapped in
+///   [`WalletError::AfterSignedRequest`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the submission seam carries its exposure and recorder together"
@@ -434,44 +289,29 @@ pub async fn submit_transaction_and_wait_sent_by(
     .map_err(WorkflowError::ordinary)
 }
 
-/// The fixed name of the endpoint identity probe in a
-/// [`NetworkError::PreSendTimeout`] refusal.
 pub(crate) const IDENTITY_PROBE_READ: &str = "endpoint identity probe";
 
-/// The fixed name of the signer-set read in a
-/// [`NetworkError::PreSendTimeout`] refusal.
 pub(crate) const SIGNER_SET_READ: &str = "signer-set read";
 
-/// The bound of the reads before one send: [`PRE_SEND_BUDGET`] from the
-/// instant the first read or [`Self::deadline`] call starts, or `send_by` when
-/// that comes first.
+/// The common deadline of the reads before one send: [`PRE_SEND_BUDGET`] from
+/// the first use, or `send_by` when that comes first.
 ///
-/// Each read runs under the earlier of the two instants and receives it as
-/// its own deadline. No read starts at or after it, a read in flight is cut
-/// at it, and an answer that completes at or after it is not read, so a read
-/// that fails at or after the instant refuses as a cut one does. A cut at the
-/// budget's end refuses with [`NetworkError::PreSendTimeout`] naming the read;
-/// a cut at an earlier `send_by` is [`SentByError::Elapsed`].
-///
-/// Non-classic callers (such as x402 payment preparation) read the same
-/// cumulative phase bound through [`Self::deadline`] without polling or
-/// dropping mutating futures.
+/// No read starts at or after the deadline, and an answer that completes then
+/// is not used. A caller outside this module reads the bound through
+/// [`Self::deadline`] and applies it itself.
 #[derive(Debug)]
 pub struct PreSendBudget {
     send_by: Option<tokio::time::Instant>,
     start: BudgetStart,
 }
 
-/// Which instant ended a read before the send.
 enum ReadCut {
-    /// The send-by instant, at or before the budget's end.
     SendBy,
-    /// The end of [`PRE_SEND_BUDGET`].
     Budget,
 }
 
-/// The instant the first read of a budget starts, from which
-/// [`PRE_SEND_BUDGET`] runs.
+/// Set by the first use, so that work before the first read does not spend the
+/// budget.
 #[derive(Debug)]
 struct BudgetStart(std::sync::OnceLock<tokio::time::Instant>);
 
@@ -480,21 +320,15 @@ impl BudgetStart {
         Self(std::sync::OnceLock::new())
     }
 
-    /// The end of [`PRE_SEND_BUDGET`]; the first call starts the budget.
     fn budget_end(&self) -> tokio::time::Instant {
         *self.0.get_or_init(tokio::time::Instant::now) + PRE_SEND_BUDGET
     }
 }
 
-/// A read that `end` cut.
 struct ReadElapsed;
 
-/// Runs `step` with `end` as its deadline.
-///
-/// # Errors
-///
-/// [`ReadElapsed`] when the read did not start before `end`, ran past it, or
-/// completed at or after it.
+/// Refuses when `step` did not start before `end`, ran past it, or completed at
+/// or after it.
 async fn run_until<T, F, Fut>(
     end: tokio::time::Instant,
     step: F,
@@ -509,8 +343,7 @@ where
 }
 
 impl PreSendBudget {
-    /// Creates a pre-send budget capped by [`PRE_SEND_BUDGET`] from its first
-    /// use, and also by `send_by` when supplied.
+    /// Creates a budget that has not started yet.
     #[must_use]
     pub fn new(send_by: Option<tokio::time::Instant>) -> Self {
         Self {
@@ -519,18 +352,13 @@ impl PreSendBudget {
         }
     }
 
-    /// Returns the cumulative phase deadline: the earlier of
-    /// `start + PRE_SEND_BUDGET` and any caller-supplied `send_by`.
-    ///
-    /// The budget starts lazily on the first call to this method or to an
-    /// internal read, and never resets afterward. This accessor never polls or
-    /// drops any caller future.
+    /// The instant the reads end at. The first call starts the budget, and a
+    /// later one returns the same instant.
     #[must_use]
     pub fn deadline(&self) -> tokio::time::Instant {
         self.end().0
     }
 
-    /// The instant the reads end at, and which bound it is.
     fn end(&self) -> (tokio::time::Instant, ReadCut) {
         let budget_end = self.start.budget_end();
         match self.send_by {
@@ -539,13 +367,8 @@ impl PreSendBudget {
         }
     }
 
-    /// Runs the read `read` of `stage` under the budget.
-    ///
-    /// # Errors
-    ///
-    /// [`SentByError::Elapsed`] at `stage` when `send_by` cut the read;
-    /// [`NetworkError::PreSendTimeout`] naming `read` when the budget's end
-    /// cut it; the read's own error when it failed before either instant.
+    /// A read cut at `send_by` is [`SentByError::Elapsed`] at `stage`. A read
+    /// cut at the end of the budget names `read`.
     async fn read<T, F, Fut>(
         &self,
         stage: PreSendStage,
@@ -575,27 +398,18 @@ impl PreSendBudget {
     }
 }
 
-/// The bound of the reads before one send of a submission without a send-by
-/// instant: [`PRE_SEND_BUDGET`] from the instant the first read starts, under
-/// the rules of [`PreSendBudget`].
+/// [`PreSendBudget`] for a submission without a send-by instant.
 pub(crate) struct UnboundedPreSendBudget {
     start: BudgetStart,
 }
 
 impl UnboundedPreSendBudget {
-    /// A budget that starts with the first read.
     pub(crate) fn new() -> Self {
         Self {
             start: BudgetStart::new(),
         }
     }
 
-    /// Runs the read `read` under the budget.
-    ///
-    /// # Errors
-    ///
-    /// [`NetworkError::PreSendTimeout`] naming `read` when the budget cut the
-    /// read; the read's own error when it failed before.
     pub(crate) async fn read<T, F, Fut>(
         &self,
         read: &'static str,
@@ -611,7 +425,6 @@ impl UnboundedPreSendBudget {
     }
 }
 
-/// The refusal of a read the pre-send budget cut.
 fn pre_send_timeout(read: &'static str) -> WalletError {
     WalletError::Network(NetworkError::PreSendTimeout {
         read: read.to_owned(),
@@ -619,13 +432,8 @@ fn pre_send_timeout(read: &'static str) -> WalletError {
     })
 }
 
-/// Runs one submission around its send: `pre_send` takes the reads under a
-/// [`PreSendBudget`] bounded by `send_by` and writes the pre-send record;
-/// `send_phase` then sends and polls under the send deadline.
-///
-/// The send deadline is armed when `pre_send` returns, so `timeout` bounds
-/// exactly the send and the confirmation poll: neither the reads nor the
-/// record spend it.
+/// Arms the send deadline when `pre_send` returns, so neither the reads nor the
+/// record spend the caller's timeout.
 async fn budgeted_submission<R, T, E, Reads, ReadsFut, SendPhase, SendFut>(
     send_by: Option<tokio::time::Instant>,
     timeout: Duration,
@@ -640,25 +448,40 @@ where
     SendFut: std::future::Future<Output = Result<T, E>>,
 {
     let prepared = pre_send(PreSendBudget::new(send_by)).await?;
-    let send_deadline = checked_timeout_deadline(timeout)?;
+    let send_deadline = checked_timeout_deadline(timeout, TIMEOUT_COMPONENT)?;
     send_phase(prepared, send_deadline).await
 }
 
-/// Checks caller durations before effects and when the send budget is armed.
-fn checked_timeout_deadline(timeout: Duration) -> Result<tokio::time::Instant, WalletError> {
+/// The deadline `timeout` after now.
+///
+/// A caller whose time starts later calls this once before its first effect, so
+/// that a refused value changes nothing, and again when the time starts.
+///
+/// # Errors
+///
+/// `validation.config_invalid` for `component`, the setting or flag that supplied
+/// `timeout`, when no instant can hold the deadline.
+pub fn checked_timeout_deadline(
+    timeout: Duration,
+    component: &'static str,
+) -> Result<tokio::time::Instant, WalletError> {
     tokio::time::Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| {
             WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
-                component: "timeout",
-                reason: "the timeout is too large to represent as a deadline".to_owned(),
+                component,
+                reason: format!(
+                    "a timeout of {} seconds cannot be represented as a deadline",
+                    timeout.as_secs()
+                ),
             })
         })
 }
 
-/// A send-by instant, and the same instant in Unix milliseconds on the clock
-/// of [`crate::clock::now_ms`], the form a
-/// [`SubmissionIntent`] carries.
+const TIMEOUT_COMPONENT: &str = "timeout";
+
+/// One send-by instant on the monotonic clock and in Unix milliseconds, the
+/// form a [`SubmissionIntent`] stores.
 #[derive(Clone, Copy)]
 struct SendBy {
     at: tokio::time::Instant,
@@ -666,11 +489,6 @@ struct SendBy {
 }
 
 impl SendBy {
-    /// The caller's instant `at`, read against the clock now.
-    ///
-    /// # Errors
-    ///
-    /// `wallet.clock_error` when the clock cannot be read.
     fn from_instant(at: tokio::time::Instant) -> Result<Self, WalletError> {
         let now_ms = crate::clock::now_ms()?;
         let ahead = at.saturating_duration_since(tokio::time::Instant::now());
@@ -681,11 +499,13 @@ impl SendBy {
     }
 }
 
-/// The recorder used whenever an [`crate::ExposedIntent`] exists.
+/// Reports a submission of an [`crate::ExposedIntent`] that sent nothing as
+/// [`SubmissionOutcome::Rejected`].
 ///
-/// Exposure can exist without a durable intent identity. An unsent report
-/// reaches the inner recorder as [`SubmissionOutcome::Rejected`] with the
-/// same code and detail, preserving the record. Every other call is forwarded.
+/// [`SubmissionOutcome::NotSent`] lets a recorder release its record. The
+/// signatures of an exposed intent can be used without this send, so its record
+/// must stay. This also holds for an exposure without a durable intent
+/// identity.
 struct BoundIntentRecorder<'r>(&'r dyn SubmissionRecorder);
 
 #[async_trait::async_trait]
@@ -730,6 +550,7 @@ impl SubmissionRecorder for BoundIntentRecorder<'_> {
                         &SubmissionOutcome::Rejected {
                             code: code.clone(),
                             error: error.clone(),
+                            sequence_unused: false,
                         },
                     )
                     .await;
@@ -739,7 +560,6 @@ impl SubmissionRecorder for BoundIntentRecorder<'_> {
     }
 }
 
-/// Wraps a recorder to retain refusals whenever an exposed intent exists.
 fn exposed_recorder<'r>(
     recorder: Option<&'r dyn SubmissionRecorder>,
     exposure: Option<&crate::ExposedIntent>,
@@ -749,7 +569,7 @@ fn exposed_recorder<'r>(
         .map(BoundIntentRecorder)
 }
 
-/// Local envelope and recorder facts used to retain an exposed read refusal.
+/// The local facts that record a refused read for an exposed intent.
 struct ExposedReadContext<'a> {
     client: &'a StellarRpcClient,
     envelope: &'a TransactionEnvelope,
@@ -763,7 +583,12 @@ struct ExposedReadContext<'a> {
 }
 
 impl ExposedReadContext<'_> {
-    /// Attempts binding from decodable local facts and reports the refusal when binding succeeds.
+    /// Records an exposed intent whose submission a read before the send
+    /// refused.
+    ///
+    /// Nothing is recorded when the envelope's hash, source or chain cannot be
+    /// derived, or when the recorder refuses the binding. The caller still gets
+    /// the read's error.
     async fn retain_failure(&self, error: &SentByError) {
         let (Some(rec), Some(send_rec), Some(exposure)) =
             (self.recorder, self.send_recorder, self.exposure)
@@ -826,27 +651,25 @@ impl ExposedReadContext<'_> {
     }
 }
 
-/// Admission retains authority separately from the recorder's object-safe seam.
+/// The authority of a submission. It is separate from the recorder trait
+/// because that trait cannot carry the chain parameter.
 enum Admission<'a, C: CheckedChain> {
-    /// An ordinary submission: its optional recorder and exposure, and the
-    /// endpoint's own negative answers.
+    /// Without a checked grant. The endpoint's own negative answers count.
     Ordinary {
         recorder: Option<&'a dyn SubmissionRecorder>,
         exposure: Option<&'a crate::ExposedIntent>,
     },
-    /// A submission under a checked-chain grant: the recorder that consumes
-    /// it, and the oracle client that may confirm a negative answer.
+    /// Under a checked grant. Only `oracle` can confirm a negative answer.
     Authorized {
         grant: Box<SubmitGrant<C>>,
-        consumer: MainnetConsumer,
+        consumer: CheckedConsumer,
         oracle: Option<&'a StellarRpcClient>,
         recorder: &'a dyn SubmissionRecorder,
     },
 }
 
-/// The chain parameter of an ordinary submission's workflow. An ordinary
-/// submission carries no checked chain: the workflow reads no fact of this
-/// parameter for it, and the endpoint probe decides the network.
+/// Fills the chain parameter of an ordinary submission. The workflow reads no
+/// fact from it; the endpoint probe decides the network.
 type OrdinaryChain = Testnet;
 
 enum WorkflowError {
@@ -877,8 +700,8 @@ impl From<AuthorizedPathError> for WorkflowError {
     }
 }
 
-impl From<crate::mainnet::MainnetAuthorizationError> for WorkflowError {
-    fn from(error: crate::mainnet::MainnetAuthorizationError) -> Self {
+impl From<crate::checked::CheckedAuthorizationError> for WorkflowError {
+    fn from(error: crate::checked::CheckedAuthorizationError) -> Self {
         Self::Authorized(error.into())
     }
 }
@@ -899,9 +722,10 @@ impl WorkflowError {
     }
 }
 
-/// Decodes, checks, records, sends and polls one signed envelope.
-/// The detached restriction stays here until the awaited outcome completes.
-/// Callers box its future so its size stays off their stacks.
+/// The one submission path; the module documentation gives the order.
+///
+/// `_restriction` holds the toolset grant lease until the outcome report
+/// completes. Callers box the future, so that its size stays off their stacks.
 #[allow(
     clippy::too_many_arguments,
     reason = "the submission seam carries its exposure and recorder together"
@@ -953,8 +777,9 @@ where
                 authorization,
                 now_ms,
             )?;
-            // The oracle's scope is read here, before the consumption takes
-            // the grant. Binding checks local facts only and refuses nothing.
+            // The scope is read before the consumption takes the grant. A
+            // failed binding refuses nothing here; it only means that no oracle
+            // answer can count.
             let witness = FailureWitness::Oracle(SubmitOracle::bind(
                 oracle,
                 authorization.header.oracle_scope.as_ref(),
@@ -970,16 +795,15 @@ where
             )
         }
     };
-    checked_timeout_deadline(timeout)?;
+    checked_timeout_deadline(timeout, TIMEOUT_COMPONENT)?;
     let network_passphrase = if authorized.is_some() {
         C::CHAIN.network_passphrase()
     } else {
         network_passphrase
     };
 
-    // Decode the base64 XDR envelope. The envelope is caller-supplied and
-    // untrusted; bounded limits prevent a deeply nested auth-invocation tree
-    // from exhausting the stack.
+    // The envelope is untrusted. Bounded limits keep a deeply nested
+    // authorization tree from exhausting the stack.
     let envelope = TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
@@ -997,13 +821,13 @@ where
     let authorized_send_by = if let Some(now_ms) = now_ms {
         let unix_ms = authorized_send_by_ms(&envelope)?;
         let ahead_ms = unix_ms.checked_sub(now_ms).filter(|ms| *ms > 0).ok_or(
-            AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
+            AuthorizedPathError::Refused(CheckedPrecondition::DeadlineWithinMargin),
         )?;
         Some(SendBy {
             at: tokio::time::Instant::now()
                 .checked_add(Duration::from_millis(ahead_ms))
                 .ok_or(AuthorizedPathError::Refused(
-                    MainnetPrecondition::DeadlineTooFar,
+                    CheckedPrecondition::DeadlineTooFar,
                 ))?,
             unix_ms,
         })
@@ -1012,23 +836,21 @@ where
     };
     let send_by = authorized_send_by.map(|bound| bound.at).or(send_by);
 
-    // A legacy V0 envelope has no SEP-23 tagged-transaction form, so neither
-    // the signing path nor binding verification can construct a payload for
-    // it. Refused here so it costs no round trip.
+    // A `TxV0` envelope has no payload to verify a signature against. The
+    // refusal here costs no request.
     reject_v0_envelope(&envelope)?;
     if authorized.is_some() && !matches!(envelope, TransactionEnvelope::Tx(_)) {
-        return Err(AuthorizedPathError::Refused(MainnetPrecondition::BindingMismatch).into());
+        return Err(AuthorizedPathError::Refused(CheckedPrecondition::BindingMismatch).into());
     }
     let envelope = &envelope;
-    // An authorized probe requires the checked profile's actual chain under
-    // its protections, which a checked context makes protected.
+    // The checked profile's protections also select the protocol range of the
+    // probe.
     let requirements = authorized
         .as_ref()
         .map(|(SubmitGrant::Tx(authorization), _)| {
             authorization.header.claim.profile.protection_requirements()
         });
 
-    // Wrap any exposed intent, with or without durable identity.
     let bound = exposed_recorder(recorder, exposure);
     let send_recorder: Option<&dyn SubmissionRecorder> = match &bound {
         Some(bound) => Some(bound),
@@ -1050,11 +872,8 @@ where
         send_by,
         timeout,
         |budget| async move {
-            // Ask the endpoint which network it serves and which protocol it
-            // runs, on the client instance that will send. The target network
-            // is a property of the endpoint; the caller's declaration is only
-            // a claim about it, and the two must be shown to agree before
-            // anything is sent.
+            // The caller's passphrase is only a claim, so the endpoint states
+            // its network, on the client that will send.
             if let Err(error) = budget
                 .read(
                     PreSendStage::EndpointIdentity,
@@ -1074,12 +893,9 @@ where
                 return Err(error.into());
             }
 
-            // With the endpoint's network established, verify that the
-            // envelope's signatures were produced for that network. This is
-            // what stops an envelope signed for one network from being
-            // relayed to another. The response's ledger is the endpoint's view
-            // of the chain immediately before the send, which is what a later
-            // reconciliation compares against the endpoint's retention floor.
+            // The ledger of this answer is the endpoint's view just before the
+            // send. A later reconciliation compares it with the endpoint's
+            // retention.
             let submission_ledger = match budget
                 .read(
                     PreSendStage::SignatureBinding,
@@ -1102,11 +918,8 @@ where
                 }
             };
 
-            // The transaction hash is a property of the envelope, not of the
-            // endpoint: it is computable from the bytes about to be sent.
-            // Computing it here means the wallet polls, records and reports
-            // the hash of what it signed, and can tell when the endpoint
-            // describes something else.
+            // The wallet records and polls the hash of what it signed. It can
+            // then tell when the endpoint describes another transaction.
             let tx_hash_hex = compute_local_tx_hash_hex(envelope, network_passphrase)?;
             let local_hash_bytes = tx_hash_bytes(&tx_hash_hex)?;
 
@@ -1117,7 +930,7 @@ where
                     network_passphrase,
                 )? {
                     return Err(AuthorizedPathError::Refused(
-                        MainnetPrecondition::SignerKeyMismatch,
+                        CheckedPrecondition::SignerKeyMismatch,
                     )
                     .into());
                 }
@@ -1148,8 +961,8 @@ where
                 destinations: payment_destinations(envelope),
             };
 
-            // The record is written before the send, so a submission whose
-            // outcome never comes back is still one the wallet remembers.
+            // The record precedes the send, so that a submission whose answer
+            // is lost is still known.
             if let Some((grant, rec)) = authorized {
                 let SubmitGrant::Tx(authorization) = &grant;
                 let authorization_id = authorization.id();
@@ -1158,13 +971,14 @@ where
                     rec.outcome(
                         &intent,
                         &SubmissionOutcome::Rejected {
-                            code: WalletError::Network(NetworkError::MainnetAuthorizationRefused)
+                            code: WalletError::Network(NetworkError::ProtectedAuthorizationRefused)
                                 .code()
                                 .to_owned(),
                             error: format!(
                                 "the consumption proof does not name this submission ({})",
                                 precondition.label()
                             ),
+                            sequence_unused: false,
                         },
                     )
                     .await;
@@ -1173,7 +987,14 @@ where
             } else if let Some(rec) = recorder {
                 if let Some(exposure) = exposure {
                     rec.pre_send_bound(&intent, &crate::IntentBinding::new(exposure, envelope))
-                        .await?;
+                        .await
+                        .map_err(|error| match error {
+                            // Only this refusal says that nothing was sent.
+                            WalletError::Submission(SubmissionError::RecordUnavailable {
+                                ..
+                            }) => after_signed_material(error, &intent.envelope_hash),
+                            other => other,
+                        })?;
                 } else {
                     rec.pre_send(&intent).await?;
                 }
@@ -1181,8 +1002,6 @@ where
             Ok((intent, local_hash_bytes))
         },
         |(intent, local_hash_bytes), send_deadline| async move {
-            // The send-by instant is checked immediately before every send
-            // attempt, the first one right after the record.
             send_and_confirm(
                 client,
                 envelope,
@@ -1202,14 +1021,11 @@ where
     .await
 }
 
-/// The authority a checked-chain submission is sent under.
-///
-/// Consumed by [`submit_authorized_transaction_and_wait`]: the submit hands
-/// it to the recorder, whose consumption of the authorization in the ledger is
-/// what the send depends on.
+/// The authority a checked submission sends under. The recorder consumes it
+/// before the send, so one grant sends one transaction.
 #[non_exhaustive]
 pub enum SubmitGrant<C: CheckedChain = Mainnet> {
-    /// A classic transaction signed under its transaction authorization.
+    /// A classic transaction under its transaction authorization.
     Tx(Authorization<C, TransactionUse>),
 }
 
@@ -1223,13 +1039,13 @@ impl<C: CheckedChain> std::fmt::Debug for SubmitGrant<C> {
 }
 
 impl<C: CheckedChain> SubmitGrant<C> {
-    /// Splits the toolset restriction from the authorization, so the caller
-    /// owns it, and the grant's lease, apart from the consumption.
+    /// Takes the toolset restriction out, because the consumption ends the
+    /// grant and the lease must last until the outcome report.
     fn detach_restriction(
         self,
     ) -> (
         Self,
-        Option<crate::mainnet::restriction::ToolsetRestriction>,
+        Option<crate::checked::restriction::ToolsetRestriction>,
     ) {
         let Self::Tx(mut authorization) = self;
         let restriction = authorization.payload._restriction.take();
@@ -1237,17 +1053,17 @@ impl<C: CheckedChain> SubmitGrant<C> {
     }
 }
 
-/// Mainnet compatibility name; its authority is uninhabited without mainnet writes.
+/// A grant for mainnet. No value exists in a build without `mainnet-write`.
 pub type MainnetSubmitGrant = SubmitGrant<Mainnet>;
 
-/// A sealed checked-chain capability accepted by the object-safe recorder.
-/// Each variant retains its chain's genuine authorization.
+/// A checked grant of either chain, in the form the object-safe recorder
+/// accepts.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum RecorderSubmitGrant {
-    /// Mainnet authority, uninhabited without mainnet writes.
+    /// A mainnet grant. No value exists in a build without `mainnet-write`.
     Mainnet(SubmitGrant<Mainnet>),
-    /// Protected Testnet authority, available in both builds.
+    /// A protected testnet grant.
     Testnet(SubmitGrant<Testnet>),
 }
 
@@ -1263,125 +1079,56 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
     }
 }
 
-/// Submits signed `Tx` bytes under checked-chain authority and polls until
+/// Sends a signed `Tx` envelope under a checked grant and polls until it is
 /// confirmed.
 ///
-/// Shares one workflow with [`submit_transaction_and_wait`], with the
-/// reads under [`PRE_SEND_BUDGET`] and `timeout` bounding the send and the
-/// confirmation poll in the same way. In order:
+/// It follows [`submit_transaction_and_wait`] and adds these checks, in order:
 ///
-/// 1. The local gate, before any request: `network_passphrase` and the bound
-///    chain must match the grant, `consumer` the bound consuming verb, the grant
-///    unexpired on the clock of [`crate::clock::now_ms`], and the
-///    client's authority and identity the bound endpoint. The endpoint
-///    binding is the authority on the endpoint, so the URL heuristic of
-///    [`refuse_mainnet_write`] does not apply.
-/// 2. The envelope is decoded. Its send-by instant is its `maxTime` less
-///    [`MAINNET_SEND_MARGIN_SECONDS`](crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS):
-///    an envelope without a deadline, and one whose send-by instant the
-///    gate's clock reading has reached, are refused before any request. A
-///    legacy `TxV0` envelope is refused, and only a `Tx` envelope is sent
-///    under a transaction grant.
-/// 3. The endpoint must report the checked chain's canonical passphrase and protected protocol.
-/// 4. Every signature must verify under the checked chain's network id, as
-///    [`submit_transaction_and_wait`] requires for its network, and one of
-///    them must be the bound signer's.
-/// 5. The transaction hash recomputed under that canonical passphrase must be
-///    the bound one.
-/// 6. The recorder consumes the grant
-///    ([`SubmissionRecorder::pre_send_authorized`]); the proof it returns must
-///    name this envelope, its transaction content, and the grant's
-///    authorization.
-/// 7. The envelope is sent once, through the retry of transport failures and
-///    `TRY_AGAIN_LATER` answers that resends the same bytes, and the
-///    confirmation is polled. No attempt starts after the send-by instant,
-///    which also ends the reads of steps 3 and 4 when it comes before the
-///    budget's end.
+/// 1. Before any request, `network_passphrase`, `consumer` and `client` must be
+///    those the grant binds, and the grant must not have expired. The bound
+///    endpoint replaces the URL check of [`refuse_mainnet_write`].
+/// 2. The envelope needs a `maxTime`. The send-by instant is `maxTime` less
+///    [`PROTECTED_SEND_MARGIN_SECONDS`](crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS).
+///    No send attempt starts after it, and it also ends the reads before the
+///    send.
+/// 3. The endpoint must report the grant's chain and a protocol its protections
+///    allow.
+/// 4. The bound signer must be among the verified signatures, and the hash must
+///    be the bound one.
+/// 5. [`SubmissionRecorder::pre_send_authorized`] consumes the grant. Its proof
+///    must name this envelope, this transaction and this authorization.
 ///
-/// The grant's witness anchor transfers into consumption in both builds.
-/// Its detached restriction, with its toolset grant lease, stays owned through
-/// the send, the confirmation, any oracle reads and the awaited outcome
-/// report, and drops when this call returns or its future is dropped. A
-/// refusal before the record drops it without an outcome report.
+/// The grant stays used after any later failure.
 ///
 /// # Negative answers
 ///
-/// On Mainnet and protected Testnet alike, in both builds for Testnet, a
-/// negative answer of `client` alone settles nothing, because a primary
-/// endpoint that reports a failure for a transaction that applies would
-/// erase a real debit from the operator's spending window:
+/// A primary endpoint that reports a failure for a transaction that applies
+/// would erase a real debit from the spending window. Its word alone therefore
+/// settles nothing:
 ///
-/// - A `FAILED` confirmation is checked against `oracle`, and only when the
-///   grant's oracle scope admits it. The client's endpoint must normalize to
-///   the oracle host the owner signed into the enablement, nondefault port
-///   included, and the checked profile's provider rules must accept it as an
-///   independent oracle. Otherwise no oracle request is sent. An admitted
-///   oracle must report the grant's chain under the protected protocol rule.
-///   The oracle identity probe retries within the remaining send deadline;
-///   after identity succeeds, one `getTransaction` reads the local hash on
-///   the same client. No request starts at or after the send deadline,
-///   and an answer at or after it does not count.
-/// - Only the oracle's `FAILED` answer that names the requested hash, compared
-///   as parsed bytes, and carries a decodable failure result is reported to
-///   the recorder as [`SubmissionOutcome::OnChainFailed`], with the code of
-///   the oracle's result, and that failure is returned. The wallet's
-///   [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
-///   retains the reservation, the receipt and the pending audit row for that
-///   report too.
-/// - Any other oracle answer, an oracle error, a missing or wrong hash, a
-///   missing, undecodable or success result, no answer before the deadline,
-///   an oracle outside the scope, and a missing oracle (`oracle` is `None`)
-///   record [`SubmissionOutcome::TransportAfterSend`] and return
-///   [`SubmissionError::TxTimeout`]. The reservation, the receipt and the
-///   pending audit row stand. Unlinked window entries end through checked recovery, their horizon,
-///   or an acknowledged untimed clear. Classified bound signed-intent window legs
-///   keep their ledger-witness horizon after clear; intents without an
-///   authenticated purpose or execution bound count indefinitely. Total debits
-///   require their own release proof.
-/// - A `sendTransaction` refusal is never confirmed, since a refused
-///   transaction has no record an oracle could report. It records
-///   [`SubmissionOutcome::TransportAfterSend`] naming the refusal and
-///   returns [`SubmissionError::TxTimeout`] the same way, with no oracle
-///   request.
+/// - A `FAILED` confirmation counts only when `oracle` also answers `FAILED`
+///   for the same hash, with a failure result, before the send deadline.
+///   `oracle` must be the independent host the owner signed into the enablement
+///   and must serve the grant's chain. A client for another host or port, or one
+///   the provider rules refuse, gets no request. The error is then mapped from
+///   the oracle's result.
+/// - Without such an answer, and for each refused send, the outcome is unknown.
+///   The recorder gets [`SubmissionOutcome::TransportAfterSend`] and the caller
+///   [`SubmissionError::TxTimeout`].
 ///
-/// The oracle is read only; it never sends. A primary `SUCCESS` is returned
-/// without an oracle request.
-///
-/// A refusal of the consumption proof before the send is still reported as
-/// rejected: nothing was sent. A send-by instant that passes after the
-/// consumption and before the first attempt is reported as
-/// [`SubmissionOutcome::NotSent`]: the wallet's recorder releases the
-/// converted windowed records, closes the pending row and removes the receipt.
-/// Total-budget debits remain, and the used authorization stays used.
-///
-/// Checked Testnet authority is available in both builds. Mainnet authority
-/// is uninhabited without `mainnet-write`. Public protected-Testnet writes stay latched.
+/// The oracle never sends, and it is not asked about a refused send, because a
+/// refused transaction has no record. A primary `SUCCESS` returns without it.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Validation`] wrapping `ConfigInvalid` for component
-///   `timeout` (`validation.config_invalid`) if `timeout` cannot be added to
-///   the current instant, after the local gate and before decoding.
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::MainnetAuthorizationRefused`] if a check of the grant
-///   fails, the envelope is a fee bump, its deadline is missing, within the
-///   send margin or too far to represent, the send-by instant passes before
-///   the first attempt, the bound signer did not sign, or the recorder's
-///   proof does not match. The broken precondition is logged.
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::EndpointNetworkMismatch`] if the endpoint does not serve
-///   the authorized chain, or [`NetworkError::MainnetWriteForbidden`] if the
-///   endpoint of a Testnet grant reports Mainnet, and the other errors of
-///   [`submit_transaction_and_wait`] for the identity probe, the signature
-///   binding, the send, and the poll, except that a send refusal and an
-///   unconfirmed `FAILED` confirmation return [`SubmissionError::TxTimeout`]
-///   as described above.
-/// - The recorder's refusal from
-///   [`SubmissionRecorder::pre_send_authorized`].
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`NetworkError::ProtectedAuthorizationRefused`] when a check above fails
+///   or the send-by instant passes before the first attempt. The log names the
+///   check.
+/// - [`NetworkError::MainnetWriteForbidden`] when the endpoint of a testnet
+///   grant serves mainnet.
+/// - The refusal of [`SubmissionRecorder::pre_send_authorized`].
+/// - The errors of [`submit_transaction_and_wait`], with a negative answer
+///   reported as above.
 #[allow(
     clippy::too_many_arguments,
     reason = "the inputs of submit_transaction_and_wait plus the oracle, the consuming verb and \
@@ -1395,7 +1142,7 @@ pub async fn submit_authorized_transaction_and_wait<C: CheckedChain>(
     network_passphrase: &str,
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     grant: SubmitGrant<C>,
 ) -> Result<SubmissionResult, WalletError>
 where
@@ -1416,8 +1163,8 @@ where
     .map_err(|error| error.report("submit_authorized_transaction_and_wait"))
 }
 
-/// [`submit_authorized_transaction_and_wait`] with the broken precondition
-/// kept for the caller.
+/// [`submit_authorized_transaction_and_wait`] that keeps the broken
+/// precondition.
 #[allow(
     clippy::too_many_arguments,
     reason = "the inputs of submit_authorized_transaction_and_wait"
@@ -1430,7 +1177,7 @@ pub(crate) async fn authorized_submission<C: CheckedChain>(
     network_passphrase: &str,
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     grant: SubmitGrant<C>,
 ) -> Result<SubmissionResult, AuthorizedPathError>
 where
@@ -1454,35 +1201,27 @@ where
     .map_err(|error| error.authorized(client, timeout))
 }
 
-/// The instant after which no send attempt of the authorized `envelope`
-/// starts, in Unix milliseconds: its `maxTime` less
-/// [`MAINNET_SEND_MARGIN_SECONDS`](crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS),
-/// saturating at zero.
-///
-/// # Errors
-///
-/// [`MainnetPrecondition::DeadlineMissing`] for an envelope without a
-/// deadline; [`MainnetPrecondition::DeadlineTooFar`] if milliseconds overflow.
+/// The last moment for a send attempt of an authorized envelope, in Unix
+/// milliseconds.
 fn authorized_send_by_ms(envelope: &TransactionEnvelope) -> Result<u64, AuthorizedPathError> {
     let max_time = crate::idempotent_submit::extract_max_time(envelope);
     if max_time == 0 {
         return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::DeadlineMissing,
+            CheckedPrecondition::DeadlineMissing,
         ));
     }
     Ok(max_time
         .checked_mul(1000)
         .ok_or(AuthorizedPathError::Refused(
-            MainnetPrecondition::DeadlineTooFar,
+            CheckedPrecondition::DeadlineTooFar,
         ))?
-        .saturating_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000)))
+        .saturating_sub(
+            crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS.saturating_mul(1000),
+        ))
 }
 
-/// The authorized path's form of a send-by refusal. Before anything was sent
-/// the send margin refused the send
-/// ([`MainnetPrecondition::DeadlineWithinMargin`]), not the timeout at
-/// `client`; every other error is the wallet error of
-/// [`SentByError::into_wallet_error`].
+/// Before the first send, a passed send-by instant is a refusal of the send
+/// margin, not a timeout at the endpoint.
 fn authorized_send_by_error(
     error: SentByError,
     client: &StellarRpcClient,
@@ -1491,45 +1230,33 @@ fn authorized_send_by_error(
     match error {
         SentByError::Elapsed {
             sent_tx_hash: None, ..
-        } => AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
+        } => AuthorizedPathError::Refused(CheckedPrecondition::DeadlineWithinMargin),
         other => AuthorizedPathError::Wallet(other.into_wallet_error(client, timeout)),
     }
 }
 
-/// Which negative answers of the endpoint a submission was sent to are
-/// reported to the recorder as definitive.
-///
-/// A report retains exposure: the wallet's recorder keeps the receipt, the
-/// pending audit row and the reservation for every outcome it receives.
+/// Whose word makes a negative answer definitive.
 #[derive(Clone, Copy)]
 enum FailureWitness<'a> {
-    /// An ordinary submission: the endpoint's own `FAILED` confirmation and
-    /// its own send refusal are reported as definitive.
+    /// The endpoint that got the send.
     Primary,
-    /// An authorized submission on Mainnet or protected Testnet, in both
-    /// builds: a `FAILED` confirmation is reported as failed on chain only
-    /// when the bound oracle reports a usable `FAILED` answer for the same
-    /// hash, and a send refusal is reported as an unknown outcome. `Err`
-    /// names why no oracle answer can count: no oracle, no signed scope, a
-    /// host outside the scope or a provider the profile's rules refuse. Its
-    /// negative answers are then reported as unknown outcomes.
+    /// The oracle the owner signed for, as [`SubmitOracle::bind`] checked it.
+    /// `Err` says why no oracle answer can count; each negative answer is then an
+    /// unknown outcome.
     Oracle(Result<SubmitOracle<'a>, &'static str>),
 }
 
-/// The local gate of a checked submission, before any request: the chain,
-/// the consuming verb, the expiry at `now_ms`, and the endpoint, in that
-/// order.
 fn checked_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,
-    consumer: MainnetConsumer,
+    consumer: CheckedConsumer,
     authorization: &Authorization<C, TransactionUse>,
     now_ms: u64,
 ) -> Result<(), AuthorizedPathError> {
     let chain = stellar_agent_core::profile::caip2::Caip2::from_passphrase(network_passphrase)
         .ok_or(AuthorizedPathError::Refused(
-            MainnetPrecondition::ChainNotMainnet,
+            CheckedPrecondition::ChainMismatch,
         ))?;
     authorization.check_chain(chain)?;
     authorization.check_consumer(consumer)?;
@@ -1538,42 +1265,30 @@ fn checked_submit_gate<C: CheckedChain>(
     Ok(())
 }
 
-/// Requires the consumption proof to name the submission's envelope hash, its
-/// transaction content digest, and the granted authorization.
-///
-/// # Errors
-///
-/// The precondition the proof breaks.
+/// Requires that the recorder consumed this grant for this envelope.
 fn proof_matches(
     proof: &AuthorizationConsumed,
     intent: &SubmissionIntent,
-    authorization_id: crate::mainnet::AuthorizationId,
-) -> Result<(), MainnetPrecondition> {
+    authorization_id: crate::checked::AuthorizationId,
+) -> Result<(), CheckedPrecondition> {
     let envelope_hash =
-        tx_hash_bytes(&intent.envelope_hash).map_err(|_| MainnetPrecondition::BindingMismatch)?;
+        tx_hash_bytes(&intent.envelope_hash).map_err(|_| CheckedPrecondition::BindingMismatch)?;
     let tx_hash =
-        tx_hash_bytes(&intent.tx_hash).map_err(|_| MainnetPrecondition::BindingMismatch)?;
+        tx_hash_bytes(&intent.tx_hash).map_err(|_| CheckedPrecondition::BindingMismatch)?;
     let content =
-        crate::mainnet::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
+        crate::checked::digest::content_digest(AuthorizationDomain::Transaction, &tx_hash);
     if *proof.envelope_hash() != envelope_hash {
-        return Err(MainnetPrecondition::BindingMismatch);
+        return Err(CheckedPrecondition::BindingMismatch);
     }
     if *proof.content_digest() != content {
-        return Err(MainnetPrecondition::ContentDigest);
+        return Err(CheckedPrecondition::ContentDigest);
     }
     if proof.authorization_id() != authorization_id {
-        return Err(MainnetPrecondition::UnknownAuthorization);
+        return Err(CheckedPrecondition::UnknownAuthorization);
     }
     Ok(())
 }
 
-/// Sends the recorded envelope once, through the retry of transport failures
-/// and `TRY_AGAIN_LATER` answers that resends the same bytes, compares the
-/// endpoint's hash with the local one, and polls for the confirmation.
-/// `witness` decides how a negative answer is reported.
-///
-/// With `send_by`, no attempt starts at or after it, the first included;
-/// [`refuse_past_send_by`] reports a refused attempt to the recorder.
 #[allow(
     clippy::too_many_arguments,
     reason = "the facts both submit paths established before the send"
@@ -1591,8 +1306,18 @@ async fn send_and_confirm(
     witness: FailureWitness<'_>,
 ) -> Result<SubmissionResult, SentByError> {
     let tx_hash = stellar_xdr::Hash(local_hash_bytes);
+    let mut sent = false;
     send_and_confirm_through(
-        |envelope| client.send_transaction_response(envelope),
+        |envelope| {
+            sent = true;
+            if let Some(slot) = &client.sent_envelope {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(intent.envelope_hash.clone());
+            }
+            client.send_transaction_response(envelope)
+        },
         || client.get_transaction_record(&tx_hash),
         &client.url,
         SendPhase {
@@ -1607,9 +1332,44 @@ async fn send_and_confirm(
         },
     )
     .await
+    .map_err(|error| match error {
+        // The ordinary entry gives its caller the earlier hash. The authorized
+        // entry reports a timeout that names it.
+        SentByError::Elapsed { .. } if matches!(witness, FailureWitness::Primary) => error,
+        error if sent => SentByError::Failed(after_signed_material(
+            error.into_wallet_error(client, timeout),
+            &intent.envelope_hash,
+        )),
+        other => other,
+    })
 }
 
-/// What [`send_and_confirm_through`] sends and settles.
+/// Wraps a failure that follows signed material of the operation. The message then
+/// advises a status check before a retry and never says that nothing was sent.
+pub(crate) fn after_signed_material(error: WalletError, envelope_hash: &str) -> WalletError {
+    if error.signed_request().is_some() {
+        return error;
+    }
+    mark_signed_material(error, envelope_hash, None)
+}
+
+/// Only a confirmed failure supplies the local transaction hash here.
+/// Other outcomes can carry their own lookup details.
+pub(crate) fn mark_signed_material(
+    error: WalletError,
+    envelope_hash: &str,
+    failed_tx_hash: Option<&str>,
+) -> WalletError {
+    WalletError::AfterSignedRequest(
+        Box::new(error),
+        stellar_agent_core::error::SignedRequest {
+            ledger: None,
+            tx_hash: failed_tx_hash.map(str::to_owned),
+            envelope_hash: Some(envelope_hash.to_owned()),
+        },
+    )
+}
+
 struct SendPhase<'a> {
     envelope: &'a TransactionEnvelope,
     intent: &'a SubmissionIntent,
@@ -1621,18 +1381,11 @@ struct SendPhase<'a> {
     witness: FailureWitness<'a>,
 }
 
-/// [`send_and_confirm`] through `send`, which issues one `sendTransaction`
-/// for the envelope it is handed and returns the endpoint's answer, and
-/// `poll`, which issues one `getTransaction` for the transaction. `url` is
-/// the endpoint both reach.
+/// [`send_and_confirm`] with the two requests as parameters.
 ///
-/// The status of each answer is read by
-/// [`accepted_hash`](crate::client::accepted_hash): `ERROR` is the endpoint's
-/// refusal, `TRY_AGAIN_LATER` resends the same bytes under the retry's backoff
-/// while neither `send_by` nor the send deadline has passed, and every other
-/// status is an accepted send. A send that ends without an
-/// accepted status, a `TRY_AGAIN_LATER` that outlasts the attempts or the
-/// deadline included, records [`SubmissionOutcome::TransportAfterSend`].
+/// [`accepted_hash`](crate::client::accepted_hash) reads the status of each
+/// answer. A send that ends with neither an accepted status nor a refusal is an
+/// unknown outcome, also when the last answer was `TRY_AGAIN_LATER`.
 async fn send_and_confirm_through<'e, S, SF, P, PF>(
     mut send: S,
     poll: P,
@@ -1659,12 +1412,8 @@ where
     } = phase;
     let retry_policy = RetryPolicy::default();
     let redacted = redact_tx_hash(&intent.tx_hash);
+    let fee_bump = matches!(envelope, TransactionEnvelope::TxFeeBump(_));
 
-    // Reuse the captured signed envelope under retry_with_backoff's
-    // network-idempotency contract.
-    // TransactionSubmissionFailed is not retried; is_definitive_send_refusal
-    // owns the separate outcome classification and its marker coupling.
-    // Retry-After is not honored; the retry module owns that limitation.
     let server_tx_hash = retry_with_backoff_started_by(
         &retry_policy,
         send_deadline,
@@ -1676,28 +1425,45 @@ where
                 let answer = answer.await;
                 #[cfg(test)]
                 shared_tests::send_answered();
-                lose_send_answer(answer.and_then(crate::client::accepted_hash))
+                lose_send_answer(match answer {
+                    Ok(answer) => crate::client::accepted_hash(answer, fee_bump),
+                    Err(error) => Err(error),
+                })
             }
         },
     )
     .await;
 
     let server_tx_hash = match server_tx_hash {
-        Ok(h) => h,
+        Ok(Ok(h)) => h,
+        Ok(Err(refusal)) => {
+            return Err(SentByError::Failed(
+                handle_send_failure(
+                    recorder,
+                    intent,
+                    &refusal.error,
+                    refusal.sequence_unused,
+                    url,
+                    timeout.as_secs(),
+                    witness,
+                )
+                .await,
+            ));
+        }
         Err(StartedByError::StartByPassed { attempts }) => {
             let err = refuse_past_send_by(url, intent, attempts, timeout, recorder, witness).await;
             return Err(err);
         }
         Err(StartedByError::Failed(e)) => {
             return Err(SentByError::Failed(
-                handle_send_failure(recorder, intent, &e, url, timeout.as_secs(), witness).await,
+                handle_send_failure(recorder, intent, &e, false, url, timeout.as_secs(), witness)
+                    .await,
             ));
         }
     };
 
-    // The endpoint reporting a different hash means it is not describing the
-    // transaction that was sent. The receipt stays keyed on the local hash and
-    // stays pending: what the endpoint did with the bytes is unknown.
+    // The endpoint does not describe the transaction that was sent. What it did
+    // with the bytes is unknown, so the record stays under the local hash.
     let server_tx_hash_hex = bytes_to_hex(&server_tx_hash.0);
     if server_tx_hash_hex != intent.tx_hash {
         let err = WalletError::Submission(SubmissionError::HashMismatch {
@@ -1722,13 +1488,13 @@ where
 
     tracing::info!(tx_hash = %redacted, "submit_transaction_and_wait: transaction submitted");
 
-    // The endpoint's hash equals the local one here.
     Ok(poll_for_confirmation(
         poll,
         url,
         send_deadline,
         timeout.as_secs(),
         intent,
+        Some(envelope),
         server_tx_hash.0,
         recorder,
         signer_kind,
@@ -1737,31 +1503,13 @@ where
     .await?)
 }
 
-/// Reports a submission whose send-by instant passed before a
-/// `sendTransaction` attempt, after `attempts` earlier attempts, to the
-/// recorder, and returns the refusal.
+/// Reports a send-by instant that passed before a `sendTransaction` attempt.
 ///
-/// With zero attempts, this reports [`SubmissionOutcome::NotSent`] under
-/// the timeout code, or the mainnet authorization refusal on an authorized path.
-/// Before exposure and before any send, the wallet recorder attempts to release
-/// windowed reservation entries, close the pending row and remove the receipt.
-/// Total-budget debits stay charged; approval remains unspent.
-/// A used checked-chain authorization stays used.
-///
-/// When an [`crate::ExposedIntent`] exists, the submit wrapper converts this
-/// report to [`SubmissionOutcome::Rejected`], with or without durable identity.
-/// The wallet recorder also retains a direct `NotSent` report for an envelope
-/// it marks exposed. It keeps any recorded receipt, pending row, reservation and spent
-/// approval, or an owed consumption when completion is deferred or fails.
-/// An attached operation ends as `SentOutcomeUnknown`.
-///
-/// Before a resend, this reports [`SubmissionOutcome::TransportAfterSend`]
-/// and returns the earlier send's transaction hash. The record stays unresolved.
-/// Classic `SentOutcomeUnknown` attempts leave through checked two-endpoint
-/// outcome or non-inclusion evidence, or the explicit operator receipt clear.
-/// Send expiry only prevents this send from starting. It proves nothing about
-/// signatures usable outside this send, including previously exposed Soroban
-/// authorization entries.
+/// Without an earlier attempt the recorder learns that nothing was sent and may
+/// release its record; [`BoundIntentRecorder`] prevents that for an exposed
+/// intent. After an earlier attempt the outcome is unknown and the record
+/// stays. The passed instant stops only this send. It proves nothing about a
+/// signature that can be used elsewhere.
 async fn refuse_past_send_by(
     url: &RpcEndpoint,
     intent: &SubmissionIntent,
@@ -1774,14 +1522,13 @@ async fn refuse_past_send_by(
         let code = match witness {
             FailureWitness::Primary => send_by_elapsed(url, timeout).code(),
             FailureWitness::Oracle(_) => {
-                WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
+                WalletError::Network(NetworkError::ProtectedAuthorizationRefused).code()
             }
         };
         (
             SubmissionOutcome::NotSent {
                 code: code.to_owned(),
-                error: "the send-by deadline passed before sendTransaction; nothing was sent"
-                    .to_owned(),
+                error: "the send-by deadline passed before sendTransaction".to_owned(),
             },
             None,
         )
@@ -1839,6 +1586,9 @@ pub mod confirmation_trace {
         task::{Poll, Waker},
     };
     use tokio::time::Instant;
+
+    /// The pause between two polls, for a test that moves the clock to its end.
+    pub const POLL_INTERVAL: std::time::Duration = super::POLL_INTERVAL;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Branch {
@@ -1915,17 +1665,15 @@ pub mod confirmation_trace {
     }
 }
 
-/// The send's answer, or a transport timeout in its place while answers on
-/// this thread are to be lost under `test-hooks`.
 #[allow(
     clippy::result_large_err,
     reason = "passes the RPC client's own send result through to its retry classification"
 )]
 fn lose_send_answer(
-    answer: Result<stellar_xdr::Hash, stellar_rpc_client::Error>,
-) -> Result<stellar_xdr::Hash, stellar_rpc_client::Error> {
+    answer: Result<Result<stellar_xdr::Hash, SendRefusal>, stellar_rpc_client::Error>,
+) -> Result<Result<stellar_xdr::Hash, SendRefusal>, stellar_rpc_client::Error> {
     #[cfg(feature = "test-hooks")]
-    if answer.is_ok()
+    if matches!(answer, Ok(Ok(_)))
         && LOST_SEND_ANSWERS.with(|lost| match lost.get().checked_sub(1) {
             Some(left) => {
                 lost.set(left);
@@ -1939,37 +1687,17 @@ fn lose_send_answer(
     answer
 }
 
-/// Polls `getTransaction` through `poll` until an answer ends the poll or
-/// `send_deadline` passes, and awaits durable recording of the outcome in
-/// `recorder`.
+/// Polls `getTransaction` until an answer settles the transaction or
+/// `send_deadline` passes, and awaits the recorder.
 ///
-/// `poll` issues one `getTransaction` request for the submitted transaction.
-/// Each poll reads the raw answer: status, ledger and created-at are read as
-/// received, and the result XDR is decoded only for a `FAILED` transaction, so
-/// an answer whose meta the wallet cannot decode still confirms.
+/// The deadline bounds the requests and the sleeps. The outcome report may
+/// finish after it, because a cut report would lose the outcome. A failed
+/// request counts as `NOT_FOUND`, so a rate limit does not end the poll. The
+/// result XDR is decoded only for a `FAILED` answer, so an answer whose meta
+/// the wallet cannot decode still confirms.
 ///
-/// `send_deadline` bounds confirmation polling and network waits, not the
-/// durable completion of `rec.outcome()`. No poll request starts at or past
-/// `send_deadline`, an in-flight request is cut at it, and each sleep between
-/// polls ends at it at the latest. Tokio polls a request before its deadline
-/// timer, so an answer can complete after `send_deadline`; the deadline is
-/// therefore checked again before the answer is read or any record changes.
-/// Every deadline exit awaits recording [`SubmissionOutcome::Timeout`] and
-/// returns [`SubmissionError::TxTimeout`]: an answer that arrives too late is
-/// not accepted, and the hash it names is reconciled later. Durable outcome
-/// recording, including timeout disposition, is awaited to completion and may
-/// finish after `send_deadline`.
-///
-/// Transient `JsonRpc(_)` errors are treated like `NOT_FOUND`: logged at debug
-/// level and followed by the next poll, so a transient rate-limit does not
-/// abort the submission. Polling ends at `send_deadline` at the latest, even
-/// when every poll errors; durable outcome recording then runs to completion.
-///
-/// A `FAILED` answer is reported as [`settle_failed_answer`] decides under
-/// `witness`; the record and its reservation stand.
-///
-/// Keep in sync with the poll loop in `idempotent_submit.rs`: any change to
-/// the deadline or retryable-error treatment here must be mirrored there.
+/// Keep in sync with the poll loop in `idempotent_submit.rs`: a change to the
+/// deadline or to the retryable errors here is needed there too.
 #[allow(
     clippy::too_many_arguments,
     reason = "the poll seam plus the facts the record settles against"
@@ -1980,6 +1708,7 @@ async fn poll_for_confirmation<P, F>(
     send_deadline: tokio::time::Instant,
     timeout_secs: u64,
     intent: &SubmissionIntent,
+    envelope: Option<&TransactionEnvelope>,
     tx_hash: [u8; 32],
     recorder: Option<&dyn SubmissionRecorder>,
     signer_kind: Option<SubmissionSignerKind>,
@@ -1993,8 +1722,6 @@ where
     confirmation_trace::arm(send_deadline);
     let redacted = redact_tx_hash(&intent.tx_hash);
     loop {
-        // A sleep that reached the deadline ends the loop here, before another
-        // request starts.
         if tokio::time::Instant::now() >= send_deadline {
             #[cfg(any(test, feature = "test-helpers"))]
             confirmation_trace::decide(confirmation_trace::Branch::BeforeRequest);
@@ -2011,7 +1738,8 @@ where
             confirmation_trace::decide(confirmation_trace::Branch::CutInFlight);
             return Err(record_timeout(recorder, intent, timeout_secs).await);
         };
-        // An answer that completed at or after the deadline is not read.
+        // Tokio polls a request before its deadline timer, so an answer can
+        // complete after the deadline.
         if tokio::time::Instant::now() >= send_deadline {
             #[cfg(any(test, feature = "test-helpers"))]
             confirmation_trace::decide(confirmation_trace::Branch::AnswerAtOrAfterDeadline);
@@ -2021,9 +1749,8 @@ where
         let record = match poll_result {
             Ok(r) => r,
             Err(ref e) if is_retryable_poll_error(e) => {
-                // Treat transient transport error as NOT_FOUND: log at debug
-                // and poll again after the interval. The scrub bounds the error
-                // display, which limits log volume from a hostile endpoint.
+                // The scrub also bounds the text, which limits what a hostile
+                // endpoint can log.
                 let url_authority = url.authority();
                 tracing::debug!(
                     tx_hash = %redacted,
@@ -2036,38 +1763,21 @@ where
                 continue;
             }
             Err(e) => {
-                // The bytes are already away, so the outcome is unknown and
-                // the caller gets the shape the recovery protocol is written
-                // against: the transaction hash, and a verb that settles it.
-                // Without a recorder there is nothing to settle, so the
-                // transport failure is reported as itself.
-                let Some(rec) = recorder else {
-                    return Err(map_rpc_error_generic(&e, url, timeout_secs));
-                };
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the confirmation poll could not reach the endpoint: {}",
-                            url.scrub_display(&e)
-                        ),
-                    },
-                )
-                .await;
-                return Err(WalletError::Submission(SubmissionError::TxTimeout {
-                    tx_hash: intent.tx_hash.clone(),
-                    seconds: timeout_secs,
-                }));
+                let reason = format!(
+                    "the confirmation poll could not reach the endpoint: {}",
+                    url.scrub_display(&e)
+                );
+                return Err(outcome_unknown(recorder, intent, reason, timeout_secs).await);
             }
         };
 
         match record.status() {
             "SUCCESS" => {
-                let ledger = record.ledger().unwrap_or(0);
+                let ledger = record.ledger();
                 tracing::info!(
                     tx_hash = %redacted,
                     ledger,
-                    "submit_transaction_and_wait: primary endpoint reported SUCCESS; mainnet outcome requires checked status recovery"
+                    "submit_transaction_and_wait: primary endpoint reported SUCCESS; a protected outcome requires checked status recovery"
                 );
                 if let Some(rec) = recorder {
                     rec.outcome(
@@ -2081,7 +1791,7 @@ where
                 }
                 return Ok(SubmissionResult {
                     tx_hash: intent.tx_hash.clone(),
-                    ledger,
+                    ledger: ledger.unwrap_or(0),
                     signer_kind,
                 });
             }
@@ -2089,6 +1799,7 @@ where
             "FAILED" => {
                 return Err(settle_failed_answer(
                     &record,
+                    envelope,
                     tx_hash,
                     witness,
                     send_deadline,
@@ -2099,27 +1810,14 @@ where
                 .await);
             }
 
-            // NOT_FOUND: transaction not yet in a ledger. Continue polling.
             "NOT_FOUND" => {}
 
             other => {
-                let Some(rec) = recorder else {
-                    return Err(WalletError::Network(unexpected_status(url, "", other)));
-                };
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the endpoint reported an unexpected transaction status: {}",
-                            url.scrub(other)
-                        ),
-                    },
-                )
-                .await;
-                return Err(WalletError::Submission(SubmissionError::TxTimeout {
-                    tx_hash: intent.tx_hash.clone(),
-                    seconds: timeout_secs,
-                }));
+                let reason = format!(
+                    "the endpoint reported an unexpected transaction status: {}",
+                    url.scrub(other)
+                );
+                return Err(outcome_unknown(recorder, intent, reason, timeout_secs).await);
             }
         }
 
@@ -2127,28 +1825,18 @@ where
     }
 }
 
-/// Reports a `FAILED` confirmation answer to the recorder, and builds the
-/// error the caller returns.
+/// Reports a `FAILED` confirmation and builds the caller's error.
 ///
-/// Under [`FailureWitness::Primary`] the answer is reported as failed on
-/// chain, and the failure it maps to is returned. Under
-/// [`FailureWitness::Oracle`] the answer is a claim the bound oracle is
-/// consulted about, within what remains of `send_deadline`: its identity
-/// first, then its answer for the same hash, on the same client. Only an
-/// answer that [`usable_oracle_failure`] admits is reported as failed on
-/// chain, once, under the code mapped from the oracle's result, even when the
-/// primary's result names another failure. Anything else is reported once as
-/// an unknown outcome, as for a lost answer, and the caller gets the timeout
-/// shape. The wallet's
-/// [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
-/// retains the reservation, the receipt and the pending audit row for every
-/// one of these reports.
+/// Under [`FailureWitness::Oracle`] the failure and its code come from the
+/// oracle's result, also when the primary named another one. Without a usable
+/// oracle answer the outcome is unknown.
 #[allow(
     clippy::too_many_arguments,
     reason = "the answer, its witness and the facts the record settles against"
 )]
 async fn settle_failed_answer(
     record: &TransactionRecord,
+    envelope: Option<&TransactionEnvelope>,
     tx_hash: [u8; 32],
     witness: FailureWitness<'_>,
     send_deadline: tokio::time::Instant,
@@ -2158,39 +1846,22 @@ async fn settle_failed_answer(
 ) -> WalletError {
     let redacted = redact_tx_hash(&intent.tx_hash);
     let confirmed = match witness {
-        FailureWitness::Primary => Ok(map_failed_record(record)),
+        FailureWitness::Primary => Ok(map_failed_record(record, envelope)),
         FailureWitness::Oracle(Err(unbound)) => Err(unbound.to_owned()),
         FailureWitness::Oracle(Ok(oracle)) => oracle
             .transaction(&stellar_xdr::Hash(tx_hash), send_deadline)
             .await
             .and_then(|oracle_record| usable_oracle_failure(&oracle_record, &tx_hash))
-            .map(|result| map_failed_result(Some(&result))),
+            .map(|result| map_failed_result(Some(&result), envelope)),
     };
     let err = match confirmed {
         Ok(err) => err,
         Err(unconfirmed) => {
-            tracing::warn!(
-                tx_hash = %redacted,
-                reason = %unconfirmed,
-                "submit_transaction_and_wait: the endpoint reported the transaction failed and \
-                 the oracle did not confirm it; the record stands"
+            let reason = format!(
+                "the endpoint reported the transaction FAILED and the oracle did not confirm it: \
+                 {unconfirmed}"
             );
-            if let Some(rec) = recorder {
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the endpoint reported the transaction FAILED and the oracle did not \
-                             confirm it: {unconfirmed}"
-                        ),
-                    },
-                )
-                .await;
-            }
-            return WalletError::Submission(SubmissionError::TxTimeout {
-                tx_hash: intent.tx_hash.clone(),
-                seconds: timeout_secs,
-            });
+            return outcome_unknown(recorder, intent, reason, timeout_secs).await;
         }
     };
     tracing::warn!(
@@ -2207,7 +1878,7 @@ async fn settle_failed_answer(
         )
         .await;
     }
-    err
+    mark_signed_material(err, &intent.envelope_hash, Some(&intent.tx_hash))
 }
 
 /// Runs the submit path's oracle verifier against `oracle` for the
@@ -2236,21 +1907,14 @@ pub async fn confirm_oracle_failure_for_test(
         .transaction(&stellar_xdr::Hash(tx_hash), deadline)
         .await
         .and_then(|record| usable_oracle_failure(&record, &tx_hash))
-        .map(|result| map_failed_result(Some(&result)).code())
+        .map(|result| map_failed_result(Some(&result), None).code())
 }
 
-/// The result of the oracle's `FAILED` answer `record` when the answer can
-/// confirm that the transaction `hash` failed on chain.
+/// The failure result of an oracle answer, when that answer can confirm that
+/// the transaction `hash` failed.
 ///
-/// The answer must name a transaction hash that parses as 32 hex-encoded
-/// bytes, in either case, equal to `hash`, and carry a result that decodes
-/// and is not a success. The ordinary mapping of [`map_failed_record`] stays
-/// as it is for an endpoint's own answer.
-///
-/// # Errors
-///
-/// Why the answer confirms nothing, as fixed text: a missing, malformed or
-/// different transaction hash, or a missing, undecodable or success result.
+/// The hash is compared as bytes, so its letter case does not matter. The error
+/// says why the answer confirms nothing, and quotes no text of the oracle.
 fn usable_oracle_failure(
     record: &TransactionRecord,
     hash: &[u8; 32],
@@ -2267,33 +1931,31 @@ fn usable_oracle_failure(
         .result()
         .map_err(|_| "the oracle's FAILED answer carries an undecodable result")?
         .ok_or("the oracle's FAILED answer carries no result")?;
-    if matches!(
-        result.result,
-        TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
-    ) {
+    if is_success_result(&result.result) {
         return Err("the oracle's FAILED answer carries a success result".to_owned());
     }
     Ok(result)
 }
 
-/// Sleeps `interval` before the next confirmation poll, or until `deadline`
-/// when that comes first.
+pub(crate) const fn is_success_result(result: &TransactionResultResult) -> bool {
+    matches!(
+        result,
+        TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
+    )
+}
+
+/// Sleeps for `interval`, or until `deadline` when that comes first.
 ///
-/// A poll interval never carries a submission past its deadline: the loop
-/// that sleeps here checks the deadline before its next request.
-pub(crate) async fn sleep_before_next_poll(interval: Duration, deadline: tokio::time::Instant) {
+/// The caller checks the deadline before its next request.
+pub async fn sleep_before_next_poll(interval: Duration, deadline: tokio::time::Instant) {
     let until = deadline.min(tokio::time::Instant::now() + interval);
     #[cfg(any(test, feature = "test-helpers"))]
     confirmation_trace::sleep(tokio::time::Instant::now(), until);
     tokio::time::sleep_until(until).await;
 }
 
-/// Reports a timeout to `recorder` for a submission whose confirmation never
-/// arrived, and builds the timeout the caller returns.
-///
-/// The transaction was accepted for inclusion and may still apply, so the
-/// receipt, the pending audit row and the window reservation all stand. The
-/// agent resolves it by reconciling the hash, never by re-simulating.
+/// The transaction was accepted and may still apply. The caller reconciles the
+/// hash and must not build a new transaction.
 async fn record_timeout(
     recorder: Option<&dyn SubmissionRecorder>,
     intent: &SubmissionIntent,
@@ -2314,101 +1976,83 @@ async fn record_timeout(
     })
 }
 
-/// Reports a send that did not return a transaction hash to the recorder, and
-/// builds the error the caller returns.
+/// Reports a sent transaction whose outcome is unknown and builds the caller's
+/// error.
 ///
-/// Two classes, and they return different errors:
-///
-/// - The endpoint refused the bytes with a real `TransactionResult`. The
-///   submission is reported as rejected, and the caller gets the refusal
-///   itself, with its result code. The bytes left the wallet, so the wallet's
-///   [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
-///   retains the reservation, the receipt and the pending audit row.
-/// - Anything else left the outcome unknown. The layer cannot tell a refused
-///   connection from a lost response, and by this point the same client has
-///   already answered the identity probe and the signer fetch, so the failure
-///   is mid-flight rather than a dead endpoint. The record stands and the
-///   caller gets the timeout shape, which is what the agent's recovery
-///   protocol is written against.
-///
-/// Under [`FailureWitness::Oracle`], on Mainnet and protected Testnet, a
-/// refusal settles nothing either: it is the endpoint's word alone, and no
-/// oracle is asked, because a refused transaction has no record. It is
-/// recorded as an unknown outcome naming the refusal, and the caller gets the
-/// timeout shape.
-async fn handle_send_failure(
+/// The caller gets the timeout with the local hash, with or without a recorder,
+/// because it must settle that hash before it pays again. The error has no field
+/// for the cause, so the log carries it. `reason` must hold only scrubbed text of
+/// the endpoint.
+async fn outcome_unknown(
     recorder: Option<&dyn SubmissionRecorder>,
     intent: &SubmissionIntent,
-    error: &stellar_rpc_client::Error,
-    url: &RpcEndpoint,
+    reason: String,
     timeout_secs: u64,
-    witness: FailureWitness<'_>,
 ) -> WalletError {
-    let mapped = map_send_error(error, url, timeout_secs);
-    let definitive = is_definitive_send_refusal(error);
-
-    let Some(rec) = recorder else {
-        return mapped;
-    };
-
-    if definitive && matches!(witness, FailureWitness::Oracle(_)) {
-        tracing::warn!(
-            tx_hash = %redact_tx_hash(&intent.tx_hash),
-            code = mapped.code(),
-            "submit_transaction_and_wait: the endpoint refused the send; without an independent \
-             witness the record stands"
-        );
+    tracing::warn!(
+        tx_hash = %redact_tx_hash(&intent.tx_hash),
+        %reason,
+        "submit_transaction_and_wait: the outcome of the sent transaction is unknown"
+    );
+    if let Some(rec) = recorder {
         rec.outcome(
             intent,
-            &SubmissionOutcome::TransportAfterSend {
-                error: format!(
-                    "the endpoint refused the send with {}, which no independent answer \
-                     confirms: {}",
-                    mapped.code(),
-                    url.scrub_display(error)
-                ),
-            },
+            &SubmissionOutcome::TransportAfterSend { error: reason },
         )
         .await;
-        return WalletError::Submission(SubmissionError::TxTimeout {
-            tx_hash: intent.tx_hash.clone(),
-            seconds: timeout_secs,
-        });
     }
-
-    if definitive {
-        rec.outcome(
-            intent,
-            &SubmissionOutcome::Rejected {
-                code: mapped.code().to_owned(),
-                error: url.scrub_display(error),
-            },
-        )
-        .await;
-        return mapped;
-    }
-
-    rec.outcome(
-        intent,
-        &SubmissionOutcome::TransportAfterSend {
-            error: format!(
-                "the send did not complete and the endpoint's answer is unknown: {}",
-                url.scrub_display(error)
-            ),
-        },
-    )
-    .await;
     WalletError::Submission(SubmissionError::TxTimeout {
         tx_hash: intent.tx_hash.clone(),
         seconds: timeout_secs,
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
+/// Reports a send that returned no transaction hash and builds the caller's
+/// error.
+///
+/// An endpoint's refusal is definitive only for an ordinary submission. Any
+/// other failure is an unknown outcome, because a refused connection cannot be
+/// told from a lost answer. This includes an HTTP 401 or 403 answer: a credential
+/// error would hide the hash.
+async fn handle_send_failure(
+    recorder: Option<&dyn SubmissionRecorder>,
+    intent: &SubmissionIntent,
+    error: &stellar_rpc_client::Error,
+    sequence_unused: bool,
+    url: &RpcEndpoint,
+    timeout_secs: u64,
+    witness: FailureWitness<'_>,
+) -> WalletError {
+    let reason = if is_definitive_send_refusal(error) {
+        let refusal = map_send_error(error, url, timeout_secs);
+        if !matches!(witness, FailureWitness::Oracle(_)) {
+            if let Some(rec) = recorder {
+                rec.outcome(
+                    intent,
+                    &SubmissionOutcome::Rejected {
+                        code: refusal.code().to_owned(),
+                        error: url.scrub_display(error),
+                        sequence_unused,
+                    },
+                )
+                .await;
+            }
+            return refusal;
+        }
+        format!(
+            "the endpoint refused the send with {}, which no independent answer confirms: {}",
+            refusal.code(),
+            url.scrub_display(error)
+        )
+    } else {
+        format!(
+            "the send did not complete and the endpoint's answer is unknown: {}",
+            url.scrub_display(error)
+        )
+    };
+    outcome_unknown(recorder, intent, reason, timeout_secs).await
+}
 
-/// Hex-encodes a byte slice (lowercase).
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -2419,44 +2063,23 @@ pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// The marker `stellar-rpc-client` puts on a `sendTransaction` failure where
-/// no response body was read.
+/// The text that [`StellarRpcClient::send_transaction_response`] puts before a
+/// send failure without an answer.
 ///
-/// `stellar_rpc_client::Error::TransactionSubmissionFailed` carries two
-/// unrelated conditions: a request that never produced a response, which the
-/// client prefixes with this marker, and an endpoint that answered
-/// `status: "ERROR"` with a decoded `TransactionResult`, whose message is that
-/// result. The two return different errors to the caller, so they have to be
-/// told apart.
+/// The same error variant also carries an endpoint's refusal, with its result as
+/// text. Only this marker tells the two apart.
 const SEND_NO_RESPONSE_MARKER: &str = "No status yet:";
 
-/// Returns true when the send step's failure is the endpoint's own verdict on
-/// the transaction.
+/// Whether the endpoint itself refused the transaction.
 ///
-/// The test is negative on purpose. A failure the layer cannot positively
-/// attribute to a verdict is treated as one whose outcome is unknown, which is
-/// the direction that keeps a transaction that may have been queued recorded.
-/// A lost response classified as a verdict reports a refusal code instead of
-/// the timeout shape for a transaction that can still apply.
-///
-/// # Dependency coupling
-///
-/// The marker is the dependency's own wording, not a contract it publishes:
-/// `stellar-rpc-client`'s `send_transaction` builds it at
-/// `src/lib.rs`, in the arm that wraps a `jsonrpsee` request failure, while
-/// the arm that wraps an endpoint verdict carries the decoded
-/// `TransactionResult` instead. A version bump that rewords either arm
-/// reclassifies every transport failure as a verdict, which reports a
-/// refusal code instead of the timeout shape for a transaction that may have
-/// been queued.
-///
-/// Both sides are pinned against the real client by
+/// [`StellarRpcClient::send_transaction_response`] writes the marker of a lost
+/// answer, and [`accepted_hash`](crate::client::accepted_hash) the text of a
+/// refusal. The marker must be the same there and here. Otherwise each lost
+/// answer reads as a refusal, and the caller sees a refusal code for a transaction
+/// that can still apply. Two tests in
+/// `tests/network/submission_record_integration.rs` pin both forms:
 /// `a_transport_failure_after_the_record_returns_the_timeout_shape` and
-/// `a_refused_send_retains_the_reservation_and_sequence`
-/// (`tests/network/submission_record_integration.rs`), which drive a mocked endpoint
-/// through the real client. A reword fails those two rather than silently
-/// reclassifying submissions, so a `stellar-rpc-client` bump that turns them
-/// red is reporting this coupling, not a flake.
+/// `a_refused_send_retains_the_reservation_and_sequence`.
 fn is_definitive_send_refusal(error: &stellar_rpc_client::Error) -> bool {
     match error {
         stellar_rpc_client::Error::TransactionSubmissionFailed(detail) => {
@@ -2466,18 +2089,15 @@ fn is_definitive_send_refusal(error: &stellar_rpc_client::Error) -> bool {
     }
 }
 
-/// Computes the canonical transaction hash from a decoded envelope.
+/// Computes the transaction hash the network uses, without a request.
 ///
-/// `SHA-256(network_id ‖ tagged transaction)`, the same preimage the signing
-/// path builds, so it needs no round trip. A fee-bump hashes its OUTER
-/// transaction: that is what `getTransaction` is polled by, and stellar-rpc
-/// indexes a fee-bump under both its outer and inner hash.
+/// It hashes the network ID and the transaction, as signing does. For a fee
+/// bump it is the hash of the outer transaction.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] for
-///   a legacy `TxV0` envelope, which has no tagged-transaction form, or if the
-///   payload cannot be encoded.
+/// [`ProtocolError::XdrCodecFailed`] for a legacy `TxV0` envelope or a payload
+/// that does not encode.
 pub fn compute_local_tx_hash_hex(
     envelope: &TransactionEnvelope,
     network_passphrase: &str,
@@ -2517,21 +2137,11 @@ pub fn compute_local_tx_hash_hex(
     Ok(bytes_to_hex(&Sha256::digest(&payload_bytes)))
 }
 
-/// Returns the `(source account, sequence)` pair the network enforces replay
-/// protection on.
+/// The account and sequence whose reuse the network refuses.
 ///
-/// A fee-bump's replay identity is its INNER transaction's: the fee source
-/// consumes no sequence of its own.
-///
-/// A muxed source resolves to its underlying account. The mux id selects a
-/// sub-account for memo purposes; the sequence number, the signer set and the
-/// ledger entry all belong to the `G...` account beneath it, which is what the
-/// network enforces replay protection on.
-///
-/// # Errors
-///
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] for
-///   a legacy `TxV0` envelope.
+/// A fee bump uses those of its inner transaction, because the fee source
+/// consumes no sequence. A muxed source gives its G account, which owns the
+/// sequence.
 pub(crate) fn replay_identity(
     envelope: &TransactionEnvelope,
 ) -> Result<(String, i64), WalletError> {
@@ -2564,22 +2174,25 @@ pub(crate) fn replay_identity(
 #[path = "submit_destination_tests.rs"]
 pub(crate) mod destination_tests;
 
-/// Every payment operation's complete destination and transaction index.
-///
-/// Fee bumps read their inner transaction. Legacy envelopes return an empty list.
+/// The operations of the envelope. A fee bump gives those of its inner
+/// transaction. A legacy envelope gives none, because the wallet never sends one.
+pub(crate) fn envelope_operations(envelope: &TransactionEnvelope) -> &[Operation] {
+    match envelope {
+        TransactionEnvelope::Tx(v1) => &v1.tx.operations,
+        TransactionEnvelope::TxFeeBump(fb) => {
+            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fb.tx.inner_tx;
+            &inner.tx.operations
+        }
+        TransactionEnvelope::TxV0(_) => &[],
+    }
+}
+
+/// The destination of each payment operation with its index.
 #[must_use]
 pub(crate) fn payment_operation_destinations(
     envelope: &TransactionEnvelope,
 ) -> Vec<OperationDestination> {
-    let tx = match envelope {
-        TransactionEnvelope::Tx(v1) => &v1.tx,
-        TransactionEnvelope::TxFeeBump(fb) => {
-            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fb.tx.inner_tx;
-            &inner.tx
-        }
-        TransactionEnvelope::TxV0(_) => return Vec::new(),
-    };
-    tx.operations
+    envelope_operations(envelope)
         .iter()
         .enumerate()
         .filter_map(|(index, operation)| {
@@ -2597,10 +2210,8 @@ pub(crate) fn payment_operation_destinations(
         .collect()
 }
 
-/// Summarizes the destinations extracted by `payment_operation_destinations`.
-///
-/// Returns `None` without an M destination, `Single` when all destinations
-/// share one M address, and `PerOperation` for any other M-containing set.
+/// The destinations a receipt stores, or `None` when no destination is an M
+/// address.
 #[must_use]
 pub(crate) fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     let entries = payment_operation_destinations(envelope);
@@ -2620,18 +2231,16 @@ pub(crate) fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDes
     PaymentDestinations::PerOperation(entries)
 }
 
-/// Computes SHA-256 over the supplied base64 string's bytes, including surrounding whitespace.
+/// The SHA-256 of the base64 text, which keys receipts and window reservations.
 ///
-/// This exact string identity keys submission receipts and window reservations.
-/// It differs from the canonical network transaction hash returned by
-/// [`compute_local_tx_hash_hex`]. Decoding may trim input; this hash does not.
+/// It is not the transaction hash; [`compute_local_tx_hash_hex`] gives that.
+/// The text is hashed as it is, so surrounding whitespace changes the key.
 #[must_use]
 pub fn envelope_hash_hex(envelope_xdr: &str) -> String {
     use sha2::{Digest as _, Sha256};
     bytes_to_hex(&Sha256::digest(envelope_xdr.as_bytes()))
 }
 
-/// Parses a 64-character hex transaction hash into its raw bytes.
 fn tx_hash_bytes(hex: &str) -> Result<[u8; 32], WalletError> {
     stellar_agent_core::hex::decode_hex32(hex).map_err(|e| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -2640,57 +2249,34 @@ fn tx_hash_bytes(hex: &str) -> Result<[u8; 32], WalletError> {
     })
 }
 
-/// Returns true if the URL appears to target Stellar mainnet / pubnet.
+/// Finds the known mainnet names in the host, because a path or a query names no
+/// network. A URL without a readable host is searched as a whole.
 ///
-/// Best-effort heuristic for the second-layer mainnet guard. Catches
-/// programmatic callers that supply a mainnet RPC URL regardless of how
-/// the network passphrase is configured.
+/// It is only a second guard; the endpoint probe decides the network.
 fn is_mainnet_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    // Known SDF mainnet RPC hostnames.
+    let parsed = url::Url::parse(url).ok();
+    let lower = parsed
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or(url)
+        .to_lowercase();
     lower.contains("mainnet.stellar")
         || lower.contains("horizon.stellar.org")
         || lower.contains("pubnet")
 }
 
-/// Refuses a ledger write declared for mainnet or aimed at a mainnet-pattern
-/// endpoint.
+/// Refuses a write that declares mainnet or aims at a known mainnet URL. It
+/// sends no request.
 ///
-/// Two local checks run, and either one refuses:
-///
-/// - `network_passphrase` equals the mainnet passphrase. This is the primary
-///   check, and it holds for any provider whatever its hostname.
-/// - `rpc_url` matches a known mainnet host pattern (`mainnet.stellar`,
-///   `horizon.stellar.org`, or `pubnet`, compared case-insensitively). This
-///   heuristic complements the passphrase check for a mainnet endpoint paired
-///   with another network's passphrase.
-///
-/// Neither check establishes which network an endpoint serves. The endpoint
-/// probe in the submit path of [`submit_transaction_and_wait`] remains the
-/// check that an endpoint is what it claims. The function performs no I/O.
+/// The URL check catches a mainnet endpoint under another network's passphrase.
+/// It looks for `mainnet.stellar`, `horizon.stellar.org` or `pubnet` in the
+/// host, in either letter case, and in the whole URL when no host can be read.
+/// Passing it does not show which network an endpoint serves;
+/// [`submit_transaction_and_wait`] asks the endpoint.
 ///
 /// # Errors
 ///
-/// [`NetworkError::MainnetWriteForbidden`] if either check holds.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::error::NetworkError;
-/// use stellar_agent_network::refuse_mainnet_write;
-///
-/// let testnet = "Test SDF Network ; September 2015";
-/// let mainnet = "Public Global Stellar Network ; September 2015";
-/// assert!(refuse_mainnet_write(testnet, "https://soroban-testnet.stellar.org").is_ok());
-/// assert!(matches!(
-///     refuse_mainnet_write(mainnet, "https://soroban-testnet.stellar.org"),
-///     Err(NetworkError::MainnetWriteForbidden)
-/// ));
-/// assert!(matches!(
-///     refuse_mainnet_write(testnet, "https://rpc.pubnet.example.org"),
-///     Err(NetworkError::MainnetWriteForbidden)
-/// ));
-/// ```
+/// [`NetworkError::MainnetWriteForbidden`] when either check matches.
 pub fn refuse_mainnet_write(network_passphrase: &str, rpc_url: &str) -> Result<(), NetworkError> {
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(NetworkError::MainnetWriteForbidden);
@@ -2701,11 +2287,8 @@ pub fn refuse_mainnet_write(network_passphrase: &str, rpc_url: &str) -> Result<(
     Ok(())
 }
 
-/// Redacts a transaction hash to first-8-last-8 format for log emission.
-/// Counts Unicode characters and preserves inputs of at most 16 characters.
-///
-/// Exported so `stellar-agent-cli` can reuse this without maintaining a
-/// duplicate implementation.
+/// Shortens a transaction hash to its first and last eight characters for a
+/// log. A text of at most 16 characters stays as it is.
 pub fn redact_tx_hash(hash: &str) -> String {
     let chars: Vec<char> = hash.chars().collect();
     if chars.len() > 16 {
@@ -2717,14 +2300,7 @@ pub fn redact_tx_hash(hash: &str) -> String {
     }
 }
 
-/// Maps a `sendTransaction` RPC error to a [`WalletError`].
-///
-/// `timeout_secs` is the actual caller-configured timeout, used in the
-/// `RpcTimeout` variant so the value is accurate rather than hardcoded.
-///
-/// Every text field is scrubbed with [`RpcEndpoint::scrub`] before it enters
-/// the error, because the client's submission-failure message and the error
-/// display both carry server text.
+/// Maps a failed send. The text can come from the server, so it is scrubbed.
 fn map_send_error(
     e: &stellar_rpc_client::Error,
     url: &RpcEndpoint,
@@ -2740,13 +2316,7 @@ fn map_send_error(
     }
 }
 
-/// Maps a generic RPC error to [`WalletError`].
-///
-/// `timeout_secs` is the actual caller-configured timeout, used in the
-/// `RpcTimeout` variant so the value is accurate rather than hardcoded.
-///
-/// Every text field takes the error display scrubbed with
-/// [`RpcEndpoint::scrub`], because that display can carry server text.
+/// Maps a failed request. The text can come from the server, so it is scrubbed.
 fn map_rpc_error_generic(
     e: &stellar_rpc_client::Error,
     url: &RpcEndpoint,
@@ -2761,31 +2331,21 @@ fn map_rpc_error_generic(
         RpcErr::Xdr(_) => WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: url.scrub_display(e),
         }),
-        _ => WalletError::Network(rpc_unreachable(url, "", e)),
+        _ => WalletError::Network(rpc_call_error(url, "", e)),
     }
 }
 
-/// Maps a `FAILED` `getTransaction` answer to its typed [`WalletError`].
+/// Maps an endpoint's own `FAILED` answer to its error.
 ///
-/// Decodes the answer's result XDR and delegates to [`map_failed_result`].
-/// A result that does not decode yields [`LedgerError::OpFailed`] with op
-/// `unknown` and a reason naming the undecodable result, the variant
-/// [`map_failed_result`] gives an absent result, so the stable code stays
-/// `ledger.op_failed`. The reason is the display of the typed decode error
-/// [`TransactionRecord::result`] returns: wallet-formatted text around the
-/// XDR decoder's own error message, which carries no bytes from the response,
-/// so its length is bounded by construction. For an endpoint's own `FAILED`
-/// answer, as ordinary submission and its callers read it, the mapping is the
-/// reported failure either way. An oracle's `FAILED` answer under an
-/// authorized submission counts only after [`usable_oracle_failure`] admits
-/// it, so a missing or undecodable result never reaches this mapping there.
-///
-/// Every `FAILED` arm that reads an endpoint's own `getTransaction` answer
-/// calls this, so the returned error and a receipt's `Failed { code }`
-/// derive from one path.
-pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
+/// An undecodable result still reports a failure on chain, with the code
+/// `ledger.op_failed`. The returned error and a receipt's failure code both
+/// come from this mapping, so they agree.
+pub(crate) fn map_failed_record(
+    record: &TransactionRecord,
+    envelope: Option<&TransactionEnvelope>,
+) -> WalletError {
     match record.result() {
-        Ok(result) => map_failed_result(result.as_ref()),
+        Ok(result) => map_failed_result(result.as_ref(), envelope),
         Err(e) => WalletError::Ledger(LedgerError::OpFailed {
             op: "unknown".to_owned(),
             result_code: format!("undecodable result XDR: {e}"),
@@ -2793,17 +2353,20 @@ pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
     }
 }
 
-/// Maps a FAILED response's typed transaction result to [`WalletError`].
+/// Maps the result of a failed transaction to its error.
 ///
-/// `TxBadSeq` returns [`SubmissionError::SequenceNumberStale`].
-/// `TxFeeBumpInnerFailed` returns [`SubmissionError::FeeBumpInnerRejected`],
-/// carrying only the inner variant name and a first-eight/last-eight hash.
-/// `TxFeeBumpInnerSuccess` in a FAILED response maps to [`LedgerError::OpFailed`].
+/// A failed transaction can hold successful results before the operation that
+/// failed it, so the first failed operation is reported. An inner failure of a
+/// fee bump gives only the name of its code and a shortened hash.
 ///
-/// Ordinary confirmation and idempotent polling or recovery use `map_failed_record`.
-/// Authorized confirmation supplies a validated oracle result directly.
-/// These callers derive the reported failure code from the returned error.
-pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletError {
+/// `envelope` is the one that the wallet sent, never one of an answer. A result
+/// can omit the operation name, so the operation at the same index supplies
+/// it. A payment there can also supply the account and asset. Inside a fee bump,
+/// the envelope supplies the operation name and any underfunded payment asset.
+pub(crate) fn map_failed_result(
+    result: Option<&TransactionResult>,
+    envelope: Option<&TransactionEnvelope>,
+) -> WalletError {
     let Some(result) = result else {
         return WalletError::Ledger(LedgerError::OpFailed {
             op: "unknown".to_owned(),
@@ -2813,40 +2376,37 @@ pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletErr
 
     match &result.result {
         TransactionResultResult::TxSuccess(_ops) => {
-            // Shouldn't reach here if status == FAILED, but handle defensively.
+            // A success result contradicts the `FAILED` status.
             WalletError::Ledger(LedgerError::OpFailed {
                 op: "unknown".to_owned(),
                 result_code: "FAILED_with_TxSuccess_result (unexpected)".to_owned(),
             })
         }
-        // Typed TxBadSeq arm: maps to SequenceNumberStale so callers can match
-        // the stable code "submission.sequence_number_stale" rather than
-        // substring-matching Debug output.
+        // Callers match the code `submission.sequence_number_stale`.
         TransactionResultResult::TxBadSeq => {
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         }
         TransactionResultResult::TxFailed(ops) => {
-            // Inspect the first operation result using typed enum matching.
-            // Avoids fragile Debug-string inspection.
-            if let Some(first_op) = ops.first() {
-                map_operation_result(first_op)
+            if let Some((index, failed_op)) = ops
+                .iter()
+                .enumerate()
+                .find(|(_, op)| !operation_succeeded(op))
+            {
+                let operation =
+                    envelope.and_then(|envelope| envelope_operations(envelope).get(index));
+                map_operation_result(failed_op, envelope, operation)
             } else {
                 WalletError::Ledger(LedgerError::OpFailed {
                     op: "unknown".to_owned(),
-                    result_code: "TxFailed (no op results)".to_owned(),
+                    result_code: if ops.is_empty() {
+                        "TxFailed (no op results)"
+                    } else {
+                        "TxFailed (no failed op result)"
+                    }
+                    .to_owned(),
                 })
             }
         }
-        // Fee-bump inner-failed arm: maps to FeeBumpInnerRejected.
-        //
-        // `InnerTransactionResultPair.result.result` carries the
-        // `InnerTransactionResultResult` discriminant.  We emit ONLY the
-        // variant NAME, no op-level detail, to avoid leaking secret
-        // operation inputs.
-        //
-        // `TxFeeBumpInnerSuccess` is the corresponding success case; its
-        // presence in the FAILED status branch should not occur in practice
-        // but we map it defensively.
         TransactionResultResult::TxFeeBumpInnerFailed(pair) => {
             let inner_result_code = inner_result_code_name(&pair.result.result);
             let inner_tx_hash_redacted = redact_tx_hash(&bytes_to_hex(&pair.transaction_hash.0));
@@ -2855,10 +2415,6 @@ pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletErr
                 inner_tx_hash_redacted,
             })
         }
-        // Fee-bump inner-success in FAILED branch: against stellar-rpc 26.x, inner-applied
-        // fee-bumps surface as status:SUCCESS, never FAILED (stellar-go confirms this).
-        // Mapped defensively to OpFailed to avoid silently masking an unexpected
-        // protocol change. Retention/reorg handling prevents double-apply on a genuine retry.
         TransactionResultResult::TxFeeBumpInnerSuccess(_pair) => {
             WalletError::Ledger(LedgerError::OpFailed {
                 op: "fee_bump".to_owned(),
@@ -2872,23 +2428,12 @@ pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletErr
     }
 }
 
-/// Returns the public enum-variant NAME of an [`InnerTransactionResultResult`]
-/// discriminant without including any operation-level detail.
+/// The name of an inner result code.
 ///
-/// The variant name is a public protocol constant; the `OperationResult`
-/// payloads inside `TxSuccess`/`TxFailed` may embed account IDs or amounts
-/// that must not appear in error messages.
-///
-/// # Stable wire contract
-///
-/// The strings returned by this function are surfaced in
-/// [`SubmissionError::FeeBumpInnerRejected`]'s `inner_result_code` field,
-/// which is part of the stable wire contract for that error variant.  Callers
-/// and downstream tools may match on these strings; rename only with a
-/// `Changed` CHANGELOG entry and a major-version bump.
+/// Operation results can hold account IDs and amounts, so an error names only
+/// the code. Callers match on these names in
+/// [`SubmissionError::FeeBumpInnerRejected`]; a changed name breaks them.
 fn inner_result_code_name(result: &InnerTransactionResultResult) -> String {
-    // Match each variant and return its canonical XDR-spec name.
-    // The names are the exact discriminant strings used in the XDR union definition.
     match result {
         InnerTransactionResultResult::TxSuccess(_) => "TxSuccess",
         InnerTransactionResultResult::TxFailed(_) => "TxFailed",
@@ -2912,33 +2457,118 @@ fn inner_result_code_name(result: &InnerTransactionResultResult) -> String {
     .to_owned()
 }
 
-/// Maps a single [`OperationResult`] to a typed [`WalletError`] ledger error.
-///
-/// Uses typed enum matching on `OperationResultTr::Payment(PaymentResult::*)`
-/// so the mapping is stable against upstream XDR Debug-format changes.
-fn map_operation_result(op: &OperationResult) -> WalletError {
+/// The protocol gives each operation type the result code zero for success.
+fn operation_succeeded(op: &OperationResult) -> bool {
+    let OperationResult::OpInner(result) = op else {
+        return false;
+    };
+    let code = match result {
+        OperationResultTr::CreateAccount(r) => i32::from(r.discriminant()),
+        OperationResultTr::Payment(r) => i32::from(r.discriminant()),
+        OperationResultTr::PathPaymentStrictReceive(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageSellOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::CreatePassiveSellOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::SetOptions(r) => i32::from(r.discriminant()),
+        OperationResultTr::ChangeTrust(r) => i32::from(r.discriminant()),
+        OperationResultTr::AllowTrust(r) => i32::from(r.discriminant()),
+        OperationResultTr::AccountMerge(r) => i32::from(r.discriminant()),
+        OperationResultTr::Inflation(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageData(r) => i32::from(r.discriminant()),
+        OperationResultTr::BumpSequence(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageBuyOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::PathPaymentStrictSend(r) => i32::from(r.discriminant()),
+        OperationResultTr::CreateClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::ClaimClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::BeginSponsoringFutureReserves(r) => i32::from(r.discriminant()),
+        OperationResultTr::EndSponsoringFutureReserves(r) => i32::from(r.discriminant()),
+        OperationResultTr::RevokeSponsorship(r) => i32::from(r.discriminant()),
+        OperationResultTr::Clawback(r) => i32::from(r.discriminant()),
+        OperationResultTr::ClawbackClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::SetTrustLineFlags(r) => i32::from(r.discriminant()),
+        OperationResultTr::LiquidityPoolDeposit(r) => i32::from(r.discriminant()),
+        OperationResultTr::LiquidityPoolWithdraw(r) => i32::from(r.discriminant()),
+        OperationResultTr::InvokeHostFunction(r) => i32::from(r.discriminant()),
+        OperationResultTr::ExtendFootprintTtl(r) => i32::from(r.discriminant()),
+        OperationResultTr::RestoreFootprint(r) => i32::from(r.discriminant()),
+    };
+    code == 0
+}
+
+/// Stands in an error for a value that the sent envelope does not give, or for an
+/// asset with an invalid code.
+const UNKNOWN_PAYMENT_FIELD: &str = "unknown";
+
+/// The destination, source, and asset of the failed payment, with addresses in
+/// short form. `None` for a fee bump, a legacy envelope, and any other operation.
+fn failed_payment_names(
+    envelope: Option<&TransactionEnvelope>,
+    operation: Option<&Operation>,
+) -> Option<(String, String, String)> {
+    use crate::operation_entry::muxed_strkey;
+
+    let TransactionEnvelope::Tx(v1) = envelope? else {
+        return None;
+    };
+    let operation = operation?;
+    let OperationBody::Payment(payment) = &operation.body else {
+        return None;
+    };
+    let source = operation
+        .source_account
+        .as_ref()
+        .unwrap_or(&v1.tx.source_account);
+    let asset =
+        strict_asset_string(&payment.asset).unwrap_or_else(|_| UNKNOWN_PAYMENT_FIELD.to_owned());
+    let asset = match asset.split_once(':') {
+        Some((code, issuer)) => format!("{code}:{}", redact_strkey_first5_last5(issuer)),
+        None => asset,
+    };
+    Some((
+        redact_strkey_first5_last5(&muxed_strkey(&payment.destination)),
+        redact_strkey_first5_last5(&muxed_strkey(source)),
+        asset,
+    ))
+}
+
+fn map_operation_result(
+    op: &OperationResult,
+    envelope: Option<&TransactionEnvelope>,
+    operation: Option<&Operation>,
+) -> WalletError {
     match op {
         OperationResult::OpInner(OperationResultTr::Payment(payment_result)) => {
             match payment_result {
                 PaymentResult::Underfunded => {
-                    WalletError::Ledger(LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: "unknown".to_owned(),
-                        need: "unknown".to_owned(),
-                    })
+                    let asset = match operation.map(|operation| &operation.body) {
+                        Some(OperationBody::Payment(payment)) => {
+                            strict_asset_string(&payment.asset).ok()
+                        }
+                        _ => None,
+                    };
+                    WalletError::Ledger(LedgerError::PaymentUnderfunded { asset })
                 }
-                PaymentResult::NoTrust => WalletError::Ledger(LedgerError::TrustlineMissing {
-                    asset: "unknown".to_owned(),
-                    account: "destination".to_owned(),
-                }),
-                PaymentResult::SrcNoTrust => WalletError::Ledger(LedgerError::TrustlineMissing {
-                    asset: "unknown".to_owned(),
-                    account: "source".to_owned(),
-                }),
+                PaymentResult::NoTrust | PaymentResult::SrcNoTrust => {
+                    let (destination, source, asset) = failed_payment_names(envelope, operation)
+                        .unwrap_or_else(|| {
+                            (
+                                "destination".into(),
+                                "source".into(),
+                                UNKNOWN_PAYMENT_FIELD.into(),
+                            )
+                        });
+                    let account = if matches!(payment_result, PaymentResult::SrcNoTrust) {
+                        source
+                    } else {
+                        destination
+                    };
+                    WalletError::Ledger(LedgerError::TrustlineMissing { asset, account })
+                }
                 PaymentResult::NoDestination => {
-                    WalletError::Ledger(LedgerError::DestinationInvalid {
-                        destination: "unknown".to_owned(),
-                    })
+                    let destination = failed_payment_names(envelope, operation).map_or_else(
+                        || UNKNOWN_PAYMENT_FIELD.to_owned(),
+                        |(destination, _, _)| destination,
+                    );
+                    WalletError::Ledger(LedgerError::DestinationInvalid { destination })
                 }
                 other => WalletError::Ledger(LedgerError::OpFailed {
                     op: "Payment".to_owned(),
@@ -2946,24 +2576,299 @@ fn map_operation_result(op: &OperationResult) -> WalletError {
                 }),
             }
         }
-        OperationResult::OpBadAuth => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: "op_bad_auth".to_owned(),
-        }),
-        OperationResult::OpNoAccount => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: "op_no_account".to_owned(),
-        }),
-        other => WalletError::Ledger(LedgerError::OpFailed {
-            op: "unknown".to_owned(),
-            result_code: format!("{other:?}"),
-        }),
+        OperationResult::OpInner(OperationResultTr::ChangeTrust(
+            stellar_xdr::ChangeTrustResult::InvalidLimit,
+        )) => WalletError::Ledger(LedgerError::TrustlineLimitInvalid),
+        other => {
+            let name = match other {
+                OperationResult::OpInner(result) => result.name(),
+                _ => operation.map_or("unknown", |sent| sent.body.name()),
+            };
+            let result_code = match other {
+                OperationResult::OpBadAuth => "op_bad_auth".to_owned(),
+                OperationResult::OpNoAccount => "op_no_account".to_owned(),
+                _ => format!("{other:?}"),
+            };
+            WalletError::Ledger(LedgerError::OpFailed {
+                op: name.to_owned(),
+                result_code,
+            })
+        }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod failed_operation_names {
+    use super::destination_tests::*;
+    use super::failed_result_tests::{payment as result, tx_failed_of};
+    use super::{PaymentResult, TransactionEnvelope, redact_strkey_first5_last5 as short};
+
+    fn assert_names(
+        envelope: Option<&TransactionEnvelope>,
+        index: usize,
+        names: Option<(&str, &str, &str)>,
+    ) {
+        let error = |failure| {
+            let mut results = vec![result(PaymentResult::Success); index];
+            results.push(result(failure));
+            tx_failed_of(results, envelope).to_string()
+        };
+        let (destination, source, asset) = names.unwrap_or(("destination", "source", "unknown"));
+        for (failure, account) in [
+            (PaymentResult::NoTrust, destination),
+            (PaymentResult::SrcNoTrust, source),
+        ] {
+            assert_eq!(
+                error(failure),
+                format!("account '{account}' is missing a trustline for asset '{asset}'")
+            );
+        }
+        let destination = names.map_or("unknown", |(destination, _, _)| destination);
+        assert_eq!(
+            error(PaymentResult::NoDestination),
+            format!("destination '{destination}' is not a valid destination for this operation")
+        );
+    }
+
+    fn transaction_source() -> String {
+        short(&stellar_strkey::ed25519::PublicKey(TRANSACTION_SOURCE).to_string())
+    }
+
+    #[test]
+    fn the_second_payment_names_its_destination_transaction_source_and_short_issuer() {
+        let envelope = envelope_for_destinations(vec![
+            payment(&muxed_destination(1)),
+            issued_payment(*b"USDC"),
+        ]);
+        let issuer = stellar_strkey::ed25519::PublicKey(ISSUER).to_string();
+        assert_names(
+            Some(&envelope),
+            1,
+            Some((
+                &short(&plain_destination()),
+                &transaction_source(),
+                &format!("USDC:{}", short(&issuer)),
+            )),
+        );
+    }
+
+    #[test]
+    fn a_native_payment_names_the_muxed_destination_and_operation_source() {
+        let destination = muxed_destination(1);
+        let source = muxed_destination(2);
+        let mut operation = payment(&destination);
+        operation.source_account = Some(payment_account(&source));
+        let envelope = envelope_for_destinations(vec![operation]);
+        assert_names(
+            Some(&envelope),
+            0,
+            Some((&short(&destination), &short(&source), "XLM")),
+        );
+    }
+
+    #[test]
+    fn a_control_character_leaves_only_the_asset_unknown() {
+        let envelope = envelope_for_destinations(vec![issued_payment(*b"US\nC")]);
+        assert_names(
+            Some(&envelope),
+            0,
+            Some((
+                &short(&plain_destination()),
+                &transaction_source(),
+                "unknown",
+            )),
+        );
+    }
+
+    #[test]
+    fn without_a_matching_v1_payment_the_names_are_placeholders() {
+        let inner = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
+        for envelope in [
+            None,
+            Some(fee_bump(inner.clone())),
+            Some(legacy(inner)),
+            Some(envelope_for_destinations(vec![])),
+            Some(envelope_for_destinations(vec![nonpayment()])),
+        ] {
+            assert_names(envelope.as_ref(), 0, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod failed_result_tests {
+    #![allow(
+        clippy::unwrap_used,
+        reason = "test-only; unwrap on fixed fixtures is idiomatic in unit tests"
+    )]
+
+    use stellar_xdr::{ChangeTrustResult, CreateAccountResult, TransactionResultExt, VecM};
+
+    use super::destination_tests::{
+        ISSUER, envelope_for_destinations, fee_bump, issued_payment, plain_destination,
+    };
+    use super::*;
+
+    pub(super) fn payment(result: PaymentResult) -> OperationResult {
+        OperationResult::OpInner(OperationResultTr::Payment(result))
+    }
+
+    /// The error a `TxFailed` result with `ops` maps to.
+    fn tx_failed(ops: Vec<OperationResult>) -> WalletError {
+        tx_failed_of(ops, None)
+    }
+
+    pub(super) fn tx_failed_of(
+        ops: Vec<OperationResult>,
+        envelope: Option<&TransactionEnvelope>,
+    ) -> WalletError {
+        let ops: VecM<OperationResult> = ops.try_into().unwrap();
+        map_failed_result(
+            Some(&TransactionResult {
+                fee_charged: 100,
+                result: TransactionResultResult::TxFailed(ops),
+                ext: TransactionResultExt::V0,
+            }),
+            envelope,
+        )
+    }
+
+    /// An underfunded payment names the asset of the operation at the failed
+    /// index, under one code.
+    #[test]
+    fn an_underfunded_payment_names_the_asset_of_its_operation() {
+        let issuer = stellar_strkey::ed25519::PublicKey(ISSUER);
+        let usdc = issued_payment(*b"USDC");
+        let xlm = destination_tests::payment(&plain_destination());
+        let first = vec![payment(PaymentResult::Underfunded)];
+        let second = vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ];
+        let of_usdc = format!("insufficient balance of USDC:{issuer}");
+        let issued = envelope_for_destinations(vec![usdc.clone()]);
+        for (results, envelope, text) in [
+            (&first, fee_bump(issued.clone()), of_usdc.as_str()),
+            (&first, issued, of_usdc.as_str()),
+            (
+                &first,
+                envelope_for_destinations(vec![xlm.clone()]),
+                "insufficient balance of XLM",
+            ),
+            (
+                &second,
+                envelope_for_destinations(vec![xlm, usdc]),
+                of_usdc.as_str(),
+            ),
+            (
+                &first,
+                envelope_for_destinations(vec![]),
+                "insufficient balance of the payment's asset",
+            ),
+        ] {
+            let error = tx_failed_of(results.clone(), Some(&envelope));
+            assert_eq!(error.code(), "ledger.insufficient_balance");
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_payment_failing_after_successful_payments_sets_the_code() {
+        let second = tx_failed(vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(second.code(), "ledger.insufficient_balance");
+
+        let third = tx_failed(vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(third.code(), "ledger.insufficient_balance");
+    }
+
+    #[test]
+    fn successful_operations_of_other_types_are_skipped_and_the_first_failure_wins() {
+        let after_change_trust = tx_failed(vec![
+            OperationResult::OpInner(OperationResultTr::ChangeTrust(ChangeTrustResult::Success)),
+            payment(PaymentResult::NoTrust),
+        ]);
+        assert_eq!(after_change_trust.code(), "ledger.trustline_missing");
+
+        let two_failures = tx_failed(vec![
+            OperationResult::OpInner(OperationResultTr::CreateAccount(
+                CreateAccountResult::Success,
+            )),
+            payment(PaymentResult::NoTrust),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(two_failures.code(), "ledger.trustline_missing");
+    }
+
+    #[test]
+    fn failed_operation_uses_the_result_then_the_sent_body() {
+        let sent = envelope_for_destinations(vec![issued_payment(*b"USDC")]);
+        let change = |result| OperationResult::OpInner(OperationResultTr::ChangeTrust(result));
+        let invalid = tx_failed(vec![change(ChangeTrustResult::InvalidLimit)]);
+        assert_eq!(invalid.code(), "ledger.trustline_limit_invalid");
+        assert_eq!(
+            invalid.message(),
+            stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT
+        );
+
+        for (result, envelope, name, code) in [
+            (
+                change(ChangeTrustResult::NoIssuer),
+                Some(&sent),
+                "ChangeTrust",
+                "OpInner(ChangeTrust(NoIssuer))",
+            ),
+            (
+                OperationResult::OpBadAuth,
+                Some(&sent),
+                "Payment",
+                "op_bad_auth",
+            ),
+            (OperationResult::OpBadAuth, None, "unknown", "op_bad_auth"),
+            (
+                OperationResult::OpNoAccount,
+                Some(&sent),
+                "Payment",
+                "op_no_account",
+            ),
+        ] {
+            let error = tx_failed_of(vec![result], envelope);
+            assert_eq!(error.code(), "ledger.op_failed");
+            assert_eq!(
+                error.message(),
+                format!("operation '{name}' failed with result code '{code}'")
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_failed_operation_the_failure_is_generic() {
+        for ops in [
+            vec![],
+            vec![
+                payment(PaymentResult::Success),
+                OperationResult::OpInner(OperationResultTr::ChangeTrust(
+                    ChangeTrustResult::Success,
+                )),
+            ],
+        ] {
+            let error = tx_failed(ops.clone());
+            assert!(
+                matches!(
+                    &error,
+                    WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "unknown"
+                ),
+                "{ops:?}: {error:?}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "submit_shared_tests.rs"]
@@ -2991,12 +2896,11 @@ mod tests {
 
     /// Each submission entry future boxes the workflow future so its stack frame stays bounded.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     fn submission_entry_futures_box_the_workflow() {
-        use crate::mainnet::authorization::{
-            TxSignInner,
-            tests::typed_header::{assemble, inputs},
+        use crate::checked::authorization::tests::typed_header::{
+            inputs, transaction_authorization,
         };
 
         const MAX_OVERHEAD: usize = 1_024;
@@ -3036,14 +2940,9 @@ mod tests {
             );
             drop(sent_by_fut);
 
-            let grant = SubmitGrant::Tx(Authorization::<Testnet, TransactionUse> {
-                header: assemble(context, store, request, minted, audit, present).unwrap(),
-                payload: TxSignInner {
-                    entries: request.holds.clone(),
-                    binding: request.binding.clone(),
-                    _restriction: None,
-                },
-            });
+            let grant = SubmitGrant::Tx(transaction_authorization(
+                context, store, request, minted, audit, present,
+            ));
             let grant_size = std::mem::size_of_val(&grant);
             let authorized_bound = grant_size + MAX_OVERHEAD;
             let authorized_fut = authorized_submission(
@@ -3054,7 +2953,7 @@ mod tests {
                 "Test SDF Network ; September 2015",
                 None,
                 &recorder,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 grant,
             );
             let authorized_size = std::mem::size_of_val(&authorized_fut);
@@ -3067,7 +2966,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring, clock)]
     #[serial_test::serial]
     async fn entry_refuses_unrepresentable_timeout_before_recording() {
         super::shared_tests::authorized_timeout_refuses_before_recording().await;
@@ -3089,14 +2988,14 @@ mod tests {
         assert!(
             matches!(error, WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
             component: "timeout", ref reason,
-        }) if reason == "the timeout is too large to represent as a deadline")
+        }) if *reason == format!("a timeout of {} seconds cannot be represented as a deadline", u64::MAX))
         );
     }
 
     #[test]
     fn authorized_deadline_milliseconds_do_not_saturate() {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
-        let margin = crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+        let margin = crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
         for seconds in [u64::MAX, u64::MAX / 1000 + 1] {
             let signed = SignedTestEnvelope::builder([7; 32])
                 .time_bounds(0, seconds)
@@ -3109,7 +3008,7 @@ mod tests {
             assert!(matches!(
                 authorized_send_by_ms(&envelope),
                 Err(AuthorizedPathError::Refused(
-                    MainnetPrecondition::DeadlineTooFar
+                    CheckedPrecondition::DeadlineTooFar
                 ))
             ));
         }
@@ -3133,7 +3032,7 @@ mod tests {
                 None => assert!(matches!(
                     authorized_send_by_ms(&envelope),
                     Err(AuthorizedPathError::Refused(
-                        MainnetPrecondition::DeadlineMissing
+                        CheckedPrecondition::DeadlineMissing
                     ))
                 )),
             }
@@ -3194,13 +3093,13 @@ mod tests {
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn muxed_contract_authorized_submit_refuses_without_recording() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use crate::mainnet::{MainnetConsumer, test_support::AuthorizedSubmissionFixture};
+        use crate::checked::{CheckedConsumer, test_support::AuthorizedSubmissionFixture};
         let f = AuthorizedSubmissionFixture::new("muxed", 1_800_000_000_000);
         let endpoint = format!("http://{}:9", std::net::Ipv4Addr::LOCALHOST);
         let client = StellarRpcClient::new(&endpoint).unwrap();
@@ -3215,7 +3114,7 @@ mod tests {
             "Public Global Stellar Network ; September 2015",
             None,
             &recorder,
-            MainnetConsumer::CliPay,
+            CheckedConsumer::CliPay,
             grant,
         )
         .await;
@@ -3288,7 +3187,7 @@ mod tests {
         }
     }
 
-    /// An XDR error on the poll step keeps only the echoed host and port.
+    /// The generic mapping of an XDR error keeps only the echoed host and port.
     #[test]
     fn map_rpc_error_generic_scrubs_an_xdr_error() {
         match map_rpc_error_generic(&xdr_error(), &RpcEndpoint::plain(ENDPOINT), 30) {
@@ -3299,8 +3198,8 @@ mod tests {
         }
     }
 
-    /// A JSON-RPC error object on the poll step keeps only the echoed host
-    /// and port in its reason.
+    /// The generic mapping of a JSON-RPC error object keeps only the echoed
+    /// host and port in its reason.
     #[test]
     fn map_rpc_error_generic_scrubs_a_json_rpc_error_object() {
         for (case, raw) in ERROR_OBJECTS {
@@ -3319,6 +3218,11 @@ mod tests {
         assert!(is_mainnet_url("https://mainnet.stellar.org"));
         assert!(is_mainnet_url("https://soroban.mainnet.stellar.org"));
         assert!(is_mainnet_url("https://pubnet.example.org"));
+        assert!(is_mainnet_url("https://RPC.PUBNET.example.org/rpc"));
+        assert!(
+            is_mainnet_url("https://exa mple/pubnet"),
+            "the whole text of an unparsable URL counts"
+        );
     }
 
     #[test]
@@ -3326,6 +3230,10 @@ mod tests {
         assert!(!is_mainnet_url("https://soroban-testnet.stellar.org"));
         assert!(!is_mainnet_url("http://localhost:8000"));
         assert!(!is_mainnet_url("https://horizon-testnet.stellar.org"));
+        assert!(
+            !is_mainnet_url("https://rpc.example.org/pubnet?net=mainnet.stellar"),
+            "only the host names the network"
+        );
     }
 
     #[test]
@@ -3455,27 +3363,12 @@ mod tests {
         );
     }
 
-    /// Typed mapping of PAYMENT_UNDERFUNDED returns `LedgerError::InsufficientBalance`.
-    #[test]
-    fn map_operation_result_underfunded_surfaces_insufficient_balance() {
-        use stellar_xdr::OperationResultTr;
-        let op = OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded));
-        let err = map_operation_result(&op);
-        assert!(
-            matches!(
-                err,
-                WalletError::Ledger(LedgerError::InsufficientBalance { .. })
-            ),
-            "PAYMENT_UNDERFUNDED must map to InsufficientBalance, got: {err:?}"
-        );
-    }
-
     /// Typed map for NO_TRUST surfaces TrustlineMissing.
     #[test]
     fn map_operation_result_no_trust_surfaces_trustline_missing() {
         use stellar_xdr::OperationResultTr;
         let op = OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::NoTrust));
-        let err = map_operation_result(&op);
+        let err = map_operation_result(&op, None, None);
         assert!(
             matches!(
                 err,
@@ -3503,7 +3396,7 @@ mod tests {
             result: TransactionResultResult::TxBadSeq,
             ext: TransactionResultExt::V0,
         };
-        let err = map_failed_result(Some(&result));
+        let err = map_failed_result(Some(&result), None);
         assert!(
             matches!(
                 err,
@@ -3550,7 +3443,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result));
+        let err = map_failed_result(Some(&tx_result), None);
 
         // Must be FeeBumpInnerRejected, not a generic OpFailed.
         let (inner_result_code, inner_tx_hash_redacted) = match &err {
@@ -3632,7 +3525,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result));
+        let err = map_failed_result(Some(&tx_result), None);
         // Must NOT be FeeBumpInnerRejected, the inner tx applied.
         // Maps to the defensive OpFailed arm.
         assert!(
@@ -3676,12 +3569,81 @@ mod tests {
         }
     }
 
+    /// A lost send answer and both error exits of the poll return the hash of
+    /// the sent transaction, with and without a recorder.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_returns_the_hash_without_a_recorder() {
+        let intent = poll_intent();
+        let endpoint = RpcEndpoint::plain(ENDPOINT);
+        let recorder = Outcomes::default();
+        for recorder in [None, Some(&recorder as &dyn SubmissionRecorder)] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut errors = vec![
+                handle_send_failure(
+                    recorder,
+                    &intent,
+                    &stellar_rpc_client::Error::JsonRpc(
+                        jsonrpsee_core::ClientError::RequestTimeout,
+                    ),
+                    false,
+                    &endpoint,
+                    2,
+                    FailureWitness::Primary,
+                )
+                .await,
+            ];
+            for unusable in ["error", "status"] {
+                errors.push(
+                    poll_for_confirmation(
+                        || {
+                            std::future::ready(if unusable == "error" {
+                                Err(stellar_rpc_client::Error::InvalidResponse)
+                            } else {
+                                Ok(answer("UNKNOWN_FUTURE_STATUS"))
+                            })
+                        },
+                        &endpoint,
+                        deadline,
+                        2,
+                        &intent,
+                        None,
+                        [0xcd; 32],
+                        recorder,
+                        None,
+                        FailureWitness::Primary,
+                    )
+                    .await
+                    .unwrap_err(),
+                );
+            }
+            for error in errors {
+                assert!(
+                    matches!(
+                        &error,
+                        WalletError::Submission(SubmissionError::TxTimeout { tx_hash, seconds: 2 })
+                            if *tx_hash == intent.tx_hash
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+        let recorded = recorder.0.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded
+                .iter()
+                .all(|outcome| matches!(outcome, SubmissionOutcome::TransportAfterSend { .. })),
+            "{recorded:?}"
+        );
+    }
+
     #[tokio::test]
     async fn unbound_oracle_failed_answer_reports_uncertainty() {
         let recorder = Outcomes::default();
         let intent = poll_intent();
         let error = settle_failed_answer(
             &answer("FAILED"),
+            None,
             [0xcd; 32],
             FailureWitness::Oracle(Err("the authorization binds no signed oracle host")),
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -3703,7 +3665,8 @@ mod tests {
         let error = handle_send_failure(
             Some(&recorder),
             &poll_intent(),
-            &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadSeq".into()),
+            &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadAuth".into()),
+            true,
             &RpcEndpoint::plain("https://rpc.example.invalid"),
             2,
             FailureWitness::Oracle(Err("the profile names no oracle")),
@@ -3737,7 +3700,7 @@ mod tests {
         ));
         assert!(
             matches!(recorder.0.lock().unwrap().as_slice(), [SubmissionOutcome::NotSent { code, .. }]
-            if code == "network.mainnet_authorization_refused")
+            if code == "network.protected_authorization_refused")
         );
     }
 
@@ -3772,6 +3735,7 @@ mod tests {
                 deadline,
                 1,
                 &intent,
+                None,
                 [0xcd; 32],
                 Some(&recorder),
                 None,
@@ -3821,6 +3785,7 @@ mod tests {
             deadline,
             1,
             &intent,
+            None,
             [0xcd; 32],
             Some(&recorder),
             None,
@@ -3955,6 +3920,7 @@ mod tests {
                     send_deadline,
                     timeout.as_secs(),
                     intent,
+                    None,
                     [0xcd; 32],
                     Some(recorder),
                     None,
@@ -4218,7 +4184,7 @@ mod tests {
         assert_eq!(
             outcomes,
             [SubmissionOutcome::Success {
-                ledger: 7,
+                ledger: Some(7),
                 created_at: None,
             }]
         );
@@ -4298,6 +4264,7 @@ mod tests {
             vec![SubmissionOutcome::Rejected {
                 code: "network.rpc_timeout".to_owned(),
                 error: "past send-by".to_owned(),
+                sequence_unused: false,
             }]
         );
     }
@@ -4836,18 +4803,18 @@ mod tests {
         use wiremock::{Mock, MockServer};
 
         use super::*;
-        use crate::mainnet::authorization::MainnetTxSignAuthorization;
-        use crate::mainnet::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED, TTL_MS};
+        use crate::checked::authorization::MainnetTxSignAuthorization;
+        use crate::checked::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED, TTL_MS};
         use crate::policy_state::DomainBinding;
         use crate::submission_record::WalletSubmissionRecorder;
 
         const NOW: u64 = 1_800_000_000_000;
 
         #[test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         fn detaching_restriction_retains_lease_after_grant_drop() {
-            use stellar_agent_core::mainnet::toolset_grant::{
+            use stellar_agent_core::protected::toolset_grant::{
                 ToolsetGrantEvidence, ToolsetGrantFacts,
             };
             struct Lease(
@@ -4878,7 +4845,7 @@ mod tests {
                 "detach",
             );
             let drops = Arc::new(AtomicUsize::new(0));
-            auth.payload._restriction = Some(crate::mainnet::restriction::ToolsetRestriction::new(
+            auth.payload._restriction = Some(crate::checked::restriction::ToolsetRestriction::new(
                 Box::new(Lease(
                     Arc::clone(&drops),
                     fx.profile.protection_requirements(),
@@ -4994,7 +4961,7 @@ mod tests {
                 Ok(AuthorizationConsumed::new(
                     envelope_hash,
                     content_digest,
-                    crate::mainnet::AuthorizationId::from_bytes(id),
+                    crate::checked::AuthorizationId::from_bytes(id),
                 ))
             }
 
@@ -5271,7 +5238,7 @@ mod tests {
                 &self,
                 client: &StellarRpcClient,
                 passphrase: &str,
-                consumer: MainnetConsumer,
+                consumer: CheckedConsumer,
                 recorder: &CountingRecorder<'_>,
                 authorization: MainnetTxSignAuthorization,
             ) -> Result<SubmissionResult, AuthorizedPathError> {
@@ -5297,7 +5264,7 @@ mod tests {
                 self.submit_with(
                     &self.client,
                     MAINNET_PASSPHRASE,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     recorder,
                     authorization,
                 )
@@ -5331,7 +5298,7 @@ mod tests {
                     MAINNET_PASSPHRASE,
                     None,
                     recorder,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     MainnetSubmitGrant::Tx(self.grant()),
                 )
                 .await
@@ -5373,9 +5340,11 @@ mod tests {
             recorder: &CountingRecorder<'_>,
             result: Result<SubmissionResult, WalletError>,
         ) {
-            match result {
-                Err(WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. })) => {
-                    assert_eq!(tx_hash, case.envelope.tx_hash_hex());
+            let error = result.expect_err("an unresolved submission");
+            assert_eq!(error.signed_request().unwrap().tx_hash, None);
+            match error.inner() {
+                WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) => {
+                    assert_eq!(tx_hash, &case.envelope.tx_hash_hex());
                 }
                 other => panic!("expected the timeout shape, got {other:?}"),
             }
@@ -5389,7 +5358,7 @@ mod tests {
             );
         }
 
-        fn refused(result: Result<SubmissionResult, AuthorizedPathError>) -> MainnetPrecondition {
+        fn refused(result: Result<SubmissionResult, AuthorizedPathError>) -> CheckedPrecondition {
             match result {
                 Err(AuthorizedPathError::Refused(precondition)) => precondition,
                 other => panic!("expected a refusal, got {other:?}"),
@@ -5401,7 +5370,7 @@ mod tests {
         fn assert_not_consumed(
             case: &Case,
             recorder: &CountingRecorder<'_>,
-            id: crate::mainnet::AuthorizationId,
+            id: crate::checked::AuthorizationId,
         ) {
             assert_eq!(recorder.consumes(), 0, "the consumption is not entered");
             assert_eq!(recorder.pre_sends(), 0);
@@ -5409,7 +5378,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         #[cfg(feature = "test-hooks")]
         async fn shared_presend_authorized_append_failure_prevents_send() {
@@ -5442,7 +5411,7 @@ mod tests {
                     MAINNET_PASSPHRASE,
                     None,
                     &recorder,
-                    MainnetConsumer::CliPay,
+                    CheckedConsumer::CliPay,
                     MainnetSubmitGrant::Tx(grant),
                 )
                 .await
@@ -5459,7 +5428,7 @@ mod tests {
                 assert!(
                     case.fx
                         .receipts
-                        .get(&crate::mainnet::digest::envelope_hash_hex(
+                        .get(&crate::checked::digest::envelope_hash_hex(
                             case.envelope.envelope_xdr()
                         ))
                         .unwrap()
@@ -5475,7 +5444,7 @@ mod tests {
 
         /// The valid grant is consumed once and the envelope sent once.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_valid_grant_sends_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5495,7 +5464,7 @@ mod tests {
                 MAINNET_PASSPHRASE,
                 None,
                 &recorder,
-                MainnetConsumer::CliPay,
+                CheckedConsumer::CliPay,
                 MainnetSubmitGrant::Tx(authorization),
             )
             .await
@@ -5526,7 +5495,7 @@ mod tests {
         /// grant is consumed once for both sends.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_resent_envelope_is_consumed_once() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5558,7 +5527,7 @@ mod tests {
         /// A grant for another client of the same endpoint is refused before
         /// any request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_client_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5574,7 +5543,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::EndpointClient
+                CheckedPrecondition::EndpointClient
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
@@ -5583,7 +5552,7 @@ mod tests {
         /// A grant for another endpoint authority is refused before any
         /// request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_for_another_authority_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5600,14 +5569,14 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::EndpointAuthority
+                CheckedPrecondition::EndpointAuthority
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_grant_on_testnet_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5624,20 +5593,20 @@ mod tests {
                     case.submit_with(
                         &case.client,
                         TESTNET_PASSPHRASE,
-                        MainnetConsumer::CliPay,
+                        CheckedConsumer::CliPay,
                         &recorder,
                         authorization,
                     )
                     .await
                 ),
-                MainnetPrecondition::ChainNotMainnet
+                CheckedPrecondition::ChainNotMainnet
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_consumer_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5654,20 +5623,20 @@ mod tests {
                     case.submit_with(
                         &case.client,
                         MAINNET_PASSPHRASE,
-                        MainnetConsumer::McpPay,
+                        CheckedConsumer::McpPay,
                         &recorder,
                         authorization,
                     )
                     .await
                 ),
-                MainnetPrecondition::ConsumerMismatch
+                CheckedPrecondition::ConsumerMismatch
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_not_consumed(&case, &recorder, id);
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_expired_grant_is_refused_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5681,7 +5650,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::Expired
+                CheckedPrecondition::Expired
             );
             assert_eq!(requests(&case.server).await, 0);
             assert_eq!(recorder.consumes(), 0, "the consumption is not entered");
@@ -5691,7 +5660,7 @@ mod tests {
         /// An endpoint that reports another network is refused after the
         /// probe and before any send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_endpoint_on_another_network_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5716,7 +5685,7 @@ mod tests {
 
         /// A grant over another transaction hash is refused before the send.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn another_transaction_hash_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5737,7 +5706,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::TxHash
+                CheckedPrecondition::TxHash
             );
             assert_not_consumed(&case, &recorder, id);
             case.server.verify().await;
@@ -5747,7 +5716,7 @@ mod tests {
         /// signature the network binding accepts, is refused because the
         /// grant's signer did not sign it.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn an_envelope_without_the_grant_signer_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5768,7 +5737,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::SignerKeyMismatch
+                CheckedPrecondition::SignerKeyMismatch
             );
             assert_not_consumed(&case, &recorder, id);
             case.server.verify().await;
@@ -5781,7 +5750,7 @@ mod tests {
         async fn assert_tampered_proof_refused(
             label: &str,
             tamper: Tamper,
-            expected: MainnetPrecondition,
+            expected: CheckedPrecondition,
         ) {
             let case = Case::new(label).await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
@@ -5819,7 +5788,7 @@ mod tests {
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_envelope_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5828,13 +5797,13 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-envelope",
                 Tamper::EnvelopeHash,
-                MainnetPrecondition::BindingMismatch,
+                CheckedPrecondition::BindingMismatch,
             )
             .await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_other_content_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5843,13 +5812,13 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-content",
                 Tamper::ContentDigest,
-                MainnetPrecondition::ContentDigest,
+                CheckedPrecondition::ContentDigest,
             )
             .await;
         }
 
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_proof_of_another_authorization_is_refused_before_the_send() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5858,7 +5827,7 @@ mod tests {
             assert_tampered_proof_refused(
                 "submit-proof-id",
                 Tamper::AuthorizationId,
-                MainnetPrecondition::UnknownAuthorization,
+                CheckedPrecondition::UnknownAuthorization,
             )
             .await;
         }
@@ -5867,7 +5836,7 @@ mod tests {
         /// oracle reports applied settles nothing: the reservation keeps the
         /// debit and the caller gets the timeout shape.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_reports_applied_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5899,17 +5868,14 @@ mod tests {
             case.server.verify().await;
         }
 
-        /// The oracle's own `FAILED` is returned under the code of the
-        /// oracle's result, and the submission stands: a reported failure does
-        /// not release possible spending and writes no failed row.
-        #[tokio::test]
-        #[serial(mainnet_clock)]
-        #[serial]
-        async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
+        async fn confirmed_failure(
+            result: TransactionResultResult,
+        ) -> (WalletError, SignedTestEnvelope) {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let case = Case::new("submit-failed-oracle-failed").await;
+
             mount_answers(
                 &case.server,
                 &case.envelope,
@@ -5920,7 +5886,7 @@ mod tests {
                 transaction_answer(&case.envelope, "FAILED", Some(BAD_SEQ_RESULT_XDR)),
             )
             .await;
-            let oracle_result = result_xdr(TransactionResultResult::TxInsufficientFee);
+            let oracle_result = result_xdr(result);
             let (_oracle_server, oracle) = oracle_answering(transaction_answer(
                 &case.envelope,
                 "FAILED",
@@ -5934,7 +5900,6 @@ mod tests {
                 .await
                 .expect_err("a confirmed failure is returned");
 
-            assert_eq!(error.code(), "ledger.op_failed", "the oracle's code");
             assert_eq!(recorder.outcomes(), ["on_chain_failed"]);
             assert!(case.reservation_is_open(), "the reservation stands");
             assert_eq!(case.receipt_status(), ReceiptStatus::Pending);
@@ -5946,6 +5911,35 @@ mod tests {
             let log = std::fs::read_to_string(&case.fx.profile.audit_log_path).unwrap();
             assert!(!log.contains("submission.sequence_number_stale"), "{log}");
             case.server.verify().await;
+            (error, case.envelope)
+        }
+
+        /// The oracle's own `FAILED` is returned under the code of the
+        /// oracle's result, and the submission stands: a reported failure does
+        /// not release possible spending and writes no failed row.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_failed_confirmation_the_oracle_confirms_returns_the_oracle_code_and_stands() {
+            let (error, _) = confirmed_failure(TransactionResultResult::TxInsufficientFee).await;
+            assert_eq!(error.code(), "ledger.op_failed", "the oracle's code");
+        }
+
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_missing_trustline_confirmed_by_the_oracle_names_the_destination_and_asset() {
+            let result = TransactionResultResult::TxFailed(
+                vec![failed_result_tests::payment(PaymentResult::NoTrust)]
+                    .try_into()
+                    .unwrap(),
+            );
+            let (error, envelope) = confirmed_failure(result).await;
+            let destination = redact_strkey_first5_last5(envelope.destination());
+            assert_eq!(
+                error.inner().to_string(),
+                format!("account '{destination}' is missing a trustline for asset 'XLM'")
+            );
         }
 
         /// Submits under a grant of `fx` whose primary answers `FAILED` and
@@ -5980,7 +5974,7 @@ mod tests {
         /// A grant without a signed oracle scope confirms nothing, and its
         /// oracle receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_scope_asks_no_oracle() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5994,7 +5988,7 @@ mod tests {
         /// primary's operator fails the profile's provider rules, confirms
         /// nothing, and receives no request.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle() {
             use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
@@ -6024,7 +6018,7 @@ mod tests {
         /// A `FAILED` confirmation with an oracle whose read fails, and with
         /// no oracle at all, settles nothing.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_without_an_oracle_answer_keeps_the_reservation() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6078,7 +6072,7 @@ mod tests {
         /// `FAILED` for the same hash does not settle the submission, and its
         /// transaction is never asked.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_an_oracle_on_another_network_reports_keeps_the_reservation()
         {
@@ -6117,7 +6111,7 @@ mod tests {
         /// deadline, before the oracle's late `FAILED`, and the reservation
         /// stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_the_oracle_confirms_after_the_deadline_keeps_the_reservation()
          {
@@ -6173,7 +6167,7 @@ mod tests {
         /// deadline, the call returns the timeout shape, the transaction is
         /// never asked, and the reservation stands.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_failed_confirmation_whose_oracle_identity_answers_after_the_deadline_keeps_the_reservation()
          {
@@ -6228,7 +6222,7 @@ mod tests {
         /// mainnet: the reservation and the pending receipt stand, and the
         /// sequence stays held against a second submission.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_send_keeps_the_reservation_and_the_sequence() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6305,14 +6299,14 @@ mod tests {
         /// any request: at exactly the margin, and inside it. Nothing is
         /// recorded and the authorization stays open.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_refuses_inside_the_margin_before_any_request() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
-            for seconds in [MAINNET_SEND_MARGIN_SECONDS, 1] {
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
+            for seconds in [PROTECTED_SEND_MARGIN_SECONDS, 1] {
                 let (envelope, binding) = envelope_due_in(seconds);
                 let case = Case::with_envelope(&format!("submit-margin-{seconds}"), envelope).await;
                 mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
@@ -6322,7 +6316,7 @@ mod tests {
 
                 assert_eq!(
                     refused(case.submit(&recorder, authorization).await),
-                    MainnetPrecondition::DeadlineWithinMargin,
+                    CheckedPrecondition::DeadlineWithinMargin,
                     "{seconds}"
                 );
                 assert_eq!(requests(&case.server).await, 0, "{seconds}");
@@ -6345,15 +6339,15 @@ mod tests {
         /// converted holds are released, the pending row is closed, the
         /// receipt is removed, and the authorization stays used.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_sends_by_the_margin() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
             // The send-by instant lies one second ahead of the fixture clock.
-            let (envelope, binding) = envelope_due_in(MAINNET_SEND_MARGIN_SECONDS + 1);
+            let (envelope, binding) = envelope_due_in(PROTECTED_SEND_MARGIN_SECONDS + 1);
             let case = Case::with_envelope("submit-send-by", envelope).await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
             let mut recorder = case.recorder(None);
@@ -6363,7 +6357,7 @@ mod tests {
 
             assert_eq!(
                 refused(case.submit(&recorder, authorization).await),
-                MainnetPrecondition::DeadlineWithinMargin
+                CheckedPrecondition::DeadlineWithinMargin
             );
             assert_eq!(recorder.consumes(), 1);
             assert_eq!(recorder.outcomes(), ["not_sent"]);
@@ -6390,7 +6384,7 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn authorized_submission_resend_past_margin_keeps_records() {
             use std::sync::atomic::AtomicBool;
@@ -6417,8 +6411,8 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
-            let (envelope, binding) = envelope_due_in(MAINNET_SEND_MARGIN_SECONDS + 1);
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
+            let (envelope, binding) = envelope_due_in(PROTECTED_SEND_MARGIN_SECONDS + 1);
             let case = Case::with_envelope("submit-resend-send-by", envelope).await;
             for (rpc_method, result) in [
                 ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
@@ -6469,15 +6463,15 @@ mod tests {
                 let _ = release_tx.send(());
             })
             .await;
-            assert!(
-                matches!(
-                    &result,
-                    Err(AuthorizedPathError::Wallet(WalletError::Submission(
-                        SubmissionError::TxTimeout { tx_hash, .. }
-                    ))) if tx_hash == case.envelope.tx_hash_hex()
-                ),
-                "{result:?}"
-            );
+            let Err(AuthorizedPathError::Wallet(error)) = &result else {
+                panic!("{result:?}");
+            };
+            assert!(matches!(error.inner(), WalletError::Submission(
+                SubmissionError::TxTimeout { tx_hash, .. }
+            ) if tx_hash == case.envelope.tx_hash_hex()));
+            let reply = stellar_agent_core::Envelope::err(error).error.unwrap();
+            assert!(reply.message.contains("A signed object left"));
+            assert!(reply.details.unwrap()["envelope_hash"].is_string());
             assert_eq!(recorder.consumes(), 1);
             assert_eq!(recorder.outcomes(), ["transport_after_send"]);
             assert!(case.reservation_is_open());
@@ -6491,13 +6485,13 @@ mod tests {
         /// instant: the envelope's deadline less the send margin, in Unix
         /// milliseconds.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn the_intent_carries_the_attempt_send_by() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+            use crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS;
             let case = Case::new("submit-intent-send-by").await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 1).await;
             let recorder = case.recorder(None);
@@ -6509,16 +6503,16 @@ mod tests {
             assert_eq!(
                 recorder.send_bys(),
                 [Some(
-                    (NOW / 1000 + 120) * 1000 - MAINNET_SEND_MARGIN_SECONDS * 1000
+                    (NOW / 1000 + 120) * 1000 - PROTECTED_SEND_MARGIN_SECONDS * 1000
                 )]
             );
             case.server.verify().await;
         }
 
-        /// A refusal leaves the public entry point as the generic mainnet
+        /// A refusal leaves the public entry point as the generic protected
         /// authorization refusal.
         #[tokio::test]
-        #[serial(mainnet_clock)]
+        #[serial(clock)]
         #[serial]
         async fn a_refused_grant_reports_the_authorization_refusal() {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -6536,13 +6530,13 @@ mod tests {
                 MAINNET_PASSPHRASE,
                 None,
                 &recorder,
-                MainnetConsumer::McpPay,
+                CheckedConsumer::McpPay,
                 MainnetSubmitGrant::Tx(case.grant()),
             )
             .await
             .expect_err("another consumer is refused");
 
-            assert_eq!(error.code(), "network.mainnet_authorization_refused");
+            assert_eq!(error.code(), "network.protected_authorization_refused");
             assert_eq!(requests(&case.server).await, 0);
         }
     }

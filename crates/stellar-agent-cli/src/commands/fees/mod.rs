@@ -1,40 +1,35 @@
-//! Fee-related CLI subcommands.
+//! `stellar-agent fees`.
 
-pub mod stats;
+mod stats;
 
 use clap::{Args, Subcommand};
 
-/// `stellar-agent fees ...` command group.
 #[derive(Debug, Args)]
-pub struct FeesArgs {
-    /// Fee subcommand.
+pub(crate) struct FeesArgs {
     #[command(subcommand)]
-    pub command: FeesSubcommand,
+    command: FeesSubcommand,
 }
 
-/// Fee subcommands.
 #[derive(Debug, Subcommand)]
-pub enum FeesSubcommand {
-    /// Fetch Stellar RPC fee statistics.
+enum FeesSubcommand {
+    /// Show recent transaction fees.
+    ///
+    /// The endpoint is `--rpc-url`, else the one of the profile that `--profile` or
+    /// `STELLAR_AGENT_PROFILE` names, else the public testnet endpoint. A protected profile
+    /// refuses `--rpc-url`. Use the answer to choose `--fee` for a payment.
     Stats(stats::FeesStatsArgs),
 }
 
-/// Dispatches the fee command group.
-pub async fn run(args: &FeesArgs) -> i32 {
+pub(crate) async fn run(args: &FeesArgs) -> i32 {
     match &args.command {
         FeesSubcommand::Stats(stats_args) => stats::run(stats_args).await,
     }
 }
 
 impl FeesArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// The value of `--profile`. When it is absent, `fees stats` and the startup advisory both use
+    /// `STELLAR_AGENT_PROFILE`. Without that, `fees stats` uses no profile, but the advisory scans
+    /// `"default"`.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             FeesSubcommand::Stats(a) => a.profile.as_deref(),

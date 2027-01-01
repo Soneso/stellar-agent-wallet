@@ -2,22 +2,17 @@
 # Offline self-test of preflight.sh.
 #
 # Builds a scratch Git repository with one commit on main. It holds copies of
-# the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, eight crate
+# the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, seven crate
 # sources, and the cap85-beacon record of the smart-account crate. It also
-# holds .github, scripts/deploy, CHANGELOG.md, CONTRIBUTING.md, the building
-# guide, and the skill.
+# holds .github, scripts/deploy, changelog.d, CHANGELOG.md, CONTRIBUTING.md,
+# a page, and the skill.
 # Each case copies that repository onto a branch. Scoped cases use main;
 # base cases use the default base, and quick cases resolve no base.
 #
-# Planning cases compare the whole --list output with the expected gates. The
-# package cases pin the clippy, rustdoc, and test packages, and check them
-# against the fixture manifests with a TOML reader of their own; the
-# --no-suites cases pin their doctest commands literally. Execution
-# cases run preflight.sh on a PATH with only the driver's tools and logging shims
-# for python3, bash, cargo, actionlint, and shellcheck, and the scripts that
-# preflight.sh executes by path are logging stubs. Source-mode cases run the
-# real skill source and archive commands on isolated files. Cargo, actionlint,
-# and shellcheck do not run.
+# Planning cases compare the whole --list output with the expected gates.
+# Execution cases run preflight.sh with logging stubs for the gate tools and
+# scripts. Source-mode cases run the real skill source and archive commands on
+# isolated files. Cargo, actionlint, and shellcheck do not run.
 #
 # The drift case checks the registry against the workflows. Every CI step
 # that a registry entry names exists exactly once in its job and runs a
@@ -78,13 +73,15 @@ skill-source-stale skill-source-cr skill-source-link skill-source-symlink skill-
 skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk skill-archive-list-failed shell-exit-sentinels package-skill-script"
 CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
-CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools"
+CASES+=" changelog-only-script"
+CASES+=" sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs license-inputs"
 CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
 CASES+=" no-suites-usage no-suites-featureless drift-doctest"
+CASES+=" crlf-python-output"
 
-ALWAYS=(docs-style install-surface gate-tool-versions docs-reads)
+ALWAYS=(docs-style install-surface gate-tool-versions)
 RUST=(fmt machete clippy rustdoc)
-QUICK=(docs-style install-surface docs-reads changelog feature-discipline fmt clippy rustdoc
+QUICK=(docs-style install-surface changelog feature-discipline fmt clippy rustdoc
   feature-on:clippy feature-on:doc)
 # The scripts that preflight.sh executes by path; an execution case replaces
 # them with logging stubs.
@@ -100,7 +97,6 @@ EXPECTED_REGISTRY=$(
 docs-style	python3 .github/scripts/check-docs-style.py
 install-surface	python3 .github/scripts/check-install-surface.py
 gate-tool-versions	bash .github/scripts/check-gate-tool-versions.sh
-docs-reads	python3 .github/scripts/check-docs-reads.py
 changelog	python3 .github/scripts/changelog.py check
 self-test:test-changelog.py	python3 .github/scripts/test-changelog.py
 actionlint	actionlint
@@ -120,8 +116,7 @@ self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exis
 self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py
-self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py
-self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py
+self-test:test-check-test-results.py-mutations	python3 .github/scripts/test-check-test-results.py --mutations
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py
 self-test:test-check-docs-style.py-mutations	python3 .github/scripts/test-check-docs-style.py --mutations
 self-test:test-check-gate-tool-versions.sh	bash .github/scripts/test-check-gate-tool-versions.sh
@@ -138,6 +133,8 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations
+self-test:test-licenses.py	python3 .github/scripts/test-licenses.py
+self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations
@@ -152,6 +149,7 @@ self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.p
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations
+shellcheck-release-notes	shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh
 deploy-harness	bash scripts/deploy/test-deploy.sh
@@ -182,7 +180,7 @@ coverage-floors	python3 .github/scripts/check-coverage.py cov-feature-off.json -
 coverage:feature-on	cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
 coverage-floors:feature-on	python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on
 inbox-js	node --test crates/stellar-agent-approval-ui/src/web/app_shared.test.mjs crates/stellar-agent-webauthn-bridge/src/web/glue.test.mjs crates/stellar-agent-approval-remote/src/web/signed-login.test.mjs
-mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/mainnet-presence.test.mjs
+mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/presence.test.mjs crates/stellar-agent-approval-ui/src/web/revoke.test.mjs
 interop:mpp	.github/scripts/test-mpp-interop.sh
 interop:sdk-v17	.github/scripts/test-sdk-v17-interop.sh
 EOF
@@ -210,6 +208,7 @@ ci.yml	test	Free disk space	reclaims runner disk space
 ci.yml	test	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	test-extra	Free disk space	reclaims runner disk space
 ci.yml	test-extra	Install libudev (Linux hidapi)	installs Linux system headers on the runner
+ci.yml	test-extra	Verify that protected testnet pays once after separate consent	the acceptance feature builds in CI only
 ci.yml	test-extra	Check each test-support feature set	the per-feature compile matrix runs in CI only
 ci.yml	mpp-interop	Enable Corepack	activates Corepack on the runner
 ci.yml	sdk-v17-interop	Enable Corepack	activates Corepack on the runner
@@ -271,13 +270,13 @@ build_fixture() {
     crates/stellar-agent-sep7/src/lib.rs crates/stellar-agent-sep5/src/lib.rs \
     crates/stellar-agent-windows-identity/src/lib.rs crates/stellar-agent-test-support/src/lib.rs \
     crates/stellar-agent-mpp/src/lib.rs crates/stellar-agent-x402/src/lib.rs \
-    README.md docs/mcp.md skills/stellar-agent-wallet/references/troubleshooting.md \
-    skills/stellar-agent-wallet/references/mcp-tools.md \
-    crates/stellar-agent-mcp/src/tools/transaction_status.rs crates/stellar-agent-network/src/clock.rs \
-    CHANGELOG.md CONTRIBUTING.md docs/maintainers/building.md skills/stellar-agent-wallet/SKILL.md; do
+    crates/stellar-agent-network/src/clock.rs \
+    CHANGELOG.md CONTRIBUTING.md skills/stellar-agent-wallet/SKILL.md; do
     mkdir -p "$dir/$(dirname "$file")"
     cp "$ROOT/$file" "$dir/$file"
   done
+  mkdir -p "$dir/docs"
+  printf '# Guide\n' >"$dir/docs/guide.md"
   cp -R "$ROOT/.github" "$dir/.github"
   cp -R "$ROOT/changelog.d" "$dir/changelog.d"
   mkdir -p "$dir/scripts"
@@ -287,6 +286,7 @@ build_fixture() {
     bash -n "$dir/.github/scripts/preflight.sh"
   fi
   (cd "$dir" && git init -q -b main && git add -A && git commit -q -m fixture)
+  mkdir -p "$dir/crates/stellar-agent-webauthn-bridge/src/web/vendor"
   mkdir -p "$dir/contracts/cap85-beacon/src" "$dir/crates/stellar-agent-sep7/tests"
 }
 
@@ -397,13 +397,12 @@ expect_list() {
       extra+=(self-test:test-install-packages.py) ;;
   esac
   case "$CASE_NAME" in
-    ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py) ;;
+    ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py self-test:test-check-test-results.py-mutations) ;;
   esac
   case "$CASE_NAME" in
-    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | \
-      no-suites-featureless)
-      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations) ;;
-    unowned-rust-path | no-suites-libraries | no-suites-features | no-suites-no-library | deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
+    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | unowned-rust-path | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | no-suites-libraries | no-suites-features | no-suites-featureless | no-suites-no-library)
+      extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation serial-order) ;;
+    welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations)
       ;;
   esac
@@ -806,8 +805,8 @@ expect_calls() {
 # Rejects unexpected Python invocations and cargo metadata calls. Other calls
 # must match an expected registry command, a Cargo requirement probe, or an
 # extra call supplied by the case. Registry commands omit their environment
-# prefix, and each part of a command chained with && is one expected command. Calls compare as call records, and each extra call is an
-# argv_record line.
+# prefix, and each part of a command chained with && is one expected command.
+# Calls compare as call records, and each extra call is an argv_record line.
 assert_clean_calls() {
   local id command
   record_gate_calls
@@ -1138,12 +1137,11 @@ for gate, command, step in (
 PY
 }
 
-# CHANGELOG.md is Markdown outside the surface scope; it selects the maintenance
-# documentation self-test.
+# CHANGELOG.md is Markdown outside the surface scope.
 case_docs_only() {
   start_case
   edit CHANGELOG.md
-  expect_list "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list "${ALWAYS[@]}"
 }
 
 # Upstream has a workflow commit beyond origin, and the branch changes
@@ -1161,7 +1159,7 @@ case_upstream_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base upstream/next "${ALWAYS[@]}"
 }
 
 # Origin has a workflow commit beyond local next, and the fixture has no
@@ -1178,7 +1176,7 @@ case_origin_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base origin/next "${ALWAYS[@]}"
 }
 
 # Origin is a synced fork that contains a stale upstream/next plus a workflow
@@ -1196,7 +1194,7 @@ case_synced_fork_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base origin/next "${ALWAYS[@]}"
 }
 
 # Upstream next is the default when both remotes also have main refs.
@@ -1214,7 +1212,7 @@ case_next_before_main_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base upstream/next "${ALWAYS[@]}"
 }
 
 # Local next is the default when neither remote has a next ref.
@@ -1228,25 +1226,23 @@ case_local_next_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base next "${ALWAYS[@]}"
 }
 
-# The install-surface check reads CONTRIBUTING.md, and its self-test injects
-# into copies of the files that check reads.
+# The install-surface check reads CONTRIBUTING.md, which selects its self-test.
 case_install_surface_doc() {
   start_case
   edit CONTRIBUTING.md
   expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py
 }
 
-# A deleted path of the surface scope selects the self-test too: a case that
-# injects into the deleted file fails.
+# A deleted path of the surface scope selects the self-test too.
 case_deleted_install_surface_doc() {
   start_case
-  git rm -q docs/maintainers/building.md
-  git commit -q -m "remove the building guide"
-  assert_changed docs/maintainers/building.md
-  expect_list "${ALWAYS[@]}" self-test:test-maintenance-docs.py self-test:test-check-install-surface.py
+  git rm -q docs/guide.md
+  git commit -q -m "remove the guide"
+  assert_changed docs/guide.md
+  expect_list "${ALWAYS[@]}" self-test:test-check-install-surface.py
 }
 
 case_welcome_workflow() {
@@ -1275,6 +1271,24 @@ case_welcome_mutations() {
 
 case_changelog_invariants() { case_changelog_selection; }
 
+# Only changelog.yml names this script, so its workflow must select invariants.
+case_changelog_only_script() {
+  copy_fixture "$FIXTURE"
+  printf '# Changelog-only fixture script.\n' >.github/scripts/changelog-only-fixture.py
+  cat >>.github/workflows/changelog.yml <<'EOF'
+      - name: Run changelog-only fixture
+        run: python3 .github/scripts/changelog-only-fixture.py
+EOF
+  git add .github/workflows/changelog.yml .github/scripts/changelog-only-fixture.py
+  git commit -q -m "add changelog-only script fixture"
+  git checkout -q -b case
+  edit .github/scripts/changelog-only-fixture.py
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation self-test:test-check-consolidation.py serial-order \
+    self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
+    workflow-invariants self-test:test-check-workflow-invariants.py
+}
+
 case_changelog_test_invariants() {
   start_case
   edit .github/scripts/test-changelog.py
@@ -1284,14 +1298,18 @@ case_changelog_test_invariants() {
 }
 
 case_helper_self_tests() {
-  local script
+  local script extra
   for script in test-install-packages.py test-check-production-surface.py test-check-test-results.py; do
+    extra=()
+    if [ "$script" = test-check-test-results.py ]; then
+      extra=(self-test:test-check-test-results.py-mutations)
+    fi
     CASE_NAME="helper-self-tests-$script"
     start_case
     edit ".github/scripts/$script"
     expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
       consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations workflow-invariants \
-      self-test:test-check-workflow-invariants.py "self-test:$script"
+      self-test:test-check-workflow-invariants.py "self-test:$script" ${extra[@]+"${extra[@]}"}
   done
 }
 
@@ -1317,7 +1335,8 @@ case_results_helper() {
   edit .github/scripts/check-test-results.py
   expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
     consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations workflow-invariants \
-    self-test:test-check-workflow-invariants.py self-test:test-check-test-results.py
+    self-test:test-check-workflow-invariants.py self-test:test-check-test-results.py \
+    self-test:test-check-test-results.py-mutations
 }
 
 case_triage_workflow() {
@@ -1413,16 +1432,21 @@ case_shell_check_script() {
     "shellcheck-changed=shellcheck -s bash .github/scripts/check-gate-tool-versions.sh"
 }
 
-# The testnet acceptance driver selects its self-test, and shellcheck reads it.
-# A workflow runs it and it runs cargo, so the feature discipline gates
-# read it too.
+# The testnet acceptance driver and the three runners that its self-test reads
+# or runs select that self-test, and shellcheck reads them.
+# The path pattern of preflight.sh for .github/scripts/ selects the feature
+# discipline, consolidation, and serial order gates.
 case_testnet_driver_script() {
+  local script
   start_case
-  edit .github/scripts/run-testnet-acceptance.sh
-  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
-    self-test:test-run-testnet-acceptance.sh \
-    "shellcheck-changed=shellcheck -s bash .github/scripts/run-testnet-acceptance.sh"
+  for script in run-testnet-acceptance.sh run-testnet-attempt.sh run-oracle-outcome.sh run-provider-preflight.sh; do
+    edit ".github/scripts/$script"
+    expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
+      feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
+      self-test:test-run-testnet-acceptance.sh \
+      "shellcheck-changed=shellcheck -s bash .github/scripts/$script"
+    git checkout -q -- ".github/scripts/$script"
+  done
 }
 
 # The payment evidence checker selects the testnet acceptance driver's self-test.
@@ -1452,9 +1476,9 @@ case_deploy_scripts_run() {
   echo "scripts/deploy/test-deploy.sh=1" >>"$STATE/status"
   run_preflight
   expect_line "- \`$(registry_row deploy-harness | cut -f 2)\`: exit 1"
-  expect_end 1 "preflight: 6 gates run, 1 failed, 0 unavailable"
+  expect_end 1 "preflight: 5 gates run, 1 failed, 0 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" \
     "$(registry_row deploy-shellcheck | cut -f 2)" \
     "bash scripts/deploy/test-deploy.sh"
   assert_clean_calls
@@ -1526,7 +1550,11 @@ with tempfile.TemporaryDirectory() as temporary:
     source.mkdir(parents=True)
     document = source / 'SKILL.md'
     document.write_text('# Skill\n')
+    setup = root / 'skills/stellar-agent-wallet-setup'
+    setup.mkdir()
+    (setup / 'SKILL.md').write_text('# Setup skill\n')
     archive = root / 'skills/stellar-agent-wallet.zip'
+    setup_archive = setup.with_suffix('.zip')
     stale = b'stale archive\n'
     archive.write_bytes(stale)
     tools = root / 'bin'
@@ -1590,7 +1618,7 @@ with tempfile.TemporaryDirectory() as temporary:
         zipinfo.chmod(0o755)
         result = run([], {**env, 'PATH': str(tools) + os.pathsep + os.environ['PATH']})
         assert result.returncode != 0, 'failed archive listing accepted'
-        assert 'matches source' not in result.stdout and 'built skills/' not in result.stdout, result
+        assert 'match source' not in result.stdout and 'built skills/' not in result.stdout, result
         assert archive.read_bytes() == stale, 'failed listing changed archive'
     elif case == 'archive-junk':
         zipinfo = tools / 'zipinfo'
@@ -1646,7 +1674,13 @@ with tempfile.TemporaryDirectory() as temporary:
         assert archive.read_bytes() == stale, 'archive comparison changed the archive'
         built = run([], os.environ)
         assert built.returncode == 0, built
-        assert run(['--check'], os.environ).returncode == 0, 'fresh archive rejected'
+        assert archive.is_file() and setup_archive.is_file(), 'the build left out an archive'
+        assert run(['--check'], os.environ).returncode == 0, 'fresh archives rejected'
+        setup_archive.write_bytes(stale)
+        checked = run(['--check'], os.environ)
+        assert checked.returncode == 1, checked
+        stale_path = setup_archive.relative_to(root).as_posix()
+        assert f'skill archive is stale: {stale_path};' in checked.stderr, checked
         archive.write_bytes(stale)
     assert archive.read_bytes() == stale, 'source validation changed the archive'
 PY
@@ -1671,24 +1705,33 @@ case_shell_exit_sentinels() {
 }
 
 check_input_gate() {
-  local path=$1 id=$2 original_case=$CASE_NAME
+  local path=$1 id=$2 count=${3:-1} times="exactly once" original_case=$CASE_NAME
+  [ "$count" = 1 ] || times="$count times"
   CASE_NAME="$CASE_NAME-${path//\//-}-$id"
   start_case
   edit "$path"
   "$REAL_BASH" "$SCRIPT_REL" --list --base main >"$CASE_DIR.selected"
-  [ "$(awk -F '\t' -v id="$id" '$1 == id {n++} END {print n+0}' "$CASE_DIR.selected")" = 1 ] ||
-    fail "maintenance input $path must select $id exactly once"
+  [ "$(awk -F '\t' -v id="$id" '$1 == id {n++} END {print n+0}' "$CASE_DIR.selected")" = "$count" ] ||
+    fail "maintenance input $path must select $id $times"
   CASE_NAME=$original_case
 }
 
-case_maintenance_inputs() {
+case_license_inputs() {
   local path
-  for path in README.md docs/maintainers/building.md docs/mcp.md \
-    skills/stellar-agent-wallet/references/troubleshooting.md skills/stellar-agent-wallet/references/mcp-tools.md \
-    CHANGELOG.md \
-    crates/stellar-agent-mcp/src/tools/transaction_status.rs crates/stellar-agent-approval-remote/Cargo.toml \
-    .github/scripts/test-maintenance-docs.py; do
-    check_input_gate "$path" self-test:test-maintenance-docs.py
+  for path in crates/stellar-agent-smart-account/vendor/example.wasm crates/stellar-agent-webauthn-bridge/src/web/vendor/example.js \
+    .github/scripts/release/licenses.py .github/scripts/release/about.toml .github/scripts/release/about.hbs \
+    .github/actions/third-party-licenses/action.yml deny.toml .github/scripts/test-licenses.py; do
+    check_input_gate "$path" self-test:test-licenses.py
+  done
+  for path in .github/actions/macos-sign-notarize/archive.sh .github/actions/macos-sign-notarize/common.sh; do
+    check_input_gate "$path" self-test:test-release-checks.sh
+  done
+}
+
+case_release_notes_inputs() {
+  local path
+  for path in .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh; do
+    check_input_gate "$path" self-test:test-release-notes.sh
   done
 }
 
@@ -1703,11 +1746,15 @@ case_sentinel_inputs() {
 
 case_serial_inputs() {
   local path id
-  for path in .github/scripts/check-serial-order.py .github/scripts/test-check-serial-order.py \
-    crates/stellar-agent-network/src/clock.rs; do
+  for path in .github/scripts/check-serial-order.py .github/scripts/test-check-serial-order.py; do
     for id in serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations; do
       check_input_gate "$path" "$id"
     done
+  done
+  path=crates/stellar-agent-network/src/clock.rs
+  check_input_gate "$path" serial-order
+  for id in self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations; do
+    check_input_gate "$path" "$id" 0
   done
 }
 
@@ -1907,7 +1954,7 @@ case_quick_base_main_conflict() { quick_conflict --quick --base main; }
 case_quick_full_first_conflict() { quick_conflict --full --quick; }
 
 # A failing fetch shim proves the checker runs independently of preparation.
-# Exact calls pin all ten workspace commands and the absence of a fetch.
+# Exact calls pin all nine workspace commands and the absence of a fetch.
 feature_discipline_run() {
   local status=$1 id command commands=()
   start_run_case
@@ -1916,9 +1963,9 @@ feature_discipline_run() {
   run_preflight --quick
   expect_line "- \`python3 .github/scripts/check-feature-discipline.py\`: exit $status"
   if [ "$status" -eq 0 ]; then
-    expect_end 0 "preflight: 10 gates run, 0 failed, 0 unavailable"
+    expect_end 0 "preflight: 9 gates run, 0 failed, 0 unavailable"
   else
-    expect_end 1 "preflight: 10 gates run, 1 failed, 0 unavailable"
+    expect_end 1 "preflight: 9 gates run, 1 failed, 0 unavailable"
   fi
   for id in "${QUICK[@]}"; do
     command=$(registry_row "$id" | cut -f 2)
@@ -1977,9 +2024,9 @@ case_dev_dependency_edge() {
   pin_packages "stellar-agent-test-support stellar-agent-anchor stellar-agent-approval-remote \
 stellar-agent-approval-ui stellar-agent-claimable stellar-agent-cli stellar-agent-core stellar-agent-defi \
 stellar-agent-defindex stellar-agent-dex stellar-agent-headless-keyring stellar-agent-mcp stellar-agent-mpp \
-stellar-agent-network stellar-agent-nonce stellar-agent-pool stellar-agent-sep43 stellar-agent-sep48 \
-stellar-agent-sep53 stellar-agent-sep7 stellar-agent-smart-account stellar-agent-smart-account-acceptance \
-stellar-agent-stablecoin stellar-agent-toolsets-install stellar-agent-toolsets-runtime stellar-agent-x402" \
+stellar-agent-network stellar-agent-nonce stellar-agent-pool stellar-agent-sep10 stellar-agent-sep43 stellar-agent-sep48 \
+stellar-agent-sep7 stellar-agent-smart-account stellar-agent-smart-account-acceptance \
+stellar-agent-stablecoin stellar-agent-toolsets stellar-agent-toolsets-install stellar-agent-toolsets-runtime stellar-agent-x402" \
     test-helpers,test-hooks,test-loopback,verifier-registry crates/stellar-agent-test-support/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-support-friendbot production-surface
 }
@@ -2108,7 +2155,7 @@ case_spaces_and_an_apostrophe() {
   : >".github/scripts/it's.sh"
   write_shim "$BIN/shellcheck" shellcheck plain
   run_preflight
-  expect_end 1 "preflight: 10 gates run, 0 failed, 2 unavailable"
+  expect_end 1 "preflight: 9 gates run, 0 failed, 2 unavailable"
   shellcheck_call=$(argv_record shellcheck -s bash ".github/scripts/it's.sh" ".github/scripts/with space.sh")
   record_gate_calls
   if [ "$(grep -c '^\["shellcheck"' "$CASE_DIR.calls")" -ne 1 ] ||
@@ -2129,14 +2176,15 @@ case_full() {
       doctest | feature-on:doctest) continue ;;
       changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py | consolidation | \
         self-test:test-check-consolidation.py | skill-source | serial-order | self-test:test-check-serial-order.py | \
-        self-test:test-check-serial-order.py-mutations | self-test:test-maintenance-docs.py | \
-        self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations) added=$((added + 1)) ;;
+        self-test:test-check-serial-order.py-mutations | \
+        self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations | \
+        self-test:test-check-test-results.py-mutations | self-test:test-licenses.py) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
     ids+=("$id")
   done <<<"$EXPECTED_REGISTRY"
-  if [ "$original" -ne 74 ] || [ "$added" -ne 12 ]; then
-    fail "the expected registry requires 86 rows besides the doctest rows (74 original plus 12 added)"
+  if [ "$original" -ne 74 ] || [ "$added" -ne 13 ]; then
+    fail "the expected registry requires 87 rows besides the doctest rows (74 original plus 13 added)"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -2155,7 +2203,7 @@ case_no_suites_full() {
       *) ids+=("$id") ;;
     esac
   done <<<"$EXPECTED_REGISTRY"
-  [ "${#ids[@]}" -eq 81 ] || fail "the --full --no-suites selection requires 81 rows, not ${#ids[@]}"
+  [ "${#ids[@]}" -eq 82 ] || fail "the --full --no-suites selection requires 82 rows, not ${#ids[@]}"
   expect_list --full --no-suites "${ids[@]}"
 }
 
@@ -2165,12 +2213,12 @@ case_no_suites_full() {
 case_no_suites_workspace() {
   start_case
   edit deny.toml
-  expect_list --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+  expect_list --no-suites "${ALWAYS[@]}" self-test:test-licenses.py "${RUST[@]}" doctest production-surface
   git branch next main
-  expect_list --default-base next --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+  expect_list --default-base next --no-suites "${ALWAYS[@]}" self-test:test-licenses.py "${RUST[@]}" doctest production-surface
 }
 
-# --quick selects no test row, so --no-suites leaves its ten rows unchanged.
+# --quick selects no test row, so --no-suites leaves its nine rows unchanged.
 case_no_suites_quick() {
   start_case
   edit crates/stellar-agent-sep7/src/lib.rs
@@ -2267,7 +2315,7 @@ case_vendored() {
 stellar-agent-defindex stellar-agent-dex stellar-agent-mcp stellar-agent-smart-account-acceptance \
 stellar-agent-webauthn-bridge" test-helpers,test-hooks,test-loopback \
     crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md
-  expect_list "${ALWAYS[@]}" vendored-tree-check "${PACKAGE_GATES[@]}" production-surface
+  expect_list "${ALWAYS[@]}" self-test:test-licenses.py vendored-tree-check "${PACKAGE_GATES[@]}" production-surface
 }
 
 case_contracts() {
@@ -2275,6 +2323,11 @@ case_contracts() {
   printf '// extra\n' >contracts/cap85-beacon/src/extra.rs
   assert_changed contracts/cap85-beacon/src/extra.rs
   expect_list "${ALWAYS[@]}" vendored-tree-check
+  rm contracts/cap85-beacon/src/extra.rs
+  # A build script under contracts/ matches only */build.rs, not crates/*.rs.
+  edit contracts/cap85-beacon/build.rs
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation serial-order vendored-tree-check
 }
 
 case_action_script() {
@@ -2299,17 +2352,18 @@ case_invariants_helper() {
     "shellcheck-changed=shellcheck -s bash .github/scripts/release-preflight-version-check.sh"
 }
 
-# release-rehearsal.yml names the release build scripts in a subdirectory of
-# .github/scripts/, so the computed input set of the invariants gate holds
-# them, and a change to one selects the check and its self-test. A change to
-# sodium.sh, check-host.sh or verify-signatures.sh also selects the release
-# checks, which hold their stub-tool tests.
+# release.yml and release-rehearsal.yml name build.sh and sodium.sh;
+# notarize-smoke.yml names copy-alias.sh, all under .github/scripts/release/.
+# The computed input set of the invariants gate holds these scripts, and a
+# change to one selects the check and its self-test. A change to sodium.sh,
+# check-host.sh, copy-alias.sh or verify-signatures.sh also selects the
+# release checks, which hold their stub-tool tests.
 case_release_build_scripts() {
   local script
   start_case
   # shellcheck disable=SC2016 # The inner shell expands its own argument.
   "$REAL_BASH" -c '. "$1" && invariant_script_paths' paths "$SCRIPT_REL" >"$CASE_DIR.inputs"
-  for script in build.sh sodium.sh windows-perl.ps1; do
+  for script in build.sh sodium.sh copy-alias.sh; do
     if ! grep -qxF ".github/scripts/release/$script" "$CASE_DIR.inputs"; then
       cat "$CASE_DIR.inputs" >&2
       fail "the invariants inputs lack .github/scripts/release/$script"
@@ -2323,15 +2377,12 @@ case_release_build_scripts() {
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-release-checks.sh "shellcheck-changed=shellcheck -s bash .github/scripts/release/sodium.sh"
   git checkout -q -- .github/scripts/release/sodium.sh
-  for script in check-host.sh verify-signatures.sh; do
+  for script in check-host.sh copy-alias.sh verify-signatures.sh; do
     edit ".github/scripts/release/$script"
     expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
       self-test:test-release-checks.sh "shellcheck-changed=shellcheck -s bash .github/scripts/release/$script"
     git checkout -q -- ".github/scripts/release/$script"
   done
-  edit .github/scripts/release/windows-perl.ps1
-  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py
-  git checkout -q -- .github/scripts/release/windows-perl.ps1
   edit .github/scripts/test-publish-release-evidence.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-publish-release-evidence.py
@@ -2448,7 +2499,7 @@ case_unavailable_tool() {
   expect_line "- \`actionlint\`: unavailable (actionlint: brew install actionlint, or the $version release archive for your platform (actionlint_${version}_<os>_<arch>.tar.gz))"
   expect_end 1 "preflight: 13 gates run, 0 failed, 3 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-serial-order.py" \
@@ -2456,6 +2507,7 @@ case_unavailable_tool() {
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
     "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
 }
@@ -2476,13 +2528,14 @@ case_missing_pyyaml() {
   expect_line "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: unavailable (yaml: $hint)"
   expect_end 1 "preflight: 12 gates run, 0 failed, 4 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
+    "bash .github/scripts/check-gate-tool-versions.sh" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-serial-order.py" \
     "python3 .github/scripts/test-check-serial-order.py" \
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
-    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py"
+    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations"
   assert_clean_calls
 }
 
@@ -2519,7 +2572,7 @@ case_exit_aggregation() {
   expect_line "- \`actionlint\`: exit 3"
   expect_end 1 "preflight: 16 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
+    "bash .github/scripts/check-gate-tool-versions.sh" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-serial-order.py" \
@@ -2527,6 +2580,7 @@ case_exit_aggregation() {
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
     "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations" \
     "python3 .github/scripts/test-check-docs-style.py" \
     "python3 .github/scripts/test-check-docs-style.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
@@ -2536,7 +2590,7 @@ case_exit_aggregation() {
 # Reads the table of the exit aggregation run, and runs that scenario first
 # when this case runs alone.
 case_table() {
-  local node rows
+  local node
   if [ -f "$TMP/cases/exit-aggregation.out" ]; then
     set_case_paths exit-aggregation
     cd "$CASE_DIR"
@@ -2550,7 +2604,6 @@ case_table() {
       "- \`python3 .github/scripts/check-docs-style.py\`: exit 0" \
       "- \`python3 .github/scripts/check-install-surface.py\`: exit 0" \
       "- \`bash .github/scripts/check-gate-tool-versions.sh\`: exit 0" \
-      "- \`python3 .github/scripts/check-docs-reads.py\`: exit 0" \
       "- \`actionlint\`: exit 3" \
       "- \`python3 .github/scripts/check-feature-discipline.py\`: unavailable (cargo: install Rust with rustup from https://rustup.rs)" \
       "- \`python3 .github/scripts/test-check-feature-discipline.py --mutations\`: unavailable (cargo: install Rust with rustup from https://rustup.rs)" \
@@ -2562,6 +2615,7 @@ case_table() {
       "- \`python3 .github/scripts/check-workflow-invariants.py\`: exit 0" \
       "- \`python3 .github/scripts/test-install-packages.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-test-results.py\`: exit 0" \
+      "- \`python3 .github/scripts/test-check-test-results.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: exit 0" \
@@ -2571,10 +2625,6 @@ case_table() {
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
-  fi
-  rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 20 ]; then
-    fail "the table holds $rows rows, expected 20"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
@@ -2642,16 +2692,70 @@ case_missing_next_upstream_hint() {
 }
 
 case_malformed_manifest() {
-  local rc=0
+  local rc flags
   start_case
   printf '[\n' >crates/stellar-agent-sep5/Cargo.toml
   edit crates/stellar-agent-sep5/src/lib.rs
   assert_changed crates/stellar-agent-sep5/Cargo.toml
-  "$REAL_BASH" "$SCRIPT_REL" --list --base main >"$CASE_DIR.out" 2>"$CASE_DIR.err" || rc=$?
-  if [ "$rc" -ne 2 ] || ! grep -qF crates/stellar-agent-sep5/Cargo.toml "$CASE_DIR.err" || [ -s "$CASE_DIR.out" ]; then
-    cat "$CASE_DIR.out" "$CASE_DIR.err" >&2
-    fail "a malformed manifest exited $rc"
+  # The quick list does not reach the package planning, which reads the
+  # manifests too.
+  for flags in "--list --base main" "--quick --list"; do
+    rc=0
+    # shellcheck disable=SC2086 # The flags split on spaces by design.
+    "$REAL_BASH" "$SCRIPT_REL" $flags >"$CASE_DIR.out" 2>"$CASE_DIR.err" || rc=$?
+    if [ "$rc" -ne 2 ] || [ -s "$CASE_DIR.out" ] ||
+      ! grep -qF crates/stellar-agent-sep5/Cargo.toml "$CASE_DIR.err" ||
+      ! grep -qxF "preflight: cannot read workspace manifests" "$CASE_DIR.err"; then
+      cat "$CASE_DIR.out" "$CASE_DIR.err" >&2
+      fail "a malformed manifest with $flags exited $rc"
+    fi
+  done
+}
+
+# Runs preflight.sh --list --base main with the flags $2... and writes the
+# list to $1. Requires exit 0 and empty stderr.
+write_list() {
+  local out=$1 rc=0
+  shift
+  "$REAL_BASH" "$SCRIPT_REL" --list --base main "$@" >"$out" 2>"$CASE_DIR.err" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -s "$CASE_DIR.err" ]; then
+    cat "$CASE_DIR.err" >&2
+    fail "preflight.sh --list --base main $* exited $rc"
   fi
+}
+
+# Commits an edit of path $2 on branch $1 from main. The list with the flags
+# $3... must have the same bytes with and without the PYTHONPATH in CRLF_PATH.
+expect_same_list() {
+  local branch=$1 path=$2
+  shift 2
+  git checkout -q -b "$branch" main
+  edit "$path"
+  git commit -q -a -m edit
+  write_list "$CASE_DIR.expected" "$@"
+  PYTHONPATH=$CRLF_PATH write_list "$CASE_DIR.actual" "$@"
+  if ! cmp -s "$CASE_DIR.expected" "$CASE_DIR.actual"; then
+    diff -u "$CASE_DIR.expected" "$CASE_DIR.actual" >&2 || true
+    fail "a Python that prints CRLF changes the list for $path"
+  fi
+}
+
+# Python on Windows prints CRLF to a text-mode stdout. A sitecustomize.py that
+# does the same here must not change what preflight.sh reads from its blocks.
+case_crlf_python_output() {
+  local CRLF_PATH
+  start_case
+  mkdir "$CASE_DIR.python"
+  cat >"$CASE_DIR.python/sitecustomize.py" <<'PY'
+import sys
+sys.stdout.reconfigure(newline="\r\n")
+PY
+  CRLF_PATH="$CASE_DIR.python${PYTHONPATH:+:$PYTHONPATH}"
+  PYTHONPATH=$CRLF_PATH python3 -c 'print(1)' >"$CASE_DIR.print"
+  printf '1\r\n' | cmp -s - "$CASE_DIR.print" || fail "the emulated Python does not print CRLF"
+  expect_same_list workspace Cargo.toml
+  expect_same_list package crates/stellar-agent-cli/Cargo.toml --no-suites
+  expect_same_list full CONTRIBUTING.md --full
 }
 
 # A check-install-surface.py that does not load stops the planner, and the
@@ -2686,9 +2790,9 @@ case_preflight_self_test_run() {
   echo ".github/scripts/test-preflight.sh --mutations=1" >>"$STATE/status"
   run_preflight
   expect_line "- \`bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations\`: exit 1"
-  expect_end 1 "preflight: 14 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 13 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-serial-order.py" \
@@ -2709,9 +2813,9 @@ case_preflight_self_test_run() {
   echo ".github/scripts/test-preflight.sh=1" >>"$STATE/status"
   run_preflight
   expect_line "- \`bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations\`: exit 1"
-  expect_end 1 "preflight: 14 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 13 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
-    "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
+    "bash .github/scripts/check-gate-tool-versions.sh" \
     "python3 .github/scripts/check-consolidation.py base main" \
     "python3 .github/scripts/test-check-consolidation.py --mutations" \
     "python3 .github/scripts/check-serial-order.py" \
@@ -2794,7 +2898,7 @@ case_drift_renamed_step() {
 }
 
 case_install_hint() {
-  local pin hint missing
+  local pin hint missing system
   start_case
   pin=$(awk '$1 == "tool:" && $2 ~ /^cargo-machete@/ { sub(/^cargo-machete@/, "", $2); print $2 }' .github/workflows/ci.yml)
   [ -n "$pin" ] || fail "ci.yml pins no cargo-machete version"
@@ -2811,10 +2915,20 @@ case_install_hint() {
     *" 9.9.9") ;;
     *) fail "the hint '$hint' does not follow the pin to 9.9.9" ;;
   esac
-  hint=$(hint_of yaml)
+  mkdir "$CASE_DIR.uname"
+  printf '#!%s\necho Linux\n' "$REAL_BASH" >"$CASE_DIR.uname/uname"
+  chmod +x "$CASE_DIR.uname/uname"
+  hint=$(PATH="$CASE_DIR.uname" hint_of yaml)
   # shellcheck disable=SC2016 # The hint keeps $PWD and $PATH for the reader's shell.
   [ "$hint" = 'python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH' ] ||
     fail "the PyYAML hint '$hint' is not the virtual-environment command"
+  for system in MINGW64_NT-10.0-26300-ARM64 MSYS_NT-10.0-26300-ARM64 CLANGARM64_NT-10.0-26300-ARM64; do
+    printf '#!%s\necho %s\n' "$REAL_BASH" "$system" >"$CASE_DIR.uname/uname"
+    hint=$(PATH="$CASE_DIR.uname" hint_of yaml)
+    # shellcheck disable=SC2016 # The hint keeps $PWD and $PATH for the reader's shell.
+    [ "$hint" = 'python3 -m venv .venv && .venv/Scripts/python.exe -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && cp .venv/Scripts/python.exe .venv/Scripts/python3.exe && export PATH=$PWD/.venv/Scripts:$PATH' ] ||
+      fail "the PyYAML hint '$hint' for uname '$system' is not the Scripts command"
+  done
   # shellcheck disable=SC2016 # The inner shell expands its own variables.
   missing=$("$REAL_BASH" -c '
     . "$1"
@@ -3014,9 +3128,9 @@ MUTATION_CONTROLS="nextest-config changelog-fragments changelog-workflow changel
 MUTATION_CONTROLS+=" remote-web remote-web-deleted remote-non-web build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed quick-selection quick-return quick-order quick-base quick-changed quick-full-conflict quick-base-conflict feature-discipline-fetch"
 MUTATION_CONTROLS+=" build-renamed-direct build-renamed-inherited target-build-renamed-direct target-build-renamed-inherited quick-stderr quick-base-main-conflict quick-full-first-conflict"
 MUTATION_CONTROLS+=" skill-source-selection skill-plugin-selection skill-archive-selection"
-MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants changelog-test-invariants"
+MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants"
 MUTATION_CONTROLS+=" production-helper install-helper results-helper production-proof-selection"
-MUTATION_CONTROLS+=" maintenance-selection serial-source-selection serial-normal-selection serial-mutation-selection sentinel-selection sentinel-deleted-marker sentinel-deleted-wasm take-normal-selection take-mutation-selection take-self-selection"
+MUTATION_CONTROLS+=" serial-source-selection serial-normal-selection serial-mutation-selection sentinel-selection sentinel-deleted-marker sentinel-deleted-wasm take-normal-selection take-mutation-selection take-self-selection"
 MUTATION_CONTROLS+=" archive-list-status"
 MUTATION_CONTROLS+=" nextest-probe nextest-hint nextest-requirement"
 MUTATION_CONTROLS+=" no-suites-flag no-suites-doctest no-suites-friendbot no-suites-coverage full-doctests no-suites-library"
@@ -3031,7 +3145,6 @@ mutation_case() {
   local end="the run exited 0, expected 1 with the last line 'preflight:" floors
   local end1="the run exited 1, expected 1 with the last line 'preflight:"
   case "$1" in
-    maintenance-selection) echo 'maintenance-inputs maintenance input README.md must select self-test:test-maintenance-docs.py exactly once' ;;
     archive-list-status) echo 'skill-archive-list-failed AssertionError: failed archive listing accepted' ;;
     nextest-probe) echo 'coverage-nextest-unavailable the cargo-nextest probe did not run' ;;
     no-suites-flag | no-suites-doctest | no-suites-friendbot) echo "no-suites-workspace $differs" ;;
@@ -3055,8 +3168,7 @@ mutation_case() {
     take-self-selection) echo 'take-inputs maintenance input .github/scripts/test-take-workflow.py must select self-test:test-take-workflow.py-mutations exactly once' ;;
     welcome-mutations) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 0'" ;;
     welcome-shim) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 1'" ;;
-    changelog-invariants) echo "changelog-invariants $differs" ;;
-    changelog-test-invariants) echo "changelog-test-invariants $differs" ;;
+    changelog-invariants) echo "changelog-only-script $differs" ;;
     production-helper | install-helper | results-helper) echo "$1 $differs" ;;
     production-proof-selection) echo "production-helper $differs" ;;
     skill-source-selection | skill-archive-selection) echo "skill $differs" ;;
@@ -3104,8 +3216,6 @@ mutation_case() {
 apply_mutation() {
   local file=$2
   case "$1" in
-    maintenance-selection)
-      replace_line "$file" '      select_gate self-test:test-maintenance-docs.py ;;' '      : ;;' ;;
     nextest-probe)
       replace_line "$file" '      cargo-llvm-cov | cargo-machete | cargo-deny | cargo-nextest)' \
         '      cargo-llvm-cov | cargo-machete | cargo-deny)' ;;
@@ -3158,8 +3268,8 @@ apply_mutation() {
       replace_line "$file" $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov,cargo-nextest\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' \
         $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' ;;
     archive-list-status)
-      replace_line "${file%preflight.sh}package-skill.sh" 'archive_entries=$(zipinfo -1 "$TMP/first.zip")' \
-        'archive_entries=$(zipinfo -1 "$TMP/first.zip") || true' ;;
+      replace_line "${file%preflight.sh}package-skill.sh" '  archive_entries=$(zipinfo -1 "$WORK/first.zip")' \
+        '  archive_entries=$(zipinfo -1 "$WORK/first.zip") || true' ;;
     serial-source-selection)
       replace_line "$file" '      select_gate serial-order' '      :' ;;
     serial-normal-selection)
@@ -3183,7 +3293,7 @@ apply_mutation() {
     welcome-mutations)
       replace_line "$file" '        select_gate self-test:test-welcome-workflow.py-mutations' '        :' ;;
     welcome-shim) : ;;
-    changelog-invariants | changelog-test-invariants)
+    changelog-invariants)
       replace_line "$file" 'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take changelog"' \
         'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take"' ;;
     production-helper)
@@ -3193,8 +3303,7 @@ apply_mutation() {
       replace_line "$file" '    .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;' \
         '    .github/scripts/install-packages.sh) : ;;' ;;
     results-helper)
-      replace_line "$file" '    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;' \
-        '    .github/scripts/check-test-results.py) : ;;' ;;
+      replace_line "$file" '    .github/scripts/check-test-results.py)' '    .github/scripts/absent.py)' ;;
     production-proof-selection)
       replace_line "$file" '    .github/scripts/check-production-surface.py) select_gate production-surface ;;' \
         '    .github/scripts/check-production-surface.py) : ;;' ;;
@@ -3347,9 +3456,7 @@ check_mutant_calls() {
   fi
 }
 
-# Runs each mutation control $@. The pinning case passes on the clean
-# fixture. On a fresh fixture that carries the mutation, it ends with the
-# control's assertion message. An execution case also leaves a clean call log.
+# Runs case $1 with a python3 shim that lacks its --mutations status branch.
 run_shim_mutant_case() (
   original=$(declare -f write_shim)
   eval "${original/write_shim/write_unmodified_shim}"
@@ -3375,6 +3482,9 @@ PY
   run_case "$1"
 )
 
+# Runs each mutation control $@. The pinning case passes on the clean
+# fixture. On a fresh fixture that carries the mutation, it ends with the
+# control's assertion message. An execution case also leaves a clean call log.
 run_mutations() {
   local control name message log passed=0 total=0 failures="" MUTATION_CASE_ROOT
   mkdir -p "$TMP/cases" "$TMP/logs" "$TMP/xdg"
@@ -3461,7 +3571,6 @@ main() {
     elif [ "$#" -eq 2 ] && mutation_case "$2" >/dev/null; then
       case "$2" in
         welcome-mutations) run_mutations welcome-mutations welcome-shim ;;
-        changelog-invariants) run_mutations changelog-invariants changelog-test-invariants ;;
         *) run_mutations "$2" ;;
       esac
     else

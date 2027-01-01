@@ -29,6 +29,8 @@ if ! LC_ALL=C grep -aFq "$prefix$expected" "$binary"; then
   echo 'marker: expected literal is absent' >&2
   exit 1
 fi
+# These literals exist only in a build with test helpers, whose environment
+# variables can redirect the wallet home.
 for literal in STELLAR_AGENT_HOME STELLAR_AGENT_TEST_ .stellar-agent-test-sandbox; do
   if LC_ALL=C grep -aFq "$literal" "$binary"; then
     echo "marker: test override literal $literal is embedded" >&2

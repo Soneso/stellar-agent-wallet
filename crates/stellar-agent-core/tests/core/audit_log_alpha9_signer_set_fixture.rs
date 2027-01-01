@@ -18,7 +18,7 @@
     reason = "integration harness treats setup failures as test failures"
 )]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
@@ -41,14 +41,7 @@ const PASSPHRASE: &str = "Test SDF Network ; September 2015";
 /// Copies the fixture into a fresh directory and returns it with the active
 /// file's path.
 fn fixture_copy() -> (TempDir, PathBuf) {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("audit_log_alpha9_signer_set");
-    let dir = TempDir::new().unwrap();
-    for name in [ACTIVE, ROTATED] {
-        std::fs::copy(source.join(name), dir.path().join(name)).unwrap();
-    }
+    let dir = crate::audit_fixture_copy("audit_log_alpha9_signer_set", &[ACTIVE, ROTATED]);
     let active = dir.path().join(ACTIVE);
     (dir, active)
 }
@@ -75,21 +68,7 @@ fn alpha9_log_verifies_across_both_files() {
 #[test]
 fn every_alpha9_row_re_serializes_byte_identically() {
     let (dir, _active) = fixture_copy();
-    let mut rows = 0;
-    for name in [ROTATED, ACTIVE] {
-        let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
-        for (index, line) in text.lines().enumerate() {
-            let entry: AuditEntry = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("{name}:{} does not parse: {e}", index + 1));
-            assert_eq!(
-                serde_json::to_string(&entry).unwrap(),
-                line,
-                "{name}:{} re-serializes differently",
-                index + 1
-            );
-            rows += 1;
-        }
-    }
+    let rows = crate::assert_rows_re_serialize_byte_identically(dir.path(), &[ROTATED, ACTIVE]);
     assert_eq!(rows, 7);
 }
 

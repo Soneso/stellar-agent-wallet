@@ -1,18 +1,4 @@
-//! Shared signer-resolution helpers for software and hardware.
-//!
-//! [`signer_from_env`] and [`signer_from_ledger`] resolve a signer
-//! and verify its public key against `expected_source_g` before returning.
-//! A mismatch returns [`AuthError::SignerKeyMismatch`].
-//! [`require_signer_key`] provides the same comparison for callers that open
-//! the device themselves.
-//!
-//! # Software seed custody
-//!
-//! [`signer_from_env`] and keyring handle construction share `signer_from_s_strkey_sync`.
-//! The parser copies the seed into `Zeroizing<[u8; 32]>`, explicitly erases
-//! the `PrivateKey` stack residue, and drops the zeroizing S-strkey string.
-//! [`SoftwareSigningKey::new_from_zeroizing`] owns the resulting boxed-seed
-//! custody contract.
+//! Resolves a software or Ledger signer and checks that it holds the expected account's key.
 
 use stellar_agent_core::error::{AuthError, KeyringMissingCause, ValidationError, WalletError};
 use zeroize::Zeroizing;
@@ -21,19 +7,17 @@ use crate::signing::Signer;
 use crate::signing::hardware::HardwareSigningKey;
 use crate::signing::software::SoftwareSigningKey;
 
-/// Distinguishes environment input from keyring contents for parse failures.
+/// Selects the error for an S-strkey that does not parse.
 ///
-/// See `signer_from_s_strkey_sync` for the failure contract.
+/// A bad environment value is a user input error. A bad keyring value means the
+/// entry holds no usable secret.
 #[derive(Clone, Copy)]
 pub(crate) enum SecretStrkeySource {
-    /// S-strkey input from an environment variable.
     EnvVar,
-    /// S-strkey contents from a keyring entry.
     KeyringEntry,
 }
 
 impl SecretStrkeySource {
-    /// Builds the classification error for an S-strkey that failed to parse.
     fn invalid_strkey_error(self) -> WalletError {
         match self {
             Self::EnvVar => WalletError::Validation(ValidationError::SecretEnvInvalid),
@@ -44,19 +28,17 @@ impl SecretStrkeySource {
     }
 }
 
-/// Parses an S-strkey and verifies its derived public key before returning.
+/// Builds a software signer from an S-strkey, only when it derives `expected_source_g`.
 ///
-/// See the [module custody contract](crate::signing::source) for seed handling.
+/// Every copy of the seed that this function owns is erased before it returns.
+/// The signer holds the only copy it hands on, as
+/// [`SoftwareSigningKey::new_from_zeroizing`] describes.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Validation`] wrapping [`ValidationError::SecretEnvInvalid`]
-///   when `source` is `SecretStrkeySource::EnvVar` and parsing fails.
-/// - [`WalletError::Auth`] wrapping [`AuthError::KeyringNotFound`] with
-///   [`KeyringMissingCause::InvalidSecret`] when `source` is
-///   `SecretStrkeySource::KeyringEntry` and parsing fails.
-/// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] on
-///   mismatch with `expected_source_g`, carrying the expected and derived addresses.
+/// - The parse error that `source` selects: [`ValidationError::SecretEnvInvalid`], or
+///   [`AuthError::KeyringNotFound`] with [`KeyringMissingCause::InvalidSecret`].
+/// - [`AuthError::SignerKeyMismatch`] when the secret belongs to another account.
 pub(crate) fn signer_from_s_strkey_sync(
     s_strkey: Zeroizing<String>,
     expected_source_g: &str,
@@ -65,21 +47,18 @@ pub(crate) fn signer_from_s_strkey_sync(
     let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(&s_strkey)
         .map_err(|_| source.invalid_strkey_error())?;
     let seed_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
-    // `PrivateKey` is `Copy` without `Drop`/`Zeroize`, so erase the stack residue explicitly.
+    // `PrivateKey` is `Copy` and has no `Drop`, so its bytes stay on the stack unless erased here.
     zeroize::Zeroize::zeroize(&mut private_key.0);
     drop(s_strkey);
 
     let signer = SoftwareSigningKey::new_from_zeroizing(seed_bytes);
 
-    // A key mismatch prevents this helper from returning the signer.
     let signer_pk = signer.public_key_sync();
     require_signer_key(signer_pk, expected_source_g, "the expected signing account")?;
 
     Ok(signer)
 }
 
-/// Synchronous parse-verify-zeroise path wrapped as an async helper for callers
-/// already inside async signing flows.
 async fn signer_from_s_strkey(
     s_strkey: Zeroizing<String>,
     expected_source_g: &str,
@@ -88,43 +67,21 @@ async fn signer_from_s_strkey(
     signer_from_s_strkey_sync(s_strkey, expected_source_g, source)
 }
 
-/// Resolves a software signing key from a named environment variable.
+/// Resolves a software signer from an S-strkey in the environment variable `var_name`.
 ///
-/// Verifies the derived public key matches `expected_source_g` before returning.
-/// See the [module custody contract](crate::signing::source) for seed handling.
+/// The variable itself stays set in the process environment.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Validation`] wrapping [`ValidationError::SecretEnvNotSet`]
-///   if the environment variable is unset or not readable as Unicode, or
-///   [`ValidationError::SecretEnvInvalid`] if it holds a value that is not a
-///   valid S-strkey.
-/// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
-///   derived public key differs from `expected_source_g`, carrying both addresses.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::signing::source::signer_from_env;
-///
-/// # async fn example() -> Result<(), stellar_agent_core::WalletError> {
-/// // std::env::set_var("MY_SECRET", "S...");
-/// let signer = signer_from_env(
-///     "MY_SECRET",
-///     "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
-/// ).await?;
-/// # Ok(()) }
-/// ```
+/// - [`ValidationError::SecretEnvNotSet`] when the variable is unset or is not
+///   valid Unicode.
+/// - [`ValidationError::SecretEnvInvalid`] when the value is not a valid S-strkey.
+/// - [`AuthError::SignerKeyMismatch`] when the secret does not derive
+///   `expected_source_g`.
 pub async fn signer_from_env(
     var_name: &str,
     expected_source_g: &str,
 ) -> Result<SoftwareSigningKey, WalletError> {
-    // Wrap the env-var String in Zeroizing so the heap allocation is
-    // cleared when this scope exits, regardless of the code path taken.
     let s_strkey: Zeroizing<String> = Zeroizing::new(
         std::env::var(var_name)
             .map_err(|_| WalletError::Validation(ValidationError::SecretEnvNotSet))?,
@@ -133,44 +90,15 @@ pub async fn signer_from_env(
     signer_from_s_strkey(s_strkey, expected_source_g, SecretStrkeySource::EnvVar).await
 }
 
-/// Resolves a hardware signing key from the first connected Ledger device.
+/// Resolves a Ledger signer at `account_index` and checks its public key.
 ///
-/// Opens a native HID connection, applies the `account_index` override for
-/// the BIP-32 path (`m/44'/148'/<account_index>'`), fetches the device's
-/// public key, and verifies it matches `expected_source_g` before returning.
-/// `what` names the identity `expected_source_g` stands for (for example
-/// `--source` or `--sponsor`); it appears in the mismatch error message.
-///
-/// No secret key material ever leaves the device. The device is not prompted
-/// for signing approval during this call (Ledger Stellar app GET_PUBLIC_KEY
-/// with P1=0x00 does not require confirmation).
+/// The device shows no prompt here. `what` names the account in the mismatch message, such
+/// as `--source` or `--sponsor`.
 ///
 /// # Errors
 ///
-/// - [`WalletError::WalletState`] for device connection or lookup failures,
-///   including an unavailable device, wrong app, or timeout.
-/// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
-///   device public key does not match `expected_source_g`.
-/// - Propagates any error from `hw_key.public_key()`.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::signing::source::signer_from_ledger;
-///
-/// # async fn example() -> Result<(), stellar_agent_core::WalletError> {
-/// // Requires a Ledger device with the Stellar app open.
-/// let signer = signer_from_ledger(
-///     0,
-///     "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
-///     "--source",
-/// ).await?;
-/// # Ok(()) }
-/// ```
+/// - Any error of [`HardwareSigningKey::native`] and of the device's key request.
+/// - [`AuthError::SignerKeyMismatch`] when the device key is not `expected_source_g`.
 pub async fn signer_from_ledger(
     account_index: u32,
     expected_source_g: &str,
@@ -178,41 +106,26 @@ pub async fn signer_from_ledger(
 ) -> Result<HardwareSigningKey, WalletError> {
     let hw_key = HardwareSigningKey::native()?.with_account_index(account_index);
 
-    // Fetch hardware public key and compare to expected_source_g BEFORE any
-    // other RPC or device operation. GET_PUBLIC_KEY does not prompt the user
-    // for approval (Ledger Stellar app P1=0x00 path). Mismatch exits here
-    // without proceeding to sign.
     let signer_pk: stellar_strkey::ed25519::PublicKey = hw_key.public_key().await?;
     require_signer_key(signer_pk, expected_source_g, what)?;
 
     Ok(hw_key)
 }
 
-/// Requires the signer's public key to match the expected signing account.
+/// Requires a signer's public key to be the expected signing account.
 ///
+/// A caller that opens a signer itself runs this check before it asks for a signature.
 /// `what` names the account in the mismatch message, such as `--source`.
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`]
-/// when the public keys differ.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_network::signing::source::require_signer_key;
-///
-/// let public_key = stellar_strkey::ed25519::PublicKey([1; 32]);
-/// require_signer_key(public_key, &public_key.to_string(), "--source")?;
-/// # Ok::<(), stellar_agent_core::WalletError>(())
-/// ```
+/// [`AuthError::SignerKeyMismatch`] with both addresses when the keys differ.
 pub fn require_signer_key(
     public_key: stellar_strkey::ed25519::PublicKey,
     expected_source_g: &str,
     what: &'static str,
 ) -> Result<(), WalletError> {
-    // stellar-strkey's PublicKey::to_string() returns a heapless String; the second
-    // .to_string() (Display) converts to std::String.
+    // The first call returns a `heapless::String`, the second a `std` one.
     let signer_gstrkey = public_key.to_string().to_string();
     if signer_gstrkey != expected_source_g {
         return Err(WalletError::Auth(AuthError::SignerKeyMismatch {
@@ -224,10 +137,6 @@ pub fn require_signer_key(
 
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(

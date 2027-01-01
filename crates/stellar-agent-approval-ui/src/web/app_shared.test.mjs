@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import renderers from "./app_shared.js";
-import { b64url, browser, jsonReply, until } from "./browser_harness.mjs";
+import {
+  APPROVED_MESSAGE, BLOCKED_MESSAGE, FINAL_ANSWERS, LATE_ANSWERS, LOST_REPLIES, NO_ANSWER, b64url, bareReply, blockedReply, browser,
+  deferred, jsonReply, lostAnswer, openElements, settle, until,
+} from "./browser_harness.mjs";
 
 for (const [lifetime, deadline] of [[86_400_000, "tomorrow 12:00 (in 1 day)"], [600_000, "12:10 (in 10 minutes)"]]) {
   test(`pending detail renders the approval deadline after ${lifetime} ms`, () => {
@@ -41,57 +44,76 @@ test("resolved detail keeps absolute timestamps", () => {
   });
   page.clock.now = created;
   page.run("./app_shared.js");
-  const renderers = module.exports;
-  renderers.refreshTimestamps();
-  assert.equal(page.byId["created-text"].textContent, renderers.absoluteText(created));
-  assert.equal(page.byId["expires-text"].textContent, renderers.absoluteText(expires));
+  module.exports.refreshTimestamps();
+  assert.equal(page.byId["created-text"].textContent, "today 12:00");
+  assert.equal(page.byId["expires-text"].textContent, "today 12:10");
 });
 
 test("inbox requests say approve within", () => {
-  globalThis.document = {
-    createElement: () => ({ children: [], appendChild(child) { this.children.push(child); } }),
-    createTextNode: (text) => ({ textContent: text }), getElementById: () => null,
-  };
-  const row = renderers.approvalRow({ expires_at_unix_ms: Date.now() + 600_000, summary: { kind: "payment" } });
-  assert.equal(row.children[2].children[0].textContent, "approve within");
+  const row = renderedRow({ expires_at_unix_ms: Date.now() + 600_000, summary: { kind: "payment" } });
+  assert.equal(row.expiry, "approve within");
 });
 
-test("today's approval deadline includes its clock time and remaining minutes", () => {
-  const module = { exports: {} };
-  const page = browser({ globals: { module } });
-  page.clock.now = new Date(2026, 0, 2, 12, 0).getTime();
-  page.run("./app_shared.js");
-  assert.equal(module.exports.remainingText(page.clock.now + 600_000), "12:10 (in 10 minutes)");
+test("a settled row says how it settled, never approve within", () => {
+  const open = { expires_at_unix_ms: Date.now() + 600_000 };
+  for (const [view, word] of [
+    [{ ...open, expired: true, summary: { kind: "payment" } }, "expired"],
+    [{ expires_at_unix_ms: Date.now() - 1, summary: { kind: "payment" } }, "expired"],
+    [{ ...open, attested: true, invalidated_reason: "policy_resigned", summary: { kind: "payment" } }, "rules changed"],
+    [{ ...open, invalidated_reason: "enrolled_signer_mismatch", summary: { kind: "payment" } }, "signer changed"],
+    [{ ...open, attested: true, summary: { kind: "payment" } }, "approved"],
+    [{ ...open, summary: { kind: "rejected" } }, "rejected"],
+    [{ ...open, summary: { kind: "consumed" } }, "spent"],
+    [{ ...open, expired: true, attested: true, summary: { kind: "payment" } }, "expired"],
+    [{ ...open, expired: true, summary: { kind: "rejected" } }, "expired"],
+    [{ ...open, expired: true, summary: { kind: "consumed" } }, "expired"],
+  ]) {
+    assert.equal(renderedRow(view).expiry, word);
+  }
 });
 
-for (const [limit, rendered] of [
-  [null, "unlimited"],
-  ["0", "0 stroops (remove)"],
-  ["123456789", "123456789 stroops"],
-  ["9007199254740993", "9007199254740993 stroops"],
-  ["9223372036854775807", "9223372036854775807 stroops"],
-]) {
-  test(`trustline summary preserves limit ${limit}`, () => {
-    const issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
-    const holder = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const view = { kind_name: "TrustlineSimulated", summary: {
-      kind: "trustline", holder, asset_code: "USDC", asset_issuer: issuer,
-      limit_stroops: limit, fee_stroops: "100", seq_num: 42,
-    }};
-    assert.equal(renderers.kindLabel(view), "TRUSTLINE");
-    assert.equal(renderers.headlineText(view), `Trustline USDC:${issuer}`);
-    assert.equal(renderers.metaText(view), `limit ${rendered} for ${holder} · memo none`);
-  });
-}
+test("a spent row names its kind, its outcome and its reference", () => {
+  const row = renderedRow({ summary: {
+    kind: "consumed", original_kind_text: "payment", outcome: "confirmed", tx_hash_redacted: "abcd" } });
+  assert.equal(row.kind, "SPENT");
+  assert.equal(row.headline, "Spent payment");
+  assert.equal(row.meta, "outcome confirmed · reference abcd");
+});
+
+test("the subtitle says that expired entries are not shown only when they are not", () => {
+  const waiting = "1 request is waiting for your decision.";
+  assert.equal(renderers.subtitleText(1, 0, false), waiting);
+  assert.equal(renderers.subtitleText(1, 2, false), waiting + " 2 expired and not shown.");
+  assert.equal(renderers.subtitleText(1, 2, true), waiting + " 2 expired.");
+});
+
+// testdata/inbox_display.json is the inbox JSON that the Rust test
+// `inbox_json_display_fixture` asserts: five trustline limits, then an
+// inconsistent, a rejected and a spent entry of each kind.
+const DISPLAYED = JSON.parse(readFileSync(new URL("./testdata/inbox_display.json", import.meta.url), "utf8"));
+const LIMITS = [
+  "unlimited",
+  "0 stroops (removes the trustline)",
+  "12.3456789 USDC (123456789 stroops)",
+  "900719925.4740993 USDC (9007199254740993 stroops)",
+  // The largest limit is the one without a bound.
+  "unlimited",
+];
+const KIND_WORDS = [
+  "payment", "x402 payment", "trustline", "claim", "charge", "toolset access", "clawback opt-in",
+  "rule proposal", "passkey signature", "passkey registration", "LaterKind", "<b>\\u{202e}\\u{1b}[2K",
+];
 
 test("an inconsistent entry reads as one that cannot be approved", () => {
-  const view = { kind_name: "PaymentSimulated", summary: {
-    kind: "inconsistent", original_kind_name: "PaymentSimulated",
+  const view = { kind_name: "PaymentSimulated", expires_at_unix_ms: Date.now() + 600_000, summary: {
+    kind: "inconsistent", original_kind_text: "payment",
     reason: "the stored digest is not the digest of the stored envelope",
   }};
-  assert.equal(renderers.kindLabel(view), "INCONSISTENT");
-  assert.equal(renderers.headlineText(view), "Inconsistent PaymentSimulated");
-  assert.equal(renderers.metaText(view), "cannot be approved");
+  const row = renderedRow(view);
+  assert.equal(row.kind, "INCONSISTENT");
+  assert.equal(row.headline, "Inconsistent payment");
+  assert.equal(row.meta, "cannot be approved");
+  assert.equal(row.expiry, undefined, "no deadline to approve by");
 });
 
 function renderedRow(view) {
@@ -102,10 +124,12 @@ function renderedRow(view) {
     return { textContent: text, children: [] };
   }, getElementById() { return null; } };
   const container = element();
-  renderers.renderInbox(container, [view]);
-  const main = container.children[0].children[1];
-  return { headline: main.children[0].textContent, meta: main.children[1].textContent,
-    metaClasses: main.children[1].className.split(" ") };
+  renderers.renderRows(container, [view]);
+  const row = container.children[0];
+  const main = row.children[1];
+  return { kind: row.children[0].textContent, headline: main.children[0].textContent,
+    meta: main.children[1].textContent, metaClasses: main.children[1].className.split(" "),
+    expiry: row.children[2].children[0] && row.children[2].children[0].textContent };
 }
 
 test("claim row renders signed fields and the ledger-value qualification", () => {
@@ -115,6 +139,20 @@ test("claim row renders signed fields and the ledger-value qualification", () =>
   assert.equal(row.headline, "Claim balance B123");
   assert.equal(row.meta, "source G123 · fee 100 stroops · sequence 42 · asset and amount: not part of the signed claim transaction · memo none");
   assert.deepEqual(row.metaClasses, ["ap-meta"]);
+});
+
+test("x402 payment row shows its amount in base units", () => {
+  const payee = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+  const asset = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+  const row = renderedRow({ kind_name: "X402Payment", summary: {
+    kind: "x402_payment", payee, amount: "2500000", asset, home_domain: null } });
+  assert.equal(row.kind, "X402 PAYMENT");
+  assert.equal(row.headline, "2500000 base units");
+  assert.equal(row.meta, `to ${payee} · asset ${asset}`);
+  assert.deepEqual(row.metaClasses, ["ap-meta", "x402-payment"]);
+  assert.equal(resolved(row.metaClasses, "overflow"), "visible");
+  assert.equal(resolved(row.metaClasses, "white-space"), "normal");
+  assert.equal(resolved(row.metaClasses, "overflow-wrap"), "anywhere");
 });
 
 test("path payment row labels the ceiling and destination terms", () => {
@@ -143,16 +181,18 @@ test("toolset gate row names the version, the shasum prefix and the install iden
   assert.deepEqual(row.metaClasses, ["ap-meta", "toolset-gate"]);
 });
 
-// The inbox rules as the server serves them, from `INBOX_STYLE`.
+// The inbox rules as the server serves them, from `INBOX_STYLE`, one per
+// selector of a list.
 function inboxRules() {
   const source = readFileSync(new URL("../templates.rs", import.meta.url), "utf8");
   const start = source.indexOf('pub const INBOX_STYLE: &str = r"') + 'pub const INBOX_STYLE: &str = r"'.length;
   const css = source.slice(start, source.indexOf('";', start));
-  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, selector, body]) => ({
-    selector: selector.trim(),
-    declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
-      .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
-  }));
+  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, selectors, body]) =>
+    selectors.split(",").map((selector) => ({
+      selector: selector.trim(),
+      declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
+        .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
+    })));
 }
 
 // The value of `property` for an element with `classes`, applying every
@@ -179,7 +219,7 @@ function renderedMain(view) {
     return { textContent: text, children: [] };
   }, getElementById() { return null; } };
   const container = element();
-  renderers.renderInbox(container, [view]);
+  renderers.renderRows(container, [view]);
   return container.children[0].children[1].children.slice(1)
     .map((child) => ({ text: child.textContent, classes: child.className.split(" ") }));
 }
@@ -201,6 +241,17 @@ test("toolset inbox keeps the full muxed destination", () => {
     assert.equal(resolved(row.classes, "text-overflow"), "clip");
     assert.equal(resolved(row.classes, "white-space"), "normal");
   }
+});
+
+test("clawback opt-in inbox row shows the whole issuer", () => {
+  const issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+  const rows = renderedMain({ kind_name: "TrustlineClawbackOptIn", summary: {
+    kind: "trustline_clawback_opt_in", network: "stellar:testnet", code: "USDC", asset_issuer: issuer,
+  }});
+  assert.deepEqual(rows, [{ text: "USDC · " + issuer, classes: ["ap-meta", "clawback-opt-in"] }]);
+  assert.equal(resolved(rows[0].classes, "overflow"), "visible");
+  assert.equal(resolved(rows[0].classes, "white-space"), "normal");
+  assert.equal(resolved(rows[0].classes, "overflow-wrap"), "anywhere");
 });
 
 const MUX_MAX = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";
@@ -450,6 +501,12 @@ function detailPage(storage) {
   return page;
 }
 
+test("both detail pages refresh their timestamps once a second", () => {
+  for (const page of [detailPage({}), remoteDetailPage()]) {
+    assert.deepEqual(page.intervals.map(({ callback, ms }) => [callback.name, ms]), [["refreshTimestamps", 1000]]);
+  }
+});
+
 for (const action of ["approve", "reject"]) {
   test(`${action} carries the session proof and the CSRF value`, () => {
     const page = detailPage({ [INBOX_PROOF_KEY]: PROOF });
@@ -471,12 +528,224 @@ for (const action of ["approve", "reject"]) {
   });
 }
 
+const LIST_NOTICE = "The list cannot be read right now. This page tries again.";
+const WAITING = { approval_nonce: "W", expires_at_unix_ms: 2_000_000, summary: { kind: "payment" } };
+const REJECTED = { approval_nonce: "R", expires_at_unix_ms: 2_000_000, summary: { kind: "rejected" } };
+
+// The inbox page of one server. An `unavailable` island comes with the hidden
+// empty state and the notice in the status line that the server renders.
+// `answers` holds the reply of each poll in turn.
+function inboxPage(script, island, answers = []) {
+  const page = browser({
+    islands: { "pending-data": { pending: [], settled: [], ...island } },
+    attributes: { status: { "data-unavailable": LIST_NOTICE } },
+    elements: ["inbox", "settled", "empty-state"],
+    title: "treasury approvals",
+    reply: () => answers.shift()(),
+    globals: { console: { error() {} } },
+  });
+  for (const id of ["inbox", "settled"]) {
+    // As in a browser, assigning the text removes the children.
+    Object.defineProperty(page.byId[id], "textContent", { set() { this.children.length = 0; } });
+  }
+  page.byId.status.textContent = island.unavailable ? LIST_NOTICE : "";
+  page.byId["empty-state"].hidden = island.unavailable === true;
+  page.run("./app_shared.js");
+  page.run(script);
+  return page;
+}
+
+// Runs one poll and waits until its reply is handled.
+async function poll(page) {
+  page.intervals[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+const rows = (page, id) => page.byId[id].children.filter(({ name }) => name === "a").map(({ href }) => href);
+
+for (const [server, script, url] of [
+  ["loopback", "./app.js", "/pending.json?include_expired=0"],
+  ["remote", "../../../stellar-agent-approval-remote/src/web/app.js", "/pending.json"],
+]) {
+  test(`the ${server} inbox counts in its title and keeps the name of the wallet`, async () => {
+    const page = inboxPage(script, { pending: [WAITING, WAITING] }, [
+      () => jsonReply(200, { pending: [WAITING], settled: [] }),
+      () => jsonReply(200, { pending: [], settled: [] }),
+    ]);
+    assert.equal(page.document.title, "(2) treasury approvals");
+    await poll(page);
+    assert.equal(page.document.title, "(1) treasury approvals");
+    await poll(page);
+    assert.equal(page.document.title, "treasury approvals");
+    assert.deepEqual(page.fetches.map((request) => request.url), [url, url]);
+  });
+
+  test(`the ${server} inbox shows limits and closed kinds in words, at first and after a poll`, async () => {
+    const page = inboxPage(script, { pending: DISPLAYED }, [
+      () => jsonReply(200, { pending: [], settled: [] }),
+      () => jsonReply(200, { pending: DISPLAYED, settled: [] }),
+    ]);
+    const shown = () => page.byId.inbox.children;
+    const assertShown = () => {
+      const texts = shown().map((row) => row.children[1].children);
+      assert.equal(texts.length, DISPLAYED.length);
+      assert.deepEqual(shown().map((row) => row.children[0].textContent),
+        [...LIMITS.map(() => "TRUSTLINE"), ...KIND_WORDS.flatMap(() => ["INCONSISTENT", "REJECTED", "SPENT"])]);
+      LIMITS.forEach((limit, index) => {
+        const { holder, asset_issuer: issuer } = DISPLAYED[index].summary;
+        assert.equal(texts[index][0].textContent, `Trustline USDC:${issuer}`);
+        assert.equal(texts[index][1].textContent, `limit ${limit} for ${holder} · memo none`);
+      });
+      assert.deepEqual(texts.slice(LIMITS.length).map(([headline]) => headline.textContent),
+        KIND_WORDS.flatMap((word) => ["Inconsistent", "Rejected", "Spent"].map((state) => `${state} ${word}`)));
+    };
+    assertShown();
+    await poll(page);
+    assert.deepEqual(shown(), []);
+    await poll(page);
+    assertShown();
+  });
+
+  test(`the ${server} inbox lists settled entries below their heading and the empty state`, async () => {
+    const page = inboxPage(script, { settled: [REJECTED] }, [() => jsonReply(200, { pending: [WAITING], settled: [] })]);
+    assert.equal(page.byId["empty-state"].hidden, false);
+    assert.deepEqual(rows(page, "inbox"), []);
+    assert.deepEqual(rows(page, "settled"), ["/approval/R"]);
+    assert.equal(page.byId.settled.children[0].name, "h2");
+    assert.equal(page.byId.settled.children[0].textContent, "Settled or expired");
+    await poll(page);
+    assert.equal(page.byId["empty-state"].hidden, true);
+    assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+    assert.deepEqual(page.byId.settled.children, []);
+  });
+
+  test(`the ${server} inbox never shows an unreadable list as empty`, async () => {
+    const page = inboxPage(script, { unavailable: true }, [
+      () => jsonReply(503, {}),
+      () => jsonReply(200, { pending: [], settled: [] }),
+    ]);
+    for (const step of [() => {}, poll]) {
+      await step(page);
+      assert.equal(page.byId["empty-state"].hidden, true);
+      assert.equal(page.byId.status.textContent, LIST_NOTICE);
+    }
+    await poll(page);
+    assert.equal(page.byId["empty-state"].hidden, false);
+    assert.equal(page.byId.status.textContent, "No requests are waiting for your decision.");
+  });
+
+  test(`the ${server} inbox keeps its rows through failed polls and stops at the end of the session`, async () => {
+    let answerLate;
+    let readLate;
+    const page = inboxPage(script, { pending: [WAITING], settled: [REJECTED] }, [
+      () => jsonReply(503, {}),
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      () => new Promise((resolve) => { answerLate = resolve; }),
+      () => Promise.resolve({ status: 200, json: () => new Promise((resolve) => { readLate = resolve; }) }),
+      () => jsonReply(404, {}),
+    ]);
+    const kept = () => {
+      assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+      assert.deepEqual(rows(page, "settled"), ["/approval/R"]);
+      assert.equal(page.byId["empty-state"].hidden, true);
+    };
+    for (let failure = 0; failure < 2; failure++) {
+      page.byId.status.textContent = "";
+      await poll(page);
+      assert.equal(page.byId.status.textContent, LIST_NOTICE);
+      assert.deepEqual(page.cleared, []);
+      kept();
+    }
+    for (let request = 0; request < 3; request++) {
+      await poll(page);
+    }
+    const ended = "This session has ended. Open the approvals again.";
+    assert.equal(page.byId.status.textContent, ended);
+    assert.deepEqual(page.cleared, [1]);
+    answerLate(await jsonReply(503, {}));
+    readLate({ pending: [], settled: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(page.byId.status.textContent, ended, "a late reply changes nothing");
+    kept();
+  });
+
+  const listed = () => jsonReply(200, { pending: [WAITING], settled: [] });
+  const oneWaits = "1 request is waiting for your decision.";
+  const nothing = { pending: [], settled: [] };
+  for (const [late, answerOld, newer, answerNew, text] of [
+    ["empty list", ({ answer }) => answer(jsonReply(200, nothing)), "a list", listed, oneWaits],
+    ["empty list", ({ answer }) => answer(jsonReply(200, nothing)), "a 503", () => jsonReply(503, {}), LIST_NOTICE],
+    ["404", ({ answer }) => answer(jsonReply(404, {})), "a list", listed, oneWaits],
+    ["failure", ({ fail }) => fail(new TypeError("Failed to fetch")), "a list", listed, oneWaits],
+  ]) {
+    test(`the ${server} inbox drops the ${late} of an older poll after ${newer}`, async () => {
+      let old;
+      const page = inboxPage(script, { pending: [WAITING] }, [
+        () => new Promise((answer, fail) => { old = { answer, fail }; }),
+        answerNew,
+      ]);
+      await poll(page);
+      await poll(page);
+      answerOld(old);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+      assert.equal(page.byId["empty-state"].hidden, true);
+      assert.equal(page.document.title, "(1) treasury approvals");
+      assert.equal(page.byId.status.textContent, text);
+      assert.deepEqual(page.cleared, [], "the inbox stays live");
+    });
+  }
+
+  test(`the ${server} inbox drops a list whose body arrives after a newer answer`, async () => {
+    let readOld;
+    const page = inboxPage(script, {}, [
+      () => Promise.resolve({ status: 200, json: () => new Promise((resolve) => { readOld = resolve; }) }),
+      listed,
+    ]);
+    await poll(page);
+    await poll(page);
+    readOld(nothing);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+    assert.equal(page.byId.status.textContent, oneWaits);
+  });
+
+  test(`the ${server} inbox shows each list although the next poll is always sent before it arrives`, async () => {
+    const open = [];
+    const page = inboxPage(script, {}, Array(4).fill(() => new Promise((answer) => { open.push(answer); })));
+    await poll(page);
+    for (const count of [1, 2, 3]) {
+      await poll(page);
+      open.shift()(jsonReply(200, { pending: Array(count).fill(WAITING), settled: [] }));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(rows(page, "inbox").length, count);
+      assert.equal(page.document.title, `(${count}) treasury approvals`);
+    }
+  });
+
+  test(`the ${server} inbox stays ended when a newer poll brings a list after the 404`, async () => {
+    const open = [];
+    const page = inboxPage(script, {}, Array(2).fill(() => new Promise((answer) => { open.push(answer); })));
+    await poll(page);
+    await poll(page);
+    for (const answer of [jsonReply(404, {}), listed()]) {
+      open.shift()(answer);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(page.byId.status.textContent, "This session has ended. Open the approvals again.");
+      assert.deepEqual(rows(page, "inbox"), []);
+      assert.deepEqual(page.cleared, [1]);
+    }
+  });
+}
+
 test("background polling never sends activity; trusted interaction does, once a minute", () => {
   const page = browser({
     islands: {
-      "pending-data": { pending: [], expired_count: 0, include_expired: false, activity_csrf: "d".repeat(64) },
+      "pending-data": {
+        pending: [], settled: [], expired_count: 0, include_expired: false, activity_csrf: "d".repeat(64),
+      },
     },
-    elements: ["inbox", "status", "empty-state"],
+    elements: ["inbox", "settled", "status", "empty-state"],
     storage: { [INBOX_PROOF_KEY]: PROOF },
   });
   page.run("./app_shared.js");
@@ -510,6 +779,30 @@ test("background polling never sends activity; trusted interaction does, once a 
   assert.equal(page.fetches.length, 602);
 });
 
+for (const [includeExpired, settledRows, status] of [
+  [false, [], "1 request is waiting for your decision. 2 expired and not shown."],
+  [true, ["/approval/N", "/approval/N"], "1 request is waiting for your decision. 2 expired."],
+]) {
+  test(`the inbox counts no expired request as waiting; expired ones listed: ${includeExpired}`, () => {
+    const view = (expired) => ({ approval_nonce: "N", expired, expires_at_unix_ms: 2_000_000, summary: { kind: "payment" } });
+    const page = browser({
+      islands: { "pending-data": {
+        pending: [view(false)], settled: includeExpired ? [view(true), view(true)] : [],
+        expired_count: 2, include_expired: includeExpired,
+      } },
+      elements: ["inbox", "settled", "status", "empty-state"],
+    });
+    page.run("./app_shared.js");
+    page.run("./app.js");
+    assert.deepEqual(rows(page, "inbox"), ["/approval/N"]);
+    assert.deepEqual(rows(page, "settled"), settledRows);
+    assert.equal(page.byId.status.textContent, status);
+    assert.match(page.document.title, /^\(1\) /);
+    page.intervals[0].callback();
+    assert.equal(page.fetches[0].url, `/pending.json?include_expired=${includeExpired ? 1 : 0}`);
+  });
+}
+
 test("the activity throttle spans page loads in the same tab", () => {
   const storage = { [INBOX_PROOF_KEY]: PROOF };
   const first = detailPage(storage);
@@ -528,7 +821,7 @@ test("a page without a proof sends no activity", () => {
   assert.equal(page.fetches.length, 0);
 });
 
-const MAINNET_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
+const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const CODE_SCRIPT = "../operator_enroll/web/operator-enroll-code.js";
 
 function proofPage(island) {
@@ -547,7 +840,7 @@ test("the code form posts the code, stores the proof of the reply and opens /enr
   const page = codePage(() => Promise.resolve({
     ok: true,
     status: 200,
-    text: () => Promise.resolve(proofPage({ proof: PROOF, storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/enroll" })),
+    text: () => Promise.resolve(proofPage({ proof: PROOF, storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/enroll" })),
   }));
   page.byId["code-input"].value = " 1234 5678 ";
   page.byId["code-btn"].listeners.click[0]();
@@ -558,14 +851,14 @@ test("the code form posts the code, stores the proof of the reply and opens /enr
   assert.equal(post.init.method, "POST");
   assert.equal(post.init.headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(post.init.body), { code: "12345678" });
-  assert.equal(page.stored.get(MAINNET_ENROLL_PROOF_KEY), PROOF);
-  assert.deepEqual(page.log, [["setItem", MAINNET_ENROLL_PROOF_KEY], ["replace", "/enroll"]]);
+  assert.equal(page.stored.get(PRESENCE_ENROLL_PROOF_KEY), PROOF);
+  assert.deepEqual(page.log, [["setItem", PRESENCE_ENROLL_PROOF_KEY], ["replace", "/enroll"]]);
 });
 
 for (const [name, island] of [
   ["another storage key", { proof: PROOF, storageKey: ENROLL_PROOF_KEY, next: "/enroll" }],
-  ["another landing", { proof: PROOF, storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/inbox" }],
-  ["no proof", { storageKey: MAINNET_ENROLL_PROOF_KEY, next: "/enroll" }],
+  ["another landing", { proof: PROOF, storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/inbox" }],
+  ["no proof", { storageKey: PRESENCE_ENROLL_PROOF_KEY, next: "/enroll" }],
 ]) {
   test(`the code form stores nothing and stays for ${name}`, async () => {
     const page = codePage(() => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(proofPage(island)) }));
@@ -676,9 +969,12 @@ test("enrollment registers over the server challenge and posts the authenticator
 
   assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
   assert.equal(page.byId["confirmation-code"].hidden, false);
-  assert.match(page.byId.status.textContent, /Awaiting confirmation/);
-  assert.match(page.byId.status.textContent, new RegExp(VECTOR_CODE));
-  assert.match(page.byId.status.textContent, /at the terminal/);
+  assert.equal(page.byId.status.textContent,
+    `Type the code ${VECTOR_CODE} at the terminal that started this enrollment. ` +
+    "The terminal shows the result; this page does not change. If it reports an error, run the command again. " +
+    "The credential is enrolled only after the terminal accepts the code, and it must still be added to this " +
+    "profile's [remote_approval] allowed_credentials list before it can approve anything.");
+  assert.equal(page.documentElement.attributes["data-state"], "ok");
   assert.doesNotMatch(page.byId.status.textContent, /Enrolled/);
   assert.equal(page.byId["enroll-btn"].disabled, true);
 });
@@ -821,8 +1117,7 @@ test("enrollment disables Create passkey while pending and keeps it disabled aft
   assert.equal(btn.disabled, true, "stays disabled after credential is staged");
   const statusAfterSuccess = page.byId.status.textContent;
   assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
-  assert.match(statusAfterSuccess, /Awaiting confirmation/);
-  assert.match(statusAfterSuccess, /at the terminal/);
+  assert.match(statusAfterSuccess, /^Type the code/);
 
   // A click after success starts no new request and preserves the code and status.
   btn.listeners.click[0]();
@@ -908,7 +1203,7 @@ for (const [name, setup, expectedStatus] of [
     await until(() => page.byId["confirmation-code"].textContent !== "", "the retry confirmation code");
     assert.equal(btn.disabled, true, "stays disabled after retry succeeds");
     assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
-    assert.match(page.byId.status.textContent, /Awaiting confirmation/);
+    assert.match(page.byId.status.textContent, /^Type the code/);
   });
 }
 
@@ -918,6 +1213,10 @@ const CHANGED = {
   message: "The consent details have changed; reload the approval page and review them again.",
 };
 
+const STANDARD_PAGE_ELEMENTS = [
+  "approve-btn", "reject-btn", "approve-note", "revoke-btn", "revoke-note", "expiry-line", "revoke-result", "result",
+];
+
 function digestDetailPage(reply) {
   const page = browser({
     islands: {
@@ -925,8 +1224,9 @@ function digestDetailPage(reply) {
         nonce: "NONCE", csrf: "c".repeat(64), activity_csrf: "d".repeat(64),
         approvable: true, view_digest: VIEW_DIGEST,
       },
+      "revoke-data": { nonce: "NONCE", csrf: "c".repeat(64), storageKey: INBOX_PROOF_KEY },
     },
-    elements: ["approve-btn", "reject-btn", "result"],
+    elements: STANDARD_PAGE_ELEMENTS,
     storage: { [INBOX_PROOF_KEY]: PROOF },
     reply,
   });
@@ -935,14 +1235,14 @@ function digestDetailPage(reply) {
   return page;
 }
 
-function remoteDetailPage(reply) {
+function remoteDetailPage(reply, credential = () => { throw new Error("no passkey is asked for in this test"); }) {
   const page = browser({
     islands: {
       "approval-data": { nonce: "NONCE", csrf: "c".repeat(64), approvable: true, view_digest: VIEW_DIGEST },
     },
-    elements: ["approve-btn", "reject-btn", "result"],
+    elements: STANDARD_PAGE_ELEMENTS,
     reply,
-    credential: () => { throw new Error("no passkey is asked for in this test"); },
+    credential,
   });
   page.run("./app_shared.js");
   page.run("../../../stellar-agent-approval-remote/src/web/app.js");
@@ -959,6 +1259,131 @@ test("the loopback approve posts the island digest", () => {
   assert.deepEqual(JSON.parse(init.body), { view_digest: VIEW_DIGEST });
 });
 
+test("an approved rule proposal hands the attestation over for the agent", async () => {
+  const page = digestDetailPage(() => jsonReply(200, { status: "attested", message: "Approved.", attestation: "BLOB" }));
+  page.byId["approve-btn"].listeners.click[0]();
+  const result = page.byId.result;
+  await until(() => result.children.length > 1, "the attestation");
+  assert.equal(result.children[0].textContent, "Approved.");
+  assert.equal(result.children[1].textContent,
+    "Give this attestation to your agent, which needs it to finish the request:");
+  assert.equal(result.children[2].value, "BLOB");
+});
+
+const RAW = Uint8Array.of(1).buffer;
+const ASSERTION = { id: "credential", response: { authenticatorData: RAW, clientDataJSON: RAW, signature: RAW } };
+// The two detail pages, each with `reply` as the answer to its decision.
+const DECIDING_PAGES = [
+  ["loopback", (reply) => digestDetailPage(reply)],
+  ["remote", (reply) => remoteDetailPage(
+    (url) => (url.endsWith("/challenge") ? jsonReply(200, { challenge: "AQ" }) : reply()), () => ASSERTION)],
+];
+
+for (const [server, open] of DECIDING_PAGES) {
+  for (const [status, message] of FINAL_ANSWERS) {
+    test(`the ${server} page shows the sentence of ${status} alone and ends the page`, async () => {
+      const page = open(() => jsonReply(200, { status, message }));
+      page.byId["approve-btn"].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "ok", "the answer");
+      assert.deepEqual(result.children.map((child) => child.textContent), [message]);
+      assert.deepEqual(openElements(page), []);
+    });
+  }
+
+  test(`the ${server} page keeps both buttons after an answer that decides nothing`, async () => {
+    const page = open(() => jsonReply(200, { status: "user_mismatch" }));
+    page.byId["approve-btn"].listeners.click[0]();
+    await until(() => page.documentElement.attributes["data-state"] === "ok", "the answer");
+    assert.equal(page.byId.result.children[0].textContent, "Status: user_mismatch");
+    assert.notEqual(page.byId["approve-btn"].disabled, true);
+    assert.notEqual(page.byId["reject-btn"].disabled, true);
+    assert.ok(openElements(page).includes("revoke-note"));
+  });
+}
+
+// A decision and a block that wait at the same time on the standard page.
+function racingStandardPage(action) {
+  const decision = deferred();
+  const block = deferred();
+  const page = digestDetailPage((url) => (url.endsWith("/revoke") ? block : decision).promise);
+  page.run("./revoke.js");
+  page.byId[`${action}-btn`].listeners.click[0]();
+  page.byId["revoke-btn"].listeners.click[0]({ isTrusted: true });
+  assert.equal(page.byId.result.textContent, "Working…");
+  return { page, decision, block };
+}
+
+for (const action of ["approve", "reject"]) {
+  for (const [late, reply] of LATE_ANSWERS) {
+    test(`a standard ${action} that ${late} after a block changes nothing`, async () => {
+      const { page, decision, block } = racingStandardPage(action);
+      block.resolve(await blockedReply());
+      await settle();
+      reply(decision);
+      await settle();
+      assert.equal(page.byId["revoke-result"].textContent, BLOCKED_MESSAGE);
+      assert.equal(page.byId.result.textContent, "");
+      assert.deepEqual(page.byId.result.children, []);
+      assert.equal(page.documentElement.attributes["data-state"], "ok");
+      assert.deepEqual(openElements(page), []);
+    });
+  }
+}
+
+for (const [late, reply] of LATE_ANSWERS) {
+  test(`a block that ${late} after a standard approval changes nothing`, async () => {
+    const { page, decision, block } = racingStandardPage("approve");
+    decision.resolve(await jsonReply(200, { status: "attested", message: APPROVED_MESSAGE }));
+    await settle();
+    reply(block);
+    await settle();
+    assert.deepEqual(page.byId.result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
+    assert.equal(page.byId["revoke-result"].textContent, "");
+    assert.deepEqual(openElements(page), []);
+  });
+}
+
+// The remote page can run a second decision while the first one waits.
+for (const [step, answers] of [
+  ["challenge", LATE_ANSWERS],
+  ["passkey prompt", [
+    ["is signed", (waiting) => waiting.resolve(ASSERTION)],
+    ["is dismissed", (waiting) => waiting.reject(new Error("the prompt was dismissed"))],
+  ]],
+  ["decision", LATE_ANSWERS],
+]) {
+  for (const [late, reply] of answers) {
+    test(`a remote rejection whose ${step} ${late} after an approval changes nothing`, async () => {
+      const approval = deferred();
+      const waiting = deferred();
+      let rejecting = false;
+      const answer = (reached, value) => (rejecting && step === reached ? waiting.promise : value);
+      const page = remoteDetailPage(
+        (url) => (url.endsWith("/challenge")
+          ? answer("challenge", jsonReply(200, { challenge: "AQ" }))
+          : answer("decision", approval.promise)),
+        () => answer("passkey prompt", ASSERTION),
+      );
+      page.byId["approve-btn"].listeners.click[0]();
+      await settle();
+      rejecting = true;
+      page.byId["reject-btn"].listeners.click[0]();
+      await settle();
+      approval.resolve(await jsonReply(200, { status: "attested", message: APPROVED_MESSAGE }));
+      await settle();
+      const requests = page.fetches.length;
+      reply(waiting);
+      await settle();
+      assert.deepEqual(page.byId.result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
+      assert.equal(page.byId.result.textContent, "");
+      assert.equal(page.byId.result.className, "result");
+      assert.equal(page.documentElement.attributes["data-state"], "ok");
+      assert.equal(page.fetches.length, requests, "nothing more is sent");
+    });
+  }
+}
+
 test("the remote approve posts it to the challenge route", () => {
   const page = remoteDetailPage(() => new Promise(() => {}));
   page.byId["approve-btn"].listeners.click[0]();
@@ -969,6 +1394,20 @@ test("the remote approve posts it to the challenge route", () => {
   assert.equal(init.headers["content-type"], "application/json");
   assert.equal(init.headers["x-stellar-remote-approval-csrf"], "c".repeat(64));
   assert.deepEqual(JSON.parse(init.body), { view_digest: VIEW_DIGEST });
+});
+
+// "-_-_AQ" is the unpadded base64url form of these bytes ("+/+/AQ==").
+test("the remote ceremony signs the minted challenge and posts the assertion in base64url", async () => {
+  const raw = Uint8Array.of(251, 255, 191, 1).buffer;
+  const page = remoteDetailPage(
+    (url) => jsonReply(200, url.endsWith("/challenge") ? { challenge: "-_-_AQ" } : { status: "attested" }),
+    () => ({ id: "credential", response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } }),
+  );
+  page.byId["approve-btn"].listeners.click[0]();
+  await until(() => page.fetches.length === 2, "the decision");
+  assert.deepEqual([...page.credentialCalls[0].publicKey.challenge], [251, 255, 191, 1]);
+  assert.deepEqual(JSON.parse(page.fetches[1].init.body).assertion.response,
+    { authenticator_data: "-_-_AQ", client_data_json: "-_-_AQ", signature: "-_-_AQ" });
 });
 
 test("a reject posts no digest", () => {
@@ -1005,3 +1444,50 @@ test("a refused challenge asks for no passkey", async () => {
   assert.equal(result.children[1].textContent, CHANGED.message);
   assert.equal(page.documentElement.attributes["data-state"], "error");
 });
+
+const DECISION_FAILURES = [
+  ...LOST_REPLIES.map(([name, reply]) => [name, reply, NO_ANSWER]),
+  ["is HTTP 503 without JSON", () => bareReply(503), "Not recorded: HTTP 503"],
+];
+const UNSENT = "Not recorded: the request failed. Reload this page and try again.";
+// A refusal renders as paragraphs, every other failure as the element's text.
+const shownText = (result) => result.children[0]?.textContent ?? result.textContent;
+
+for (const action of ["approve", "reject"]) {
+  for (const [name, reply, text] of DECISION_FAILURES) {
+    test(`a loopback ${action} whose answer ${name} shows "${text}"`, async () => {
+      const page = digestDetailPage(reply);
+      page.byId[`${action}-btn`].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
+      assert.equal(result.className, "result refused");
+      assert.equal(shownText(result), text);
+      assert.notEqual(page.byId["approve-btn"].disabled, true);
+      assert.notEqual(page.byId["reject-btn"].disabled, true);
+    });
+  }
+
+  for (const [step, name, reply, text] of [
+    ...DECISION_FAILURES.map((failure) => ["decision", ...failure]),
+    ["challenge", "never comes", lostAnswer, UNSENT],
+    ["passkey prompt", "never comes", null, UNSENT],
+  ]) {
+    test(`a remote ${action} whose ${step} answer ${name} shows "${text}"`, async () => {
+      const page = remoteDetailPage(
+        (url) => (url.endsWith(`/${step}`) ? reply() : jsonReply(200, { challenge: "AQ" })),
+        () => {
+          if (step === "passkey prompt") throw new Error("the prompt was dismissed");
+          return ASSERTION;
+        },
+      );
+      page.byId[`${action}-btn`].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
+      assert.equal(result.className, "result refused");
+      assert.equal(shownText(result), text);
+      assert.notEqual(page.byId["approve-btn"].disabled, true);
+      assert.notEqual(page.byId["reject-btn"].disabled, true);
+      assert.equal(page.fetches.some(({ url }) => url.endsWith("/decision")), step === "decision");
+    });
+  }
+}

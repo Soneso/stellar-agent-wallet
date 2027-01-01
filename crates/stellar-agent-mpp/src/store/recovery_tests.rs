@@ -78,11 +78,13 @@ impl Fixture {
                         .transition(AuthorizationStatus::Authorized, NOW)
                         .expect("authorized");
                     if status == AuthorizationStatus::Settled {
-                        record.set_ledger_outcome(LedgerOutcome::Settled {
+                        let settlement = LedgerOutcome::Settled {
                             ledger: 7,
                             reconciled_at: NOW,
-                        });
-                        record.transition(status, NOW).expect("settled");
+                        };
+                        record
+                            .record_ledger_result(settlement, NOW)
+                            .expect("settled");
                     }
                 }
             }
@@ -129,7 +131,7 @@ impl Fixture {
             &self.name,
             |generation| self.adopt_row(generation),
         )?
-        .ok_or_else(state_error)
+        .ok_or_else(MppError::state_unavailable)
     }
 
     fn reset(&self) -> Result<MppStateReset, MppError> {
@@ -151,7 +153,7 @@ impl Fixture {
                         &self.name,
                         outcome.discarded_generation,
                         outcome.carried_generation,
-                        outcome.stale_carry,
+                        outcome.stale_carry.is_some(),
                         "operator recovery",
                         uuid::Uuid::new_v4().to_string(),
                     ),
@@ -161,7 +163,7 @@ impl Fixture {
     }
 
     fn intent_entry(&self) -> KeyringEntryRef {
-        generation_intent_entry_ref(&generation_entry_ref(&self.key_ref))
+        mpp_intent_entry(&mpp_generation_entry(&self.key_ref))
     }
 
     fn intent(&self) -> Option<u64> {
@@ -194,7 +196,7 @@ impl Fixture {
 
     /// A store anchored at generation 1, ready for prepares.
     fn anchored(&self) -> MppAuthorizationStore {
-        write_generation(&generation_entry_ref(&self.key_ref), 1).expect("anchor");
+        write_generation(&mpp_generation_entry(&self.key_ref), 1).expect("anchor");
         self.open().expect("anchored store")
     }
 
@@ -235,7 +237,7 @@ impl Fixture {
     }
 
     fn generation(&self) -> Option<u64> {
-        load_generation(&generation_entry_ref(&self.key_ref)).expect("counter")
+        load_generation(&mpp_generation_entry(&self.key_ref)).expect("counter")
     }
 
     /// The operator step a carry refusal names: the state file leaves the
@@ -291,7 +293,7 @@ async fn adoption_preserves_history_once_and_enforces_rollback() {
         fx.open()
             .expect_err("deletion")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     assert_eq!(fx.rows("mpp_state_adopted").len(), 1);
 }
@@ -309,7 +311,7 @@ async fn a_protected_snapshot_without_its_anchor_is_not_adopted() {
         fx.open()
             .expect_err("anchor removed")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     assert_eq!(fx.generation(), None);
     assert!(fx.rows("mpp_state_adopted").is_empty());
@@ -340,7 +342,7 @@ async fn adoption_refuses_bad_hmac_invalid_records_and_anchor_access_failure() {
             fs::write(&fx.path, [tag.as_slice(), body.as_slice()].concat())
                 .expect("duplicate snapshot");
         } else {
-            let entry = generation_entry_ref(&fx.key_ref);
+            let entry = mpp_generation_entry(&fx.key_ref);
             keyring_mock::inject_no_logon_session(&entry.service, &entry.account)
                 .expect("access error");
         }
@@ -364,6 +366,26 @@ async fn adoption_and_reset_require_a_durable_audit_row() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-audit-required", 1, 0).await;
+    {
+        use stellar_agent_core::audit_log::{WriterError, audit_writer_refusal};
+        let _holder = stellar_agent_network::audit_acquisition::open_unregistered(
+            &fx.profile,
+            &fx.name,
+            stellar_agent_core::profile::loader::ProfileOrigin::Persisted,
+        )
+        .expect("hold the audit writer");
+        let (warnings, _guard) =
+            stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_mpp::store"));
+        assert_eq!(
+            fx.open().expect_err("held audit writer").code(),
+            "mpp.state_unavailable"
+        );
+        let refusal = audit_writer_refusal(&fx.name, &WriterError::FileLocked);
+        let seen = warnings.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["code"], refusal.code());
+        assert_eq!(seen[0]["error"], refusal.message());
+    }
     let coord = &fx.profile.audit_log_hash_chain_key_id;
     keyring_core::Entry::new(&coord.service, &coord.account)
         .expect("entry")
@@ -376,7 +398,7 @@ async fn adoption_and_reset_require_a_durable_audit_row() {
             .message()
             .contains("audit")
     );
-    Fixture::put(&generation_entry_ref(&fx.key_ref), "0");
+    Fixture::put(&mpp_generation_entry(&fx.key_ref), "0");
     assert!(
         fx.reset()
             .expect_err("audit required for reset")
@@ -400,7 +422,7 @@ async fn adoption_and_reset_share_the_prepare_lock() {
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-maintenance-lock", 1, 0).await;
     let handle =
-        MppAuthorizationStore::at_path(fx.path.clone(), [0; 32], generation_entry_ref(&fx.key_ref));
+        MppAuthorizationStore::at_path(fx.path.clone(), [0; 32], mpp_generation_entry(&fx.key_ref));
     let lock = handle.acquire_lock().expect("prepare lock");
     assert!(fx.open().is_err());
     assert!(fx.reset().is_err());
@@ -466,7 +488,9 @@ async fn an_interrupted_adoption_completes_on_the_next_open() {
     .enumerate()
     {
         let fx = Fixture::new(&format!("adopt-interrupted-{index}"), 1, 0).await;
-        hook.with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+        hook.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable())))
+        });
         assert_eq!(
             fx.open().expect_err("interrupted adoption").code(),
             "mpp.state_unavailable"
@@ -506,23 +530,27 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     let stale_handle = fx.open().expect("adopt");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     let snapshot = fs::read(&fx.path).expect("pre-reset snapshot");
-    write_generation(&generation_entry_ref(&fx.key_ref), 2).expect("counter-only commit");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 2).expect("counter-only commit");
     assert!(
         fx.open()
             .expect_err("counter gap")
             .message()
-            .contains("profile reset-mpp-state")
+            .contains("stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON")
     );
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(2));
     assert_eq!(outcome.carried_records, 4);
     assert_eq!(outcome.carried_generation, Some(1));
-    assert!(
-        !outcome.stale_carry,
-        "a gap of one is an interrupted commit"
+    assert_eq!(
+        outcome.stale_carry,
+        Some(StaleCarry {
+            carried_generation: 1,
+            committed_generation: 2,
+        }),
+        "one generation below the counter has lost records"
     );
     assert_eq!(fx.generation(), Some(3));
-    assert_eq!(fx.watermark(), 0, "a current carry keeps the watermark");
+    assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);
     assert_eq!(*load_hmac_key_32(&fx.key_ref).expect("key"), *key);
     let carried = fx.open().expect("carried history");
     for (index, record) in fx.records.iter().enumerate() {
@@ -558,7 +586,7 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     assert_eq!(rows[0]["profile"], fx.name);
     assert_eq!(rows[0]["discarded_generation"], 2);
     assert_eq!(rows[0]["carried_generation"], 1);
-    assert!(rows[0].get("stale_carry").is_none());
+    assert_eq!(rows[0]["stale_carry"], true);
     assert_eq!(rows[0]["reason"], "operator recovery");
     fs::write(&fx.path, snapshot).expect("restore pre-reset snapshot");
     assert!(
@@ -569,8 +597,8 @@ async fn reset_carries_authenticated_records_across_a_counter_gap() {
     );
 }
 
-/// A file more than one generation below the committed counter was rolled
-/// back. The reset carries it, reports it as stale, and refuses challenges
+/// A file below the committed counter has lost the records written after it. The
+/// reset carries it, reports it as stale, and refuses challenges
 /// expiring within the challenge lifetime cap, whose markers it may have lost.
 #[tokio::test]
 #[serial_test::serial]
@@ -581,7 +609,7 @@ async fn reset_reports_a_stale_carry_and_refuses_challenges_it_may_have_lost() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-stale", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let store = fx.open().expect("anchored store");
     store.prune(NOW).expect("generation 2");
     store.prune(NOW).expect("generation 3");
@@ -589,7 +617,13 @@ async fn reset_reports_a_stale_carry_and_refuses_challenges_it_may_have_lost() {
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(3));
     assert_eq!(outcome.carried_generation, Some(1));
-    assert!(outcome.stale_carry);
+    assert_eq!(
+        outcome.stale_carry,
+        Some(StaleCarry {
+            carried_generation: 1,
+            committed_generation: 3,
+        })
+    );
     assert_eq!(outcome.carried_records, 4);
     assert_eq!(fx.generation(), Some(4));
     assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);
@@ -749,7 +783,7 @@ async fn check_malformed_counter_recovery(
     discarded: Option<u64>,
 ) {
     let fx = Fixture::new(&format!("mpp-reset-{label}"), STORE_VERSION, 3).await;
-    let anchor = generation_entry_ref(&fx.key_ref);
+    let anchor = mpp_generation_entry(&fx.key_ref);
     Fixture::put_bytes(&anchor, counter);
     Fixture::put_bytes(&fx.intent_entry(), intent);
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
@@ -820,11 +854,11 @@ async fn reset_publishes_above_a_burned_intent() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-floor-intent", STORE_VERSION, 3).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 3).expect("counter");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 3).expect("counter");
     write_intent(&fx.intent_entry(), 6).expect("burned intent");
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(3));
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(7));
     assert_eq!(fx.intent(), Some(7));
 }
@@ -841,7 +875,7 @@ async fn reset_discards_history_under_an_owner_state_key() {
     use base64::Engine as _;
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-owner-key", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     Fixture::put(
         &KeyringEntryRef::default_owner_key(&fx.name),
@@ -872,16 +906,21 @@ async fn reset_discards_a_file_that_does_not_authenticate() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-tampered", STORE_VERSION, 1).await;
-    write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+    write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
     let key = load_hmac_key_32(&fx.key_ref).expect("key");
     let mut tampered = fx.snapshot.clone();
     tampered[HMAC_TAG_BYTES] ^= 1;
     fs::write(&fx.path, tampered).expect("tamper");
+    let refused = fx
+        .reset_on_clock(i64::MAX)
+        .expect_err("the replay horizon is out of range");
+    assert_eq!(refused.code(), "mpp.state_unavailable");
+    assert!(fx.rows("mpp_state_reset").is_empty());
     let outcome = fx.reset().expect("reset");
     assert_eq!(outcome.discarded_generation, Some(1));
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_ne!(*load_hmac_key_32(&fx.key_ref).expect("rotated key"), *key);
     assert_eq!(fx.generation(), Some(2));
     assert_eq!(fx.intent(), Some(2));
@@ -909,7 +948,7 @@ async fn reset_refuses_read_errors_without_changing_state() {
     keyring_mock::install().expect("keyring");
     for fault in ["directory", "directory-without-key", "keyring"] {
         let fx = Fixture::new(&format!("mpp-reset-read-error-{fault}"), STORE_VERSION, 1).await;
-        write_generation(&generation_entry_ref(&fx.key_ref), 1).expect("anchor");
+        write_generation(&mpp_generation_entry(&fx.key_ref), 1).expect("anchor");
         let key = load_hmac_key_32(&fx.key_ref).expect("key");
         if fault != "keyring" {
             fs::remove_file(&fx.path).expect("remove file");
@@ -966,8 +1005,14 @@ async fn reset_closes_a_ready_record() {
         })
         .expect("one record");
     store.mark_ready(id, NOW + 10).expect("ready");
-    write_generation(&generation_entry_ref(&fx.key_ref), 4).expect("counter-only commit");
-    assert_eq!(fx.reset().expect("reset").carried_records, 1);
+    let outcome = fx.reset().expect("reset");
+    assert_eq!(outcome.carried_records, 1);
+    assert_eq!(outcome.carried_generation, outcome.discarded_generation);
+    assert!(outcome.stale_carry.is_none(), "the file is current");
+    assert_eq!(fx.watermark(), 0, "a current carry keeps the watermark");
+    let rows = fx.rows("mpp_state_reset");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("stale_carry").is_none());
     assert_eq!(
         store
             .claim_ready(id, NOW + 10)
@@ -1011,7 +1056,7 @@ async fn an_absent_anchor_refuses_a_carry_and_recovers_by_discarding() {
     assert_eq!(outcome.discarded_generation, None);
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(1));
     assert_eq!(fx.intent(), Some(1));
     assert_ne!(*load_hmac_key_32(&fx.key_ref).expect("rotated key"), *key);
@@ -1072,7 +1117,7 @@ async fn reset_discards_under_a_malformed_anchor_and_missing_state_key() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     keyring_mock::install().expect("keyring");
     let fx = Fixture::new("mpp-reset-malformed", 1, 0).await;
-    let anchor = generation_entry_ref(&fx.key_ref);
+    let anchor = mpp_generation_entry(&fx.key_ref);
     Fixture::put(&anchor, "bad-counter");
     Fixture::put(&fx.intent_entry(), "9");
     keyring_core::Entry::new(&fx.key_ref.service, &fx.key_ref.account)
@@ -1087,7 +1132,7 @@ async fn reset_discards_under_a_malformed_anchor_and_missing_state_key() {
     assert_eq!(outcome.discarded_generation, None);
     assert_eq!(outcome.carried_records, 0);
     assert_eq!(outcome.carried_generation, None);
-    assert!(!outcome.stale_carry);
+    assert!(outcome.stale_carry.is_none());
     assert_eq!(fx.generation(), Some(10));
     assert_eq!(fx.intent(), Some(10));
     assert_eq!(fx.watermark(), NOW + MAX_CHALLENGE_LIFETIME_SECS);
@@ -1136,7 +1181,7 @@ async fn discard_crash_boundaries_have_documented_recovery() {
         ] {
             let fx =
                 Fixture::new(&format!("discard-crash-{label}-{phase}"), STORE_VERSION, 3).await;
-            let anchor = generation_entry_ref(&fx.key_ref);
+            let anchor = mpp_generation_entry(&fx.key_ref);
             if let Some(bytes) = committed {
                 Fixture::put_bytes(&anchor, bytes);
             }
@@ -1146,10 +1191,12 @@ async fn discard_crash_boundaries_have_documented_recovery() {
                 .delete_credential()
                 .expect("absent key");
             let observed = Counter::read(&anchor).expect("observed counter");
-            hook.with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+            hook.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable())))
+            });
             assert_eq!(
                 fx.reset().expect_err("interrupted discard").message(),
-                state_error().message()
+                MppError::state_unavailable().message()
             );
             assert_eq!(
                 Counter::read(&anchor).expect("uncommitted counter"),
@@ -1167,7 +1214,7 @@ async fn discard_crash_boundaries_have_documented_recovery() {
                     if malformed {
                         anchor_error().message()
                     } else {
-                        state_error().message()
+                        MppError::state_unavailable().message()
                     }
                 );
                 if published {
@@ -1215,12 +1262,12 @@ async fn a_resumed_adoption_interrupted_before_publication_requires_discard() {
     let fx = Fixture::new("adopt-resume-interrupted", 1, 0).await;
     Fixture::put(&fx.intent_entry(), "1");
     tests::BEFORE_PUBLICATION
-        .with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(state_error()))));
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(|| Err(MppError::state_unavailable()))));
     assert_eq!(
         fx.open()
             .expect_err("interrupted resumed adoption")
             .message(),
-        state_error().message()
+        MppError::state_unavailable().message()
     );
     assert_eq!(fx.generation(), None);
     assert_eq!(fx.intent(), Some(2));

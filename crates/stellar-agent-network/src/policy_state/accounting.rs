@@ -1,28 +1,30 @@
-//! Durable unlisted-recipient and native floor accounting: canonical buckets,
-//! checked sums, allowance admission and observed native exposure.
+//! Unlisted-recipient and native balance-floor accounting: canonical buckets,
+//! checked sums, allowance admission and the native exposure a floor counts.
 //!
-//! Stored rows keep the bucket text the writing build gave them. Comparison,
-//! hydration and admission map that text to the bucket the evaluation keys,
-//! so no stored byte changes.
+//! Stored rows keep the bucket text the writing build gave them. Readers map that
+//! text to the bucket the evaluation uses, so no stored byte changes.
 
 use std::borrow::Cow;
 
 use stellar_agent_core::WalletError;
-use stellar_agent_core::mainnet::decision::{MainnetDecision, MainnetRefusal};
-use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity;
 use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
 use stellar_agent_core::policy::v1::{
-    AccountReservesView, FloorInput, ObservedAccount, PolicyEngineV1, PolicyRule,
+    AccountObservation, AccountReservesView, FloorInput, ObservedAccount, PolicyEngineV1,
+    PolicyRule,
 };
-use stellar_agent_core::policy::{DenyReason, ToolDescriptor};
+use stellar_agent_core::policy::{DenyReason, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protected::decision::{ProtectedDecision, ProtectedRefusal};
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
 
 use super::WindowStoreError;
 use super::store::ChainScope;
 use super::{ledger, operations};
 use crate::account::AccountView;
-use crate::mainnet::restriction::RestrictionBinding;
+use crate::checked::restriction::RestrictionBinding;
+use crate::cross_check::WitnessedSource;
 use crate::{CheckedChain, CheckedWriteContext};
 
 fn unread() -> WindowStoreError {
@@ -31,12 +33,13 @@ fn unread() -> WindowStoreError {
     }
 }
 
-/// Whether this authorization retains a native obligation at the observation.
+/// Whether this authorization still holds a native obligation at the
+/// observation.
 pub(super) fn native_counts(
     auth: &ledger::WireAuthorization,
     observation: Option<&operations::WindowObservation>,
 ) -> bool {
-    auth.domain.hold_owner() != crate::mainnet::HoldOwner::NoHolds
+    auth.domain.hold_owner() != crate::checked::HoldOwner::NoHolds
         && !auth
             .native_release
             .is_some_and(|row| operations::row_releases(&row, observation))
@@ -53,32 +56,66 @@ pub(super) fn add_native(
     Ok(())
 }
 
-/// Counts shares exactly, including totals and batches.
+/// Adds call counts. An overflow refuses, because a wrapped or saturated count
+/// would admit calls past their limit.
 pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreError> {
     count
         .checked_add(additional)
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
-/// Counts retained native obligations at the balance read's observation.
-/// Release evidence is applied before requiring amounts. Neither a used
-/// disposition nor a later reconciliation observation releases this balance.
+/// Seconds added to the shown wait of `AccountCoveragePending`: one ledger for
+/// the next close, and one for the age of the provider's answer.
+const COVERAGE_RETRY_CUSHION_SECONDS: u64 = 2 * ESTIMATED_LEDGER_CLOSE_SECONDS as u64;
+
+/// The native exposure a balance floor counts at the balance read's observation.
+///
 /// A file without the native coverage marker, or an observation below an
-/// admissible floor, may miss an obligation and refuses.
+/// admissible floor, may miss an obligation and refuses. The refusal is
+/// `AccountCoveragePending`, which asks the caller to repeat the operation, only
+/// when the marker's own close-time floor is the sole cause. Its wait is an
+/// estimate: the clock of the host and the close times can differ, and the
+/// repeat can still be refused for another reason.
 pub(super) fn floor_reserved(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
 ) -> Result<u64, WindowStoreError> {
-    if wire.native_coverage.is_none()
-        || wire
-            .admissible_floor_ledger
-            .is_some_and(|floor| observation.ledger < floor)
-        || wire
-            .admissible_floor_close_time_ms
-            .is_some_and(|floor| observation.close_time_floor_ms < floor)
-    {
-        return Err(unread());
+    let marker = wire.native_coverage.ok_or_else(unread)?;
+    let ledger_met = wire
+        .admissible_floor_ledger
+        .is_none_or(|floor| observation.ledger >= floor);
+    let unmet_close_time = wire
+        .admissible_floor_close_time_ms
+        .filter(|floor| observation.close_time_floor_ms < *floor);
+    let marker_floor = marker
+        .since_ms
+        .saturating_add(super::store::ESTABLISHMENT_ALLOWANCE_MS);
+    match (
+        ledger_met,
+        unmet_close_time,
+        retained_native(wire, observation),
+    ) {
+        (true, None, reserved) => reserved,
+        (true, Some(floor), Ok(_)) if floor == marker_floor => {
+            Err(WindowStoreError::PolicyDenied {
+                reason: Box::new(DenyReason::AccountCoveragePending {
+                    // `unmet_close_time` holds only a floor above the close time.
+                    retry_after_seconds: (floor - observation.close_time_floor_ms).div_ceil(1_000)
+                        + COVERAGE_RETRY_CUSHION_SECONDS,
+                }),
+            })
+        }
+        _ => Err(unread()),
     }
+}
+
+/// Sums the native obligations still held at the balance read's observation. A
+/// used authorization stays in the sum until its release row applies, because the
+/// balance read may precede its debit.
+fn retained_native(
+    wire: &super::store::WireFile,
+    observation: &operations::WindowObservation,
+) -> Result<u64, WindowStoreError> {
     let mut sum = 0_i128;
     for auth in &wire.authorizations {
         if !native_counts(auth, Some(observation)) {
@@ -88,7 +125,7 @@ pub(super) fn floor_reserved(
         if amounts.debit_stroops < 0 || amounts.fee_stroops < 0 {
             return Err(WindowStoreError::AccountingInvalid);
         }
-        if auth.domain == crate::mainnet::AuthorizationDomain::Soroban
+        if auth.domain == crate::checked::AuthorizationDomain::Soroban
             && amounts.debit_stroops == 0
             && !proved_non_native(wire, auth)
         {
@@ -99,8 +136,9 @@ pub(super) fn floor_reserved(
     u64::try_from(sum).map_err(|_| WindowStoreError::AccountingOverflow)
 }
 
-/// An old zero-valued Soroban record needs its bound payment facts: the
-/// producer could also have written zero for a native asset transfer.
+/// Whether a Soroban record with a zero debit pays a non-native asset. An older
+/// producer could also write zero for a native transfer, so the bound payment
+/// facts must prove it.
 fn proved_non_native(wire: &super::store::WireFile, auth: &ledger::WireAuthorization) -> bool {
     let Some(link) = auth.operation else {
         return false;
@@ -135,18 +173,18 @@ fn proved_non_native(wire: &super::store::WireFile, auth: &ledger::WireAuthoriza
     })
 }
 
-/// The greatest participating signed floor and its observed, action-bound mint facts.
+/// The strongest signed balance floor of the participating rules, bound to one
+/// observed account read and one action.
 ///
-/// Construct this after authoritative action decoding and an observed account
-/// read. The store computes reservations from its locked successor. No amount
-/// from this input is persisted as a second counter.
+/// The locked mint checks it again against its own image. An approval does not
+/// bypass it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFloor {
     minimum: i128,
     balance: i64,
     observation: operations::WindowObservation,
     chain: stellar_agent_core::profile::caip2::Caip2,
-    consumer: crate::mainnet::MainnetConsumer,
+    consumer: crate::checked::CheckedConsumer,
     profile: String,
     policy_digest: [u8; 32],
     policy_sequence: i64,
@@ -189,12 +227,16 @@ impl CheckedFloor {
     }
 
     /// Binds the first matching verified rule's strongest floor to this mint.
-    /// The observed account must be the enrolled operating signer, and cover
-    /// the readiness ledger and close-time floor of the same endpoint read.
-    /// `request.native_reservation` must come from authenticated action facts.
+    ///
+    /// The observed account must be the enrolled operating signer. Its read must be
+    /// at least as fresh as the readiness check of the same endpoint. A `confirmed`
+    /// source caps the balance and the ledger that releases open debits, even when
+    /// `observed` was read without it. `request.native_reservation` must come from
+    /// authenticated action facts.
+    ///
     /// An unrestricted rule without a floor returns `None`. A restricted payment
-    /// requires the resolver's composed entry, which checks both evaluated rules.
-    /// Checked-chain availability does not enable public protected Testnet execution.
+    /// refuses here, because its floor also depends on the outer rule
+    /// ([`Self::for_restricted_mint`]).
     ///
     /// # Errors
     ///
@@ -207,11 +249,12 @@ impl CheckedFloor {
     )]
     pub(crate) fn for_mint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
-        policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
+        policy: &stellar_agent_core::protected::verified_policy::VerifiedPolicy,
         tool: &stellar_agent_core::policy::ToolDescriptor,
         evaluation: &stellar_agent_core::policy::Evaluation,
         signer: &crate::keyring::EnrolledSigner,
         observed: &stellar_agent_core::policy::v1::ObservedAccount<crate::account::AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -222,12 +265,14 @@ impl CheckedFloor {
             None,
             signer,
             observed,
+            confirmed,
             readiness,
             request,
         )
     }
 
-    /// Composes routed and outer floors only with this payment's checked restriction.
+    /// Binds the stronger floor of the routed and the outer toolset rule, for the
+    /// payment that `restriction` was checked for.
     #[allow(
         clippy::too_many_arguments,
         reason = "binds the shared observation and both evaluations"
@@ -240,6 +285,7 @@ impl CheckedFloor {
         restriction: &RestrictionBinding,
         signer: &crate::keyring::EnrolledSigner,
         observed: &ObservedAccount<AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -250,6 +296,7 @@ impl CheckedFloor {
             Some(restriction),
             signer,
             observed,
+            confirmed,
             readiness,
             request,
         )
@@ -266,20 +313,17 @@ impl CheckedFloor {
         restriction: Option<&RestrictionBinding>,
         signer: &crate::keyring::EnrolledSigner,
         observed: &ObservedAccount<AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
-        let expected_tool = crate::mainnet::resolve::classic_consumer_tools(request.consumer)
+        let expected_tool = crate::checked::resolve::classic_consumer_tools(request.consumer)
             .map(|tools| tools.policy_tool)
-            .or(match request.consumer {
-                crate::mainnet::MainnetConsumer::X402Create => Some("stellar_x402_create_payment"),
-                crate::mainnet::MainnetConsumer::X402Authenticated => {
-                    Some("stellar_x402_authenticated_payment")
-                }
-                _ => None,
-            });
+            .or(crate::checked::resolve::x402_consumer_tool(
+                request.consumer,
+            ));
         if let Some(binding) = restriction
-            && (request.consumer != crate::mainnet::MainnetConsumer::McpPay
+            && (request.consumer != crate::checked::CheckedConsumer::McpPay
                 || binding.profile_name() != context.profile_name()
                 || binding.chain() != context.chain()
                 || request.chain != binding.chain()
@@ -317,7 +361,7 @@ impl CheckedFloor {
             }
             minimum = minimum.max(rule_floor(rule));
         }
-        // Singleton binding cannot determine an outer floor without checked scope.
+        // The outer rule may carry a stronger floor that this binding cannot see.
         if restriction.is_none()
             && (request.bindings.restriction.is_some() || request.restriction_end_ms.is_some())
         {
@@ -348,14 +392,18 @@ impl CheckedFloor {
         if amounts.debit_stroops < 0 || amounts.fee_stroops < 0 {
             return Err(WindowStoreError::AccountingInvalid);
         }
+        let account = match confirmed {
+            Some(confirmed) => Cow::Owned(
+                confirmed
+                    .careful_account(observed.view())
+                    .map_err(|_| unread())?,
+            ),
+            None => Cow::Borrowed(observed.view()),
+        };
         Ok(Some(Self {
             minimum,
-            balance: observed.balance_stroops().map_err(|_| unread())?,
-            observation: operations::WindowObservation {
-                ledger: observation.ledger_sequence,
-                close_time_floor_ms: observation.close_time_floor_ms,
-                observed_at_ms: observation.observed_at_ms,
-            },
+            balance: account.balance_stroops().map_err(|_| unread())?,
+            observation: release_observation(observation, confirmed),
             chain: request.chain,
             consumer: request.consumer,
             profile: context.profile_name().to_owned(),
@@ -368,6 +416,9 @@ impl CheckedFloor {
         }))
     }
 
+    /// Checks the floor again inside the locked mint: the bindings, the restriction's
+    /// scope and end, the age of the observation, and the balance left after the
+    /// exposure `wire` holds and this action.
     pub(super) fn check(
         &self,
         wire: &super::store::WireFile,
@@ -390,9 +441,8 @@ impl CheckedFloor {
                 != request.bindings.restriction
             || self.restriction.as_ref().map(|binding| binding.end_ms())
                 != request.restriction_end_ms
-            // Second check of the restriction's scope and end behind the ledger
-            // lifetime refusal in `PersistedWindowStore::mint_prechecks`
-            // (`policy_state/ledger.rs`).
+            // `PersistedWindowStore::mint_prechecks` already refused an ended
+            // restriction. This check also binds its scope.
             || self.restriction.as_ref().is_some_and(|binding| {
                 binding.chain() != self.chain
                     || binding.profile_name() != self.profile
@@ -427,7 +477,24 @@ impl CheckedFloor {
     }
 }
 
-/// The strongest `balance_floor` of `rule`, in stroops.
+/// The observation at which a floor read releases the wallet's open debits.
+///
+/// Its ledger is the lower of the primary's and the `confirmed` source's. The
+/// primary alone could name a later ledger, and so release a debit that the
+/// balance does not show yet.
+fn release_observation(
+    seen: AccountObservation,
+    confirmed: Option<&WitnessedSource>,
+) -> operations::WindowObservation {
+    operations::WindowObservation {
+        ledger: confirmed.map_or(seen.ledger_sequence, |source| {
+            source.ledger().min(seen.ledger_sequence)
+        }),
+        close_time_floor_ms: seen.close_time_floor_ms,
+        observed_at_ms: seen.observed_at_ms,
+    }
+}
+
 fn rule_floor(rule: &PolicyRule) -> Option<i128> {
     rule.criteria
         .iter()
@@ -489,11 +556,14 @@ pub enum PayerView {
 }
 
 impl AccountReservesView for PayerView {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
         match self {
-            Self::Floor(floor) => floor.reserves_stroops(base_reserve_stroops),
+            Self::Floor(floor) => floor.unspendable_native_stroops(base_reserve_stroops),
             Self::Plain(view) => crate::policy_view::AccountViewAdapter::new(view)
-                .reserves_stroops(base_reserve_stroops),
+                .unspendable_native_stroops(base_reserve_stroops),
         }
     }
 
@@ -521,11 +591,19 @@ impl AccountReservesView for PayerView {
             Self::Plain(_) => None,
         }
     }
+
+    fn holds_trustline(&self, asset: &str, network_passphrase: &str) -> Option<bool> {
+        match self {
+            Self::Floor(floor) => floor.holds_trustline(asset, network_passphrase),
+            Self::Plain(view) => crate::policy_view::AccountViewAdapter::new(view)
+                .holds_trustline(asset, network_passphrase),
+        }
+    }
 }
 
-/// The refusal of a permitting strict decision whose deciding rule, at
-/// `rule_ordinal` among the effective rules, carries a `balance_floor`, as
-/// [`refuse_uncovered_floor`] states.
+/// The reason [`refuse_uncovered_floor`] refuses with, for the rule at
+/// `rule_ordinal` among the effective rules. `None` when the use is covered or
+/// the rule carries no floor.
 #[must_use]
 pub(crate) fn uncovered_floor_use(
     engine: &PolicyEngineV1,
@@ -543,35 +621,88 @@ pub(crate) fn uncovered_floor_use(
         .map(|_| DenyReason::AccountUnread)
 }
 
-/// Refuses a permitting verified `decision` of `policy` whose deciding rule
-/// carries a `balance_floor`, unless `account_view` carries an observation
-/// and the retained native exposure at it.
+/// Refuses a permitting verified `decision` of `policy` whose deciding rule carries
+/// a `balance_floor`, unless `account_view` carries an observation and the native
+/// exposure at it.
 ///
-/// A [`FloorSource`] carries that exposure, and its projection refuses
-/// unless the verified image carries the native coverage marker and the
-/// observation lies at or past both admissible floors. The mint repeats the
-/// projection on its locked image through [`CheckedFloor`]. A permitting floor
-/// decision without either fact is refused with `account.unread`.
+/// Only a [`FloorSource`] carries that exposure, and its projection refuses on a
+/// window that may miss an obligation. The mint repeats the projection on its
+/// locked image through [`CheckedFloor`].
 ///
 /// # Errors
 ///
-/// [`MainnetRefusal::Denied`] with `account.unread` and the deciding rule.
+/// [`ProtectedRefusal::Denied`] with `account.unread` and the deciding rule.
 pub fn refuse_uncovered_floor(
     policy: &VerifiedPolicy,
-    decision: MainnetDecision,
+    decision: ProtectedDecision,
     account_view: Option<&dyn AccountReservesView>,
-) -> Result<MainnetDecision, MainnetRefusal> {
+) -> Result<ProtectedDecision, ProtectedRefusal> {
     let rule_index = decision.rule_index();
     match usize::try_from(rule_index)
         .ok()
         .and_then(|ordinal| super::uncovered_floor_use(&policy.engine(), ordinal, account_view))
     {
-        Some(reason) => Err(MainnetRefusal::Denied {
+        Some(reason) => Err(ProtectedRefusal::Denied {
             rule_index: Some(rule_index),
             reason,
         }),
         None => Ok(decision),
     }
+}
+
+/// Inputs to the classic balance floor read.
+pub struct FloorRequest<'a> {
+    /// Primary account reader.
+    pub client: &'a crate::StellarRpcClient,
+    /// Policy and balance settings.
+    pub profile: &'a Profile,
+    /// Reservation store namespace.
+    pub profile_name: &'a str,
+    /// Tool chain identifier.
+    pub chain_id: &'a str,
+    /// Tool being evaluated.
+    pub tool_name: &'static str,
+    /// Account whose balance constrains the write.
+    pub source: &'a str,
+    /// Additional trustlines to observe in the same read.
+    pub trustline_assets: &'a [crate::Asset],
+    /// Whether the caller may write, as [`FloorSource::read`] states.
+    pub write_admitted: bool,
+}
+
+/// Reads the balance floor of `request.tool_name` for an active V1 policy. `None`
+/// without an engine or without a floor.
+///
+/// # Errors
+///
+/// Returns the account, reservation or policy failure that prevented the read.
+pub async fn read_floor_source(
+    engine: Option<&PolicyEngineV1>,
+    request: FloorRequest<'_>,
+) -> Result<Option<FloorSource>, WalletError> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let tool = crate::policy_view::tool_descriptor(
+        request.tool_name,
+        ToolValueKind::MovesValue,
+        request.chain_id,
+    );
+    let store = super::PersistedWindowStore::for_profile(request.profile_name);
+    read_classic_floor(ClassicFloorRequest {
+        client: request.client,
+        source: request.source,
+        trustline_assets: request.trustline_assets,
+        store: &store,
+        profile: request.profile,
+        engine,
+        tools: &[tool],
+        deadline: crate::operational::readiness_deadline(),
+        write_admitted: request.write_admitted,
+        confirmed: None,
+    })
+    .await
+    .map_err(WalletError::from)
 }
 
 /// Inputs for selecting and reading a classic operation's observed source floor.
@@ -592,12 +723,16 @@ pub struct ClassicFloorRequest<'a> {
     pub trustline_assets: &'a [crate::Asset],
     /// The shared readiness and account-read deadline.
     pub deadline: tokio::time::Instant,
+    /// Whether the caller may write, as [`FloorSource::read`] states.
+    pub write_admitted: bool,
+    /// The source that the operation's witness confirmed. `None` for a read
+    /// before the witness, and for an operation without one.
+    pub confirmed: Option<&'a WitnessedSource>,
 }
 
-/// Reads one observed source and its retained native exposure when a tool needs a floor.
-///
-/// Only each descriptor's first matching rule selects a floor. A selection without
-/// a floor performs no readiness, account, or accounting read.
+/// Reads the observed source and its native exposure when one of the tools needs a
+/// floor. Only a descriptor's first matching rule selects a floor. Without one,
+/// nothing is read and `None` is returned.
 ///
 /// # Errors
 ///
@@ -619,6 +754,8 @@ pub async fn read_classic_floor(
         request.store,
         request.profile,
         request.deadline,
+        request.write_admitted,
+        request.confirmed,
     )
     .await
     .map(Some)
@@ -626,9 +763,13 @@ pub async fn read_classic_floor(
 
 /// The observed operating account and the retained native exposure at that
 /// read: the account input of a strict evaluation under a `balance_floor`.
+///
+/// Where a witness confirmed the account, `observed` is the more careful of
+/// both reads and `reserved_stroops` counts at the lower of both ledgers.
 #[derive(Debug)]
 pub struct FloorSource {
     observed: ObservedAccount<AccountView>,
+    confirmed: Option<Box<WitnessedSource>>,
     reserved_stroops: u64,
     readiness: crate::operational::OperationalReport,
 }
@@ -652,9 +793,15 @@ impl From<FloorSourceError> for WalletError {
 }
 
 impl FloorSource {
-    /// Checks the readiness of `client`'s endpoint, reads `account_id` after
-    /// it, and projects the verified window of `profile` at that read's
-    /// observation. Every request ends by `deadline`.
+    /// Checks the readiness of `client`'s endpoint, reads `account_id` after it, and
+    /// projects the verified window of `profile` at that read's observation. Every
+    /// request ends by `deadline`.
+    ///
+    /// `write_admitted` says that the caller passed its halt check and may write. A
+    /// window without the native coverage marker then gets it here. It refuses
+    /// balance reads whose ledger closes less than 300 seconds after that write, the
+    /// time in which a transaction signed before it can still apply. A caller that
+    /// may not write refuses on such a window.
     ///
     /// # Errors
     ///
@@ -669,16 +816,32 @@ impl FloorSource {
         store: &super::PersistedWindowStore,
         profile: &Profile,
         deadline: tokio::time::Instant,
+        write_admitted: bool,
     ) -> Result<Self, FloorSourceError> {
-        Self::read_requesting(client, account_id, &[], store, profile, deadline).await
+        Self::read_requesting(
+            client,
+            account_id,
+            &[],
+            store,
+            profile,
+            deadline,
+            write_admitted,
+            None,
+        )
+        .await
     }
 
     /// [`FloorSource::read`] whose account read also requests the trustlines
-    /// of `trustline_assets`, so the source tells whether each exists.
+    /// of `trustline_assets`, so the source tells whether each exists. A
+    /// `confirmed` source bounds the account and the projection's ledger.
     ///
     /// # Errors
     ///
     /// The errors of [`FloorSource::read`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the inputs of `read`, the requested trustlines and the witness"
+    )]
     async fn read_requesting(
         client: &crate::StellarRpcClient,
         account_id: &str,
@@ -686,6 +849,8 @@ impl FloorSource {
         store: &super::PersistedWindowStore,
         profile: &Profile,
         deadline: tokio::time::Instant,
+        write_admitted: bool,
+        confirmed: Option<&WitnessedSource>,
     ) -> Result<Self, FloorSourceError> {
         let report = crate::operational::operational_check_single(client, deadline)
             .await
@@ -697,22 +862,24 @@ impl FloorSource {
                 account_id,
                 trustline_assets,
                 &report,
+                confirmed,
             ),
         )
         .await
         .map_err(FloorSourceError::Read)?;
         let observation = observed
             .observation()
-            .map(|seen| operations::WindowObservation {
-                ledger: seen.ledger_sequence,
-                close_time_floor_ms: seen.close_time_floor_ms,
-                observed_at_ms: seen.observed_at_ms,
-            });
+            .map(|seen| release_observation(seen, confirmed));
+        let verified = write_admitted
+            .then(|| store.ensure_native_coverage(profile))
+            .transpose()
+            .map_err(FloorSourceError::Store)?;
         let reserved_stroops = operations::OperationStatus::new(store, profile)
-            .floor_reserved_stroops(observation)
+            .floor_reserved_stroops(observation, verified)
             .map_err(FloorSourceError::Store)?;
         Ok(Self {
             observed,
+            confirmed: confirmed.cloned().map(Box::new),
             reserved_stroops,
             readiness: report,
         })
@@ -744,19 +911,17 @@ impl FloorSource {
             evaluation,
             signer,
             &self.observed,
+            self.confirmed.as_deref(),
             &self.readiness,
             request,
         )
     }
 
-    /// Binds the restricted payment's two evaluations to this one observation.
+    /// The [`CheckedFloor`] that binds this read to a restricted payment's two
+    /// evaluations.
     #[allow(
         clippy::too_many_arguments,
         reason = "forwards both evaluated rules and their checked scope"
-    )]
-    #[allow(
-        dead_code,
-        reason = "shared composed floors precede protected Testnet execution"
     )]
     pub(crate) fn checked_composed_floor<C: CheckedChain>(
         &self,
@@ -776,12 +941,13 @@ impl FloorSource {
             restriction,
             signer,
             &self.observed,
+            self.confirmed.as_deref(),
             &self.readiness,
             request,
         )
     }
 
-    /// `floor` when the evaluation reads one, and `plain` otherwise.
+    /// The view an evaluation uses: `floor` when one was read, otherwise `plain`.
     #[must_use]
     pub fn view_or<'a>(
         floor: Option<&'a Self>,
@@ -801,10 +967,13 @@ impl FloorSource {
     }
 }
 
-/// The [`FloorInput`] of the observed account and its reservations.
 impl AccountReservesView for FloorSource {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        self.input().reserves_stroops(base_reserve_stroops)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+        self.input()
+            .unspendable_native_stroops(base_reserve_stroops)
     }
 
     fn balance_stroops(
@@ -828,13 +997,11 @@ impl AccountReservesView for FloorSource {
 
 const UNLISTED: &str = "unlisted:";
 
-/// The bucket a row stored under `bucket` counts in on the network of
-/// `scope`.
+/// The bucket a row stored under `bucket` counts in on the network of `scope`.
 ///
-/// An `unlisted:` bucket names its asset by [`total_budget_identity`], as
-/// the evaluation keys it, so a classic asset and its asset contract share
-/// one bucket. Every other bucket, and a file without a scope, keeps its
-/// text.
+/// An `unlisted:` bucket names its asset by [`total_budget_identity`], so a classic
+/// asset and its asset contract share one bucket. Any other bucket, and a file
+/// without a scope, keeps its text.
 pub(super) fn counted_bucket(bucket: &str, scope: Option<ChainScope>) -> Cow<'_, str> {
     match (bucket.strip_prefix(UNLISTED), scope) {
         (Some(asset), Some(scope)) => Cow::Owned(format!(
@@ -845,18 +1012,15 @@ pub(super) fn counted_bucket(bucket: &str, scope: Option<ChainScope>) -> Cow<'_,
     }
 }
 
-/// Whether `bucket` is an unlisted-recipient bucket.
 fn is_unlisted(bucket: &str) -> bool {
     bucket.starts_with(UNLISTED)
 }
 
-/// A window sum and call count.
+/// A window sum and call count. A refused addition changes neither.
 ///
-/// The sum of an unlisted bucket is checked: a negative amount refuses with
-/// [`WindowStoreError::AccountingInvalid`] and an overflow with
-/// [`WindowStoreError::AccountingOverflow`]. Other sums also check overflow;
-/// admission maps that failure to the entry's governing limit.
-/// Count addition is checked too. A refused addition changes neither field.
+/// An overflow refuses with [`WindowStoreError::AccountingOverflow`]. An unlisted
+/// bucket also refuses a negative amount with
+/// [`WindowStoreError::AccountingInvalid`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Tally {
     pub(super) sum: i128,
@@ -865,7 +1029,6 @@ pub(super) struct Tally {
 }
 
 impl Tally {
-    /// An empty tally for `bucket`.
     pub(super) fn for_bucket(bucket: &str) -> Self {
         Self {
             checked: is_unlisted(bucket),
@@ -873,12 +1036,10 @@ impl Tally {
         }
     }
 
-    /// Adds one entry of `amount`.
     pub(super) fn add(&mut self, amount: i128) -> Result<(), WindowStoreError> {
         self.add_all(amount, 1)
     }
 
-    /// Adds `count` entries summing to `amount`.
     pub(super) fn add_all(&mut self, amount: i128, count: u32) -> Result<(), WindowStoreError> {
         if self.checked && amount < 0 {
             return Err(WindowStoreError::AccountingInvalid);
@@ -894,9 +1055,8 @@ impl Tally {
     }
 }
 
-/// How durable admission treats the unattended allowance of an unlisted
-/// entry. Every other limit, the entry's own unlisted sum included, applies
-/// in every mode.
+/// How durable admission treats an exceeded unattended allowance of an unlisted
+/// entry. Any other limit applies in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     /// A write outside an authorization mint: an exceeded allowance refuses with
@@ -962,9 +1122,9 @@ mod floor_source_tests {
 
     #[test]
     fn uncovered_floor_export_and_wrapper_agree() {
-        use stellar_agent_core::mainnet::decision::AuthorityScope;
         use stellar_agent_core::policy::Decision;
         use stellar_agent_core::policy::v1::AccountObservation;
+        use stellar_agent_core::protected::decision::AuthorityScope;
         struct View(bool, bool);
         impl AccountReservesView for View {
             fn balance_stroops(
@@ -973,8 +1133,12 @@ mod floor_source_tests {
             {
                 Ok(100)
             }
-            fn reserves_stroops(&self, _: i64) -> i64 {
-                0
+            fn unspendable_native_stroops(
+                &self,
+                _: i64,
+            ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError>
+            {
+                Ok(0)
             }
             fn observation(&self) -> Option<AccountObservation> {
                 self.0.then_some(AccountObservation {
@@ -1003,7 +1167,7 @@ mod floor_source_tests {
                     crate::policy_state::uncovered_floor_use(&policy.engine(), 0, account),
                     expected.then_some(DenyReason::AccountUnread)
                 );
-                let decision = MainnetDecision::for_test(
+                let decision = ProtectedDecision::for_test(
                     Decision::Allow,
                     None,
                     [5; 32],
@@ -1021,7 +1185,7 @@ mod floor_source_tests {
                     assert!(
                         matches!(
                             result,
-                            Err(MainnetRefusal::Denied {
+                            Err(ProtectedRefusal::Denied {
                                 rule_index: Some(0),
                                 reason: DenyReason::AccountUnread
                             })
@@ -1074,6 +1238,8 @@ mod floor_source_tests {
                     source: "unread-source",
                     trustline_assets: &[],
                     deadline: tokio::time::Instant::now() - std::time::Duration::from_secs(1),
+                    write_admitted: true,
+                    confirmed: None,
                 })
                 .await;
                 if minimum.is_some() && !tools.is_empty() {
@@ -1090,7 +1256,7 @@ mod floor_source_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_reads_requested_source_once() {
         use serde_json::json;
@@ -1116,11 +1282,11 @@ mod floor_source_tests {
             pair_owned: false,
             intent_digest: None,
             predecessor: None,
-            id: crate::mainnet::AuthorizationId::from_bytes([7; 32]),
+            id: crate::checked::AuthorizationId::from_bytes([7; 32]),
             profile: "floor-read".to_owned(),
             chain: stellar_agent_core::profile::caip2::Caip2::Testnet,
-            domain: crate::mainnet::AuthorizationDomain::Soroban,
-            consumer: crate::mainnet::MainnetConsumer::X402Create,
+            domain: crate::checked::AuthorizationDomain::Soroban,
+            consumer: crate::checked::CheckedConsumer::X402Create,
             content_digest: binding.content_digest(),
             binding,
             state: ledger::AuthorizationState::Expired,
@@ -1152,11 +1318,14 @@ mod floor_source_tests {
         clock.set(now);
         assert_eq!(
             operations::OperationStatus::new(&store, &profile)
-                .floor_reserved_stroops(Some(operations::WindowObservation {
-                    ledger: 2000,
-                    close_time_floor_ms: now / 1000 * 1000,
-                    observed_at_ms: now,
-                }))
+                .floor_reserved_stroops(
+                    Some(operations::WindowObservation {
+                        ledger: 2000,
+                        close_time_floor_ms: now / 1000 * 1000,
+                        observed_at_ms: now,
+                    }),
+                    None
+                )
                 .unwrap(),
             3_000_000,
             "expired exposure without release evidence remains reserved"
@@ -1224,12 +1393,17 @@ mod floor_source_tests {
             source: SOURCE,
             trustline_assets: &assets,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            write_admitted: false,
+            confirmed: None,
         })
         .await
         .unwrap()
         .unwrap();
         assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
-        assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
+        assert_eq!(
+            floor.unspendable_native_stroops(5_000_000).unwrap(),
+            10_000_000
+        );
         assert_eq!(
             floor.effective_native_reservations_stroops(),
             Some(3_000_000)
@@ -1346,9 +1520,10 @@ mod floor_source_tests {
         assert_eq!(sum, i128::MAX);
     }
 
-    /// The floor source answers the trustline question of the account it read.
+    /// Both payer views answer the trustline question of the account they
+    /// read, for a held and for an absent trustline.
     #[test]
-    fn the_floor_source_answers_the_observed_trustlines() {
+    fn payer_views_answer_the_observed_trustlines() {
         const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
         let trustline = BalanceView::new(
             AssetView::credit("USDC", ISSUER),
@@ -1357,7 +1532,7 @@ mod floor_source_tests {
             "0".to_owned(),
             "0".to_owned(),
         );
-        let view = AccountView::new(
+        let mut view = AccountView::new(
             ISSUER.to_owned(),
             1,
             1,
@@ -1367,8 +1542,13 @@ mod floor_source_tests {
             None,
             None,
         );
-        let source = FloorSource {
-            observed: ObservedAccount::new(view, 100, 1_000, 900),
+        view.requested_trustlines = vec![
+            AssetView::credit("USDC", ISSUER),
+            AssetView::credit("EURC", ISSUER),
+        ];
+        let floor = FloorSource {
+            observed: ObservedAccount::new(view.clone(), 100, 1_000, 900),
+            confirmed: None,
             reserved_stroops: 0,
             readiness: crate::operational::OperationalReport {
                 latest_ledger: 100,
@@ -1377,9 +1557,14 @@ mod floor_source_tests {
             },
         };
         let passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
-        assert_eq!(
-            source.holds_trustline(&format!("USDC:{ISSUER}"), passphrase),
-            Some(true)
-        );
+        for payer in [PayerView::Floor(floor), PayerView::Plain(view)] {
+            for (code, held) in [("USDC", true), ("EURC", false)] {
+                assert_eq!(
+                    payer.holds_trustline(&format!("{code}:{ISSUER}"), passphrase),
+                    Some(held),
+                    "{code} of {payer:?}"
+                );
+            }
+        }
     }
 }

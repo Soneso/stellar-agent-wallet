@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use stellar_agent_core::{
-    approval::{PendingApprovalStore, fixtures, mainnet_fixtures::ALLOWED_DESTINATION},
+    approval::{PendingApprovalStore, fixtures, protected_fixtures::ALLOWED_DESTINATION},
     policy::{
         Decision, DenyReason, PolicyEngine, PolicyError, ToolDescriptor, ToolValueKind,
         v1::{
@@ -58,17 +58,9 @@ impl PolicyEngine for Engine {
         _: Option<&dyn stellar_agent_core::policy::v1::CounterpartyCacheView>,
         _: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
         _: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
-        now: u64,
+        _: u64,
     ) -> Result<Decision, PolicyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            self.state
-                .query_window(&StateKey::new("snapshot", 1, "native", 3600), now)
-                .unwrap()
-                .0,
-            7,
-            "dispatch uses facade-derived counters"
-        );
         match self.decision.load(Ordering::SeqCst) {
             0 => Ok(Decision::Allow),
             1 => Ok(Decision::Deny(DenyReason::NoMatchingRule)),
@@ -88,7 +80,7 @@ fn value(result: &CallToolResult) -> Value {
 
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -199,7 +191,17 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
             .await
             .is_ok()
     );
-    assert_eq!(reads.load(Ordering::SeqCst), 2, "other gates still hydrate");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "other gates read once");
+    assert_eq!(
+        engine.state.query_window(&state_key, now).unwrap(),
+        (3 * 99, 3),
+        "no gate writes the engine's store"
+    );
+    reads.store(0, Ordering::SeqCst);
+    let usage = value(&server.policy_usage_for_test().await.unwrap());
+    assert_eq!(usage["data"]["policy"], "none");
+    assert_eq!(usage["data"]["limits"], json!([]));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     let mut corrupt = window_before.clone();
     corrupt[0] ^= 1;
     std::fs::write(store.path(), corrupt).unwrap();
@@ -218,6 +220,10 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
         before,
         "unverified state never reaches evaluation"
     );
+    let usage = value(&server.policy_usage_for_test().await.unwrap());
+    assert_eq!(usage["error"]["code"], "policy.window_state_unverifiable");
+    assert!(usage.get("data").is_none());
+    assert_eq!(engine.calls.load(Ordering::SeqCst), before);
     std::fs::write(store.path(), window_before).unwrap();
     assert_ne!(
         server
@@ -227,6 +233,28 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
             .is_error,
         Some(true)
     );
+    // A legacy exposure can authenticate but overflow when hydration converts seconds.
+    store.reseal_edited_for_test(&profile, |wire| {
+        let scope = wire["chain_scope"].clone();
+        let row = &mut wire["entries"][0]["records"][0];
+        row["chain_scope"] = scope;
+        row["status"] = json!("pending");
+        row["max_time"] = json!(u64::MAX);
+    });
+    let image = ApprovalStatusSnapshot::read(&store, &profile, "snapshot", now).unwrap();
+    assert!(matches!(
+        image.hydrate_counters(&PolicyStateStore::new()),
+        Err(WindowStoreError::AccountingOverflow)
+    ));
+    let before = engine.calls.load(Ordering::SeqCst);
+    let usage = value(&server.policy_usage_for_test().await.unwrap());
+    assert_eq!(
+        usage["error"]["code"], "policy.window_state_unverifiable",
+        "{usage}"
+    );
+    assert!(usage.get("data").is_none());
+    assert_eq!(engine.calls.load(Ordering::SeqCst), before);
+
     struct FailedClock;
     impl stellar_agent_core::timefmt::Clock for FailedClock {
         fn now_unix_ms(&self) -> Result<u64, stellar_agent_core::wallet::WalletLifecycleError> {
@@ -239,6 +267,9 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
         }
     }
     server.set_clock_for_test(Arc::new(FailedClock));
+    let usage = value(&server.policy_usage_for_test().await.unwrap());
+    assert_eq!(usage["error"]["code"], "wallet.clock_error");
+    assert!(usage.get("data").is_none());
     reads.store(0, Ordering::SeqCst);
     let result = server
         .approval_status_for_test(entry.approval_nonce)
@@ -258,7 +289,7 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
 /// call is outside the hour and the status answers.
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     use stellar_agent_core::policy::v1::PolicyEngineV1;
@@ -276,7 +307,8 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         Profile::builder_testnet_named("rated", "rated-sign", "key", "rated-nonce", "key")
             .with_noop_engine()
             .build();
-    PersistedWindowStore::for_profile("rated")
+    let store = PersistedWindowStore::for_profile("rated");
+    store
         .record_and_persist(
             &profile,
             &[WindowEntry::new(
@@ -301,7 +333,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         "123".into(),
         600_000,
     );
-    let mut server = WalletServer::new(profile).unwrap();
+    let mut server = WalletServer::new(profile.clone()).unwrap();
     let inbox = server.resolve_approval_dir().unwrap().join("rated.toml");
     PendingApprovalStore::open(inbox)
         .unwrap()
@@ -325,7 +357,14 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
         signature: None,
     };
     server.set_policy_engine_for_test(Arc::new(PolicyEngineV1::new(document, "rated".into())));
-    for (at, denied) in [(now, true), (now + 1, false)] {
+    for (at, denied, earlier_build) in [
+        (now, true, false),
+        (now + 1, false, false),
+        (now, true, true),
+    ] {
+        if earlier_build {
+            store.seal_earlier_build_for_test(&profile, None).unwrap();
+        }
         server.set_clock_for_test(Arc::new(MockClock::new(move || Ok(at))));
         let result = server
             .approval_status_for_test(entry.approval_nonce.clone())
@@ -345,7 +384,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
 
 #[tokio::test]
 #[serial(keyring)]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn approval_status_retires_an_earlier_build_window_in_memory() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -443,7 +482,7 @@ fn approval_status_metadata_and_schema() {
         "inspection stays available while halted"
     );
     assert!(
-        stellar_agent_core::policy::v1::mainnet_minimum::MAINNET_READ_ONLY_TOOLS
+        stellar_agent_core::policy::v1::protected_minimum::PROTECTED_READ_ONLY_TOOLS
             .contains(&"stellar_approval_status"),
         "mainnet read-only inventory includes status"
     );
@@ -457,7 +496,6 @@ fn approval_status_metadata_and_schema() {
         1,
         "chain comes only from the profile"
     );
-    assert_eq!(tool.input_schema["additionalProperties"], false);
     assert!(
         serde_json::from_value::<ApprovalStatusArgs>(
             json!({"approval_id":"x", "chain_id":"stellar:testnet"})

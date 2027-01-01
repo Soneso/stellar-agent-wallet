@@ -1,82 +1,43 @@
-//! Same-domain SSRF bind for anchor transfer-server URLs.
-//!
-//! # What this module does
-//!
-//! Provides [`assert_same_domain_or_https_fqdn`] which enforces the
-//! same-domain SSRF guard:
-//!
-//! > Before fetching `/info` or the interactive endpoint, the crate MUST
-//! > assert the resolved `TRANSFER_SERVER*` host is the operator-supplied
-//! > anchor domain OR a subdomain of it.
-//!
-//! The LEADING DOT in the subdomain check is load-bearing:
-//! `ends_with(&format!(".{anchor_domain}"))` not `ends_with(anchor_domain)`.
-//! The naive `ends_with("anchor.org")` would allow `evil-anchor.org` to
-//! match `anchor.org`.
-//!
-//! # Two-mode operation
-//!
-//! When `anchor_domain` is supplied, the resolved `TRANSFER_SERVER*` host
-//! must exactly match the anchor domain or be a subdomain of it.
-//! The `anchor_domain` itself is validated as a public FQDN (≥2 labels, LDH)
-//! before the suffix comparison so that an empty or malformed domain cannot
-//! degenerate the bind (e.g. `Some("")` would make `subdomain_suffix = "."`
-//! and every host ending in `.` would match).
-//!
-//! When `anchor_domain` is `None` (direct URL input), the URL must be HTTPS
-//! and the host must be a public FQDN (≥2 labels, not an IP address).
-//!
-//! # PSL-free
-//!
-//! No `publicsuffix` dependency.  The trust anchor is the operator-typed
-//! domain, not an extracted eTLD+1.  The binding is a string-level check
-//! against the operator-typed value.
+//! SSRF guard for the transfer server URLs of an anchor.
 
-use stellar_agent_network::counterparty::validation::is_valid_ldh_home_domain;
+use stellar_agent_network::counterparty::validation::{
+    is_public_fqdn, is_same_domain_or_subdomain, parse_https_url, strip_trailing_dot,
+};
 
 use crate::error::AnchorError;
 
-/// Validates a `TRANSFER_SERVER*` URL against the same-domain SSRF bind.
+/// Refuses a transfer server URL that the wallet must not contact.
 ///
-/// When `anchor_domain` is `Some(domain)`, asserts:
-/// - `domain` is a valid lowercase LDH public FQDN (≥2 labels, not an IP).
-///   An empty, single-label, or syntactically invalid domain is rejected with
-///   [`AnchorError::InvalidAnchorDomain`] before any URL parse is attempted.
-///   This prevents degenerate suffix matches (e.g. `Some("")` → `"."` suffix
-///   that matches every host ending in `.`).
-/// - The URL is HTTPS.
-/// - The URL host equals `domain` OR ends with `".{domain}"` (subdomain).
-///   The LEADING DOT prevents `evil-anchor.org` from matching `anchor.org`.
+/// The URL must be HTTPS and contain no username or password. With an
+/// `anchor_domain`, its host must be that domain or a subdomain, so an anchor
+/// cannot send the wallet and its token to an unrelated host. Without one, the
+/// host only has to be a public domain name, and the caller answers for it.
 ///
-/// When `anchor_domain` is `None` (direct URL input), asserts:
-/// - The URL is HTTPS.
-/// - The URL host is a public FQDN (≥2 labels, not an IP address).
+/// The bind is to `anchor_domain` as given, not to the registrable domain above
+/// it. [`is_same_domain_or_subdomain`] keeps `evil-anchor.org` from matching
+/// `anchor.org`.
+///
+/// The check reads the URL text and resolves nothing.
+/// [`build_checked_client`](stellar_agent_network::counterparty::fetch::build_checked_client)
+/// refuses a private address before the request.
 ///
 /// # Errors
 ///
-/// - [`AnchorError::InvalidAnchorDomain`] — supplied `anchor_domain` is empty,
-///   a single label, an IP address, or otherwise invalid as a public FQDN.
-/// - [`AnchorError::InvalidDirectUrl`] — URL is not HTTPS, cannot be parsed,
-///   or (in `None` mode) the host is an IP or single-label name.
-/// - [`AnchorError::TransferServerHostMismatch`] — host does not match the
-///   anchor domain or any subdomain of it.
-// `pub(crate)` in production; promoted to `pub` when `test-helpers` is enabled
-// so integration tests can call it directly.
+/// - [`AnchorError::InvalidDirectUrl`] if the URL is malformed, is not HTTPS,
+///   or contains a username or password; or if its host is no public domain
+///   name and `anchor_domain` is `None`.
+/// - [`AnchorError::InvalidAnchorDomain`] if `anchor_domain` is not a public
+///   domain name.
+/// - [`AnchorError::TransferServerHostMismatch`] if the host is outside
+///   `anchor_domain`.
 pub fn assert_same_domain_or_https_fqdn(
     transfer_server_url: &str,
     anchor_domain: Option<&str>,
 ) -> Result<(), AnchorError> {
     let parsed =
-        url::Url::parse(transfer_server_url).map_err(|_| AnchorError::InvalidDirectUrl {
-            detail: "transfer server URL is not a valid URL".to_owned(),
+        parse_https_url(transfer_server_url).map_err(|reason| AnchorError::InvalidDirectUrl {
+            detail: format!("transfer server URL {reason}"),
         })?;
-
-    // Must be HTTPS in all cases.
-    if parsed.scheme() != "https" {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server URL must use https://".to_owned(),
-        });
-    }
 
     let host = parsed
         .host_str()
@@ -84,95 +45,33 @@ pub fn assert_same_domain_or_https_fqdn(
             detail: "transfer server URL has no host".to_owned(),
         })?;
 
-    // Strip a single trailing dot from the URL host (RFC 1034 FQDN trailing-dot
-    // form) before comparison.  A URL like `https://anchor.org./info` is
-    // technically valid DNS syntax; stripping the dot gives the canonical form
-    // we compare anchor_domain against.
-    let host = host.strip_suffix('.').unwrap_or(host);
+    // `anchor.org.` and `anchor.org` name the same host.
+    let host = strip_trailing_dot(host);
 
     match anchor_domain {
         Some(domain) => {
-            // SEC: Validate anchor_domain itself BEFORE building the suffix
-            // pattern.  Without this, `Some("")` makes `subdomain_suffix = "."`
-            // and ANY host ending in `.` would suffix-match (bind degenerates).
-            // `Some(".")` or other single-character domains would similarly
-            // create overly broad matches.  The fix: reject any anchor_domain
-            // that is not a valid public FQDN (same check as direct-URL mode).
-            validate_public_fqdn(domain).map_err(|_| AnchorError::InvalidAnchorDomain {
-                detail: "anchor_domain must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
-            })?;
+            // A domain such as `org` gets its own refusal, not a host mismatch.
+            if !is_public_fqdn(domain) {
+                return Err(AnchorError::InvalidAnchorDomain {
+                    detail: "anchor_domain must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
+                });
+            }
 
-            // Same-domain SSRF bind.
-            // EXACT match: `host == domain`
-            // SUBDOMAIN match: `host.ends_with(".{domain}")` (LEADING DOT is load-bearing)
-            //
-            // The leading-dot form `.{domain}` prevents `evil-anchor.org` from
-            // matching `anchor.org`:
-            //   "evil-anchor.org".ends_with(".anchor.org") == false   ← correct
-            //   "transfer.anchor.org".ends_with(".anchor.org") == true ← correct
-            //   "anchor.org" == "anchor.org"                  ← exact match covers it
-            let subdomain_suffix = format!(".{domain}");
-            let is_same_or_subdomain = host == domain || host.ends_with(subdomain_suffix.as_str());
-
-            if !is_same_or_subdomain {
+            if !is_same_domain_or_subdomain(host, domain) {
                 return Err(AnchorError::TransferServerHostMismatch);
             }
         }
         None => {
-            // Direct URL input: require a public FQDN (≥2 labels, not an IP).
-            validate_public_fqdn(host)?;
+            if !is_public_fqdn(host) {
+                return Err(AnchorError::InvalidDirectUrl {
+                    detail: "transfer server host must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
+                });
+            }
         }
     }
 
     Ok(())
 }
-
-/// Validates a host string as a public FQDN.
-///
-/// Requirements:
-/// - Not an IP address (rejects `192.168.1.1`, `::1`, etc.)
-/// - Not a purely numeric dot-separated sequence.
-/// - ≥2 labels (rejects `localhost`, `consul`, `metadata`).
-/// - Valid lowercase LDH syntax via `is_valid_ldh_home_domain`.
-fn validate_public_fqdn(host: &str) -> Result<(), AnchorError> {
-    // Reject IP addresses.
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server host must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
-        });
-    }
-
-    // Reject purely numeric dot-separated strings.
-    let all_labels_numeric = host
-        .split('.')
-        .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()));
-    if all_labels_numeric {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server host must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
-        });
-    }
-
-    // Require ≥2 labels (interior dot).
-    let label_count = host.split('.').filter(|l| !l.is_empty()).count();
-    if label_count < 2 {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server host must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
-        });
-    }
-
-    // Validate LDH syntax.
-    if !is_valid_ldh_home_domain(host) {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server host must be a lowercase LDH hostname with at least two labels and no IP address".to_owned(),
-        });
-    }
-
-    Ok(())
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -205,6 +104,27 @@ mod tests {
         }
         let error = assert_same_domain_or_https_fqdn("https://192.0.2.7", None).unwrap_err();
         assert_no_marker(&error, "192.0.2.7");
+    }
+
+    /// The exact detail also proves that the error does not repeat the URL.
+    #[test]
+    fn url_with_username_or_password_is_rejected() {
+        for url in [
+            "https://user@anchor.example",
+            "https://:secret@anchor.example",
+        ] {
+            for domain in [None, Some("anchor.example")] {
+                let result = assert_same_domain_or_https_fqdn(url, domain);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(AnchorError::InvalidDirectUrl { detail })
+                            if detail == "transfer server URL must not contain a username or password"
+                    ),
+                    "{url} with domain {domain:?} must be rejected; got: {result:?}"
+                );
+            }
+        }
     }
 
     // ── Same-domain SSRF bind tests ───────────────────────────────────────────
@@ -286,10 +206,7 @@ mod tests {
 
     // ── anchor_domain validation tests ───────────────────────────────────────
 
-    /// SEC: empty anchor_domain MUST be rejected.
-    ///
-    /// Without this guard, `Some("")` → `subdomain_suffix = "."` and ANY host
-    /// ending in `.` would suffix-match (bind degenerates).
+    /// An empty anchor_domain is not a public FQDN and must be rejected.
     #[test]
     fn empty_anchor_domain_is_rejected() {
         let result =
@@ -300,9 +217,7 @@ mod tests {
         );
     }
 
-    /// SEC: single-dot anchor_domain MUST be rejected.
-    ///
-    /// `Some(".")` → `subdomain_suffix = ".."` — still overly broad.
+    /// A single-dot anchor_domain has no valid labels and must be rejected.
     #[test]
     fn dot_only_anchor_domain_is_rejected() {
         let result =
@@ -337,7 +252,7 @@ mod tests {
 
     // ── Trailing-dot host stripping ───────────────────────────────────────────
 
-    /// URL host with trailing dot (`anchor.org.`) is canonicalised before
+    /// URL host with trailing dot (`anchor.org.`) is canonicalized before
     /// comparison.  RFC 1034 allows a trailing dot in fully-qualified domain
     /// names; stripping it before comparing makes `anchor.org.` == `anchor.org`.
     #[test]

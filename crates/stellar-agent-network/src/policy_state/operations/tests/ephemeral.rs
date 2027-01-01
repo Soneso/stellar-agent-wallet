@@ -61,7 +61,7 @@ fn assert_keyring_absent(profile: &Profile) {
 /// Standard testnet no-ID operations run through the shared edge table in
 /// process-local memory without touching files, locks, keyring, or tombstones.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ephemeral_operations_use_the_same_edges_without_storage() {
     let (_guard, _home) = homed();
@@ -177,7 +177,7 @@ fn ephemeral_operations_use_the_same_edges_without_storage() {
 /// Retention mismatches, profile switches, ephemeral minting, run_held,
 /// and linked attempts without authority all refuse before side effects.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn retention_mismatch_refuses_before_effects() {
     let (_guard, _home) = homed();
@@ -424,7 +424,7 @@ fn retention_mismatch_refuses_before_effects() {
 /// Audit failure commits nothing for both ephemeral memory and retained
 /// testnet persisted recorders, and retrying with a working audit commits once.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ephemeral_audit_failure_commits_nothing() {
     let (_guard, _home) = homed();
@@ -627,7 +627,7 @@ fn ephemeral_audit_failure_commits_nothing() {
 /// after the step and before its audit rows or committed edges: the image, its
 /// revision, the audit log, and any undrained prior batch stay unchanged.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ephemeral_invalid_successor_commits_nothing() {
     let (_guard, _home) = homed();
@@ -748,7 +748,7 @@ fn ephemeral_invalid_successor_commits_nothing() {
 /// image, revision, audit log and any undrained prior batch stay unchanged,
 /// with no disk or keyring effects.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn ephemeral_revision_overflow_commits_nothing() {
     let (_guard, _home) = homed();
@@ -854,7 +854,7 @@ fn ephemeral_revision_overflow_commits_nothing() {
 /// open record and a finished record that still owes its receipt projection
 /// stay.
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn long_lived_ephemeral_operations_compact_without_tombstones() {
     let (_guard, _home) = homed();

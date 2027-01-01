@@ -1,36 +1,10 @@
-// Loopback approval-inbox browser glue for the Stellar agent wallet.
+// The loopback server's half of the page script: its poll address, its headers
+// and its decision endpoints. A page loads it after /static/app-shared.js.
 //
-// Same-origin, no build step, no external dependency. Loaded on both the inbox
-// shell and the per-approval detail page AFTER /static/app-shared.js, which
-// carries the rendering both approval surfaces share; this file holds only what
-// is specific to the loopback server: its poll query, its CSRF header, and its
-// decision endpoints. It detects which page it is on by the presence of the
-// corresponding JSON data island.
-//
-// Inbox: reads #pending-data, renders one row per pending approval (each a link
-// to /approval/<nonce>), then re-fetches /pending.json every 2 seconds to keep
-// the rows and the document-title badge current.
-//
-// Detail: reads #approval-data (nonce + CSRF value), wires the Approve / Reject
-// buttons to POST /approval/<nonce>/{approve,reject} with the
-// X-Stellar-Approval-CSRF header and the X-Session-Proof header, and renders
-// the JSON response.
-//
-// # Session proof and activity
-//
-// The bootstrap page stored the session proof in this tab's sessionStorage
-// (see /static/session-bootstrap.js). Every state-changing request carries it
-// in X-Session-Proof; the server refuses a request without it. The session
-// expires after a period without operator activity, and the background poll
-// does not count: only a trusted user interaction (a pointer press, a key
-// press, a wheel turn, a touch) sends POST /session/activity, at most once a
-// minute across this tab's page loads. Timers never send it.
-//
-// # DOM discipline
-//
-// Every node is built with createElement and filled with textContent. Nothing
-// here assigns innerHTML or inserts markup, so no server-supplied value can
-// become an element regardless of what it contains.
+// /static/session-bootstrap.js stored the session proof in this tab's
+// sessionStorage. The server refuses a state-changing request without it. The
+// background poll does not extend the session; a trusted user interaction does,
+// through POST /session/activity.
 
 (function () {
   "use strict";
@@ -63,10 +37,10 @@
     return typeof proof === "string" && proof.length > 0 ? proof : null;
   }
 
-  // Sends POST /session/activity for a trusted user interaction, at most once
-  // per ACTIVITY_INTERVAL_MS. The last send time lives in sessionStorage so
-  // navigating between pages does not reset the throttle. `keepalive` lets the
-  // request finish when the interaction is a click that leaves the page.
+  // Extends the session on a trusted user interaction. The time of the last
+  // send is in sessionStorage, so opening another page does not reset the
+  // throttle. `keepalive` lets the request finish when the interaction leaves
+  // the page.
   function watchActivity(activityCsrf) {
     var proof = readProof();
     if (!proof || typeof activityCsrf !== "string" || activityCsrf.length === 0) {
@@ -96,58 +70,14 @@
     }
   }
 
-  function updateBadge(count) {
-    var base = "Stellar Agent Wallet — Approvals";
-    document.title = count > 0 ? "(" + count + ") " + base : base;
-  }
-
-  function startInbox(island) {
-    var container = document.getElementById("inbox");
-    var status = document.getElementById("status");
-    var includeExpired = island.include_expired ? 1 : 0;
-
-    function apply(data) {
-      var pending = data.pending || [];
-      shared.renderInbox(container, pending);
-      updateBadge(pending.length);
-      if (status) {
-        status.textContent = shared.subtitleText(pending.length, data.expired_count || 0);
-      }
-    }
-
-    apply(island);
-
-    function poll() {
-      fetch("/pending.json?include_expired=" + includeExpired, {
-        headers: { Accept: "application/json" },
-      })
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (data) {
-            apply(data);
-          }
-        })
-        .catch(function () {
-          /* transient; next tick retries */
-        });
-    }
-
-    setInterval(poll, 2000);
-  }
-
-  // Posts a decision and renders what the server actually did with it. A
-  // non-2xx is a refusal — a stale CSRF value, an entry that resolved
-  // elsewhere, a store that could not be written — and means nothing was
-  // signed, so it renders in the refusal treatment rather than as a status
-  // line the operator could read as success.
+  // Posts a decision and renders the answer. A refusal has its own style, so
+  // the operator cannot read it as a success. A decision whose answer is lost
+  // may be recorded, and its text says so. Only a final answer ends the page, so
+  // the operator can try again after any other. Without the session proof nothing
+  // is sent, because the server would refuse the decision.
   //
-  // A tab without the session proof cannot act: the decision would be refused,
-  // so nothing is sent and the refusal names the way back.
-  //
-  // `body`, when given, is sent as JSON: an approve returns the view digest
-  // the page rendered, so the server attests only the request this page shows.
+  // An approve sends the view digest of the page in `body`, so the server
+  // attests only the request that the page shows.
   function post(url, csrf, result, body) {
     var proof = readProof();
     if (!proof) {
@@ -174,30 +104,27 @@
       init.body = JSON.stringify(body);
     }
     fetch(url, init)
-      .then(function (r) {
-        return r
-          .json()
-          .catch(function () {
-            return {};
-          })
-          .then(function (data) {
-            return { ok: r.ok, status: r.status, data: data };
-          });
-      })
+      .then(shared.readReply)
       .then(function (res) {
+        shared.requireOpen();
         if (res.ok) {
           shared.renderResult(result, res.data);
           shared.setPageState("ok");
+          if (shared.isFinal(res.data)) {
+            shared.finish(res.data.status);
+          }
           return;
         }
         shared.renderRefusal(result, res.data, "HTTP " + res.status);
         shared.setPageState("error");
       })
       .catch(function (e) {
+        if (shared.isFinished()) {
+          return;
+        }
         console.error("stellar-agent approval: decision request failed", e);
         result.className = "result refused";
-        result.textContent =
-          "Not recorded: could not reach the wallet. Reload this page and try again.";
+        result.textContent = shared.NO_ANSWER;
         shared.setPageState("error");
       });
   }
@@ -209,7 +136,7 @@
     var viewDigest = island.view_digest;
 
     shared.refreshTimestamps();
-    setInterval(shared.refreshTimestamps, 1000);
+    setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
 
     var approveBtn = document.getElementById("approve-btn");
     if (approveBtn) {
@@ -228,7 +155,10 @@
   var inboxIsland = shared.readIsland("pending-data");
   if (inboxIsland) {
     watchActivity(inboxIsland.activity_csrf);
-    startInbox(inboxIsland);
+    shared.startInbox(
+      inboxIsland,
+      "/pending.json?include_expired=" + (inboxIsland.include_expired ? 1 : 0)
+    );
     return;
   }
   var detailIsland = shared.readIsland("approval-data");

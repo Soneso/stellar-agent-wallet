@@ -17,10 +17,10 @@ use std::sync::{
 };
 use stellar_agent_core::approval::{
     ApprovalContext, ListenerIdentity, RemoteApprovalAuthority,
-    mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID,
-    },
     operator_credentials::{OperatorApprovalCredentialStore, test_hooks},
+    protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, SIGNED_RP_ID,
+    },
 };
 use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};
 use stellar_agent_test_support::webauthn::{
@@ -28,7 +28,7 @@ use stellar_agent_test_support::webauthn::{
 };
 use tower::ServiceExt as _;
 
-fn fixture() -> (MainnetConsentFixture, RemoteServeState) {
+fn fixture() -> (ProtectedConsentFixture, RemoteServeState) {
     let mut fixture = unsigned_fixture();
     fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
     let state = state_for(&fixture);
@@ -37,8 +37,8 @@ fn fixture() -> (MainnetConsentFixture, RemoteServeState) {
 
 /// The listener's profile under the fixture's first policy, which names no
 /// approval origin.
-fn unsigned_fixture() -> MainnetConsentFixture {
-    MainnetConsentFixture::with_profile("counter-login", |profile| {
+fn unsigned_fixture() -> ProtectedConsentFixture {
+    ProtectedConsentFixture::with_profile("counter-login", |profile| {
         profile.remote_approval = Some(
             serde_json::from_value(json!({
                 "enabled": true, "bind": "127.0.0.1:8443", "rp_id": SIGNED_RP_ID,
@@ -49,11 +49,14 @@ fn unsigned_fixture() -> MainnetConsentFixture {
 }
 
 /// The listener state of `fixture`'s current signed-origin policy.
-fn state_for(fixture: &MainnetConsentFixture) -> RemoteServeState {
+fn state_for(fixture: &ProtectedConsentFixture) -> RemoteServeState {
     let current = fixture.authority().load_current().unwrap();
     let authority = RemoteApprovalAuthority::for_profile(fixture.name()).unwrap();
     RemoteServeState {
-        listener_identity: Some(ListenerIdentity::capture(current.policy()).unwrap()),
+        listener: Some(crate::SignedListener {
+            identity: ListenerIdentity::capture(current.policy()).unwrap(),
+            authority: fixture.authority(),
+        }),
         selected_nonce: None,
         rp_id: SIGNED_RP_ID.into(),
         expected_origin: SIGNED_ORIGIN.into(),
@@ -65,7 +68,7 @@ fn state_for(fixture: &MainnetConsentFixture) -> RemoteServeState {
         ctx: Arc::new(crate::RemoteContext {
             context: ApprovalContext::from_profile(fixture.name(), current.profile()),
             store_path: fixture.store_path(),
-            mainnet_authority: Some(fixture.authority()),
+            presence_authority: Some(fixture.authority()),
             decision: None,
         }),
         login_challenges: Arc::new(Mutex::new(
@@ -120,6 +123,15 @@ async fn assertion(state: &RemoteServeState, count: u32) -> Vec<u8> {
 
 async fn login(state: &RemoteServeState, count: u32) -> Response {
     post(state, "/login/assertion", assertion(state, count).await).await
+}
+
+/// The whole `store_busy` answer.
+pub(super) fn busy_body() -> serde_json::Value {
+    json!({
+        "error": "store_busy",
+        "message": stellar_agent_approval_ui::STORE_BUSY_MESSAGE,
+        "retriable": true,
+    })
 }
 
 pub(super) fn counter_bytes(state: &RemoteServeState) -> Vec<u8> {
@@ -226,7 +238,7 @@ async fn signed_login_lock_timeout_is_busy_and_retryable() {
     assert!(!response.headers().contains_key(header::SET_COOKIE));
     let response: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(response, json!({"error":"store_busy", "retriable":true}));
+    assert_eq!(response, busy_body());
     assert_eq!(counter_bytes(&state), before);
     assert_eq!(
         state
@@ -296,6 +308,39 @@ async fn signed_login_counter_task_failure_is_unavailable() {
     assert_counter(&state, 7);
 }
 
+/// A credential store that turns unreadable after the assertion verified is
+/// the wallet's fault: the login answers `store_unavailable` and logs the
+/// cause, never an invalid passkey.
+#[test]
+#[serial_test::serial]
+fn signed_login_unreadable_store_is_unavailable() {
+    let (_fixture, state) = fixture();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let logs = stellar_agent_test_support::with_captured_logs(|| {
+        runtime.block_on(async {
+            assert_eq!(login(&state, 1).await.status(), StatusCode::OK);
+            let session = session_id(&state);
+            let path = state.operator_credentials.path().to_path_buf();
+            login_hook::install(login_hook::Point::Verified, move || {
+                std::fs::write(path, "not a store").unwrap();
+            });
+            let response = login(&state, 2).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body,
+                json!({"error":"store_unavailable", "retriable":false})
+            );
+            assert_eq!(session_id(&state), session);
+        });
+    });
+    assert!(logs.contains("sign counter not recorded"), "{logs}");
+    assert!(logs.contains("approval TOML error"), "{logs}");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn signed_login_lower_and_equal_counters_are_invalid() {
@@ -319,7 +364,7 @@ async fn signed_login_lower_and_equal_counters_are_invalid() {
 /// A policy-state writer's acquisition of `fixture`'s window-state lock,
 /// with the writers' bounded retries.
 fn policy_writer(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
 ) -> impl Fn() -> Result<WindowStoreLock, StateLockError> + Clone + Send + 'static {
     let window =
         stellar_agent_core::profile::schema::default_policy_window_state_path_for(fixture.name());
@@ -365,7 +410,7 @@ async fn a_policy_writer_before_admission_changes_nothing() {
     assert!(!response.headers().contains_key(header::SET_COOKIE));
     let busy: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(busy, json!({"error":"store_busy", "retriable":true}));
+    assert_eq!(busy, busy_body());
     assert_eq!(counter_bytes(&state), before);
     assert_eq!(session_id(&state), session);
     drop(writer);
@@ -511,4 +556,40 @@ async fn a_policy_writer_refuses_a_verified_presence_as_busy() {
     std::fs::write(&policy_path, signed).unwrap();
     state.verified(&presence).unwrap();
     assert_counter(&state, 1);
+}
+
+/// The consent gate's check of a verified presence refuses as busy while
+/// another request holds the credential store, and records no counter. After
+/// the release a new presence passes. A store that cannot be read refuses as
+/// unavailable, not as busy.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_held_credential_store_refuses_a_verified_presence_as_busy() {
+    use stellar_agent_approval_ui::presence::ConsentSessionGate as _;
+    let mut fixture = unsigned_fixture();
+    let entry = fixture.payment(600_000);
+    let policy = fixture.current_policy();
+    let presence = fixture.presence(&entry, &policy);
+    let renewed = fixture.presence(&entry, &policy);
+    fixture.sign_signed_origin_policy(&[&fixture_authenticator()], &SIGNED_CERT_SPKI_SHA256);
+    let state = state_for(&fixture);
+    let credentials = state.operator_credentials.path();
+    std::fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+    std::fs::write(credentials.with_extension("toml.lock"), "").unwrap();
+
+    let mut holder = Holder::new(&state);
+    assert_eq!(
+        state.verified(&presence).unwrap_err().code(),
+        "approval.presence_policy_busy"
+    );
+    assert!(!credentials.exists(), "no counter is recorded");
+    holder.release();
+    state.verified(&renewed).unwrap();
+    assert_counter(&state, 1);
+
+    std::fs::write(credentials, "not a store").unwrap();
+    assert_eq!(
+        state.verified(&presence).unwrap_err().code(),
+        "approval.presence_unavailable"
+    );
 }

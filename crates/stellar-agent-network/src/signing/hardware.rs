@@ -1,49 +1,7 @@
-//! `HardwareSigningKey`: Ledger hardware wallet signing via
-//! `stellar_ledger::LedgerSigner<TransportNativeHID>`.
-//!
-//! # Self-custodial signing
-//!
-//! The ed25519 secret key never leaves the Ledger device. The signing payload
-//! (the 32-byte transaction hash) is sent to the device; the device returns
-//! a 64-byte signature. At no point does the host process hold or observe the
-//! secret key material.
-//!
-//! The HID transport is a direct USB connection to the device; no network
-//! request is made.
-//!
-//! # Generic parameter erasure
-//!
-//! `stellar_ledger::LedgerSigner<T: Exchange>` is generic over its transport.
-//! We erase the generic parameter by boxing the `LedgerSigner` behind a
-//! `Box<dyn SignerDevice>`, an internal trait defined in this module.  The
-//! public `HardwareSigningKey` struct is not generic, so callers and the `Signer`
-//! trait surface do not see the `Exchange` type parameter.
-//!
-//! # Timeout
-//!
-//! Every signing method of `HardwareSigningKey` wraps the
-//! `LedgerSigner::sign_blob` call in `tokio::time::timeout`.  The default
-//! timeout is 60 seconds; rationale: Ledger UX requires the user to
-//! physically review and confirm a transaction on-device.  60 seconds is
-//! generous but bounded; it prevents an indefinite block when the user walks
-//! away or the device is unresponsive without returning a transport error.
-//! On elapsed, the function returns
-//! `WalletError::WalletState(WalletStateError::HardwareTimeout)`.
-//!
-//! # Ledger Stellar app protocol version
-//!
-//! This module uses the pinned `stellar-ledger` 30.0.1 dependency.  The APDU
-//! constants embedded in `stellar_ledger::LedgerSigner` (see `lib.rs` of that
-//! crate) correspond to the Stellar app command specification at:
-//! <https://github.com/LedgerHQ/app-stellar/blob/develop/docs/COMMANDS.md>
-//!
-//! The hash-signing mode (SIGN_TX_HASH = 0x08) requires the Stellar app to
-//! have "Allow blind signing" enabled in its settings on the device.  If the
-//! setting is disabled, the device returns APDU retcode 0x6C66, which
-//! `stellar_ledger` surfaces as `Error::BlindSigningModeNotEnabled` and we
-//! map to `WalletStateError::HardwareBlindSigningDisabled`.
-//!
+//! Ledger signing over USB; the secret key never leaves the device.
 
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -52,50 +10,27 @@ use stellar_agent_core::error::{
 };
 use stellar_ledger::hd_path::HdPath;
 use stellar_ledger::{Blob, Exchange, LedgerSigner};
+use tokio::runtime::Handle;
 use tokio::time::timeout;
 use tracing::warn;
 
+use crate::blocking_task::run_blocking;
 use crate::signing::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
     WebAuthnAssertion,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal type-erased transport trait
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Internal trait that erases the `Exchange` generic parameter.
-///
-/// `LedgerSigner<T>` is generic; storing it directly in a non-generic struct
-/// would expose the `Exchange` type parameter in the public API.  This sealed
-/// internal trait provides the two operations we need (`sign_blob`,
-/// `get_public_key`) over a type-erased `dyn` pointer.
-///
-/// The trait is `Send + Sync` because `LedgerSigner<T>` unconditionally
-/// declares `unsafe impl Send` and `unsafe impl Sync` upstream.  The `Send +
-/// Sync` bounds here are safe trait bounds on `T: Exchange + Send + Sync` at
-/// the generic layer, propagated through the blanket impl below.
-///
-/// # stellar-strkey version bridging
-///
-/// `stellar-ledger` bundles an older `stellar-strkey` than the workspace. The
-/// two versions are binary-incompatible even though both expose the key as a
-/// plain `pub [u8; 32]` newtype. The bridge extracts the raw 32 bytes via `.0`
-/// on the ledger type and constructs a workspace
-/// `stellar_strkey::ed25519::PublicKey` from those bytes.
+/// Hides the transport type of `LedgerSigner<T>`, so that `HardwareSigningKey` is not generic.
 #[async_trait]
 trait SignerDevice: Send + Sync {
     async fn device_sign_blob(
         &self,
         hd_path: HdPath,
-        blob: &[u8],
+        blob: [u8; 32],
     ) -> Result<Vec<u8>, stellar_ledger::Error>;
 
-    /// Returns the raw 32-byte public key.
-    ///
-    /// Returns raw bytes rather than `stellar_strkey::ed25519::PublicKey` to
-    /// avoid the version-boundary conversion being done at the trait level
-    /// (where the type identity is ambiguous).  The caller wraps the bytes.
+    /// Returns raw bytes because `stellar-ledger` bundles another version of
+    /// `stellar-strkey`, whose key type differs from the workspace type.
     async fn device_public_key_bytes(
         &self,
         hd_path: HdPath,
@@ -110,69 +45,36 @@ where
     async fn device_sign_blob(
         &self,
         hd_path: HdPath,
-        blob: &[u8],
+        blob: [u8; 32],
     ) -> Result<Vec<u8>, stellar_ledger::Error> {
-        self.sign_blob(&hd_path, blob).await
+        self.sign_blob(&hd_path, &blob).await
     }
 
     async fn device_public_key_bytes(
         &self,
         hd_path: HdPath,
     ) -> Result<[u8; 32], stellar_ledger::Error> {
-        // Calls stellar_ledger::Blob::get_public_key which returns a
-        // stellar_strkey::ed25519::PublicKey from ledger's bundled stellar-strkey.
-        // Extract the inner bytes via `.0` and return them; the caller wraps
-        // them in the workspace stellar-strkey type.
         let pk = self.get_public_key(&hd_path).await?;
         Ok(pk.0)
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public type
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default timeout for hardware signing: 60 seconds.
-///
-/// See module-level documentation for the rationale.
+/// Leaves the user time to review and confirm on the device.
 const DEFAULT_HARDWARE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wraps a connected Ledger device for hardware signing.
+/// A connected Ledger device that signs with one account key.
 ///
-/// Delegates signing to `stellar_ledger::LedgerSigner<TransportNativeHID>` via
-/// a type-erased internal trait, so the `Exchange` generic parameter does not
-/// appear in the public API.
+/// The device receives a 32-byte hash through its blind-signing command, so its
+/// screen cannot show what a payload does. The user has to enable blind signing in
+/// the Stellar app.
 ///
-/// # Self-custodial signing
+/// A locked device, a failed connection, and an unknown device status all return
+/// `HardwareNotFound`. The log names the cause.
 ///
-/// The ed25519 private key never leaves the Ledger device.  Only the 32-byte
-/// transaction hash payload is sent to the device over HID; the 64-byte
-/// signature is returned.  This is the self-custodial signing path.
-///
-/// # Construction
-///
-/// Use [`HardwareSigningKey::native`] to open a connection to the first
-/// connected Ledger device using the system HID API.  Use
-/// [`HardwareSigningKey::new`] to provide a custom `Exchange` transport
-/// (primarily for testing).
-///
-/// # Stability
-///
-/// `#[non_exhaustive]` because future additions (e.g. a custom HD-path
-/// override, retry policy, or multi-device selector) must not be breaking
-/// changes.  All fields are private; external callers cannot use struct-literal
-/// construction regardless.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::HardwareSigningKey;
-///
-/// # async fn example() -> Result<(), stellar_agent_core::WalletError> {
-/// // Opens a connection to the first connected Ledger device.
-/// let key = HardwareSigningKey::native()?;
-/// # Ok(()) }
-/// ```
+/// `HardwareTimeout` ends the wait, not the request: the device can still show it, and its
+/// thread runs until the device answers. A signature that arrives later is dropped. Nothing
+/// guards a second request in the same process, so a caller ends its command after this
+/// error.
 ///
 /// The raw hash-signing primitive is private:
 ///
@@ -184,96 +86,49 @@ const DEFAULT_HARDWARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// ```
 #[non_exhaustive]
 pub struct HardwareSigningKey {
-    device: Box<dyn SignerDevice>,
+    device: Arc<dyn SignerDevice>,
     hd_path: HdPath,
     timeout_duration: Duration,
 }
 
 impl HardwareSigningKey {
-    /// Opens a connection to the first connected Ledger device using the
-    /// system HID API with the default HD path `m/44'/148'/0'` and the
-    /// default 60-second signing timeout.
+    /// Opens the first connected Ledger device at `m/44'/148'/0'`.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::WalletState`] wrapping `HardwareNotFound` if no
-    ///   Ledger device is connected or the HID API cannot enumerate devices.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_network::HardwareSigningKey;
-    ///
-    /// let key = HardwareSigningKey::native().expect("Ledger must be connected");
-    /// ```
+    /// `HardwareNotFound` when no Ledger is connected or the system cannot list or open it.
     pub fn native() -> Result<Self, WalletError> {
         let signer = stellar_ledger::native().map_err(map_ledger_error)?;
         Ok(Self {
-            device: Box::new(signer),
-            hd_path: HdPath(0), // m/44'/148'/0'
+            device: Arc::new(signer),
+            hd_path: HdPath(0),
             timeout_duration: DEFAULT_HARDWARE_TIMEOUT,
         })
     }
 
-    /// Constructs a `HardwareSigningKey` from any type that implements
-    /// `stellar_ledger::Exchange`.
-    ///
-    /// Primarily for testing: supply a `MockExchange` rather than a real
-    /// device.  The default HD path `m/44'/148'/0'` and the default 60-second
-    /// timeout are used.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_network::HardwareSigningKey;
-    ///
-    /// // In tests, supply a mock transport.
-    /// // let key = HardwareSigningKey::new(mock_transport);
-    /// ```
+    /// Uses `transport` to reach the device at `m/44'/148'/0'`, mainly for tests.
     #[must_use]
     pub fn new<T>(transport: T) -> Self
     where
         T: Exchange + Send + Sync + 'static,
     {
         Self {
-            device: Box::new(LedgerSigner::new(transport)),
+            device: Arc::new(LedgerSigner::new(transport)),
             hd_path: HdPath(0),
             timeout_duration: DEFAULT_HARDWARE_TIMEOUT,
         }
     }
 
-    /// Constructs a `HardwareSigningKey` with a custom HD account index.
-    ///
-    /// The path is `m/44'/148'/<account_index>'`.  The default index is `0`
-    /// (`m/44'/148'/0'`).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_network::HardwareSigningKey;
-    ///
-    /// let key = HardwareSigningKey::native()
-    ///     .unwrap()
-    ///     .with_account_index(2);
-    /// ```
+    /// Selects the account key at `m/44'/148'/<index>'`.
     #[must_use]
     pub fn with_account_index(mut self, index: u32) -> Self {
         self.hd_path = HdPath(index);
         self
     }
 
-    /// Overrides the signing timeout.
+    /// Sets how long the wait for one device request may take; the default is 60 seconds.
     ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    /// use stellar_agent_network::HardwareSigningKey;
-    ///
-    /// let key = HardwareSigningKey::native()
-    ///     .unwrap()
-    ///     .with_timeout(Duration::from_secs(30));
-    /// ```
+    /// [`HardwareSigningKey`] describes what happens to the request after that.
     #[must_use]
     pub fn with_timeout(mut self, duration: Duration) -> Self {
         self.timeout_duration = duration;
@@ -282,49 +137,53 @@ impl HardwareSigningKey {
 }
 
 impl HardwareSigningKey {
-    /// Sends 32 bytes to the Ledger device's hash-signing command
-    /// (SIGN_TX_HASH, 0x08) and returns the 64-byte ed25519 signature: the
-    /// primitive under every typed signing method.
+    /// Runs one device request on the blocking pool and waits for it up to the timeout.
     ///
-    /// The device cannot tell the domains apart; all of them arrive as 32 raw
-    /// bytes through the same blind-signing command, so the payload type on
-    /// the host side is what selects the domain. `domain` names it in the
-    /// timeout log and the length error. Private: outside this module a
-    /// signature is made only over a typed payload.
+    /// The USB transport blocks its thread until the device answers, so a timeout on
+    /// the same thread would never fire. `request` names the request in the log.
+    async fn run_request<T, Request>(
+        &self,
+        request: &str,
+        send: impl FnOnce(Arc<dyn SignerDevice>) -> Request + Send + 'static,
+    ) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        Request: Future<Output = Result<T, stellar_ledger::Error>>,
+    {
+        let device = Arc::clone(&self.device);
+        let runtime = Handle::current();
+        timeout(
+            self.timeout_duration,
+            run_blocking("Ledger request", move || runtime.block_on(send(device))),
+        )
+        .await
+        .map_err(|_elapsed| {
+            warn!(
+                "hardware {request} request timed out after {:?}",
+                self.timeout_duration
+            );
+            WalletError::WalletState(WalletStateError::HardwareTimeout)
+        })??
+        .map_err(map_ledger_error)
+    }
+
+    /// Asks the device to sign any 32 bytes, without an authorization check.
     ///
-    /// The call is wrapped in `tokio::time::timeout`; if the device does not
-    /// respond within the configured duration (default 60 seconds),
-    /// `WalletError::WalletState(HardwareTimeout)` is returned.
-    ///
-    /// # Errors
-    ///
-    /// - `WalletError::Auth(HardwareUserRefused)`: user rejected on device.
-    /// - `WalletError::WalletState(HardwareNotFound)`: device not connected.
-    /// - `WalletError::WalletState(HardwareWrongApp)`: Stellar app not open.
-    /// - `WalletError::WalletState(HardwareTimeout)`: device did not respond.
-    /// - `WalletError::WalletState(HardwareBlindSigningDisabled)`: blind
-    ///   signing is disabled in the Stellar app settings.
-    /// - `WalletError::Protocol(XdrCodecFailed)`: XDR encoding failure.
-    /// - `WalletError::Internal(UnexpectedState)`: BIP-32 path error,
-    ///   APDU decode failure, or a signature that is not 64 bytes.
+    /// The device cannot tell a transaction from a message, because both arrive as
+    /// a hash through one command. Only the typed payloads keep them apart, so this
+    /// function is private. `domain` names the payload kind in the log and in errors.
     async fn sign_hash(
         &self,
         hash: &[u8; 32],
         domain: &'static str,
     ) -> Result<[u8; 64], WalletError> {
-        let sign_future = self.device.device_sign_blob(self.hd_path, hash);
-        let result = timeout(self.timeout_duration, sign_future)
-            .await
-            .map_err(|_elapsed| {
-                warn!(
-                    "hardware {domain} signer timed out after {:?}",
-                    self.timeout_duration
-                );
-                WalletError::WalletState(WalletStateError::HardwareTimeout)
-            })?
-            .map_err(map_ledger_error)?;
+        let (hd_path, hash) = (self.hd_path, *hash);
+        let result = self
+            .run_request(domain, move |device| async move {
+                device.device_sign_blob(hd_path, hash).await
+            })
+            .await?;
 
-        // stellar-ledger returns a Vec<u8>; convert to [u8; 64].
         result.try_into().map_err(|v: Vec<u8>| {
             WalletError::Internal(InternalError::UnexpectedState {
                 detail: format!(
@@ -338,26 +197,14 @@ impl HardwareSigningKey {
 
 #[async_trait]
 impl Signer for HardwareSigningKey {
-    /// Signs a SEP-23 transaction payload on the Ledger device.
-    ///
-    /// # Errors
-    ///
-    /// The errors of the device's hash-signing command: user refusal, device
-    /// not found, wrong app, timeout, blind signing disabled, or an
-    /// unexpected response. A mainnet binding to another key, or an
-    /// authorization that is not valid after the device returns its key,
-    /// returns `network.mainnet_authorization_refused`.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
+        // The key request above can take long, so the authorization may have expired.
         payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "transaction").await
     }
 
-    /// Signs a smart-account auth digest on the Ledger device.
-    ///
-    /// # Errors
-    ///
-    /// Same variants as [`HardwareSigningKey::sign_tx_payload`].
     async fn sign_auth_digest(
         &self,
         digest: &SmartAccountAuthDigest,
@@ -365,44 +212,22 @@ impl Signer for HardwareSigningKey {
         self.sign_hash(digest.as_bytes(), "auth-digest").await
     }
 
-    /// Signs a Soroban address-credentials auth-entry payload on the Ledger
-    /// device.
-    ///
-    /// # Errors
-    ///
-    /// Same variants as [`HardwareSigningKey::sign_tx_payload`], plus
-    /// `network.mainnet_authorization_refused` for a binding to another key.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
+        payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
+        // The key request above can take long, so the authorization may have expired.
+        payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "soroban-auth-payload")
             .await
     }
 
-    /// Signs a SEP-53 message digest on the Ledger device, through the same
-    /// hash-signing command.
-    ///
-    /// # Errors
-    ///
-    /// Same variants as [`HardwareSigningKey::sign_tx_payload`].
     async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError> {
         self.sign_hash(payload.as_bytes(), "message").await
     }
 
-    /// Hardware ed25519 signers (Ledger) cannot produce WebAuthn assertions;
-    /// the Stellar Ledger app does not support secp256r1 / passkey signing.
-    ///
-    /// Always returns [`AuthError::SignerKindMismatch`] with
-    /// `signer_kind = "hardware"`. The `_auth_digest` and `_credential_id`
-    /// parameters are unused; the underscore prefix silences the unused-variable
-    /// lint without requiring `#[allow]`.
-    ///
-    /// # Errors
-    ///
-    /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKindMismatch`]:
-    ///   always, on every call.
     async fn sign_webauthn_assertion(
         &self,
         _auth_digest: &SmartAccountAuthDigest,
@@ -414,49 +239,26 @@ impl Signer for HardwareSigningKey {
         }))
     }
 
-    /// Returns the ed25519 public key at the configured HD path by querying
-    /// the device. The Stellar Ledger app targeted by the pinned
-    /// `stellar-ledger` 30.0.1 dependency does not prompt the user for a plain
-    /// `GET_PUBLIC_KEY` call (P1=0x00). Other firmware versions may behave
-    /// differently.
+    /// Reads the public key from the device without a prompt.
     ///
-    /// # Errors
-    ///
-    /// Same as [`HardwareSigningKey::sign_tx_payload`] minus `HardwareUserRefused`.
+    /// The request leaves P2 at `0x00`, which asks the Stellar app not to display the key.
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
-        let pk_future = self.device.device_public_key_bytes(self.hd_path);
-        let bytes = timeout(self.timeout_duration, pk_future)
-            .await
-            .map_err(|_elapsed| {
-                warn!("hardware public-key fetch timed out");
-                WalletError::WalletState(WalletStateError::HardwareTimeout)
-            })?
-            .map_err(map_ledger_error)?;
-        // Wrap the 32 raw bytes in the workspace stellar-strkey type.
+        let hd_path = self.hd_path;
+        let bytes = self
+            .run_request("public-key", move |device| async move {
+                device.device_public_key_bytes(hd_path).await
+            })
+            .await?;
         Ok(stellar_strkey::ed25519::PublicKey(bytes))
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error mapping
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum length of a sanitized device detail string in logs and error
-/// messages. Chosen to keep untrusted Ledger APDU and OS errno details bounded
-/// while preserving short status labels and hex return codes.
 const MAX_DEVICE_DETAIL_LEN: usize = 32;
 
-/// Sanitizes a device-supplied detail string for use in user-visible messages
-/// and `warn!` log fields.
+/// Bounds device text and strips control characters from it.
 ///
-/// Strips any character that is not ASCII graphic or a plain space, then
-/// truncates to `MAX_DEVICE_DETAIL_LEN` characters. Prevents a hostile Ledger
-/// clone from injecting control characters, newlines, or ANSI escape sequences
-/// into log output or error messages.
-///
-/// All detail strings passing through `map_ledger_error` are sanitized here.
-/// None of the `warn!`-logged detail strings carry secret material; they are
-/// APDU retcode hex strings or OS errno strings produced by stellar-ledger.
+/// A hostile device could otherwise put line breaks or terminal escape sequences
+/// into the log and into error messages.
 fn sanitize_device_detail(detail: &str) -> String {
     detail
         .chars()
@@ -465,31 +267,11 @@ fn sanitize_device_detail(detail: &str) -> String {
         .collect()
 }
 
-/// Maps every `stellar_ledger::Error` variant to a `WalletError` taxonomy entry.
+/// Maps a device error to the wallet error that tells the user what to do.
 ///
-/// # Mapping rationale
-///
-/// | `stellar_ledger::Error` | `WalletError` | Rationale |
-/// |---|---|---|
-/// | `TxRejectedByUser` | `Auth(HardwareUserRefused)` | The user explicitly declined on-device: an authentication rejection, not a device state problem. |
-/// | `StellarAppNotOpen` | `WalletState(HardwareWrongApp)` | The device is reachable but has the wrong app; actionable: open the Stellar app. |
-/// | `DeviceLocked` | `WalletState(HardwareNotFound)` | A locked device behaves like an absent device from the wallet's perspective; the user must unlock before any signing. |
-/// | `LedgerHidError` | `WalletState(HardwareNotFound)` | HID API initialization failed; no device is accessible. |
-/// | `HidApiError` | `WalletState(HardwareNotFound)` | OS-level HID enumeration failed; no device is accessible. |
-/// | `LedgerConnectionError` | `WalletState(HardwareNotFound)` | APDU exchange failed at the transport layer; device is effectively unreachable. |
-/// | `APDUExchangeError` | `WalletState(HardwareNotFound)` | Generic APDU failure; no more specific taxonomy entry applies without a new subcategory. |
-/// | `BlindSigningModeNotEnabled` | `WalletState(HardwareBlindSigningDisabled)` | Distinct from WrongApp: app is correct but a setting inside the app needs to change. |
-/// | `XdrError` | `Protocol(XdrCodecFailed)` | XDR serialization failure inside the signing payload builder. |
-/// | `DecodeError` | `Internal(UnexpectedState)` | strkey decode failure on the returned public key; indicates a malformed device response. |
-/// | `Bip32PathError` | `Internal(UnexpectedState)` | BIP-32 path encoding failure; indicates a construction-time invariant violation. |
-///
-/// `match err` covers every `stellar_ledger::Error` variant exhaustively so any
-/// new upstream variant fails compilation until explicitly mapped.
+/// The match names every variant, so a new upstream variant fails to compile here.
+/// The logged texts are status codes and system errors and hold no secret.
 fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
-    // All `detail` / error strings logged via `warn!` in this function are
-    // non-secret: they are APDU retcode hex strings or OS errno strings from
-    // stellar-ledger. None carry key material, user data, or account IDs.
-    // All are additionally sanitized via `sanitize_device_detail` before use.
     use stellar_ledger::Error as LE;
     match err {
         LE::TxRejectedByUser(_) => WalletError::Auth(AuthError::HardwareUserRefused),
@@ -500,11 +282,8 @@ fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
             })
         }
         LE::DeviceLocked(detail) => {
-            // A locked device is operationally equivalent to "not found" from
-            // the signing path's perspective. Log the sanitized detail at warn
-            // level so an operator can distinguish the two conditions in the
-            // logs without exposing the sub-condition through the taxonomy wire
-            // code.
+            // The error code does not separate a locked device from an absent one;
+            // only this log line does.
             warn!(
                 "Ledger device is locked: {}",
                 sanitize_device_detail(&detail)
@@ -530,10 +309,7 @@ fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
             WalletError::WalletState(WalletStateError::HardwareNotFound)
         }
         LE::APDUExchangeError(detail) => {
-            // Catch-all for unexpected APDU retcodes not covered by a specific
-            // variant. Maps to HardwareNotFound (device unreachable or app
-            // returned an undocumented error code) with the sanitized detail
-            // logged.
+            // Every status code without a variant of its own arrives here.
             warn!("APDU exchange error: {}", sanitize_device_detail(&detail));
             WalletError::WalletState(WalletStateError::HardwareNotFound)
         }
@@ -554,10 +330,6 @@ fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
         }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(
@@ -920,11 +692,33 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_not_found");
     }
 
-    /// Test `Exchange` double that sleeps for 60 seconds so short timeouts fire.
-    struct StallingExchange;
+    /// Request timeout of the timeout tests.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(5);
+
+    /// Ends a [`BlockingExchange`] that its test never releases, so a timeout
+    /// that never fires fails the test instead of hanging it. No passing test
+    /// waits this long.
+    const HANG_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Test `Exchange` double that blocks its thread, as the read over USB
+    /// does, until the test drops the sender of `release`.
+    struct BlockingExchange {
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    /// A key whose device blocks until the returned sender drops. The caller
+    /// holds the sender until its call has returned.
+    fn key_with_blocked_device() -> (HardwareSigningKey, std::sync::mpsc::Sender<()>) {
+        let (held, release) = std::sync::mpsc::channel();
+        let device = BlockingExchange {
+            release: Mutex::new(release),
+        };
+        let key = HardwareSigningKey::new(device).with_timeout(SHORT_TIMEOUT);
+        (key, held)
+    }
 
     #[async_trait]
-    impl Exchange for StallingExchange {
+    impl Exchange for BlockingExchange {
         type Error = std::io::Error;
         type AnswerType = OwnedBytes;
 
@@ -935,32 +729,24 @@ mod tests {
         where
             I: Deref<Target = [u8]> + Send + Sync,
         {
-            // Stall far beyond the 5 ms test timeout.
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            Err(std::io::Error::other("never reached"))
+            let _ = self.release.lock().unwrap().recv_timeout(HANG_LIMIT);
+            Err(std::io::Error::other(
+                "the device answers after the timeout",
+            ))
         }
     }
 
-    /// Signing times out when the transport stalls beyond the configured limit.
-    ///
-    /// Uses a stalling `Exchange` implementation that never resolves.  The
-    /// `tokio::time::timeout` in `HardwareSigningKey::sign_tx_payload` fires
-    /// when wall-clock time advances past `with_timeout(Duration)`.
-    ///
-    /// `tokio::time::pause` / `advance` require the `test-util` Tokio
-    /// feature, which we deliberately do not enable to keep the dep footprint
-    /// small.  We use a very short real-wall-clock timeout (5 ms) and
-    /// a stalling transport that sleeps for 60 seconds.  The test runs in
-    /// <50 ms in practice.
+    /// Signing times out while the transport blocks its thread.
     #[tokio::test]
     async fn mock_timeout() {
-        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
+        let (key, held) = key_with_blocked_device();
 
         let payload = [0u8; 32];
         let err = key
             .sign_tx_payload(&TxSigningPayload::from_bytes_for_test(payload))
             .await
             .unwrap_err();
+        drop(held);
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 
@@ -1030,15 +816,16 @@ mod tests {
         assert_eq!(err.code(), "auth.hardware_user_refused");
     }
 
-    /// `sign_auth_digest` times out when the transport stalls.
+    /// `sign_auth_digest` times out while the transport blocks its thread.
     #[tokio::test]
     async fn mock_sign_auth_digest_timeout() {
-        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
+        let (key, held) = key_with_blocked_device();
         let digest = [0x03u8; 32];
         let err = key
             .sign_auth_digest(&SmartAccountAuthDigest::from_bytes_for_test(digest))
             .await
             .unwrap_err();
+        drop(held);
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 
@@ -1071,7 +858,7 @@ mod tests {
             .sign_soroban_address_auth_payload(&wrong)
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         assert!(
             commands
                 .lock()
@@ -1114,7 +901,7 @@ mod tests {
         let bytes = [0x3c; 32];
         let wrong = TxSigningPayload::bound_for_test(bytes, [0; 32]);
         let error = key.sign_tx_payload(&wrong).await.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_authorization_refused");
+        assert_eq!(error.code(), "network.protected_authorization_refused");
         assert!(
             commands
                 .lock()
@@ -1142,54 +929,66 @@ mod tests {
         }
     }
 
-    /// The device signs an authorized transaction payload only while its
-    /// authorization is valid on the trusted clock after the device returned
-    /// its key. A clock that leaves the interval during that exchange sends
-    /// no signing command.
+    /// Both payload kinds check the interval before and after the key exchange.
+    /// An invalid initial time sends no command; expiry during access sends no signature command.
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn transaction_signing_rechecks_the_authorization_after_the_key_exchange() {
         let own_key = [7; 32];
         let payload = TxSigningPayload::bound_between_for_test([0x3c; 32], own_key, 1_000, 2_000);
+        let soroban = SorobanAuthPayload::bound_between_for_test([0x3c; 32], own_key, 1_000, 2_000);
         let clock = Arc::new(crate::clock::set_now_ms_for_test(1_500));
-        for (answered_at_ms, refusal) in [
-            (999, Some("not_yet_valid")),
-            (2_000, Some("expired")),
-            (1_999, None),
-        ] {
-            let mut mock = MockExchange::empty();
-            for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
-                answer.extend_from_slice(&[0x90, 0x00]);
-                mock.answers.lock().unwrap().push_back(answer);
-            }
-            let device_clock = Arc::clone(&clock);
-            mock.on_exchange = Some(Box::new(move || device_clock.set(answered_at_ms)));
-            let commands = Arc::clone(&mock.commands);
-            let key = key_with_mock(mock);
-            let (warnings, _guard) =
-                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
-            let result = key.sign_tx_payload(&payload).await;
-            let sign_commands = commands
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|command| command.ins == 0x08)
-                .count();
-            if let Some(label) = refusal {
-                assert_eq!(
-                    result.err().map(|error| error.code()),
-                    Some("network.mainnet_authorization_refused"),
-                    "answered at {answered_at_ms}"
-                );
-                assert_eq!(
-                    crate::signing::test_doubles::refused_preconditions(&warnings),
-                    [label]
-                );
-                assert_eq!(sign_commands, 0, "answered at {answered_at_ms}");
-            } else {
-                assert_eq!(result.unwrap(), [0x5a; 64]);
-                assert_eq!(sign_commands, 1);
+        for is_soroban in [false, true] {
+            for (initial_ms, answered_at_ms, refusal) in [
+                (999, 1_500, Some("not_yet_valid")),
+                (2_000, 1_500, Some("expired")),
+                (1_500, 999, Some("not_yet_valid")),
+                (1_500, 2_000, Some("expired")),
+                (1_500, 1_999, None),
+            ] {
+                clock.set(initial_ms);
+                let mut mock = MockExchange::empty();
+                for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
+                    answer.extend_from_slice(&[0x90, 0x00]);
+                    mock.answers.lock().unwrap().push_back(answer);
+                }
+                let device_clock = Arc::clone(&clock);
+                mock.on_exchange = Some(Box::new(move || device_clock.set(answered_at_ms)));
+                let commands = Arc::clone(&mock.commands);
+                let key = key_with_mock(mock);
+                let (warnings, _guard) = stellar_agent_test_support::WarningCapture::capture(Some(
+                    "stellar_agent_network",
+                ));
+                let result = if is_soroban {
+                    key.sign_soroban_address_auth_payload(&soroban).await
+                } else {
+                    key.sign_tx_payload(&payload).await
+                };
+                if initial_ms != 1_500 {
+                    assert!(commands.lock().unwrap().is_empty());
+                }
+                let sign_commands = commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|command| command.ins == 0x08)
+                    .count();
+                if let Some(label) = refusal {
+                    assert_eq!(
+                        result.err().map(|error| error.code()),
+                        Some("network.protected_authorization_refused"),
+                        "answered at {answered_at_ms}"
+                    );
+                    assert_eq!(
+                        crate::signing::test_doubles::refused_preconditions(&warnings),
+                        [label]
+                    );
+                    assert_eq!(sign_commands, 0, "answered at {answered_at_ms}");
+                } else {
+                    assert_eq!(result.unwrap(), [0x5a; 64]);
+                    assert_eq!(sign_commands, 1);
+                }
             }
         }
     }
@@ -1244,15 +1043,17 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_blind_signing_disabled");
     }
 
-    /// `sign_soroban_address_auth_payload` times out when the transport stalls.
+    /// `sign_soroban_address_auth_payload` times out while the transport
+    /// blocks its thread.
     #[tokio::test]
     async fn mock_sign_soroban_address_auth_payload_timeout() {
-        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
+        let (key, held) = key_with_blocked_device();
         let payload = [0x06u8; 32];
         let err = key
             .sign_soroban_address_auth_payload(&SorobanAuthPayload::from_bytes_for_test(payload))
             .await
             .unwrap_err();
+        drop(held);
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 
@@ -1285,11 +1086,12 @@ mod tests {
         );
     }
 
-    /// `public_key()` times out when the transport stalls.
+    /// `public_key()` times out while the transport blocks its thread.
     #[tokio::test]
     async fn mock_public_key_timeout() {
-        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
+        let (key, held) = key_with_blocked_device();
         let err = key.public_key().await.unwrap_err();
+        drop(held);
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 

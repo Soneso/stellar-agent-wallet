@@ -355,7 +355,7 @@ fn named_but_missing_profile_refuses_instead_of_falling_back() {
         "the refusal must not repeat the requested name: {stderr}"
     );
     assert!(
-        stderr.contains("profile init --profile <name>"),
+        stderr.contains("profile init --profile NAME"),
         "the refusal must name the command that creates it: {stderr}"
     );
 }
@@ -563,7 +563,7 @@ fn noop_profile_copied_from_another_profile_refuses_to_serve_under_the_new_name(
         "the refusal must not repeat the stored service: {stderr}"
     );
     assert!(
-        stderr.contains("profile init --profile <name>"),
+        stderr.contains("profile init --profile NAME"),
         "the refusal must name the recovery command: {stderr}"
     );
 }
@@ -610,12 +610,16 @@ fn environment_variable_never_selects_a_mainnet_profile() {
     command.env("STELLAR_AGENT_PROFILE", "mainnet");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("loads only with `--profile NAME`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
 }
@@ -648,11 +652,11 @@ fn a_mainnet_default_profile_needs_the_flag() {
     );
     let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
     let mut session = ChildDriver::spawn(home.command(&["--profile", "default"]));
@@ -683,12 +687,12 @@ fn environment_variable_never_selects_a_protected_testnet_profile() {
     command.env("STELLAR_AGENT_PROFILE", "staging");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
 }
@@ -699,15 +703,33 @@ fn a_protected_testnet_default_profile_needs_the_flag() {
     home.write_profile("default", &protected_testnet_profile_toml("default"));
     let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
     assert!(
-        stderr.contains("profile.mainnet_requires_explicit_profile"),
+        stderr.contains("profile.protected_requires_explicit_profile"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
     let mut session = ChildDriver::spawn(home.command(&["--profile", "default"]));
     assert_eq!(session.active_network_passphrase(), TESTNET_PASSPHRASE);
+}
+
+/// Something at the place of the default profile that is no readable file
+/// refuses the start. It never selects the first-run testnet profile.
+#[test]
+fn an_unusable_default_profile_file_refuses_startup() {
+    for state in stellar_agent_test_support::profile_fixtures::UnusableDefaultProfile::ALL
+        .iter()
+        .copied()
+    {
+        let home = ProfileHome::new();
+        state.create(home.dir.path()).unwrap();
+        let stderr = assert_refused_with(&run_with_initialize(home.command(&[])), 1);
+        assert!(
+            stderr.contains("the profile file cannot be read"),
+            "{state:?}: {stderr}"
+        );
+    }
 }
 
 /// Trust-root overlays refuse MCP startup on a testnet profile, naming the
@@ -971,8 +993,8 @@ fn profile_selection_mainnet_env_refusal_omits_the_requested_name() {
     let mut command = home.command(&[]);
     command.env("STELLAR_AGENT_PROFILE", "CREDMARKER7");
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
-    assert!(stderr.contains("profile.mainnet_requires_explicit_profile"));
+    assert!(stderr.contains("profile.protected_requires_explicit_profile"));
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"));
-    assert!(stderr.contains("stellar-agent-mcp --profile <name>"));
+    assert!(stderr.contains("stellar-agent-mcp --profile NAME"));
     assert!(!stderr.contains("CREDMARKER7"));
 }

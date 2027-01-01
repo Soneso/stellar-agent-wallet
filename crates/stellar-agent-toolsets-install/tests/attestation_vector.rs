@@ -35,7 +35,8 @@ use stellar_agent_toolsets_install::attestation::{
 };
 use stellar_agent_toolsets_install::signature::{DOMAIN_TAG, build_preimage};
 use stellar_agent_toolsets_install::{
-    InstallOptions, PinKey, ToolsetInstallError, install_toolset, lock_toolsets, read_pin,
+    InstallOptions, PinKey, TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, install_toolset,
+    lock_toolsets, read_pin,
 };
 use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 use tempfile::TempDir;
@@ -43,6 +44,19 @@ use tempfile::TempDir;
 /// The pin key every install in this suite writes its record under.
 fn test_pin_key() -> PinKey {
     PinKey::from_bytes(zeroize::Zeroizing::new([0x5a; 32]))
+}
+
+/// Asserts that a refusal leaves only the toolsets lock file in `root`.
+fn assert_no_staging(root: &Path) {
+    let entries: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        [TOOLSETS_LOCK_FILE_NAME],
+        "refusal leaves no staged files"
+    );
 }
 
 // ── JSON vector loading helper ────────────────────────────────────────────────
@@ -451,8 +465,13 @@ fn absent_auditor_trust_set_returns_trust_set_empty() {
     // File does not exist → TrustSetEmpty.
     let err = load_auditor_trust_set(&nonexistent).unwrap_err();
     assert!(
-        matches!(err, ToolsetInstallError::TrustSetEmpty),
+        matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
         "absent auditor trust set must return TrustSetEmpty; got: {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "trust set empty: no auditor keys configured; add at least one G-strkey to the auditor \
+         trust set (auditor-trust.txt unless another file is given)"
     );
 }
 
@@ -465,7 +484,7 @@ fn empty_auditor_trust_set_returns_trust_set_empty() {
     std::fs::write(&trust_path, b"# no keys\n").unwrap();
     let err = load_auditor_trust_set(&trust_path).unwrap_err();
     assert!(
-        matches!(err, ToolsetInstallError::TrustSetEmpty),
+        matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
         "empty auditor trust set must return TrustSetEmpty; got: {err:?}"
     );
 }
@@ -517,12 +536,16 @@ fn key_touching_no_attestation_required() {
         !toolsets_root.join("sign-toolset").exists(),
         "no partial install must remain after AttestationRequired"
     );
+    assert_no_staging(&toolsets_root);
 }
 
 // ── Valid attestation from trusted auditor → success ─────────────────────────
 
 #[test]
 fn valid_attestation_trusted_auditor_succeeds() {
+    let (warnings, _capture) = stellar_agent_test_support::log_capture::WarningCapture::capture(
+        Some("stellar_agent_toolsets_install"),
+    );
     let publisher_sk = SigningKey::from_bytes(&PUBLISHER_TEST_SEED);
     let publisher_pk = publisher_sk.verifying_key().to_bytes();
     let auditor_sk = SigningKey::from_bytes(&AUDITOR_TEST_SEED);
@@ -565,6 +588,7 @@ fn valid_attestation_trusted_auditor_succeeds() {
     )
     .expect("valid attestation from trusted auditor must succeed");
 
+    assert!(warnings.seen().is_empty(), "distinct auditor must not warn");
     // Verify the pin was written.
     assert!(
         toolsets_root
@@ -679,6 +703,7 @@ fn untrusted_auditor_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(err, ToolsetInstallError::AuditorUntrusted),
@@ -732,6 +757,7 @@ fn attestation_package_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -786,6 +812,7 @@ fn attestation_version_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -841,6 +868,7 @@ fn attestation_shasum_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -898,6 +926,7 @@ fn attestation_capabilities_mismatch_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     assert!(
         matches!(
@@ -1027,6 +1056,7 @@ fn membership_and_verify_use_same_key_bytes() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     // The gate uses att.auditor_pubkey (second_auditor_pk) for both membership and verify.
     // Because the signature was made with auditor_sk (not second_auditor_sk), verify fails.
@@ -1042,8 +1072,8 @@ fn membership_and_verify_use_same_key_bytes() {
 fn identity_confusion_attested_for_wrong_name_refused() {
     // A tarball whose TOOLSET.md declares name="other-toolset" (key-touching)
     // is presented as "sign-toolset" with an attestation for "sign-toolset".
-    // The identity cross-check fires first and returns IdentityMismatch.
-    // This proves the attestation gate runs AFTER the identity cross-check.
+    // The refusal comes from the name checks, which shows that the attestation
+    // gate runs AFTER them.
     let publisher_sk = SigningKey::from_bytes(&PUBLISHER_TEST_SEED);
     let publisher_pk = publisher_sk.verifying_key().to_bytes();
     let auditor_sk = SigningKey::from_bytes(&AUDITOR_TEST_SEED);
@@ -1055,7 +1085,7 @@ fn identity_confusion_attested_for_wrong_name_refused() {
     let (trust_path, auditor_trust_path) = write_trust_files(tmp.path(), publisher_pk, auditor_pk);
 
     // TOOLSET.md says name="other-toolset" but is signed+attested as "sign-toolset".
-    // parse_toolset checks the TOOLSET.md name against the staging directory name
+    // parse_toolset_md checks the TOOLSET.md name against the package name
     // ("sign-toolset"), so it returns NameDirMismatch (wrapped as ToolsetFormat)
     // before the identity cross-check at the identity verification step.  Either
     // ToolsetFormat or IdentityMismatch proves the install was refused before the
@@ -1091,6 +1121,7 @@ fn identity_confusion_attested_for_wrong_name_refused() {
         &test_pin_key(),
     )
     .unwrap_err();
+    assert_no_staging(&toolsets_root);
 
     // Accepts ToolsetFormat (NameDirMismatch at Step 8) or IdentityMismatch (Step 9).
     // Both prove the gate never ran against an unconfirmed identity.
@@ -1109,10 +1140,9 @@ fn identity_confusion_attested_for_wrong_name_refused() {
 
 // ── Why a pure Step-9 IdentityMismatch is unconstructible ────────────────────
 //
-// The extractor, parse_toolset, and Step 9 all enforce the same invariant:
-// the top-level tar directory name EQUALS the package argument.  A tarball that
-// passes the extractor (Step 7) and parse_toolset (Step 8) therefore always
-// passes Step 9 as well — there is no constructible input that reaches Step 9
+// parse_toolset_md and Step 9 enforce the same invariant: the name in TOOLSET.md
+// EQUALS the package argument.  A tarball that passes parse_toolset_md (Step 8)
+// therefore always passes Step 9 as well: there is no constructible input that reaches Step 9
 // with a name mismatch via the public API.  The identity_confusion test above
 // (which hits Step-8 ToolsetFormat) is the strongest achievable proof that the
 // attestation gate fires AFTER identity is confirmed.

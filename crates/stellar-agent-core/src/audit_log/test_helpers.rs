@@ -4,8 +4,111 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::lock::AuditWriterLock;
-use super::tip_anchor::CarrierRecord;
+use super::schema::{EventKind, WasmHashPin};
+use super::signer_set::RuleAccount;
 use super::{AuditEntry, AuditWriter, verify_log};
+
+/// Two contract addresses with the same redacted form, `CAAAA...ABSC4`. The
+/// first is the all-zero contract.
+pub const COLLIDING_ACCOUNTS: [&str; 2] = [
+    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQEEAAAAAAAAAAAAAAAAAABSC4",
+];
+
+/// `smart_account` on testnet. A redacted form redacts to itself, so the
+/// account it names reads the rows without a digest that carry it.
+#[must_use]
+pub fn testnet_rule_account(smart_account: &str) -> RuleAccount {
+    let testnet = crate::profile::caip2::Caip2::Testnet;
+    RuleAccount::new(
+        testnet.network_passphrase(),
+        testnet.caip2_str(),
+        smart_account,
+    )
+}
+
+/// The created row of rule `rule_id` on `account`, pinning `verifiers` and no
+/// policy.
+#[must_use]
+pub fn context_rule_created_row(
+    account: &RuleAccount,
+    rule_id: u32,
+    verifiers: Vec<WasmHashPin>,
+) -> AuditEntry {
+    AuditEntry::new_sa_context_rule_created_v2(
+        account,
+        rule_id,
+        "default",
+        1,
+        0,
+        None,
+        "req-created",
+        verifiers,
+        vec![],
+        false,
+        false,
+        vec![],
+        vec![],
+    )
+}
+
+/// The account digest of `smart_account` on testnet as lowercase hex, computed
+/// from the documented preimage and not through `signer_set::account_digest`.
+#[must_use]
+pub fn testnet_account_digest_hex(smart_account: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::new()
+        .chain_update(&Sha256::digest(b"sa.account_id.v1")[..16])
+        .chain_update([0, 0, 0, 33])
+        .chain_update(b"Test SDF Network ; September 2015")
+        .chain_update(smart_account)
+        .finalize();
+    crate::hex::encode(&digest)
+}
+
+/// Asserts that the stored form of the context-rule row `entry` names
+/// `smart_account` on testnet: by its first and last five characters, by
+/// `account_digest_hex` and by the chain id.
+///
+/// # Panics
+///
+/// Panics if a field differs or the row does not serialize.
+#[expect(
+    clippy::expect_used,
+    reason = "a row that does not serialize is a test bug"
+)]
+pub fn assert_row_names_testnet_account(
+    entry: &AuditEntry,
+    smart_account: &str,
+    account_digest_hex: &str,
+) {
+    let row = serde_json::to_value(entry).expect("an audit row serializes");
+    let (first, last) = (
+        &smart_account[..5],
+        &smart_account[smart_account.len() - 5..],
+    );
+    assert_eq!(row["chain_id"], "stellar:testnet");
+    assert_eq!(row["smart_account"], format!("{first}...{last}"));
+    assert_eq!(row["account_digest"], account_digest_hex);
+}
+
+/// The context-rule row `entry` as a release without the account digest
+/// writes it.
+///
+/// # Panics
+///
+/// Panics if `entry` is not a row that carries an account digest optionally.
+#[must_use]
+#[expect(clippy::panic, reason = "a row of another kind is a test bug")]
+pub fn without_account_digest(mut entry: AuditEntry) -> AuditEntry {
+    match &mut entry.event_kind {
+        EventKind::SaContextRuleCreatedV2 { account_digest, .. }
+        | EventKind::SaContextRulePinsUpdatedV2 { account_digest, .. }
+        | EventKind::SaContextRuleDeleted { account_digest, .. } => *account_digest = None,
+        other => panic!("not a context-rule row with a digest: {other:?}"),
+    }
+    entry
+}
 
 /// Returns every row of the verified audit chain in chain order.
 ///
@@ -145,7 +248,7 @@ pub fn append_forged_entry(
     let tip = match super::writer::read_last_line_before(&file, len)
         .expect("the active file must be readable")
     {
-        Some(line) => {
+        Some((_, line)) => {
             let last: AuditEntry =
                 serde_json::from_slice(&line).expect("the last entry must parse");
             let body = last
@@ -287,14 +390,7 @@ pub fn enroll_carriers(
     let writer = AuditWriterLock::acquire(&super::writer::lock_sidecar_path(log))?;
     let drain = AuditWriterLock::acquire(&super::outbox::drain_lock_path(log))?;
     let outbox = AuditWriterLock::acquire(&super::outbox::outbox_lock_path(log))?;
-    store.store_carrier_record(&CarrierRecord {
-        generation: 1,
-        writer: writer.identity()?,
-        drain: drain.identity()?,
-        outbox_lock: outbox.identity()?,
-        retired: None,
-    })?;
-    Ok(())
+    super::writer::store_enrollment(store, [&writer, &drain, &outbox])
 }
 
 /// An audit lock file held at its path, as a running holder of a carrier holds
@@ -349,6 +445,21 @@ pub(crate) fn line_refused_by_the_schema(marker: &str) -> String {
     value.to_string()
 }
 
+/// Asserts that the settlement index answers every hash in `hashes` as
+/// [`super::reader::settlement_walk`] does.
+#[cfg(test)]
+pub(super) fn assert_index_matches_walk(writer: &AuditWriter, hashes: &[&str]) {
+    for hash in hashes {
+        let indexed = super::reader::try_value_action_settlement(writer, hash);
+        let walked = super::reader::settlement_walk(writer, hash);
+        assert_eq!(
+            indexed.map_err(|e| e.to_string()),
+            walked.map_err(|e| e.to_string()),
+            "hash {hash}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -371,6 +482,10 @@ mod tests {
     /// Upper bound for a step that completes promptly unless the code under
     /// test deadlocks.
     const PROMPT_STEP_BOUND: Duration = Duration::from_secs(10);
+
+    /// Observation window confirming a blocked append does not complete while
+    /// the helper holds the writer lock.
+    const BLOCKED_APPEND_OBSERVATION_WINDOW: Duration = Duration::from_millis(200);
 
     fn append(writer: &Arc<Mutex<AuditWriter>>, request_id: &str) {
         writer
@@ -525,22 +640,6 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "audit log must verify")]
-    fn raw_lines_refuse_a_malformed_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
-        append(&writer, "valid");
-        OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(b"not JSON\n")
-            .unwrap();
-        verified_audit_lines(&writer);
-    }
-
-    #[test]
-    #[should_panic(expected = "audit log must verify")]
     fn raw_lines_refuse_a_tampered_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
@@ -618,7 +717,7 @@ mod tests {
             appended_tx.send(()).unwrap();
         });
         assert_eq!(
-            appended_rx.recv_timeout(Duration::from_millis(200)),
+            appended_rx.recv_timeout(BLOCKED_APPEND_OBSERVATION_WINDOW),
             Err(RecvTimeoutError::Timeout),
             "an append must wait while the helper verifies"
         );

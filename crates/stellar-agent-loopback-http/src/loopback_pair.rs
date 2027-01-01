@@ -1,36 +1,14 @@
-//! Paired loopback listeners for a ceremony the browser reaches at
+//! Two listeners that hold every address a browser may choose for
 //! `http://localhost:<port>`.
 //!
-//! # Invariant
+//! A browser resolves `localhost` to `127.0.0.1` and `::1` and may try either
+//! first. If the wallet held only one, another account on the host could
+//! listen on the other. Its page would share the wallet's origin and could
+//! collect the bootstrap token or relay a passkey challenge. The `Host` and
+//! `Origin` checks compare names and would not notice.
 //!
-//! When the wallet sends the browser to `http://localhost:<port>`, every
-//! address that name resolves to on the loopback interface, `127.0.0.1` and
-//! `::1`, is a wallet listener on that port for the whole ceremony. No other
-//! local account can then serve the page, receive the bootstrap token, or
-//! relay a challenge under the wallet's origin.
-//!
-//! # Why one family is never enough
-//!
-//! A browser resolves `localhost` to both loopback addresses and may connect
-//! to `::1` first. A wallet that holds only `127.0.0.1:<port>` leaves
-//! `[::1]:<port>` free for any other account on the host, and a page served
-//! there runs at the same origin, `http://localhost:<port>`. The Host and
-//! Origin allowlists compare names, not sockets, so they accept requests that
-//! page relays. The name itself cannot change: WebAuthn needs `localhost` as
-//! the relying party ID, and an IP literal is not a valid one.
-//!
-//! [`LoopbackPair::bind`] therefore acquires `127.0.0.1:<port>` and
-//! `[::1]:<port>` together before the caller creates any token, and refuses
-//! when either address cannot be held; it never falls back to one family.
-//! [`LoopbackPair::serve`] runs one router on both sockets, so a session that
-//! starts on one address is the same session on the other, and the returned
-//! [`PairServer`] closes both together.
-//!
-//! On Unix tokio's `TcpListener::bind`, like the standard library's, sets
-//! `SO_REUSEADDR`, which lets a listener reuse a port in `TIME_WAIT` but does
-//! not let another socket bind an address a listening socket holds. On
-//! Windows neither sets it, because there `SO_REUSEADDR` lets another socket
-//! bind an address in active use. The pair sets no other socket option.
+//! The name cannot change to an address, because a WebAuthn relying party ID
+//! is a domain.
 
 use std::{
     fmt, io,
@@ -39,19 +17,19 @@ use std::{
 };
 
 use axum::Router;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    task::{AbortHandle, JoinHandle},
+    time::error::Elapsed,
+};
 
-/// The number of ports [`LoopbackPair::bind`] tries for an ephemeral pair
-/// before it refuses with [`PairBindError::Exhausted`].
+/// How many ports [`LoopbackPair::bind`] tries for port `0`.
 ///
-/// A port another account holds on `::1` costs one attempt; sixteen
-/// independent OS-assigned ports all held that way means the host is not in
-/// a state where a ceremony should start.
-pub const PAIR_BIND_ATTEMPTS: u32 = 16;
+/// A chosen port that is held on the other family costs one try.
+const PAIR_BIND_ATTEMPTS: u32 = 16;
 
 /// The address family of one listener of a [`LoopbackPair`].
-///
-/// `Display` is `IPv4` or `IPv6`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoopbackFamily {
     /// The `127.0.0.1` listener.
@@ -61,7 +39,7 @@ pub enum LoopbackFamily {
 }
 
 impl LoopbackFamily {
-    /// The family's name: `IPv4` or `IPv6`.
+    /// Returns `IPv4` or `IPv6`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -79,14 +57,11 @@ impl fmt::Display for LoopbackFamily {
 
 /// Why a [`LoopbackPair`] could not be acquired.
 ///
-/// Every variant carries only a [`LoopbackFamily`], a port, an
-/// [`io::ErrorKind`] or an attempt count, so its `Display` form never
-/// contains OS detail.
+/// It carries no operating system message, so its text is safe to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PairBindError {
-    /// The requested fixed port is held by another socket, or this account
-    /// may not bind it, on `family`.
+    /// Another socket holds the requested port, or this account may not bind it.
     PortUnavailable {
         /// The requested port.
         port: u16,
@@ -95,16 +70,15 @@ pub enum PairBindError {
         /// The kind of the bind error.
         kind: io::ErrorKind,
     },
-    /// The loopback address of `family` cannot be bound on this host at all,
-    /// for example because the host has no IPv6 loopback.
+    /// The loopback address cannot be bound, for example because the host has no
+    /// IPv6.
     FamilyUnavailable {
         /// The family whose bind failed.
         family: LoopbackFamily,
         /// The kind of the bind error.
         kind: io::ErrorKind,
     },
-    /// Every one of `attempts` OS-assigned ports was held on one of the two
-    /// families.
+    /// Each tried port was already held on one family.
     Exhausted {
         /// The number of ports tried.
         attempts: u32,
@@ -112,7 +86,7 @@ pub enum PairBindError {
 }
 
 impl PairBindError {
-    /// The address family whose bind failed, when the refusal names one.
+    /// Returns the family whose bind failed, or `None` for [`Self::Exhausted`].
     #[must_use]
     pub fn family(&self) -> Option<LoopbackFamily> {
         match self {
@@ -123,7 +97,7 @@ impl PairBindError {
         }
     }
 
-    /// The kind of the bind error, when the refusal carries one.
+    /// Returns the bind error's kind, or `None` for [`Self::Exhausted`].
     #[must_use]
     pub fn kind(&self) -> Option<io::ErrorKind> {
         match self {
@@ -156,10 +130,10 @@ impl fmt::Display for PairBindError {
 
 impl std::error::Error for PairBindError {}
 
-/// Listeners on `127.0.0.1:<port>` and `[::1]:<port>`, one port, held
-/// together.
+/// Listeners on `127.0.0.1` and `[::1]` at one port.
 ///
-/// Dropping the pair releases both addresses.
+/// Acquire it before creating any token or challenge, so that no other account
+/// can receive one. Dropping it releases both addresses.
 pub struct LoopbackPair {
     v4: TcpListener,
     v6: TcpListener,
@@ -175,31 +149,23 @@ impl fmt::Debug for LoopbackPair {
 }
 
 impl LoopbackPair {
-    /// Binds `127.0.0.1:<port>` and `[::1]:<port>`, IPv4 first.
+    /// Binds `127.0.0.1:<port>` and `[::1]:<port>`.
     ///
-    /// Port `0` asks the OS for a port on IPv4 and binds IPv6 on the same
-    /// port. A bind of either family that fails with
-    /// [`io::ErrorKind::AddrInUse`] releases what was bound and tries the
-    /// next port, at most [`PAIR_BIND_ATTEMPTS`] times; every other kind
-    /// refuses at once and releases what was bound.
+    /// Port `0` lets the operating system choose. If the chosen port is held on one
+    /// family, another is tried, up to sixteen times.
     ///
-    /// A non-zero port is bound as given on both families.
-    /// [`io::ErrorKind::AddrInUse`] and [`io::ErrorKind::PermissionDenied`]
-    /// on either family refuse with [`PairBindError::PortUnavailable`], and
-    /// every other kind refuses with [`PairBindError::FamilyUnavailable`].
+    /// It never falls back to one family, and a refusal leaves nothing bound.
     ///
-    /// A refusal leaves nothing bound.
+    /// On Windows the sockets must not set `SO_REUSEADDR`, and tokio leaves it unset
+    /// there. The option would let another socket bind an address in active use.
     ///
     /// # Errors
     ///
-    /// - [`PairBindError::PortUnavailable`]: a non-zero `port` is held by
-    ///   another socket, or may not be bound by this account, on either
-    ///   family.
-    /// - [`PairBindError::FamilyUnavailable`]: either loopback address cannot
-    ///   be bound for any other reason, such as a host without IPv6
-    ///   loopback.
-    /// - [`PairBindError::Exhausted`]: no OS-assigned port could be held on
-    ///   both families within [`PAIR_BIND_ATTEMPTS`] attempts.
+    /// - [`PairBindError::PortUnavailable`]: the given port is held, or this
+    ///   account may not bind it.
+    /// - [`PairBindError::FamilyUnavailable`]: a loopback address cannot be bound
+    ///   for another reason.
+    /// - [`PairBindError::Exhausted`]: no chosen port was free on both families.
     pub async fn bind(port: u16) -> Result<Self, PairBindError> {
         if port == 0 {
             bind_ephemeral_with(
@@ -213,26 +179,20 @@ impl LoopbackPair {
         }
     }
 
-    /// The port both listeners hold.
-    #[must_use]
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// The IPv4 listener's address, `127.0.0.1:<port>`.
+    /// Returns `127.0.0.1:<port>`.
     ///
-    /// The Host and Origin allowlists read only its port, so layers built
-    /// from it admit the same requests on both sockets.
+    /// The `Host` and `Origin` layers read only the port, so layers built from it
+    /// serve both listeners.
     #[must_use]
     pub fn v4_addr(&self) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
     }
 
-    /// Serves `router` on both listeners until [`PairServer::shutdown`] or
-    /// until either listener's server ends.
+    /// Serves `router` on both listeners, so that a session begun on one address
+    /// continues on the other.
     ///
-    /// Both sockets run clones of the same router and therefore share its
-    /// state.
+    /// Serving ends at [`PairServer::shutdown`], or when either listener's task
+    /// ends.
     #[must_use = "dropping the PairServer stops both listeners"]
     pub fn serve(self, router: Router) -> PairServer {
         PairServer::spawn(self, move |listener, signal| {
@@ -246,13 +206,7 @@ impl LoopbackPair {
     }
 }
 
-/// Acquires an ephemeral pair: `next_v4` yields an IPv4 listener on a port
-/// the caller chose, and `bind_v6` binds IPv6 on that port.
-///
-/// A bind of either family that fails with [`io::ErrorKind::AddrInUse`]
-/// releases what was bound and tries the next port, at most `attempts`
-/// times; every other kind refuses at once and releases what was bound.
-pub(crate) async fn bind_ephemeral_with<V4, V4Fut, V6, V6Fut>(
+async fn bind_ephemeral_with<V4, V4Fut, V6, V6Fut>(
     mut next_v4: V4,
     mut bind_v6: V6,
     attempts: u32,
@@ -295,7 +249,6 @@ where
     Err(PairBindError::Exhausted { attempts })
 }
 
-/// Binds both families on the non-zero `port`, IPv4 first.
 async fn bind_fixed(port: u16) -> Result<LoopbackPair, PairBindError> {
     bind_fixed_with(
         port,
@@ -305,12 +258,7 @@ async fn bind_fixed(port: u16) -> Result<LoopbackPair, PairBindError> {
     .await
 }
 
-/// Acquires a fixed-port pair: `bind_v4` and then `bind_v6` bind their
-/// family on the non-zero `port`.
-///
-/// A failed bind refuses as [`fixed_port_refusal`] maps it, and a refusal
-/// releases what was bound.
-pub(crate) async fn bind_fixed_with<V4, V4Fut, V6, V6Fut>(
+async fn bind_fixed_with<V4, V4Fut, V6, V6Fut>(
     port: u16,
     bind_v4: V4,
     bind_v6: V6,
@@ -330,9 +278,7 @@ where
     Ok(LoopbackPair { v4, v6, port })
 }
 
-/// The refusal of a fixed-port bind: [`io::ErrorKind::AddrInUse`] and
-/// [`io::ErrorKind::PermissionDenied`] say the port is unavailable, and
-/// every other kind says the family itself is.
+/// Tells a held or forbidden port from an address the host cannot bind.
 fn fixed_port_refusal(port: u16, family: LoopbackFamily, error: &io::Error) -> PairBindError {
     match error.kind() {
         kind @ (io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
@@ -342,21 +288,20 @@ fn fixed_port_refusal(port: u16, family: LoopbackFamily, error: &io::Error) -> P
     }
 }
 
-/// Resolves once a [`PairServer`] asks its listeners to stop.
-pub(crate) struct ShutdownSignal(watch::Receiver<bool>);
+struct ShutdownSignal(watch::Receiver<bool>);
 
 impl ShutdownSignal {
-    /// Completes when shutdown is requested or every sender is gone.
-    pub(crate) async fn requested(mut self) {
+    /// Completes when shutdown is requested, or when the [`PairServer`] and both
+    /// tasks have dropped their senders.
+    async fn requested(mut self) {
         let _stopped_or_closed = self.0.wait_for(|stop| *stop).await;
     }
 }
 
-/// Asks every listener of a pair to stop when it is dropped.
+/// Requests shutdown when dropped.
 ///
-/// Each listener task owns one, so the task's end requests the end of its
-/// sibling however the task ends: by returning, by panicking, or by being
-/// aborted.
+/// Each listener task owns one. However a task ends, by returning, panicking or
+/// being aborted, the other is asked to stop, so that it does not go on alone.
 struct StopSibling(watch::Sender<bool>);
 
 impl Drop for StopSibling {
@@ -365,7 +310,7 @@ impl Drop for StopSibling {
     }
 }
 
-/// A server task that is aborted when its owner drops it.
+/// A listener task that is aborted when dropped.
 struct ServerTask(JoinHandle<io::Result<()>>);
 
 impl Drop for ServerTask {
@@ -374,15 +319,43 @@ impl Drop for ServerTask {
     }
 }
 
+/// Waits for `joined`, and aborts `tasks` when `timeout` expires.
+///
+/// `joined` must complete once all of `tasks` have ended, and not before. After a
+/// timeout this function waits for it again, so no task still owns its listener or
+/// its files when it returns.
+///
+/// An abort takes effect where a task next yields. It does not reach a request
+/// handler, which runs in the task of its connection and ends by itself.
+///
+/// Dropping the future drops `joined` and aborts nothing else.
+///
+/// # Errors
+///
+/// [`Elapsed`] after a timeout, once `joined` has completed.
+pub async fn join_or_abort<T>(
+    joined: impl Future<Output = T>,
+    tasks: impl IntoIterator<Item = AbortHandle>,
+    timeout: Duration,
+) -> Result<T, Elapsed> {
+    let mut joined = std::pin::pin!(joined);
+    match tokio::time::timeout(timeout, &mut joined).await {
+        Ok(result) => Ok(result),
+        Err(elapsed) => {
+            for task in tasks {
+                task.abort();
+            }
+            let _canceled = joined.await;
+            Err(elapsed)
+        }
+    }
+}
+
 /// The two running servers of a [`LoopbackPair`].
 ///
-/// [`PairServer::shutdown`] asks both to stop. When either server task ends
-/// for any reason, a panic included, it asks the other to stop, so both
-/// addresses close together.
-///
-/// Dropping a `PairServer` aborts both server tasks at once and does not
-/// wait for open connections: both addresses stop accepting, and a request
-/// already in flight finishes in its own connection task.
+/// When one ends, even by a panic, the other is asked to stop. Dropping the
+/// value aborts both listener tasks and does not wait until their sockets are
+/// closed. An accepted request may still finish.
 pub struct PairServer {
     shutdown: watch::Sender<bool>,
     tasks: [ServerTask; 2],
@@ -398,14 +371,11 @@ impl PairServer {
     /// Observes both listener tasks; completion means their listeners were dropped.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
-    pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 2] {
+    pub fn listener_tasks(&self) -> [AbortHandle; 2] {
         self.tasks.each_ref().map(|task| task.0.abort_handle())
     }
 
-    /// Spawns `serve` once per listener, each with its own shutdown signal,
-    /// and makes the end of either task, a panic or an abort included,
-    /// request the end of the other.
-    pub(crate) fn spawn<F, Fut>(pair: LoopbackPair, serve: F) -> Self
+    fn spawn<F, Fut>(pair: LoopbackPair, serve: F) -> Self
     where
         F: Fn(TcpListener, ShutdownSignal) -> Fut,
         Fut: Future<Output = io::Result<()>> + Send + 'static,
@@ -430,22 +400,21 @@ impl PairServer {
         Self { shutdown, tasks }
     }
 
-    /// Asks both servers to stop accepting and to finish their open
-    /// connections; [`PairServer::join`] then waits for the requests in
-    /// flight.
+    /// Asks both servers to stop accepting and to finish open requests. Use
+    /// [`join`](Self::join) to wait for them.
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
     }
 
     /// Waits until both servers have ended.
     ///
-    /// Dropping the returned future before it completes aborts both
-    /// servers.
+    /// Without a prior [`shutdown`](Self::shutdown) it waits until a server fails.
+    /// Dropping the future aborts both servers.
     ///
     /// # Errors
     ///
-    /// The first error in listener order, IPv4 then IPv6: a server that
-    /// ended with an I/O error, or a task that panicked or was aborted.
+    /// The error of the IPv4 server, else that of the IPv6 server: an I/O error, or
+    /// a task that panicked or was aborted.
     pub async fn join(self) -> io::Result<()> {
         let Self {
             shutdown: _shutdown,
@@ -458,31 +427,19 @@ impl PairServer {
         Ok(())
     }
 
-    /// Waits for both servers, aborting both if `timeout` expires.
+    /// Waits like [`join`](Self::join), and aborts both servers after `timeout`.
     ///
-    /// A timeout waits for both task cancellations before returning, so neither
-    /// task still owns a listener. Dropping this future aborts without waiting.
+    /// When it returns, also after a timeout, both listeners are closed. Requests
+    /// run in tasks of their own, so after a timeout an accepted one may still run.
+    /// Dropping the future aborts the servers without waiting.
     ///
     /// # Errors
     ///
-    /// The outer error reports an expired timeout after both tasks have ended.
-    /// The inner result carries the errors of [`Self::join`].
-    pub async fn join_with_timeout(
-        self,
-        timeout: Duration,
-    ) -> Result<io::Result<()>, tokio::time::error::Elapsed> {
-        let aborts = self.tasks.each_ref().map(|task| task.0.abort_handle());
-        let mut join = std::pin::pin!(self.join());
-        match tokio::time::timeout(timeout, &mut join).await {
-            Ok(result) => Ok(result),
-            Err(elapsed) => {
-                for task in aborts {
-                    task.abort();
-                }
-                let _canceled = join.await;
-                Err(elapsed)
-            }
-        }
+    /// The outer error reports the timeout; the inner result is that of
+    /// [`join`](Self::join).
+    pub async fn join_with_timeout(self, timeout: Duration) -> Result<io::Result<()>, Elapsed> {
+        let tasks = self.tasks.each_ref().map(|task| task.0.abort_handle());
+        join_or_abort(self.join(), tasks, timeout).await
     }
 }
 
@@ -590,13 +547,13 @@ mod tests {
         let offered = offered.lock().unwrap().clone();
         assert_eq!(offered.first(), Some(&held), "the first IPv4 port is P");
         assert!(offered.len() >= 2, "a held IPv6 port costs one attempt");
-        assert_ne!(pair.port(), held, "the pair lands on another port");
-        assert_eq!(pair.v4.local_addr().unwrap(), v4(pair.port()));
-        assert_eq!(pair.v6.local_addr().unwrap(), v6(pair.port()));
-        assert_eq!(pair.v4_addr(), v4(pair.port()));
+        assert_ne!(pair.port, held, "the pair lands on another port");
+        assert_eq!(pair.v4.local_addr().unwrap(), v4(pair.port));
+        assert_eq!(pair.v6.local_addr().unwrap(), v6(pair.port));
+        assert_eq!(pair.v4_addr(), v4(pair.port));
         queued_connection_closes(queued).await;
-        assert!(accepts(v4(pair.port())).await);
-        assert!(accepts(v6(pair.port())).await);
+        assert!(accepts(v4(pair.port)).await);
+        assert!(accepts(v6(pair.port)).await);
     }
 
     #[tokio::test]
@@ -624,7 +581,7 @@ mod tests {
         let pair = bind_fixed_with(port, |_| async move { Ok(v4) }, |_| async move { Ok(v6) })
             .await
             .expect("both successful binds produce a fixed-port pair");
-        assert_eq!(pair.port(), port, "the pair keeps the requested port");
+        assert_eq!(pair.port, port, "the pair keeps the requested port");
         assert_eq!(pair.v4.local_addr().unwrap(), self::v4(port));
         assert_eq!(pair.v6.local_addr().unwrap(), self::v6(port));
     }
@@ -821,7 +778,7 @@ mod tests {
             )
             .with_state(Arc::clone(&hits));
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(router);
         let tasks = server.listener_tasks();
         assert_eq!(tasks.len(), 2, "one listener task per bound family");
@@ -915,7 +872,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(Router::new());
         assert!(accepts(v6(port)).await);
         let tasks = server.listener_tasks();
@@ -925,7 +882,7 @@ mod tests {
 
         // A pending join that is dropped aborts both servers.
         let pair = LoopbackPair::bind(0).await.unwrap();
-        let port = pair.port();
+        let port = pair.port;
         let server = pair.serve(Router::new());
         assert!(accepts(v4(port)).await);
         assert!(accepts(v6(port)).await);
@@ -997,7 +954,7 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let pair = LoopbackPair::bind(0).await.unwrap();
-            let port = pair.port();
+            let port = pair.port;
             let server = pair.serve(slow_router(Arc::clone(&entered), Arc::clone(&release)));
             let tasks = server.listener_tasks();
             assert_eq!(tasks.len(), 2, "one listener task per bound family");

@@ -3,8 +3,10 @@
 
 Usage: test-check-install-surface.py [ROOT] [--mutations [CONTROL]]
 
-Copies the files the check reads from ROOT (default: this repository) into a
-temporary git work tree. Three trees must pass: the clean copy, the clean copy
+Writes small Markdown pages into a temporary git work tree and copies the
+manifests that the check reads from ROOT (default: this repository) beside them.
+The pages stand in this file, so an edit of a real page breaks no case. Three
+trees must pass: the clean copy, the clean copy
 plus near-miss text the check must accept, and the clean copy plus tracked
 files the check excludes, each holding an unlocked install. Each named case then
 injects one violation into a fresh copy and requires the check to exit 1 with a
@@ -30,6 +32,7 @@ if sys.version_info < (3, 11):
     sys.exit(2)
 
 import importlib.util
+import os
 import pathlib
 import shutil
 import subprocess
@@ -42,6 +45,22 @@ HERE = pathlib.Path(__file__).resolve().parent
 CHECK = HERE / "check-install-surface.py"
 CLI_MANIFEST = "crates/stellar-agent-cli/Cargo.toml"
 MCP_MANIFEST = "crates/stellar-agent-mcp/Cargo.toml"
+
+# Paths in the fixture tree that several cases use.
+ROOT_MANIFEST = "Cargo.toml"
+ROOT_README = "README.md"
+CLI_README = "crates/stellar-agent-cli/README.md"
+GETTING_STARTED = "docs/getting-started.md"
+CLIENT_PAGE = "docs/client.md"
+SOURCE_BUILD = "docs/source-build.md"
+KEYS_PAGE = "docs/keys.md"
+REFERENCE_INDEX = "docs/reference/index.md"
+REFERENCE_COMMANDS = "docs/reference/commands.md"
+REFERENCE_SIGNERS = "docs/reference/signers.md"
+SKILLS_README = "skills/README.md"
+WALLET_SKILL = "skills/stellar-agent-wallet/SKILL.md"
+COMMAND_LINE = "skills/stellar-agent-wallet/references/command-line.md"
+SETUP_SKILL = "skills/stellar-agent-wallet-setup/SKILL.md"
 
 # Each control replaces one needle in a temporary checker copy and pins the
 # named case. The original case must pass. The mutant must exit 0 so the case
@@ -116,19 +135,19 @@ def replace(tree: pathlib.Path, relative: str, old: str, new: str) -> None:
         raise AssertionError(
             f"injection into {relative} expected one match of {old!r}, found {count}"
         )
-    path.write_text(text.replace(old, new), encoding="utf-8")
+    path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
 
 
 def append(tree: pathlib.Path, relative: str, addition: str) -> None:
     path = tree / relative
     text = path.read_text(encoding="utf-8")
-    path.write_text(text.rstrip("\n") + "\n\n" + addition, encoding="utf-8")
+    path.write_text(text.rstrip("\n") + "\n\n" + addition, encoding="utf-8", newline="\n")
 
 
 def add_tracked(tree: pathlib.Path, relative: str, text: str) -> None:
     path = tree / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     subprocess.run(["git", "add", "--", relative], cwd=tree, check=True)
 
 
@@ -138,7 +157,7 @@ def remove_binstall(tree: pathlib.Path, relative: str) -> None:
     text = path.read_text(encoding="utf-8")
     start = text.index("[package.metadata.binstall]")
     end = text.index("[dependencies]", start)
-    path.write_text(text[:start] + text[end:], encoding="utf-8")
+    path.write_text(text[:start] + text[end:], encoding="utf-8", newline="\n")
 
 
 def implicit_executable(tree: pathlib.Path, relative: str) -> None:
@@ -147,11 +166,95 @@ def implicit_executable(tree: pathlib.Path, relative: str) -> None:
     replace(tree, MCP_MANIFEST, "autobins = false\n", "")
     path = tree / pathlib.PurePosixPath(MCP_MANIFEST).parent / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("fn main() {}\n", encoding="utf-8")
+    path.write_text("fn main() {}\n", encoding="utf-8", newline="\n")
 
 
 def fenced(language: str, body: str) -> str:
     return f"```{language}\n{body}\n```\n"
+
+
+def pages(version: str) -> dict[str, str]:
+    """Return the Markdown pages of the clean tree, by path.
+
+    Each kind of path that the check scans has a page. The pages hold the
+    commands that the cases below change, and they pass the check.
+    """
+    binstall = (
+        "cargo binstall --locked --disable-strategies quick-install,compile "
+        f"stellar-agent-cli@{version}"
+    )
+    release = f"https://github.com/Soneso/stellar-agent-wallet/releases/download/v{version}"
+    archive = f"stellar-agent-{version}-aarch64-apple-darwin.tar.xz"
+    return {
+        ROOT_README: "# Wallet\n\n"
+        + fenced("bash", f"{binstall}\ncargo install --locked stellar-agent-cli@{version}")
+        + "\n"
+        + fenced(
+            "bash",
+            "git clone https://github.com/Soneso/stellar-agent-wallet\n"
+            "cd stellar-agent-wallet\n"
+            "cargo build --release --locked",
+        ),
+        GETTING_STARTED: "# Getting started\n\n"
+        + fenced("bash", binstall)
+        + "\n"
+        + fenced(
+            "bash",
+            f"curl -LO {release}/{archive}\n"
+            f"curl -LO {release}/SHA256SUMS\n"
+            f"tar -xJf {archive}",
+        )
+        + "\n"
+        + fenced("powershell", f"$base = '{release}'")
+        + "\n"
+        + fenced(
+            "bash",
+            "read -rs WALLET_SK\n"
+            "export WALLET_SK\n"
+            'stellar-agent pay GDEST...WXYZ "1 XLM" --secret-env WALLET_SK \\\n'
+            + PAY_BLOCK_END.rstrip("\n"),
+        ),
+        CLIENT_PAGE: "# Client\n\n"
+        + fenced("bash", f"{binstall}\ncargo install --locked stellar-agent-cli@{version}"),
+        SOURCE_BUILD: "# Build from source\n\n"
+        + fenced(
+            "bash",
+            f"git clone --branch v{version} https://github.com/Soneso/stellar-agent-wallet\n"
+            "cd stellar-agent-wallet\n"
+            "cargo build --release --locked",
+        ),
+        KEYS_PAGE: "# Keys\n",
+        REFERENCE_INDEX: "# Reference\n",
+        REFERENCE_COMMANDS: "# Commands\n\n"
+        + fenced(
+            "bash",
+            "read -rs DEPLOYER_SK\n"
+            "stellar-agent accounts deploy-c --secret-env DEPLOYER_SK \\\n"
+            "  --salt-random\n"
+            "unset DEPLOYER_SK",
+        )
+        + "\nExample: deploy with a passkey\n\n"
+        + fenced(
+            "bash",
+            "read -rs DEPLOYER_SK\n"
+            "stellar-agent accounts deploy-c --secret-env DEPLOYER_SK --passkey NAME\n"
+            "unset DEPLOYER_SK",
+        ),
+        REFERENCE_SIGNERS: "# Signers\n\n"
+        + fenced("bash", "read -rs WALLET_SK")
+        + "\nAfter the last example, run `unset WALLET_SK`.\n",
+        SKILLS_README: "# Skills\n",
+        WALLET_SKILL: skill("stellar-agent-wallet"),
+        COMMAND_LINE: "# Command line\n\n"
+        + fenced("bash", f"cargo install --locked stellar-agent-cli@{version}"),
+        SETUP_SKILL: skill("stellar-agent-wallet-setup"),
+        CLI_README: "# stellar-agent-cli\n",
+    }
+
+
+def skill(name: str) -> str:
+    """A skill page whose frontmatter names the license on line 4."""
+    return f"---\nname: {name}\ndescription: Test skill\nlicense: Apache-2.0\n---\n\n# Skill\n"
 
 
 @dataclass
@@ -170,6 +273,8 @@ def run_check(
         [sys.executable, str(checker), str(tree)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         check=False,
     )
 
@@ -215,8 +320,8 @@ PAY_BLOCK_END_WITHOUT_UNSET = '  --memo-text "invoice-42"\n'
 
 
 def unset_in_later_section(tree: pathlib.Path) -> None:
-    replace(tree, "docs/getting-started.md", PAY_BLOCK_END, PAY_BLOCK_END_WITHOUT_UNSET)
-    append(tree, "docs/getting-started.md", "## Clean up\n\n" + fenced("bash", "unset WALLET_SK"))
+    replace(tree, GETTING_STARTED, PAY_BLOCK_END, PAY_BLOCK_END_WITHOUT_UNSET)
+    append(tree, GETTING_STARTED, "## Clean up\n\n" + fenced("bash", "unset WALLET_SK"))
 
 
 def cases(version: str) -> list[Case]:
@@ -235,10 +340,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: unlocked install",
             "1",
-            "README.md",
+            ROOT_README,
             lambda tree: replace(
                 tree,
-                "README.md",
+                ROOT_README,
                 "cargo install --locked stellar-agent-cli@",
                 "cargo install stellar-agent-cli@",
             ),
@@ -246,10 +351,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: unlocked binstall",
             "1",
-            "README.md",
+            ROOT_README,
             lambda tree: replace(
                 tree,
-                "README.md",
+                ROOT_README,
                 "cargo binstall --locked --disable-strategies",
                 "cargo binstall --disable-strategies",
             ),
@@ -257,10 +362,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: binstall without --disable-strategies",
             "1",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 "cargo binstall --locked --disable-strategies quick-install,compile "
                 "stellar-agent-cli@",
                 "cargo binstall --locked stellar-agent-cli@",
@@ -269,10 +374,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: binstall with quick-install alone",
             "1",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: replace(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 "--disable-strategies quick-install,compile stellar-agent-cli@",
                 "--disable-strategies quick-install stellar-agent-cli@",
             ),
@@ -280,10 +385,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: binstall with compile alone",
             "1",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: replace(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 "--disable-strategies quick-install,compile stellar-agent-cli@",
                 "--disable-strategies compile stellar-agent-cli@",
             ),
@@ -291,10 +396,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: --git form",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     f"cargo install --git https://github.com/Soneso/stellar-agent-wallet "
@@ -305,42 +410,42 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: continued command",
             "1",
-            "docs/cli-reference/stellar-ops.md",
+            REFERENCE_COMMANDS,
             lambda tree: append(
                 tree,
-                "docs/cli-reference/stellar-ops.md",
+                REFERENCE_COMMANDS,
                 fenced("bash", f"cargo install \\\n  stellar-agent-cli@{version}"),
             ),
         ),
         Case(
             "rule 1: wrapped inline span",
             "1",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: append(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 f"Or run `cargo install\nstellar-agent-cli@{version}` by hand.\n",
             ),
         ),
         Case(
             "rule 1: SKILL.md frontmatter",
             "1",
-            "skills/stellar-agent-wallet/SKILL.md",
+            SETUP_SKILL,
             lambda tree: replace(
                 tree,
-                "skills/stellar-agent-wallet/SKILL.md",
-                "for example cargo binstall --locked --disable-strategies",
-                "for example cargo binstall --disable-strategies",
+                SETUP_SKILL,
+                "license: Apache-2.0\n",
+                f"license: cargo binstall --disable-strategies stellar-agent-cli@{version}\n",
             ),
-            line=5,
+            line=4,
         ),
         Case(
             "rule 1: clone block cargo build without --locked",
             "1",
-            "README.md",
+            ROOT_README,
             lambda tree: replace(
                 tree,
-                "README.md",
+                ROOT_README,
                 "cd stellar-agent-wallet\ncargo build --release --locked",
                 "cd stellar-agent-wallet\ncargo build --release",
             ),
@@ -348,10 +453,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: trailing comment names the flag",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     f"cargo install stellar-agent-cli@{version}  "
@@ -362,20 +467,20 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: unlocked install in a shell comment",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced("bash", f"# or: cargo install stellar-agent-cli@{version}"),
             ),
         ),
         Case(
             "rule 1: clone named in a comment",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "# git clone https://github.com/Soneso/stellar-agent-wallet\n"
@@ -386,10 +491,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: unlocked install after ||",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "cargo binstall --locked --disable-strategies quick-install,compile "
@@ -400,10 +505,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: unlocked install after ;",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     f"cargo install --locked cargo-deny; cargo install stellar-agent-cli@{version}",
@@ -413,10 +518,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: two prose commands on one line",
             "1",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: append(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 f"Run cargo install stellar-agent-cli@{version}, or cargo binstall --locked "
                 f"--disable-strategies quick-install,compile stellar-agent-cli@{version}.\n",
             ),
@@ -424,10 +529,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: clone URL on a continuation line",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     f"git clone --branch v{version} \\\n"
@@ -440,27 +545,28 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: prose install after an inline triple-backtick span",
             "1",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: append(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 f"```x``` is inline code; run cargo install stellar-agent-cli@{version} by hand.\n",
             ),
         ),
-        locate("README.md"),
-        locate("docs/getting-started.md"),
-        locate("docs/cli-reference/index.md"),
-        locate("skills/stellar-agent-wallet/SKILL.md"),
-        locate("skills/stellar-agent-wallet/references/cli-reference.md"),
-        locate("skills/README.md"),
-        locate("crates/stellar-agent-cli/README.md"),
+        locate(ROOT_README),
+        locate(GETTING_STARTED),
+        locate(REFERENCE_INDEX),
+        locate(WALLET_SKILL),
+        locate(COMMAND_LINE),
+        locate(SETUP_SKILL),
+        locate(SKILLS_README),
+        locate(CLI_README),
         Case(
             "rule 2: doc pin differs",
             "2",
-            "docs/mcp.md",
+            CLIENT_PAGE,
             lambda tree: replace(
                 tree,
-                "docs/mcp.md",
+                CLIENT_PAGE,
                 f"cargo install --locked stellar-agent-cli@{version}",
                 "cargo install --locked stellar-agent-cli@0.0.1",
             ),
@@ -468,10 +574,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: root version changed only",
             "2",
-            "README.md",
+            ROOT_README,
             lambda tree: replace(
                 tree,
-                "Cargo.toml",
+                ROOT_MANIFEST,
                 f'[workspace.package]\nversion = "{version}"',
                 '[workspace.package]\nversion = "9.9.9"',
             ),
@@ -479,10 +585,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: --branch tag",
             "2",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: replace(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 f"--branch v{version}",
                 "--branch v0.0.1",
             ),
@@ -490,10 +596,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: --branch= tag",
             "2",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "git clone --branch=v0.0.1 https://github.com/Soneso/stellar-agent-wallet",
@@ -503,10 +609,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: -b tag",
             "2",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "git clone -b v0.0.1 https://github.com/Soneso/stellar-agent-wallet",
@@ -516,10 +622,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: release URL",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"releases/download/v{version}/stellar-agent-{version}-",
                 "releases/download/v0.0.1/stellar-agent-0.0.1-",
             ),
@@ -527,10 +633,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: release tag",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"releases/download/v{version}/stellar-agent-{version}-",
                 f"releases/download/v0.0.1/stellar-agent-{version}-",
             ),
@@ -538,10 +644,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: release tag of a SHA256SUMS URL",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"releases/download/v{version}/SHA256SUMS",
                 "releases/download/v0.0.1/SHA256SUMS",
             ),
@@ -549,10 +655,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: release tag of a PowerShell base URL",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"releases/download/v{version}'",
                 "releases/download/v0.0.1'",
             ),
@@ -560,10 +666,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: release archive name",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"/stellar-agent-{version}-aarch64-apple-darwin.tar.xz\n",
                 "/stellar-agent-0.0.1-aarch64-apple-darwin.tar.xz\n",
             ),
@@ -571,10 +677,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: archive name in a tar line",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"tar -xJf stellar-agent-{version}-",
                 "tar -xJf stellar-agent-0.0.1-",
             ),
@@ -582,10 +688,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: archive name of another version of the same length",
             "2",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 f"tar -xJf stellar-agent-{version}-",
                 f"tar -xJf stellar-agent-{version[:-1]}{'1' if version[-1] == '0' else '0'}-",
             ),
@@ -593,10 +699,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 2: prerelease archive name at the version",
             "2",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     f"tar -xJf stellar-agent-{version}-rc.1-aarch64-apple-darwin.tar.xz",
@@ -606,40 +712,40 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 3: quoted export",
             "3",
-            "docs/cli-reference/stellar-ops.md",
+            REFERENCE_COMMANDS,
             lambda tree: append(
                 tree,
-                "docs/cli-reference/stellar-ops.md",
+                REFERENCE_COMMANDS,
                 fenced("bash", 'export SPONSOR_SK="S..."'),
             ),
         ),
         Case(
             "rule 3: unquoted export",
             "3",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 fenced("bash", "export WALLET_SK=S...signer-secret..."),
             ),
         ),
         Case(
             "rule 3: full-length seed",
             "3",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 fenced("bash", f"export WALLET_SK={full_seed}"),
             ),
         ),
         Case(
             "rule 3: prefix assignment in a fenced line",
             "3",
-            "skills/stellar-agent-wallet/references/smart-accounts.md",
+            COMMAND_LINE,
             lambda tree: append(
                 tree,
-                "skills/stellar-agent-wallet/references/smart-accounts.md",
+                COMMAND_LINE,
                 fenced(
                     "bash",
                     'WALLET_SK=SABC...WXYZ stellar-agent pay GDEST...WXYZ "1 XLM" '
@@ -650,60 +756,60 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 3: prefix assignment in an inline span",
             "3",
-            "docs/agent-delegation.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/agent-delegation.md",
+                KEYS_PAGE,
                 "Or run `WALLET_SK=S... stellar-agent pay` once.\n",
             ),
         ),
         Case(
             "rule 3: PowerShell assignment",
             "3",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: append(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 fenced("powershell", "$env:WALLET_SK = 'S...'"),
             ),
         ),
         Case(
             "rule 3: PowerShell assignment with $Env",
             "3",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: append(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 fenced("powershell", "$Env:WALLET_SK = 'S...'"),
             ),
         ),
         Case(
             "rule 3: placeholder with an ellipsis character",
             "3",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 fenced("bash", "export WALLET_SK=S\u2026"),
             ),
         ),
         Case(
             "rule 3: cmd set",
             "3",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: append(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 fenced("bat", 'set "WALLET_SK=S..."'),
             ),
         ),
         Case(
             "rule 3b: missing unset",
             "3b",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             lambda tree: replace(
                 tree,
-                "docs/getting-started.md",
+                GETTING_STARTED,
                 PAY_BLOCK_END,
                 PAY_BLOCK_END_WITHOUT_UNSET,
             ),
@@ -711,79 +817,77 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 3b: unset in a later section",
             "3b",
-            "docs/getting-started.md",
+            GETTING_STARTED,
             unset_in_later_section,
         ),
         Case(
             "rule 3b: unset sentence in the next section",
             "3b",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 fenced("bash", "read -rs WALLET_SK") + "\n## Clean up\n\nRun `unset WALLET_SK`.\n",
             ),
         ),
         Case(
             "rule 3b: read -sr",
             "3b",
-            "docs/profiles.md",
-            lambda tree: append(tree, "docs/profiles.md", fenced("bash", "read -sr WALLET_SK")),
+            KEYS_PAGE,
+            lambda tree: append(tree, KEYS_PAGE, fenced("bash", "read -sr WALLET_SK")),
         ),
         Case(
             "rule 3b: read -r -s",
             "3b",
-            "docs/profiles.md",
-            lambda tree: append(tree, "docs/profiles.md", fenced("bash", "read -r -s WALLET_SK")),
+            KEYS_PAGE,
+            lambda tree: append(tree, KEYS_PAGE, fenced("bash", "read -r -s WALLET_SK")),
         ),
         Case(
             "rule 3b: read with a prefix assignment",
             "3b",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 fenced("bash", "IFS= read -rs WALLET_SK"),
             ),
         ),
         Case(
             "rule 3b: read in a tilde fence",
             "3b",
-            "docs/profiles.md",
-            lambda tree: append(tree, "docs/profiles.md", "~~~bash\nread -rs WALLET_SK\n~~~\n"),
+            KEYS_PAGE,
+            lambda tree: append(tree, KEYS_PAGE, "~~~bash\nread -rs WALLET_SK\n~~~\n"),
         ),
         Case(
             "rule 3b: read in a fence opened on a list item",
             "3b",
-            "docs/profiles.md",
+            KEYS_PAGE,
             lambda tree: append(
                 tree,
-                "docs/profiles.md",
+                KEYS_PAGE,
                 "- ```bash\n  read -rs WALLET_SK\n  ```\n",
             ),
         ),
         Case(
             "rule 3b: second read before unset",
             "3b",
-            "docs/cli-reference/stellar-ops.md",
+            REFERENCE_COMMANDS,
             lambda tree: replace(
                 tree,
-                "docs/cli-reference/stellar-ops.md",
-                "  --salt-random\nunset DEPLOYER_SK\n```\n\n"
-                "Example: deploy with a registered WebAuthn passkey",
-                "  --salt-random\n```\n\nExample: deploy with a registered WebAuthn passkey",
+                REFERENCE_COMMANDS,
+                "  --salt-random\nunset DEPLOYER_SK\n```\n\nExample: deploy with a passkey",
+                "  --salt-random\n```\n\nExample: deploy with a passkey",
             ),
         ),
         Case(
             "rule 3b: missing unset sentence after a signer-source read",
             "3b",
-            "docs/cli-reference/smart-account.md",
+            REFERENCE_SIGNERS,
             lambda tree: replace(
                 tree,
-                "docs/cli-reference/smart-account.md",
-                "After the last of those examples, run `unset WALLET_SK` "
-                "to remove the seed from the shell.",
-                "Those examples follow.",
+                REFERENCE_SIGNERS,
+                "After the last example, run `unset WALLET_SK`.",
+                "The examples end here.",
             ),
         ),
         Case(
@@ -908,20 +1012,20 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: install of the MCP package",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced("bash", f"cargo install --locked stellar-agent-mcp@{version}"),
             ),
         ),
         Case(
             "rule 1: binstall of the MCP package",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "cargo binstall --locked --disable-strategies quick-install,compile "
@@ -932,10 +1036,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: install naming both packages",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 f"Run `cargo install --locked stellar-agent-cli@{version} "
                 f"stellar-agent-mcp@{version}`.\n",
             ),
@@ -943,10 +1047,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: binstall naming both packages",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced(
                     "bash",
                     "cargo binstall --locked --disable-strategies quick-install,compile "
@@ -957,10 +1061,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 1: path install of the MCP package",
             "1",
-            "docs/onboarding.md",
+            SOURCE_BUILD,
             lambda tree: append(
                 tree,
-                "docs/onboarding.md",
+                SOURCE_BUILD,
                 fenced("bash", "cargo install --locked --path crates/stellar-agent-mcp"),
             ),
         ),
@@ -978,10 +1082,10 @@ def cases(version: str) -> list[Case]:
         Case(
             "rule 4: changed root repository",
             "4",
-            "Cargo.toml",
+            ROOT_MANIFEST,
             lambda tree: replace(
                 tree,
-                "Cargo.toml",
+                ROOT_MANIFEST,
                 'repository = "https://github.com/Soneso/stellar-agent-wallet"',
                 'repository = "https://github.com/example/stellar-agent-wallet"',
             ),
@@ -994,7 +1098,7 @@ def near_misses(tree: pathlib.Path) -> None:
     version = workspace_version(tree)
     append(
         tree,
-        "docs/maintainers/building.md",
+        CLIENT_PAGE,
         "## Near-miss fixture\n\n"
         "A placeholder pin: `cargo install --locked stellar-agent-cli@<version>`.\n"
         "Copy the installed executable: "
@@ -1064,7 +1168,7 @@ def scope_cases(check, selected=None):
 
 
 def workspace_version(tree: pathlib.Path) -> str:
-    with open(tree / "Cargo.toml", "rb") as handle:
+    with open(tree / ROOT_MANIFEST, "rb") as handle:
         return tomllib.load(handle)["workspace"]["package"]["version"]
 
 
@@ -1077,13 +1181,14 @@ BASELINES = (
 
 def prepare_pristine(root: pathlib.Path, check, scratch: str) -> pathlib.Path:
     pristine = pathlib.Path(scratch) / "pristine"
-    for relative in check.scanned_files(root):
-        source = root / relative
-        if not source.is_file():
-            continue
+    for relative in (ROOT_MANIFEST, *check.WALLET_MANIFESTS):
         target = pristine / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        shutil.copy2(root / relative, target)
+    for relative, text in pages(workspace_version(root)).items():
+        target = pristine / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
     subprocess.run(["git", "init", "-q"], cwd=pristine, check=True)
     subprocess.run(["git", "add", "-A"], cwd=pristine, check=True)
     return pristine
@@ -1103,7 +1208,7 @@ def run_control(name: str, pristine: pathlib.Path, scratch: str, version: str):
     try:
         source = CHECK.read_text(encoding="utf-8")
         mutant_path = pathlib.Path(scratch) / f"check-{name}.py"
-        mutant_path.write_text(mutant_source(source, name), encoding="utf-8")
+        mutant_path.write_text(mutant_source(source, name), encoding="utf-8", newline="\n")
     except (OSError, ValueError) as error:
         return False, [f"FAIL  control {name}: {error}"]
     tree = pathlib.Path(scratch) / f"control-{name}-mutant"

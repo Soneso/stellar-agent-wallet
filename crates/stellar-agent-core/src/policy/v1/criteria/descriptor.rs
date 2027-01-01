@@ -6,7 +6,8 @@
 use crate::policy::v1::criteria::state_store::StateKey;
 
 /// What a configured limit bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BucketKind {
     /// One call's debit, from `per_tx_cap`.
@@ -22,6 +23,12 @@ pub enum BucketKind {
     /// The debits to unlisted recipients within a rolling window, from the
     /// same mode.
     UnlistedPeriod,
+    /// Debits across the inner calls of bundles.
+    BundlePeriod,
+    /// Calls in a rolling window.
+    Calls,
+    /// Inner calls in a rolling window.
+    BundleCalls,
 }
 
 /// One limit of a rule's criterion, as the signed policy states it.
@@ -34,7 +41,11 @@ pub struct BucketDescriptor {
     /// The rolling window in seconds; `None` for a per-call limit and for a
     /// total, which have no window.
     pub window_secs: Option<u64>,
-    /// The configured limit in stroops.
+    /// The signed window label for rolling limits.
+    pub window: Option<&'static str>,
+    /// The configured call limit for a rate criterion.
+    pub max_calls: Option<u32>,
+    /// The configured limit in stroops, zero for call counts.
     pub cap_stroops: i128,
     /// The scope specificity and bucket the criterion charges; `None` for a
     /// per-call limit, which accumulates nothing.
@@ -43,11 +54,13 @@ pub struct BucketDescriptor {
 
 impl BucketDescriptor {
     /// A per-call limit of `cap_stroops` in `asset`.
-    pub(crate) fn per_call(kind: BucketKind, asset: &str, cap_stroops: i128) -> Self {
+    pub(super) fn per_call(kind: BucketKind, asset: &str, cap_stroops: i128) -> Self {
         Self {
             kind,
             asset: asset.to_owned(),
             window_secs: None,
+            window: None,
+            max_calls: None,
             cap_stroops,
             accounting: None,
         }
@@ -55,10 +68,11 @@ impl BucketDescriptor {
 
     /// An accumulating limit of `cap_stroops` in `asset` that charges `key`.
     /// A zero key window is a total's.
-    pub(crate) fn accumulating(
+    pub(super) fn accumulating(
         kind: BucketKind,
         asset: &str,
         cap_stroops: i128,
+        window: Option<&'static str>,
         key: &StateKey,
     ) -> Self {
         Self {
@@ -66,13 +80,30 @@ impl BucketDescriptor {
             asset: asset.to_owned(),
             window_secs: (key.window_secs() != 0).then_some(key.window_secs()),
             cap_stroops,
+            window,
+            max_calls: None,
             accounting: Some((key.scope_specificity(), key.bucket().to_owned())),
         }
     }
 
+    pub(super) fn calls(
+        kind: BucketKind,
+        max_calls: u32,
+        window: &'static str,
+        key: &StateKey,
+    ) -> Self {
+        Self {
+            max_calls: Some(max_calls),
+            ..Self::accumulating(kind, "", 0, Some(window), key)
+        }
+    }
+
     /// The key the criterion charges under `profile_name`, or `None` for a
-    /// per-call limit. A total's bucket names the signed asset; the window
-    /// store reads every spelling of one asset as one total bucket.
+    /// per-call limit.
+    ///
+    /// The bucket of a total and of an unlisted limit names the asset as
+    /// signed. The durable store counts every spelling of one asset in one such
+    /// bucket.
     #[must_use]
     pub fn state_key(&self, profile_name: &str) -> Option<StateKey> {
         self.accounting.as_ref().map(|(scope, bucket)| {
@@ -128,7 +159,7 @@ mod tests {
     /// Each rule describes its own caps in criterion order: the transaction
     /// cap with no window or key, both supported rolling windows with their
     /// own keys, and a total with no window and the total key of its asset.
-    /// Two rules keep their own caps. A rate limit and a floor describe no
+    /// Two rules keep their own caps. Only a floor describes no
     /// bucket. Every key is the one the criterion charges.
     #[test]
     fn budget_descriptors_match_signed_rules() {
@@ -194,8 +225,16 @@ mod tests {
                     900,
                     Some((1, "total:native".to_owned(), 0))
                 ),
+                (
+                    BucketKind::Calls,
+                    String::new(),
+                    Some(3600),
+                    0,
+                    Some((1, "rate_limit".to_owned(), 3600))
+                ),
             ]
         );
+        assert_eq!(first.descriptors()[4].max_calls, Some(3));
         let caps: Vec<_> = second
             .descriptors()
             .iter()

@@ -86,6 +86,11 @@ test("registration uses the server challenge and shows the code only after the b
   assert.equal(started.length, 1);
   assert.equal(started[0].optionsJSON.challenge, b64url(CHALLENGE));
   assert.equal(started[0].optionsJSON.rp.id, "localhost");
+  assert.equal(
+    JSON.stringify(started[0].optionsJSON.pubKeyCredParams),
+    JSON.stringify([{ type: "public-key", alg: -7 }]),
+  );
+  assert.equal(started[0].optionsJSON.timeout, 60000);
   const [{ url, init }] = page.fetches;
   assert.equal(url, "/register/nonce-1/credential");
   assert.equal(init.headers["X-Stellar-Approval-CSRF"], "c".repeat(64));
@@ -121,6 +126,57 @@ test("a refused registration shows no code", async () => {
   const code = page.byId["confirmation-code"];
   assert.equal(code.hidden, true);
   assert.equal(code.textContent, "");
+});
+
+// A bridge approval page whose island carries `authDigest`, and a fake
+// vendored bundle that records the options it receives.
+function approvalPage(authDigest) {
+  const started = [];
+  const page = browser({
+    islands: {
+      "webauthn-options": {
+        flow: "approve",
+        nonce: "nonce-2",
+        csrfToken: "c".repeat(64),
+        rpId: "localhost",
+        credentialId: b64url(CREDENTIAL_ID),
+        authDigest,
+      },
+    },
+    elements: ["status"],
+    reply: () => new Promise(() => {}),
+    globals: {
+      SimpleWebAuthnBrowser: {
+        startRegistration() {
+          throw new Error("the approval page registers nothing");
+        },
+        startAuthentication(args) {
+          started.push(args);
+          return new Promise(() => {});
+        },
+      },
+    },
+  });
+  return { page, started };
+}
+
+test("approval signs over the hex digest the bridge rendered", async () => {
+  const { page, started } = approvalPage(Buffer.from(CHALLENGE).toString("hex"));
+  page.run(GLUE);
+  await until(() => started.length === 1, "the authentication ceremony");
+  assert.equal(started[0].optionsJSON.challenge, b64url(CHALLENGE));
+  assert.equal(started[0].optionsJSON.rpId, "localhost");
+  assert.equal(started[0].optionsJSON.timeout, 60000);
+});
+
+test("approval refuses a digest pair that is only partly hex", async () => {
+  const { page, started } = approvalPage("1g");
+  page.run(GLUE);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 0, "no startAuthentication call");
+  const status = page.byId.status;
+  assert.equal(status.getAttribute("data-state"), "error");
+  assert.equal(status.textContent, "Error: invalid hex byte");
 });
 
 for (const [name, challenge] of [

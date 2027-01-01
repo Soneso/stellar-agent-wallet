@@ -6,9 +6,9 @@
 //!
 //! # Module structure
 //!
-//! - [`policy_identification`] — `THRESHOLD_POLICY_WASM_HASHES` allowlist +
+//! - [`policy_identification`]: `THRESHOLD_POLICY_WASM_HASHES` allowlist and
 //!   `THRESHOLD_POLICY_WASM` vendored bytes.
-//! - [`verifier_identification`] — `VERIFIER_WASM_FIXTURE` vendored bytes +
+//! - [`verifier_identification`]: `VERIFIER_WASM_FIXTURE` vendored bytes and
 //!   [`crate::VERIFIER_ALLOWLIST`] typed allowlist entries
 //!   (`verifier_allowlist.rs`).
 //! - [`types`]: `FrozenChainStateTuple` (TOCTOU anchor) and

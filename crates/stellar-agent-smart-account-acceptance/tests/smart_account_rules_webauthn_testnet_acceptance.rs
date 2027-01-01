@@ -91,6 +91,10 @@
     reason = "test-only; panics are acceptable in integration tests"
 )]
 
+#[path = "../../stellar-agent-smart-account/tests/common/mod.rs"]
+mod common;
+use common::{assert_change_is_address_v2, fresh_signer};
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -130,6 +134,8 @@ use stellar_agent_smart_account::managers::rules::{
 use stellar_agent_smart_account::test_helpers::managers_for_tests;
 use stellar_agent_smart_account::verifiers::VerifierRegistry;
 use stellar_agent_smart_account::webauthn_verifier::WEBAUTHN_VERIFIER_WASM_SHA256;
+use stellar_agent_test_support::signed_auth::{address_v2_payload, rule_bound_digest};
+use stellar_xdr::{ScVal, ScVec, SorobanAddressCredentials};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -158,24 +164,6 @@ async fn fund_via_friendbot(g_strkey: &str) {
     stellar_agent_test_support::testnet_helpers::friendbot_fund(&url)
         .await
         .expect("Friendbot funds the account");
-}
-
-/// Generates a fresh ed25519 keypair.
-fn fresh_ed25519_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair.
@@ -598,7 +586,7 @@ async fn webauthn_passkey_signing_testnet_acceptance() {
         parse_c_strkey_to_smart_account(&verifier_address).expect("verifier C-strkey must parse");
 
     // ── Deploy smart account ──────────────────────────────────────────────────
-    let (signer_g, signer_box) = fresh_ed25519_signer();
+    let (signer_g, signer_box) = fresh_signer();
     fund_via_friendbot(&signer_g).await;
     let smart_account_strkey = deploy_fresh_smart_account(&signer_g).await;
     let smart_account = parse_c_strkey_to_smart_account(&smart_account_strkey)
@@ -834,6 +822,7 @@ async fn webauthn_passkey_signing_testnet_acceptance() {
         )
         .await
         .expect("install_rule with External WebAuthn signer must succeed on testnet");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let webauthn_rule_id = webauthn_install_out.rule_id;
     assert!(
         webauthn_rule_id != 0,
@@ -945,6 +934,32 @@ async fn webauthn_passkey_signing_testnet_acceptance() {
     assert!(
         assertion.signature_compact.iter().any(|&b| b != 0),
         "compact signature must not be all-zero"
+    );
+
+    // The browser signed the digest of an `AddressV2` entry for the account.
+    let digest = rule_bound_digest(
+        address_v2_payload(
+            TESTNET_PASSPHRASE,
+            &SorobanAddressCredentials {
+                address: smart_account,
+                nonce: entry.nonce,
+                signature_expiration_ledger: entry.signature_expiration_ledger,
+                signature: ScVal::Void,
+            },
+            &entry.root_invocation,
+        ),
+        &ScVal::Vec(Some(ScVec(
+            vec![ScVal::U32(webauthn_rule_id)]
+                .try_into()
+                .expect("one rule ID"),
+        ))),
+    );
+    let client_data: serde_json::Value =
+        serde_json::from_slice(&assertion.client_data_json).expect("client data JSON");
+    assert_eq!(
+        client_data["challenge"],
+        URL_SAFE_NO_PAD.encode(digest),
+        "the challenge is the type 10 digest of the entry"
     );
     assert_eq!(
         cred_metadata.credential_name, credential_name,

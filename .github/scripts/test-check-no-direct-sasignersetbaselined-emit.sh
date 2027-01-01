@@ -428,7 +428,7 @@ expect_fail "confirmed_install in list_signers" "FAIL (d):" "(in fn list_signers
 # (d) The first-observation constructor inside fn baseline_confirmed_install
 # fails.
 reset_ws
-inject "$SIGNERS" '^    pub[(]crate[)] async fn baseline_confirmed_install[(]' \
+inject "$SIGNERS" '^    pub[(]super[)] async fn baseline_confirmed_install[(]' \
   '        let _reason = BaselineReason::first_observation();'
 expect_fail "first_observation in baseline_confirmed_install" "FAIL (d):" \
   "(in fn baseline_confirmed_install)"

@@ -32,7 +32,7 @@ class ProductionSurface(unittest.TestCase):
             directory = self.root / "crates" / package
             directory.mkdir(parents=True)
             manifest = directory / "Cargo.toml"
-            manifest.write_text("")
+            manifest.write_text("", encoding="utf-8", newline="\n")
             artifact = self.root / "target/debug/deps" / f"lib{crate}-123.rlib"
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.touch()
@@ -48,7 +48,8 @@ class ProductionSurface(unittest.TestCase):
 
     def run_gate(self, inherited=None, malformed=False):
         (self.root / "records.jsonl").write_text(
-            "broken json\n" if malformed else "\n".join(map(json.dumps, self.records)) + "\n")
+            "broken json\n" if malformed else "\n".join(map(json.dumps, self.records)) + "\n",
+            encoding="utf-8", newline="\n")
         cargo = self.bin / "cargo"
         cargo.write_text(f'''#!{sys.executable}
 import json, os, pathlib, sys
@@ -56,7 +57,7 @@ root = pathlib.Path(__file__).parent.parent
 (root / "cargo-call.json").write_text(json.dumps([sys.argv[1:], os.environ.get("CARGO_PROFILE_DEV_DEBUG")]))
 print((root / "records.jsonl").read_text())
 sys.exit({self.cargo_status})
-''')
+''', encoding="utf-8", newline="\n")
         rustc = self.bin / "rustc"
         rustc.write_text(f'''#!{sys.executable}
 import json, pathlib, sys
@@ -85,15 +86,16 @@ else:
 if mode == "extra-error":
     print(json.dumps({{"level": "error", "code": {{"code": "E0463"}}, "message": "missing dependency", "spans": []}}), file=sys.stderr)
 sys.exit(1)
-''')
+''', encoding="utf-8", newline="\n")
         cargo.chmod(0o755)
         rustc.chmod(0o755)
-        env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
+        env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+               "PYTHONIOENCODING": "utf-8"}
         env.pop("CARGO_PROFILE_DEV_DEBUG", None)
         if inherited is not None:
             env["CARGO_PROFILE_DEV_DEBUG"] = inherited
         return subprocess.run([sys.executable, str(self.script)], cwd=self.root, env=env,
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8")
 
     def refused(self, fragment, **kwargs):
         result = self.run_gate(**kwargs)
@@ -106,11 +108,11 @@ sys.exit(1)
             with self.subTest(inherited=inherited):
                 result = self.run_gate(inherited)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                argv, debug = json.loads((self.root / "cargo-call.json").read_text())
+                argv, debug = json.loads((self.root / "cargo-call.json").read_text(encoding="utf-8"))
                 self.assertEqual(debug, "0")
                 self.assertEqual(argv, ["build", "--locked", "--no-default-features", "--lib",
                                        "-p", PACKAGES[0], "-p", PACKAGES[1], "--message-format=json"])
-                calls = [json.loads(line) for line in (self.root / "rustc-calls.jsonl").read_text().splitlines()]
+                calls = [json.loads(line) for line in (self.root / "rustc-calls.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertIn("--crate-type=lib", calls[-2])
                 for call in calls[-2:]:
                     self.assertIn("--emit=metadata", call)
@@ -143,7 +145,7 @@ sys.exit(1)
     def test_scratch_location(self):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        calls = [json.loads(line) for line in (self.root / "rustc-calls.jsonl").read_text().splitlines()]
+        calls = [json.loads(line) for line in (self.root / "rustc-calls.jsonl").read_text(encoding="utf-8").splitlines()]
         for call in calls:
             source = Path(call[-1])
             self.assertEqual(source.parent.parent, self.root / "target/tmp/production-surface")
@@ -160,7 +162,7 @@ sys.exit(1)
     def test_scratch_directory_error(self):
         parent = self.root / "target/tmp"
         parent.mkdir()
-        (parent / "production-surface").write_text("blocked directory")
+        (parent / "production-surface").write_text("blocked directory", encoding="utf-8", newline="\n")
         self.refused("File exists")
 
     def test_dependency_directories(self):
@@ -169,7 +171,7 @@ sys.exit(1)
                              "filenames": [str(dependency)]})
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for line in (self.root / "rustc-calls.jsonl").read_text().splitlines():
+        for line in (self.root / "rustc-calls.jsonl").read_text(encoding="utf-8").splitlines():
             self.assertIn("dependency=" + str(dependency.parent), json.loads(line))
 
     def test_malformed_records(self):

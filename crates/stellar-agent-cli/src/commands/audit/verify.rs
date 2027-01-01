@@ -1,72 +1,31 @@
-//! `stellar-agent audit verify <log-path>` subcommand.
+//! `audit verify` checks the log without creating files. It briefly locks existing
+//! carriers to check the outbox or wait for a rotation.
 //!
-//! Walks the hash-chained audit log at `<log-path>` and verifies that the
-//! chain of SHA-256 hashes is intact from the oldest rotated file to the
-//! current active file.
+//! Without `--profile` only the hash chain is checked, from the oldest rotated file to the active
+//! one. The chain has no key, so a person who rewrote the whole file passes.
 //!
-//! # HMAC verification
+//! With `--profile` the path defaults to the configured log. The command also checks:
 //!
-//! When `--profile <name>` is supplied, the CLI loads that profile's audit
-//! keyring reference and verifies chain-root HMAC sidecars.  Without
-//! `--profile`, the CLI verifies the hash chain only and `hmac_verified`
-//! remains `false`.
+//! - The audit binding. A log path or key that differs from the recorded one refuses with
+//!   `audit.log_binding_changed`.
+//! - The signature over the first entry of every file, and the tag of every entry from the point on
+//!   where the wallet started to write tags.
+//! - The tip anchor, only for the log that the profile configures. Chain and signatures also accept
+//!   an older or shortened copy, and only the anchor in the keyring shows that the end is missing.
+//!   An anchor of another path would report a mismatch without meaning.
+//! - The commitment of the audit outbox, also only for that log.
 //!
-//! # Entry tags
-//!
-//! With `--profile <name>`, the walk also checks the keyed entry tag of every
-//! entry from the log's boundary row on, under a key derived from the
-//! profile's audit key. An entry past that boundary with a missing or wrong
-//! tag exits 1 with `audit.entry_tag_invalid`. `entry_tags_verified` reports
-//! whether tags were in force and checked, and `entry_tags_boundary` names
-//! the newest keyed start the walk found. Without `--profile` no tag is
-//! checked and `entry_tags_verified` is `false`.
-//!
-//! # Tip-anchor verification
-//!
-//! The chain walk and the chain-root signatures verify a PREFIX of the log, so
-//! an older copy of the active file, or a truncated one, passes both.  The
-//! keyring-held tip anchor is what pins the END of the chain.  It is checked
-//! only when `--profile <name>` is supplied AND the positional log path is the
-//! one that profile configures: the anchor names a PATH, and comparing it
-//! against a file it does not describe would report a mismatch that means
-//! nothing.  Every other case reports `anchor.status = "not_checked"` with the
-//! reason, and the hash chain is still fully verified.
-//!
-//! When the path is the profile's and no anchor is stored, the log must show it
-//! was never anchored. An audit binding recorded for the profile, a chain-root
-//! sidecar on the active file, or an `audit_tip_anchored` row in it shows it
-//! was, and the verify exits 1 with `audit.tip_anchor_missing`
-//! (`anchor: missing`). A log with none of these reports the anchor as
-//! `not_checked`.
-//!
-//! # Audit binding
-//!
-//! With `--profile <name>`, the profile's audit binding is read from the
-//! keyring and never written. A binding that names another log path or audit
-//! key, or that does not parse, exits 1 with `audit.log_binding_changed`. An
-//! absent or equal binding proceeds, and a keyring read error fails closed.
-//!
-//! # Output
-//!
-//! With `--output json` (the default): a JSON envelope wrapping
-//! `AuditVerifyResult`.
-//!
-//! # Exit codes
-//!
-//! - 0 on success (chain intact).
-//! - 1 on any integrity violation or I/O error.
+//! If the log of the profile has no anchor, it must also show no sign of an earlier one. Otherwise
+//! the command refuses with `audit.tip_anchor_missing`, because the anchor was deleted.
 
+use crate::common::help;
 use std::path::PathBuf;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
-use keyring_core::Entry as KeyringEntry;
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
     audit_log::{
-        BindingCheck, BindingHistory, WriterError,
+        AUDIT_RECOVERY_GUIDE, BindingCheck, BindingHistory, WriterError,
         health::AuditWriterHealth,
         outbox::inspect_outbox,
         tip_anchor::{TipAnchor, normalize_path_lexically},
@@ -76,138 +35,81 @@ use stellar_agent_core::{
         },
     },
     envelope::{Envelope, OutputFormat},
-    error::{InternalError, WalletError},
+    error::WalletError,
     profile::schema::Profile,
 };
 use stellar_agent_network::keyring::{
-    KeyringOperation, KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
-    map_keyring_operation_error,
+    KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
 };
 use zeroize::Zeroizing;
 
-use crate::common::profile_access::load_profile_reconciled;
+use crate::commands::profile::audit_emit::load_audit_hmac_key;
+use crate::common::render::{print_error, print_success, render_field_lines};
 
-/// Arguments for the `audit verify` subcommand.
+#[cfg(unix)]
+use stellar_agent_core::audit_log::outbox::effective_parent;
+
 #[derive(Debug, Args)]
-pub struct VerifyArgs {
-    /// Path to the audit log file to verify.
-    ///
-    /// Typically `~/.local/share/stellar-agent/audit/<profile>.jsonl` on
-    /// Linux, `~/Library/Application Support/Soneso.stellar-agent/audit/<profile>.jsonl`
-    /// on macOS, or `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` on
-    /// Windows.
-    #[arg(value_name = "LOG_PATH")]
-    pub log_path: PathBuf,
+pub(super) struct VerifyArgs {
+    /// File to check instead of the profile log. Without --profile, check only the chain.
+    #[arg(value_name = "LOG_PATH", required_unless_present = "profile")]
+    log_path: Option<PathBuf>,
 
-    /// Profile whose audit-log HMAC key should verify chain-root sidecars.
-    ///
-    /// When omitted, only the hash chain is verified and `hmac_verified` is
-    /// reported as `false`.
+    /// Check this profile's log and signatures. Verification never selects a profile from
+    /// STELLAR_AGENT_PROFILE or the default. A copy skips the anchor and queue commitment.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
-    /// Output format: `json` (the default).
-    #[arg(
-        long,
-        default_value_t = OutputFormat::DEFAULT,
-        value_name = "FORMAT"
-    )]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 }
 
-/// The JSON payload returned by `audit verify` on success.
-///
-/// Serialised inside a standard [`Envelope`] envelope.
-///
-/// # HMAC verification status
-///
-/// `hmac_verified` reflects the verifier result.  This CLI currently supplies
-/// an HMAC key only when `--profile <name>` is supplied.  Without `--profile`,
-/// the field is `false` and the hash chain is still fully verified.
-///
-/// # Tip anchor
-///
-/// `anchor` reports whether the keyring-held tip anchor was compared against
-/// the log, and when it was not, why.  See the module rustdoc.
-///
-/// # Audit writer health
-///
-/// `audit_writer_degraded` reflects the session-level health of the audit
-/// writer.  In the CLI context this field is always `false` — health
-/// degradation is a session property of a running MCP server, not a
-/// log-file property.  The field is present so downstream tooling can parse
-/// the field uniformly regardless of whether the output was produced by the
-/// CLI or by an MCP tool that has access to the live health handle.
+/// The payload of a successful check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuditVerifyResult {
-    /// Number of entries verified across all files.
-    pub entries_verified: usize,
-    /// Number of log files walked (active + rotated).
-    pub files_walked: usize,
-    /// Whether the HMAC chain-root signatures were verified.
+struct AuditVerifyResult {
+    entries_verified: usize,
+    /// The active file and the rotated ones.
+    files_walked: usize,
+    /// Whether the signature over the first entry of every file was checked. It says nothing about
+    /// the later entries; see [`Self::entry_tags_verified`].
+    hmac_verified: bool,
+    /// Whether tags are in force and every entry from the boundary row on has a valid one, except
+    /// the entries that a valid quarantine row marks as unverified. `false` without `--profile`,
+    /// and for a log without tags.
+    entry_tags_verified: bool,
+    /// The newest row that starts or renews the entry tags. `None` when no tag was checked, or when
+    /// a prune removed that row.
+    entry_tags_boundary: Option<EntryTagsBoundary>,
+    per_file: Vec<FileVerifyResult>,
+    /// Findings that do not make the check fail.
+    warnings: Vec<VerifyWarning>,
+    /// Always `false` here, because only a running MCP server has this state. The field keeps the
+    /// payload the same for both.
+    audit_writer_degraded: bool,
+    anchor: AuditAnchorStatus,
+    /// The number of operator rows that wait in the audit outbox. Absent when the outbox cannot be
+    /// read for this count, which adds a warning.
     ///
-    /// `true` when `--profile <name>` supplies the audit key and every walked
-    /// file's chain-root sidecar verifies over that file's first entry. It
-    /// covers no later entry: [`Self::entry_tags_verified`] reports the check
-    /// that covers them.
-    pub hmac_verified: bool,
-    /// Whether the walk checked entry tags under the profile's audit key and
-    /// found them in force: from the boundary row on, every entry carries a
-    /// valid tag. `false` without `--profile`, and on a log whose tags are not
-    /// in force.
-    pub entry_tags_verified: bool,
-    /// The newest `audit_entry_tags_started` or `audit_entry_tags_rekeyed`
-    /// row with a valid tag in the walked chain, as its file basename,
-    /// one-based line, and kind. `null` when the walk checked no tags or a
-    /// prune removed that row.
-    pub entry_tags_boundary: Option<EntryTagsBoundary>,
-    /// Per-file verification results in verifier walk order.
-    pub per_file: Vec<FileVerifyResult>,
-    /// Informational verifier warnings that do not make verification fail.
-    pub warnings: Vec<VerifyWarning>,
-    /// Whether the audit-writer mutex was poisoned during the current server
-    /// session.  Always `false` in the CLI context — health is a session
-    /// property of the MCP server.  See module rustdoc for details.
-    pub audit_writer_degraded: bool,
-    /// Whether the keyring-held tip anchor was checked, and if not, why.
-    pub anchor: AuditAnchorStatus,
-    /// Number of operator rows queued in the audit outbox beside the log and
-    /// not yet drained into it: the newline-terminated lines of
-    /// `<log>.outbox`, counted after the commitment check and apart from it.
-    ///
-    /// A queue without owner state commits its rows by count and chain head
-    /// in the keyring until a draining writer appends them; a queue under
-    /// owner state authenticates each row by its tag and commits delivered
-    /// batches. With `--profile` on the profile's own log, verification checks
-    /// the commitment under the outbox lock and fails when committed rows are
-    /// missing or changed. Under owner state, a dropped tail of queued rows
-    /// that carry no reference, such as halt and resume rows, passes. A torn or unparseable outbox adds a
-    /// warning and leaves the chain verdict unchanged. An outbox that cannot
-    /// be read has no count: the field is omitted, an `outbox_unreadable`
-    /// warning names the condition, and the chain verdict is unchanged.
+    /// With `--profile` on the log of the profile, the check fails when the outbox is unusable or
+    /// when committed rows are missing or changed. When the outbox has owner state, one gap
+    /// remains: the last waiting rows can be dropped unnoticed when they carry no reference, such
+    /// as halt and resume rows.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub outbox_pending: Option<usize>,
+    outbox_pending: Option<usize>,
 }
 
-/// Whether `audit verify` compared the log against its keyring-held tip anchor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuditAnchorStatus {
-    /// `"verified"` when the anchor was loaded and the walk found the
-    /// anchored entry intact; `"not_checked"` otherwise.
-    ///
-    /// `verified` means the anchored entry is intact at the anchored offset
-    /// and the active file ends at or past it. Entries past the anchor are
-    /// authenticated only when `entry_tags_verified` is `true`.
-    pub status: String,
-    /// Why the anchor was not checked.  `None` when it was.
-    pub reason: Option<String>,
+struct AuditAnchorStatus {
+    /// `verified` or `not_checked`. `verified` means that the anchored entry is intact at its
+    /// offset. Entries after it are authenticated only when `entry_tags_verified` is `true`.
+    status: String,
+    /// Set when `status` is `not_checked`.
+    reason: Option<String>,
 }
 
 impl AuditAnchorStatus {
-    /// The anchor was loaded and the walk found the anchored entry intact at
-    /// the anchored offset.
     fn verified() -> Self {
         Self {
             status: "verified".to_owned(),
@@ -215,7 +117,6 @@ impl AuditAnchorStatus {
         }
     }
 
-    /// The anchor was not compared, for the stated reason.
     fn not_checked(reason: impl Into<String>) -> Self {
         Self {
             status: "not_checked".to_owned(),
@@ -224,66 +125,32 @@ impl AuditAnchorStatus {
     }
 }
 
-/// Runs the `audit verify` subcommand.
-///
-/// Verifies the hash chain of the audit log at `args.log_path`.  On success
-/// emits a JSON envelope with [`AuditVerifyResult`] and exits 0.  On failure
-/// emits an error envelope and exits 1.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the envelope and exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &VerifyArgs) -> i32 {
-    // On Unix, verify that the supplied path's parent directory is owned by
-    // the invoking user.  A directory owned by another user could be used to
-    // substitute log files or sidecars.
-    // On Windows the ownership check is skipped — NTFS ACLs provide equivalent
-    // protection; an explicit UID check would require a different Win32 API
-    // surface not yet in scope.
-    #[cfg(unix)]
-    if let Err(e) = check_parent_owner(&args.log_path) {
-        let wallet_err = stellar_agent_core::WalletError::Internal(
-            stellar_agent_core::error::InternalError::InvariantViolated { detail: e },
-        );
-        let envelope = Envelope::<()>::err(&wallet_err);
-        emit_envelope(&envelope, args.output);
-        return 1;
-    }
-
+/// Runs `audit verify` and returns the exit code.
+pub(super) async fn run(args: &VerifyArgs) -> i32 {
     match verify_to_result(args) {
-        Ok(result) => {
-            emit_envelope(&Envelope::ok(result), args.output);
-            0
-        }
+        Ok(result) => print_success(
+            &mut std::io::stdout(),
+            result,
+            args.output,
+            render_field_lines,
+        ),
         Err(VerifyFailure::Wallet(e)) => {
-            emit_envelope(&Envelope::<()>::err(&e), args.output);
+            print_error(&Envelope::err(&e), args.output);
             1
         }
         Err(VerifyFailure::Raw { code, message }) => {
-            emit_envelope(&Envelope::<()>::err_raw(code, message), args.output);
+            print_error(&Envelope::err_raw(code, message), args.output);
             1
         }
     }
 }
 
-/// How `audit verify` failed.
-///
-/// Verifier failures carry their audit wire codes and diagnostic text.
-/// A missing log has a validation category and a remediation message.
-/// Profile and ownership pre-checks carry their own codes.
 #[derive(Debug)]
-enum VerifyFailure {
-    /// A typed error; the envelope takes its code and message.
+pub(in crate::commands) enum VerifyFailure {
     Wallet(WalletError),
-    /// A verifier failure carrying its own wire code and diagnostic message.
+    /// A verifier failure, which keeps its own wire code.
     Raw {
-        /// Wire code for the envelope.
         code: &'static str,
-        /// Operator-facing message.
         message: String,
     },
 }
@@ -294,23 +161,118 @@ impl From<WalletError> for VerifyFailure {
     }
 }
 
-/// Resolves the profile inputs, walks the log, and builds the result payload.
-///
-/// Split out of [`run`] so the full path from arguments to payload — including
-/// whether the tip anchor was checked and why — is reachable without capturing
-/// stdout.
+/// [`run`] without the output, for the tests.
 fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailure> {
-    let inputs = resolve_profile_inputs(args.profile.as_deref(), &args.log_path)?;
-    verify_resolved(&args.log_path, inputs)
+    let loaded = args
+        .profile
+        .as_deref()
+        .map(|name| {
+            super::load_profile!(
+                name,
+                "stellar_agent::commands::audit::verify",
+                "profile access refused for audit verify"
+            )
+            .map(|profile| (name, profile))
+        })
+        .transpose()?;
+    let path = args
+        .log_path
+        .as_deref()
+        .or_else(|| loaded.as_ref().map(|(_, p)| p.audit_log_path.as_path()))
+        .ok_or_else(|| VerifyFailure::Raw {
+            code: "validation.usage_error",
+            message: "supply LOG_PATH or --profile NAME".to_owned(),
+        })?;
+    verify_path(
+        path,
+        loaded.as_ref().map(|(name, profile)| (*name, profile)),
+        args.log_path.is_none(),
+        None,
+    )
 }
 
-/// Walks the log at `log_path` against resolved inputs and builds the result
-/// payload.
+/// Checks the configured log for protection readiness. Only a profile without
+/// any evidence of an earlier log can skip verification.
+pub(in crate::commands) fn check_profile_log(
+    profile: &Profile,
+    name: &str,
+) -> Result<bool, VerifyFailure> {
+    let path = &profile.audit_log_path;
+    let binding = check_audit_binding(profile, name, BindingCheck::CheckOnly)?;
+    let absent = stellar_agent_core::audit_log::verify::audit_files_absent(path).map_err(
+        |error| match error {
+            VerifyError::Io(source) => VerifyFailure::Wallet(WalletError::Io {
+                source_kind: stellar_agent_core::error::IoSource::AuditWriterSetup,
+                message: format!("cannot inspect the audit log and its sidecars: {source}").into(),
+            }),
+            other => verify_failure(&other),
+        },
+    )?;
+    if absent {
+        let store = KeyringTipAnchorStore::shared(&profile.audit_log_hash_chain_key_id, path);
+        if store
+            .load_anchor()
+            .map_err(|e| super::tip_anchor_unavailable(&e))?
+            .is_none()
+            && store
+                .load_carrier_record()
+                .map_err(|e| super::tip_anchor_unavailable(&e))?
+                .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    verify_path(path, Some((name, profile)), true, Some(binding))?;
+    Ok(true)
+}
+
+fn verify_path(
+    path: &std::path::Path,
+    loaded: Option<(&str, &Profile)>,
+    configured_path: bool,
+    checked_binding: Option<BindingHistory>,
+) -> Result<AuditVerifyResult, VerifyFailure> {
+    let verify = || {
+        #[cfg(unix)]
+        check_parent_owner(path)?;
+        let inputs = if let Some((name, profile)) = loaded {
+            let binding = match checked_binding {
+                Some(binding) => binding,
+                None => {
+                    init_platform_keyring_store()?;
+                    check_audit_binding(profile, name, BindingCheck::CheckOnly)?
+                }
+            };
+            resolve_profile_inputs_with_profile(profile, name, path, binding)?
+        } else {
+            ResolvedVerifyInputs::chain_only()
+        };
+        verify_resolved(path, inputs)
+    };
+    match (verify(), configured_path, loaded) {
+        (
+            Err(VerifyFailure::Wallet(
+                error @ WalletError::Validation(
+                    stellar_agent_core::ValidationError::AuditLogNotFound,
+                ),
+            )),
+            true,
+            Some((name, _)),
+        ) => Err(VerifyFailure::Raw {
+            code: error.code(),
+            message: format!(
+                "the audit log of profile '{name}' does not exist at {}; see {AUDIT_RECOVERY_GUIDE}",
+                path.display()
+            ),
+        }),
+        (result, _, _) => result,
+    }
+}
+
+/// Checks the log against the resolved inputs.
 ///
-/// An absent anchor for the profile's own log is checked here, after an
-/// unkeyed walk and before the keyed walk: the evidence includes what the
-/// unkeyed walk read from the active file, and a missing anchor takes
-/// precedence over a missing or invalid HMAC sidecar.
+/// A missing anchor is judged first, after a walk without the key. It must take precedence over a
+/// missing or invalid signature.
 fn verify_resolved(
     log_path: &std::path::Path,
     inputs: ResolvedVerifyInputs,
@@ -323,14 +285,10 @@ fn verify_resolved(
         outbox_check,
     } = inputs;
 
-    // Create a fresh health instance — in the CLI context the health latch is
-    // never marked degraded (health is a session property of the MCP server).
-    // Using `verify_log_with_health` ensures the output schema is consistent
-    // with any future MCP-tool caller that has access to a live handle.
+    // Never degraded in the CLI. The shared call needs a handle.
     let health = AuditWriterHealth::new();
     let handle = health.handle();
     if let Some(binding) = missing_anchor_binding {
-        // Anchor evidence takes precedence over a missing or invalid HMAC sidecar.
         let walked = verify_log_with_health(log_path, None, None, &handle)
             .map_err(|err| verify_failure(&err))?;
         check_missing_anchor(log_path, binding, walked.verify_ok.active_tip.as_ref())
@@ -364,15 +322,7 @@ fn verify_resolved(
     })
 }
 
-/// Maps a refused outbox commitment check onto the verify failure model.
-///
-/// A held outbox lock carries `audit.outbox_busy`, and an outbox that cannot
-/// be read carries `audit.io_error`, the verifier's code for a file it cannot
-/// read. Missing or changed committed rows carry `audit.outbox_rows_missing`,
-/// as the writer's refusal does. A commitment the keyring refuses to read
-/// reports the keyring's `auth.*` code; any other commitment read failure
-/// carries `audit.tip_anchor_unavailable`, as an anchor that cannot be read
-/// does.
+/// Maps a refused outbox check to the same codes as the writer and the verifier use.
 fn outbox_commitment_failure(e: &WriterError, profile_name: &str) -> VerifyFailure {
     match e {
         WriterError::OutboxBusy => VerifyFailure::Raw {
@@ -397,13 +347,8 @@ fn outbox_commitment_failure(e: &WriterError, profile_name: &str) -> VerifyFailu
     }
 }
 
-/// Counts the rows queued in the audit outbox beside `log_path`, adding a
-/// warning for a torn, unparseable, or unreadable outbox.
-///
-/// The count is read apart from the locked commitment check, so it describes
-/// the file at the moment it was read. An absent outbox counts zero; an
-/// outbox that cannot be read has no count, `None`. Nothing here changes the
-/// chain verdict.
+/// Counts the waiting rows of the outbox and adds a warning when it is torn or unreadable. The
+/// count is read without the outbox lock, so it can differ from what the commitment check saw.
 fn inspect_outbox_into(
     log_path: &std::path::Path,
     warnings: &mut Vec<VerifyWarning>,
@@ -431,46 +376,27 @@ fn inspect_outbox_into(
     }
 }
 
-/// The outbox commitment `audit verify` checks for the profile's own log.
+/// What the commitment check of the profile's own log needs.
 struct OutboxCommitmentCheck {
-    /// The store holding the commitment: the profile's tip-anchor store.
     store: std::sync::Arc<dyn stellar_agent_core::audit_log::TipAnchorStore>,
-    /// The profile name a refusal names.
     profile_name: String,
 }
 
-/// What `--profile` contributed to this verification.
 struct ResolvedVerifyInputs {
-    /// The outbox commitment check, only for the profile's own log path.
+    /// Only for the log that the profile configures.
     outbox_check: Option<OutboxCommitmentCheck>,
-    /// The profile's audit chain-root HMAC key, when `--profile` was supplied.
     hmac_key: Option<Zeroizing<[u8; 32]>>,
-    /// The keyring-held tip anchor, when it applies to the supplied path and
-    /// has been written.
+    /// Only for the log that the profile configures, when an anchor is stored.
     anchor: Option<TipAnchor>,
-    /// Why the anchor was not checked.  `None` means it was.
+    /// `None` means that the anchor is checked.
     anchor_skip_reason: Option<String>,
-    /// The profile's binding history, when the path is the profile's and no
-    /// anchor is stored for it: the walk must then show the log was never
-    /// anchored.
+    /// Set when the profile's own log has no anchor. The walk must then show that it never had one.
     missing_anchor_binding: Option<BindingHistory>,
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Resolves the audit HMAC key and the tip anchor from `--profile`.
-///
-/// The anchor names a PATH, so it is loaded only when `log_path` is the very
-/// file the profile configures; a path that differs is verified as a plain chain
-/// walk and the reason is reported. An absent anchor is a reason, not a
-/// failure, for a log whose first keyed use has not happened yet; the walk
-/// refuses it for a log that shows it was anchored before.
-fn resolve_profile_inputs(
-    profile_name: Option<&str>,
-    log_path: &std::path::Path,
-) -> Result<ResolvedVerifyInputs, WalletError> {
-    let Some(profile_name) = profile_name else {
-        return Ok(ResolvedVerifyInputs {
+impl ResolvedVerifyInputs {
+    fn chain_only() -> Self {
+        Self {
             outbox_check: None,
             hmac_key: None,
             anchor: None,
@@ -478,31 +404,17 @@ fn resolve_profile_inputs(
                 "no --profile supplied; the tip anchor is held per profile".to_owned(),
             ),
             missing_anchor_binding: None,
-        });
-    };
-    let resolved = ResolvedProfileName::from_flag(profile_name);
-    let profile = load_profile_for_verify(&resolved)?;
-    init_platform_keyring_store()?;
-    resolve_profile_inputs_with_profile(&profile, profile_name, log_path)
+        }
+    }
 }
 
-/// The half of [`resolve_profile_inputs`] that works from an already-loaded
-/// profile.
-///
-/// Split out so the path-scope rule and the absent-anchor case are reachable
-/// without a persisted profile file.
-///
-/// The profile's audit binding is read first and never written: a record that
-/// differs or does not parse refuses with `audit.log_binding_changed`, an
-/// absent or equal one proceeds, and a read error fails closed. Whether it was
-/// recorded is kept for an absent anchor, which the walk then checks against
-/// [`check_missing_anchor`].
+/// Resolves the key and anchor after the binding check.
 fn resolve_profile_inputs_with_profile(
     profile: &Profile,
     profile_name: &str,
     log_path: &std::path::Path,
+    binding: BindingHistory,
 ) -> Result<ResolvedVerifyInputs, WalletError> {
-    let binding = check_audit_binding(profile, profile_name, BindingCheck::CheckOnly)?;
     let hmac_key = Some(load_audit_hmac_key(profile, profile_name)?);
 
     if normalize_path_lexically(log_path) != normalize_path_lexically(&profile.audit_log_path) {
@@ -548,113 +460,29 @@ fn resolve_profile_inputs_with_profile(
     }
 }
 
-/// Loads the named profile, reconciled, and maps the failure into the CLI
-/// envelope model.
-///
-/// The cause is carried through rather than flattened: the HMAC key this
-/// profile supplies decides whether the log verifies, so "the file names
-/// another profile" and "the file is malformed" must be distinguishable in the
-/// refusal.
-fn load_profile_for_verify(resolved: &ResolvedProfileName) -> Result<Profile, WalletError> {
-    load_profile_reconciled(resolved).map_err(|e| {
-        tracing::debug!(error = %e, "profile access refused for audit verify");
-        e.to_wallet_error()
-    })
-}
-
-/// Loads and decodes the profile's audit-log HMAC key from keyring.
-///
-/// Secret residency follows the CLI key-loading pattern used by approval
-/// attestation: keyring text and decoded bytes live in `Zeroizing` wrappers,
-/// and errors report only non-secret keyring coordinates or fixed labels.
-///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the owner public key of `profile` selected as `profile_name`
-/// is refused after decoding, both with
-/// `validation.key_matches_owner_public_key`.
-fn load_audit_hmac_key(
-    profile: &Profile,
-    profile_name: &str,
-) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    use stellar_agent_core::profile::owner_key;
-    let entry_ref = &profile.audit_log_hash_chain_key_id;
-    owner_key::refuse_owner_key_coordinate(
-        entry_ref,
-        stellar_agent_network::keyring::AUDIT_KEY_FIELD,
-    )?;
-    let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
-        tracing::debug!("keyring Entry::new failed for audit verify HMAC key");
-        map_keyring_operation_error(&e, KeyringOperation::Construct, &entry_ref.service)
-    })?;
-
-    let secret_b64 = Zeroizing::new(entry.get_password().map_err(|e| {
-        tracing::debug!("get_password failed for audit verify HMAC key");
-        map_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service)
-    })?);
-
-    let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(secret_b64.as_bytes()).map_err(|_| {
-        tracing::debug!("audit verify HMAC key base64 decode failed");
-        WalletError::Internal(InternalError::UnexpectedState {
-            detail: "audit.key_decode_failed: audit HMAC key is not valid base64".to_owned(),
-        })
-    })?);
-
-    if decoded.len() != 32 {
-        return Err(WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "audit.key_length_error: audit HMAC key must be 32 bytes, got {}",
-                decoded.len()
-            ),
-        }));
-    }
-
-    owner_key::refuse_owner_public_key(
-        decoded.as_slice(),
-        &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
-        stellar_agent_network::keyring::AUDIT_KEY_FIELD,
-    )?;
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(decoded.as_slice());
-    Ok(key)
-}
-
-/// Checks that the parent directory of `path` is owned by the invoking user.
-///
-/// Used on Unix to reject audit log paths whose parent directory is owned by
-/// a different UID — such a directory could be used to substitute log files or
+/// Refuses a log whose directory belongs to another user, who could replace the log or its
 /// sidecars.
-///
-/// On Windows this function is not compiled (NTFS ACLs are used instead; see
-/// the `#[cfg(unix)]` call site in [`run`]).
-///
-/// # Errors
-///
-/// Returns a human-readable error string when:
-/// - The path has no parent directory component.
-/// - The parent directory's metadata cannot be read.
-/// - The parent directory's owner UID does not match the invoking user's UID.
 #[cfg(unix)]
-fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
+fn check_parent_owner(path: &std::path::Path) -> Result<(), VerifyFailure> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| "audit log path must have a parent directory component".to_owned())?;
+    let parent = effective_parent(path).map_err(|_| VerifyFailure::Raw {
+        code: "audit.path_contract",
+        message: "audit log path must not be a root or empty path".to_owned(),
+    })?;
+    let meta = std::fs::metadata(parent).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => verify_failure(&VerifyError::LogNotFound),
+        _ => VerifyFailure::Raw {
+            code: "audit.io_error",
+            message: format!("audit.io_error: cannot read parent directory metadata: {e}"),
+        },
+    })?;
 
-    let meta = std::fs::metadata(parent)
-        .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;
-
-    // Declare `geteuid` via the Rust 2024 `unsafe extern "C" { safe fn ... }`
-    // pattern: the FFI declaration carries the `unsafe extern` qualifier (the
-    // linker contract is unsafe), but `safe fn` asserts the call itself is
-    // sound and lets us invoke it without an `unsafe` expression at the call
-    // site.  This avoids both an inline `unsafe { ... }` block and a direct
-    // `libc::geteuid()` call (which is itself `unsafe fn` and would still
-    // require an `unsafe` block + `#[allow(unsafe_code)]`).
+    // `unsafe extern` covers the declaration of the C function, and `safe fn` states that calling
+    // it is sound.
     //
-    // SAFETY: POSIX-mandated signature; `geteuid()` takes no arguments,
-    // cannot fail, and does not interact with Rust's memory model.  Narrowly
-    // scoped to this function's path-owner check.
+    // SAFETY: POSIX defines this signature. `geteuid()` takes no arguments, cannot fail and touches
+    // no memory of the program.
     #[allow(
         unsafe_code,
         reason = "POSIX geteuid() is infallible; the `safe fn` declaration in the \
@@ -669,18 +497,20 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     let dir_uid = meta.uid();
 
     if invoking_uid != dir_uid {
-        return Err(format!(
-            "audit.path_owner_mismatch: parent directory of log file is owned by \
-             UID {dir_uid} but the invoking user is UID {invoking_uid}; \
-             refusing to verify a log whose directory is not owned by the current user"
-        ));
+        return Err(VerifyFailure::Raw {
+            code: "audit.path_owner_mismatch",
+            message: format!(
+                "audit.path_owner_mismatch: parent directory of log file is owned by \
+                 UID {dir_uid} but the invoking user is UID {invoking_uid}; \
+                 refusing to verify a log whose directory is not owned by the current user"
+            ),
+        });
     }
 
     Ok(())
 }
 
-/// Preserves each verifier code and its diagnostic text in the envelope.
-/// A missing log carries the validation message with its remediation.
+/// Keeps the code of the verifier. A missing log gets the validation error that says what to do.
 fn verify_failure(err: &VerifyError) -> VerifyFailure {
     match err {
         VerifyError::LogNotFound => VerifyFailure::Wallet(WalletError::Validation(
@@ -693,28 +523,6 @@ fn verify_failure(err: &VerifyError) -> VerifyFailure {
     }
 }
 
-/// Writes the envelope to stdout in the requested format.
-///
-/// All variants currently emit compact JSON (JSON is the default and only
-/// stable format; future variants will extend this match).
-fn emit_envelope<T: Serialize>(envelope: &Envelope<T>, _format: OutputFormat) {
-    // `#[non_exhaustive]` on `OutputFormat` — future variants default to JSON.
-    // The explicit `Json` arm and the wildcard arm are byte-identical, so they
-    // collapse to a single emit path.
-    #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-    match envelope.to_json_compact() {
-        Ok(json) => println!("{json}"),
-        Err(e) => {
-            #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-            {
-                eprintln!("stellar-agent: JSON serialisation failed: {e}");
-            }
-        }
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -724,6 +532,7 @@ mod tests {
         reason = "test-only"
     )]
     use super::*;
+    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use keyring_core::Entry as KeyringEntry;
     use serial_test::serial;
@@ -741,13 +550,30 @@ mod tests {
 
     #[test]
     fn no_profile_inputs_skip_hmac_and_anchor() {
-        let inputs = resolve_profile_inputs(None, std::path::Path::new("audit.jsonl"))
-            .expect("no profile is needed for hash-chain verification");
+        let inputs = ResolvedVerifyInputs::chain_only();
         assert!(inputs.hmac_key.is_none());
         assert!(inputs.anchor.is_none());
         assert_eq!(
             inputs.anchor_skip_reason.as_deref(),
             Some("no --profile supplied; the tip anchor is held per profile")
+        );
+    }
+
+    /// A root path has no parent, so the owner check refuses it before any
+    /// metadata read.
+    #[cfg(unix)]
+    #[test]
+    fn check_parent_owner_refuses_a_root_path() {
+        let error = verify_to_result(&VerifyArgs {
+            log_path: Some("/".into()),
+            profile: None,
+            output: OutputFormat::DEFAULT,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, VerifyFailure::Raw {code: "audit.path_contract", message}
+            if message == "audit log path must not be a root or empty path"),
+            "{error:?}"
         );
     }
 
@@ -776,7 +602,7 @@ mod tests {
         make_writer_and_entries(path.clone(), 3, None);
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -790,7 +616,7 @@ mod tests {
         let path = dir.path().join("nonexistent.jsonl");
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -805,7 +631,7 @@ mod tests {
         std::fs::File::create(&path).unwrap();
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -840,7 +666,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn load_audit_hmac_key_rejects_wrong_length_key() {
+    fn a_wrong_length_audit_key_refuses_with_the_audit_text() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -860,78 +686,19 @@ mod tests {
             .set_password(&URL_SAFE_NO_PAD.encode([0x42u8; 31]))
             .unwrap();
 
-        let Err(err) = load_audit_hmac_key(&profile, "test-profile") else {
+        let Err(err) = resolve_profile_inputs_with_profile(
+            &profile,
+            "test-profile",
+            &profile.audit_log_path,
+            BindingHistory::NotRecorded,
+        ) else {
             panic!("the load refuses");
         };
-        assert!(
-            matches!(
-                err,
-                WalletError::Internal(InternalError::UnexpectedState { .. })
-            ),
-            "expected UnexpectedState for wrong-length key, got {err:?}"
+        assert_eq!(
+            err.to_string(),
+            "unexpected internal state: audit.key_length_error: audit HMAC key must be 32 bytes, \
+             got 31"
         );
-    }
-
-    /// An audit key equal to the owner public key in the older form refuses
-    /// with the owner code naming the field. A G-strkey owner value is refused
-    /// by the length rule, and an owner-namespace coordinate refuses before
-    /// any read.
-    #[test]
-    #[serial]
-    fn load_audit_hmac_key_refuses_owner_key_forms() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use stellar_agent_core::profile::schema::KeyringEntryRef;
-        stellar_agent_test_support::keyring_mock::install().ok();
-        let name = "audit-verify-owner";
-        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
-        let put = |entry_ref: &KeyringEntryRef, value: &str| {
-            KeyringEntry::new(&entry_ref.service, &entry_ref.account)
-                .unwrap()
-                .set_password(value)
-                .unwrap();
-        };
-        let older_form = URL_SAFE_NO_PAD.encode([0x3d_u8; 32]);
-        put(&profile.audit_log_hash_chain_key_id, &older_form);
-        assert!(load_audit_hmac_key(&profile, name).is_ok());
-        put(&KeyringEntryRef::default_owner_key(name), &older_form);
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(
-            err.to_string().contains("audit_log_hash_chain_key_id"),
-            "{err}"
-        );
-
-        put(
-            &profile.audit_log_hash_chain_key_id,
-            &stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x3d; 32]),
-        );
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert!(err.to_string().contains("got 42"), "{err}");
-
-        profile.audit_log_hash_chain_key_id =
-            KeyringEntryRef::new("stellar-agent-owner-B", "default");
-        stellar_agent_test_support::keyring_mock::inject_error(
-            "stellar-agent-owner-B",
-            "default",
-            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
-        )
-        .unwrap();
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(matches!(
-            KeyringEntry::new("stellar-agent-owner-B", "default")
-                .unwrap()
-                .get_password(),
-            Err(keyring_core::Error::PlatformFailure(_))
-        ));
     }
 
     /// A non-interactive Windows session (the `ERROR_NO_SUCH_LOGON_SESSION`
@@ -981,8 +748,8 @@ mod tests {
         profile
     }
 
-    /// A failed entry construction emits its event without the keyring
-    /// service, and the refusal holds no service.
+    /// A failed entry construction leaves the keyring service out of the log
+    /// and out of the refusal.
     #[test]
     #[serial]
     fn entry_construction_failure_holds_no_service() {
@@ -997,10 +764,6 @@ mod tests {
         });
         stellar_agent_test_support::keyring_mock::install().ok();
 
-        assert!(
-            logs.contains("keyring Entry::new failed for audit verify HMAC key"),
-            "{logs}"
-        );
         assert!(!logs.contains("credmarker7"), "{logs}");
         let Some(Err(err)) = result else {
             panic!("the load refuses");
@@ -1030,7 +793,7 @@ mod tests {
         });
 
         assert!(
-            logs.contains("audit verify HMAC key base64 decode failed"),
+            logs.contains("stored 32-byte secret base64 decode failed"),
             "{logs}"
         );
         assert!(!logs.contains("Invalid symbol"), "{logs}");
@@ -1177,7 +940,7 @@ mod tests {
                         tmp_path: "audit.tmp".into(),
                         size_bytes: 1,
                     },
-                    recovery_hint: "recovery runbook".to_owned(),
+                    recovery_hint: "test hint".to_owned(),
                 },
                 "audit.partial_rotation",
             ),
@@ -1321,7 +1084,7 @@ mod tests {
         make_writer_and_entries(path.clone(), 2, None);
 
         let args = VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -1356,9 +1119,15 @@ mod tests {
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
             .expect("seed audit key");
 
-        let resolved = resolve_profile_inputs_with_profile(&profile, "anchor-scope", &other_log)
-            .expect("a mismatched path is reported, not refused");
+        let resolved = resolve_profile_inputs_with_profile(
+            &profile,
+            "anchor-scope",
+            &other_log,
+            BindingHistory::NotRecorded,
+        )
+        .expect("a mismatched path is reported, not refused");
         assert!(resolved.anchor.is_none());
+        assert!(resolved.outbox_check.is_none());
         let reason = resolved
             .anchor_skip_reason
             .expect("a skipped check must say why");
@@ -1387,8 +1156,13 @@ mod tests {
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
             .expect("seed audit key");
 
-        let resolved = resolve_profile_inputs_with_profile(&profile, "anchor-absent", &path)
-            .expect("an unanchored log verifies as a plain chain walk");
+        let resolved = resolve_profile_inputs_with_profile(
+            &profile,
+            "anchor-absent",
+            &path,
+            BindingHistory::NotRecorded,
+        )
+        .expect("an unanchored log verifies as a plain chain walk");
         assert!(resolved.anchor.is_none());
         assert!(
             resolved
@@ -1404,8 +1178,7 @@ mod tests {
         profile: &Profile,
         name: &str,
     ) -> Result<AuditVerifyResult, VerifyFailure> {
-        let inputs = resolve_profile_inputs_with_profile(profile, name, &profile.audit_log_path)?;
-        verify_resolved(&profile.audit_log_path, inputs)
+        verify_path(&profile.audit_log_path, Some((name, profile)), true, None)
     }
 
     /// Keeps the first `entries` lines of the log at `path`.
@@ -1419,7 +1192,8 @@ mod tests {
     /// written under that key, so every file carries a verifying chain-root
     /// sidecar, with no tip anchor stored.
     fn keyed_unanchored_profile(name: &str, dir: &std::path::Path, entries: usize) -> Profile {
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = dir.join("audit.jsonl");
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1529,11 +1303,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let profile = binding_profile("verify-quickstart", dir.path());
 
-        let plain = verify_resolved(
-            &profile.audit_log_path,
-            resolve_profile_inputs(None, &profile.audit_log_path).expect("no profile"),
-        )
-        .expect("the chain walk passes");
+        let plain = verify_resolved(&profile.audit_log_path, ResolvedVerifyInputs::chain_only())
+            .expect("the chain walk passes");
         assert_eq!(plain.entries_verified, 1);
         assert_eq!(plain.anchor.status, "not_checked");
 
@@ -1549,7 +1320,8 @@ mod tests {
     fn binding_profile(name: &str, dir: &std::path::Path) -> Profile {
         let path = dir.join("audit.jsonl");
         make_writer_and_entries(path.clone(), 1, None);
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = path;
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1579,11 +1351,7 @@ mod tests {
             .store(&recorded)
             .expect("record a binding for another path");
 
-        let Err(err) = resolve_profile_inputs_with_profile(
-            &profile,
-            "verify-binding",
-            &profile.audit_log_path,
-        ) else {
+        let Err(VerifyFailure::Wallet(err)) = verify_profile_log(&profile, "verify-binding") else {
             panic!("a changed binding refuses");
         };
         assert_eq!(err.code(), "audit.log_binding_changed");
@@ -1601,10 +1369,9 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().expect("mock keyring store");
         let dir = TempDir::new().unwrap();
-        let profile = binding_profile("verify-absent", dir.path());
+        let profile = keyed_unanchored_profile("verify-absent", dir.path(), 0);
 
-        resolve_profile_inputs_with_profile(&profile, "verify-absent", &profile.audit_log_path)
-            .expect("an absent binding proceeds");
+        verify_profile_log(&profile, "verify-absent").expect("an absent binding proceeds");
         assert!(
             recorded_binding("verify-absent").is_none(),
             "verify records no binding"
@@ -1614,8 +1381,61 @@ mod tests {
         stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile("verify-absent")
             .store(&expected)
             .expect("record");
-        resolve_profile_inputs_with_profile(&profile, "verify-absent", &profile.audit_log_path)
-            .expect("an equal binding proceeds");
+        verify_profile_log(&profile, "verify-absent").expect("an equal binding proceeds");
+    }
+
+    #[test]
+    #[serial]
+    fn only_a_profile_without_audit_evidence_can_skip_verification() {
+        use crate::common::test_support::tree;
+        use stellar_agent_core::audit_log::{AuditBinding, test_helpers::enroll_carriers};
+        use stellar_agent_network::keyring::KeyringAuditBindingStore;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let name = "audit-setup";
+        let path = home.path().join("audit.jsonl");
+        let profile = Profile::builder_testnet_named(name, name, "acct", "n", "a")
+            .audit_log_path(&path)
+            .build();
+        KeyringAuditBindingStore::for_profile(name)
+            .store(&AuditBinding::for_profile(&profile))
+            .unwrap();
+        let check = || {
+            let before = tree(home.path());
+            let result = check_profile_log(&profile, name);
+            assert_eq!(tree(home.path()), before);
+            result
+        };
+        assert!(!check().unwrap());
+        let coord = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
+            .unwrap();
+        for suffix in ["root_hmac", "outbox", "pruned", "20260101T000000000"] {
+            let evidence = path.with_added_extension(suffix);
+            std::fs::write(&evidence, b"").unwrap();
+            assert!(check().is_err(), "{suffix}");
+            std::fs::remove_file(evidence).unwrap();
+        }
+        let store = KeyringTipAnchorStore::new(coord, &path);
+        enroll_carriers(&path, &store).unwrap();
+        assert!(matches!(
+            check(),
+            Err(VerifyFailure::Raw {
+                code: "audit.log_not_found",
+                ..
+            })
+        ));
+        let anchor = store.anchor_entry_ref();
+        keyring_mock::inject_error(
+            &anchor.service,
+            &anchor.account,
+            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("store locked"))),
+        )
+        .unwrap();
+        assert!(
+            matches!(check(), Err(VerifyFailure::Wallet(error)) if error.code() == "auth.keyring_platform_error")
+        );
     }
 
     #[test]
@@ -1638,11 +1458,8 @@ mod tests {
         )
         .expect("inject");
 
-        let Err(err) = resolve_profile_inputs_with_profile(
-            &profile,
-            "verify-read-error",
-            &profile.audit_log_path,
-        ) else {
+        let Err(VerifyFailure::Wallet(err)) = verify_profile_log(&profile, "verify-read-error")
+        else {
             panic!("a read error fails closed");
         };
         assert_eq!(
@@ -1684,6 +1501,75 @@ mod tests {
         );
     }
 
+    fn saved_profile_args(home: &std::path::Path, name: &str, profile: &Profile) -> VerifyArgs {
+        stellar_agent_core::profile::loader::save_new_to_dir(name, profile, &home.join("profiles"))
+            .unwrap();
+        VerifyArgs {
+            log_path: None,
+            profile: Some(name.into()),
+            output: OutputFormat::DEFAULT,
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn profile_log_missing_names_the_profile() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let name = "missing-log";
+        let profile = binding_profile(name, home.path());
+        std::fs::remove_file(&profile.audit_log_path).unwrap();
+        let args = saved_profile_args(home.path(), name, &profile);
+        let missing = "missing-directory";
+        let absent = Profile::builder_testnet_named(missing, missing, "acct", "n", "a")
+            .audit_log_path(home.path().join("missing/audit.jsonl"))
+            .build();
+        for (args, path) in [
+            (args, &profile.audit_log_path),
+            (
+                saved_profile_args(home.path(), missing, &absent),
+                &absent.audit_log_path,
+            ),
+        ] {
+            let name = args.profile.as_deref().unwrap();
+            let error = verify_to_result(&args).unwrap_err();
+            let VerifyFailure::Raw { code, message } = error else {
+                panic!("unexpected verification failure: {error:?}");
+            };
+            assert_eq!(code, "audit.log_not_found");
+            assert_eq!(
+                message,
+                format!(
+                    "the audit log of profile '{name}' does not exist at {}; see {AUDIT_RECOVERY_GUIDE}",
+                    path.display()
+                )
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn derived_log_refuses_a_foreign_parent_before_keyring_access() {
+        use std::os::unix::fs::MetadataExt as _;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        if std::fs::metadata("/").unwrap().uid() == home.path().metadata().unwrap().uid() {
+            return;
+        }
+        let _guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let name = "foreign-parent";
+        let profile = Profile::builder_testnet_named(name, name, "acct", "n", "a")
+            .audit_log_path(PathBuf::from("/audit.jsonl"))
+            .build();
+        let args = saved_profile_args(home.path(), name, &profile);
+        let error = verify_to_result(&args).unwrap_err();
+        assert!(
+            matches!(&error, VerifyFailure::Raw { code: "audit.path_owner_mismatch", message } if message.starts_with("audit.path_owner_mismatch: parent directory of log file is owned by UID ")),
+            "{error:?}"
+        );
+    }
+
     /// `audit verify --profile` reports both entry-tag fields on a log whose
     /// tags are in force, and a chained row without a tag past the boundary
     /// fails with `audit.entry_tag_invalid`.
@@ -1696,7 +1582,8 @@ mod tests {
         keyring_mock::install().expect("mock keyring store");
         let dir = TempDir::new().unwrap();
         let name = "verify-entry-tags";
-        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct").build();
+        let mut profile =
+            Profile::builder_testnet_named(name, name, "acct", "n-svc", "n-acct").build();
         profile.audit_log_path = dir.path().join("audit.jsonl");
         let coord = profile.audit_log_hash_chain_key_id.clone();
         stellar_agent_network::keyring::rotate_keyring_secret_32(&coord.service, &coord.account)
@@ -1724,7 +1611,15 @@ mod tests {
                 .expect("append");
         }
 
-        let result = verify_profile_log(&profile, name).expect("the tagged log verifies");
+        let mut args = saved_profile_args(storage_sandbox.path(), name, &profile);
+        let result = verify_to_result(&args).expect("the tagged log verifies");
+        assert_eq!(result.anchor.status, "verified");
+        assert_eq!(result.outbox_pending, Some(0));
+        args.log_path = Some(profile.audit_log_path.clone());
+        assert_eq!(
+            serde_json::to_value(verify_to_result(&args).unwrap()).unwrap(),
+            serde_json::to_value(&result).unwrap()
+        );
         let json = serde_json::to_value(&result).expect("serialize");
         assert_eq!(json["entry_tags_verified"], true);
         assert_eq!(json["entry_tags_boundary"]["file"], "audit.jsonl");
@@ -1811,7 +1706,7 @@ mod tests {
         append_to_outbox(&path, b"{\"ts\":\"torn");
 
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1839,7 +1734,7 @@ mod tests {
         append_to_outbox(&path, b"not an audit entry\n");
 
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1860,7 +1755,7 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         make_writer_and_entries(path.clone(), 1, None);
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -1890,7 +1785,7 @@ mod tests {
             ),
         );
         let args = || VerifyArgs {
-            log_path: path.clone(),
+            log_path: Some(path.clone()),
             profile: None,
             output: OutputFormat::DEFAULT,
         };
@@ -1951,13 +1846,15 @@ mod tests {
                 )
                 .unwrap();
         }
+        let args = saved_profile_args(storage_sandbox.path(), name, &profile);
+        assert_eq!(verify_to_result(&args).unwrap().outbox_pending, Some(2));
         let bytes = std::fs::read_to_string(outbox.path()).unwrap();
         std::fs::write(
             outbox.path(),
             bytes.split_inclusive('\n').skip(1).collect::<String>(),
         )
         .unwrap();
-        let error = verify_profile_log(&profile, name).unwrap_err();
+        let error = verify_to_result(&args).unwrap_err();
         assert!(
             matches!(error, VerifyFailure::Wallet(ref e) if e.code() == "audit.outbox_rows_missing" && e.message().starts_with("audit.outbox_rows_missing")),
             "{error:?}"
@@ -1988,17 +1885,31 @@ mod tests {
         );
     }
 
-    /// An outbox that cannot be read fails the profile's verification with
-    /// `audit.io_error`, the code of a file the verifier cannot read.
+    /// An outbox file that cannot be opened fails the profile's verification with
+    /// `audit.io_error`, the code of a file the verifier cannot read. The
+    /// refusal is made here, because a file mode stops no privileged user.
+    #[test]
+    fn verify_reports_an_unreadable_outbox_as_io_error() {
+        let refusal = WriterError::Io(std::io::ErrorKind::PermissionDenied.into());
+        let error = outbox_commitment_failure(&refusal, "verify-outbox-unreadable");
+        assert!(
+            matches!(error, VerifyFailure::Raw { code: "audit.io_error", ref message }
+                if message.starts_with("audit.io_error: the audit outbox")),
+            "{error:?}"
+        );
+    }
+
+    /// A directory in the outbox's place fails the profile's verification as an
+    /// unusable outbox, and not as a file the verifier cannot read.
     #[test]
     #[serial]
-    fn verify_reports_an_unreadable_outbox_as_io_error() {
+    fn verify_reports_a_directory_at_the_outbox_path_as_unusable() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let name = "verify-outbox-unreadable";
+        let name = "verify-outbox-directory";
         let profile = keyed_unanchored_profile(name, dir.path(), 0);
         std::fs::create_dir(stellar_agent_core::audit_log::outbox_path(
             &profile.audit_log_path,
@@ -2006,8 +1917,9 @@ mod tests {
         .unwrap();
         let error = verify_profile_log(&profile, name).unwrap_err();
         assert!(
-            matches!(error, VerifyFailure::Raw { code: "audit.io_error", ref message }
-                if message.starts_with("audit.io_error: the audit outbox")),
+            matches!(error, VerifyFailure::Wallet(ref e)
+                if e.to_string().contains("audit.outbox_unusable")
+                    && e.to_string().contains("not a regular file")),
             "{error:?}"
         );
     }
@@ -2071,9 +1983,7 @@ mod tests {
             ))),
         )
         .unwrap();
-        let Err(error) =
-            resolve_profile_inputs_with_profile(&profile, name, &profile.audit_log_path)
-        else {
+        let Err(VerifyFailure::Wallet(error)) = verify_profile_log(&profile, name) else {
             panic!("a refused anchor read fails the verification");
         };
         assert_eq!(error.code(), "auth.keyring_platform_error", "{error}");
@@ -2087,7 +1997,7 @@ mod tests {
         queue_consent(&path, "lost");
         std::fs::remove_file(stellar_agent_core::audit_log::outbox_path(&path)).unwrap();
         let result = verify_to_result(&VerifyArgs {
-            log_path: path,
+            log_path: Some(path),
             profile: None,
             output: OutputFormat::DEFAULT,
         })
@@ -2096,18 +2006,20 @@ mod tests {
         assert_eq!(result.outbox_pending, Some(0));
     }
 
-    /// The refusal event for an absent profile names the failure class and
-    /// never the requested profile name.
+    /// The refusal event for an absent profile names the failure class under
+    /// the verb's log target and never the requested profile name. The loader
+    /// receives the requested name, not the default one.
     #[test]
     #[serial]
     fn absent_profile_refusal_log_omits_the_requested_name() {
         use crate::common::refusal_log_fixture::{
             ABSENT_PROFILE_MARKER, assert_refusal_omits_requested_profile,
-            capture_absent_profile_refusal,
+            capture_absent_profile_refusal, write_malformed_default_profile,
         };
         let (code, logs) = capture_absent_profile_refusal(|home| {
+            write_malformed_default_profile(home);
             let args = VerifyArgs {
-                log_path: home.join("audit.jsonl"),
+                log_path: Some(home.join("audit.jsonl")),
                 profile: Some(ABSENT_PROFILE_MARKER.to_owned()),
                 output: OutputFormat::DEFAULT,
             };
@@ -2116,7 +2028,7 @@ mod tests {
         assert_refusal_omits_requested_profile(
             code,
             &logs,
-            "profile access refused for audit verify",
+            "stellar_agent::commands::audit::verify: profile access refused for audit verify",
         );
     }
 
@@ -2154,7 +2066,10 @@ mod tests {
                 tip.end_offset,
             ))
             .unwrap();
+        let missing = dir.path().join("unbound.jsonl.outbox.lock");
+        assert!(!missing.exists());
         let error = verify_profile_log(&unbound, unbound_name).unwrap_err();
+        assert!(!missing.exists());
         assert!(
             matches!(
                 error,
@@ -2171,6 +2086,12 @@ mod tests {
         let outbox_lock = dir.path().join("audit.jsonl.outbox.lock");
         let retired = dir.path().join("audit.jsonl.outbox.lock.moved");
         std::fs::rename(&outbox_lock, &retired).unwrap();
+        let error = verify_profile_log(&replaced, replaced_name).unwrap_err();
+        assert!(
+            matches!(error, VerifyFailure::Wallet(ref e) if e.code() == "audit.carrier_replaced"),
+            "{error:?}"
+        );
+        assert!(!outbox_lock.exists());
         std::fs::write(&outbox_lock, b"").unwrap();
         let error = verify_profile_log(&replaced, replaced_name).unwrap_err();
         assert!(

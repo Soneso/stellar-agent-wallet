@@ -78,10 +78,10 @@ fn effects(run: &Run) -> (u32, usize, usize) {
 /// conflict before proof verification.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_policy() {
-    use crate::tools::mainnet_presence_tests::{
+    use crate::tools::presence_tests::{
         Diagnostics, FORGED, FORGED_PROOF_REFUSAL, assert_uniform, forge,
     };
     let mut run = outer_consent_run().await;
@@ -90,9 +90,9 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     for forged in FORGED {
         let context = format!("{forged:?}");
         let (mut commit, entry) = queued(&run).await;
-        run.f.attest(&entry);
+        run.f.attest_unrecorded(&entry);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = forge(&run.f, &entry.approval_nonce, forged).into();
+        forge(&run.f, &entry.approval_nonce, forged);
         let before = effects(&run);
         let result = run.commit_route(commit, true).await;
         assert_uniform(&context, &result);
@@ -103,7 +103,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 
     let (mut commit, entry) = queued(&run).await;
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit.clone(), true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     assert_eq!(run.control.sent().len(), 1);
@@ -114,24 +114,21 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 
     let (mut stale, entry) = queued(&run).await;
     stale["approval_nonce"] = entry.approval_nonce.clone().into();
-    stale["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     super::super::common::tests::mainnet::Fixture::write_policy(
         &run.f.raw.replace("sequence = 7", "sequence = 8"),
     );
     let before = effects(&run);
     let refused = run.commit_route(stale.clone(), true).await;
     assert_eq!(
-        refused["error"]["code"], "network.mainnet_write_forbidden",
+        refused["error"]["code"], "network.protected_write_refused",
         "the running server: {refused}"
     );
     assert_eq!(effects(&run), before, "the running server signs nothing");
     run.restart();
     let refused = run.commit_route(stale, true).await;
     assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(
-        refused["error"]["code"], "operation.business_id_conflict",
-        "re-signed policy: {refused}"
-    );
+    super::super::canonical_commit_tests::assert_resigned(&refused);
     assert_eq!(effects(&run), before, "the restarted server signs nothing");
     assert_eq!(
         durable(&run, &entry.approval_nonce).state,
@@ -145,7 +142,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 /// the committed transaction while retaining its operations and memo.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_toolset_first_record_binds_the_stored_intent() {
     let run = outer_consent_run().await;
@@ -179,7 +176,7 @@ async fn a_toolset_first_record_binds_the_stored_intent() {
     run.grant(args["destination"].as_str().unwrap());
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+    run.f.attest(&entries[0]);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
@@ -219,7 +216,7 @@ fn windows(record: &stellar_agent_network::policy_state::WireApproval) -> (u64, 
 /// restart, and a repeat then sends nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_toolset_approval_keeps_its_state_and_windows_across_restart() {
     let mut run = outer_consent_run().await;
@@ -234,7 +231,7 @@ async fn a_toolset_approval_keeps_its_state_and_windows_across_restart() {
     assert_eq!(durable(&run, &nonce), waiting, "the waiting record");
 
     commit["approval_nonce"] = nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let consented = durable(&run, &nonce);
     assert_eq!(consented.state, ApprovalState::Pending);
     assert_eq!(windows(&consented).0, waiting.waiting_expires_at_ms);
@@ -302,7 +299,7 @@ fn value_rows(run: &Run) -> Vec<Value> {
 /// cell's CLI ref drives.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_revoked_approval_refuses_the_toolset_commit() {
     use stellar_agent_network::policy_state::approvals::ApprovalRecorder;
@@ -310,7 +307,7 @@ async fn a_revoked_approval_refuses_the_toolset_commit() {
     run.grant(run.f.envelope.destination());
     let (mut commit, entry) = queued(&run).await;
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let record = durable(&run, &entry.approval_nonce);
     {
         let server = &run.f.server;
@@ -352,7 +349,7 @@ async fn a_revoked_approval_refuses_the_toolset_commit() {
 /// row, seed read or send.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
     use stellar_agent_network::policy_state::{
@@ -454,16 +451,16 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
 /// attestation sends once and spends the approval.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
-    use crate::tools::mainnet_presence_tests::{signed_origin_consent, signed_origin_policy};
+    use crate::tools::presence_tests::{signed_origin_consent, signed_origin_policy};
     let mut run = outer_consent_run().await;
     super::super::common::tests::mainnet::Fixture::write_policy(&signed_origin_policy(&run.f.raw));
     run.restart();
     run.grant(run.f.envelope.destination());
     let (mut commit, entry) = queued(&run).await;
-    let blob = signed_origin_consent(&run.f, &entry);
+    signed_origin_consent(&run.f, &entry);
     let consents: Vec<_> = rows(&run, "approval_attested")
         .into_iter()
         .filter(|row| row["origin"] == "serve-remote")
@@ -475,7 +472,6 @@ async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
             .starts_with(consents[0]["nonce_prefix"].as_str().unwrap())
     );
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = blob.into();
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     assert_eq!(run.control.sent().len(), 1);
@@ -521,7 +517,7 @@ async fn operation_status(run: &Run, business_id: &str) -> Value {
 /// and the attempt's recovery result with its next action, `TargetedStatus`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_reports_its_operation_and_next_step() {
     let run = Run::with_policy(
@@ -546,7 +542,7 @@ async fn the_toolset_commit_reports_its_operation_and_next_step() {
     assert_eq!(operation["approval"]["state"], "pending", "{waiting}");
 
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["error"]["code"], "submission.tx_timeout", "{sent}");
     let tx_hash = sent["error"]["details"]["tx_hash"].clone();
@@ -659,7 +655,7 @@ async fn assert_refused_before_the_nonce(run: &Run, case: &str, nonce_reads: u32
 /// free.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_takes_its_locks_across_processes_in_order() {
     use std::io::Write as _;
@@ -877,7 +873,7 @@ fn bucket_rows(run: &Run) -> std::collections::BTreeMap<String, usize> {
 /// commit, and the refusal adds none.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_sizes_its_second_payment_from_persisted_accounting() {
     let mut failures = Vec::new();

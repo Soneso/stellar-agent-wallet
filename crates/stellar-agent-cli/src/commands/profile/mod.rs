@@ -1,293 +1,288 @@
-//! `stellar-agent profile` subcommand group.
-//!
-//! Parent module for all profile-management subcommands.  Provides:
-//!
-//! - [`init`] — create and persist a new profile TOML.
-//! - [`list`] — list known profile names from the OS-conventional profile directory.
-//! - [`show`] — print a profile's resolved configuration (excluding keyring
-//!   secrets, which are never stored in the TOML).
-//! - [`migrate`] — invoke the schema migration for a named profile.
-//! - [`enroll_signer`] — import an operator-held ed25519 seed into the
-//!   profile's MCP signer keyring entry.
-//! - [`enroll_owner_key`] — enroll the policy-file owner ed25519 PUBLIC key.
-//! - [`enroll_rpc_credential`]: store an RPC provider key in the keyring and
-//!   name it in the role's provider record.
-//! - [`sign_policy`] — sign a V1 policy file with the owner key.
-//! - [`add_counterparty`]: add one payment recipient to a profile's policy.
-//! - [`rotate_nonce_key`] — rotate the HMAC nonce key for a profile.
-//! - [`rotate_attestation_key`] — rotate the approval-spine attestation HMAC
-//!   key.
-//! - [`rotate_audit_key`] — rotate the hash-chain audit-log root-signature
-//!   HMAC key.
-//! - [`rotate_counterparty_key`] — rotate the `stellar.toml` cache-integrity
-//!   HMAC key.
-//! - [`halt`]: `halt` and `resume`, the per-profile emergency stop.
-//!
-//! # Dispatch
-//!
-//! [`ProfileArgs`] is a `clap` [`Args`] struct with a nested [`ProfileSubcommand`]
-//! enum.  The top-level [`crate::main`] function routes `Commands::Profile(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! `profile` subcommands: the setup, protection, repair and removal of a wallet
+//! profile.
 
-pub mod add_counterparty;
-pub mod apply_fragment;
-pub mod audit_emit;
-pub mod bind_signer;
-pub mod enable_mainnet;
-pub mod enroll_owner_key;
-pub mod enroll_rpc_credential;
-pub mod enroll_signer;
-pub mod halt;
-pub mod init;
-pub mod key_ops;
-pub mod list;
-pub mod migrate;
-pub(super) mod owner_seed;
+mod add_counterparty;
+mod apply_fragment;
+pub(super) mod audit_emit;
+pub(crate) mod bind_signer;
+mod delete;
+pub(crate) mod enable_protections;
+pub(crate) mod enroll_owner_key;
+mod enroll_rpc_credential;
+pub(crate) mod enroll_signer;
+mod halt;
+mod init;
+pub(super) mod key_ops;
+mod list;
+mod migrate;
+mod owner_seed;
 mod policy_authoring;
-pub mod policy_check;
-pub mod reset_mpp_state;
-pub mod reset_window_state;
-pub mod rotate_attestation_key;
-pub mod rotate_audit_key;
-pub mod rotate_counterparty_key;
-pub mod rotate_nonce_key;
-pub mod rotate_policy_state_key;
-pub mod show;
-pub mod sign_policy;
+mod usage;
+pub(super) use policy_authoring::{EnrollmentChanges, EnrollmentPolicy};
+pub(crate) mod policy_check;
+mod reset_mpp_state;
+mod reset_window_state;
+pub(crate) mod rotate_attestation_key;
+pub(crate) mod rotate_audit_key;
+mod rotate_counterparty_key;
+pub(crate) mod rotate_nonce_key;
+mod rotate_policy_state_key;
+mod set_limit;
+mod show;
+pub(crate) mod sign_policy;
 
 use clap::{Args, Subcommand};
 
-/// Arguments for the `profile` subcommand group.
-#[derive(Debug, Args)]
-#[non_exhaustive]
-pub struct ProfileArgs {
-    /// The profile subcommand to run.
-    #[command(subcommand)]
-    pub subcommand: ProfileSubcommand,
+use crate::common::help;
+
+/// Exit code of `profile policy-check` and `profile apply-fragment` for refused
+/// input. Scripts tell it from `1`, which means that the profile or the input
+/// could not be read.
+pub(super) const INVALID_INPUT_EXIT_CODE: i32 = 65;
+
+/// Returns the profile name of a command that takes it as `NAME` or
+/// `--profile`.
+///
+/// The clap group of the command must be `required`. An empty name comes back
+/// otherwise.
+pub(super) fn profile_target<'a>(name: Option<&'a str>, profile: Option<&'a str>) -> &'a str {
+    name.or(profile).unwrap_or_default()
 }
 
-/// Subcommands of `stellar-agent profile`.
+#[derive(Debug, Args)]
+#[non_exhaustive]
+pub(crate) struct ProfileArgs {
+    /// The profile subcommand to run.
+    #[command(subcommand)]
+    pub(crate) subcommand: ProfileSubcommand,
+}
+
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum ProfileSubcommand {
-    /// Validate a policy body from standard input without checking its signature.
+pub(crate) enum ProfileSubcommand {
+    /// Delete a profile with its keys, rules and records.
+    ///
+    /// The wallet lists what goes and what stays, then asks you to type the name in the
+    /// terminal. This cannot be undone: without a copy of the secret key, you can no longer use
+    /// the signer's account. After an interruption, run the command again.
+    Delete(delete::DeleteArgs),
+    /// Check a draft of the rules before you sign it.
+    ///
+    /// Reads the draft from stdin and changes nothing. It does not check the signature.
+    /// Exit code 65 means that the draft is invalid, and 1 that the profile or the input could
+    /// not be read. With `--origin`, a valid draft that names an approval address ends with exit code 3.
     PolicyCheck(policy_check::PolicyCheckArgs),
-    /// Author the policy of a profile.
+    /// Check spending against limits or edit the rules of a profile.
     Policy(PolicyArgs),
-    /// Replace allowed profile fields with a validated standard-input fragment.
+    /// Change settings of a profile from a TOML snippet on stdin.
+    ///
+    /// Only certain settings can be changed this way, and an invalid snippet changes nothing.
+    /// Exit code 65 means that the snippet was refused, and 1 that the profile could not be read
+    /// or written. Notes about the change appear on stderr.
     ApplyFragment(apply_fragment::ApplyFragmentArgs),
-    /// Bind the enrolled signer of a protected profile to its profile and established owner.
+    /// Let the owner confirm the enrolled signer of a protected profile.
+    ///
+    /// The owner signs a statement that this signer works for this profile. Enroll the owner key
+    /// and the signer first. A protected profile cannot send without it.
     BindSigner(bind_signer::BindSignerArgs),
-    /// Bind a named protected profile to this installation and signed policy.
+    /// Switch on the protections of a protected profile.
+    ///
+    /// Ties the rules to this installation and to the endpoints of the profile, so that a copy
+    /// does not work elsewhere. Enroll the owner key and a passkey, confirm the signer,
+    /// and set `oracle_provider_url` first. Review the final version 2 rules and type yes
+    /// to sign them. First use and `--rotate` require `--secret-env`.
+    ///
+    /// `--state` ends with exit code 0 when the protections are on and 3 when they are not.
+    /// An unreadable state or a failed `--check` ends with 1, although the answer has `ok: true`.
     #[command(visible_alias = "enable-mainnet")]
-    EnableProtections(enable_mainnet::EnableMainnetArgs),
-    /// Create and persist a new profile TOML.
+    EnableProtections(enable_protections::EnableProtectionsArgs),
+    /// Create a profile with its wallet keys and, optionally, its signer.
     ///
-    /// Mints a profile with per-profile-derived keyring entry
-    /// references and writes it to `<profile_dir>/<name>.toml`. Mints no key
-    /// material and emits no audit row; the key-writing commands
-    /// (`enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, the
-    /// `rotate-*` subcommands) do that. Refuses if the named profile already
-    /// exists, or if `--network mainnet` is selected without an explicit
-    /// `--rpc-url`. Protected testnet uses schema 3; other profiles use schema 2.
-    /// For protected V1 profiles it also writes the
-    /// policy body of a spending preset and previews its bounds on stderr
-    /// first.
+    /// A protected profile with the engine `v1` gets unsigned spending rules, shown on stderr
+    /// first. The output lists the next steps in order.
+    ///
+    /// When input and error output are a terminal, the wallet asks for the signer's secret key,
+    /// not shown, and for options marked needed; Enter skips the key. Otherwise, use `--secret-env`
+    /// and those options.
+    ///
+    /// After an interruption, run the same command with the same answers. It creates what is
+    /// missing and replaces no key; a message can name another command to run first.
+    ///
+    /// A protected profile that sends needs a name other than `default`. The options from
+    /// `--preset` to `--total-budget` need a protected profile with `v1`.
     Init(init::InitArgs),
-    /// List known profile names.
-    ///
-    /// Reads the OS-conventional profile directory and prints a JSON envelope
-    /// containing an alphabetically sorted array of profile names.
+    /// List the names of all profiles.
     List(list::ListArgs),
-    /// Print a profile's resolved configuration.
+    /// Show the settings of a profile and whether it is halted.
     ///
-    /// Outputs the profile as JSON to stdout.  Keyring secrets are never
-    /// stored in the TOML and therefore never printed here.
+    /// Keys are never shown, and endpoints appear without their path.
     Show(show::ShowArgs),
-    /// Migrate a profile's schema to the current version.
+    /// Update a profile file to the current format.
     ///
-    /// Reads the named profile, applies any pending migrations atomically
-    /// (temp-file + rename), and prints the outcome.
+    /// A file that is already current stays as it is.
     Migrate(migrate::MigrateArgs),
-    /// Enroll the MCP signer seed for a profile.
+    /// Store the key that signs payments for the agent.
     ///
-    /// Reads an `S...` ed25519 secret-key strkey from the environment variable
-    /// named by `--secret-env`, derives its public address, and stores it at the
-    /// profile's `mcp_signer_default` keyring coordinate so MCP tools and the
-    /// keyring-signing CLI verbs can resolve a working signer.  The seed is never
-    /// printed; only the derived public address and keyring coordinate are
-    /// reported.
+    /// The secret key goes from an environment variable into the system keyring, and the profile
+    /// remembers its address. The first key fixes that address: another key is refused until you
+    /// change the address in the profile file. On a protected profile, run `profile
+    /// bind-signer` afterwards; the owner must be registered (`profile enroll-owner-key`).
     EnrollSigner(enroll_signer::EnrollSignerArgs),
-    /// Enroll the policy-file owner PUBLIC key for a profile.
+    /// Register the owner, whose signature makes the rules valid.
     ///
-    /// Derives the owner ed25519 public key from an operator-held `S...` seed
-    /// (read from a named environment variable through the mlock-protected
-    /// ceremony) and stores the PUBLIC key in the platform keyring entry the V1
-    /// policy engine verifies against.  The seed is never stored; the operator
-    /// keeps it offline and signs policy files with `sign-policy`.
+    /// Only the public key is stored. Keep the secret key away from the agent: whoever has it
+    /// can change the rules. To replace the owner of a profile with signed rules, first sign
+    /// them with `profile sign-policy --previous-owner-secret-env`, then run this with
+    /// `--force`.
     EnrollOwnerKey(enroll_owner_key::EnrollOwnerKeyArgs),
-    /// Store an RPC provider key in the keyring for one provider role.
+    /// Store the access key of an RPC provider.
     ///
-    /// Reads the key from a hidden terminal prompt, or from standard input
-    /// with `--stdin`, and stores it at the keyring entry the role's provider
-    /// record names. A record without a reference gains the default reference
-    /// and the placement; nothing else in the profile file changes. The key is
-    /// never printed.
+    /// The profile must already have the endpoint and its `[providers]` section. You type the
+    /// key at a hidden prompt or pass it with `--stdin`. It goes into the system keyring, and
+    /// the profile remembers only where requests carry it.
     EnrollRpcCredential(enroll_rpc_credential::EnrollRpcCredentialArgs),
-    /// Sign a V1 policy file with the owner key.
+    /// Sign the rules of a profile with the owner key.
     ///
-    /// Computes the canonical digest the engine verifies, signs it with the
-    /// owner seed (read from a named environment variable), and writes the
-    /// `[signature]` table into the policy file.  Refuses when the seed does
-    /// not match the enrolled owner key.
+    /// Review the rules shown on stderr and type yes to sign. Without a terminal on stdin and
+    /// stderr, pass `--yes` to skip the question. The preview still appears.
+    ///
+    /// Changed rules count only once they are signed, so run this after every change to the rules
+    /// file. The command refuses rules that the wallet could not use and a key that is not the
+    /// enrolled owner. Once a protected profile has used the new rules, it no longer accepts an
+    /// earlier version. On a protected profile, an action prepared before this signature can
+    /// no longer be sent.
     SignPolicy(sign_policy::SignPolicyArgs),
-    /// Rotate the HMAC nonce key for a profile.
+    /// Replace the key that protects prepared transactions.
     ///
-    /// Generates 32 bytes from `OsRng` and stores them in the platform
-    /// keyring entry for the profile's `mcp_nonce_key_alias`.  All
-    /// outstanding nonces minted with the old key are invalidated.
+    /// On a standard profile, what the agent has prepared but not sent becomes invalid; it must
+    /// prepare it again. A protected profile can still send it; `stellar-agent profile halt`
+    /// stops that.
     RotateNonceKey(rotate_nonce_key::RotateNonceKeyArgs),
-    /// Rotate the approval-spine attestation HMAC key for a profile.
+    /// Replace the key that protects given approvals.
     ///
-    /// Generates 32 bytes from `OsRng` and stores them in the platform
-    /// keyring entry for `attestation_key_id`.  All pending approvals
-    /// (outstanding `stellar-agent approve` sessions) are immediately
-    /// invalidated.
+    /// An approval that you gave and that is not used yet can become invalid; the agent must then
+    /// ask again, on a protected profile with another business ID. Waiting approvals can still be
+    /// answered.
     RotateAttestationKey(rotate_attestation_key::RotateAttestationKeyArgs),
-    /// Rotate the hash-chain audit-log chain-root HMAC key for a profile.
+    /// Replace the key that signs the audit log.
     ///
-    /// Generates 32 bytes from `OsRng` and stores them in the platform
-    /// keyring entry for `audit_log_hash_chain_key_id`. Re-signs every existing
-    /// per-file chain-root sidecar with the new key while holding the audit
-    /// writer's exclusive lock. New audit log files use the new key too.
+    /// The existing log is signed again with the new key and stays valid. Stop the MCP server of
+    /// the profile first. After an interruption, run the command again.
     RotateAuditKey(rotate_audit_key::RotateAuditKeyArgs),
-    /// Rotate the `stellar.toml` cache-integrity HMAC key for a profile.
-    ///
-    /// Generates 32 bytes from `OsRng` and stores them in the platform
-    /// keyring entry for `counterparty_cache_key_id`.  All cached
-    /// `stellar.toml` entries are immediately invalidated and read as absent
-    /// until a refresh rewrites them.  `counterparty refresh <domain>`
-    /// rewrites the entry for that domain.  `counterparty warm-up` refreshes
-    /// only the `HOME_DOMAIN` entries of the policy allowlist.
+    #[command(about = help::ROTATE_COUNTERPARTY_KEY, long_about = help::ROTATE_COUNTERPARTY_KEY_LONG)]
     RotateCounterpartyKey(rotate_counterparty_key::RotateCounterpartyKeyArgs),
-    /// Rotate the persisted policy-window-state HMAC key for a profile.
+    /// Replace the key that protects the spending history.
     ///
-    /// Generates 32 bytes from `OsRng` and stores them in the platform
-    /// keyring entry for `policy_window_state_key_id`. The accumulated
-    /// `per_period_cap` / `rate_limit` window-state store is re-signed under
-    /// the new key so its history is preserved (not invalidated) by
-    /// rotation.
+    /// The history stays, and the limits of the rules count on. A history that was changed from
+    /// outside is refused and cannot be repaired: create a new profile then.
     RotatePolicyStateKey(rotate_policy_state_key::RotatePolicyStateKeyArgs),
-    /// Clear verified policy-window history.
+    /// Clear the spending history, so that the limits start again.
     ///
-    /// An absent file with no protected generation establishes an empty store.
-    /// A profile with a policy pin or an enrolled owner requires
-    /// `--owner-secret-env <VAR>` holding that owner's seed.
-    /// Unverifiable state refuses. No verb recovers unverifiable window state;
-    /// create a profile under a new name instead. The reset is audited.
+    /// Stop the MCP server first. A profile with an owner needs `--owner-secret-env`. The
+    /// command refuses while a payment or an approval is open. Limits on a total amount keep
+    /// their count. A history that was changed from outside cannot be reset: create a new
+    /// profile then.
     ResetWindowState(reset_window_state::ResetWindowStateArgs),
-    /// Recover MPP state with an explicit acknowledgement and an audit row.
+    /// Repair the stored `mpp` authorizations.
     ///
-    /// Carries the records of the snapshot that authenticates and closes
-    /// charges not yet committed; discards the replay history only when no
-    /// snapshot authenticates.
+    /// Use it when the wallet reports that it cannot read them. Readable records stay, and
+    /// authorizations that were not finished are closed. When the file is older than the last known
+    /// state, the newer records are lost, and the answer warns you. When nothing is readable, all records
+    /// are lost, and the wallet no longer knows which payments were settled.
     ResetMppState(reset_mpp_state::ResetMppStateArgs),
-    /// Halt every agent action on a profile until `profile resume` lifts it.
+    /// Stop the agent from signing and sending on a profile at once.
     ///
-    /// Writes the halt marker beside the profile file. From the next call on,
-    /// every MCP tool that is not read-only and every CLI verb that signs or
-    /// submits refuses with `profile.halted`, on a running MCP server too; no
-    /// restart, key change, or policy change is needed. Operator ceremonies,
-    /// approvals, and read-only commands keep working. Writes a
-    /// `profile_halted` audit row after the marker.
+    /// From the next action on, no transaction is signed or sent for this profile, not even by a
+    /// running MCP server. Reading, approving and changing the rules still work. `profile resume`
+    /// ends the stop.
     Halt(halt::HaltArgs),
-    /// Lift a halt set by `profile halt`.
+    /// Let a halted profile act again.
     ///
-    /// Reads the halt marker, writes a `profile_resumed` audit row, then
-    /// removes the marker. A marker that cannot be read, a row that cannot be
-    /// written, or a marker that cannot be removed exits `1` and leaves the
-    /// profile halted. A profile that is not halted is left unchanged and the
-    /// command exits `0`.
+    /// When the command refuses, the profile stays halted. A profile that is not halted stays as
+    /// it is.
     Resume(halt::ResumeArgs),
 }
 
-/// Arguments for the `profile policy` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct PolicyArgs {
+pub(crate) struct PolicyArgs {
     /// The policy subcommand to run.
     #[command(subcommand)]
-    pub subcommand: PolicySubcommand,
+    subcommand: PolicySubcommand,
 }
 
-/// Subcommands of `stellar-agent profile policy`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum PolicySubcommand {
-    /// Add one payment recipient to the profile's policy.
+enum PolicySubcommand {
+    /// Show how much of each rolling limit and total budget is used and left.
+    Usage(usage::UsageArgs),
+    /// Allow payments to one more address.
+    ///
+    /// Signed rules are shown with the change, and the terminal asks for the owner key
+    /// to sign them again. For a draft, follow the signing step in the answer.
+    /// An address that is already allowed changes nothing.
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
+    /// Change a payment limit in the asset named by the rules.
+    ///
+    /// For signed rules, review the summary and enter the owner key in the terminal.
+    /// For a draft, follow the signing step in the answer. A new signature resets the total budget.
+    /// The command can add total or approval-above. It never removes a limit.
+    SetLimit(set_limit::SetLimitArgs),
 }
 
-/// Runs the `profile` subcommand group.
+/// Runs the selected subcommand and returns its exit code.
 ///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &ProfileArgs) -> i32 {
+/// `0` is success and `1` a refusal or failure. `policy-check` and
+/// `apply-fragment` add [`INVALID_INPUT_EXIT_CODE`]. Exit code `3` reports a
+/// state, not an error: `policy-check --origin` and
+/// `enable-protections --state` use it.
+pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
         ProfileSubcommand::Policy(policy) => match &policy.subcommand {
-            PolicySubcommand::AddCounterparty(a) => add_counterparty::run(a).await,
+            PolicySubcommand::Usage(a) => usage::run(a),
+            PolicySubcommand::AddCounterparty(a) => policy_authoring::run(a).await,
+            PolicySubcommand::SetLimit(a) => policy_authoring::run(a).await,
         },
         ProfileSubcommand::ApplyFragment(a) => apply_fragment::run(a),
         ProfileSubcommand::BindSigner(a) => bind_signer::run(a).await,
-        ProfileSubcommand::EnableProtections(a) => enable_mainnet::run(a),
+        ProfileSubcommand::EnableProtections(a) => Box::pin(enable_protections::run(a)).await,
         ProfileSubcommand::Init(a) => init::run(a).await,
-        ProfileSubcommand::List(a) => list::run(a).await,
-        ProfileSubcommand::Show(a) => show::run(a).await,
-        ProfileSubcommand::Migrate(a) => migrate::run(a).await,
+        ProfileSubcommand::Delete(a) => delete::run(&a.name, a.protected).await,
+        ProfileSubcommand::List(a) => list::run(a),
+        ProfileSubcommand::Show(a) => show::run(a),
+        ProfileSubcommand::Migrate(a) => migrate::run(a),
         ProfileSubcommand::EnrollSigner(a) => enroll_signer::run(a).await,
         ProfileSubcommand::EnrollOwnerKey(a) => enroll_owner_key::run(a).await,
         ProfileSubcommand::EnrollRpcCredential(a) => enroll_rpc_credential::run(a),
         ProfileSubcommand::SignPolicy(a) => sign_policy::run(a).await,
-        ProfileSubcommand::RotateNonceKey(a) => rotate_nonce_key::run(a).await,
-        ProfileSubcommand::RotateAttestationKey(a) => rotate_attestation_key::run(a).await,
-        ProfileSubcommand::RotateAuditKey(a) => rotate_audit_key::run(a).await,
-        ProfileSubcommand::RotateCounterpartyKey(a) => rotate_counterparty_key::run(a).await,
-        ProfileSubcommand::RotatePolicyStateKey(a) => rotate_policy_state_key::run(a).await,
+        ProfileSubcommand::RotateNonceKey(a) => rotate_nonce_key::run(a),
+        ProfileSubcommand::RotateAttestationKey(a) => rotate_attestation_key::run(a),
+        ProfileSubcommand::RotateAuditKey(a) => rotate_audit_key::run(a),
+        ProfileSubcommand::RotateCounterpartyKey(a) => rotate_counterparty_key::run(a),
+        ProfileSubcommand::RotatePolicyStateKey(a) => rotate_policy_state_key::run(a),
         ProfileSubcommand::ResetWindowState(a) => reset_window_state::run(a).await,
         ProfileSubcommand::ResetMppState(a) => reset_mpp_state::run(a),
-        ProfileSubcommand::Halt(a) => halt::run_halt(a).await,
-        ProfileSubcommand::Resume(a) => halt::run_resume(a).await,
+        ProfileSubcommand::Halt(a) => halt::run_halt(a),
+        ProfileSubcommand::Resume(a) => halt::run_resume(a),
     }
 }
 
 impl ProfileArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// Returns the profile name that the invocation gives, for the startup
+    /// advisory, which scans the audit log of that profile.
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
-    ///
-    /// The positional-or-flag subcommands (`show`, `migrate`, the `rotate-*`
-    /// family, `reset-window-state`) always have a name: their clap group is
-    /// `required`, so their accessor is returned directly.
+    /// On `None`, resolve the name through
+    /// [`resolve_profile_name`](crate::common::resolve_profile_name), as the
+    /// subcommand does. Two subcommands return `None` for another reason:
+    /// `list` works on no profile, and `delete` runs without the advisory.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             ProfileSubcommand::PolicyCheck(a) => Some(&a.profile),
             ProfileSubcommand::Policy(policy) => match &policy.subcommand {
+                PolicySubcommand::Usage(a) => Some(&a.profile),
                 PolicySubcommand::AddCounterparty(a) => Some(&a.profile),
+                PolicySubcommand::SetLimit(a) => Some(&a.profile),
             },
             ProfileSubcommand::ApplyFragment(a) => Some(&a.profile),
             ProfileSubcommand::BindSigner(a) => Some(&a.profile),
@@ -297,7 +292,7 @@ impl ProfileArgs {
             ProfileSubcommand::EnrollOwnerKey(a) => a.profile.as_deref(),
             ProfileSubcommand::EnrollRpcCredential(a) => a.profile.as_deref(),
             ProfileSubcommand::SignPolicy(a) => a.profile.as_deref(),
-            ProfileSubcommand::List(_) => None,
+            ProfileSubcommand::List(_) | ProfileSubcommand::Delete(_) => None,
             ProfileSubcommand::Show(a) => Some(a.profile_name()),
             ProfileSubcommand::Migrate(a) => Some(a.profile_name()),
             ProfileSubcommand::RotateNonceKey(a) => Some(a.profile_name()),

@@ -1,4 +1,7 @@
-//! Producer exclusion, validated approval winners and authenticated orphan removal.
+//! Keeps one approval per operation when several processes prepare it at once.
+//!
+//! A producer holds the lock of its inbox while it opens the durable record,
+//! writes the inbox entry, and removes entries that no record names.
 
 use super::{operation_refusal, pending_approval_facts};
 use crate::policy_state::{
@@ -8,7 +11,8 @@ use std::path::Path;
 use stellar_agent_core::approval::{
     ApprovalError, ApprovalKind, AttestationBinding, PendingApproval, PendingApprovalStore,
     attest::record_error,
-    mainnet_consent_subject,
+    error::PaymentRejection,
+    presence_consent_subject,
     retry::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF},
     subject::SubjectKind,
     witness::{ApprovalExpectation, ApprovedKind},
@@ -16,30 +20,38 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 use stellar_agent_core::file_lock::HeldFileLock;
 
-/// Preserves inbox and durable error channels during winner validation.
+/// Why an approval entry cannot be reused. The two sources have different wire
+/// codes.
 #[derive(Debug)]
 pub enum ApprovalWinnerError {
-    /// Inbox state, signed-fact inconsistency, consumed or expired winner, or persistence failure.
+    /// The inbox entry is consumed, rejected, expired or inconsistent, or could
+    /// not be stored.
     Inbox(ApprovalError),
-    /// Missing approval record or inbox entry, or authenticated status, origin or wallet failure.
+    /// The durable record or the inbox entry is missing, or the record could
+    /// not be verified.
     Durable(WalletError),
 }
 
-/// Returns the retained inbox identity after checking its authenticated record.
-/// Hold the producer guard and this inbox lock throughout validation. The returned
-/// entry is work awaiting verification and grants no consent authority.
-/// Authenticated consent supplies the execution interval for attested recovery;
-/// otherwise the signed waiting interval applies. A caller interval adds a bound.
-/// A captured caller interval also preserves payment binding expiry observation.
-/// `now` is the caller's single clock reading for authenticated reuse, interval
-/// checks and recovery binding expiry persistence.
+/// Returns the inbox entry of the operation's approval after a check against
+/// its durable record.
+///
+/// The entry is work that still needs verification. It grants no consent. The
+/// caller must hold the producer guard and the inbox lock.
+///
+/// An entry with a recorded consent is valid during the execution interval of
+/// that consent, any other during its signed waiting interval. `interval` can
+/// only narrow this. `now` is one clock reading for all checks.
+///
+/// A payment recovery binding is compared with this operation before its expiry
+/// is observed or stored, so a foreign binding changes nothing.
 ///
 /// # Errors
-/// Returns distinct missing, terminal, expired, inconsistent and durable failures.
-/// Recovery linkage is checked before observing or persisting binding expiry.
-/// A retained binding must match the selected nonce's caller identity first.
-/// After authenticated status and recovery identity checks, a missing payload
-/// returns `approval.not_found`, including after its waiting expiry.
+///
+/// - [`ApprovalWinnerError::Durable`] with `approval.not_found` when the record
+///   or the entry is missing.
+/// - [`ApprovalWinnerError::Inbox`] for a consumed, rejected or expired entry,
+///   and for one that disagrees with the record or appears twice.
+/// - [`ApprovalWinnerError::Durable`] when the record cannot be verified.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit authenticated identity and caller interval"
@@ -54,12 +66,7 @@ pub fn validate_approval_winner(
     now: u64,
 ) -> Result<PendingApproval, ApprovalWinnerError> {
     use ApprovalWinnerError::{Durable, Inbox};
-    let missing = || {
-        Durable(WalletError::Approval(ApprovalFailure::NotFound {
-            detail: "the operation's approval entry is gone; prepare under a new business id"
-                .to_owned(),
-        }))
-    };
+    let missing = || Durable(WalletError::Approval(ApprovalFailure::entry_gone()));
     let view = status
         .find_by_operation(handle.id())
         .map_err(|e| Durable(operation_refusal(e)))?
@@ -81,23 +88,28 @@ pub fn validate_approval_winner(
     if copies > 1 {
         return Err(Inbox(ApprovalError::RecoveryInconsistent));
     }
-    inbox
-        .check_payment_recovery_identity(
+    let entry = inbox
+        .checked_payment_recovery_entry(
             &record.nonce,
             binding.profile_name,
             handle.provenance().chain(),
             *handle.id().as_bytes(),
             expected.subject,
+            now,
         )
-        .map_err(Inbox)?;
-    let entry = inbox.get(&record.nonce).cloned().ok_or_else(missing)?;
-    inbox.check_payment_recovery(&record.nonce).map_err(Inbox)?;
+        .map_err(Inbox)?
+        .cloned()
+        .ok_or_else(missing)?;
     let kind = match entry.kind {
         ApprovalKind::PaymentSimulated { .. } => ApprovedKind::Payment,
         ApprovalKind::ClaimSimulated { .. } => ApprovedKind::Claim,
         ApprovalKind::TrustlineSimulated { .. } => ApprovedKind::Trustline,
         ApprovalKind::X402Payment { .. } => ApprovedKind::X402Payment,
-        ApprovalKind::Rejected { .. } => return Err(Inbox(ApprovalError::Rejected)),
+        ApprovalKind::Rejected { .. } => {
+            return Err(Inbox(ApprovalError::Rejected(
+                (expected.kind == ApprovedKind::Payment).then_some(PaymentRejection::Operation),
+            )));
+        }
         ApprovalKind::Consumed { .. } => return Err(Inbox(ApprovalError::Consumed)),
         _ => return Err(Inbox(ApprovalError::RecoveryInconsistent)),
     };
@@ -106,7 +118,7 @@ pub fn validate_approval_winner(
     } else {
         SubjectKind::EnvelopeText
     };
-    let subject = mainnet_consent_subject(&entry, binding).map_err(Durable)?;
+    let subject = presence_consent_subject(&entry, binding).map_err(Durable)?;
     let retained = handle
         .envelope_xdr()
         .map(stellar_agent_core::approval::subject::approval_subject_classic);
@@ -151,18 +163,20 @@ pub fn validate_approval_winner(
     Ok(entry)
 }
 
-/// The existing wait policies of the CLI and MCP producers.
+/// How long a producer waits for the lock of another producer.
 #[derive(Clone, Copy, Debug)]
 pub enum ProducerWait {
-    /// One attempt, with no backoff.
+    /// One attempt.
     Once,
-    /// Five attempts with four 20-millisecond backoffs on contention.
+    /// Five attempts, 20 milliseconds apart.
     Bounded,
 }
 
-/// Excludes other producers of the same inbox across selection and cleanup.
-/// Acquire before inbox, audit and window locks; release before ceremonies or
-/// response return. Consent readers and writers do not take this guard.
+/// The exclusive right to prepare approvals in one inbox.
+///
+/// Acquire it before the inbox, audit and window locks, or two producers can
+/// block each other. Release it before a ceremony or a response, because a
+/// person can take minutes. Consent does not take this lock.
 #[derive(Debug)]
 pub struct ApprovalProducer {
     _lock: HeldFileLock,
@@ -175,35 +189,40 @@ fn io_error(error: std::io::Error) -> WalletError {
     })
 }
 
-/// The last effect attempted before reconciling durable and inbox state.
+/// What a producer attempted last, before
+/// [`ApprovalProducer::reconcile_approval`].
 pub enum ApprovalAttempt<E> {
-    /// The recorder or published admission returned, or an existing record was selected.
+    /// The durable record was opened or selected, or that failed.
     Open(Result<(), E>),
-    /// An inbox write failed and its store has been dropped.
+    /// The inbox write failed. Its store is dropped, because its memory may
+    /// differ from the file.
     InboxFailed(E),
 }
 
 impl ApprovalProducer {
-    /// Reconciles the authenticated record with the inbox under this producer guard.
-    /// Supplies every returned winner to the caller's shared-validator adapter.
-    /// Only a still-owned original candidate may fill a missing committed payload.
-    /// Published callers reserve evidence before supplying that insertion.
-    /// `now` supplies the caller's time only when checking a record before insertion.
-    /// MCP supplies its captured insertion time; CLI reads its clock at that check.
+    /// Agrees the durable record with the inbox after `attempt`, and returns
+    /// what `validate` makes of the winning entry.
+    ///
+    /// - When another producer's record won, its entry is validated. `cleanup`
+    ///   then gets this producer's own candidate `nonce`, and its refusal fails
+    ///   the call.
+    /// - When this producer's record has no entry, only its unchanged
+    ///   `original` can fill it. The entry must be unattested and match the
+    ///   record's facts, so nobody can attach other content to a committed
+    ///   record.
+    /// - When no record exists and `replace` is set, the call tries to pass the
+    ///   candidate to `cleanup`. A failure is ignored, so the candidate can stay.
+    ///
+    /// `now` is read only before `original` is inserted. A caller that
+    /// publishes consent must reserve its evidence inside `insert`.
     ///
     /// # Errors
-    /// Returns the original attempt error when reopening fails, no competing
-    /// winner exists, or competing-winner cleanup fails. Otherwise returns
-    /// authenticated status errors through `operation_refusal`,
-    /// `approval_requires_prepared` when no record or original failure exists,
-    /// inbox open or cleanup errors, and the caller's validation error.
-    /// Filling a missing payload can also return `check_reuse` state, expiry,
-    /// origin or live-link errors, `mainnet_consent_subject` errors, or
-    /// `ApprovalError::RecoveryInconsistent` through `inbox_error` when the
-    /// original candidate's attestation, kind, subject or facts disagree.
-    /// The caller's clock failure is returned before filling a missing payload.
-    /// Insertion errors are reconciled after reopening and returned unchanged
-    /// unless a validated competing winner can be recovered.
+    ///
+    /// The error of `attempt`, unless another producer's record won.
+    /// `approval_requires_prepared` when there is neither a record nor an
+    /// earlier error. Otherwise the errors of the status read, of the inbox, of
+    /// the clock and of `validate`, and [`ApprovalError::RecoveryInconsistent`]
+    /// through `inbox_error` for an `original` that disagrees with the record.
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit candidate, phase and typed store adapters"
@@ -234,7 +253,8 @@ impl ApprovalProducer {
     ) -> Result<T, E> {
         let mut insert = Some(insert);
         let reopen = || {
-            // A vanished directory cannot contain either surviving image.
+            // A missing directory would open as an empty inbox and hide that
+            // the entries are gone.
             if let Some(parent) = path.parent() {
                 #[cfg(any(test, feature = "test-helpers"))]
                 stellar_agent_core::approval::store::persist_test_seam::reopen_parent_metadata(
@@ -290,7 +310,7 @@ impl ApprovalProducer {
                         .envelope_xdr()
                         .map(stellar_agent_core::approval::subject::approval_subject_classic)
                 });
-                let subject = mainnet_consent_subject(entry, binding)?;
+                let subject = presence_consent_subject(entry, binding)?;
                 if entry.attestation_blob_b64.is_some()
                     || entry.kind.kind_name() != facts.kind.kind_name()
                     || Some(subject) != expected
@@ -313,15 +333,17 @@ impl ApprovalProducer {
         }
     }
 
-    /// Locks the inbox sibling `<profile>.producer.lock` with private permissions.
-    /// A directory-establishing inbox open may precede this call only if dropped
-    /// immediately, without selection or payload writes. Hold no other locks while waiting.
+    /// Locks `<profile>.producer.lock` beside the inbox. On Unix a new file is
+    /// private to its owner; the mode of an existing one is not changed.
+    ///
+    /// The caller must hold no other lock while it waits.
     ///
     /// # Errors
-    /// Returns `approval.writer_locked` when the selected wait policy exhausts,
-    /// or the typed inbox I/O refusal for file or locking errors.
+    ///
+    /// `approval.writer_locked` when another producer keeps the lock for the
+    /// whole wait, and an inbox I/O error.
     pub fn acquire(inbox: &Path, wait: ProducerWait) -> Result<Self, WalletError> {
-        let path = inbox.with_extension("producer.lock");
+        let path = stellar_agent_core::profile::ownership::approval_producer_lock_path(inbox);
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -356,19 +378,23 @@ impl ApprovalProducer {
         }
     }
 
-    /// Removes only live, unattested, unbound value payloads matching the caller's
-    /// exact kind, subject convention and envelope or x402 approval subject.
-    /// `only_nonce` restricts losing-candidate cleanup; `None` scans all orphans.
-    /// Authenticated status must exclude every durable reference, including history.
-    /// Keep this producer guard and the inbox lock through classification/removal.
-    /// No window transaction, collection evidence or recovery transition is performed.
+    /// Removes inbox entries that no durable record names and returns the
+    /// inbox.
     ///
-    /// The store is consumed so a persistence failure drops its mutated snapshot.
-    /// Any subsequent attempt must reopen it and use the surviving atomic image.
+    /// An entry is removed only when it is unexpired, unattested, unbound,
+    /// unique, and equal to `expected` in kind and subject. Every other entry
+    /// stays, because it can belong to another request or carry a consent.
+    /// `only_nonce` limits the removal to one candidate. Records of ended
+    /// operations count as references too.
+    ///
+    /// The caller must hold the inbox lock until this returns, so no record can
+    /// gain an entry in between.
     ///
     /// # Errors
-    /// Returns authenticated status errors before removal, and inbox persistence
-    /// errors without returning the failed store. Invalid or duplicate payloads are retained.
+    ///
+    /// The status read refuses before any removal. A failed write drops the
+    /// store, whose memory then differs from the file, so the caller must open
+    /// the inbox again.
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit cleanup scope and caller expectations"
@@ -411,7 +437,7 @@ impl ApprovalProducer {
                 || store.has_recovery_binding(&entry.approval_nonce)
                 || kind != expected.kind
                 || entry.subject_kind != convention
-                || mainnet_consent_subject(entry, binding).ok() != Some(expected.subject)
+                || presence_consent_subject(entry, binding).ok() != Some(expected.subject)
                 || references.contains_key(&entry.approval_nonce)
             {
                 continue;

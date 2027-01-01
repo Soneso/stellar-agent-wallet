@@ -220,8 +220,8 @@ fn timelock_events_hold_no_argument() {
     }
 }
 
-/// Answers as a testnet endpoint: every simulation with `simulation`, and
-/// every ledger read with the signer's account.
+/// Serves the configured testnet simulation and the signer's account,
+/// then rejects any transaction submitted to the endpoint.
 struct TimelockEndpoint {
     account_key: String,
     account_entry: String,
@@ -238,6 +238,9 @@ impl Respond for TimelockEndpoint {
                 "id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 27
             }),
             "simulateTransaction" => self.simulation.clone(),
+            "sendTransaction" => {
+                json!({"status":"ERROR","hash":"00".repeat(32),"latestLedger":1000,"latestLedgerCloseTime":"1234567890"})
+            }
             "getLedgerEntries" => json!({
                 "entries": [{
                     "key": self.account_key,
@@ -361,18 +364,17 @@ async fn timelock_execute_of_a_never_scheduled_operation_holds_no_operation_id()
 fn pool_size_refusal_holds_no_size() {
     const REFUSED_SIZE: &str = "4242424";
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
-    let output = run(
-        home.path(),
-        &["pool", "init", "--size", REFUSED_SIZE],
-        "pretty",
-    );
-    assert_eq!(
-        error_of(&output)["message"],
-        "unexpected internal state: pool.size_out_of_range: pool size (--size) must be an \
+    for size in ["0", REFUSED_SIZE] {
+        let output = run(home.path(), &["pool", "init", "--size", size], "pretty");
+        assert_eq!(error_of(&output)["code"], "validation.config_invalid");
+        assert_eq!(
+            error_of(&output)["message"],
+            "configuration invalid for 'pool': pool.size_out_of_range: pool size (--size) must be an \
          integer from 1 through 19 so all transaction signatures fit"
-    );
-    for text in [&output.stdout, &output.stderr] {
-        assert_no_marker_in_text(&String::from_utf8_lossy(text), REFUSED_SIZE);
+        );
+        for text in [&output.stdout, &output.stderr] {
+            assert_no_marker_in_text(&String::from_utf8_lossy(text), REFUSED_SIZE);
+        }
     }
 }
 
@@ -422,14 +424,49 @@ fn counterparty_refresh_event_holds_no_home_domain() {
     assert_event_without_marker(&output, "counterparty refresh failed");
 }
 
-/// The approval reports of a name that resolves to no saved profile keep
-/// their counts, and the name stays out of the events, the envelope and the
-/// table. A saved profile keeps its name in the envelope and the table.
+/// An unsaved name without a store is refused. With a store, reports keep
+/// the counts. Only a saved name appears in the envelope and in the
+/// "No pending approvals" line.
 #[test]
 #[serial]
 fn approval_reports_hold_no_unsaved_profile() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
     save_profile(home.path(), "http://127.0.0.1:1");
+    let table = |profile| {
+        run(
+            home.path(),
+            &["approve", "list", "--profile", profile, "--output", "table"],
+            "pretty",
+        )
+    };
+    let assert_refused = |output: &Output| {
+        assert!(!output.status.success(), "{output:?}");
+        for text in [&output.stdout, &output.stderr] {
+            assert_no_marker_in_text(&String::from_utf8_lossy(text), MARKER);
+        }
+    };
+    for verb in ["list", "gc"] {
+        let output = run(
+            home.path(),
+            &["approve", verb, "--profile", MARKER],
+            "pretty",
+        );
+        assert_refused(&output);
+        assert_eq!(error_of(&output)["code"], "validation.profile_not_found");
+    }
+    let refused_table = table(MARKER);
+    assert_refused(&refused_table);
+    assert!(
+        refused_table
+            .stdout
+            .starts_with(b"Error: validation.profile_not_found"),
+        "{refused_table:?}"
+    );
+
+    let approvals_dir = home.path().join("approvals");
+    std::fs::create_dir_all(&approvals_dir).expect("approvals dir");
+    std::fs::write(approvals_dir.join(format!("{MARKER}.toml")), "").expect("store file");
+
     for (verb, message, count) in [
         ("list", "approval list completed", "pending_count"),
         ("gc", "approval gc completed", "evicted"),
@@ -460,13 +497,6 @@ fn approval_reports_hold_no_unsaved_profile() {
         );
         assert_eq!(data_of(&saved)["profile"], PROFILE);
     }
-    let table = |profile| {
-        run(
-            home.path(),
-            &["approve", "list", "--profile", profile, "--output", "table"],
-            "pretty",
-        )
-    };
     let output = table(MARKER);
     assert_event_without_marker(&output, "approval list completed");
     assert_eq!(
@@ -477,6 +507,47 @@ fn approval_reports_hold_no_unsaved_profile() {
         String::from_utf8_lossy(&table(PROFILE).stdout).trim(),
         format!("No pending approvals for profile '{PROFILE}'.")
     );
+}
+
+/// An approval store that does not open refuses `approve list` and `approve
+/// gc` with the store-open code; `approve list --output table` prints the
+/// refusal as one `Error:` line.
+#[test]
+#[serial]
+fn approval_reports_refuse_a_store_that_does_not_open() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), "http://127.0.0.1:1");
+    let approvals = home.path().join("approvals");
+    std::fs::create_dir_all(&approvals).expect("approval directory");
+    let store = approvals.join(format!("{PROFILE}.toml"));
+    std::fs::write(&store, "not an approval store [").expect("store file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+    for verb in ["list", "gc"] {
+        let output = run(
+            home.path(),
+            &["approve", verb, "--profile", PROFILE],
+            "pretty",
+        );
+        let error = error_of(&output);
+        assert_eq!(error["code"], "approval.store_open_failed", "{verb}");
+    }
+    let table = run(
+        home.path(),
+        &["approve", "list", "--profile", PROFILE, "--output", "table"],
+        "pretty",
+    );
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert_eq!(table.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.starts_with("Error: approval.store_open_failed — "),
+        "{stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
 
 /// A refused asset stays out of the trustline refusal event.
@@ -1095,6 +1166,95 @@ fn deploy_c_audit_event_holds_no_path() {
             "{log_format}"
         );
     }
+}
+
+/// In table mode, `deploy-c` redacts the dry run and prints a local refusal
+/// on one line. After a rejected upload, JSON keeps the signed request
+/// warning and the envelope hash.
+#[tokio::test]
+#[serial]
+async fn deploy_c_table_output_prints_the_result_and_the_refusal() {
+    use stellar_agent_core::hex::redact_hex_first8_last8;
+    use stellar_agent_core::observability::redact_strkey_first5_last5;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+    save_profile(home.path(), "http://127.0.0.1:1");
+    let signer = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+    let args = [
+        "accounts",
+        "deploy-c",
+        "--profile",
+        PROFILE,
+        "--initial-signer",
+        &signer,
+        "--deployer-secret-env",
+        SECRET_VAR,
+        "--salt-hex",
+    ];
+    let deploy = |salt: &str, output: &str| {
+        let mut command = args.to_vec();
+        command.extend([salt, "--dry-run", "--output", output]);
+        run(home.path(), &command, "pretty")
+    };
+    let salt = "11".repeat(32);
+    let data = data_of(&deploy(&salt, "json"));
+    let text = |field: &str| data[field].as_str().expect(field).to_owned();
+    let uploaded = if data["wasm_uploaded"] == true {
+        "yes"
+    } else {
+        "no"
+    };
+    let expected = format!(
+        "Smart account deployed: {}  (deployer {})\n  salt_hex   {}\n  wasm_hash  {}  \
+         (uploaded: {uploaded})\n  tx_hash    (dry-run)\n  ledger     (dry-run)\n  fee/op     \
+         {} stroops  ({})\n",
+        redact_strkey_first5_last5(&text("smart_account")),
+        redact_strkey_first5_last5(&text("deployer_pubkey")),
+        redact_hex_first8_last8(&salt),
+        redact_hex_first8_last8(&text("wasm_hash")),
+        data["selected_fee_per_op_stroops"],
+        text("selected_fee_percentile"),
+    );
+    let table = deploy(&salt, "table");
+    assert_eq!(table.status.code(), Some(0), "{table:?}");
+    assert_eq!(String::from_utf8_lossy(&table.stdout), expected);
+
+    let error = error_of(&deploy("zz", "json"));
+    let table = deploy("zz", "table");
+    assert_eq!(table.status.code(), Some(1), "{table:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&table.stdout),
+        format!(
+            "Error: {} — {}\n",
+            error["code"].as_str().expect("code"),
+            error["message"].as_str().expect("message")
+        )
+    );
+
+    use stellar_xdr::{Limits, ScVal, SorobanTransactionData};
+    let simulation = json!({
+        "latestLedger": 1000,
+        "minResourceFee": "1000",
+        "transactionData": SorobanTransactionData::default()
+            .to_xdr_base64(Limits::none()).expect("transaction data"),
+        "results": [{"auth": [], "xdr": ScVal::Void.to_xdr_base64(Limits::none()).expect("void")}]
+    });
+    let mut submit = args.map(str::to_owned).to_vec();
+    submit.push(salt);
+    let output = run_against_timelock(simulation, submit).await;
+    let error = error_of(&output);
+    assert_eq!(error["code"], "sa.deployment_failed", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("message")
+            .contains("A signed object left"),
+        "{error}"
+    );
+    assert_eq!(
+        error["details"]["envelope_hash"].as_str().map(str::len),
+        Some(64),
+        "{error}"
+    );
 }
 
 const UNUSED_RULE_SIGNER: &str = "RULE_CREATE_SIGNER_SENTINEL_REMOVED";

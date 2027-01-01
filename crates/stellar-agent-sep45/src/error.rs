@@ -21,34 +21,34 @@
 ///
 /// # Variant groups
 ///
-/// - **HTTP/transport** (`HttpError`, `JwtParseError`, `JwtExpired`) —
+/// - **HTTP/transport** (`HttpError`, `JwtParseError`, `JwtExpired`):
 ///   populated by `Sep45Client`.
 /// - **XDR parsing** (`XdrDecodeError`, `InvalidEntryCount`,
 ///   `MissingServerEntry`, `MissingClientEntry`,
-///   `UnsupportedCredentialType`) — base64/XDR decode and structural
+///   `UnsupportedCredentialType`): base64/XDR decode and structural
 ///   entry-count failures.
-/// - **Caller argument** (`InvalidExpectedContractArg`) — a caller-supplied
+/// - **Caller argument** (`InvalidExpectedContractArg`): a caller-supplied
 ///   `expected_*` parameter to `parse_and_validate` was malformed.
 /// - **Contract structure** (`InvalidContractAddress`,
 ///   `InvalidFunctionName`, `MissingNonce`, `NonceMismatch`,
-///   `InvalidArgsCount`) — per-entry function/contract/args shape failures.
+///   `InvalidArgsCount`): per-entry function/contract/args shape failures.
 /// - **Args validation** (`InvalidAccountArg`, `HomeDomainMismatch`,
-///   `WebAuthDomainMismatch`, `WebAuthDomainAccountMismatch`) —
-///   individual arg value comparison failures.
+///   `WebAuthDomainMismatch`, `WebAuthDomainAccountMismatch`): individual
+///   arg value comparison failures.
 /// - **Client domain** (`MissingClientDomainOp`, `ClientDomainMismatch`,
-///   `InvalidClientDomainAccount`) — optional client_domain handling per
+///   `InvalidClientDomainAccount`): optional client_domain handling per
 ///   the SEP-45 challenge-validation steps.
-/// - **Sub-invocation rejection** (`UnexpectedSubInvocations`) — spec
-///   line 86: no sub-invocations allowed.
+/// - **Sub-invocation rejection** (`UnexpectedSubInvocations`): spec
+///   line 86, no sub-invocations allowed.
 /// - **Signature validation** (`MissingServerSignature`,
-///   `InvalidServerSignature`, `InvalidSignatureExpirationLedger`) —
+///   `InvalidServerSignature`, `InvalidSignatureExpirationLedger`):
 ///   signature presence, cryptographic validity, and client expiration ledger.
-/// - **Network identity** (`NetworkPassphraseMismatch`) — server responded
+/// - **Network identity** (`NetworkPassphraseMismatch`): server responded
 ///   with a different network passphrase than the client is configured for.
-/// - **HTTP client** (`InvalidWebAuthEndpoint`, `SessionAccountMismatch`) —
+/// - **HTTP client** (`InvalidWebAuthEndpoint`, `SessionAccountMismatch`):
 ///   endpoint URL parsing and session integrity.
-/// - **Mainnet** (`MainnetSigningForbidden`): a client or a signing on
-///   mainnet.
+/// - **Mainnet** (`MainnetSigningForbidden`): client construction with the
+///   mainnet passphrase.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep45Error {
@@ -130,8 +130,8 @@ pub enum Sep45Error {
 
     /// No entry with credentials matching the server signing key was found.
     ///
-    /// The server MUST include a signed entry where
-    /// `credentials.address.address` equals the `SIGNING_KEY` from the
+    /// The server MUST include a signed entry where the address in the
+    /// `Address` or `AddressV2` credentials equals the `SIGNING_KEY` from the
     /// server's `stellar.toml` (per the SEP-45 challenge-validation steps).
     ///
     /// # Errors
@@ -143,8 +143,8 @@ pub enum Sep45Error {
 
     /// No entry with credentials matching the client account was found.
     ///
-    /// The server MUST include an unsigned entry where
-    /// `credentials.address.address` equals the client's `C...` account
+    /// The server MUST include an unsigned entry where the address in the
+    /// `Address` or `AddressV2` credentials equals the client's `C...` account
     /// (per the SEP-45 challenge-validation steps).
     ///
     /// # Errors
@@ -155,12 +155,12 @@ pub enum Sep45Error {
     MissingClientEntry,
 
     /// A `SorobanAuthorizationEntry` carries a credential type not permitted
-    /// in a SEP-45 challenge (`SourceAccount`, `AddressV2`, or
-    /// `AddressWithDelegates`).
+    /// in a SEP-45 challenge (`SourceAccount` or `AddressWithDelegates`).
     ///
     /// # Errors
     ///
-    /// Returned when an entry's credentials are not `SorobanCredentials::Address`.
+    /// Returned when an entry's credentials are neither
+    /// `SorobanCredentials::Address` nor `SorobanCredentials::AddressV2`.
     #[error("unsupported credential type at entry index {entry_index}")]
     UnsupportedCredentialType {
         /// Zero-based index of the offending entry.
@@ -253,19 +253,28 @@ pub enum Sep45Error {
         expected_min: usize,
     },
 
-    /// The args map is structurally invalid (e.g. a Symbol key appears more
-    /// than once).
+    /// The args are structurally invalid, or they are not the same in every
+    /// entry.
     ///
     /// The XDR `ScMap` type permits duplicate keys at the byte level.
-    /// Accepting duplicate keys would allow a server to inject ambiguous
-    /// key→value bindings; `parse_and_validate` rejects them fail-closed.
+    /// Accepting duplicate Symbol keys would allow a server to inject ambiguous
+    /// key→value bindings; `parse_and_validate` rejects them fail-closed. A pair
+    /// whose key is not a Symbol is skipped before the checks for duplicates and
+    /// for UTF-8. The comparison across the entries still covers it.
+    ///
+    /// SEP-45 requires the same `args` across all authorization entries.
+    /// Accepting a difference would allow a server to obtain the client's
+    /// signature over arguments that no check covers.
     ///
     /// # Errors
     ///
-    /// Returned when `extract_args_map` encounters a duplicate Symbol key.
+    /// Returned when an args map holds a duplicate Symbol key, a Symbol key that
+    /// is not valid UTF-8, or a Symbol key whose String value is not, when the first entry holds more
+    /// than one positional argument, and when the `args` of an entry differ
+    /// from those of the first entry.
     #[error("invalid args format: {detail}")]
     InvalidArgsFormat {
-        /// Non-secret description of the structural violation.
+        /// Non-secret description of the violation.
         detail: String,
     },
 
@@ -433,7 +442,7 @@ pub enum Sep45Error {
     /// An entry's `root_invocation` contains sub-invocations, which are
     /// forbidden by the SEP-45 spec.
     ///
-    /// The spec at line 86 requires: "No sub-invocations" — every entry's
+    /// The spec at line 86 requires "No sub-invocations": every entry's
     /// `root_invocation.sub_invocations` MUST be empty.
     ///
     /// # Errors
@@ -450,8 +459,9 @@ pub enum Sep45Error {
     // ── Signature validation ─────────────────────────────────────────────────
     /// No signature was found in the server-signed entry's credentials.
     ///
-    /// The server's entry MUST contain a valid signature in
-    /// `credentials.address.signature` (per the SEP-45 signing convention).
+    /// The server's entry MUST contain a valid signature in the `signature`
+    /// field of its `Address` or `AddressV2` credentials (per the SEP-45
+    /// signing convention).
     ///
     /// # Errors
     ///
@@ -463,8 +473,8 @@ pub enum Sep45Error {
     /// The server signature present in the challenge does not verify
     /// cryptographically.
     ///
-    /// The server MUST have signed the `HashIdPreimageSorobanAuthorization`
-    /// with its `SIGNING_KEY` (per the SEP-45 signing convention).
+    /// The server MUST have signed the authorization preimage of its entry with
+    /// its `SIGNING_KEY` (per the SEP-45 signing convention).
     ///
     /// # Errors
     ///
@@ -542,7 +552,7 @@ pub enum Sep45Error {
     },
 
     // ── Mainnet ──────────────────────────────────────────────────────────────
-    /// A client or a challenge signing targeted mainnet.
+    /// A client constructor received the mainnet passphrase.
     ///
     /// A signed SEP-45 challenge authenticates the client account to the web
     /// auth server, so it is refused structurally on mainnet before any key
@@ -552,10 +562,8 @@ pub enum Sep45Error {
     ///
     /// # Errors
     ///
-    /// Returned by [`crate::client::Sep45Client::new`],
-    /// [`crate::ephemeral::auth_with_ephemeral_key`] and
-    /// [`crate::ephemeral::sign_authorization_entries`] for the mainnet
-    /// passphrase.
+    /// Returned by [`crate::client::Sep45Client::new`] and the test constructor
+    /// `Sep45Client::new_for_unit_test` for the mainnet passphrase.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
         /// Non-secret description of the refusal, carrying the canonical
@@ -577,12 +585,10 @@ impl Sep45Error {
     /// All codes are in the `sep45.` namespace for unambiguous audit-log
     /// filtering alongside `sep10.*`, `nonce.*`, and `keyring.*` codes.
     ///
-    /// # Forward compatibility
+    /// # Exhaustiveness
     ///
-    /// The enum is `#[non_exhaustive]`; future variants return
-    /// `"sep45.unknown_error"` via the `_` arm. This is deliberately distinct
-    /// from any valid code so operators can detect unexpected variants in
-    /// telemetry.
+    /// The match names every variant with no wildcard arm, so a new variant
+    /// does not compile until it is given its own code.
     ///
     /// # Panics
     ///
@@ -611,14 +617,6 @@ impl Sep45Error {
     /// );
     /// ```
     #[must_use]
-    #[allow(
-        unreachable_patterns,
-        reason = "The `_ =>` arm is unreachable inside the defining crate because all \
-                  current variants are explicitly matched above. The arm is intentionally \
-                  kept for forward-compatibility: when a new variant is added without an \
-                  explicit wire_code arm the `#[non_exhaustive]` attribute allows the \
-                  wildcard without error, but telemetry will fire on `sep45.unknown_error`."
-    )]
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::HttpError { .. } => "sep45.http_error",
@@ -654,7 +652,6 @@ impl Sep45Error {
             Self::InvalidWebAuthEndpoint { .. } => "sep45.invalid_web_auth_endpoint",
             Self::SessionAccountMismatch { .. } => "sep45.session_account_mismatch",
             Self::MainnetSigningForbidden { .. } => "sep45.mainnet_signing_forbidden",
-            _ => "sep45.unknown_error",
         }
     }
 }

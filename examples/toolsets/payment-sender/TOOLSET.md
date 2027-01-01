@@ -36,8 +36,7 @@ the envelope.
 `destination`, `amount`, `asset`, and memo field as the build step, plus the
 `nonce`, `expires_at_unix_ms`, and `envelope_xdr` it returned. On
 `stellar:mainnet`, both steps also take the same `business_id`. When a policy
-requires approval, a commit also carries `approval_nonce` and
-`approval_attestation`. The destination, asset, and amount that the gate matches on are decoded from the
+requires approval, a commit also carries `approval_nonce`. The destination, asset, and amount that the gate matches on are decoded from the
 envelope itself, never from toolset-supplied text.
 
 ## Instructions
@@ -48,17 +47,19 @@ envelope itself, never from toolset-supplied text.
 2. Commit: invoke `stellar_pay_commit` with the same payment fields and the
    `nonce`, `expires_at_unix_ms`, and `envelope_xdr` from step 1.
    - On the first commit to a new destination or asset, or for an amount above the
-     granted maximum, the wallet
-     refuses with `toolset.first_invoke_approval_required` and returns an approval
-     nonce. The operator approves out of band with
-     `stellar-agent approve --id <nonce> --profile <name>` in a trusted context. Then re-invoke
+     granted maximum, the wallet refuses. On a profile with mainnet protections it
+     answers `toolset.first_invoke_unavailable`: stop, and ask the owner as the message
+     says. On standard testnet it answers
+     `toolset.first_invoke_approval_required` and returns an approval ID.
+     The operator approves out of band with
+     `stellar-agent approve --id <APPROVAL_ID> --profile <name>` in a trusted context. Then re-invoke
      the commit; once a grant exists, the first-invoke re-prompt is suppressed.
    - After a first-invoke grant exists, the payment and outer toolset policies
      decide whether a per-action approval is required. Under a composed `Allow`
      the commit submits. When either policy requires approval, a commit without
-     approval fields refuses with `policy.approval_required`. Once the operator approves, re-invoke the
-     commit with `approval_nonce` and the `approval_attestation` the operator
-     relays. Treat the payment as sent only when the commit returns its
+     `approval_nonce` refuses with `policy.approval_required` and returns the
+     approval ID in `error.details.approval`. Once the operator approves, re-invoke the
+     commit with that `approval_nonce`. Treat the payment as sent only when the commit returns its
      transaction hash.
 3. Report the `tx_hash` and `ledger` from the commit result.
 

@@ -1,20 +1,20 @@
 //! Testnet acceptance: the approval-gated payment commit completes on-chain.
 //!
 //! A payment the policy engine gates with `RequireApproval` is simulated,
-//! approved, then committed and
-//! submitted to the live testnet ledger. The operator's `approve` step surfaces
-//! the HMAC attestation blob the commit requires; this test recomputes that blob
-//! exactly as `approve` does and presents it to the commit.
+//! approved, then committed and submitted to the live testnet ledger. The test
+//! computes the HMAC attestation and records it in the approval store, as
+//! `stellar-agent approve` does. The commit names the approval by its
+//! `approval_nonce`, and its gate verifies the recorded attestation.
 //!
 //! Flow:
 //! 1. Fund a fresh account via Friendbot and wait until it is RPC-queryable.
 //! 2. Simulate `stellar_pay` (Noop engine → Allow) to build an envelope from the
 //!    live account state and obtain the `(envelope_xdr, nonce, expires)` triple.
-//! 3. Switch to a `RequireApproval` engine so the commit must carry a verified
-//!    attestation, and stage the `PaymentSimulated` approval the operator would
-//!    have created with `approve`.
-//! 4. Recompute the surfaced attestation blob and call `stellar_pay_commit`,
-//!    which signs the envelope and submits it; assert an on-chain `tx_hash`.
+//! 3. Switch to a `RequireApproval` engine so the commit needs a verified
+//!    approval, stage the `PaymentSimulated` entry that a gated `stellar_pay`
+//!    stores, and record its attestation.
+//! 4. Call `stellar_pay_commit` with the `approval_nonce`. It signs the envelope
+//!    and submits it; assert an on-chain `tx_hash`.
 //!
 //! Gated behind the `testnet-acceptance` feature flag:
 //!
@@ -40,7 +40,8 @@ use rand_core::OsRng;
 use serial_test::serial;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::{
-    PendingApprovalStore, compute_attestation_v4, envelope_sha256, process_uid_for_attestation,
+    PendingApprovalStore, compute_attestation_v4, presence_consent_subject,
+    process_uid_for_attestation,
 };
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
@@ -71,6 +72,9 @@ const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 const TESTNET_CHAIN_ID: &str = "stellar:testnet";
 const FEE_STROOPS: u32 = 100_000;
 const PAYMENT_STROOPS: i64 = 10_000_000; // 1 XLM
+/// The lifetime `RequireApprovalEngine` asks for, which the staged entry takes.
+/// Ten minutes outlast the commit's RPC reads.
+const APPROVAL_TTL_SECONDS: u32 = 600;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RequireApproval engine — forces the commit through the attestation gate
@@ -120,7 +124,7 @@ impl PolicyEngine for RequireApprovalEngine {
     ) -> Result<Decision, PolicyError> {
         Ok(Decision::RequireApproval(ApprovalRequest::new(
             "pay-testnet-approval".into(),
-            600,
+            APPROVAL_TTL_SECONDS,
         )))
     }
 }
@@ -301,51 +305,47 @@ async fn pay_with_approval_commits_and_submits_on_testnet() {
         .as_u64()
         .expect("simulate must surface expires_at_unix_ms");
 
-    // ── 2. Switch to RequireApproval and stage the operator's approval ─────────
+    // ── 2. Switch to RequireApproval, stage the entry and record its approval ──
     server.set_policy_engine_for_test(Arc::new(RequireApprovalEngine));
 
     let uid = process_uid_for_attestation().expect("process uid");
-    let entry = PendingApproval::new_payment_pending(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-        envelope_xdr.as_bytes(),
-        g_strkey.clone(),
-        PAYMENT_STROOPS,
-        "XLM".to_owned(),
-        None,
-        FEE_STROOPS,
-        1,
+    let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+    let entry = PendingApproval::new_payment_pending_until(
+        envelope_xdr.clone(),
         uid.clone(),
-        60_000, // 60s TTL → live for the commit
+        now_ms,
+        now_ms + u64::from(APPROVAL_TTL_SECONDS) * 1_000,
+        now_ms,
+        None,
     )
-    .expect("new_payment_pending");
+    .expect("the simulated envelope is one payment");
     let approval_nonce = entry.approval_nonce.clone();
     let attested = entry.clone();
     {
         let store_path = approval_dir.path().join(format!("{g_strkey}.toml"));
         let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
         store.insert(entry, now_ms).expect("insert approval");
         // Store dropped: lock released so the commit gate can open it.
     }
 
-    // The attestation blob exactly as `stellar-agent approve --id <nonce> --profile <name>` surfaces it.
-    let sha = envelope_sha256(envelope_xdr.as_bytes());
+    // The attestation that `stellar-agent approve --id <nonce> --profile <name>` computes.
+    let profile_name = server.profile_name_for_approval();
+    let binding =
+        stellar_agent_core::approval::AttestationBinding::new(&profile_name, TESTNET_CHAIN_ID);
+    let subject = presence_consent_subject(&attested, &binding)
+        .expect("the stored digest is the digest of the stored envelope");
     let blob = compute_attestation_v4(
         &attestation_key,
-        &stellar_agent_core::approval::AttestationBinding::new(
-            &server.profile_name_for_approval(),
-            "stellar:testnet",
-        ),
+        &binding,
         &approval_nonce,
-        &sha,
+        &subject,
         &uid,
         &attested.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
-    let blob_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
     {
-        // `approve` records the blob with its approver; the commit gate
-        // verifies the presented blob against that record.
+        // `approve` records the attestation with its approver; the commit gate
+        // verifies that record.
         let store_path = approval_dir.path().join(format!("{g_strkey}.toml"));
         let mut store = PendingApprovalStore::open(store_path).expect("open store");
         store
@@ -358,7 +358,7 @@ async fn pay_with_approval_commits_and_submits_on_testnet() {
         // Store dropped: lock released so the commit gate can open it.
     }
 
-    // ── 3. Commit: gate verifies the attestation, signs, and submits on-chain ──
+    // ── 3. Commit: verify the recorded approval, then sign and submit on-chain ─
     let commit = server
         .call_stellar_pay_commit(StellarPayCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
@@ -375,7 +375,6 @@ async fn pay_with_approval_commits_and_submits_on_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(blob_b64),
             business_id: None,
         })
         .await
@@ -454,13 +453,13 @@ fn per_tx_cap_document(tools: &[&str]) -> PolicyDocument {
     }
 }
 
-/// A `stellar_pay` self-payment under a `PolicyEngineV1` `per_tx_cap` rule
-/// (rather than the `Noop` engine the happy-path test above uses) commits and
-/// submits on the live testnet ledger, and the confirmed commit's
-/// `value_action_pending` audit row carries a `legs` entry whose content ,
-/// `action`, `amount`, `asset`, and the redacted `destination` — equals
-/// exactly the values submitted on-chain, proving the row is built from the
-/// same `ValueEffects` the V1 engine sized rather than a placeholder or
+/// A `stellar_pay` self-payment and a payment to a contract address, under a
+/// `PolicyEngineV1` `per_tx_cap` rule (rather than the `Noop` engine the
+/// happy-path test above uses), commit and submit on the live testnet ledger.
+/// Each confirmed commit's `value_action_pending` audit row carries a `legs`
+/// entry whose `action`, `amount`, `asset` and redacted `destination` equal the
+/// values submitted on-chain, which proves that the row is built from the same
+/// `ValueEffects` the V1 engine sized rather than from a placeholder or a
 /// re-derived value.
 #[tokio::test]
 #[serial]
@@ -495,119 +494,126 @@ async fn pay_v1_engine_commit_records_matching_leg_content_on_testnet() {
     let doc = per_tx_cap_document(&["stellar_pay", "stellar_pay_commit"]);
     server.set_policy_engine_for_test(Arc::new(PolicyEngineV1::new(doc, g_strkey.clone())));
 
-    // ── Simulate ───────────────────────────────────────────────────────────
-    let sim = server
-        .call_stellar_pay(StellarPayArgs {
-            chain_id: TESTNET_CHAIN_ID.to_owned(),
-            source: g_strkey.clone(),
-            destination: g_strkey.clone(),
-            amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
-            amount_in_stroops: None,
-            asset: "native".to_owned(),
-            memo_text: None,
-            memo_id: None,
-            memo_hash_hex: None,
-            memo_return_hex: None,
-            classic_base: Some(FEE_STROOPS.to_string()),
-            business_id: None,
-        })
-        .await
-        .expect("simulate must not error");
-    let sim_json = result_json(&sim);
-    assert!(
-        sim_json["ok"].as_bool().unwrap_or(false),
-        "simulate under an allowing V1 per_tx_cap rule must be ok: {sim_json}"
-    );
-    let envelope_xdr = sim_json["data"]["envelope_xdr"]
-        .as_str()
-        .expect("simulate must surface envelope_xdr")
-        .to_owned();
-    let nonce = sim_json["data"]["nonce"]
-        .as_str()
-        .expect("simulate must surface nonce")
-        .to_owned();
-    let expires_at_unix_ms = sim_json["data"]["expires_at_unix_ms"]
-        .as_u64()
-        .expect("simulate must surface expires_at_unix_ms");
+    let contract = stellar_strkey::Contract([2; 32]).to_string();
+    for destination in [g_strkey.clone(), contract.as_str().to_owned()] {
+        // ── Simulate ───────────────────────────────────────────────────────────
+        let sim = server
+            .call_stellar_pay(StellarPayArgs {
+                chain_id: TESTNET_CHAIN_ID.to_owned(),
+                source: g_strkey.clone(),
+                destination: destination.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                classic_base: Some(FEE_STROOPS.to_string()),
+                business_id: None,
+            })
+            .await
+            .expect("simulate must not error");
+        let sim_json = result_json(&sim);
+        assert!(
+            sim_json["ok"].as_bool().unwrap_or(false),
+            "simulate under an allowing V1 per_tx_cap rule must be ok: {sim_json}"
+        );
+        let envelope_xdr = sim_json["data"]["envelope_xdr"]
+            .as_str()
+            .expect("simulate must surface envelope_xdr")
+            .to_owned();
+        let nonce = sim_json["data"]["nonce"]
+            .as_str()
+            .expect("simulate must surface nonce")
+            .to_owned();
+        let expires_at_unix_ms = sim_json["data"]["expires_at_unix_ms"]
+            .as_u64()
+            .expect("simulate must surface expires_at_unix_ms");
 
-    // ── Commit ─────────────────────────────────────────────────────────────
-    let commit = server
-        .call_stellar_pay_commit(StellarPayCommitArgs {
-            chain_id: TESTNET_CHAIN_ID.to_owned(),
-            source: g_strkey.clone(),
-            destination: g_strkey.clone(),
-            amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
-            amount_in_stroops: None,
-            asset: "native".to_owned(),
-            memo_text: None,
-            memo_id: None,
-            memo_hash_hex: None,
-            memo_return_hex: None,
-            nonce: Some(nonce),
-            expires_at_unix_ms: Some(expires_at_unix_ms),
-            envelope_xdr: Some(envelope_xdr),
-            approval_nonce: None,
-            approval_attestation: None,
-            business_id: None,
-        })
-        .await
-        .expect("commit must pass the gate and submit on-chain");
-    let commit_json = result_json(&commit);
-    assert!(
-        commit_json["ok"].as_bool().unwrap_or(false),
-        "commit under an allowing V1 per_tx_cap rule must be ok (submitted on-chain): \
+        // ── Commit ─────────────────────────────────────────────────────────────
+        let commit = server
+            .call_stellar_pay_commit(StellarPayCommitArgs {
+                chain_id: TESTNET_CHAIN_ID.to_owned(),
+                source: g_strkey.clone(),
+                destination: destination.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).expect("amount")),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                nonce: Some(nonce),
+                expires_at_unix_ms: Some(expires_at_unix_ms),
+                envelope_xdr: Some(envelope_xdr),
+                approval_nonce: None,
+                business_id: None,
+            })
+            .await
+            .expect("commit must pass the gate and submit on-chain");
+        let commit_json = result_json(&commit);
+        assert!(
+            commit_json["ok"].as_bool().unwrap_or(false),
+            "commit under an allowing V1 per_tx_cap rule must be ok (submitted on-chain): \
          {commit_json}"
-    );
-    assert!(
-        commit_json["data"]["tx_hash"].as_str().is_some(),
-        "commit must report an on-chain tx_hash: {commit_json}"
-    );
+        );
+        assert!(
+            commit_json["data"]["tx_hash"].as_str().is_some(),
+            "commit must report an on-chain tx_hash: {commit_json}"
+        );
 
-    // ── The value_action_pending row's leg content matches the submitted
-    // values ─────────────────────────────────────────────────────────────────
-    let audit_rows: Vec<serde_json::Value> = std::io::BufRead::lines(std::io::BufReader::new(
-        std::fs::File::open(audit_dir.path().join("audit.jsonl")).expect("audit log after commit"),
-    ))
-    .map(|line| serde_json::from_str(&line.expect("audit line")).expect("audit JSON row"))
-    .collect();
-    assert!(
-        audit_rows
+        // ── The value_action_pending row's leg content matches the submitted
+        // values ─────────────────────────────────────────────────────────────────
+        let audit_rows: Vec<serde_json::Value> = std::io::BufRead::lines(std::io::BufReader::new(
+            std::fs::File::open(audit_dir.path().join("audit.jsonl"))
+                .expect("audit log after commit"),
+        ))
+        .map(|line| serde_json::from_str(&line.expect("audit line")).expect("audit JSON row"))
+        .collect();
+        assert!(
+            audit_rows
+                .iter()
+                .all(|row| row["kind"] != "value_action_submitted")
+        );
+        let row = audit_rows
             .iter()
-            .all(|row| row["kind"] != "value_action_submitted")
-    );
-    let row = audit_rows
-        .iter()
-        .find(|row| row["kind"] == "value_action_pending" && row["tool"] == "stellar_pay_commit")
-        .unwrap_or_else(|| panic!("commit must record a value_action_pending row: {audit_rows:?}"));
+            .rfind(|row| {
+                row["kind"] == "value_action_pending" && row["tool"] == "stellar_pay_commit"
+            })
+            .unwrap_or_else(|| {
+                panic!("commit must record a value_action_pending row: {audit_rows:?}")
+            });
 
-    let legs = row["legs"]
-        .as_array()
-        .expect("value_action_pending row must carry a legs array");
-    assert_eq!(
-        legs.len(),
-        1,
-        "a single-leg native self-payment must record exactly one leg: {row}"
-    );
-    let leg = &legs[0];
-    assert_eq!(
-        leg["action"], "payment",
-        "the leg action must be the payment kind the V1 engine sized: {leg}"
-    );
-    assert_eq!(
-        leg["amount"].as_str(),
-        Some(PAYMENT_STROOPS.to_string().as_str()),
-        "the leg amount must equal the submitted payment amount: {leg}"
-    );
-    assert_eq!(
-        leg["asset"].as_str(),
-        Some("native"),
-        "the leg asset must equal the submitted native asset: {leg}"
-    );
-    assert_eq!(
-        leg["destination_redacted"].as_str(),
-        Some(redact_strkey_first5_last5(&g_strkey).as_str()),
-        "the leg destination must be the redacted form of the submitted destination: {leg}"
-    );
+        let legs = row["legs"]
+            .as_array()
+            .expect("value_action_pending row must carry a legs array");
+        assert_eq!(
+            legs.len(),
+            1,
+            "a single-leg native payment must record exactly one leg: {row}"
+        );
+        let leg = &legs[0];
+        assert_eq!(
+            leg["action"], "payment",
+            "the leg action must be the payment kind the V1 engine sized: {leg}"
+        );
+        assert_eq!(
+            leg["amount"].as_str(),
+            Some(PAYMENT_STROOPS.to_string().as_str()),
+            "the leg amount must equal the submitted payment amount: {leg}"
+        );
+        assert_eq!(
+            leg["asset"].as_str(),
+            Some("native"),
+            "the leg asset must equal the submitted native asset: {leg}"
+        );
+        assert_eq!(
+            leg["destination_redacted"].as_str(),
+            Some(redact_strkey_first5_last5(&destination).as_str()),
+            "the leg destination must be the redacted form of the submitted destination: {leg}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -655,8 +661,8 @@ fn per_period_cap_document(tools: &[&str], window: &str, cap_stroops: i128) -> P
 /// `per_period_cap` rule (100 XLM cap, 1-day window): the first commits and
 /// submits on-chain, which records the confirmed amount to the PERSISTED
 /// window-state store; the second is DENIED at the simulate step because
-/// `dispatch_gate_inner`'s window-state refresh re-hydrates that persisted
-/// total before evaluating — 60 + 60 = 120 XLM exceeds the 100 XLM cap.
+/// `dispatch_gate_inner` reads that persisted total into its private image
+/// before evaluating — 60 + 60 = 120 XLM exceeds the 100 XLM cap.
 ///
 /// This is the live-network counterpart to
 /// `pay_two_phase_per_period_cap_second_call_denied_by_persisted_window`
@@ -772,7 +778,6 @@ async fn pay_v1_per_period_cap_second_payment_denied_by_persisted_window_on_test
             expires_at_unix_ms: Some(expires1),
             envelope_xdr: Some(envelope1),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await

@@ -1,5 +1,5 @@
-//! A profile the operator NAMED but never authored is refused; an unnamed one
-//! still synthesizes — pinned per verb through the release BINARY.
+//! A profile the operator named but never authored is refused; an unnamed one
+//! still synthesizes, pinned per verb through the release binary.
 //!
 //! `pay`, `claim`, and `accounts create` resolve a profile that need not
 //! exist: with no name given and no `default.toml`, an in-memory `Noop`-engine
@@ -17,9 +17,10 @@
 //!
 //! # What each test observes
 //!
-//! The wire code and the profile named in the refusal message, not the exit
-//! code: a run that synthesized and then failed on the unreachable endpoint
-//! also exits 1. `network.endpoint_identity_unavailable`, the refusal of the
+//! The wire code and refusal message (which confirms the profile is absent
+//! without echoing the requested profile name), not the exit code: a run that
+//! synthesized and then failed on the unreachable endpoint also exits 1.
+//! `network.endpoint_identity_unavailable`, the refusal of the
 //! endpoint check every verb runs before its first read, means the run got
 //! past profile resolution, which is what the zero-config pins assert.
 //!
@@ -119,7 +120,7 @@ fn run_cli(home: &Path, env_profile: Option<&str>, args: &[&str]) -> Run {
 ///
 /// Each one validates its own operands first, so an argument shape that
 /// refused earlier would make these tests pass without ever exercising the
-/// resolution — hence real strkeys, a well-formed balance id, and a parseable
+/// resolution, hence real strkeys, a well-formed balance id, and a parseable
 /// amount.
 const SYNTHESIS_BACKED_VERBS: &[(&str, &[&str])] = &[
     (
@@ -299,7 +300,7 @@ fn no_profile_named_and_no_default_file_still_synthesizes() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The composed chain: environment resolution (#113) plus the refusal (#112)
+// The composed chain: environment resolution plus named-profile refusal
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A stale `STELLAR_AGENT_PROFILE` on a host with no `default.toml` refuses
@@ -336,15 +337,15 @@ fn a_stale_environment_variable_refuses_instead_of_synthesizing() {
 /// directions.
 ///
 /// The audit-path pins in `profile_env_var_resolution.rs` observe the startup
-/// advisory, which resolves the same clap field one step earlier. This one
-/// observes the verb itself: the refusal is emitted by the load inside the
-/// command, so the profile it names is the profile the command would have
-/// signed under.
+/// advisory, which resolves the same clap field one step earlier. This test
+/// observes the verb itself: the load inside the command emits the refusal
+/// without echoing the requested profile name.
 #[test]
 fn the_flag_beats_the_variable_at_the_verbs_own_load() {
     for (verb, argv) in SYNTHESIS_BACKED_VERBS {
-        // The flag names an absent profile, the variable names one that
-        // exists: the flag must win, so the run refuses naming the flag's.
+        // The flag names an absent profile and the variable names one that
+        // exists. The flag wins, so the run refuses as absent without echoing
+        // the flag's name or loading the variable's profile.
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
         write_profile(home.path(), "i112-present");
         let mut args = argv.to_vec();
@@ -378,7 +379,7 @@ fn the_flag_beats_the_variable_at_the_verbs_own_load() {
     }
 }
 
-/// A profile that DOES exist is loaded, not refused — the control that keeps
+/// A profile that exists is loaded, not refused. This is the control that keeps
 /// every assertion above from passing for the wrong reason (a blanket refusal
 /// of every profile would satisfy them all).
 #[test]

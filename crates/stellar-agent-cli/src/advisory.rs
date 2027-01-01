@@ -1,48 +1,23 @@
-//! Startup advisory check for revoked/retired verifier wasm hashes.
+//! Startup advisory: warns about context rules whose verifier code is revoked or retired.
 //!
-//! On every CLI invocation, after profile load and before subcommand dispatch,
-//! scan the local audit log for rules referencing verifier wasm hashes flagged
-//! as `Revoked` or `Retired` in [`VERIFIER_ALLOWLIST`]. Emit one stderr
-//! advisory line per affected rule. A pin is matched against an allowlist
-//! entry in all 32 bytes, so a hash sharing only a prefix with a revoked or
-//! retired entry is never assigned that entry's status. A rule whose pin
-//! record holds eight-byte hash prefixes gets an advisory naming
-//! `sa.wasm_pin_incomplete` and its recovery instead: a prefix cannot name
-//! an allowlist entry. The scan leaves out every rule with an
-//! `SaContextRuleDeleted` row for the same rule id and smart account in the
-//! local audit log.
+//! It runs before the subcommand, except for the commands that `defers_startup_advisory` in
+//! `main.rs` names and for a profile that does not load. For each rule and each verifier hash of it
+//! that is `Revoked` or `Retired` in [`VERIFIER_ALLOWLIST`], it writes one stderr line and tries to
+//! append one audit row. A rule whose pin record holds only eight-byte hash prefixes gets a stderr
+//! line that names `sa.wasm_pin_incomplete`.
 //!
-//! # No-network invariant
+//! # No network
 //!
-//! [`run_startup_advisory`] accepts NO `StellarRpcClient` parameter. The only
-//! I/O is local: the scan reads the audit log, and the injected opener accesses
-//! the keyring, checks the profile binding, and handles the tip anchor and
-//! outbox for a keyed append. The writer appends local audit rows. The AST test
-//! in `tests/cli/advisory_no_network_deps.rs` enforces this invariant by walking
-//! the transitive call closure of `run_startup_advisory` and asserting that no
-//! networking, subprocess, or DNS import is reachable.
+//! The advisory makes no network call. The scan reads the audit log. The opener that the caller
+//! passes reads the keyring and opens the local log. `tests/cli/advisory_no_network_deps.rs`
+//! refuses a networking, subprocess or DNS import in the files it lists for this module. It does
+//! not cover the opener, which `main.rs` builds.
 //!
-//! # Advisory posture
+//! # Trust
 //!
-//! The advisory is informational and non-fatal. An absent or empty log
-//! returns an empty [`AdvisoryResult`] silently. A scan failure logs a warning
-//! and returns an empty result. CLI startup continues normally.
-//!
-//! The scan reads without a writer or its verified-tip bound. A finding
-//! opens the caller-supplied writer once and appends an advisory row. The
-//! caller supplies the profile's audit key when available. A failed open or
-//! append leaves the stderr advisory intact. A scan without findings opens
-//! no writer and logs nothing.
-//!
-//! # Test-helpers feature gate
-//!
-//! Under `#[cfg(any(test, feature = "test-helpers"))]`, the inner helper
-//! `run_startup_advisory_with_allowlist` is exported. It accepts a synthetic
-//! `&[VerifierAllowlistEntry]` allowlist parameter, enabling tests to exercise
-//! the `Revoked` / `Retired` trigger paths without modifying the production
-//! `VERIFIER_ALLOWLIST` constant. The trigger-path integration tests live in
-//! the `#[cfg(test)] mod tests` block at the bottom of this file (Revoked,
-//! Retired, dedup, and multi-rule cases).
+//! The scan reads without a writer, so it does not stop at the last verified tip (see
+//! [`scan_all_context_rule_pin_records_unanchored`]). Its result feeds warnings only and must not
+//! decide a signature.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -62,51 +37,27 @@ use stellar_agent_smart_account::verifier_allowlist::{
     VERIFIER_ALLOWLIST, VerifierAllowlistEntry, VerifierAuditStatus,
 };
 
-// ── AdvisoryResult ─────────────────────────────────────────────────────────────
-
-/// Result of the startup advisory scan.
+/// What the scan found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct AdvisoryResult {
-    /// IDs of rules that referenced a `Revoked` or `Retired` verifier hash and
-    /// have no `SaContextRuleDeleted` row in the audit log.
-    ///
-    /// Empty when no such rule exists, or when the audit log is absent or
-    /// unreadable.
-    pub triggered_rule_ids: Vec<u32>,
-    /// IDs of rules whose pin record holds eight-byte hash prefixes, which
-    /// signing refuses with `sa.wasm_pin_incomplete`, and that have no
-    /// `SaContextRuleDeleted` row in the audit log. No allowlist status is
-    /// looked up for them.
-    pub incomplete_pin_rule_ids: Vec<u32>,
+pub(super) struct AdvisoryResult {
+    /// Rules that pin a `Revoked` or `Retired` verifier hash.
+    triggered_rule_ids: Vec<u32>,
+    /// Rules whose pin record holds eight-byte hash prefixes. Signing under them is refused with
+    /// `sa.wasm_pin_incomplete`.
+    incomplete_pin_rule_ids: Vec<u32>,
 }
 
-// ── run_startup_advisory ───────────────────────────────────────────────────────
-
-/// Runs the startup advisory scan against the local audit log using the
-/// production [`VERIFIER_ALLOWLIST`].
+/// Runs the advisory against [`VERIFIER_ALLOWLIST`].
 ///
-/// This is a thin wrapper around `run_startup_advisory_with_allowlist` that
-/// passes the compile-time constant allowlist. All I/O, error handling, and
-/// audit-row emission are handled by the inner function.
+/// Never fails the command. An absent or empty log gives an empty result. A scan failure logs a
+/// warning and gives an empty result. When the writer does not open or a row is not written, a
+/// warning is logged and the stderr lines stand.
 ///
-/// # Non-fatal
-///
-/// A scan failure logs a warning and returns an empty [`AdvisoryResult`].
-/// A writer acquisition or append failure logs a warning and preserves the
-/// findings. An absent or empty log returns silently. CLI startup continues.
-///
-/// # No-network invariant
-///
-/// This function MUST NOT import or invoke `StellarRpcClient`,
-/// `stellar_agent_network::rpc::*`, `use reqwest`, or `tokio::net::*`.
-/// The scan reads the local audit-log file at `audit_log_path`. A finding
-/// calls `open_writer` at most once to append rows through a local writer.
-/// The AST import-scan in `tests/cli/advisory_no_network_deps.rs` enforces this
-/// invariant by walking the transitive call closure and checking for forbidden
-/// networking, subprocess, or DNS imports.
+/// `open_writer` runs at most once, on the first revoked or retired hash. It must make no network
+/// call.
 #[must_use]
-pub fn run_startup_advisory(
+pub(super) fn run_startup_advisory(
     audit_log_path: &Path,
     open_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, String>,
 ) -> AdvisoryResult {
@@ -129,7 +80,7 @@ pub fn run_startup_advisory(
 /// 1. If the audit-log file is absent or empty, return early.
 /// 2. Read the newest pin record of each rule without a writer through
 ///    `scan_all_context_rule_pin_records_unanchored`, which leaves out a rule
-///    with an `SaContextRuleDeleted` row.
+///    that an `SaContextRuleDeleted` row removes.
 /// 3. Keep `open_writer` for the first finding that needs an audit row.
 /// 4. For a record of eight-byte hash prefixes, emit one `[advisory]` stderr
 ///    line naming `sa.wasm_pin_incomplete` and the recovery, record the rule
@@ -151,7 +102,6 @@ pub fn run_startup_advisory_with_allowlist(
     advisory_impl(audit_log_path, allowlist, open_writer)
 }
 
-/// Shared implementation called by both entry points above.
 #[allow(
     clippy::print_stderr,
     reason = "advisory output is operator-facing stderr"
@@ -161,17 +111,12 @@ fn advisory_impl(
     allowlist: &[VerifierAllowlistEntry],
     open_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, String>,
 ) -> AdvisoryResult {
-    // ── 0. Short-circuit if audit-log is absent or empty ────────────────────
-    // No pin records exist to scan in an absent or empty log.
     match std::fs::metadata(audit_log_path) {
-        // A concurrent append after this metadata read is seen on the next
-        // invocation. The advisory is informational and runs before dispatch.
         Ok(meta) if meta.len() == 0 => return AdvisoryResult::default(),
         Err(_) => return AdvisoryResult::default(),
         Ok(_) => {}
     }
 
-    // ── 1. Read pin records without a writer or keyring access ─────────────
     let all_rules = match scan_all_context_rule_pin_records_unanchored(audit_log_path) {
         Ok(rows) => rows,
         Err(e) => {
@@ -187,7 +132,6 @@ fn advisory_impl(
         return AdvisoryResult::default();
     }
 
-    // ── 2. Check each rule's pinned hashes against the allowlist ──────────────
     let mut triggered_rule_ids: Vec<u32> = Vec::new();
     let mut incomplete_pin_rule_ids: Vec<u32> = Vec::new();
     let request_id = Uuid::new_v4().to_string();
@@ -198,8 +142,7 @@ fn advisory_impl(
         let pinned = match record {
             ContextRulePinRecord::Complete(pinned) => pinned,
             ContextRulePinRecord::Incomplete(_) => {
-                // A prefix cannot name an allowlist entry: report the
-                // incomplete record and its recovery, and look up no status.
+                // A prefix cannot name an allowlist entry, so no status is looked up.
                 eprintln!(
                     "[advisory] rule {rule_id} has a pin record of eight-byte hash prefixes \
                      (sa.wasm_pin_incomplete); signing under it is refused until the rule is \
@@ -212,9 +155,7 @@ fn advisory_impl(
             }
             _ => continue,
         };
-        // Deduplicate hashes per rule, in a stable order, before iterating:
-        // avoids duplicate stderr lines and audit rows when the same hash
-        // appears more than once in the pinned set.
+        // A set, because a hash pinned twice must give one line and one row.
         let sorted_hashes: BTreeSet<&WasmHashPin> = pinned.pinned_verifier_hashes.iter().collect();
 
         for hash in sorted_hashes {
@@ -222,17 +163,14 @@ fn advisory_impl(
                 continue;
             };
 
-            // 2a. Emit operator-facing stderr advisory with variant-aware wording
-            //     ("revoked verifier" would be misleading for a Retired entry).
             eprintln!(
                 "[advisory] rule {} references {} verifier {}; \
                  run 'stellar-agent smart-account migrate-verifier' to remediate",
                 rule_id, advisory_kind, hash,
             );
 
-            // 2b. Emit SaVerifierAllowlistAdvisory audit row; its hash field
-            //     is the labeled first-8 display projection of the full hash.
-            //     Without a writer the stderr line is the whole advisory.
+            // The row holds only the first eight bytes of the hash. Without a writer the stderr
+            // line is the whole advisory.
             if let Some(open_writer) = open_writer.take() {
                 writer = match open_writer() {
                     Ok(writer) => Some(writer),
@@ -258,7 +196,6 @@ fn advisory_impl(
                 );
             }
 
-            // 2c. Record triggered rule_id (once per rule, not once per hash).
             if !triggered_rule_ids.contains(rule_id) {
                 triggered_rule_ids.push(*rule_id);
             }
@@ -271,9 +208,7 @@ fn advisory_impl(
     }
 }
 
-/// Writes one `SaVerifierAllowlistAdvisory` row through `writer`, logging a
-/// failed append or a poisoned writer mutex at `warn!`: the row is
-/// best-effort.
+/// Appends one `SaVerifierAllowlistAdvisory` row. A failure is logged at `warn!` only.
 fn write_advisory_row(
     writer: &Arc<Mutex<AuditWriter>>,
     rule_id: u32,
@@ -302,8 +237,6 @@ fn write_advisory_row(
             }
         }
         Err(poison) => {
-            // A prior write path panicked mid-write. Log at warn and
-            // continue; the advisory row is best-effort.
             warn!(
                 rule_id = rule_id,
                 hash_first8 = %hash_first8,
@@ -314,37 +247,13 @@ fn write_advisory_row(
     }
 }
 
-// ── Internal helpers ───────────────────────────────────────────────────────────
-
-/// Looks up the full pinned `hash` in the provided `allowlist` slice.
+/// The advisory kind of the allowlist entry that equals `hash`, or `None` when none applies.
 ///
-/// An entry matches only when its hash equals the pin in all 32 bytes, so a
-/// hash that shares a prefix with an entry is never assigned that entry's
-/// status.
-///
-/// Returns [`VerifierAdvisoryKind::Revoked`] for `Revoked` entries and
-/// [`VerifierAdvisoryKind::Retired`] for `Retired` entries.
-///
-/// # Default-emit on unknown posture
-///
-/// Unknown future `VerifierAuditStatus` variants (a future status that adds a
-/// new advisory-triggering posture) default to
-/// [`VerifierAdvisoryKind::Revoked`] rather than `None`. A `Revoked` advisory is
-/// more conservative than silently swallowing the event. When `VerifierAuditStatus`
-/// gains a new truly non-advisory variant, this arm must be updated explicitly.
-///
-/// # Returns
-///
-/// - `Some(Revoked)` — entry found with `Revoked` status.
-/// - `Some(Retired)` — entry found with `Retired` status.
-/// - `Some(Revoked)` — entry found with an unrecognised future status
-///   (default-emit on unknown).
-/// - `None` — entry found with `Audited`, `Provisional`, or `Unaudited` status
-///   (no advisory needed; `Provisional` is a normal healthy state for a young
-///   allowlist, not a disclosed vulnerability).
-/// - `None` — hash not in allowlist (unknown hashes are not flagged; the
-///   install-time gate already rejected them without `--accept-unknown-verifier`).
-pub(crate) fn find_advisory_kind_in(
+/// All 32 bytes must match, so a hash that shares a prefix with an entry never gets its status.
+/// `Provisional` gives no advisory: it is the normal state of a young entry, not a disclosed
+/// vulnerability. A hash outside the allowlist gives none either: the install gate refuses one that
+/// the operator does not accept explicitly.
+fn find_advisory_kind_in(
     hash: &WasmHashPin,
     allowlist: &[VerifierAllowlistEntry],
 ) -> Option<VerifierAdvisoryKind> {
@@ -356,19 +265,13 @@ pub(crate) fn find_advisory_kind_in(
                 VerifierAuditStatus::Audited { .. }
                 | VerifierAuditStatus::Provisional { .. }
                 | VerifierAuditStatus::Unaudited => None,
-                // Default-emit on unknown for future VerifierAuditStatus variants:
-                // an unrecognised status defaults to Revoked rather than silently
-                // swallowing the advisory.  Update this arm when a new
-                // non-advisory status variant is introduced.
+                // A new status warns until this match names it, so it cannot pass in silence.
                 _ => Some(VerifierAdvisoryKind::Revoked),
             };
         }
     }
-    // Hash not in allowlist — not flagged.
     None
 }
-
-// ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -384,6 +287,9 @@ mod tests {
 
     use stellar_agent_core::audit_log::entry::{AuditEntry, NewToolInvocation};
     use stellar_agent_core::audit_log::schema::{EventKind, PolicyDecision};
+    use stellar_agent_core::audit_log::test_helpers::{
+        COLLIDING_ACCOUNTS, context_rule_created_row, testnet_rule_account, without_account_digest,
+    };
     use stellar_agent_core::audit_log::tip_anchor::{
         InMemoryTipAnchorStore, KeyedAuditAccess, TipAnchorStore,
     };
@@ -433,6 +339,7 @@ mod tests {
             unknown_override: false,
             pinned_verifier_executable_refs: vec![],
             pinned_policy_executable_refs: vec![],
+            account_digest: None,
         };
         writer.lock().unwrap().write_entry(entry).unwrap();
     }
@@ -474,12 +381,11 @@ mod tests {
         rule_id: u32,
         smart_account: &str,
     ) {
-        let entry = AuditEntry::new_sa_context_rule_deleted(
-            smart_account,
+        let entry = without_account_digest(AuditEntry::new_sa_context_rule_deleted(
+            &testnet_rule_account(smart_account),
             rule_id,
-            Option::<String>::None,
             Uuid::new_v4().to_string(),
-        );
+        ));
         writer.lock().unwrap().write_entry(entry).unwrap();
     }
 
@@ -543,9 +449,8 @@ mod tests {
         assert_eq!(std::fs::read(&default_path).unwrap(), default_bytes);
     }
 
-    /// `profile init` and `profile enable-mainnet` skip the startup scan. No
-    /// startup advisory precedes the spending preview, and no advisory row
-    /// precedes their first write. Every other command still scans.
+    /// No startup advisory precedes a spending preview or confirmation.
+    /// No advisory row precedes the first write of these commands.
     #[test]
     #[serial_test::serial]
     fn startup_advisory_skips_preview_commands() {
@@ -589,8 +494,23 @@ mod tests {
                 "operator",
                 "--check",
             ][..],
-            &["profile", "enable-mainnet", "--profile", "operator"][..],
+            &[
+                "profile",
+                "enable-mainnet",
+                "--profile",
+                "operator",
+                "--secret-env",
+                "OWNER_KEY",
+            ][..],
             &["profile", "init", "--profile", "operator"][..],
+            &[
+                "profile",
+                "sign-policy",
+                "--profile",
+                "operator",
+                "--secret-env",
+                "OWNER_KEY",
+            ][..],
             &[
                 "profile",
                 "policy",
@@ -1078,7 +998,7 @@ mod tests {
         let writer = open_writer(path.clone());
         {
             let mut w = writer.lock().unwrap();
-            // Write a ToolInvocation row only — no SaContextRuleCreated.
+            // Write a ToolInvocation row only, with no SaContextRuleCreated.
             let entry = AuditEntry::new_tool_invocation(NewToolInvocation::new(
                 "smart-account.rules.list",
                 Option::<String>::None,
@@ -1098,9 +1018,6 @@ mod tests {
     }
 
     // ── Test 3: no trigger for hash not in VERIFIER_ALLOWLIST ────────────────
-    //
-    // The name reflects the behavior under test: a hash absent from the
-    // allowlist must not produce a positive trigger.
 
     #[test]
     fn advisory_returns_empty_when_hash_not_in_allowlist() {
@@ -1151,10 +1068,6 @@ mod tests {
     }
 
     // ── Test 5: no trigger when hash is unknown (Retired-path negative case) ────
-    //
-    // The name reflects the behavior under test: the no-trigger path for a hash
-    // not in the allowlist. The positive Retired trigger is tested below via
-    // `run_startup_advisory_with_allowlist`.
 
     #[test]
     fn advisory_returns_empty_when_hash_not_in_allowlist_retired_path() {
@@ -1208,8 +1121,8 @@ mod tests {
 
     #[test]
     fn find_advisory_kind_in_returns_none_for_provisional_status() {
-        // Synthetic Provisional entry, independent of production allowlist
-        // contents — pins the explicit arm against the alarming `_` wildcard.
+        // A synthetic Provisional entry (independent of the production
+        // allowlist contents) pins the explicit arm against the `_` wildcard.
         let allowlist = [VerifierAllowlistEntry::new_for_test(
             [0x12u8; 32],
             VerifierAuditStatus::Provisional {
@@ -1498,6 +1411,48 @@ mod tests {
         );
     }
 
+    /// A rule of this release on testnet does not silence the revoked verifier
+    /// of an earlier release's record that shares its rule id and redacted
+    /// account and names another network.
+    #[test]
+    fn advisory_keeps_a_record_without_digest_of_another_network() {
+        use stellar_agent_core::audit_log::signer_set::RuleAccount;
+        use stellar_agent_core::profile::caip2::Caip2;
+
+        let dir = TempDir::new().unwrap();
+        let path = tmp_log(&dir);
+        let writer = open_writer(path.clone());
+        let mainnet = RuleAccount::new(
+            Caip2::Mainnet.network_passphrase(),
+            Caip2::Mainnet.caip2_str(),
+            COLLIDING_ACCOUNTS[0],
+        );
+        for row in [
+            without_account_digest(context_rule_created_row(&mainnet, 1, vec![h(0xab)])),
+            context_rule_created_row(
+                &testnet_rule_account(COLLIDING_ACCOUNTS[0]),
+                1,
+                vec![h(0xcd)],
+            ),
+        ] {
+            writer.lock().unwrap().write_entry(row).unwrap();
+        }
+        drop(writer);
+        let allowlist = [VerifierAllowlistEntry::new_for_test(
+            [0xAB; 32],
+            VerifierAuditStatus::Revoked {
+                revoked_at: "2026-01-01",
+                reason: "other network fixture",
+            },
+        )];
+
+        let result = run_startup_advisory_with_allowlist(&path, &allowlist, || {
+            Ok(open_writer(path.clone()))
+        });
+
+        assert_eq!(result.triggered_rule_ids, vec![1]);
+    }
+
     // ── Advisory fires on Revoked entry (trigger-path test) ──────────────────
     //
     // Uses `run_startup_advisory_with_allowlist` with a synthetic allowlist
@@ -1540,7 +1495,7 @@ mod tests {
             Ok(open_writer(path.clone()))
         });
 
-        // (a) AdvisoryResult.triggered_rule_ids contains rule_id 4.
+        // AdvisoryResult.triggered_rule_ids contains rule_id 4.
         assert_eq!(
             result.triggered_rule_ids,
             vec![4],
@@ -1548,7 +1503,8 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // (c) SaVerifierAllowlistAdvisory audit row emitted — verify by raw file scan.
+        // The SaVerifierAllowlistAdvisory audit row is emitted; a raw file
+        // scan verifies it.
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.contains("sa_verifier_allowlist_advisory"),
@@ -1608,7 +1564,7 @@ mod tests {
             Ok(open_writer(path.clone()))
         });
 
-        // (a) AdvisoryResult.triggered_rule_ids contains rule_id 7.
+        // AdvisoryResult.triggered_rule_ids contains rule_id 7.
         assert_eq!(
             result.triggered_rule_ids,
             vec![7],
@@ -1616,7 +1572,7 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // (c) Audit row emitted with advised_status "retired".
+        // The audit row is emitted with advised_status "retired".
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.contains("sa_verifier_allowlist_advisory"),
@@ -1814,7 +1770,7 @@ mod tests {
             result.triggered_rule_ids
         );
 
-        // Audit log must contain two advisory rows — one per affected rule.
+        // Audit log must contain two advisory rows, one per affected rule.
         let content = std::fs::read_to_string(&path).unwrap();
         let advisory_count = content
             .lines()

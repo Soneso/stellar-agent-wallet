@@ -2,7 +2,7 @@ use super::*;
 use crate::policy_state::operations::tests::{Checked, commit_checked};
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn single_oversize_is_cached_terminal() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -73,7 +73,7 @@ async fn single_oversize_is_cached_terminal() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn managed_status_uses_cached_result() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -106,6 +106,7 @@ async fn managed_status_uses_cached_result() {
                     client: &client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.path().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -143,6 +144,7 @@ async fn managed_status_uses_cached_result() {
             client: &client,
             oracle: None,
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || Ok(Arc::clone(&writer)),
@@ -156,7 +158,7 @@ async fn managed_status_uses_cached_result() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn production_status_and_dispatch_use_outcomes() {
     use crate::submission_flow::{self, ReconcilePass, StatusRequest};
@@ -251,6 +253,7 @@ async fn production_status_and_dispatch_use_outcomes() {
             client: &left,
             oracle: Some(&right),
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || Ok(Arc::clone(&fx.writer)),
@@ -267,7 +270,7 @@ async fn production_status_and_dispatch_use_outcomes() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn recovery_result_contract() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -342,7 +345,7 @@ async fn recovery_result_contract() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn recovery_reporting_legacy_compatibility() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -406,7 +409,7 @@ async fn recovery_reporting_legacy_compatibility() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn identity_refusal_is_visible() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -501,7 +504,7 @@ async fn identity_refusal_is_visible() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn writer_or_store_refusal_is_visible() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -548,6 +551,7 @@ async fn writer_or_store_refusal_is_visible() {
             client: &client,
             oracle: None,
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || {
@@ -618,6 +622,7 @@ async fn status(
             client: &left,
             oracle: Some(&right),
             retry_recovery,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.join("approvals")),
         || Ok(Arc::clone(&fx.writer)),
@@ -627,7 +632,7 @@ async fn status(
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn explicit_retry_starts_one_bounded_run() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -839,7 +844,7 @@ async fn refused_retry(
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn explicit_retry_refuses_an_earlier_clock() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -867,7 +872,7 @@ async fn explicit_retry_refuses_an_earlier_clock() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn explicit_retry_refuses_an_earlier_clock_after_a_configuration_change() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -926,7 +931,7 @@ async fn explicit_retry_refuses_an_earlier_clock_after_a_configuration_change() 
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn explicit_retry_refuses_a_live_lease() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -958,7 +963,7 @@ async fn explicit_retry_refuses_a_live_lease() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn explicit_retry_refuses_unusable_metadata() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -985,30 +990,14 @@ async fn explicit_retry_refuses_unusable_metadata() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn non_selectable_records_get_no_status_action() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let fx = Fixture::new(3, NOW / 1000 + 60);
-    fx.fx.rewrite(|wire| {
-        let records = &mut wire.operations.as_mut().unwrap().records;
-        for (record, state) in records[1..]
-            .iter_mut()
-            .zip([OperationState::Cancelled, OperationState::Expired])
-        {
-            record
-                .history
-                .push(crate::policy_state::operations::HistoryEntry {
-                    from: Some(record.state),
-                    to: state,
-                    at_ms: NOW,
-                    evidence: None,
-                });
-            record.state = state;
-            record.closed_at_ms = Some(NOW);
-        }
-    });
+    fx.close(1, OperationState::Cancelled);
+    fx.close(2, OperationState::Expired);
     let pair = fx.pair([60, 60], NOW, 0).await;
     let report = fx.run(&pair).await.unwrap();
     assert_eq!(report.evaluated, 0);
@@ -1041,7 +1030,7 @@ async fn non_selectable_records_get_no_status_action() {
 }
 
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn status_recovery_projection() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1111,7 +1100,7 @@ async fn status_recovery_projection() {
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn attached_report_keeps_the_refusal_shape() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

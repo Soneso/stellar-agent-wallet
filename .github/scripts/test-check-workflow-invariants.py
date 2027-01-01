@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Offline regression checks for check-workflow-invariants.py.
 
-Copies the workflows, the composite action, and the scripts into a temporary
-root. Each failing case applies its edits and must make the check exit 1. For
-each rule and message fragment the case expects, in order, a line of its
-output after the previous match must name the rule and hold the fragment. The
-optional exact-count field also pins the number of reported violations. The
-unmodified copy must pass, and so must each copy that a PASSING entry edits
-into another accepted form. Each replacement changes every occurrence and must match the expected number
-of times; a case whose text drifted fails. A fixture read from the live
-workflows must match exactly once, or the run stops before any case.
-Each named mutation of the check then must fail the entries it names, and
-the restored check must pass them. With --case LABEL, the run checks the
-unmodified copy and that one failing case or PASSING entry, and the
-mutations that name it.
+Each case edits a copy of the workflows, actions, and scripts in a temporary
+root. A failing case must report its rules and messages in order; the
+unmodified copy and each PASSING entry must pass. An edit whose text drifted
+fails its case. Each named mutation of the check must then fail the entries it
+names.
+
+--case LABEL runs one failing case, one PASSING entry, or the members of one
+CASE_GROUPS group, with the mutations that name them.
 Use --decision-case deferred|docs|measured|invalid for one decision-shell branch, or
 --coverage-behavior for the workflow expression event table alone.
 """
@@ -38,6 +33,9 @@ import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/check-workflow-invariants.py"
+BASH = shutil.which("bash")
+if BASH is None:
+    sys.exit("test-check-workflow-invariants.py: bash not found on PATH")
 RELEASE = ".github/workflows/release.yml"
 PUBLISH = ".github/workflows/publish.yml"
 SMOKE = ".github/workflows/notarize-smoke.yml"
@@ -164,7 +162,7 @@ def changelog_behavior(root, label):
     """Exercise shell failure behavior with read-only command doubles."""
     import yaml
     problems = []
-    doc = yaml.safe_load((root / CHANGELOG).read_text())
+    doc = yaml.safe_load((root / CHANGELOG).read_text(encoding="utf-8"))
     steps = doc["jobs"]["changelog"]["steps"]
     guard = next(step for step in steps if step.get("name") == "Protect integration changelog")
     if label == "W15 main-only changelog changes pass":
@@ -193,7 +191,7 @@ python3() {
 }
 '''
             fake += f'PRESENT={present}; PROBE={probe}; SHOW={show}; STATUS={status}; BASE_SHA=base; HEAD_SHA=head;\n'
-            result = subprocess.run(["bash", "-c", fake + guard["run"]], capture_output=True, check=False)
+            result = subprocess.run([BASH, "-c", fake + guard["run"]], capture_output=True, check=False)
             if result.returncode != status:
                 problems.append(f"base script selection: {present}, {probe}, {show}: exit {result.returncode}, expected {status}")
     if label == "W17":
@@ -209,11 +207,11 @@ python3() {
                 if "if" in next(step for step in steps if step.get("name") == step_name):
                     problems.append("fragment validation must run for every event")
     if label == "W18":
-        release_doc = yaml.safe_load((root / RELEASE).read_text())
+        release_doc = yaml.safe_load((root / RELEASE).read_text(encoding="utf-8"))
         step = next(s for s in release_doc["jobs"]["preflight"]["steps"] if s.get("name") == "Verify no pending changelog fragments")
         for pending, expected in (("", 0), ("entry.added.md", 1), (".hidden", 1), ("nested", 1)):
             fake = 'find() { printf "%s" "$ENTRIES"; }; ENTRIES=' + repr(pending) + '; '
-            result = subprocess.run(["bash", "-c", fake + step["run"]], capture_output=True, check=False)
+            result = subprocess.run([BASH, "-c", fake + step["run"]], capture_output=True, check=False)
             if result.returncode != expected:
                 problems.append(f"pending entries: exit {result.returncode}, expected {expected}")
     return problems
@@ -369,7 +367,7 @@ RELEASE_BUILD_STEP = (
     '        run: bash .github/scripts/release/build.sh "$TARGET"\n'
     "\n"
 )
-RELEASE_PERL_STEP = "      - name: Provide a native Perl for the vendored OpenSSL build (Windows)\n"
+RELEASE_SODIUM_STEP = "      - name: Prefetch libsodium dist (Windows)\n"
 ARCHIVE_RUN = 'run: bash .github/scripts/release/verify-archive.sh archives "$VERSION" "$TARGET" "$EXPECTED_MAINNET_WRITE"'
 ARCHIVE_ENV = "          TARGET: ${{ matrix.target }}\n          VERSION: ${{ needs.preflight.outputs.version }}\n" \
     "        run: bash .github/scripts/release/verify-archive.sh"
@@ -518,11 +516,6 @@ RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
 RUST_JOB = DOCS_ONLY_JOB.replace(" }}", RUST_INPUT_CONDITION + " }}")
 DOCS_ONLY_FEATURE_JOBS = ("clippy", "doc", "feature-on-clippy", "feature-on-doc",
                           "release-shape")
-DOCS_TESTS_HEADER = ("  docs-tests:\n    name: docs-tests\n    needs: changes\n"
-                     "    if: ${{ !cancelled() && (needs.changes.outputs.docs_only == 'true'"
-                     " || needs.changes.outputs.rust_inputs == 'false') }}\n")
-DOCS_TESTS_ON_RUN = ("        run: python3 .github/scripts/run-docs-tests.py "
-                     "--features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry\n")
 
 
 def conditional_feature_job(header):
@@ -695,10 +688,15 @@ SIGNING_FIRST_CLEAN_BLOCK = (
 
 def live_text(relative, pattern, purpose):
     """Returns the unique live fixture so shape drift fails before mutation cases run."""
-    matches = list(pattern.finditer((ROOT / relative).read_text()))
+    matches = list(pattern.finditer((ROOT / relative).read_text(encoding="utf-8")))
     if len(matches) != 1:
         raise SystemExit(f"{relative}: {purpose}: found {len(matches)} matches, expected 1")
     return matches[0].group(0)
+
+
+def job_block(name, workflow=CI):
+    """Returns the block of a workflow job that another job follows."""
+    return live_text(workflow, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{name} job")
 
 
 # The pinned revision of the download action changes with every bump, so this
@@ -802,13 +800,7 @@ def wasm_save_events(events):
     return [(WASM, SAVE_GUARD, SAVE_GUARD.replace(WASM_SAVE_EVENTS, events), 2)]
 BUILD_TOOLCHAIN = "          toolchain: ${{ env.RELEASE_TOOLCHAIN }}\n          targets: ${{ matrix.target }}\n"
 RELEASE_LAST_LINE = "            release-provenance/*.intoto.jsonl\n"
-BUILD_PYTHON = (
-    "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
-    "        with:\n"
-    '          python-version: "3.13"\n'
-    "\n"
-    "      # On MSVC"
-)
+RELEASE_BUILD_BLOCK = job_block("build", RELEASE)
 WASM_REBUILD_JOB = "  rebuild:\n    name: rebuild\n"
 WASM_REBUILD_IF = "    needs: [check, stellar-cli-25, stellar-cli-28]\n    if: needs.check.outputs.rebuild == 'true'\n"
 WASM_DOWNLOAD_25 = "          name: vendored-wasm-stellar-cli-25\n          path: ${{ runner.temp }}/stellar-cli-artifacts\n"
@@ -927,6 +919,8 @@ PASSING = [
         (path, old, new.format(VARS_TEXT), 1)])
     for where, path, old, new in VARS_LOCATIONS
 ]
+
+CI_OFF_BLOCKS = {job: job_block(job) for job in CI_OFF_JOBS}
 
 # label, expected rule, a fragment that one line naming the rule must hold,
 # [(file, old, new, expected occurrences)], optional exact count; each edit
@@ -1081,7 +1075,7 @@ CASES = [
          + RELEASE_BUILD_STEP, 1)]),
     ("release setup action with a cache input", "release-cache",
      "release.yml:build: release-cache: passes a cache input to actions/setup-python", [
-        (RELEASE, BUILD_PYTHON, BUILD_PYTHON.replace('"3.13"\n', '"3.13"\n          cache: pip\n'), 1)]),
+        (RELEASE, RELEASE_BUILD_BLOCK, RELEASE_BUILD_BLOCK.replace('"3.13"\n', '"3.13"\n          cache: pip\n'), 1)]),
     ("rehearsal setup action with a cache input", "release-cache",
      "release-rehearsal.yml:build: release-cache: passes a cache input to actions/setup-python", [
         (REHEARSAL, '          python-version: "3.13"\n', '          python-version: "3.13"\n          cache: pip\n', 1)]),
@@ -1823,7 +1817,7 @@ CASES = [
     ("rehearsal job ID that reads the workflow token", "rehearsal-credentials",
      "release-rehearsal.yml:${{ github.token }}: rehearsal-credentials: "
      "an expression reads the workflow token: github.token", [
-        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 8),
+        (REHEARSAL, "  build:\n", "  '${{ github.token }}':\n", 1)], 7),
     ("rehearsal step env key with an unterminated expression", ("rehearsal-credentials", "signing-env"),
      ("release-rehearsal.yml:build: rehearsal-credentials: unterminated expression",
       "release-rehearsal.yml:build: signing-env:"), [
@@ -1894,9 +1888,9 @@ CASES = [
     ("rehearsal shared build call removed", "release-shared-scripts",
      "release-rehearsal.yml: release-shared-scripts: expected one call", [
         (REHEARSAL, 'run: bash .github/scripts/release/build.sh "$TARGET"', 'run: echo skipped', 1)]),
-    ("guard moved before Perl", "release-guard-order", "build must immediately follow", [
+    ("guard moved before sodium", "release-guard-order", "build must immediately follow", [
         (RELEASE, RELEASE_BUILD_STEP, "", 1),
-        (RELEASE, RELEASE_PERL_STEP, RELEASE_BUILD_STEP + RELEASE_PERL_STEP, 1)], 1),
+        (RELEASE, RELEASE_SODIUM_STEP, RELEASE_BUILD_STEP + RELEASE_SODIUM_STEP, 1)], 1),
     ("build guard removed", "release-shared-scripts", "environment guard is not", [
         (BUILD_SCRIPT, ' --env-guard', ' --help', 1)]),
     ("build without the alias comparison", "release-shared-scripts",
@@ -2186,29 +2180,16 @@ CASES = [
      "ci.yml: ci-feature-jobs: release-shape can be bypassed", [
         (CI, "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB,
          "  release-shape:\n    name: release-shape\n" + DOCS_ONLY_JOB.replace("!cancelled() && ", ""), 1)]),
-    ("docs-tests job removed", "ci-feature-jobs", "ci.yml: ci-feature-jobs: missing docs-tests", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("  docs-tests:", "  docs-tests-renamed:"), 1)]),
-    ("docs-tests omits no Rust class", "ci-feature-jobs", "docs-tests can be bypassed", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace(
-            "(needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.rust_inputs == 'false')",
-            "needs.changes.outputs.docs_only == 'true'"), 1)], 3),
-    ("docs-tests on every pull request", "ci-feature-jobs", "ci.yml: ci-feature-jobs: docs-tests can be bypassed", [
-        (CI, DOCS_TESTS_HEADER, DOCS_TESTS_HEADER.replace("docs_only == 'true'", "docs_only != 'true'"), 1)]),
-    ("docs-tests without the feature-on run", "ci-feature-jobs",
-     "ci.yml: ci-feature-jobs: docs-tests does not run unconditionally: python3 .github/scripts/run-docs-tests.py "
-     "--features mainnet-write", [
-        (CI, DOCS_TESTS_ON_RUN, DOCS_TESTS_ON_RUN.replace("mainnet-write,", ""), 1)]),
-    ("docs-tests step that continues on error", "ci-feature-jobs",
-     "ci.yml: ci-feature-jobs: docs-tests step can be bypassed", [
-        (CI, DOCS_TESTS_ON_RUN, DOCS_TESTS_ON_RUN + "        continue-on-error: true\n", 1)]),
 ] + [
     (f"{job} step that continues on error", "ci-feature-jobs", f"ci.yml: ci-feature-jobs: {job} step can be bypassed", [
-        (CI, f"        run: {command}", f"        continue-on-error: true\n        run: {command}", 1)])
+        (CI, CI_OFF_BLOCKS[job], CI_OFF_BLOCKS[job].replace(
+            f"        run: {command}", f"        continue-on-error: true\n        run: {command}"), 1)])
     for job, (_, command) in CI_OFF_JOBS.items()
 ] + [
     (f"{job} without --no-default-features", "ci-feature-jobs",
      f"ci.yml: ci-feature-jobs: {job} does not run unconditionally: {command}", [
-        (CI, f"        run: {command}", f"        run: {command.replace(' --no-default-features', '')}", 1)])
+        (CI, CI_OFF_BLOCKS[job], CI_OFF_BLOCKS[job].replace(
+            f"        run: {command}", f"        run: {command.replace(' --no-default-features', '')}"), 1)])
     for job, (_, command) in CI_OFF_JOBS.items()
 ] + [
     ("coverage off measurement without --no-default-features", ("coverage-split", "ci-feature-jobs"), (
@@ -2245,23 +2226,20 @@ CASES = [
         (WASM, WASM_TREE_CHECK, WASM_TREE_CHECK + "      - uses: ./.github/actions/absent\n", 1)], 1),
 ]
 
-# Each mutation of check-workflow-invariants.py: the text it replaces, the
-# replacement, and the CASES or PASSING labels that must fail against the
-# mutated copy and pass against the restored one.
 CASES.extend((label, changelog_rule(label), CHANGELOG_MESSAGES[label], []) for label in CHANGELOG_VARIANTS)
 
 CI_RESULT_SCRIPT = ".github/scripts/ci-result.py"
 CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }})\n"
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
-                   "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
+                   "feature-on-test, feature-on-test-extra, feature-discipline, release-shape, inbox-js, mpp-interop, "
                    "sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, "
-                   "platform-keyring, deploy-scripts, machete, deny]\n")
+                   "platform-keyring, deploy-scripts, machete, windows-gates, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
 CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
 CI_RESULT_LAST_CANCEL = ("      - name: Reject a run cancelled during result checks\n"
                          "        if: always() && cancelled()\n        run: exit 1\n")
-CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}\n'
+CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "feature-discipline", "release-contracts", "workflow-selftests"}\n'
 CI_RESULT_TIMEOUT = "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    permissions:\n"
 CI_FMT_HEADER = "  fmt:\n    name: fmt\n" + RUST_JOB
 CI_DENY_HEADER = "  deny:\n    name: licenses-advisories\n" + DOCS_ONLY_JOB
@@ -2286,6 +2264,19 @@ CASES.extend([
         (CI, "      rust_inputs: ${{ steps.classify.outputs.rust_inputs }}\n", "", 1)]),
     ("Rust environment missing", "ci-result", "exact environment", [
         (CI, "          RUST_INPUTS: ${{ needs.changes.outputs.rust_inputs }}\n", "", 1)]),
+    ("Windows gates output missing", "docs-classifier", "shared environment", [
+        (CI, "      windows_gates: ${{ steps.classify.outputs.windows_gates }}\n", "", 1)]),
+    ("Windows gates environment missing", "ci-result", "exact environment", [
+        (CI, "          WINDOWS_GATES: ${{ needs.changes.outputs.windows_gates }}\n", "", 1)]),
+    ("Windows gates condition differs", "ci-result", "windows-gates must gate Windows inputs", [
+        (CI, "  windows-gates:\n    name: windows-gates\n    needs: changes\n"
+             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
+         "  windows-gates:\n    name: windows-gates\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
+    ("Windows gates stale job", "ci-result", "WINDOWS_GATES_JOBS must match", [
+        (CI_RESULT_SCRIPT, 'WINDOWS_GATES_JOBS = {\n',
+         'WINDOWS_GATES_JOBS = {\n    "stale-windows-gate",\n', 1)]),
+    ("Windows gates job missing", "ci-result", "WINDOWS_GATES_JOBS must contain only expected CI jobs", [
+        (CI, "  windows-gates:\n", "  renamed-windows-gates:\n", 1)]),
     ("ci-result missing need", "ci-result", "needs must include every other", [
         (CI, CI_RESULT_NEEDS, CI_RESULT_NEEDS.replace(", deny]", "]"), 1)]),
     ("ci-result wrong name", "ci-result", "name must identify the base", [
@@ -2319,7 +2310,7 @@ CASES.extend([
     ("ci-result docs-required job with empty condition", "ci-result",
      "release-contracts has an unsupported docs-only job condition", [
         (CI, "  release-contracts:\n    needs: changes\n    if: ${{ !cancelled() }}\n", '  release-contracts:\n    if: ""\n', 1)]),
-    ("ci-result docs-tests condition on another job", "ci-result",
+    ("ci-result docs-only condition on release-contracts", "ci-result",
      "release-contracts has an unsupported docs-only job condition", [
         (CI, "  release-contracts:\n    needs: changes\n    if: ${{ !cancelled() }}\n", "  release-contracts:\n"
          "    if: ${{ !cancelled() && needs.changes.outputs.docs_only == 'true' }}\n", 1)]),
@@ -2329,9 +2320,6 @@ CASES.extend([
         (COVERAGE, "AFTER_SHA: ${{ github.event.after }}", "AFTER_SHA: ${{ github.sha }}", 1)]),
     ("classifier shallow checkout", "docs-classifier", "full history", [
         (COVERAGE, "          fetch-depth: 0\n", "          fetch-depth: 1\n", 1)]),
-    ("docs-tests cache saves", "docs-classifier", "never save", [
-        (CI, "          shared-key: test\n          save-if: false\n      - name: Run the documentation tests, feature off\n",
-         "          shared-key: test\n" + CACHE_SAVE_LINE + "      - name: Run the documentation tests, feature off\n", 1)]),
     ("coverage changes failure ignored", "coverage-gate", "reject failed changes", [
         (COVERAGE, '          test "$CHANGES" = success\n', "", 1)]),
     ("coverage measurement missing changes", "coverage-condition", "must need changes", [
@@ -2347,7 +2335,7 @@ for job, header in (("fmt", CI_FMT_HEADER), ("deny", CI_DENY_HEADER)):
             (CI, header, header.replace("    needs: changes\n", dependency), 1)], 1))
     PASSING.append((f"{job} changes dependency list", [
         (CI, header, header.replace("needs: changes", "needs: [changes, feature-discipline]"), 1)]))
-for name in ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"):
+for name in ("changes", "feature-discipline", "release-contracts", "workflow-selftests"):
     CASES.append((f"ci-result docs-required omits {name}", "ci-result", "DOCS_REQUIRED must match", [
         (CI_RESULT_SCRIPT, CI_RESULT_DOCS_REQUIRED,
          CI_RESULT_DOCS_REQUIRED.replace(f'"{name}", ', '').replace(f', "{name}"', ''), 1)]))
@@ -2506,8 +2494,6 @@ CASES.extend([
         (".github/workflows/ci.yml", "      - name: Self-test the CI result gate\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the CI result gate\n", 1)]),
     ("S06 condition ci.yml Self-test the run evidence check", "selftest-selection", "self-test condition", [
         (".github/workflows/ci.yml", "      - name: Self-test the run evidence check\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the run evidence check\n", 1)]),
-    ("S06 condition ci.yml Self-test the documentation read check", "selftest-selection", "self-test condition", [
-        (".github/workflows/ci.yml", "      - name: Self-test the documentation read check\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the documentation read check\n", 1)]),
     ("S06 condition ci.yml Self-test the unsigned archive validation", "selftest-selection", "self-test condition", [
         (".github/workflows/ci.yml", "      - name: Self-test the unsigned archive validation\n        if: needs.changes.outputs.selftest_scripts != 'false'\n", "      - name: Self-test the unsigned archive validation\n", 1)]),
     ("S06 condition ci.yml Self-test the workflow structure and the label sync", "selftest-selection", "self-test condition", [
@@ -2537,7 +2523,7 @@ CASES.extend([
     ("S11 mixed groups", "selftest-selection", "unknown or mixed", [
         (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          bash .github/scripts/test-run-testnet-acceptance.sh\n", 1)]),
     ("S12 mixed check", "selftest-checks", "separate and fail", [
-        (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          python3 .github/scripts/check-docs-reads.py\n", 1)]),
+        (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: |\n          .github/scripts/test-publish-crates-check.sh\n          python3 .github/scripts/check-docs-style.py\n", 1)]),
     ("S13 selftest errors", "selftest-checks", "separate and fail", [
         (".github/workflows/ci.yml", "        run: .github/scripts/test-publish-crates-check.sh\n", "        run: .github/scripts/test-publish-crates-check.sh\n        continue-on-error: true\n", 1)]),
     ("S14 selftest suppression", "selftest-checks", "separate and fail", [
@@ -2573,11 +2559,12 @@ CASES.extend([
     ("S18 inverted false", ("selftest-selection",) * 3,
      ("install-surface: self-test condition must select docs",) * 3, [
         (".github/workflows/install-surface.yml", "steps.sel.outputs.selftest_docs != 'false'", "steps.sel.outputs.selftest_docs == 'true'", 3)]),
-    ("S19 unknown group", ("selftest-selection",) * 3,
+    ("S19 unknown group", ("selftest-selection",) * 4,
      ("feature-discipline: self-test condition must select rust",
       "release-contracts: self-test condition must select rust",
+      "release-contracts: self-test condition must select rust",
       "release-contracts: self-test condition must select rust"), [
-        (".github/workflows/ci.yml", "needs.changes.outputs.selftest_rust != 'false'", "needs.changes.outputs.selftest_unknown != 'false'", 3)]),
+        (".github/workflows/ci.yml", "needs.changes.outputs.selftest_rust != 'false'", "needs.changes.outputs.selftest_unknown != 'false'", 4)]),
 ])
 
 DEPLOY_OS = ("${{ fromJSON(needs.changes.outputs.deploy_macos == 'false' && "
@@ -2629,7 +2616,7 @@ DEPLOY_GATE_CASES = [
      ("run the deployment harness on every matrix leg", "install the Linux ACL tools before the harness"), [
          (CI, DEPLOY_HARNESS, "", 1)], 2),
     ("deploy gate narrowed harness", "deploy-gate", "run the deployment harness on every matrix leg", [
-        (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("test-deploy.sh", "test-deploy.sh --case dedicated_docs_contract"), 1)]),
+        (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("test-deploy.sh", "test-deploy.sh --case validation_table_coverage"), 1)]),
     ("deploy gate harness on Linux only", "deploy-gate", "run the deployment harness on every matrix leg", [
         (CI, DEPLOY_HARNESS, DEPLOY_HARNESS.replace("        run:", "        if: runner.os == 'Linux'\n        run:"), 1)]),
     ("deploy gate without ACL tools", ("apt-bounds", "deploy-gate"),
@@ -2699,7 +2686,7 @@ PASSING.append(("S28 unknown registry group rejected", []))
 
 COSIGN_INSTALLER = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
 for job in ("sign", "verify-provenance"):
-    text = (ROOT / RELEASE).read_text()
+    text = (ROOT / RELEASE).read_text(encoding="utf-8")
     block = re.search(
         rf"(?ms)^  {job}:\n.*?(?=^  [a-z][a-z-]*:|\Z)", text).group()
     for label, old, new, message in (
@@ -2709,7 +2696,7 @@ for job in ("sign", "verify-provenance"):
             (RELEASE, block, block.replace(old, new), 1)]))
 
 VERSION_STEP = re.search(r"(?ms)^      - name: Read workspace version\n.*?(?=^      - name:|\Z)",
-                         (ROOT / REHEARSAL).read_text()).group()
+                         (ROOT / REHEARSAL).read_text(encoding="utf-8")).group()
 CASES.extend([
     ("signature upload tolerates missing files", "release-signatures", "signature upload requires if-no-files-found: error", [
         (RELEASE, "name: signatures\n          if-no-files-found: error", "name: signatures\n          if-no-files-found: warn", 1)]),
@@ -2729,6 +2716,9 @@ CASES.extend([
         (PUBLISH, "TAG: ${{ steps.tag.outputs.tag }}", "TAG: ${{ inputs.tag }}", 1)]),
 ])
 
+# Each mutation of check-workflow-invariants.py: the text it replaces, the
+# replacement, and the CASES or PASSING labels that must fail against the
+# mutated copy and pass against the restored one.
 MUTATIONS = {
     "coverage-decision-id": (
         'first.get("id") != "decision"\n                or ', '', ["coverage decision without id"]),
@@ -2806,14 +2796,21 @@ MUTATIONS = {
         'self.unwrap_expression(str(step.get("if", ""))) != condition\n                    or "continue-on-error" in step',
         'self.unwrap_expression(str(step.get("if", ""))) != condition',
         ["ci-result final cancellation can continue"]),
+    "ci-result-windows-gates": (
+        '                ("WINDOWS_GATES_JOBS", WINDOWS_GATES_JOBS, "WINDOWS_GATES_JOBS must match CI Windows input conditions"),\n',
+        '', ["Windows gates stale job"]),
+    "ci-result-windows-gates-expected": ('if not WINDOWS_GATES_JOBS <= expected:', 'if False:',
+                                      ["Windows gates job missing"]),
+    "ci-result-windows-gates-condition": ('if condition != WINDOWS_GATES_CONDITION:', 'if False:',
+                                       ["Windows gates condition differs"]),
     "ci-result-docs-required": ('if actual != wanted:', 'if constant == "EXPECTED_JOBS" and actual != wanted:',
         [f"ci-result docs-required omits {name}" for name in
-         ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests")] +
+         ("changes", "feature-discipline", "release-contracts", "workflow-selftests")] +
         ["ci-result docs-required adds skipped job", "ci-result docs-only workflow condition differs"]),
     "ci-result-docs-condition": (
         'self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")', 'pass',
         ["ci-result docs-only workflow condition unknown", "ci-result docs-required job with empty condition",
-         "ci-result docs-tests condition on another job"]),
+         "ci-result docs-only condition on release-contracts"]),
     "push-cancel": (
         'or self.unwrap_expression(str(concurrency.get("cancel-in-progress", ""))) != "github.event_name == \'pull_request\'"',
         'or False', [f"{workflow} cancels push runs" for workflow in
@@ -3667,9 +3664,9 @@ def evidence_inherited_problems(script, label):
     """Check this rule alone because other jobs also reject inherited credentials."""
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
-    instance.docs["publish.yml"] = yaml.safe_load((ROOT / PUBLISH).read_text())
+    instance.docs["publish.yml"] = yaml.safe_load((ROOT / PUBLISH).read_text(encoding="utf-8"))
     instance.docs["publish.yml"].update(EVIDENCE_INHERITED[label][0])
     instance.check_publish_release_evidence()
     case = next(case for case in CASES if case[0] == label)
@@ -3680,7 +3677,7 @@ def registry_group_problems(script):
     """A registry typo must fail even when the step selects the same unknown group."""
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
     for workflow in ("ci.yml", "install-surface.yml"):
         instance.docs[workflow] = instance.load(pathlib.Path(".github/workflows") / workflow)
@@ -3837,7 +3834,7 @@ for name, needle in (
         ["coverage measured guards wrapped passes"])
 
 
-REHEARSAL_PROBE_SETUP = "      - name: Provide a native Perl for the vendored OpenSSL build (Windows)\n"
+REHEARSAL_PROBE_SETUP = "      - name: Prefetch libsodium dist (Windows)\n"
 
 # Each environment scope reports each forbidden variable independently.
 PROBE_VARIABLES = ("CARGO_BUILD_JOBS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
@@ -3985,15 +3982,16 @@ def copy_tree(destination):
     shutil.copy2(ROOT / "rust-toolchain.toml", destination / "rust-toolchain.toml")
     # A dispatch-only .yaml workflow that the cache-save-if cases edit; the
     # checker reads it as every other workflow outside WORKFLOWS.
-    (destination / CACHE_FIXTURE).write_text(CACHE_FIXTURE_TEXT)
+    (destination / CACHE_FIXTURE).write_text(CACHE_FIXTURE_TEXT, encoding="utf-8", newline="\n")
     action = destination / ACTION_TOOLCHAIN_FIXTURE
     action.parent.mkdir(parents=True)
-    action.write_text(ACTION_TOOLCHAIN_TEXT)
+    action.write_text(ACTION_TOOLCHAIN_TEXT, encoding="utf-8", newline="\n")
 
 
 def run_check(root, script=SCRIPT):
     result = subprocess.run([sys.executable, "-B", str(script), str(root)],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -4038,7 +4036,7 @@ def changelog_group(label, script):
     import types
     import yaml
     from unittest.mock import patch
-    source = script.read_text()
+    source = script.read_text(encoding="utf-8")
     ast.parse(source)
     checker = types.ModuleType("workflow_checker")
     exec(compile(source, str(script), "exec", dont_inherit=True), checker.__dict__)
@@ -4058,7 +4056,7 @@ def changelog_group(label, script):
         texts = {}
         for relative, old, new, expected in edits:
             path = ROOT / relative
-            text = texts.get(path, original(path))
+            text = texts.get(path, original(path, encoding="utf-8"))
             if text.count(old) != expected:
                 problems.append(f"{label}: replacement count differs for {old!r}")
                 continue
@@ -4092,7 +4090,7 @@ def mutation_failures(tmp, name, selected):
     fail them, and against the restored copy, which must pass them."""
     lines = []
     failures = []
-    source = SCRIPT.read_text()
+    source = SCRIPT.read_text(encoding="utf-8")
     path = pathlib.Path(tmp) / "mutant-check-workflow-invariants.py"
     needle, replacement, labels = MUTATIONS[name]
     labels = [label for label in labels if not selected or label in selected]
@@ -4101,7 +4099,7 @@ def mutation_failures(tmp, name, selected):
         return lines, failures
     for phase, text in (("mutation", source.replace(needle, replacement, 1)), ("control", source)):
         ast.parse(text)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8", newline="\n")
         path.touch()
         if phase == "control":
             assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), "restore differs"
@@ -4138,14 +4136,14 @@ def apply_edits(root, edits):
             elif new is None:
                 path.unlink()
             else:
-                path.write_text(new)
+                path.write_text(new, encoding="utf-8", newline="\n")
             continue
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         count = text.count(old)
         if count != expected:
             problems.append(f"{relative}: replacement text found {count} times, expected {expected}")
             continue
-        path.write_text(text.replace(old, new))
+        path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
     return problems
 
 
@@ -4232,7 +4230,7 @@ MUTATIONS["coverage-complete-triggers"] = (
 def coverage_behavior():
     """Evaluate the actual expressions against an independent event table."""
     import yaml
-    doc = yaml.safe_load((ROOT / COVERAGE).read_text())
+    doc = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))
     problems = []
     compiled = {}
 
@@ -4313,7 +4311,7 @@ def coverage_behavior():
 
 def coverage_decision(case=None, tmp=None):
     """Run the actual decision shell with every result tuple, without actions."""
-    step = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"][0]
+    step = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))["jobs"]["coverage"]["steps"][0]
     problems = []
     modes = {"deferred": "false", "docs": "false", "measured": "true", "invalid": "unexpected"}
     for label, measure in modes.items():
@@ -4323,10 +4321,10 @@ def coverage_decision(case=None, tmp=None):
                         if label == "deferred" else "The change is docs-only; nothing was measured.")
         for changes, off, on in itertools.product(("success", "skipped", "failure", "cancelled", ""), repeat=3):
             with tempfile.NamedTemporaryFile(dir=tmp) as output, tempfile.NamedTemporaryFile(dir=tmp) as summary:
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+                result = subprocess.run([BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
                     env={**os.environ, "MEASURE": measure, "CHANGES": changes, "OFF": off, "ON": on,
                          "SKIP_MESSAGE": skip_message, "GITHUB_STEP_SUMMARY": summary.name,
-                         "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, check=False)
+                         "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, encoding="utf-8", check=False)
                 measured_output = output.read().decode()
                 summary_output = summary.read().decode()
             wanted = "skipped" if measure == "false" else "success"
@@ -4349,7 +4347,7 @@ def coverage_decision(case=None, tmp=None):
                     problems.append(f"{identity}: failed decision log/output/summary differs: "
                                     f"{result.stdout!r}, {measured_output!r}, {summary_output!r}")
     if case in (None, "measured"):
-        steps = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"]
+        steps = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))["jobs"]["coverage"]["steps"]
         with tempfile.TemporaryDirectory(dir=tmp) as directory:
             for configuration in ("feature-off", "feature-on"):
                 command = next(shlex.split(step["run"]) for step in steps
@@ -4357,7 +4355,8 @@ def coverage_decision(case=None, tmp=None):
                 command[0] = sys.executable
                 command[1] = str(ROOT / command[1])
                 command[2] = str(pathlib.Path(directory) / command[2])
-                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                                        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
                 if result.returncode == 0 or "No such file or directory" not in result.stderr:
                     problems.append(f"{configuration}: missing required report did not fail: {result}")
     return problems
@@ -4438,7 +4437,7 @@ MUTATIONS["test-layout-cache-value"] = (
 
 
 for name in ("feature-on-clippy", "feature-on-doc"):
-    block = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
+    block = job_block(name)
     for label, changed in (
             ("key", block.replace("shared-key: feature-on", "shared-key: other")),
             ("writer", block.replace("save-if: false", "save-if: ${{ github.event_name == 'push' }}"))):
@@ -4466,9 +4465,8 @@ MUTATIONS["test-layout-lint-cache-writer"] = (
 
 
 for name in ("feature-on-clippy", "feature-on-doc"):
-    block = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
-    cache = live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), name)
-    cache = re.search(r"      - uses: Swatinem/rust-cache@.*?          save-if: false\n", cache, re.S)[0]
+    block = job_block(name)
+    cache = re.search(r"      - uses: Swatinem/rust-cache@.*?          save-if: false\n", block, re.S)[0]
     for label, value in (("missing", ""), ("duplicate", cache + cache)):
         CASES.append((f"test-layout {name} cache {label}", "cache-save-if", "must have one shared cache restore",
                       [(CI, block, block.replace(cache, value), 1)]))
@@ -4769,7 +4767,7 @@ PASSING.extend((label, []) for label in LOADER_CASES)
 def loader_problems(script, label):
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
     if label == "toolchain workflow paths use POSIX":
         from unittest.mock import patch
@@ -4982,7 +4980,7 @@ MUTATIONS.update({
         ["release local files stay plain"]),
 })
 
-RELEASE_SHAPE_BLOCK = live_text(CI, re.compile(r"^  release-shape:\n.*?(?=^  [a-z])", re.M | re.S), "release shape")
+RELEASE_SHAPE_BLOCK = job_block("release-shape")
 RELEASE_SHAPE_CACHE_BLOCK = re.search(r"^      - uses: Swatinem/rust-cache@.*?save-if: [^\n]*\n", RELEASE_SHAPE_BLOCK, re.M | re.S)[0]
 for label, cache in (
         ("release-shape cache contract", ""),
@@ -4993,13 +4991,7 @@ for label, cache in (
         ("release-shape cache PR save", RELEASE_SHAPE_CACHE_BLOCK.replace("'push'", "'pull_request'"))):
     CASES.append((label, "release-shape-cache", "one isolated next-push cache", [
         (CI, RELEASE_SHAPE_BLOCK, RELEASE_SHAPE_BLOCK.replace(RELEASE_SHAPE_CACHE_BLOCK, cache), 1)]))
-DOC_READ_STEP = "      - name: Check the documentation reads\n        run: python3 .github/scripts/check-docs-reads.py\n"
-DOC_TEST_STEP = delivery_step(CI, "Run the documentation tests, feature off")
 CASES.extend([
-    ("single documentation read gate", "documentation-read-gate", "sole unconditional", [
-        (CI, DOC_TEST_STEP, DOC_READ_STEP + DOC_TEST_STEP, 1)]),
-    ("retained documentation read gate", "documentation-read-gate", "sole unconditional", [
-        (CI, DOC_READ_STEP, "", 1)]),
     ("production helper profile", "production-surface", "metadata consumer body differs", [
         (".github/scripts/check-production-surface.py", '"CARGO_PROFILE_DEV_DEBUG": "0"', '"CARGO_PROFILE_DEV_DEBUG": "2"', 1)]),
 ])
@@ -5039,7 +5031,8 @@ for defect, removed in (
                   [(CI, block, block.replace(removed, "", 1), 1)]))
 # The grep-guarded Windows steps: each pins errexit beside pipefail, so a
 # failing pipeline stops the step before the later grep or count check.
-for name in ("DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
+for name in ("Profile ownership regressions (stellar-agent-core)", "Profile delete regressions, feature off",
+             "DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
              "Portable CLI unit regressions, feature off",
              "MCP console-event shutdown tests, feature on",
              "Portable CLI and MCP regressions, feature on"):
@@ -5048,7 +5041,7 @@ for name in ("DPAPI protect failure regression", "MCP console-event shutdown tes
             ("pipefail", block.replace("set -euo pipefail", "set -o pipefail")),
             ("masked status", re.sub(r"(2>&1 \| tee [^\n]+)", r"\1 || true", block)),
             ("timeout", block.replace("timeout 600 ", "")),
-            ("count", re.sub(r"ok\. (\d) passed", lambda match: f"ok. {int(match[1]) + 1} passed", block)),
+            ("count", re.sub(r"ok\. (\d+) passed", lambda match: f"ok. {int(match[1]) + 1} passed", block)),
             ("stale log", re.sub(r"(grep -q '[^']*' )", r"\1stale-", block))):
         CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs", [(CI, block, changed, 1)]))
 
@@ -5093,8 +5086,7 @@ for key, needle, replacement, label in (
         ("package-call-comparison", 'if calls != [INSTALL_STEPS[key]]:', 'if False:', "package attempt bound"),
         ("package-unregistered", 'elif calls:', 'elif False:', "package unregistered helper"),
         ("package-required-jobs", 'if seen != set(INSTALL_STEPS):', 'if False:', "package missing job"),
-        ("production-call-comparison", 'if calls != [expected]:', 'if False:', "production invocation removed"),
-        ("documentation-call-comparison", 'if calls != [expected] * count:', 'if False:', "single documentation read gate")):
+        ("production-call-comparison", 'if calls != [expected]:', 'if False:', "production invocation removed")):
     MUTATIONS[key] = ("                " + needle if key == "package-call-comparison" else needle,
                       "                " + replacement if key == "package-call-comparison" else replacement, [label])
 
@@ -5105,8 +5097,7 @@ for key, method, label in (
         ("package-dispatch", "check_apt_bounds", "package attempt bound"),
         ("cache-dispatch", "check_release_shape_cache", "release-shape cache contract"),
         ("executed-dispatch", "check_executed_tests", "executed test guards"),
-        ("production-dispatch", "check_production_surface", "production helper profile"),
-        ("documentation-dispatch", "check_documentation_read_gate", "single documentation read gate")):
+        ("production-dispatch", "check_production_surface", "production helper profile")):
     MUTATIONS[key] = (f"        self.{method}()", "        pass", [label])
 
 HOST_BUILD_STEP = delivery_step(CI, "Build and check the release binaries")
@@ -5115,7 +5106,9 @@ CASES.append(("release-shape cache after build", "release-shape-cache", "one iso
         HOST_BUILD_STEP, HOST_BUILD_STEP + RELEASE_SHAPE_CACHE_BLOCK), 1)]))
 WINDOWS_BUILD_STEP = delivery_step(CI, "Build headless keyring and Windows identity tests (unbounded compile phase)")
 WINDOWS_TEST_STEP = delivery_step(CI, "Headless keyring and Windows identity suites")
-WINDOWS_BLOCK = live_text(CI, re.compile(r"^  windows-storage:\n.*?(?=^  [a-z])", re.M | re.S), "Windows job")
+WINDOWS_LANES = ("windows-storage", "windows-libraries", "windows-console")
+WINDOWS_LANE_BLOCKS = {lane: job_block(lane) for lane in WINDOWS_LANES}
+WINDOWS_BLOCK = WINDOWS_LANE_BLOCKS["windows-storage"]
 PYTHON_STEP = re.search(r"^      - uses: actions/setup-python@[^\n]+\n        with:\n          python-version: \"3.13\"\n", WINDOWS_BLOCK, re.M)[0]
 for label, changed, fragment in (
         ("Windows compile after execution", WINDOWS_BLOCK.replace(WINDOWS_BUILD_STEP, "").replace(
@@ -5127,9 +5120,6 @@ for label, changed, fragment in (
         ("Windows missing Python", WINDOWS_BLOCK.replace(PYTHON_STEP, ""), "pinned Python"),
         ("Windows Python version", WINDOWS_BLOCK.replace(PYTHON_STEP, PYTHON_STEP.replace('"3.13"', '"3.12"')), "pinned Python")):
     CASES.append((label, "executed-tests", fragment, [(CI, WINDOWS_BLOCK, changed, 1)]))
-WINDOWS_LANES = ("windows-storage", "windows-libraries", "windows-console")
-WINDOWS_LANE_BLOCKS = {lane: live_text(CI, re.compile(r"^  " + lane + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{lane} job")
-                       for lane in WINDOWS_LANES}
 WINDOWS_FIRST_BUILDS = {"windows-storage": WINDOWS_BUILD_STEP,
                         "windows-libraries": delivery_step(CI, "Build smart-account tests (unbounded compile phase)"),
                         "windows-console": delivery_step(
@@ -5149,7 +5139,7 @@ for lane, block in WINDOWS_LANE_BLOCKS.items():
              "windows-lane-setup", "timeout-minutes must be 90"),
             ("needs", block.replace("    needs: changes\n", "    needs: [changes, fmt]\n"),
              "windows-lane-setup", "job must need changes"),
-            ("Perl step", block.replace("            Write-Error 'Strawberry Perl unavailable'\n            exit 1\n", ""),
+            ("checkout credentials", block.replace("          persist-credentials: false\n", "          persist-credentials: true\n"),
              "windows-lane-setup", "shared checkout, toolchain"),
             ("cache-on-failure", block.replace("          cache-on-failure: true\n", ""),
              "windows-lane-setup", "shared checkout, toolchain"),
@@ -5187,8 +5177,7 @@ for source, target in zip(WINDOWS_LANES, WINDOWS_LANES[1:] + WINDOWS_LANES[:1]):
         (CI, WINDOWS_LANE_BLOCKS[target], WINDOWS_LANE_BLOCKS[target] + build, 1)]))
 # The single-job layout: the second and third jobs' steps run in windows-storage.
 WINDOWS_SINGLE_JOB = [
-    (CI, WINDOWS_LANE_BLOCKS[lane], WINDOWS_LANE_BLOCKS[lane][WINDOWS_LANE_BLOCKS[lane].index(
-        WINDOWS_FIRST_BUILDS[lane] if lane == "windows-libraries" else "      # 5. MCP shutdown"):], 1)
+    (CI, WINDOWS_LANE_BLOCKS[lane], WINDOWS_LANE_BLOCKS[lane][WINDOWS_LANE_BLOCKS[lane].index(WINDOWS_FIRST_BUILDS[lane]):], 1)
     for lane in WINDOWS_LANES[1:]]
 CASES.extend([
     ("windows three lanes", "windows-three-lanes", "expected ['windows-console', 'windows-libraries', 'windows-storage']",
@@ -5197,12 +5186,19 @@ CASES.extend([
         (CI, "  windows-console:\n    name: windows-console\n", "  windows-terminal:\n    name: windows-console\n", 1),
         (CI, " windows-console, platform-keyring,", " windows-terminal, platform-keyring,", 1),
         (CI_RESULT_SCRIPT, '"windows-console"', '"windows-terminal"', 2)]),
-    ("windows command union", "windows-command-union", "expected 9 and 19", [
+    ("windows command union", "windows-command-union", "expected 9 and 21", [
         (CI, WINDOWS_LANE_BLOCKS["windows-console"], WINDOWS_LANE_BLOCKS["windows-console"].replace(
             WINDOWS_LAST_TESTS["windows-console"], WINDOWS_LAST_TESTS["windows-console"].replace(
                 "Portable CLI and MCP regressions, feature on", "Repeated portable CLI and MCP regressions")
             + WINDOWS_LAST_TESTS["windows-console"]), 1)]),
 ])
+WINDOWS_CLIPPY_STEP = delivery_step(CI, "Run clippy on Windows")
+CASES.append(("Windows clippy under the default shell", "windows-lane-setup", "Run clippy on Windows: shell must be bash", [
+    (CI, WINDOWS_CLIPPY_STEP, WINDOWS_CLIPPY_STEP.replace("        shell: bash\n", ""), 1)]))
+CASES.append(("windows-storage without Windows clippy", ("windows-command-union", "ci-feature-jobs"), (
+    "ci.yml:windows-storage: windows-command-union: steps after setup are",
+    "ci.yml: ci-feature-jobs: windows-storage does not run unconditionally: " + CI_OFF_JOBS["clippy"][1]), [
+    (CI, WINDOWS_CLIPPY_STEP, "", 1)]))
 for key, needle, label in (
         ("windows-lane-set", "if windows != set(WINDOWS_LANES):", "windows three lanes"),
         ("windows-matrix", 'if "strategy" in job or "continue-on-error" in job:', "windows-console matrix"),
@@ -5212,7 +5208,7 @@ for key, needle, label in (
         ("windows-job-missing", "if not isinstance(job, dict):\n                self.report(owner, \"windows-three-lanes\", \"job not found\")",
          "windows-console job renamed"),
         ("windows-cache-key", "if key in (cache.get(\"with\") or {}):", "windows-storage shared-key"),
-        ("windows-setup", "if setup != WINDOWS_SETUP:", "windows-libraries Perl step"),
+        ("windows-setup", "if setup != WINDOWS_SETUP:", "windows-libraries checkout credentials"),
         ("windows-debug-env", "if job.get(\"env\") != WINDOWS_ENV:", "windows-console debug nonzero"),
         ("windows-debug-step", 'if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):',
          "windows-storage debug step override"),
@@ -5233,7 +5229,7 @@ COVERAGE_PART_BLOCKS = {
                              "feature-on coverage job"),
 }
 COVERAGE_COMMANDS = {"coverage-off": COVERAGE_OFF_COMMAND, "coverage-on": COVERAGE_ON_COMMAND}
-COVERAGE_NEXTEST_INSTALL = ("      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12\n"
+COVERAGE_NEXTEST_INSTALL = ("      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10\n"
                             "        with:\n          tool: cargo-nextest@0.9.152\n")
 COVERAGE_LLVM_COV_TOOL = "          tool: cargo-llvm-cov@0.8.7\n"
 COVERAGE_TOOLCACHE_LINE = "          sudo rm -rf /opt/hostedtoolcache/CodeQL\n"
@@ -5246,7 +5242,7 @@ COVERAGE_PREFIX_LINE = "          prefix-key: coverage\n"
 for part, block in COVERAGE_PART_BLOCKS.items():
     command = COVERAGE_COMMANDS[part]
     measure_step = re.search(r"^      - name: Measure [^\n]+\n        run: [^\n]+\n", block, re.M)[0]
-    disk_step = re.search(r"^      # Records the disk headroom.*?(?=^      # The run attempt)", block, re.M | re.S)[0]
+    disk_step = re.search(r"^      - name: Report disk use after measurement\n.*?(?=^      - uses: actions/upload-artifact@)", block, re.M | re.S)[0]
     cache_step = re.search(r"^      - uses: Swatinem/rust-cache@.*?(?=^      - )", block, re.M | re.S)[0]
     for defect, changed, rule, fragment in (
             ("nextest missing", block.replace(COVERAGE_NEXTEST_INSTALL, ""),
@@ -5739,7 +5735,6 @@ MUTATIONS['serial-order-source-required'] = (
     '        "python3 .github/scripts/check-serial-order.py",\n', '', ['serial-order source missing'])
 
 MAINTENANCE_COMMANDS = (
-    ('python3 .github/scripts/test-maintenance-docs.py', 'docs', 'Self-test maintenance documentation'),
     ('python3 .github/scripts/test-shell-exit-sentinels.py', 'scripts', 'Self-test shell exit sentinels'),
     ('"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-take-workflow.py',
      'scripts', 'Self-test the workflow structure and the label sync'),

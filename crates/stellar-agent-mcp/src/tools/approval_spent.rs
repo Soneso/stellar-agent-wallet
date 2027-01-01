@@ -1,4 +1,5 @@
-//! Nonce-addressable consumption evidence for approvals that release signatures.
+//! The record of approvals already spent, in the keyring beside the
+//! attestation key, so a restored approval file cannot be used again.
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker};
@@ -7,30 +8,48 @@ use stellar_agent_core::profile::schema::rule_approval_spent_entry_ref;
 
 use crate::server::WalletServer;
 
-/// Holds the spent-record lock before a caller opens its pending store.
-/// Callers release both locks before a future can suspend. One session loads
-/// the record once and writes all markers together before releasing authority.
-pub(crate) struct LockedApprovalSpent<'a> {
+/// The spent record under its lock, for an approval that is not spent.
+///
+/// Take it before the pending store's lock and never hold it across an await.
+/// Store the marker before the approval releases a signature.
+pub(super) struct LockedApprovalSpent<'a> {
     _lock: WindowStoreLock,
-    keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore,
-    backend_override: Option<&'a dyn RuleApprovalSpentStore>,
+    record: SpentRecord<'a>,
     spent: SpentSet,
     marker: [u8; 32],
     profile: String,
 }
 
-/// Refusal returned when the protected spent-approval record blocks an action.
+struct SpentRecord<'a> {
+    keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore,
+    backend_override: Option<&'a dyn RuleApprovalSpentStore>,
+}
+
+impl SpentRecord<'_> {
+    fn backend(&self) -> &dyn RuleApprovalSpentStore {
+        self.backend_override.unwrap_or(&self.keyring)
+    }
+
+    fn load(&self) -> Result<SpentSet, ApprovalSpentError> {
+        let value = self
+            .backend()
+            .load()
+            .map_err(|_| ApprovalSpentError::Unavailable("it cannot be read"))?;
+        SpentSet::parse(value.as_deref())
+            .map_err(|_| ApprovalSpentError::Unavailable("it does not parse"))
+    }
+}
+
+/// Why the spent record refuses an approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApprovalSpentError {
-    /// The approval nonce already appears in the protected spent record.
+pub(super) enum ApprovalSpentError {
     Consumed,
-    /// The record cannot be used, or its lock is unavailable without a matching marker.
+    /// The record or its lock cannot be used, for this reason.
     Unavailable(&'static str),
 }
 
 impl ApprovalSpentError {
-    /// Maps a consumed record with `consumed` and formats an unavailable record.
-    pub(crate) fn into_result(self, consumed: impl FnOnce() -> CallToolResult) -> CallToolResult {
+    pub(super) fn into_result(self, consumed: impl FnOnce() -> CallToolResult) -> CallToolResult {
         match self {
             Self::Consumed => consumed(),
             Self::Unavailable(reason) => unavailable(reason),
@@ -44,18 +63,26 @@ fn unavailable(reason: &'static str) -> CallToolResult {
 }
 
 impl LockedApprovalSpent<'_> {
-    /// Refuses an expiry at or below the protected clock floor.
-    pub(crate) fn check_expiry(&self, expiry: u64) -> Result<(), CallToolResult> {
+    /// Refuses an expiry at or below the record's clock floor, whose marker may
+    /// already be pruned.
+    pub(super) fn check_expiry(&self, expiry: u64) -> Result<(), CallToolResult> {
         if self.spent.lapsed(expiry) {
             return Err(super::common::approval_required_indistinguishable(
                 &self.profile,
+                super::common::SENDS_NONCE,
             ));
         }
         Ok(())
     }
 
-    /// Writes the nonce marker and an optional proposal marker in one store.
-    pub(crate) fn record(
+    /// Marks the approval, and a `proposal` when given, as spent in one write.
+    ///
+    /// # Errors
+    ///
+    /// A marked proposal, a full record and a failed write refuse, and the
+    /// caller must then release nothing. After a failed write the stored
+    /// record is unknown, so the approval can be spent without a signature.
+    pub(super) fn record(
         &mut self,
         proposal: Option<[u8; 32]>,
         expiry: u64,
@@ -72,18 +99,31 @@ impl LockedApprovalSpent<'_> {
         self.spent
             .insert(self.marker, expiry, now)
             .map_err(|_| unavailable("it is full until an approval expires"))?;
-        self.backend_override
-            .unwrap_or(&self.keyring)
+        self.record
+            .backend()
             .store(&self.spent.encode())
             .map_err(|_| unavailable("it cannot be written"))
     }
 }
 
 impl WalletServer {
-    /// Checks the protected nonce before any payload read. A matching marker
-    /// proves consumption even when the writer still holds the lock. Only a
-    /// caller holding the lock can receive a session that permits writes.
-    pub(crate) fn lock_approval_spent(
+    fn spent_record(&self) -> SpentRecord<'_> {
+        SpentRecord {
+            keyring: stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
+                &self.profile.attestation_key_id,
+            ),
+            #[cfg(any(test, feature = "test-helpers"))]
+            backend_override: self.rule_approval_spent_store_override.as_deref(),
+            #[cfg(not(any(test, feature = "test-helpers")))]
+            backend_override: None,
+        }
+    }
+
+    /// Takes the spent record for `nonce` before the caller reads its payload.
+    ///
+    /// A marker found while another writer holds the lock still answers
+    /// [`ApprovalSpentError::Consumed`]. A lock that is not acquired refuses.
+    pub(super) fn lock_approval_spent(
         &self,
         nonce: &str,
     ) -> Result<LockedApprovalSpent<'_>, ApprovalSpentError> {
@@ -103,21 +143,8 @@ impl WalletServer {
                 _ => ApprovalSpentError::Unavailable("its lock cannot be opened"),
             })
         })();
-        let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
-            &self.profile.attestation_key_id,
-        );
-        let backend_override: Option<&dyn RuleApprovalSpentStore> = None;
-        #[cfg(any(test, feature = "test-helpers"))]
-        let backend_override = self
-            .rule_approval_spent_store_override
-            .as_deref()
-            .or(backend_override);
-        let value = backend_override
-            .unwrap_or(&keyring)
-            .load()
-            .map_err(|_| ApprovalSpentError::Unavailable("it cannot be read"))?;
-        let spent = SpentSet::parse(value.as_deref())
-            .map_err(|_| ApprovalSpentError::Unavailable("it does not parse"))?;
+        let record = self.spent_record();
+        let spent = record.load()?;
         let profile = self.profile_name_for_approval();
         let marker =
             approval_nonce_spent_marker(&profile, self.context.chain_id.caip2_str(), nonce);
@@ -126,32 +153,26 @@ impl WalletServer {
         }
         Ok(LockedApprovalSpent {
             _lock: lock?,
-            keyring,
-            backend_override,
+            record,
             spent,
             marker,
             profile,
         })
     }
 
-    /// Refuses an expiry at or below the protected clock floor, and refuses
-    /// when the record cannot be read or parsed. The floor never moves back,
-    /// so the read needs no lock.
-    pub(crate) fn check_approval_floor(&self, expiry: u64) -> Result<(), CallToolResult> {
+    /// Refuses an expiry at or below the record's clock floor, and a record
+    /// that cannot be read.
+    ///
+    /// The floor never moves back, so this read needs no lock. It does not
+    /// look for a spent marker; [`WalletServer::lock_approval_spent`] does.
+    pub(super) fn check_approval_floor(&self, expiry: u64) -> Result<(), CallToolResult> {
         let required = || {
-            super::common::approval_required_indistinguishable(&self.profile_name_for_approval())
+            super::common::approval_required_indistinguishable(
+                &self.profile_name_for_approval(),
+                super::common::SENDS_NONCE,
+            )
         };
-        let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
-            &self.profile.attestation_key_id,
-        );
-        let backend: &dyn RuleApprovalSpentStore = &keyring;
-        #[cfg(any(test, feature = "test-helpers"))]
-        let backend = self
-            .rule_approval_spent_store_override
-            .as_deref()
-            .unwrap_or(backend);
-        let value = backend.load().map_err(|_| required())?;
-        let spent = SpentSet::parse(value.as_deref()).map_err(|_| required())?;
+        let spent = self.spent_record().load().map_err(|_| required())?;
         if spent.lapsed(expiry) {
             return Err(required());
         }
@@ -342,10 +363,22 @@ mod tests {
         let backend = Arc::new(InMemoryRuleApprovalSpentStore::default());
         server.rule_approval_spent_store_override = Some(backend.clone());
         let _session = server.lock_approval_spent("nonce").unwrap();
+        assert!(server.check_approval_floor(u64::MAX).is_ok());
         backend.store("malformed").unwrap();
         assert_eq!(
             server.lock_approval_spent("nonce").err().unwrap(),
             ApprovalSpentError::Unavailable("it does not parse")
+        );
+        assert_floor_refuses(&server);
+    }
+
+    /// The floor check answers an unusable record with the approval-required
+    /// refusal, whatever the expiry.
+    fn assert_floor_refuses(server: &WalletServer) {
+        let refusal = server.check_approval_floor(u64::MAX).unwrap_err();
+        assert_eq!(
+            super::super::common::assert_business_envelope(&refusal).0,
+            "policy.approval_required"
         );
     }
 
@@ -360,11 +393,13 @@ mod tests {
         server.rule_approval_spent_store_override = Some(backend.clone());
         let mut session = server.lock_approval_spent("nonce").unwrap();
         session.record(None, 100, 10).unwrap();
+        assert!(server.check_approval_floor(u64::MAX).is_ok());
         backend.fail_read.store(true, Ordering::SeqCst);
         assert_eq!(
             server.lock_approval_spent("nonce").err().unwrap(),
             ApprovalSpentError::Unavailable("it cannot be read")
         );
+        assert_floor_refuses(&server);
     }
 
     #[test]

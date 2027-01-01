@@ -1,25 +1,21 @@
 name: Install surface
 
-# Checks the documented install commands, the secret-seed procedures, and the
-# binstall metadata (.github/scripts/check-install-surface.py). Checks the gate
-# tool versions of docs/maintainers/building.md, the other workflows, and the
-# composite actions against each tool's reference workflow pin
-# (.github/scripts/check-gate-tool-versions.sh). Checks the writing style of
-# the Markdown files (.github/scripts/check-docs-style.py) and the syntax of
+# Checks the documented install commands, the gate tool versions, the writing style
+# of the Markdown files, the contributor preflight, and the syntax of
 # every workflow (actionlint). On next, runs self-tests when their inputs
-# change; on every other event and uncertain diffs, runs them all. The Python ones run on
-# 3.13 and 3.11. Also selects the self-test of the contributor preflight
-# (.github/scripts/test-preflight.sh) and shellchecks the preflight and its
-# self-test. It has no paths filter, so every pull request runs it, including
-# one that touches only Markdown.
+# change; an uncertain diff and every other event run them all.
+# The Python self-tests run on 3.13 and on 3.11, the oldest version the scripts
+# support.
+# The workflow has no paths filter, so a pull request that changes only Markdown
+# also runs it.
 
 on:
   pull_request:
   push:
     branches: [main]
 
-# Pull request runs cancel their predecessor. Push, schedule, and dispatch
-# runs each have their own group and never cancel one another.
+# A pull request run cancels its predecessor. Each push run has a group of its
+# own and cancels no other run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -68,7 +64,9 @@ jobs:
         run: bash .github/scripts/check-gate-tool-versions.sh
       - name: Self-test the gate tool version check
         if: steps.sel.outputs.selftest_docs != 'false'
-        run: bash .github/scripts/test-check-gate-tool-versions.sh
+        run: |
+          bash .github/scripts/test-check-gate-tool-versions.sh
+          bash .github/scripts/test-check-gate-tool-versions.sh --mutations
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -79,7 +77,7 @@ jobs:
           python3 .github/scripts/test-check-install-surface.py --mutations
           python3 .github/scripts/test-check-docs-style.py
           python3 .github/scripts/test-check-docs-style.py --mutations
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: shellcheck@0.11.0
       - name: Install actionlint

@@ -1,63 +1,48 @@
-//! Channel-account pool CLI subcommand group.
-//!
-//! Provides:
-//! - `pool init --size N [--profile P]` — build and submit the CAP-33
-//!   sponsored-reserve sandwich for N channels.
-//! - `pool list [--profile P]` — list channels with cached sequence + status.
-//! - `pool status [--profile P]` — utilisation: free/in-flight/total.
-//!
-//! JSON output by default.
+//! `stellar-agent pool`: manages the channel accounts of a profile.
 
-pub mod init;
-pub mod list;
-pub mod status;
+mod init;
+mod list;
+#[cfg(test)]
+mod output_tests;
+mod status;
+
+use std::io::Write;
 
 use clap::{Args, Subcommand};
+use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
+use stellar_agent_pool::PoolError;
 
-/// `stellar-agent pool ...` command group.
+use crate::common::render::{
+    escape_for_terminal, exit_code_after_output, write_envelope, write_table_error_line,
+};
+
 #[derive(Debug, Args)]
-pub struct PoolArgs {
-    /// Pool subcommand.
+pub(crate) struct PoolArgs {
     #[command(subcommand)]
-    pub command: PoolSubcommand,
+    command: PoolSubcommand,
 }
 
-/// Pool subcommands.
 #[derive(Debug, Subcommand)]
-pub enum PoolSubcommand {
-    /// Initialise the channel-account pool.
+enum PoolSubcommand {
+    /// Create the extra accounts that send transactions in parallel.
     ///
-    /// Funds N channel accounts on-chain via a single CAP-33
-    /// sponsored-reserve sandwich transaction.
-    ///
-    /// Channel accounts derive deterministically from the pool master seed
-    /// at `m/44'/148'/1'` through `m/44'/148'/N'`.
-    ///
-    /// Rejects `--size 0` and `--size > 19`: the funder plus N channel
-    /// signatures must fit the 20-signature cap on the sandwich envelope
-    /// (`ChannelPool::MAX_SIZE`).
+    /// Works on standard testnet only. The enrolled signer pays for the accounts in one
+    /// transaction. When the command is interrupted, run it again with `--resume`.
     Init(init::PoolInitArgs),
 
-    /// List all channels in the pool with cached sequence numbers and status.
-    ///
-    /// Reads the pool configuration from the profile and displays each
-    /// channel's public key, BIP-44 index, cached sequence, and in-flight
-    /// status.
+    /// List the accounts of the pool with their current sequence numbers.
     List(list::PoolListArgs),
 
-    /// Display pool utilisation (free / in-flight / total).
+    /// Show how many accounts the pool has.
     ///
-    /// Returns a JSON summary of pool utilisation for the current profile.
+    /// This reads the profile and, while a pool creation is pending, its receipt. It cannot see
+    /// which accounts another process is using, so all of them count as free.
     Status(status::PoolStatusArgs),
 }
 
-/// Dispatches the pool command group.
-///
-/// # Exit codes
-///
-/// - `0` on success.
-/// - `1` on any error.
-pub async fn run(args: &PoolArgs) -> i32 {
+/// Runs the selected subcommand and returns the exit code.
+pub(crate) async fn run(args: &PoolArgs) -> i32 {
     match &args.command {
         PoolSubcommand::Init(init_args) => init::run(init_args).await,
         PoolSubcommand::List(list_args) => list::run(list_args).await,
@@ -65,15 +50,34 @@ pub async fn run(args: &PoolArgs) -> i32 {
     }
 }
 
+fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
+    match error {
+        PoolError::SizeOutOfRange | PoolError::NotInitialised | PoolError::AlreadyInitialised => {
+            ValidationError::ConfigInvalid {
+                component: "pool",
+                reason: error.to_string(),
+            }
+            .into()
+        }
+        _ => WalletError::Internal(InternalError::UnexpectedState {
+            detail: error.to_string(),
+        }),
+    }
+}
+
+/// Writes an error and returns exit code 1. A table shows control characters as escapes, while
+/// [`crate::common::render::print_error`] removes them.
+fn print_error(out: &mut dyn Write, envelope: &Envelope<()>, format: OutputFormat) -> i32 {
+    match (format, &envelope.error) {
+        (OutputFormat::Table, Some(err)) => exit_code_after_output(
+            write_table_error_line(out, &err.code, &escape_for_terminal(&err.message)),
+            1,
+        ),
+        _ => write_envelope(out, envelope, 1),
+    }
+}
+
 impl PoolArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             PoolSubcommand::Init(a) => a.profile.as_deref(),

@@ -32,12 +32,14 @@
 )]
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use syn::buffer::{Cursor, TokenBuffer};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{Attribute, ImplItem, Item, Meta, Token, TraitItem};
+
+use crate::source_scan::collect_rs_files;
 
 const UNCHECKED_ENTRY: &str = "fund_with_friendbot_unchecked_development";
 const LOOPBACK_ENTRY: &str = "fund_with_friendbot_allowing_loopback";
@@ -351,19 +353,6 @@ fn scan_violations(sources: &[(String, String)]) -> Vec<String> {
         }
     }
     violations
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("read directory {}: {err}", dir.display()));
-    for entry in entries {
-        let path = entry.expect("directory entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
 }
 
 fn relative_from_crates(path: &Path, crates_dir: &Path) -> String {

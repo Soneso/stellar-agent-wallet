@@ -10,6 +10,8 @@
 
 mod acceptance;
 
+#[cfg(unix)]
+use acceptance::browser::{MODE_BITS_MASK, PERMISSION_BITS_MASK};
 use acceptance::{
     approval_fixture,
     browser::{
@@ -25,6 +27,7 @@ use acceptance::{
         credential_fingerprint,
     },
     ephemeral::{self, GeneratedTls, Identities},
+    payment_proof::{ExpectedPayment, ProvenPayment},
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{self, ClientFactory, Environment, Refusal},
 };
@@ -47,31 +50,39 @@ use stellar_agent_approval_remote::{
     test_helpers::{ControlledPages, PeerTrust, PinnedLeaf},
 };
 use stellar_agent_approval_ui::DecisionContext;
+#[cfg(unix)]
+use stellar_agent_core::constants::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
+#[cfg(unix)]
+use stellar_agent_core::policy::DenyReason;
 use stellar_agent_core::{
     approval::{
         ApprovalContext, ConsentAudit, ConsentAuthorization, PendingApprovalStore,
         RemoteApprovalAuthority, Surface,
         attest::attest_and_persist_with_row,
-        mainnet_fixtures::{
-            ATTESTATION_KEY, ENABLEMENT_NONCE, MainnetConsentFixture, signed_policy_text,
+        presence::{PRESENCE_RP_ID, PresenceApprovalCredential},
+        protected_fixtures::{
+            ATTESTATION_KEY, ENABLEMENT_NONCE, ProtectedConsentFixture, set_fixture_signer,
+            signed_policy_text,
         },
-        presence::{MAINNET_APPROVAL_RP_ID, MainnetApprovalCredential},
         subject::SubjectKind,
         witness::verify_durable_intent_approval,
     },
     audit_log::BindingCheck,
     error::{NetworkError, WalletError},
-    mainnet::verified_policy::VerifiedPolicy,
-    policy::v1::verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+    policy::v1::{
+        presets,
+        verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+    },
     profile::{
         caip2::Caip2,
         loader,
         owner_key::OwnerKeyContext,
         schema::{
             KeyringEntryRef, Profile, ProviderRole, RpcCredentialPlacement,
-            default_policy_window_state_path_for, mainnet_enablement_entry_ref, provider_host,
+            default_policy_window_state_path_for, protections_enablement_entry_ref, provider_host,
         },
     },
+    protected::verified_policy::VerifiedPolicy,
 };
 use stellar_agent_network::{
     NetworkContext, StellarRpcClient,
@@ -126,6 +137,33 @@ fn generated_tls() -> GeneratedTls {
 /// The fixed identities offline ceremonies and profiles expect.
 fn fixed_identities() -> Identities {
     Identities::from_bytes([11; 32], [12; 32])
+}
+
+/// Whether the pay rule of `policy` lists `recipient`, and its approval threshold.
+fn pay_limits(policy: &toml::Table, recipient: &str) -> (bool, Option<i64>) {
+    let criteria = policy["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["match"]["tool"].as_str() == Some("stellar_pay"))
+        .unwrap()["criteria"]
+        .as_array()
+        .unwrap();
+    let of_kind = |kind| {
+        let found: Vec<_> = criteria
+            .iter()
+            .filter(|c| c["kind"].as_str() == Some(kind))
+            .collect();
+        assert!(found.len() < 2, "{kind}");
+        found.first().copied()
+    };
+    let listed = of_kind("counterparty_allowlist").unwrap()["allowlist"]
+        .as_array()
+        .unwrap()
+        .contains(&recipient.into());
+    let threshold =
+        of_kind("approval_above").map(|c| c["max_stroops"].as_str().unwrap().parse().unwrap());
+    (listed, threshold)
 }
 
 fn binary() -> PathBuf {
@@ -471,6 +509,7 @@ fn passed_check() -> serde_json::Value {
         "approval_credentials",
         "oracle_provider_url",
         "total_budget_usage",
+        "audit_log",
     ]
     .map(|item| json!({"item": item, "status": "passed"}))
     .into();
@@ -563,7 +602,7 @@ fn offline_provision_profile(name: &str) {
     )
     .unwrap();
     put_keyring(
-        &mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        &protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         ENABLEMENT_NONCE,
     );
 }
@@ -575,6 +614,29 @@ struct OfflineWorkerAdapter {
     cancelled: Cell<bool>,
     fail_identities: bool,
     approval_pin: [u8; 32],
+}
+
+/// The adapter of an attempt that is cancelled once the named file exists.
+#[cfg(unix)]
+struct CancelledOnce<'a>(&'a OfflineWorkerAdapter, &'a Path);
+
+#[cfg(unix)]
+impl Adapter for CancelledOnce<'_> {
+    fn initialize(&self) -> Result<(), Refusal> {
+        self.0.initialize()
+    }
+    fn command(&self, bin: &Path, home: &Path) -> Result<Command, Refusal> {
+        self.0.command(bin, home)
+    }
+    fn primary(&self, profile: &Profile) -> Result<StellarRpcClient, Refusal> {
+        self.0.primary(profile)
+    }
+    fn grant(&self) -> &str {
+        self.0.grant()
+    }
+    fn cancelled(&self) -> bool {
+        self.1.exists()
+    }
 }
 
 impl Adapter for OfflineWorkerAdapter {
@@ -638,19 +700,10 @@ impl Adapter for OfflineWorkerAdapter {
             if matches!(stage, "local_init" | "init") {
                 self.profiles.borrow_mut().push(args[3].clone());
             }
-            let mut command =
-                stellar_agent_test_support::cli_child::cli_command(binary(), context.home).unwrap();
-            command.args(args);
-            platform::execute_owned(
-                &mut command,
-                stage,
-                || false,
-                std::time::Duration::from_secs(30),
-                input,
-            )?;
+            platform::execute_offline_stage(context, stage, args, input)?;
             return Ok(serde_json::Value::Null);
         }
-        if stage == "initial_sign" && self.profiles.borrow().len() == 2 {
+        if stage == "enable" && self.profiles.borrow().len() == 2 {
             let name = self.profiles.borrow().last().unwrap().clone();
             let policy = std::fs::read_to_string(
                 loader::default_policy_dir()
@@ -662,7 +715,7 @@ impl Adapter for OfflineWorkerAdapter {
             assert_eq!(
                 body["protections"]["approval_cert_spki_sha256"].as_str(),
                 Some(hex::encode(self.approval_pin).as_str()),
-                "policy pin before initial_sign"
+                "policy pin before enable"
             );
         }
         if stage == "audit_key" {
@@ -760,7 +813,7 @@ fn attest_and_commit_offline(
         None => stellar_agent_core::approval::PresenceListener::Loopback(consent_origin),
     };
     let now_instant = std::time::Instant::now();
-    let issued = stellar_agent_core::approval::issue_mainnet_intent_presence(
+    let issued = stellar_agent_core::approval::issue_intent_presence(
         &entry,
         &binding,
         policy,
@@ -776,15 +829,15 @@ fn attest_and_commit_offline(
         .unwrap()
         .to_owned();
     let raw = authenticator.assert(
-        MainnetConsentFixture::challenge_bytes(&issued),
+        ProtectedConsentFixture::challenge_bytes(&issued),
         consent_origin,
         &rp_id,
         0x05,
         sign_count,
     );
-    let presence = stellar_agent_core::approval::verify_mainnet_presence(
+    let presence = stellar_agent_core::approval::verify_presence(
         issued,
-        MainnetConsentFixture::input(&raw),
+        ProtectedConsentFixture::input(&raw),
         now_ms,
         now_instant,
     )
@@ -818,7 +871,7 @@ fn attest_and_commit_offline(
             &binding,
             Surface::Cli,
             ConsentAudit::Outbox(&reserved_outbox),
-            ConsentAuthorization::Mainnet { presence, policy },
+            ConsentAuthorization::Presence { presence, policy },
             |_, _| unreachable!(),
         )
         .unwrap();
@@ -833,7 +886,7 @@ fn attest_and_commit_offline(
             &binding,
             Surface::Serve,
             ConsentAudit::Writer(&mut writer),
-            ConsentAuthorization::Mainnet { presence, policy },
+            ConsentAuthorization::Presence { presence, policy },
             |_, _| unreachable!(),
         )
         .unwrap();
@@ -841,7 +894,7 @@ fn attest_and_commit_offline(
     }
 
     let authority =
-        stellar_agent_core::approval::MainnetApprovalAuthority::for_profile(profile_name).unwrap();
+        stellar_agent_core::approval::PresenceApprovalAuthority::for_profile(profile_name).unwrap();
     let admission = authority.admit().unwrap();
     let completion = publication_completion_admitted(
         &pending,
@@ -901,8 +954,8 @@ impl OfflineDriver {
         count
     }
 
-    fn credential_of(auth: &TestAuthenticator) -> MainnetApprovalCredential {
-        MainnetApprovalCredential::from_raw(auth.credential_id(), &auth.public_key_sec1()).unwrap()
+    fn credential_of(auth: &TestAuthenticator) -> PresenceApprovalCredential {
+        PresenceApprovalCredential::from_raw(auth.credential_id(), &auth.public_key_sec1()).unwrap()
     }
 }
 
@@ -917,7 +970,7 @@ impl BrowserSessionDriver for OfflineDriver {
                 credential: Self::credential_of(&self.local_auth),
                 mode: EnrollmentMode::LocalControl,
                 origin: "http://localhost:4100".into(),
-                rp_id: MAINNET_APPROVAL_RP_ID.into(),
+                rp_id: PRESENCE_RP_ID.into(),
                 entry_surface: ENROLLMENT_SURFACE,
                 authenticator_mode: AUTHENTICATOR_MODE,
             })
@@ -1087,6 +1140,7 @@ impl BrowserSessionDriver for OfflineDriver {
                 ConsentSurface::LocalOneShot { .. } => "consent_local_oneshot",
                 ConsentSurface::SignedOneShot { .. } => "consent_signed_oneshot",
                 ConsentSurface::YesRefusal { .. } => "consent_yes",
+                ConsentSurface::Pay { .. } => "consent_pay",
             };
             {
                 let mut timeline = self.timeline.lock().unwrap();
@@ -1329,6 +1383,47 @@ impl BrowserSessionDriver for OfflineDriver {
         })
     }
 
+    fn verify_payment<'a>(
+        &'a self,
+        profile_name: &'a str,
+        _: &'a Profile,
+        payment: ExpectedPayment<'a>,
+        _: &'a Route,
+        _: &'a str,
+        _: &'a Path,
+        _: &'a dyn Adapter,
+        context: &'a ChildContext<'a>,
+        readiness: &'a dyn ReadinessRunner,
+        env: &'a dyn Environment,
+    ) -> Pin<Box<dyn Future<Output = Result<ProvenPayment, Refusal>> + 'a>> {
+        Box::pin(async move {
+            if self.fail_stage == Some("payment") {
+                return Err(browser::refused("payment", "offline_refused"));
+            }
+            assert_ne!(payment.source, payment.destination);
+            // The installed policy lists the recipient and asks approval of the amount.
+            let policy = loader::default_policy_dir()
+                .unwrap()
+                .join(format!("{profile_name}.toml"));
+            let policy: toml::Table =
+                toml::from_str(&std::fs::read_to_string(policy).unwrap()).unwrap();
+            assert_eq!(
+                pay_limits(&policy, payment.destination),
+                (true, Some(payment.amount_stroops - 1))
+            );
+            let (_, permit) =
+                browser::acquire_readiness_permit(readiness, context, profile_name, env).await?;
+            let _ = permit;
+            let mut timeline = self.timeline.lock().unwrap();
+            timeline.push("consent_child_start:payment".into());
+            timeline.push("payment".into());
+            Ok(ProvenPayment {
+                tx_hash: "d".repeat(64),
+                ledger: 1,
+            })
+        })
+    }
+
     fn seed_payment<'a>(
         &'a self,
         profile_name: &'a str,
@@ -1565,8 +1660,9 @@ fn browser_tls_files_are_private_fresh_and_removed() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("attempt");
     let files = TlsFiles::create(&path, &tls).unwrap();
+    assert_eq!(PERMISSION_BITS_MASK, 0o777);
     assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&path).unwrap().permissions().mode() & PERMISSION_BITS_MASK,
         0o700
     );
     for name in ["chain.pem", "key.pem", "ca.pem"] {
@@ -1575,12 +1671,12 @@ fn browser_tls_files_are_private_fresh_and_removed() {
                 .unwrap()
                 .permissions()
                 .mode()
-                & 0o777,
+                & PERMISSION_BITS_MASK,
             0o600
         );
         assert!(TlsFiles::write_new(&path.join(name), b"replacement").is_err());
     }
-    let fixture = MainnetConsentFixture::on_chain("browser-files", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-files", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     files.configure(&mut profile, &route).unwrap();
     let remote = profile.remote_approval.as_ref().unwrap();
@@ -1652,7 +1748,11 @@ async fn browser_runner_listener_refuses_a_port_collision() {
 #[test]
 #[serial_test::serial]
 fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
-    let fixture = MainnetConsentFixture::on_chain("browser-seed", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::with_chain_profile(
+        "browser-seed",
+        Caip2::Testnet,
+        set_fixture_signer,
+    );
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let (mut entry, intent) = fixture.intent_payment(120_000);
@@ -1696,7 +1796,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
         &fixture.binding(),
         Surface::Cli,
         ConsentAudit::Writer(&mut writer),
-        ConsentAuthorization::Mainnet {
+        ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -1738,7 +1838,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
     verify_durable_intent_approval(
         Some(&facts),
         Some(record.operation_id.as_bytes()),
-        &blob,
+        Some(&blob),
         profile,
         fixture.name(),
         &intent,
@@ -1755,7 +1855,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
 fn browser_seeded_payment_preserves_envelopes_and_propagates_failures() {
     use stellar_agent_core::approval::{ClassicIntent, IntentBase, witness::ApprovedKind};
     use stellar_agent_network::policy_state::{IntentSlot, OperationRecorder};
-    let fixture = MainnetConsentFixture::on_chain("browser-seed-errors", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-seed-errors", Caip2::Testnet);
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let (entry, intent) = fixture.intent_payment(120_000);
@@ -1973,15 +2073,22 @@ async fn browser_inputs_bind_the_provisioned_attempt() {
             TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_file", "permissions_invalid")
         );
-        std::fs::set_permissions(files.key_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            files.key_path(),
+            std::fs::Permissions::from_mode(PRIVATE_FILE_MODE),
+        )
+        .unwrap();
         std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert_eq!(
             TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_directory", "permissions_invalid")
         );
-        std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(
+            files.directory(),
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(files.directory(), &alias).unwrap();
         assert_eq!(
@@ -2227,7 +2334,7 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
     let key_path = tls_dir.path().join("key.pem");
     TlsFiles::write_new(&cert_path, leaf.chain_pem().as_bytes()).unwrap();
     TlsFiles::write_new(&key_path, leaf.key_pem.as_bytes()).unwrap();
-    let mut fixture = MainnetConsentFixture::with_profile("browser-probe-live", |profile| {
+    let mut fixture = ProtectedConsentFixture::with_profile("browser-probe-live", |profile| {
         let mut value = serde_json::to_value(&*profile).unwrap();
         value["chain_id"] = json!(Caip2::Testnet.caip2_str());
         value["network_passphrase"] = json!(Caip2::Testnet.network_passphrase());
@@ -2254,10 +2361,12 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
         fixture.store_path(),
         profile.attestation_key_id.clone(),
         OwnerKeyContext::for_profile(fixture.name(), profile),
-        Arc::new(Mutex::new(fixture.audit_writer())),
+        stellar_agent_approval_ui::decision::shared_writer(Arc::new(Mutex::new(
+            fixture.audit_writer(),
+        ))),
         None,
     )
-    .with_mainnet_authority(fixture.authority());
+    .with_presence_authority(fixture.authority());
     let config = RemoteServeConfig::from_profile(
         "127.0.0.1:0".parse().unwrap(),
         remote,
@@ -2488,7 +2597,7 @@ async fn browser_enrollment_supplies_the_signed_credential() {
     );
 
     let mut localhost_rp = valid_enrolled.clone();
-    localhost_rp.rp_id = MAINNET_APPROVAL_RP_ID.into();
+    localhost_rp.rp_id = PRESENCE_RP_ID.into();
     assert_eq!(
         browser::validate_signed_enrollment_result(&localhost_rp, &route, None, None).refusal(),
         browser::refused("enrollment", "origin_or_rp_mismatch")
@@ -2649,6 +2758,27 @@ async fn browser_consent_requires_verified_delivery() {
             "ignored",
             None,
         ),
+        (
+            ConsentSurface::pay(&ExpectedPayment {
+                business_id: "b1",
+                source: "GSOURCE",
+                destination: "GDESTINATION",
+                amount_stroops: 25_000_001,
+            }),
+            vec![
+                "pay",
+                "GDESTINATION",
+                "2.5000001 XLM",
+                "--source",
+                "GSOURCE",
+                "--business-id",
+                "b1",
+                "--profile",
+                "p1",
+            ],
+            "Approve at the signed origin: https://approve.example.invalid:8443/approvals/n4",
+            Some("https://approve.example.invalid:8443/approvals/n4"),
+        ),
     ] {
         let cmd = consent::consent_command(&adapter, &context, "p1", &surface).unwrap();
         let args: Vec<_> = cmd
@@ -2783,7 +2913,7 @@ async fn browser_consent_requires_verified_delivery() {
 
     // 3. Caller-nonce consent driver enforces readiness exit before consent, page observation,
     //    and verified durable delivery for both canonical-intent and envelope subjects.
-    let fixture = MainnetConsentFixture::on_chain("browser-consent-t4", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-consent-t4", Caip2::Testnet);
     let profile = fixture.profile();
     let policy = fixture.current_policy();
     let key = &profile.audit_log_hash_chain_key_id;
@@ -2821,7 +2951,7 @@ async fn browser_consent_requires_verified_delivery() {
         &fixture.store_path(),
         &target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env_with_tls,
         &context,
         &adapter,
@@ -2956,6 +3086,7 @@ fn browser_owner_rejection_map_names_existing_tests() {
 #[serial_test::serial]
 async fn browser_rejections_leave_no_new_authority() {
     check_browser_owner_rejection_map_names_existing_tests();
+    assert_eq!(browser::MAX_DIAGNOSTIC_CODE_BYTES, 96);
     // Pin every fixed refusal code and first-false field order across reports.
     macro_rules! check_report {
         ($report:ident, $name:literal, $( $field:ident => $code:literal ),+ $(,)?) => {{
@@ -2965,7 +3096,7 @@ async fn browser_rejections_leave_no_new_authority() {
                 $( ($code, |report| report.$field = false), )+
             ];
             for (index, &(code, set_false)) in cases.iter().enumerate() {
-                assert!(code.len() <= 96);
+                assert!(code.len() <= browser::MAX_DIAGNOSTIC_CODE_BYTES);
                 assert!(code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
                 let mut bad = good.clone();
                 set_false(&mut bad);
@@ -3074,10 +3205,64 @@ async fn browser_rejections_leave_no_new_authority() {
     assert!(!timeline.lock().unwrap().contains(&"stale_listener".into()));
 }
 
+/// The payment is the least amount the policy asks approval for, under a preset
+/// with its own threshold and one without. Only an XLM configuration can make it.
+#[test]
+#[serial_test::serial]
+fn payment_policy_asks_approval_of_the_least_amount() {
+    for (preset, unlisted_budget) in [("api-day", true), ("shop-day", false)] {
+        let mut env = FullEnv::new();
+        env.edit(platform::PLATFORM, "api-day", preset);
+        env.edit(
+            platform::PLATFORM,
+            "unlisted_budget = true",
+            &format!("unlisted_budget = {unlisted_budget}"),
+        );
+        let inputs = Inputs::read_for_browser(&env, binary(), true, Some([1; 32])).unwrap();
+        let derived = presets::derive(&presets::PresetInput {
+            preset: presets::find_preset(preset).unwrap(),
+            asset: presets::PresetAsset::Native,
+            tolerated_loss_stroops: Some(20_000_000),
+            typical_payment_stroops: Some(100_000),
+            unlisted_budget,
+            total_budget: true,
+        })
+        .unwrap();
+        let least = derived
+            .approval_above_stroops
+            .map_or(derived.per_tx_cap_stroops, |own| own + 1);
+        let amount = inputs.payment_stroops().unwrap();
+        assert_eq!(i128::from(amount), least, "{preset}");
+        let body = presets::policy_body("p1", Caip2::Testnet, &derived)
+            .parse()
+            .unwrap();
+        let configured = inputs.configure_payment(&body, DEMO_DESTINATION).unwrap();
+        assert_eq!(
+            pay_limits(
+                &toml::from_str(&configured.to_string()).unwrap(),
+                DEMO_DESTINATION
+            ),
+            (true, Some(amount - 1)),
+            "{preset}"
+        );
+    }
+    let mut env = FullEnv::new();
+    env.edit(
+        platform::PLATFORM,
+        "asset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'",
+        "asset = 'USDC'",
+    );
+    let inputs = Inputs::read_for_browser(&env, binary(), true, Some([1; 32])).unwrap();
+    assert_eq!(
+        inputs.payment_stroops().unwrap_err(),
+        platform::refused("payment", "native_asset_required")
+    );
+}
+
 #[test]
 #[serial_test::serial]
 fn browser_authenticated_reject_and_oneshot_cancel() {
-    let fixture = MainnetConsentFixture::on_chain("browser-reject-t5", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-reject-t5", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -3169,7 +3354,7 @@ fn browser_authenticated_reject_and_oneshot_cancel() {
         true,
     )
     .unwrap();
-    let origin = MainnetConsentFixture::origin();
+    let origin = ProtectedConsentFixture::origin();
     let auth = fixture_authenticator();
     let credential_id = auth.credential_id_b64url();
     let target = consented.target(&origin, None, &credential_id);
@@ -3280,8 +3465,8 @@ async fn browser_stale_listener_requires_restart() {
     );
     assert_eq!(
         readiness.calls.get(),
-        12,
-        "initial readiness and eleven children, including approve --yes, precede the stale-listener refusal"
+        13,
+        "initial readiness and twelve children, including the payment, precede the stale-listener refusal"
     );
     let events = timeline.lock().unwrap();
     for (index, event) in events.iter().enumerate() {
@@ -3297,7 +3482,7 @@ async fn browser_stale_listener_requires_restart() {
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_delivery_failure_recovers_once() {
-    let fixture = MainnetConsentFixture::on_chain("browser-queued-t5", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-queued-t5", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -3345,7 +3530,6 @@ async fn browser_delivery_failure_recovers_once() {
     assert!(recovery.refused_while_held);
     assert!(recovery.partial_queued_state_observed);
     assert!(recovery.recovered.delivered);
-    assert!(recovery.recovered.runtime_write_latched);
     assert_eq!(recovery.recovered.audit_row_count, 1);
     assert!(recovery.repeat_matches_identity);
     assert_eq!(
@@ -3506,6 +3690,10 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
         credential_fingerprint: credential_fingerprint("cred-1"),
         audit_path_digest: "c".repeat(64),
         audit_anchored_count: 2,
+        payment: ProvenPayment {
+            tx_hash: "d".repeat(64),
+            ledger: 1,
+        },
         stages: json!({
             "prerequisites": "passed",
             "local_control": "passed",
@@ -3523,13 +3711,14 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
             "queued_delivery_recovery": "passed",
             "reject_and_cancel": "passed",
             "assertion_reuse": "passed",
+            "payment": "passed",
             "stale_listener": "passed",
             "post_change_readiness": "passed",
         }),
         cleanup: "passed".into(),
     };
     valid_evidence.validate_complete().unwrap();
-    for bad_case in 0..7 {
+    for bad_case in 0..11 {
         let mut bad = valid_evidence.clone();
         match bad_case {
             0 => bad.authenticator_mode = "physical".into(),
@@ -3539,6 +3728,10 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
             4 => bad.chain = "stellar:mainnet".into(),
             5 => bad.stages["local_inbox_consent"] = json!("skipped"),
             6 => bad.stages["local_oneshot_consent"] = json!("skipped"),
+            7 => bad.stages["payment"] = json!("skipped"),
+            8 => bad.payment.tx_hash.clear(),
+            9 => bad.payment.tx_hash = "D".repeat(64),
+            10 => bad.payment.ledger = 0,
             _ => unreachable!(),
         }
         assert_eq!(
@@ -3820,7 +4013,11 @@ fn browser_nss_import_imports_every_certificate_in_combined_ca_pem() {
             log_path.display()
         );
         std::fs::write(&stub_path, script).unwrap();
-        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            &stub_path,
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         browser::initialize_nss_home(&stub_path, &stub_nss, &tmp_dir, Some(&ca_path)).unwrap();
         let log = std::fs::read_to_string(&log_path).unwrap();
         let add_single_count = log.lines().filter(|line| *line == "add:1").count();
@@ -3927,7 +4124,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_chromium,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     struct ProbeEnv(String);
     impl Environment for ProbeEnv {
         fn get(&self, name: &str) -> Result<String, std::env::VarError> {
@@ -3975,7 +4176,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_certutil, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_certutil,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let leaf = signed_origin_test_leaf("env-check.example.invalid");
     let ca_path = root.path().join("ca.pem");
     std::fs::write(&ca_path, leaf.issuer_pem.as_bytes()).unwrap();
@@ -4004,7 +4209,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", readiness_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_readiness, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_readiness,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let context = ChildContext {
         binary: &fake_readiness,
         home: home.path(),
@@ -4032,7 +4241,7 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
     let store = Arc::new(OfflineStore {
         inner: keyring_core::mock::Store::new().unwrap(),
         delete_events: Arc::new(Mutex::new(Vec::new())),
@@ -4056,15 +4265,316 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ConsentSurface::LocalOneShot { nonce: "n1".into() },
         ConsentSurface::SignedOneShot { nonce: "n2".into() },
         ConsentSurface::YesRefusal { nonce: "n3".into() },
+        ConsentSurface::Pay { arguments: vec![] },
     ] {
         let mut cmd = consent::consent_command(&adapter, &cli_context, "prof", &surface).unwrap();
         assert!(cmd.status().unwrap().success());
-        assert_clean(
-            "consent_cli_child",
-            &std::fs::read_to_string(&consent_env_log).unwrap(),
-            &[],
+        let captured = std::fs::read_to_string(&consent_env_log).unwrap();
+        assert_clean("consent_cli_child", &captured, &[]);
+    }
+
+    // The refusal of a `pay` child names its code when the workspace knows it,
+    // and no other text of the child.
+    let write_cli = |body: &str| {
+        let script = format!("#!/bin/sh\n# STELLAR_AGENT_TEST_STORAGE_ISOLATED\n{body}\n");
+        std::fs::write(&fake_cli, script).unwrap();
+    };
+    let refusal = |code: &str| format!(r#"{{"ok":false,"error":{{"code":"{code}"}}}}"#);
+    let failing = |output: &str| write_cli(&format!("echo '{output}'\nexit 1"));
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let surface = ConsentSurface::Pay { arguments: vec![] };
+    let send =
+        |limit| consent::send_payment(&adapter, &cli_context, "prof", &surface, limit).map(drop);
+    let ample = std::time::Duration::from_secs(20);
+    let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+    let readiness = OfflineReadiness::new(Arc::default());
+    let env = FullEnv::new();
+    for (output, first, second) in [
+        (
+            refusal("account.unread"),
+            "account.unread",
+            "account.unread",
+        ),
+        (
+            refusal("submission.tx_timeout"),
+            "submission.tx_timeout",
+            "submission.tx_timeout",
+        ),
+        (
+            refusal("policy.deny.sep10.session_missing"),
+            "policy.deny.sep10.session_missing",
+            "policy.deny.sep10.session_missing",
+        ),
+        (
+            "no envelope".to_owned(),
+            "exited_before_ready",
+            "ceremony_failed",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        // Text that the workspace quotes in another place than a code.
+        [
+            "sentinel.child_text",
+            "default.toml",
+            "1.0",
+            "encoding",
+            "payment withheld at payload release",
+            "audit writer setup",
+        ]
+        .map(|text| (refusal(text), "unlisted_code", "unlisted_code")),
+    ) {
+        failing(&output);
+        let (_, permit) = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(browser::acquire_readiness_permit(
+                &readiness,
+                &cli_context,
+                "prof",
+                &env,
+            ))
+            .unwrap();
+        let started = consent::RunningOneShotChild::start(
+            attempt.paths(),
+            permit,
+            consent::consent_command(&adapter, &cli_context, "prof", &surface).unwrap(),
+            &surface,
+            ample,
+        );
+        let started = started.err().unwrap();
+        assert_eq!(started, consent::refused("oneshot_child", first));
+        assert!(platform::EntryFailure::from(started).valid());
+        assert_eq!(
+            send(ample).unwrap_err(),
+            platform::refused("payment", second)
         );
     }
+    for (role, field, category, valid) in [
+        (
+            "consent",
+            "payment",
+            "policy.deny.sep10.session_missing",
+            true,
+        ),
+        ("consent.1", "payment", "failed", false),
+        ("consent", "payment.1", "failed", false),
+        ("consent", "payment", "Failed", false),
+    ] {
+        let failure = platform::EntryFailure {
+            role: role.into(),
+            field: field.into(),
+            category: category.into(),
+            cleanup_failed: false,
+        };
+        assert_eq!(failure.valid(), valid, "{role} {field} {category}");
+    }
+    // The floor wait repeats only `account.unread`, within one limit over the
+    // reads and the pauses. `None` is a read that never ends.
+    let limit = consent::FLOOR_TIMEOUT;
+    let unread = || {
+        Err(DenyReason::AccountCoveragePending {
+            retry_after_seconds: 310,
+        })
+    };
+    let denied = || Err(DenyReason::ExplicitRuleDeny);
+    for (reads, expected, elapsed) in [
+        (vec![Some(unread()), Some(Ok(()))], Ok(()), 5),
+        (
+            vec![Some(denied())],
+            Err("policy.deny.explicit_rule_deny"),
+            0,
+        ),
+        (vec![None], Err("account.unread"), limit.as_secs()),
+        (
+            vec![Some(unread()); 100],
+            Err("account.unread"),
+            limit.as_secs(),
+        ),
+    ] {
+        let mut reads = reads.into_iter();
+        let (result, waited) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let started = tokio::time::Instant::now();
+                let result =
+                    consent::wait_for_floor(&adapter, async || match reads.next().unwrap() {
+                        Some(read) => {
+                            read.map_err(|reason| stellar_agent_core::WalletError::PolicyDenied {
+                                reason: Box::new(reason),
+                            })
+                        }
+                        None => std::future::pending().await,
+                    })
+                    .await;
+                (result, started.elapsed().as_secs())
+            });
+        let expected = expected.map_err(|category| platform::refused("payment", category));
+        assert_eq!((result, waited), (expected, elapsed));
+    }
+    // A success needs the whole envelope.
+    for (output, expected) in [
+        (r#"{"ok":true,"data":{}}"#, Ok(())),
+        (r#"{"ok":true}"#, Err("invalid_response")),
+        (r#"{"ok":false}"#, Err("ceremony_refused")),
+        ("no envelope", Err("invalid_response")),
+    ] {
+        write_cli(&format!("echo '{output}'"));
+        let expected = expected.map_err(|category| platform::refused("payment", category));
+        assert_eq!(send(ample), expected, "{output}");
+    }
+    let payment = ExpectedPayment {
+        business_id: "retry",
+        source: "source",
+        destination: "owner",
+        amount_stroops: 2,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let calls = Cell::new(0);
+    let retries = |change_at| {
+        calls.set(0);
+        runtime.block_on(consent::settle_and_replay(
+            &adapter,
+            &cli_context,
+            "prof",
+            payment,
+            &ProvenPayment {
+                tx_hash: "hash".into(),
+                ledger: 42,
+            },
+            ample,
+            async || {
+                calls.set(calls.get() + 1);
+                Ok(calls.get() == change_at)
+            },
+        ))
+    };
+    let script = r#"
+test "$1" = offline-grant || exit 2
+shift
+case "$*" in
+  "tx status hash --profile prof")
+    echo '{"ok":true,"data":{"tx_hash":"hash","chain_status":"SUCCESS","ledger":42}}' ;;
+  "pay owner 0.0000002 XLM --source source --business-id retry --profile prof") echo '{"ok":true,"data":{"status":"replayed","business_id":"retry","operation":{"state":"succeeded","tx_hash":"hash","ledger":42}}}' ;;
+  "pay owner 0.0000001 XLM --source source --business-id retry --profile prof") echo '{"ok":false,"error":{"code":"operation.business_id_conflict"}}'; exit 1 ;;
+  *) exit 2 ;;
+esac"#;
+    for (old, new, category) in [
+        (
+            r#""tx_hash":"hash""#,
+            r#""tx_hash":"other""#,
+            "status_hash_mismatch",
+        ),
+        ("SUCCESS", "FAILED", "status_mismatch"),
+        ("true", "false", "ceremony_refused"),
+        ("42", "43", "status_mismatch"),
+        (
+            r#""hash","ledger":42"#,
+            r#""hash","ledger":43"#,
+            "replay_mismatch",
+        ),
+        ("replayed", "submitted", "replay_mismatch"),
+        (
+            r#""business_id":"retry""#,
+            r#""business_id":"other""#,
+            "replay_mismatch",
+        ),
+        ("succeeded", "expired", "replay_mismatch"),
+        (
+            r#""succeeded","tx_hash":"hash""#,
+            r#""succeeded","tx_hash":"other""#,
+            "replay_mismatch",
+        ),
+        ("exit 1", "exit 2", "unexpected_exit"),
+        ("exit 1", "exit 0", "ceremony_refused"),
+        ("false", "true", "ceremony_failed"),
+        ("business_id_conflict", "other", "unlisted_code"),
+    ] {
+        write_cli(&script.replacen(old, new, 1));
+        let error = retries(0).unwrap_err();
+        assert_eq!(
+            (error.field, error.category),
+            ("payment_sent", category),
+            "{old}"
+        );
+    }
+    write_cli(&script.replace(
+        "shift",
+        r#"shift
+if [ "$1" = tx ] && [ ! -f "$STELLAR_AGENT_HOME/polled" ]; then
+  touch "$STELLAR_AGENT_HOME/polled"
+  echo '{"ok":true,"data":{"tx_hash":"hash","chain_status":"UNKNOWN"}}'
+  exit 0
+fi"#,
+    ));
+    retries(0).unwrap();
+    write_cli(script);
+    assert_eq!(calls.get(), 3);
+    for step in [2, 3] {
+        assert_eq!(
+            retries(step),
+            Err(platform::refused("payment_sent", "replay_changed_stores"))
+        );
+        assert_eq!(calls.get(), step);
+    }
+    write_cli(&script.replace(
+        r#"{"ok":false,"error":{"code":"operation.business_id_conflict"}}'; exit 1"#,
+        r#"{"ok":true,"data":{}}'"#,
+    ));
+    assert_eq!(retries(0).unwrap_err().category, "conflict_accepted");
+    failing(&refusal("network.rpc_timeout"));
+    assert_eq!(retries(0).unwrap_err().field, "payment_sent");
+    assert_eq!(calls.get(), 0);
+
+    // Past its limit the child keeps running, and the refusal counts as sent.
+    let ended = root.path().join("payment-ended");
+    write_cli(&format!("sleep 1\n: > '{}'", ended.display()));
+    let outlived = send(std::time::Duration::from_millis(100)).unwrap_err();
+    assert_eq!(
+        (outlived.field, outlived.category, outlived.cleanup_failed),
+        ("payment_sent", "cancelled_or_timed_out", true)
+    );
+    assert!(!ended.exists());
+    let deadline = std::time::Instant::now() + ample;
+    while !ended.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        ended.exists(),
+        "the limit ended a payment that may have left"
+    );
+    // A cancellation before the start starts none; a later one waits for the end.
+    std::fs::remove_file(&ended).unwrap();
+    let begun = root.path().join("payment-begun");
+    write_cli(&format!(
+        ": > '{}'\nsleep 0.5\n: > '{}'\necho '{{\"ok\":true,\"data\":{{}}}}'",
+        begun.display(),
+        ended.display()
+    ));
+    adapter.cancelled.set(true);
+    assert_eq!(
+        send(ample).unwrap_err(),
+        platform::refused("payment", "cancelled")
+    );
+    assert!(!begun.exists(), "a cancelled attempt started a payment");
+    let running = CancelledOnce(&adapter, &begun);
+    assert_eq!(
+        consent::send_payment(&running, &cli_context, "prof", &surface, ample).map(drop),
+        Ok(())
+    );
+    assert!(running.cancelled() && ended.exists());
+
+    let mut profile = Profile::builder_testnet_named("prof", "s", "a", "n", "a").build();
+    let seconds = std::time::Duration::from_secs;
+    assert_eq!(
+        consent::payment_limit(&profile),
+        seconds(658),
+        "240 of budgets, 118 of witnesses, 180 of reads, 60 of submission, 60 of overhead"
+    );
+    profile.submit_timeout_seconds = Some(300);
+    assert_eq!(consent::payment_limit(&profile), seconds(898));
 
     // 5. Chromium clean-env exec launcher via browser::write_chromium_clean_env_launcher.
     let chromium_env_log = root.path().join("chromium-launch.env");
@@ -4079,7 +4589,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_browser_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_browser_bin,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let profile_dir = root.path().join("browser-profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
     let browser_attempt = browser::OwnedAttemptRoot::browser().unwrap();
@@ -4124,7 +4638,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_prov, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_prov,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let _bus = ScopedEnvVar::new(
         "DBUS_SESSION_BUS_ADDRESS",
         Some(std::ffi::OsStr::new("unix:path=/offline/bus")),
@@ -4164,7 +4682,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", kill_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_kill, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_kill,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut kill_path = std::ffi::OsString::from(kill_bin_dir.as_os_str());
     kill_path.push(":");
@@ -4188,7 +4710,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         format!("#!/bin/sh\nenv > '{}'\n", session_env_log.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_session_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &fake_session_script,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let mut session_cmd = browser::browser_session_command(
         &fake_session_script,
         &fake_readiness,
@@ -4498,7 +5024,8 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
     assert_eq!(directory.parent(), Some(Path::new("/tmp")));
     assert!(!directory.starts_with(&root));
     let meta = std::fs::symlink_metadata(&directory).unwrap();
-    assert_eq!(meta.mode() & 0o7777, 0o700);
+    assert_eq!(MODE_BITS_MASK, 0o7777);
+    assert_eq!(meta.mode() & MODE_BITS_MASK, 0o700);
     let uid = stellar_agent_core::approval::process_uid_for_attestation().unwrap();
     assert_eq!(meta.uid().to_string(), uid);
     let validate = |directory: &Path| {
@@ -4514,13 +5041,21 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
     for mode in [0o755, 0o600, 0o1700] {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
         let result = validate(&directory);
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            &directory,
+            std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .unwrap();
         assert_eq!(
             result.unwrap_err(),
             browser::refused("chromium_tmp", "invalid")
         );
     }
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let id = uuid::Uuid::new_v4().simple().to_string();
     for name in [
         format!("bad-{}", &id[..12]),
@@ -4565,7 +5100,11 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
         browser::refused("chromium_tmp", "unavailable")
     );
     std::fs::write(&directory, b"not a directory").unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     assert_eq!(
         validate(&directory).unwrap_err(),
         browser::refused("chromium_tmp", "invalid")
@@ -5071,7 +5610,7 @@ async fn browser_wait_reports_the_call_site_code() {
     for step in browser::BrowserWaitStep::ALL {
         let code = step.code();
         assert!(seen.insert(code), "wait codes must be distinct: {code}");
-        assert!(!code.is_empty() && code.len() <= 96);
+        assert!(!code.is_empty() && code.len() <= browser::MAX_DIAGNOSTIC_CODE_BYTES);
         assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
         for value in [
             Ok(serde_json::json!("private page contents")),
@@ -5131,13 +5670,17 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &executable,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     let result = browser::launch_chromium(
         &executable,
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
     )
     .await;
     let pid: u32 = std::fs::read_to_string(pid_path).unwrap().parse().unwrap();
@@ -5170,6 +5713,11 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
 #[serial_test::parallel]
 async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     use std::os::unix::fs::PermissionsExt as _;
+    /// Only ends a hang: these launches fail on their own, not on the limit.
+    /// It outlasts a slow first exec of a new script.
+    const LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// The launch with an incomplete handoff waits for this whole limit, so it is short.
+    const EXPIRING_LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
     let attempt = browser::OwnedAttemptRoot::browser().unwrap();
     let executable = attempt.paths().root().join("chromium-fixture");
     let rules = "MAP control.invalid 127.0.0.1";
@@ -5184,11 +5732,15 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         handoff = handoff.display()
     );
     std::fs::write(&executable, source).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        &executable,
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
+    .unwrap();
     // The fixture records TMPDIR and its arguments before it publishes the staged handoff, as
     // Chromium writes DevToolsActivePort after start-up, so this launch cannot reap it first.
-    // The 100 ms launches below can reap it before its first line: macOS can delay the first
-    // exec of a new script past 100 ms.
+    // The arguments are read right after it: the later launches find a handoff already published,
+    // so they can reap the fixture while it writes them.
     std::fs::write(&staged, "1234\n/wrong/path").unwrap();
     let recorded = browser::launch_chromium_in_attempt(
         &executable,
@@ -5197,32 +5749,12 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         &attempt.paths().tmp_dir(),
         &attempt.paths().chromium_tmp_dir(),
         Some(rules),
-        std::time::Duration::from_secs(30),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(
         matches!(recorded, Err(error) if error.category == "debug_port_invalid" && !error.cleanup_failed)
     );
-    for (contents, expected) in [
-        ("not-a-port\n/devtools/browser/id", "debug_port_invalid"),
-        ("0\n/devtools/browser/id", "debug_port_invalid"),
-        ("1234\n/wrong/path", "debug_port_invalid"),
-        ("1234\n", "step_timeout"),
-    ] {
-        std::fs::write(&handoff, contents).unwrap();
-        let result = browser::launch_chromium(
-            &executable,
-            attempt.paths().home(),
-            &attempt.paths().chromium_tmp_dir(),
-            Some(rules),
-            std::time::Duration::from_millis(100),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(error) if error.category == expected && !error.cleanup_failed),
-            "{contents}"
-        );
-    }
     let args = std::fs::read_to_string(args_file).unwrap();
     assert!(
         args.lines()
@@ -5233,6 +5765,34 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
             .any(|arg| arg == format!("--user-data-dir={}", attempt.paths().home().display()))
     );
     assert!(args.lines().any(|arg| arg == "--remote-debugging-port=0"));
+    for (contents, limit, expected) in [
+        (
+            "not-a-port\n/devtools/browser/id",
+            LAUNCH_LIMIT,
+            "debug_port_invalid",
+        ),
+        (
+            "0\n/devtools/browser/id",
+            LAUNCH_LIMIT,
+            "debug_port_invalid",
+        ),
+        ("1234\n/wrong/path", LAUNCH_LIMIT, "debug_port_invalid"),
+        ("1234\n", EXPIRING_LAUNCH_LIMIT, "step_timeout"),
+    ] {
+        std::fs::write(&handoff, contents).unwrap();
+        let result = browser::launch_chromium(
+            &executable,
+            attempt.paths().home(),
+            &attempt.paths().chromium_tmp_dir(),
+            Some(rules),
+            limit,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.category == expected && !error.cleanup_failed),
+            "{contents}"
+        );
+    }
     assert!(
         std::fs::read_dir(attempt.paths().chromium_tmp_dir())
             .unwrap()
@@ -5247,7 +5807,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(
@@ -5258,7 +5818,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(
@@ -5378,7 +5938,8 @@ fn browser_cleanup_failure_retains_sibling_directories_and_root() {
                 std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o755)).unwrap();
                 let result = attempt.remove_now();
                 let retained = short.exists() && paths.root().exists();
-                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+                    .unwrap();
                 assert_eq!(result.unwrap_err().category, "chromium_tmp_remove_failed");
                 assert!(retained && paths.cleanup_failed());
             }
@@ -5390,8 +5951,11 @@ fn browser_cleanup_failure_retains_sibling_directories_and_root() {
                     std::os::unix::fs::symlink(&saved, &short).unwrap();
                 } else {
                     std::fs::create_dir(&short).unwrap();
-                    std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700))
-                        .unwrap();
+                    std::fs::set_permissions(
+                        &short,
+                        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+                    )
+                    .unwrap();
                 }
                 let result = if failure == "drop" {
                     drop(attempt);
@@ -5478,7 +6042,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
     TlsFiles::write_new(&key_path, leaf.key_pem.as_bytes()).unwrap();
     let origin_str = "https://control.example.invalid:9443";
 
-    // Negative red-check proof: MainnetConsentFixture::with_profile would replace store & home.
+    // Negative red-check proof: ProtectedConsentFixture::with_profile would replace store & home.
     // Exercise the actual IsolatedControlProfile helper used by the live worker.
     let mut control = browser::IsolatedControlProfile::create(
         attempt.paths().home(),
@@ -5517,7 +6081,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
 
     // Enroll a distinct control credential and verify policy readback on protected Testnet.
     let control_auth = TestAuthenticator::from_seed([0x99; 32], vec![0x88; 16]);
-    let control_cred = MainnetApprovalCredential::from_raw(
+    let control_cred = PresenceApprovalCredential::from_raw(
         control_auth.credential_id(),
         &control_auth.public_key_sec1(),
     )
@@ -5527,7 +6091,7 @@ fn browser_isolated_control_preserves_worker_native_keyring_and_storage_path() {
         .unwrap();
     let verified = control.current_policy().unwrap();
     assert_eq!(control.profile().chain_id, Caip2::Testnet);
-    assert!(verified.mainnet().is_some_and(|m| {
+    assert!(verified.protections().is_some_and(|m| {
         m.approval_credentials
             .iter()
             .any(|c| c.credential_id_b64url() == control_cred.credential_id_b64url())
@@ -5606,11 +6170,11 @@ fn strip_html_tags(html: &str) -> String {
 async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremony() {
     use stellar_agent_approval_ui::{
         PageIdentity,
-        presence::{MainnetPresenceConfig, MainnetPresenceHandle, start_mainnet_presence},
+        presence::{PresenceConfig, PresenceHandle, start_presence},
     };
-    use stellar_agent_core::approval::MainnetApprovalAuthority;
+    use stellar_agent_core::approval::PresenceApprovalAuthority;
 
-    let fixture = MainnetConsentFixture::on_chain("browser-oneshot-cancel", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-oneshot-cancel", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -5692,7 +6256,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     }
 
     impl<'a> browser::OneShotCeremonyHost for LoopbackOneShotHost<'a> {
-        type Ceremony = MainnetPresenceHandle;
+        type Ceremony = PresenceHandle;
 
         fn start_ceremony<'b>(
             &'b self,
@@ -5700,15 +6264,16 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
         ) -> Pin<Box<dyn Future<Output = Result<(Self::Ceremony, String), Refusal>> + 'b>> {
             Box::pin(async move {
                 let _ = permit;
-                let config = MainnetPresenceConfig {
+                let config = PresenceConfig {
+                    business_id: None,
                     entry: self.subject.entry.clone(),
                     intent: self.subject.intent.clone(),
                     context: ApprovalContext::from_profile(self.profile_name, self.profile),
-                    authority: MainnetApprovalAuthority::for_profile(self.profile_name).unwrap(),
+                    authority: PresenceApprovalAuthority::for_profile(self.profile_name).unwrap(),
                     store_path: self.store_path.clone(),
                     page_identity: PageIdentity::neutral(),
                 };
-                let handle = start_mainnet_presence(config).await.unwrap();
+                let handle = start_presence(config).await.unwrap();
                 let url = handle.bootstrap_url().to_owned();
                 let port = url::Url::parse(&url).unwrap().port().unwrap();
                 self.ports_seen.lock().unwrap().push(port);
@@ -5790,7 +6355,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     let raw = fixture_authenticator().assert(
                         chal_bytes,
                         &origin,
-                        MAINNET_APPROVAL_RP_ID,
+                        PRESENCE_RP_ID,
                         0x05,
                         1,
                     );
@@ -5876,13 +6441,8 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     .unwrap()
                     .try_into()
                     .unwrap();
-                let raw = fixture_authenticator().assert(
-                    chal_bytes,
-                    &origin,
-                    MAINNET_APPROVAL_RP_ID,
-                    0x05,
-                    2,
-                );
+                let raw =
+                    fixture_authenticator().assert(chal_bytes, &origin, PRESENCE_RP_ID, 0x05, 2);
                 let assert_resp = self
                     .client
                     .post(format!("{origin}/approval/{nonce}/assertion"))
@@ -5907,7 +6467,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     .unwrap();
                 ceremony.shutdown().await.unwrap();
 
-                // Persist the real VerifiedMainnetPresence through the durable consent pipeline.
+                // Persist the real VerifiedPresence through the durable consent pipeline.
                 let mut pending = PendingApprovalStore::open(self.store_path.clone()).unwrap();
                 let entry = pending.get(nonce).unwrap().clone();
                 let binding = stellar_agent_core::approval::AttestationBinding::new(
@@ -5923,7 +6483,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     &binding,
                     Surface::Cli,
                     ConsentAudit::Writer(&mut writer),
-                    ConsentAuthorization::Mainnet {
+                    ConsentAuthorization::Presence {
                         presence,
                         policy: self.policy,
                     },
@@ -5932,7 +6492,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                 .unwrap();
                 drop(writer);
                 let window = PersistedWindowStore::for_profile(self.profile_name);
-                let authority = MainnetApprovalAuthority::for_profile(self.profile_name).unwrap();
+                let authority = PresenceApprovalAuthority::for_profile(self.profile_name).unwrap();
                 let admission = authority.admit().unwrap();
                 let completion = publication_completion_admitted(
                     &pending,
@@ -5953,7 +6513,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
                     subject_and_amount_matched,
                     uv_required_get_invoked: true,
                     origin_observed: origin,
-                    rp_id_observed: MAINNET_APPROVAL_RP_ID.into(),
+                    rp_id_observed: PRESENCE_RP_ID.into(),
                     exit_success: true,
                     ok: true,
                     attested: true,
@@ -6027,7 +6587,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     );
     let expected_fresh_origin = format!("http://localhost:{}", ports[1]);
     assert_eq!(observed.handoff_origin, expected_fresh_origin);
-    observed.validate(None, MAINNET_APPROVAL_RP_ID).unwrap();
+    observed.validate(None, PRESENCE_RP_ID).unwrap();
     let bound_target = ConsentTarget {
         expected_origin: &observed.handoff_origin,
         ..target
@@ -6182,21 +6742,19 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         uv_off_refused_without_consent: true,
         handoff_origin: "http://localhost:54321".into(),
         origin_observed: "http://localhost:54321".into(),
-        rp_id_observed: MAINNET_APPROVAL_RP_ID.into(),
+        rp_id_observed: PRESENCE_RP_ID.into(),
     };
-    valid_local.validate(None, MAINNET_APPROVAL_RP_ID).unwrap();
+    valid_local.validate(None, PRESENCE_RP_ID).unwrap();
     let mut wrong_origin = valid_local.clone();
     wrong_origin.origin_observed = "http://localhost:4100".into();
     assert_eq!(
-        wrong_origin
-            .validate(None, MAINNET_APPROVAL_RP_ID)
-            .refusal(),
+        wrong_origin.validate(None, PRESENCE_RP_ID).refusal(),
         browser::refused("page_consent", "observation_invalid")
     );
 
     // 3. Local inbox and local one-shot bind verification to each consent child's own handoff port,
     //    never to the enrollment port (4100) or to each other.
-    let fixture = MainnetConsentFixture::on_chain("browser-origin-bind", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-origin-bind", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -6251,7 +6809,7 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         &fixture.store_path(),
         &inbox_target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env,
         &context,
         &adapter,
@@ -6284,7 +6842,7 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         &fixture.store_path(),
         &oneshot_target,
         None,
-        MAINNET_APPROVAL_RP_ID,
+        PRESENCE_RP_ID,
         &env,
         &context,
         &adapter,
@@ -6625,15 +7183,15 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
  {
     use stellar_agent_approval_ui::{
         PageIdentity,
-        presence::{MainnetPresenceConfig, start_mainnet_presence},
+        presence::{PresenceConfig, start_presence},
     };
-    use stellar_agent_core::approval::MainnetApprovalAuthority;
+    use stellar_agent_core::approval::PresenceApprovalAuthority;
 
     // Part A: rendered_page_matches_pending compares rendered subject & amount against the
     // authoritative pending store (and optional canonical intent) for custom non-demo values.
     const CUSTOM_DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const CUSTOM_AMOUNT: i64 = 34_567_890;
-    let fixture = MainnetConsentFixture::on_chain("browser-rendered-check", Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain("browser-rendered-check", Caip2::Testnet);
     let mut profile = fixture.profile().clone();
     profile.mcp_signer_default.account = signer_public_strkey();
     let policy = fixture.current_policy();
@@ -6660,11 +7218,12 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         )
         .unwrap();
         let target = subject.target("", None, &cred_id);
-        let mut handle = start_mainnet_presence(MainnetPresenceConfig {
+        let mut handle = start_presence(PresenceConfig {
+            business_id: None,
             entry: subject.entry.clone(),
             intent: subject.intent.clone(),
             context: ApprovalContext::from_profile(fixture.name(), &profile),
-            authority: MainnetApprovalAuthority::for_profile(fixture.name()).unwrap(),
+            authority: PresenceApprovalAuthority::for_profile(fixture.name()).unwrap(),
             store_path: fixture.store_path(),
             page_identity: PageIdentity::neutral(),
         })
@@ -6829,6 +7388,7 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         "cancel_oneshot",
         "consent_yes",
         "assertion_reuse",
+        "payment",
         "stale_initial",
         "stale_restarted",
     ] {

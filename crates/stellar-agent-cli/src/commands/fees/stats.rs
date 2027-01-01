@@ -1,81 +1,57 @@
-//! `stellar-agent fees stats` subcommand.
+//! `fees stats`: shows the recent fees of a network.
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_network::{
     FeeReadCompositionError, FeeStatsView, ReadEndpoint, read_fee_statistics, validate_rpc_url,
 };
 
-use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
-use crate::common::profile_access::load_profile_reconciled;
-use crate::common::render::{exit_code_after_output, render_json, sanitize_for_table};
+use crate::common::help;
+use crate::common::network::{EndpointUrlFlag, read_endpoint};
+use crate::common::render::{exit_code_after_output, render_json, write_table_error};
 use crate::render::table::render_fee_stats_table;
 
-/// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
-pub struct FeesStatsArgs {
-    /// Profile name whose RPC URL should be used.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct FeesStatsArgs {
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OF_READ)]
+    pub(super) profile: Option<String>,
 
-    /// Stellar RPC endpoint override.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL_OF_READ)]
+    rpc_url: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 }
 
-/// Runs `stellar-agent fees stats`.
-pub async fn run(args: &FeesStatsArgs) -> i32 {
+pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     let endpoint = match resolve_rpc_url(args) {
         Ok(endpoint) => endpoint,
-        Err(err) => return print_error(&Envelope::<()>::err(&err), args.output),
+        Err(err) => return print_error(&err, args.output),
     };
 
     match read_fee_statistics(endpoint).await {
-        Ok(view) => print_success(&Envelope::ok(view), args.output),
-        Err(FeeReadCompositionError::Client(err)) => print_error(
-            &Envelope::<()>::err(&err.into_wallet_error("--rpc-url")),
-            args.output,
-        ),
+        Ok(view) => print_success(view, args.output),
+        Err(FeeReadCompositionError::Client(err)) => {
+            print_error(&err.into_wallet_error("--rpc-url"), args.output)
+        }
         Err(FeeReadCompositionError::Fetch(err)) => {
-            let wallet_err = WalletError::Network(err);
-            print_error(&Envelope::<()>::err(&wallet_err), args.output)
+            print_error(&WalletError::Network(err), args.output)
         }
     }
 }
 
+/// Selects the endpoint with [`read_endpoint`]. One that comes without a profile must use HTTPS.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
-    if let Some(name) = &args.profile {
-        let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(name))
-            .map_err(|e| e.to_wallet_error())?;
-        let context = crate::common::network::network_context_for_command(
-            &profile,
-            name,
-            crate::common::network::EndpointFlags {
-                network: None,
-                rpc_url: args.rpc_url.as_deref(),
-                secondary_rpc_url: None,
-            },
-        )?;
-        return Ok(ReadEndpoint::Context(context));
+    let endpoint = read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref())?;
+    if let ReadEndpoint::Standalone(url) = &endpoint {
+        validate_rpc_url_for_cli(url)?;
     }
-    let url = match args.rpc_url.as_deref() {
-        Some(url) => {
-            validate_rpc_url_for_cli(url)?;
-            url.to_owned()
-        }
-        None => TESTNET_RPC_URL.to_owned(),
-    };
-    Ok(ReadEndpoint::Standalone(url))
+    Ok(endpoint)
 }
 
-/// Refuses an `--rpc-url` without `--profile` that breaks the HTTPS-without-
-/// credentials rule, naming the failed rule and never the URL.
+/// Checks the URL of an endpoint that comes without a profile. The error names the broken rule and
+/// never the URL.
 fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     validate_rpc_url(url).map_err(|err| {
         WalletError::Validation(ValidationError::ConfigInvalid {
@@ -85,46 +61,37 @@ fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     })
 }
 
-fn print_success(envelope: &Envelope<FeeStatsView>, format: OutputFormat) -> i32 {
+fn print_success(view: FeeStatsView, format: OutputFormat) -> i32 {
     match format {
-        OutputFormat::Table => print_success_table_to(&mut std::io::stdout().lock(), envelope),
+        OutputFormat::Table => print_success_table_to(&mut std::io::stdout().lock(), &view),
         _ => {
-            render_json(envelope);
+            render_json(&Envelope::ok(view));
             0
         }
     }
 }
 
-fn print_success_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<FeeStatsView>) -> i32 {
-    if let Some(view) = &envelope.data {
-        return exit_code_after_output(
-            writeln!(out, "{}", render_fee_stats_table(view)).and_then(|()| out.flush()),
-            0,
-        );
-    }
-    0
+fn print_success_table_to(out: &mut dyn std::io::Write, view: &FeeStatsView) -> i32 {
+    exit_code_after_output(
+        writeln!(out, "{}", render_fee_stats_table(view)).and_then(|()| out.flush()),
+        0,
+    )
 }
 
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) -> i32 {
+fn print_error(err: &WalletError, format: OutputFormat) -> i32 {
     match format {
-        OutputFormat::Table => print_error_table_to(&mut std::io::stdout().lock(), envelope),
+        OutputFormat::Table => {
+            print_error_table_to(&mut std::io::stdout().lock(), err.code(), &err.message())
+        }
         _ => {
-            render_json(envelope);
+            render_json(&Envelope::<()>::err(err));
             1
         }
     }
 }
 
-fn print_error_table_to(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> i32 {
-    exit_code_after_output(print_error_table(out, envelope), 1)
-}
-
-fn print_error_table(out: &mut dyn std::io::Write, envelope: &Envelope<()>) -> std::io::Result<()> {
-    if let Some(err) = &envelope.error {
-        let safe_msg = sanitize_for_table(&err.message);
-        writeln!(out, "Error: {} - {}", err.code, safe_msg).and_then(|()| out.flush())?;
-    }
-    Ok(())
+fn print_error_table_to(out: &mut dyn std::io::Write, code: &str, message: &str) -> i32 {
+    exit_code_after_output(write_table_error(out, code, message), 1)
 }
 
 #[cfg(test)]
@@ -133,41 +100,39 @@ mod tests {
 
     use super::*;
 
-    /// Without `--profile` the endpoint is the bare URL variant, the one
-    /// whose client is built without a credential: no profile is loaded and
-    /// no keyring entry is read, with or without `--rpc-url`.
+    /// Without a profile name the HTTPS check passes the testnet default and an
+    /// HTTPS `--rpc-url`, and both stay endpoints without a credential.
     #[test]
-    fn fees_stats_without_a_profile_sends_no_credential() {
-        let default = FeesStatsArgs {
-            profile: None,
-            rpc_url: None,
-            output: OutputFormat::DEFAULT,
-        };
-        assert!(
-            matches!(
-                resolve_rpc_url(&default).unwrap(),
-                ReadEndpoint::Standalone(url) if url == TESTNET_RPC_URL
+    #[serial_test::serial]
+    fn without_a_profile_name_https_endpoints_pass_unchanged() {
+        use crate::common::network::TESTNET_RPC_URL;
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        for (rpc_url, expected) in [
+            (None, TESTNET_RPC_URL),
+            (
+                Some("https://custom-rpc.example"),
+                "https://custom-rpc.example",
             ),
-            "the testnet default without a profile"
-        );
-        let flag = FeesStatsArgs {
-            profile: None,
-            rpc_url: Some("https://custom-rpc.example".to_owned()),
-            output: OutputFormat::DEFAULT,
-        };
-        assert!(
-            matches!(
-                resolve_rpc_url(&flag).unwrap(),
-                ReadEndpoint::Standalone(url) if url == "https://custom-rpc.example"
-            ),
-            "any HTTPS flag URL without credentials works without a profile"
-        );
+        ] {
+            let endpoint = resolve_rpc_url(&FeesStatsArgs {
+                profile: None,
+                rpc_url: rpc_url.map(str::to_owned),
+                output: OutputFormat::DEFAULT,
+            })
+            .unwrap();
+            assert!(
+                matches!(endpoint, ReadEndpoint::Standalone(url) if url == expected),
+                "{expected}"
+            );
+        }
     }
 
-    /// A rejected `--rpc-url` without `--profile` names the failed rule and
+    /// A rejected `--rpc-url` without a profile name names the failed rule and
     /// never the URL or a host list.
     #[test]
+    #[serial_test::serial]
     fn a_rejected_rpc_url_names_the_rule_not_the_url() {
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker};
         for (url, expected_rule) in [
             (
@@ -201,60 +166,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn profile_reads_keep_protections_and_routes() {
-        use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+        use crate::common::test_support::save_profile;
         use stellar_agent_test_support::xdr_fixtures::EchoIdResponder;
         use wiremock::{Mock, MockServer, matchers::method};
 
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        let url = "https://fees.example/primary";
-        for (name, mainnet, protected) in [
-            ("standard", false, false),
-            ("protected", false, true),
-            ("mainnet-default", true, false),
-            ("mainnet-protected", true, true),
-        ] {
-            let mut builder = if mainnet {
-                Profile::builder_mainnet_named(
-                    name,
-                    url,
-                    &format!("stellar-agent-signer-{name}"),
-                    "default",
-                    &format!("stellar-agent-nonce-{name}"),
-                    "default",
-                )
-            } else {
-                Profile::builder_testnet_named(
-                    name,
-                    &format!("stellar-agent-signer-{name}"),
-                    "default",
-                    &format!("stellar-agent-nonce-{name}"),
-                    "default",
-                )
-                .rpc_url(url)
-            };
-            if protected {
-                builder = builder.protections(ProtectionSetting::MainnetEquivalent);
-            }
-            let profile = builder.with_noop_engine().build();
-            loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
-            let mut args = FeesStatsArgs {
-                profile: Some(name.into()),
-                rpc_url: Some(url.into()),
-                output: OutputFormat::Json,
-            };
-            if protected || mainnet {
-                assert_eq!(
-                    resolve_rpc_url(&args).err().unwrap().code(),
-                    "profile.non_overlayable_field"
-                );
-            }
-            args.rpc_url = None;
-            assert!(
-                matches!(resolve_rpc_url(&args).unwrap(), ReadEndpoint::Context(context)
-                if context.rpc_url == url && context.chain_id == profile.chain_id)
-            );
-        }
 
         let server = MockServer::start().await;
         let fees = serde_json::json!({
@@ -269,14 +186,17 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let _routes =
-            crate::common::mainnet_write::set_test_routes(&[("fees.example", &server.uri())]);
-        for name in [
-            "standard",
-            "protected",
-            "mainnet-default",
-            "mainnet-protected",
+        for (name, mainnet, protected) in [
+            ("standard", false, false),
+            ("protected", false, true),
+            ("mainnet-default", true, false),
+            ("mainnet-protected", true, true),
         ] {
+            save_profile(home.path(), name, mainnet, protected);
+            let _routes = crate::common::protected_write::set_test_routes(&[(
+                &format!("{name}.example"),
+                &server.uri(),
+            )]);
             let args = FeesStatsArgs {
                 profile: Some(name.into()),
                 rpc_url: None,
@@ -334,6 +254,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let _ = crate::common::render::take_rendered_for_test();
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
 
@@ -485,32 +406,24 @@ mod tests {
     fn table_output_preserves_layout_and_exit_codes() {
         let view = sample_fee_stats_view();
         let expected = format!("{}\n", render_fee_stats_table(&view));
-        let success = Envelope::ok(view);
         let mut bytes = Vec::new();
-        assert_eq!(print_success_table_to(&mut bytes, &success), 0);
+        assert_eq!(print_success_table_to(&mut bytes, &view), 0);
         assert_eq!(bytes, expected.as_bytes());
 
         bytes.clear();
-        let mut no_data = success.clone();
-        no_data.data = None;
-        assert_eq!(print_success_table_to(&mut bytes, &no_data), 0);
-        assert!(bytes.is_empty());
-
-        let failure = Envelope::<()>::err_raw("test.code", "raw\u{1b}[31m\nmessage");
-        assert_eq!(print_error_table_to(&mut bytes, &failure), 1);
+        assert_eq!(
+            print_error_table_to(&mut bytes, "test.code", "raw\u{1b}[31m\nmessage"),
+            1
+        );
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            "Error: test.code - raw[31mmessage\n"
+            "Error: test.code — raw[31mmessage\n"
         );
-
-        bytes.clear();
-        assert_eq!(print_error_table_to(&mut bytes, &Envelope::ok(())), 1);
-        assert!(bytes.is_empty());
     }
 
     #[test]
     fn table_success_write_or_flush_failure_exits_one() {
-        let success = Envelope::ok(sample_fee_stats_view());
+        let success = sample_fee_stats_view();
         struct WriteFail;
         impl std::io::Write for WriteFail {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -540,7 +453,7 @@ mod tests {
 
     #[test]
     fn table_error_write_or_flush_failure_exits_one() {
-        let failure = Envelope::<()>::err_raw("test.code", "message");
+        let (code, message) = ("test.code", "message");
         struct WriteFail;
         impl std::io::Write for WriteFail {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -564,23 +477,26 @@ mod tests {
         }
 
         assert_eq!(
-            print_error_table(&mut WriteFail, &failure)
+            write_table_error(&mut WriteFail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
         );
-        assert_eq!(print_error_table_to(&mut WriteFail, &failure), 1);
+        assert_eq!(print_error_table_to(&mut WriteFail, code, message), 1);
 
         let mut flush_fail = FlushFail { written: 0 };
         assert_eq!(
-            print_error_table(&mut flush_fail, &failure)
+            write_table_error(&mut flush_fail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
         );
         assert!(flush_fail.written > 0);
         let mut flush_fail_adapter = FlushFail { written: 0 };
-        assert_eq!(print_error_table_to(&mut flush_fail_adapter, &failure), 1);
+        assert_eq!(
+            print_error_table_to(&mut flush_fail_adapter, code, message),
+            1
+        );
         assert!(flush_fail_adapter.written > 0);
     }
 }

@@ -20,6 +20,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use stellar_agent_core::profile::schema::PolicyEngineKind;
 use stellar_agent_smart_account::multicall::MULTICALL_WASM_SHA256;
 use stellar_agent_test_support::signed_envelope::{
     TESTNET_PASSPHRASE, get_network_result, ledger_entries_result_for, send_transaction_hash_hex,
@@ -38,6 +39,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::v1_ceremony::{
     CliRun, IsolatedHome, Keypair, MULTICALL_SIGNER_ENV, policy_document, policy_rule,
+    write_keyless_profile,
 };
 
 const PROFILE: &str = "multicall-policy";
@@ -570,13 +572,13 @@ async fn multicall_deny_rule_refuses_at_the_policy_gate() {
 }
 
 /// A Noop profile refuses with `policy.engine_required` before the audit
-/// writer is acquired and before any endpoint is contacted. The profile's
-/// audit key is unminted, so a later refusal would carry another code.
+/// writer is acquired and before any endpoint is contacted. The profile has no
+/// audit key, so a later refusal would carry another code.
 #[tokio::test]
 async fn multicall_noop_profile_refuses_engine_required() {
     let rpc = MockRpc::start().await;
     let home = IsolatedHome::new();
-    home.init_profile(PROFILE, &["--engine", "noop", "--rpc-url", &rpc.uri()]);
+    write_keyless_profile(home.path(), PROFILE, PolicyEngineKind::Noop, &rpc.uri());
     home.write_multicall_registry(&router());
 
     let run = multicall(&home, &rpc.uri());

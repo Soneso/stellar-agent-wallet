@@ -19,12 +19,15 @@ use std::time::Duration;
 
 use serde_json::json;
 use stellar_agent_core::error::{LedgerError, NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::{
-    SubmissionSignerKind, redact_tx_hash, submit_transaction_and_wait,
+    SubmissionSignerKind, confirmation_trace, redact_tx_hash, submit_transaction_and_wait,
 };
-use stellar_agent_test_support::EchoIdResponder;
 use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
+use stellar_agent_test_support::{EchoIdResponder, rpc_request_count};
+use tokio::time::Instant;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -203,7 +206,7 @@ async fn not_found_then_success_confirms_on_subsequent_poll() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// getTransaction→FAILED with a TxFailed([Payment(Underfunded)]) result XDR
-/// returns WalletError::Ledger(InsufficientBalance) with the correct code.
+/// returns `LedgerError::PaymentUnderfunded` with the asset and its code.
 #[tokio::test]
 async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
     use stellar_xdr::{
@@ -270,12 +273,14 @@ async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
         "getTransaction FAILED must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            err,
-            WalletError::Ledger(LedgerError::InsufficientBalance { .. })
+            err.inner(),
+            WalletError::Ledger(LedgerError::PaymentUnderfunded { asset: Some(asset) })
+                if asset == "XLM"
         ),
-        "FAILED+Underfunded must yield InsufficientBalance; got: {err:?}"
+        "FAILED+Underfunded must name the asset of the payment; got: {err:?}"
     );
     assert_eq!(
         err.code(),
@@ -349,11 +354,13 @@ async fn get_failed_with_no_trust_xdr_returns_trustline_missing_destination() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
+    let expected = redact_strkey_first5_last5(envelope.destination());
     assert!(
         matches!(
-            &err,
-            WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
-            if account == "destination"
+            err.inner(),
+            WalletError::Ledger(LedgerError::TrustlineMissing { account, asset })
+            if *account == expected && asset == "XLM"
         ),
         "NoTrust must yield TrustlineMissing(destination); got: {err:?}"
     );
@@ -423,11 +430,13 @@ async fn get_failed_with_src_no_trust_xdr_returns_trustline_missing_source() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
+    let expected = redact_strkey_first5_last5(envelope.source());
     assert!(
         matches!(
-            &err,
-            WalletError::Ledger(LedgerError::TrustlineMissing { account, .. })
-            if account == "source"
+            err.inner(),
+            WalletError::Ledger(LedgerError::TrustlineMissing { account, asset })
+            if *account == expected && asset == "XLM"
         ),
         "SrcNoTrust must yield TrustlineMissing(source); got: {err:?}"
     );
@@ -496,9 +505,10 @@ async fn get_failed_with_no_destination_yields_destination_invalid() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Ledger(LedgerError::DestinationInvalid { .. })
         ),
         "NoDestination must yield DestinationInvalid; got: {err:?}"
@@ -565,9 +575,10 @@ async fn get_failed_with_op_bad_auth_yields_op_failed_bad_auth() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code == "op_bad_auth"
         ),
@@ -635,9 +646,10 @@ async fn get_failed_with_op_no_account_yields_op_failed_no_account() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code == "op_no_account"
         ),
@@ -705,9 +717,10 @@ async fn get_failed_with_empty_ops_yields_op_failed_no_ops() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code.contains("TxFailed") && result_code.contains("no op results")
         ),
@@ -781,23 +794,25 @@ async fn get_failed_with_tx_success_result_maps_to_defensive_op_failed() {
         "FAILED status with TxSuccess result must return Err (defensive); got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
-        matches!(&err, WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
+        matches!(err.inner(), WalletError::Ledger(LedgerError::OpFailed { result_code, .. })
             if result_code.contains("FAILED_with_TxSuccess_result")),
         "TxSuccess in FAILED branch must map to OpFailed(FAILED_with_TxSuccess_result); got: {err:?}"
     );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (d) Unexpected getTransaction status → RpcUnreachable
+// (d) Answers that leave the outcome unknown
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// An unknown status string from getTransaction returns RpcUnreachable.
+/// An unknown status string from getTransaction ends the poll with an unknown
+/// outcome under the transaction's hash.
 ///
 /// The status field is server-controlled; an unknown value is not a transient
 /// error but a protocol anomaly that cannot be retried.
 #[tokio::test]
-async fn unexpected_get_transaction_status_returns_rpc_unreachable() {
+async fn unexpected_get_transaction_status_leaves_the_outcome_unknown() {
     let envelope = build_envelope(1011);
     let signed_xdr = envelope.envelope_xdr();
 
@@ -846,19 +861,167 @@ async fn unexpected_get_transaction_status_returns_rpc_unreachable() {
         "unexpected getTransaction status must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_outcome_unknown(&err, &envelope);
+}
+
+/// A send that the endpoint refuses with HTTP 401 or 403 keeps the hash of the
+/// transaction, whose outcome stays unknown.
+#[tokio::test]
+async fn a_send_with_a_refused_credential_keeps_the_hash() {
+    for status in [401, 403] {
+        let envelope = build_envelope(1012);
+        let server = MockServer::start().await;
+        mount_probe_and_signers(&server, &envelope).await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "sendTransaction"})))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = submit_transaction_and_wait(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            None,
+            None,
+        )
+        .await
+        .expect_err("the endpoint refuses the send");
+        super::assert_outcome_unknown(&err, &envelope);
+    }
+}
+
+/// A send answered with `ERROR` and a success result contradicts itself, as
+/// does the inner result of a fee bump for a plain transaction. The outcome is
+/// unknown and the error keeps the hash.
+#[tokio::test]
+async fn a_send_error_that_contradicts_itself_leaves_the_outcome_unknown() {
+    use stellar_xdr::{
+        Hash, InnerTransactionResult, InnerTransactionResultExt, InnerTransactionResultPair,
+        InnerTransactionResultResult, TransactionResultResult,
+    };
+
+    let inner_failure = InnerTransactionResultPair {
+        transaction_hash: Hash([0xab; 32]),
+        result: InnerTransactionResult {
+            fee_charged: 0,
+            result: InnerTransactionResultResult::TxBadAuth,
+            ext: InnerTransactionResultExt::V0,
+        },
+    };
+    for result in [
+        TransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+        TransactionResultResult::TxFeeBumpInnerFailed(inner_failure),
+    ] {
+        assert_send_error_leaves_the_outcome_unknown(result).await;
+    }
+}
+
+/// Sends a plain transaction that the endpoint answers with `ERROR` and
+/// `result`, and asserts an unknown outcome that names the result.
+async fn assert_send_error_leaves_the_outcome_unknown(
+    result: stellar_xdr::TransactionResultResult,
+) {
+    use stellar_xdr::{Limits, TransactionResult, TransactionResultExt, WriteXdr as _};
+
+    let name = result.name();
+    let envelope = build_envelope(1014);
+    let server = MockServer::start().await;
+    mount_probe_and_signers(&server, &envelope).await;
+    let mut answer = send_pending_response(&envelope);
+    answer["status"] = json!("ERROR");
+    answer["errorResultXdr"] = json!(
+        TransactionResult {
+            fee_charged: 100,
+            result,
+            ext: TransactionResultExt::V0,
+        }
+        .to_xdr_base64(Limits::none())
+        .unwrap()
+    );
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "sendTransaction"})))
+        .respond_with(EchoIdResponder::new(answer))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let recorder = super::OutcomeLog::default();
+    let err = submit_transaction_and_wait(
+        &StellarRpcClient::new(&server.uri()).unwrap(),
+        envelope.envelope_xdr(),
+        Duration::from_secs(30),
+        TESTNET_PASSPHRASE,
+        None,
+        Some(&recorder),
+    )
+    .await
+    .expect_err("the answer settles nothing");
+    super::assert_outcome_unknown(&err, &envelope);
     assert!(
-        matches!(
-            err,
-            WalletError::Network(NetworkError::RpcUnreachable { .. })
+        recorder
+            .lost_answer()
+            .contains(&format!("ERROR with the result {name}"))
+    );
+}
+
+/// A poll that the endpoint refuses with HTTP 401 goes on to its deadline,
+/// because the transaction is out.
+#[tokio::test(start_paused = true)]
+async fn a_poll_with_a_refused_credential_goes_on_to_the_deadline() {
+    let _hold = ClockHold::new();
+    let envelope = build_envelope(1013);
+    let server = MockServer::start().await;
+    mount_probe_and_signers(&server, &envelope).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "sendTransaction"})))
+        .respond_with(EchoIdResponder::new(send_pending_response(&envelope)))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getTransaction"})))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(3);
+    confirmation_trace::reset();
+    let err = drive_call(
+        submit_transaction_and_wait(
+            &client,
+            envelope.envelope_xdr(),
+            deadline - start,
+            TESTNET_PASSPHRASE,
+            None,
+            None,
         ),
-        "unexpected status must map to RpcUnreachable; got: {err:?}"
-    );
-    // The error reason must name the bad status for operability.
-    let reason = format!("{err:?}");
-    assert!(
-        reason.contains("UNKNOWN_FUTURE_STATUS"),
-        "error must reference the unexpected status string; got: {reason}"
-    );
+        |probe| async move {
+            // The first pause lasts one poll interval, the second one ends at the
+            // deadline.
+            for (pauses, until) in [
+                (1, start + confirmation_trace::POLL_INTERVAL),
+                (2, deadline),
+            ] {
+                wait_until("the pause after a poll", || {
+                    probe.finished() || confirmation_trace::snapshot().sleeps.len() == pauses
+                })
+                .await;
+                if !probe.finished() {
+                    wake_at(&probe, until, "the end of the pause", || {}).await;
+                }
+            }
+        },
+    )
+    .await
+    .expect_err("the poll never gets an answer");
+    assert_eq!(Instant::now(), deadline);
+    super::assert_outcome_unknown(&err, &envelope);
+    assert_eq!(rpc_request_count(&server, "getTransaction").await, 2);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1038,9 +1201,10 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
         "TransactionSubmissionFailed must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, None);
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::TxMalformed { .. })
         ),
         "TransactionSubmissionFailed must map to TxMalformed; got: {err:?}"
@@ -1126,7 +1290,8 @@ async fn get_failed_fee_bump_inner_rejected_carries_inner_result_code() {
         "FAILED fee-bump must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    let (inner_result_code, inner_tx_hash_redacted) = match &err {
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
+    let (inner_result_code, inner_tx_hash_redacted) = match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             inner_tx_hash_redacted,
@@ -1218,7 +1383,8 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
     .await;
 
     let err = result.unwrap_err();
-    match &err {
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
+    match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             ..
@@ -1236,7 +1402,7 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
     // Must NOT be SequenceNumberStale (that is the outer TxBadSeq mapping).
     assert!(
         !matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "inner TxBadSeq must NOT map to outer SequenceNumberStale; got: {err:?}"
@@ -1363,9 +1529,10 @@ async fn get_failed_outer_tx_bad_seq_yields_sequence_number_stale() {
     .await;
 
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     assert!(
         matches!(
-            err,
+            err.inner(),
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         ),
         "outer TxBadSeq must map to SequenceNumberStale; got: {err:?}"
@@ -1430,6 +1597,7 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
         "FAILED with null resultXdr must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
+    super::assert_sent(&err, signed_xdr, Some(envelope.tx_hash_hex()));
     // Must NOT be a transport error (RpcUnreachable); it must be a ledger or submission code.
     assert_ne!(
         err.code(),

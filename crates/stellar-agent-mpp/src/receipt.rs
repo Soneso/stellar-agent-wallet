@@ -1,4 +1,7 @@
-//! Strict Payment receipt parsing.
+//! Reads the receipt that a payee returns.
+//!
+//! A receipt is the payee's claim, which the host passes on. It does not prove a
+//! payment; [`crate::reconcile`] checks the ledger.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -12,27 +15,36 @@ use crate::{
     STELLAR_METHOD,
     error::{MppError, MppErrorCode},
     json::{canonical_json, parse_strict_json},
-    limits::{MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
+    limits::{MAX_ENCODED_RECEIPT_BYTES, MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
 };
 
-/// Transport-tagged receipt input from a trusted host.
+/// The receipt that a server returned for an MPP payment.
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ReceiptInput {
-    /// Raw base64url `Payment-Receipt` field value.
+    /// Receipt of an HTTP server.
     Http {
-        /// Field value without the `Payment-Receipt:` field name.
+        /// Value of the `Payment-Receipt` header, unchanged.
         value: String,
     },
-    /// Native `org.paymentauth/receipt` object.
+    /// Receipt of an MCP server.
     Mcp {
-        /// Receipt object extracted from response metadata.
+        /// The `org.paymentauth/receipt` object of the answer, unchanged.
         receipt: Value,
     },
 }
 
-/// Validated Stellar receipt and its correlation digest.
-#[derive(Clone, Deserialize, Serialize)]
+/// A receipt that passed the checks of [`parse_receipt`].
+///
+/// No other function builds one. It does not implement `Deserialize`, which
+/// would skip the checks and leave the digest empty:
+///
+/// ```compile_fail,E0277
+/// use stellar_agent_mpp::PaymentReceipt;
+/// fn need<T: serde::de::DeserializeOwned>() {}
+/// need::<PaymentReceipt>();
+/// ```
+#[derive(Clone, Serialize)]
 pub struct PaymentReceipt {
     method: String,
     reference: String,
@@ -49,33 +61,31 @@ pub struct PaymentReceipt {
 }
 
 impl PaymentReceipt {
-    /// Returns the lowercase Stellar transaction hash.
+    /// Returns the full transaction hash. Do not log it.
     #[must_use]
     pub fn reference(&self) -> &str {
         &self.reference
     }
 
-    /// Returns the RFC 3339 receipt timestamp.
+    /// Returns the RFC 3339 time of the receipt.
     #[must_use]
     pub fn timestamp(&self) -> &str {
         &self.timestamp
     }
 
-    /// Returns the validated receipt status. The wire contract admits only
-    /// `"success"`; this accessor exists so audit rows record the validated
-    /// value rather than a literal.
+    /// Returns the status, which is always `success`.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
     }
 
-    /// Returns the optional challenge correlation identifier.
+    /// Returns the identifier of the challenge, if the receipt names one.
     #[must_use]
     pub fn challenge_id(&self) -> Option<&str> {
         self.challenge_id.as_deref()
     }
 
-    /// Returns the canonical receipt SHA-256 digest.
+    /// Returns the SHA-256 of the canonical JSON of the whole receipt.
     #[must_use]
     pub const fn digest(&self) -> &[u8; 32] {
         &self.digest
@@ -116,23 +126,26 @@ struct ReceiptWire {
     extensions: BTreeMap<String, Value>,
 }
 
-/// Parses and validates an HTTP or native MCP Stellar receipt.
+/// Reads a receipt and checks its format.
+///
+/// It does not compare the receipt with an authorization;
+/// [`crate::MppAuthorizationStore::record_receipt`] does.
 ///
 /// # Errors
 ///
-/// Returns `mpp.receipt_invalid` or `mpp.input_too_large` for malformed or
-/// oversized receipt data.
+/// Returns `mpp.input_too_large` when the decoded receipt is larger than
+/// [`MAX_RECEIPT_BYTES`], and `mpp.receipt_invalid` for any other fault.
 pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
     let value = match input {
         ReceiptInput::Http { value } => {
-            if value.is_empty() || value.contains('=') || value.len() > MAX_RECEIPT_BYTES * 2 {
+            if value.is_empty() || value.contains('=') || value.len() > MAX_ENCODED_RECEIPT_BYTES {
                 return Err(receipt_error());
             }
             let decoded = URL_SAFE_NO_PAD
                 .decode(value)
                 .map_err(|_error| receipt_error())?;
             if decoded.len() > MAX_RECEIPT_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             parse_strict_json(&decoded).map_err(|_error| receipt_error())?
         }
@@ -142,7 +155,7 @@ pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
                 .len()
                 > MAX_RECEIPT_BYTES
             {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             receipt.clone()
         }
@@ -166,12 +179,10 @@ fn validate_wire(wire: &ReceiptWire) -> Result<(), MppError> {
     if wire.method != STELLAR_METHOD || wire.status != "success" {
         return Err(receipt_error());
     }
-    if wire.reference.len() != 64
-        || !wire
-            .reference
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !stellar_agent_core::hex::is_lower_hex(
+        &wire.reference,
+        stellar_agent_core::hex::SHA256_HEX_LEN,
+    ) {
         return Err(receipt_error());
     }
     OffsetDateTime::parse(&wire.timestamp, &Rfc3339).map_err(|_error| receipt_error())?;
@@ -196,13 +207,6 @@ const fn receipt_error() -> MppError {
     MppError::new(
         MppErrorCode::ReceiptInvalid,
         "invalid Stellar payment receipt",
-    )
-}
-
-const fn input_too_large() -> MppError {
-    MppError::new(
-        MppErrorCode::InputTooLarge,
-        "MPP input exceeds a named limit",
     )
 }
 
@@ -276,11 +280,12 @@ mod tests {
 
     #[test]
     fn rejects_malformed_and_oversized_http_receipts() {
+        assert_eq!(MAX_ENCODED_RECEIPT_BYTES, 32_768);
         for value in [
             String::new(),
             "e30=".to_owned(),
             "!!!!".to_owned(),
-            "x".repeat(MAX_RECEIPT_BYTES * 2 + 1),
+            "x".repeat(MAX_ENCODED_RECEIPT_BYTES + 1),
             URL_SAFE_NO_PAD.encode(b"not JSON"),
             URL_SAFE_NO_PAD.encode(br#"{} {}"#),
         ] {

@@ -1,5 +1,5 @@
 //! `stellar_rules_list` / `stellar_rules_get` MCP tools: read-only context-rule
-//! and spending-limit-policy observability (GH issue #7).
+//! and spending-limit-policy observability.
 //!
 //! Both tools are read-only (`read_only_hint = true`, `destructive_hint =
 //! false`): no signing, no submission, no write-tool authority is conferred.
@@ -13,13 +13,13 @@
 //! `in_window_spent` / `remaining_budget` (when present) are exact only as of
 //! `as_of_ledger`. Forward ledger movement past that point only grows
 //! headroom (older entries fall out of the rolling window through eviction),
-//! but an intervening spend shrinks it — these numbers are a point-in-time
+//! but an intervening spend shrinks it. These numbers are a point-in-time
 //! estimate, not a guarantee for a future submission, which can still fail
 //! `SpendingLimitExceeded` (OZ error 3221).
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
@@ -31,8 +31,11 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_core::audit_log::writer::{AuditWriter, AuditWriterRegistry};
 use stellar_agent_core::profile::schema::default_audit_log_path_for;
 use stellar_agent_network::NetworkContext;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::read_source::resolve_rule_read_source;
+use stellar_agent_smart_account::managers::read_source::{
+    RuleReadSourceError, resolve_rule_read_source,
+};
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID,
     parse_c_strkey_to_smart_account,
@@ -42,21 +45,18 @@ use stellar_agent_smart_account::managers::spending_limit_data::compute_spending
 use stellar_agent_smart_account::signers::PolicyIdentifiedKind;
 
 use crate::server::WalletServer;
-use crate::tools::common::redact_rpc_error_detail;
+use crate::tools::common::{ToolError, redact_rpc_error_detail};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission-equivalent timeout (simulate only) in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 /// Profile name used for the audit-log path these read-only tools open.
 ///
 /// Neither tool writes an audit row (no `SaXxx` event is emitted), but
 /// `SignersManagerConfig::new` requires an audit writer + path as mandatory
 /// constructor arguments. A fixed profile name keeps the on-disk audit-log
-/// file stable across calls (via `AuditWriterRegistry::get_or_open`'s
+/// file stable across calls (via `AuditWriterRegistry::get_or_open_unkeyed`'s
 /// per-profile-name cache) without depending on CLI profile resolution
 /// inside the MCP server process.
 ///
@@ -141,7 +141,7 @@ fn build_context_rule_manager(
 
 /// Builds a [`SignersManager`] for `context`.
 ///
-/// Opens (or reuses, via [`AuditWriterRegistry::get_or_open`]'s per-profile
+/// Opens (or reuses, via [`AuditWriterRegistry::get_or_open_unkeyed`]'s per-profile
 /// cache) the audit-log writer for [`RULES_OBSERVABILITY_PROFILE`].  Neither
 /// `stellar_rules_list` nor `stellar_rules_get` writes any audit row; the
 /// writer is required only because `SignersManagerConfig::new` mandates one.
@@ -203,11 +203,80 @@ fn profile_audit_writer(
     }
 }
 
-/// Maps an [`SaError`] to an MCP tool-level error result (`is_error = true`),
-/// mirroring the `redacted_wallet_error_envelope` pattern used by the other
-/// read-only tools in this crate.
-fn sa_error_result(err: &SaError) -> CallToolResult {
-    crate::tools::common::business_error_result(err.wire_code(), err.to_string())
+/// Keeps the smart account's wire code and public recovery identifiers.
+pub(super) fn sa_error_result(err: &SaError) -> CallToolResult {
+    use stellar_agent_core::Envelope;
+    let message = err.inner().to_string();
+    let envelope = match err.inner() {
+        SaError::SubmissionUnresolved {
+            envelope_hash: Some(hash),
+            ..
+        } => {
+            Envelope::err_raw_with_details(err.wire_code(), message, json!({"envelope_hash":hash}))
+        }
+        _ => Envelope::err_raw(err.wire_code(), message),
+    };
+    super::common::envelope_error_result(&envelope.after_signed_request(err.signed_request()))
+}
+
+impl WalletServer {
+    /// Opens a read for both rule tools, in order: the policy descriptor
+    /// check, then the smart-account parse. Returns the arguments the
+    /// dispatch gate reads and the parsed account. Each tool then resolves
+    /// its source with `resolve_rule_read_source` and passes the outcome to
+    /// [`Self::rule_read_admission`].
+    fn rule_read_request(
+        &self,
+        tool: &'static str,
+        mut args_value: serde_json::Value,
+        chain_id: &str,
+        smart_account: &str,
+        source_account: Option<&str>,
+    ) -> Result<(serde_json::Value, stellar_xdr::ScAddress), ToolError> {
+        if let Some(source) = source_account {
+            args_value["source_account"] = json!(source);
+        }
+        self.checked_policy_descriptor(tool, &args_value, chain_id)?;
+        let smart_account = parse_c_strkey_to_smart_account(smart_account).map_err(|e| {
+            ToolError::Protocol(rmcp::ErrorData::invalid_params(
+                format!("invalid smart_account (expected C-strkey): {e}"),
+                None,
+            ))
+        })?;
+        Ok((args_value, smart_account))
+    }
+
+    /// Admits a read for both rule tools after [`Self::rule_read_request`],
+    /// in order: the resolved source, the dispatch gate, then the rule and
+    /// signers managers. Returns the source and both managers.
+    async fn rule_read_admission(
+        &self,
+        tool: &'static str,
+        args_value: &serde_json::Value,
+        chain_id: &str,
+        source: Result<String, RuleReadSourceError>,
+    ) -> Result<(String, ContextRuleManager, SignersManager), ToolError> {
+        let source = source.map_err(|error| {
+            ToolError::Protocol(rmcp::ErrorData::invalid_params(
+                format!("source_account{error}"),
+                None,
+            ))
+        })?;
+        // A read tool proceeds on RequireApproval; only a refusal stops it.
+        self.dispatch_gate(tool, args_value, chain_id)
+            .await
+            .map(drop)?;
+        let manager_error = |err: SaError| {
+            ToolError::Protocol(rmcp::ErrorData::internal_error(
+                redact_rpc_error_detail("smart_account_manager_error", &err),
+                None,
+            ))
+        };
+        let manager = build_context_rule_manager(&self.context, profile_audit_writer(self, tool))
+            .map_err(manager_error)?;
+        let signers_manager = build_signers_manager(&self.context).map_err(manager_error)?;
+        Ok((source, manager, signers_manager))
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,29 +298,28 @@ pub struct StellarRulesListArgs {
     pub source_account: Option<String>,
 }
 
-/// A single rule's metadata, as returned by `stellar_rules_list` and embedded
-/// in `stellar_rules_get`.
+/// A single rule's metadata, as returned by `stellar_rules_list`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct RuleListEntry {
+struct RuleListEntry {
     /// On-chain rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-visible rule name.
-    pub name: String,
+    name: String,
     /// Closed-set context-type label (`"default"`, `"call_contract"`,
     /// `"create_contract"`).
-    pub context_type_label: &'static str,
+    context_type_label: &'static str,
     /// Optional ledger sequence at which the rule expires. `None` means
     /// permanent.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Number of signers attached to the rule.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Number of policies attached to the rule.
-    pub policy_count: u32,
+    policy_count: u32,
     /// The rule's signer-set baseline in the profile's audit log: `none`
     /// (no state row; a signature under the rule refuses until one
     /// `signers list --rule-id N` records it), `v1`, `v2`, `unreadable` (an
     /// audit-log integrity error), or `unknown` (the log was not read).
-    pub baseline: String,
+    baseline: String,
 }
 
 impl From<stellar_agent_smart_account::managers::rules::ContextRuleSummary> for RuleListEntry {
@@ -270,11 +338,11 @@ impl From<stellar_agent_smart_account::managers::rules::ContextRuleSummary> for 
 
 /// Result envelope for `stellar_rules_list`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct StellarRulesListResult {
+struct StellarRulesListResult {
     /// Active rules, in ascending rule-ID order.
-    pub rules: Vec<RuleListEntry>,
+    rules: Vec<RuleListEntry>,
     /// Ledger sequence this enumeration was read as of.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
 }
 
 #[mcp_tool_router]
@@ -294,7 +362,8 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_rules_list",
-        description = "Enumerate active context rules on a smart account (read-only). Returns \
+        description = "Enumerate active context rules on a smart-account contract (read-only). \
+                       The profile's spending rules are separate and this tool does not show them. Returns \
                        each rule's id, name, context_type_label, valid_until, signer_count, \
                        policy_count and baseline (the rule's signer-set baseline in the \
                        profile's audit log: none, v1, v2, unreadable or unknown; a rule \
@@ -311,62 +380,29 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarRulesListArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let mut args_value = json!({
-            "chain_id": &args.chain_id,
-            "smart_account": &args.smart_account,
-        });
-        if let Some(source) = &args.source_account {
-            args_value["source_account"] = json!(source);
-        }
-        if let Err(e) =
-            self.checked_policy_descriptor("stellar_rules_list", &args_value, &args.chain_id)
-        {
-            return e.into_result();
-        }
-
-        let smart_account = match parse_c_strkey_to_smart_account(&args.smart_account) {
-            Ok(a) => a,
-            Err(e) => {
-                return Err(rmcp::ErrorData::invalid_params(
-                    format!("invalid smart_account (expected C-strkey): {e}"),
-                    None,
-                ));
-            }
+        let (args_value, smart_account) = match self.rule_read_request(
+            "stellar_rules_list",
+            json!({
+                "chain_id": &args.chain_id,
+                "smart_account": &args.smart_account,
+            }),
+            &args.chain_id,
+            &args.smart_account,
+            args.source_account.as_deref(),
+        ) {
+            Ok(request) => request,
+            Err(e) => return e.into_result(),
         };
-
         let source = resolve_rule_read_source(
             self.security_profile().protection_requirements(),
             args.source_account.as_deref(),
-        )
-        .map_err(|error| rmcp::ErrorData::invalid_params(format!("source_account{error}"), None))?;
-
-        if let Err(e) = self
-            .dispatch_gate("stellar_rules_list", &args_value, &args.chain_id)
+        );
+        let (source, manager, signers_manager) = match self
+            .rule_read_admission("stellar_rules_list", &args_value, &args.chain_id, source)
             .await
         {
-            return e.into_result();
-        }
-
-        let manager = match build_context_rule_manager(
-            &self.context,
-            profile_audit_writer(self, "stellar_rules_list"),
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    redact_rpc_error_detail("smart_account_manager_error", &err),
-                    None,
-                ));
-            }
-        };
-        let signers_manager = match build_signers_manager(&self.context) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    redact_rpc_error_detail("smart_account_manager_error", &err),
-                    None,
-                ));
-            }
+            Ok(admitted) => admitted,
+            Err(e) => return e.into_result(),
         };
 
         let enumeration = match manager
@@ -397,7 +433,7 @@ impl WalletServer {
         let json = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -425,12 +461,12 @@ pub struct StellarRulesGetArgs {
 
 /// A single policy attached to a rule, with its best-effort classification.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct PolicyEntry {
+struct PolicyEntry {
     /// Policy contract C-strkey.
-    pub address: String,
-    /// `"threshold"`, `"spending-limit"`, or `"unknown"` (degrade-on-failure —
+    address: String,
+    /// `"threshold"`, `"spending-limit"`, or `"unknown"` (degrade-on-failure:
     /// an unidentifiable policy never fails the read).
-    pub identified_kind: String,
+    identified_kind: String,
 }
 
 /// The spending-limit budget snapshot, present only when exactly one
@@ -438,57 +474,58 @@ pub struct PolicyEntry {
 ///
 /// # Point-in-time caveat
 ///
-/// `in_window_spent` / `remaining_budget` are exact only as of `as_of_ledger`
-/// — see the module-level rustdoc for the full caveat.
+/// `in_window_spent` / `remaining_budget` are exact only as of `as_of_ledger`.
+/// The module-level rustdoc states the full caveat.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct SpendingLimitBudget {
+struct SpendingLimitBudget {
     /// The configured spending limit, in stroops, as a decimal string. A raw
     /// JSON number would lose precision above `2^53`.
-    pub spending_limit: String,
+    spending_limit: String,
     /// The rolling-window period, in ledgers.
-    pub period_ledgers: u32,
+    period_ledgers: u32,
     /// Sum of spend-history entries within the rolling window as of
     /// `as_of_ledger`, as a decimal string (see `spending_limit`).
-    pub in_window_spent: String,
+    in_window_spent: String,
     /// `max(0, spending_limit - in_window_spent)`, as a decimal string (see
     /// `spending_limit`).
-    pub remaining_budget: String,
+    remaining_budget: String,
     /// Ledger sequence the simulation observed.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
 }
 
 /// Result envelope for `stellar_rules_get`.
 #[derive(Debug, Clone, ::serde::Serialize)]
-pub struct StellarRulesGetResult {
+struct StellarRulesGetResult {
     /// On-chain rule ID.
-    pub rule_id: u32,
+    rule_id: u32,
     /// Operator-visible rule name.
-    pub name: String,
+    name: String,
     /// Closed-set context-type label.
-    pub context_type_label: &'static str,
+    context_type_label: &'static str,
     /// Optional ledger sequence at which the rule expires.
-    pub valid_until: Option<u32>,
+    valid_until: Option<u32>,
     /// Number of ledgers remaining until expiry, derived from
     /// `valid_until - as_of_ledger`. `None` when `valid_until` is `None`
-    /// (permanent rule) or already in the past (saturates to `0`).
-    pub expires_in_ledgers: Option<u32>,
+    /// (permanent rule); `Some(0)` when `valid_until` is at or below
+    /// `as_of_ledger`.
+    expires_in_ledgers: Option<u32>,
     /// Number of signers attached to the rule.
-    pub signer_count: u32,
+    signer_count: u32,
     /// Number of policies attached to the rule.
-    pub policy_count: u32,
+    policy_count: u32,
     /// Every policy attached to the rule, with its best-effort classification.
-    pub policies: Vec<PolicyEntry>,
+    policies: Vec<PolicyEntry>,
     /// The spending-limit budget snapshot, present only when exactly one
     /// attached policy identifies as `"spending-limit"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub spending_limit: Option<SpendingLimitBudget>,
+    spending_limit: Option<SpendingLimitBudget>,
     /// Ledger sequence this read was performed as of.
-    pub as_of_ledger: u32,
+    as_of_ledger: u32,
     /// The rule's signer-set baseline in the profile's audit log: `none`
     /// (no state row; a signature under the rule refuses until one
     /// `signers list --rule-id N` records it), `v1`, `v2`, `unreadable` (an
     /// audit-log integrity error), or `unknown` (the log was not read).
-    pub baseline: String,
+    baseline: String,
 }
 
 #[mcp_tool_router]
@@ -514,7 +551,9 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_rules_get",
-        description = "Read a single context rule's metadata (name, context_type_label, \
+        description = "Read one context rule on a smart-account contract. \
+                       The profile's spending rules are separate and this tool does not show them. \
+                       Returns the rule's metadata (name, context_type_label, \
                        valid_until, expires_in_ledgers, signer_count, policy_count, and \
                        baseline: the rule's signer-set baseline in the profile's audit log, \
                        none, v1, v2, unreadable or unknown), its \
@@ -536,63 +575,30 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<StellarRulesGetArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let mut args_value = json!({
-            "chain_id": &args.chain_id,
-            "smart_account": &args.smart_account,
-            "rule_id": args.rule_id,
-        });
-        if let Some(source) = &args.source_account {
-            args_value["source_account"] = json!(source);
-        }
-        if let Err(e) =
-            self.checked_policy_descriptor("stellar_rules_get", &args_value, &args.chain_id)
-        {
-            return e.into_result();
-        }
-
-        let smart_account = match parse_c_strkey_to_smart_account(&args.smart_account) {
-            Ok(a) => a,
-            Err(e) => {
-                return Err(rmcp::ErrorData::invalid_params(
-                    format!("invalid smart_account (expected C-strkey): {e}"),
-                    None,
-                ));
-            }
+        let (args_value, smart_account) = match self.rule_read_request(
+            "stellar_rules_get",
+            json!({
+                "chain_id": &args.chain_id,
+                "smart_account": &args.smart_account,
+                "rule_id": args.rule_id,
+            }),
+            &args.chain_id,
+            &args.smart_account,
+            args.source_account.as_deref(),
+        ) {
+            Ok(request) => request,
+            Err(e) => return e.into_result(),
         };
-
         let source = resolve_rule_read_source(
             self.security_profile().protection_requirements(),
             args.source_account.as_deref(),
-        )
-        .map_err(|error| rmcp::ErrorData::invalid_params(format!("source_account{error}"), None))?;
-
-        if let Err(e) = self
-            .dispatch_gate("stellar_rules_get", &args_value, &args.chain_id)
+        );
+        let (source, manager, signers_manager) = match self
+            .rule_read_admission("stellar_rules_get", &args_value, &args.chain_id, source)
             .await
         {
-            return e.into_result();
-        }
-
-        let manager = match build_context_rule_manager(
-            &self.context,
-            profile_audit_writer(self, "stellar_rules_get"),
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    redact_rpc_error_detail("smart_account_manager_error", &err),
-                    None,
-                ));
-            }
-        };
-        let signers_manager = match build_signers_manager(&self.context) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(rmcp::ErrorData::internal_error(
-                    redact_rpc_error_detail("smart_account_manager_error", &err),
-                    None,
-                ));
-            }
+            Ok(admitted) => admitted,
+            Err(e) => return e.into_result(),
         };
 
         // Enumerate within the profile's exclusive bound before selecting the rule.
@@ -613,16 +619,10 @@ impl WalletServer {
             .into_iter()
             .find(|r| r.rule_id == args.rule_id)
         else {
-            let envelope = stellar_agent_core::envelope::Envelope::<()>::err_raw(
+            return Ok(crate::tools::common::business_error_result(
                 "sa.rule_not_found",
                 format!("context rule {} not found or not active", args.rule_id),
-            );
-            let json = envelope
-                .to_json_pretty()
-                .unwrap_or_else(|_| String::from("{}"));
-            let mut result = CallToolResult::success(vec![Content::text(json)]);
-            result.is_error = Some(true);
-            return Ok(result);
+            ));
         };
 
         let as_of_ledger = match signers_manager
@@ -636,7 +636,7 @@ impl WalletServer {
         let expires_in_ledgers = summary.valid_until.map(|v| v.saturating_sub(as_of_ledger));
 
         let classified: Vec<(stellar_xdr::ScAddress, PolicyIdentifiedKind)> = match signers_manager
-            .classify_rule_policies(smart_account, args.rule_id, Some(&source))
+            .classify_rule_policies(smart_account.clone(), args.rule_id, Some(&source))
             .await
         {
             Ok(classified) => classified,
@@ -645,14 +645,12 @@ impl WalletServer {
 
         // A non-Contract policy address fails LOUD rather than degrading: OZ
         // policies are always contracts, so this shape is structurally
-        // unreachable — and emitting a fabricated placeholder identifier here
+        // unreachable, and emitting a fabricated placeholder identifier here
         // would hand the operator a plausible-looking but wrong address to
         // trust. Matches the CLI's typed refusal for the same case.
         let mut policies: Vec<PolicyEntry> = Vec::with_capacity(classified.len());
         for (addr, kind) in &classified {
-            let stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(stellar_xdr::Hash(bytes))) =
-                addr
-            else {
+            if !matches!(addr, stellar_xdr::ScAddress::Contract(_)) {
                 return Err(rmcp::ErrorData::internal_error(
                     format!(
                         "rule {} carries a non-contract policy address; refusing to \
@@ -661,12 +659,9 @@ impl WalletServer {
                     ),
                     None,
                 ));
-            };
+            }
             policies.push(PolicyEntry {
-                address: stellar_strkey::Contract(*bytes)
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
+                address: addr.to_string(),
                 identified_kind: kind.to_string(),
             });
         }
@@ -683,7 +678,7 @@ impl WalletServer {
                 .get_spending_limit_data(
                     policy_addr,
                     args.rule_id,
-                    smart_account_for_budget(&args.smart_account)?,
+                    smart_account,
                     Some(&source),
                     uuid::Uuid::new_v4().to_string(),
                 )
@@ -724,24 +719,8 @@ impl WalletServer {
         let json = envelope
             .to_json_pretty()
             .unwrap_or_else(|_| String::from("{}"));
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
-}
-
-/// Re-parses `smart_account` for the `get_spending_limit_data` call.
-///
-/// `classify_rule_policies` consumes the original `ScAddress` by value; this
-/// avoids threading a clone through the whole handler body for the single
-/// downstream use.
-fn smart_account_for_budget(
-    smart_account: &str,
-) -> Result<stellar_xdr::ScAddress, rmcp::ErrorData> {
-    parse_c_strkey_to_smart_account(smart_account).map_err(|e| {
-        rmcp::ErrorData::invalid_params(
-            format!("invalid smart_account (expected C-strkey): {e}"),
-            None,
-        )
-    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -756,7 +735,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as `WalletServer::stellar_rules_list`.
-    pub(crate) async fn invoke_stellar_rules_list(
+    pub(super) async fn invoke_stellar_rules_list(
         &self,
         args: StellarRulesListArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -768,7 +747,7 @@ impl WalletServer {
     /// # Errors
     ///
     /// Same as `WalletServer::stellar_rules_get`.
-    pub(crate) async fn invoke_stellar_rules_get(
+    pub(super) async fn invoke_stellar_rules_get(
         &self,
         args: StellarRulesGetArgs,
     ) -> Result<CallToolResult, rmcp::ErrorData> {

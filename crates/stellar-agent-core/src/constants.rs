@@ -1,27 +1,11 @@
-//! Shared constants used across wallet crates.
-//!
-//! Constants in this module are public, non-secret values whose duplication
-//! across production and test code would make audit trails harder to maintain.
+//! Values that several wallet crates share.
 
-/// All-zeros G-strkey used as a simulate-only fee-payer sentinel.
-///
-/// Used when no real fee-paying account is available before user approval.
-/// The value is public: it is a Stellar account address whose Ed25519 public
-/// key bytes are all zero. Soroban RPC `simulateTransaction` accepts it with a
-/// synthetic sequence number for read-only simulations.
+/// The all-zero account, as source of a read-only simulation when the caller
+/// names no account. It needs no account lookup, and nothing is signed for it.
 pub const SIMULATE_SENTINEL_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-/// Wallet-wide high-value threshold in stroops.
-///
-/// Used as the diversification enforce-default trigger threshold: rules whose
-/// policy criteria declare a `value_threshold` above this constant require
-/// at least two distinct verifier wasm hashes. Rules whose criteria return
-/// `Undetermined` from the value-threshold extractor are also treated as
-/// above this threshold (fail-closed).
-///
-/// Derived from USD 10,000 at XLM = USD 0.10 (conservative — actual XLM
-/// price is typically higher, so this threshold is lenient and minimises false
-/// positives on legitimate low-value single-verifier rules):
-///
-/// 100,000 XLM × 10,000,000 stroops/XLM = 1,000,000,000,000 stroops.
-pub const HIGH_VALUE_THRESHOLD_STROOPS: i64 = 1_000_000_000_000;
+/// Unix mode of a directory that only the wallet's user may enter.
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// Unix mode of a file that only the wallet's user may read or write.
+pub const PRIVATE_FILE_MODE: u32 = 0o600;

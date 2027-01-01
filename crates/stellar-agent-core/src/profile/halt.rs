@@ -1,70 +1,38 @@
 //! Per-profile emergency stop: the halt marker.
 //!
-//! A halted profile refuses every agent action that signs or submits, on the
-//! CLI and on the MCP server, and every MCP tool that is not read-only, until
-//! the operator lifts the halt. The CLI verbs that only record or reconcile
-//! local state (`mpp receipt record`, `mpp settlement reconcile`,
-//! `mpp state prune`, `tx status`) stay usable for the operator. The halt is
-//! a marker file beside the profile file:
-//!
-//! ```text
-//! <data_root>/profiles/<name>.halt
-//! ```
-//!
-//! `<data_root>` is [`canonical_data_root`], so the marker sits in the same
-//! directory as [`default_profile_dir`](crate::profile::schema::default_profile_dir)
-//! places `<name>.toml`. The content is TOML:
+//! The marker is a TOML file beside the profile file:
 //!
 //! ```toml
 //! halted_at = "2026-10-31T12:00:00Z"
 //! reason = "suspected prompt injection"
 //! ```
 //!
-//! `halted_at` is an RFC 3339 UTC timestamp with second precision, a date
-//! that exists in the calendar, from 1970 to 2099. `reason` is optional, at most [`HALT_REASON_MAX_CHARS`] characters, and holds no
-//! control character.
+//! While the marker exists, the MCP server refuses an action that is not
+//! read-only. The CLI refuses the commands that call [`ensure_write_admitted`].
+//! Approval, key ceremonies and commands that only record local state stay
+//! usable, so the operator can repair a halted profile.
 //!
-//! # Fail-closed reads
-//!
-//! [`read_halt`] maps an absent file to `Ok(None)`. Every other outcome that
-//! is not a valid marker, an I/O error, a directory at the path, an unreadable
-//! file, or content that does not parse or validate, is `Err`. Every caller
-//! treats `Err` as a refusal, so a marker that cannot be read stops the
-//! profile the same way a valid marker does.
-//!
-//! # Writes
-//!
-//! [`write_halt`] writes a temporary file in the profile directory and renames
-//! it over the marker path, the way [`crate::profile::loader::save_to_dir`]
-//! writes a profile file, so a reader sees either the previous marker or the
-//! new one. No handle on the marker stays open after a write, a read, or a
-//! removal returns, which keeps the rename and the removal free of sharing
-//! violations on Windows.
-//!
-//! # Protected testnet write latch
-//!
-//! [`ensure_not_halted_in`] and [`ensure_not_halted`] check the halt marker
-//! first. When the profile is not halted, they also read the stored profile's
-//! protection requirements from `<data_root>/profiles/<name>.toml` and refuse
-//! a protected testnet profile with `profile.protected_writes_unavailable`.
-//! A profile path with no directory entry is admitted. A lookup or read
-//! failure and an invalid profile file refuse with their validation error.
+//! Each check reads the file again. A halt written while a server runs refuses
+//! the next action that is checked; one that already passed its last check can
+//! finish.
 //!
 //! # Trust boundary
 //!
-//! Neither the halt marker nor the profile file carries a MAC. A process that
-//! can write the data root can remove the profile file, as it can remove the
-//! halt marker. The check stops the agent surfaces of this wallet; it does not
-//! defend against a process that already writes the operator's data directory.
+//! The marker carries no MAC. A process that can write the data root can remove
+//! it. The halt stops an agent that acts through this wallet, not a compromised
+//! host account.
 
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit_log::entry::redact_free_text;
+use crate::audit_log::writer::basename_lossy_path;
 use crate::error::{ValidationError, WalletError};
 use crate::profile::name::validate_path_component_ascii_safe;
 use crate::profile::schema::canonical_data_root;
+use crate::regular_file::{FinalLink, RegularFileError, read_regular_file};
 
 /// Wire code of the refusal a halted profile returns.
 pub const HALTED_CODE: &str = "profile.halted";
@@ -74,17 +42,15 @@ pub const HALT_UNREADABLE_CODE: &str = "profile.halt_unreadable";
 
 /// Maximum number of characters in a halt reason.
 ///
-/// Equal to the audit log's bound on recorded operator text, so the reason
-/// in the marker and the reason in the audit row are the same string.
+/// Equal to the audit log's bound on recorded operator text, so the audit row
+/// keeps the whole reason.
 pub const HALT_REASON_MAX_CHARS: usize = crate::audit_log::schema::RECORDED_STR_MAX;
 
-/// Upper bound on the size of a marker file a read accepts.
+/// Bounds what a read loads into memory.
 ///
-/// A valid marker is well under this size; a larger file is refused as
-/// unreadable without reading it whole.
+/// A marker that [`write_halt`] writes is well under this size.
 const HALT_MARKER_MAX_BYTES: u64 = 4096;
 
-/// File extension of the halt marker.
 const HALT_EXTENSION: &str = "halt";
 
 /// The content of a halt marker.
@@ -92,9 +58,10 @@ const HALT_EXTENSION: &str = "halt";
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HaltMarker {
-    /// When the halt was set, RFC 3339 UTC with second precision.
+    /// When the halt was set, as `YYYY-MM-DDTHH:MM:SSZ` with a year from 1970
+    /// to 2099.
     pub halted_at: String,
-    /// The operator's reason, when one was given.
+    /// The operator's reason, redacted by [`Self::new`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -104,9 +71,9 @@ impl HaltMarker {
     ///
     /// # Errors
     ///
-    /// [`HaltError::InvalidReason`] when `reason` is empty after trimming,
-    /// longer than [`HALT_REASON_MAX_CHARS`] characters, or holds a control
-    /// character.
+    /// [`HaltError::InvalidReason`] when `reason` breaks
+    /// [`validate_halt_reason`], and [`HaltError::InvalidTimestamp`] when the
+    /// system clock is past 2099.
     pub fn now(reason: Option<String>) -> Result<Self, HaltError> {
         Self::new(
             crate::timefmt::format_rfc3339_utc(std::time::SystemTime::now()),
@@ -116,15 +83,18 @@ impl HaltMarker {
 
     /// Builds a marker from its parts, validating both.
     ///
+    /// The reason is then redacted with [`redact_free_text`], because each refusal
+    /// of the halted profile shows it. The redaction never makes it longer.
+    ///
     /// # Errors
     ///
-    /// [`HaltError::InvalidTimestamp`] when `halted_at` is not an RFC 3339
-    /// UTC timestamp of the form `YYYY-MM-DDTHH:MM:SSZ` naming a date that
-    /// exists, and
-    /// [`HaltError::InvalidReason`] as for [`Self::now`].
+    /// [`HaltError::InvalidTimestamp`] when `halted_at` breaks the form of
+    /// [`Self::halted_at`], and [`HaltError::InvalidReason`] when `reason`
+    /// breaks [`validate_halt_reason`].
     pub fn new(halted_at: String, reason: Option<String>) -> Result<Self, HaltError> {
-        let marker = Self { halted_at, reason };
+        let mut marker = Self { halted_at, reason };
         marker.validate()?;
+        marker.reason = marker.reason.as_deref().map(redact_free_text);
         Ok(marker)
     }
 
@@ -140,11 +110,15 @@ impl HaltMarker {
 }
 
 /// Failure to locate, read, write, or remove a halt marker.
+///
+/// The texts name the marker file without its directory, because MCP clients
+/// see them.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HaltError {
-    /// The profile name is not safe as a path component. The refused name is
-    /// not shown.
+    /// The profile name is not safe as a path component.
+    ///
+    /// The message does not repeat the refused name.
     #[error("the profile name is not a valid profile name: {reason}")]
     InvalidName {
         /// Why the name was refused.
@@ -154,7 +128,7 @@ pub enum HaltError {
     #[error("the wallet data directory cannot be determined")]
     NoDataRoot,
     /// An I/O operation on the marker path failed.
-    #[error("halt marker {}: {source}", path.display())]
+    #[error("halt marker {}: {source}", basename_lossy_path(path))]
     Io {
         /// The marker path.
         path: PathBuf,
@@ -162,29 +136,41 @@ pub enum HaltError {
         #[source]
         source: std::io::Error,
     },
+    /// Something other than a regular file stands at the marker path: a
+    /// directory, a link, or a special file such as a FIFO.
+    #[error(
+        "halt marker {} is not a regular file; the owner removes a directory by hand, or runs \
+         `profile halt` to replace a link or a special file, then `profile resume`",
+        basename_lossy_path(path)
+    )]
+    NotRegular {
+        /// The marker path.
+        path: PathBuf,
+    },
     /// The marker file is larger than any valid marker.
-    #[error("halt marker {} exceeds {HALT_MARKER_MAX_BYTES} bytes", path.display())]
+    #[error(
+        "halt marker {} exceeds {HALT_MARKER_MAX_BYTES} bytes",
+        basename_lossy_path(path)
+    )]
     TooLarge {
         /// The marker path.
         path: PathBuf,
     },
     /// The marker content is not a valid halt marker.
-    #[error("halt marker {} does not parse: {detail}", path.display())]
+    #[error("halt marker {} does not parse: {detail}", basename_lossy_path(path))]
     Malformed {
         /// The marker path.
         path: PathBuf,
-        /// The position of a parse failure or the rule a field breaks; the
-        /// marker content is not shown.
+        /// The position of a parse failure or the rule a field breaks, never
+        /// the marker content.
         detail: String,
     },
-    /// `halted_at` is not an RFC 3339 UTC timestamp with second precision
-    /// naming a date that exists.
+    /// [`HaltMarker::halted_at`] breaks its form or names no existing date.
     #[error(
         "halted_at must be an RFC 3339 UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ naming a date that exists"
     )]
     InvalidTimestamp,
-    /// The reason is empty, too long, or holds a control character. The
-    /// field holds the rule the reason breaks.
+    /// The reason breaks the named rule of [`validate_halt_reason`].
     #[error("reason {0}")]
     InvalidReason(String),
     /// The marker could not be serialized.
@@ -192,25 +178,44 @@ pub enum HaltError {
     Serialize(#[from] toml::ser::Error),
 }
 
-/// Validates an operator-supplied halt reason.
+/// The rule that a halt reason breaks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("reason {0}")]
+pub struct HaltReasonError(String);
+
+impl HaltReasonError {
+    /// Returns the rule description without the `"reason "` prefix.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<HaltReasonError> for HaltError {
+    fn from(error: HaltReasonError) -> Self {
+        Self::InvalidReason(error.0)
+    }
+}
+
+/// Checks a halt reason before it is stored or shown.
 ///
 /// # Errors
 ///
-/// [`HaltError::InvalidReason`] when `reason` is empty after trimming, longer
-/// than [`HALT_REASON_MAX_CHARS`] characters, or holds a control character.
-pub fn validate_halt_reason(reason: &str) -> Result<(), HaltError> {
+/// [`HaltReasonError`] when `reason` is empty after trimming, longer than
+/// [`HALT_REASON_MAX_CHARS`] characters, or holds a control character.
+pub fn validate_halt_reason(reason: &str) -> Result<(), HaltReasonError> {
     if reason.trim().is_empty() {
-        return Err(HaltError::InvalidReason(
+        return Err(HaltReasonError(
             "must contain non-whitespace text".to_owned(),
         ));
     }
     if reason.chars().count() > HALT_REASON_MAX_CHARS {
-        return Err(HaltError::InvalidReason(format!(
+        return Err(HaltReasonError(format!(
             "must be at most {HALT_REASON_MAX_CHARS} characters"
         )));
     }
     if reason.chars().any(char::is_control) {
-        return Err(HaltError::InvalidReason(
+        return Err(HaltReasonError(
             "must not contain control characters".to_owned(),
         ));
     }
@@ -230,35 +235,28 @@ pub fn halt_path(data_root: &Path, name: &str) -> Result<PathBuf, HaltError> {
         .join(format!("{name}.{HALT_EXTENSION}")))
 }
 
-/// Reads the halt marker of `name`.
+/// Reads the halt marker of `name`; `None` when no file exists.
+///
+/// The caller must treat an error as a halt. Otherwise a damaged marker would
+/// lift the emergency stop.
 ///
 /// # Errors
 ///
-/// Every outcome other than a valid marker or an absent file is an error:
-/// [`HaltError::InvalidName`], [`HaltError::Io`] (a directory at the path,
-/// missing read permission, any other I/O failure), [`HaltError::TooLarge`],
-/// and [`HaltError::Malformed`].
+/// - [`HaltError::InvalidName`]: `name` is not safe as a path component.
+/// - [`HaltError::NotRegular`]: the path is a directory, a link or a special
+///   file. A FIFO is refused without waiting for a writer.
+/// - [`HaltError::Io`]: the file cannot be read.
+/// - [`HaltError::TooLarge`]: the file exceeds the size of any valid marker.
+/// - [`HaltError::Malformed`]: the content is not a valid marker.
 pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, HaltError> {
     let path = halt_path(data_root, name)?;
-    let io = |source| HaltError::Io {
-        path: path.clone(),
-        source,
+    let bytes = match read_regular_file(&path, FinalLink::Refuse, HALT_MARKER_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(HaltError::TooLarge { path }),
+        Err(RegularFileError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(RegularFileError::Io(source)) => return Err(HaltError::Io { path, source }),
+        Err(RegularFileError::NotRegular) => return Err(HaltError::NotRegular { path }),
     };
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io(error)),
-    };
-    let mut bytes = Vec::new();
-    // The handle closes when `limited` drops at the end of this block, before
-    // parsing.
-    {
-        let mut limited = file.take(HALT_MARKER_MAX_BYTES + 1);
-        limited.read_to_end(&mut bytes).map_err(io)?;
-    }
-    if bytes.len() as u64 > HALT_MARKER_MAX_BYTES {
-        return Err(HaltError::TooLarge { path });
-    }
     let text = String::from_utf8(bytes).map_err(|_| HaltError::Malformed {
         path: path.clone(),
         detail: "content is not UTF-8".to_owned(),
@@ -277,15 +275,21 @@ pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, Hal
     Ok(Some(marker))
 }
 
-/// Writes `marker` as the halt marker of `name`, replacing any marker there.
+/// Writes `marker` as the halt marker of `name`, replacing any marker, link or
+/// special file there. A directory at the path stays and fails the write.
 ///
-/// Creates the profile directory when it does not exist. Writes a temporary
-/// file in that directory and renames it over the marker path.
+/// The synced temporary file is renamed over the marker, so a reader sees the
+/// previous marker or the new one. The profile need not exist.
 ///
 /// # Errors
 ///
-/// [`HaltError::InvalidName`], [`HaltError::Serialize`], and
-/// [`HaltError::Io`] on any directory, write, or rename failure.
+/// A failure leaves a previous marker in place.
+///
+/// - [`HaltError::InvalidName`]: `name` is not safe as a path component.
+/// - [`HaltError::InvalidTimestamp`] or [`HaltError::InvalidReason`]: a public
+///   field of `marker` was set to an invalid value.
+/// - [`HaltError::Serialize`]: the marker cannot be serialized.
+/// - [`HaltError::Io`]: a directory, write or rename operation fails.
 pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<PathBuf, HaltError> {
     let path = halt_path(data_root, name)?;
     marker.validate()?;
@@ -293,22 +297,23 @@ pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<P
         path: path.clone(),
         source,
     };
-    let dir = path
-        .parent()
-        .ok_or_else(|| io(std::io::Error::other("marker path has no parent")))?;
-    std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = data_root.join("profiles");
+    std::fs::create_dir_all(&dir).map_err(io)?;
     let text = toml::to_string(marker)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
-    std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(io)?;
+    // The errors of `NamedTempFile` name the full path of the temporary file.
+    // The kind does not, and neither does an error of the file inside it.
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| io(error.kind().into()))?;
+    std::io::Write::write_all(tmp.as_file_mut(), text.as_bytes()).map_err(io)?;
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(&path).map_err(|error| io(error.error))?;
     Ok(path)
 }
 
-/// Removes the halt marker of `name`.
+/// Lifts the halt of `name`; `false` when no marker existed.
 ///
-/// Returns `true` when a marker was removed and `false` when none existed.
-/// An absent marker is success.
+/// The marker is removed without reading it, also when it is not valid. A
+/// caller that records the resume must do so before this call, so that no agent
+/// action runs before the record exists.
 ///
 /// # Errors
 ///
@@ -323,7 +328,9 @@ pub fn clear_halt(data_root: &Path, name: &str) -> Result<bool, HaltError> {
     }
 }
 
-/// The halt state of a profile as the agent surfaces see it.
+/// The halt state of a profile, for display.
+///
+/// A write checks [`ensure_write_admitted`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HaltState {
@@ -331,19 +338,19 @@ pub enum HaltState {
     Running,
     /// A valid marker exists.
     Halted(HaltMarker),
-    /// A marker path exists and cannot be read as a valid marker; every
-    /// agent action refuses as for a halt.
+    /// The marker cannot be read as valid, which refuses like a halt. Holds the
+    /// message of the [`HaltError`].
     Unreadable(String),
 }
 
 impl HaltState {
-    /// Whether agent actions refuse in this state.
+    /// Whether agent actions refuse: true for a valid and an unreadable marker.
     #[must_use]
     pub fn is_halted(&self) -> bool {
         !matches!(self, Self::Running)
     }
 
-    /// The marker's `halted_at`, when a valid marker exists.
+    /// When the halt was set, for a valid marker.
     #[must_use]
     pub fn halted_at(&self) -> Option<&str> {
         match self {
@@ -352,7 +359,7 @@ impl HaltState {
         }
     }
 
-    /// The marker's reason, when a valid marker carries one.
+    /// The operator's reason, when a valid marker carries one.
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
@@ -362,8 +369,9 @@ impl HaltState {
     }
 }
 
-/// Reads the halt state of `name` under `data_root`, folding every read
-/// failure into [`HaltState::Unreadable`].
+/// Reads the halt state of `name` under `data_root`.
+///
+/// A failure of [`read_halt`] is [`HaltState::Unreadable`].
 #[must_use]
 pub fn halt_state_in(data_root: &Path, name: &str) -> HaltState {
     match read_halt(data_root, name) {
@@ -385,57 +393,79 @@ pub fn halt_state(name: &str) -> HaltState {
     }
 }
 
-/// Refuses when `name` is halted, its marker cannot be read, or its stored
-/// profile file selects mainnet-equivalent protections on testnet.
+/// Refuses an agent action on a halted profile, or on one whose file names no
+/// valid version, chain and protections.
 ///
-/// The one check every agent surface runs before it touches a signer, a
-/// policy engine, a per-profile store, or the network. The halt check runs
-/// first, so a halted protected profile reports `profile.halted`. When no
-/// directory entry exists at the profile path (the synthesized first-run
-/// profile), the write latch admits the call. Any other lookup or read
-/// failure refuses fail-closed.
-///
-/// Trust boundary: a process that can write `data_root` can remove the profile
-/// file, as it can remove the halt marker.
+/// The other fields of the file are not checked. An absent file passes, because
+/// the first testnet use has none; a marker or a deletion record still refuses.
+/// The marker is checked first, so a halted profile with a damaged file still
+/// reports the halt.
 ///
 /// # Errors
 ///
 /// - [`ValidationError::ProfileHalted`] (`profile.halted`) for a valid marker.
 /// - [`ValidationError::ProfileHaltUnreadable`] (`profile.halt_unreadable`)
 ///   for a marker that cannot be read.
-/// - [`ValidationError::ProtectedWritesUnavailable`]
-///   (`profile.protected_writes_unavailable`) for a stored protected testnet
-///   profile.
 /// - The load error's [`ValidationError`] when the stored profile path has a
-///   directory entry that cannot be looked up, read, or validated.
+///   directory entry that cannot be looked up, read, or validated, or when a
+///   deletion record exists.
 pub fn ensure_not_halted_in(data_root: &Path, name: &str) -> Result<(), WalletError> {
-    refusal_for_state(name, halt_state_in(data_root, name))?;
-    match super::loader::read_protections_on_disk(name, &data_root.join("profiles")) {
-        Ok(requirements) => super::protections::runtime_write_latch(name, requirements),
-        Err(super::loader::ProfileLoadError::NotFound) => Ok(()),
-        Err(error) => Err(WalletError::Validation(error.to_validation_error())),
-    }
+    checked_protections(data_root, name).map(|_| ())
 }
 
-/// [`ensure_not_halted_in`] under [`canonical_data_root`].
+fn checked_protections(
+    data_root: &Path,
+    name: &str,
+) -> Result<Option<super::ProtectionRequirements>, WalletError> {
+    refusal_for_state(name, halt_state_in(data_root, name))?;
+    super::loader::read_stored_protections_on_disk(name, &data_root.join("profiles"))
+        .map_err(|error| WalletError::Validation(error.to_validation_error()))
+}
+
+/// Refuses a write on a halted profile, or in a session that is older than the
+/// protections of its profile.
 ///
-/// Checks the halt marker first and then the stored profile's protection
-/// requirements, refusing a protected testnet profile. Trust boundary: a
-/// process that can write the canonical data root can remove the profile file,
-/// as it can remove the halt marker.
+/// A session that loaded a standard profile would write without the mainnet
+/// checks after the operator turned them on. A session that loaded a protected
+/// profile keeps its own checks, also when the file no longer names them.
+///
+/// # Errors
+///
+/// As for [`ensure_not_halted`], plus
+/// [`ValidationError::ProtectionsEnablementInvalid`] when the stored profile
+/// has mainnet protections and `profile` has none.
+pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(), WalletError> {
+    let root = admission_root(name)?;
+    if let Some(stored) = checked_protections(&root, name)?
+        && stored.is_protected()
+        && !profile.protection_requirements().is_protected()
+    {
+        return Err(WalletError::Validation(
+            ValidationError::ProtectionsEnablementInvalid {
+                binding: "The stored profile now has mainnet protections. Restart the command or server.",
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Runs [`ensure_not_halted_in`] under [`canonical_data_root`].
 ///
 /// # Errors
 ///
 /// As for [`ensure_not_halted_in`]; a data root that cannot be determined
 /// refuses with [`ValidationError::ProfileHaltUnreadable`].
 pub fn ensure_not_halted(name: &str) -> Result<(), WalletError> {
-    match canonical_data_root() {
-        Ok(root) => ensure_not_halted_in(&root, name),
-        Err(_) => refusal_for_state(
-            name,
-            HaltState::Unreadable(HaltError::NoDataRoot.to_string()),
-        ),
-    }
+    ensure_not_halted_in(&admission_root(name)?, name)
+}
+
+fn admission_root(name: &str) -> Result<PathBuf, WalletError> {
+    canonical_data_root().map_err(|_| {
+        WalletError::Validation(ValidationError::ProfileHaltUnreadable {
+            profile: name.to_owned(),
+            detail: HaltError::NoDataRoot.to_string(),
+        })
+    })
 }
 
 fn refusal_for_state(name: &str, state: HaltState) -> Result<(), WalletError> {
@@ -520,8 +550,8 @@ mod tests {
         assert_eq!(error.code(), HALTED_CODE);
         assert_eq!(
             error.to_string(),
-            "profile \"alice\" is halted since 2026-10-31T12:00:00Z: incident; run \
-             \"stellar-agent profile resume --profile alice\" to lift it"
+            "profile \"alice\" is halted since 2026-10-31T12:00:00Z: incident; only the \
+             owner lifts the halt, with \"stellar-agent profile resume --profile alice\""
         );
     }
 
@@ -532,8 +562,8 @@ mod tests {
         let error = ensure_not_halted_in(root.path(), "alice").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "profile \"alice\" is halted since 2026-10-31T12:00:00Z; run \
-             \"stellar-agent profile resume --profile alice\" to lift it"
+            "profile \"alice\" is halted since 2026-10-31T12:00:00Z; only the owner lifts \
+             the halt, with \"stellar-agent profile resume --profile alice\""
         );
     }
 
@@ -543,10 +573,123 @@ mod tests {
         let path = halt_path(root.path(), "alice").unwrap();
         std::fs::create_dir_all(&path).unwrap();
         let error = read_halt(root.path(), "alice").unwrap_err();
-        assert!(matches!(error, HaltError::Io { .. }), "{error:?}");
+        assert!(matches!(error, HaltError::NotRegular { .. }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "halt marker alice.halt is not a regular file; the owner removes a directory by hand, or \
+             runs `profile halt` to replace a link or a special file, then `profile resume`"
+        );
         let refusal = ensure_not_halted_in(root.path(), "alice").unwrap_err();
         assert_eq!(refusal.code(), HALT_UNREADABLE_CODE);
         assert!(clear_halt(root.path(), "alice").is_err());
+    }
+
+    /// A FIFO, a dangling link and a link to a valid marker refuse without a
+    /// wait. A new halt replaces each of them, and a resume removes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_fifo_or_link_refuses_until_a_new_halt_replaces_it() {
+        use std::os::unix::fs::symlink;
+        use stellar_agent_test_support::fifo::read_planted_fifo;
+        let root = tempfile::tempdir().unwrap();
+        let path = halt_path(root.path(), "alice").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = root.path().join("target");
+        let valid = toml::to_string(&marker(None)).unwrap();
+
+        let refuse_and_replace = |read: Result<Option<HaltMarker>, HaltError>| {
+            assert!(
+                matches!(read, Err(HaltError::NotRegular { .. })),
+                "{read:?}"
+            );
+            assert_eq!(
+                ensure_not_halted_in(root.path(), "alice")
+                    .unwrap_err()
+                    .code(),
+                HALT_UNREADABLE_CODE
+            );
+            write_halt(root.path(), "alice", &marker(Some("replaced"))).unwrap();
+            assert!(path.symlink_metadata().unwrap().is_file());
+            assert_eq!(
+                read_halt(root.path(), "alice").unwrap(),
+                Some(marker(Some("replaced")))
+            );
+            assert!(clear_halt(root.path(), "alice").unwrap());
+            ensure_not_halted_in(root.path(), "alice").unwrap();
+        };
+
+        let data_root = root.path().to_owned();
+        refuse_and_replace(read_planted_fifo(&path, move || {
+            read_halt(&data_root, "alice")
+        }));
+        symlink(&target, &path).unwrap();
+        refuse_and_replace(read_halt(root.path(), "alice"));
+        assert!(!target.exists(), "the halt does not write through the link");
+        std::fs::write(&target, &valid).unwrap();
+        symlink(&target, &path).unwrap();
+        refuse_and_replace(read_halt(root.path(), "alice"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), valid);
+    }
+
+    /// Every marker error names the marker file without the data folder.
+    #[test]
+    fn no_marker_error_names_the_data_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().to_str().unwrap();
+        let path = halt_path(root.path(), "alice").unwrap();
+        let profiles = path.parent().unwrap();
+        let assert_file_name_only = |error: HaltError| {
+            let text = error.to_string();
+            assert!(text.contains("alice.halt"), "{text}");
+            assert!(!text.contains(folder), "{text}");
+        };
+        let read = || {
+            let state = halt_state_in(root.path(), "alice");
+            assert!(
+                matches!(&state, HaltState::Unreadable(detail) if !detail.contains(folder)),
+                "{state:?}"
+            );
+            read_halt(root.path(), "alice").unwrap_err()
+        };
+        std::fs::create_dir_all(&path).unwrap();
+        assert_file_name_only(read());
+        assert_file_name_only(write_halt(root.path(), "alice", &marker(None)).unwrap_err());
+        assert_file_name_only(clear_halt(root.path(), "alice").unwrap_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "[").unwrap();
+        assert_file_name_only(read());
+        std::fs::write(
+            &path,
+            vec![b'#'; usize::try_from(HALT_MARKER_MAX_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        assert_file_name_only(read());
+
+        // A file in place of the directory fails the directory creation.
+        std::fs::remove_dir_all(profiles).unwrap();
+        std::fs::write(profiles, "").unwrap();
+        assert_file_name_only(write_halt(root.path(), "alice", &marker(None)).unwrap_err());
+    }
+
+    /// The temporary file of a write cannot be created in a directory without
+    /// write permission, and the error of that step names no path.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_temporary_file_does_not_name_the_data_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let profiles = root.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let written = write_halt(root.path(), "alice", &marker(None));
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A process with CAP_DAC_OVERRIDE writes the directory despite its mode.
+        if let Err(error) = written {
+            assert_eq!(
+                error.to_string(),
+                "halt marker alice.halt: permission denied"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -699,10 +842,38 @@ mod tests {
     fn reason_validation_bounds() {
         validate_halt_reason("incident 42").unwrap();
         validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS)).unwrap();
-        assert!(validate_halt_reason("   ").is_err());
-        assert!(validate_halt_reason(&"x".repeat(HALT_REASON_MAX_CHARS + 1)).is_err());
+        let blank = validate_halt_reason("   ").unwrap_err();
+        assert_eq!(blank.detail(), "must contain non-whitespace text");
+        assert!(matches!(
+            HaltError::from(blank),
+            HaltError::InvalidReason(_)
+        ));
         assert!(validate_halt_reason("line\nbreak").is_err());
         assert!(HaltMarker::now(Some("\u{7}".to_owned())).is_err());
+    }
+
+    /// A secret key in the reason reaches neither the marker file nor a refusal.
+    /// The limit counts the reason as typed.
+    #[test]
+    fn a_secret_key_in_the_reason_is_redacted_after_validation() {
+        let secret = stellar_agent_test_support::rejected_value::seed_marker();
+        let root = tempfile::tempdir().unwrap();
+        let halted = marker(Some(&format!("leaked {secret}")));
+        assert_eq!(halted.reason.as_deref(), Some("leaked [REDACTED]"));
+        let path = write_halt(root.path(), "alice", &halted).unwrap();
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains("leaked [REDACTED]") && !file.contains(&secret));
+        let refusal = ensure_not_halted_in(root.path(), "alice").unwrap_err();
+        assert!(
+            refusal.to_string().contains("leaked [REDACTED]"),
+            "{refusal}"
+        );
+
+        let filler = "-".repeat(HALT_REASON_MAX_CHARS + 1 - secret.len());
+        assert!(matches!(
+            HaltMarker::now(Some(format!("{filler}{secret}"))),
+            Err(HaltError::InvalidReason(_))
+        ));
     }
 
     #[test]
@@ -751,8 +922,12 @@ mod tests {
     }
 
     #[test]
-    fn ensure_not_halted_in_enforces_the_protected_testnet_write_latch() {
-        let root = tempfile::tempdir().unwrap();
+    #[serial_test::serial]
+    fn ensure_not_halted_in_enforces_halt_and_validates_profiles() {
+        use crate::profile::{Profile, ProtectionSetting};
+        use ProtectionSetting::{MainnetEquivalent, Standard};
+        let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(root.path());
         let profiles = root.path().join("profiles");
         std::fs::create_dir_all(&profiles).unwrap();
 
@@ -767,7 +942,7 @@ mod tests {
         .unwrap();
         ensure_not_halted_in(root.path(), "standard").unwrap();
 
-        // Mainnet file: admitted (mainnet runs its own write path, never latched here).
+        // Mainnet file: admitted (mainnet runs its own write path).
         std::fs::write(
             profiles.join("mainnet.toml"),
             "version = 2\nchain_id = \"stellar:mainnet\"\nrpc_url = \"https://rpc.example\"\n",
@@ -775,38 +950,51 @@ mod tests {
         .unwrap();
         ensure_not_halted_in(root.path(), "mainnet").unwrap();
 
-        // Protected testnet file: refused with profile.protected_writes_unavailable.
+        // Protected testnet file: admitted.
         std::fs::write(
             profiles.join("protected.toml"),
             "version = 3\nchain_id = \"stellar:testnet\"\nprotections = \"mainnet-equivalent\"\n",
         )
         .unwrap();
-        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
-        assert_eq!(
-            err.code(),
-            crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
-        );
+        ensure_not_halted_in(root.path(), "protected").unwrap();
 
-        // Protected testnet file with a halt marker: halt precedes the latch.
-        write_halt(root.path(), "protected", &marker(Some("incident"))).unwrap();
-        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
-        assert_eq!(err.code(), HALTED_CODE);
-
-        // Invalid TOML profile file with no halt marker: fails closed with validation.config_invalid.
         std::fs::write(profiles.join("broken.toml"), "not valid toml [").unwrap();
         let err = ensure_not_halted_in(root.path(), "broken").unwrap_err();
         assert_eq!(err.code(), "validation.config_invalid");
+
+        let changed = Err("profile.protections_enablement_invalid");
+        let invalid = Err("validation.config_invalid");
+        for (name, standard, protected) in [
+            ("absent", Ok(()), Ok(())),
+            ("standard", Ok(()), Ok(())),
+            ("protected", changed, Ok(())),
+            ("mainnet", changed, Ok(())),
+            ("broken", invalid, invalid),
+        ] {
+            for (setting, expected) in [(Standard, standard), (MainnetEquivalent, protected)] {
+                let profile = Profile::builder_testnet_named(name, "s", "a", "n", "a")
+                    .protections(setting)
+                    .with_noop_engine()
+                    .build();
+                let result = ensure_write_admitted(&profile, name);
+                assert_eq!(result.map_err(|e| e.code()), expected, "{name} {setting:?}");
+            }
+        }
+
+        write_halt(root.path(), "protected", &marker(Some("incident"))).unwrap();
+        let err = ensure_not_halted_in(root.path(), "protected").unwrap_err();
+        assert_eq!(err.code(), HALTED_CODE);
     }
 
     /// A profile symlink into a directory without search permission is not an
-    /// absent profile: the marker reads as absent, and the latch refuses.
+    /// absent profile: the marker reads as absent, and admission refuses.
     #[cfg(unix)]
     #[test]
     #[allow(
         clippy::print_stderr,
         reason = "the skip notice tells the runner why the permission test asserted nothing"
     )]
-    fn a_profile_lookup_failure_refuses_through_the_latch() {
+    fn a_profile_lookup_failure_refuses_admission() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         let profiles = root.path().join("profiles");

@@ -12,9 +12,7 @@
 //!     --test sep45_round_trip_acceptance
 //! ```
 //!
-//! The `testnet-integration` feature is reserved for future live-anchor tests
-//! once a SEP-45 `WEB_AUTH_FOR_CONTRACTS_ENDPOINT` is confirmed on
-//! `testanchor.stellar.org`. All tests here use a `wiremock` mock server only.
+//! All tests here use a `wiremock` mock server only.
 //!
 //! # Serial execution
 //!
@@ -309,7 +307,7 @@ mod tests {
 
         // sub must be a C-prefix contract strkey.
         assert!(
-            session.contract_id().starts_with('C'),
+            session.sub.starts_with('C'),
             "session sub must be a C-strkey; sub='{}'",
             session.sub
         );
@@ -333,13 +331,6 @@ mod tests {
             3,
             "JWT must have exactly 3 dot-separated segments; got {}",
             segments.len()
-        );
-
-        // contract_id() must equal sub.
-        assert_eq!(
-            session.contract_id(),
-            session.sub.as_str(),
-            "contract_id() must return the full sub claim"
         );
     }
 

@@ -15,14 +15,16 @@
 //!
 //! The CLI handler refuses `--wasm-sha256 <HEX>` if `<HEX> != MULTICALL_WASM_SHA256`
 //! with a typed error before calling `MulticallRegistry::register`. This is a
-//! defence-in-depth layer: even a filesystem-attacker who plants a config file with
+//! defense-in-depth layer: even a filesystem-attacker who plants a config file with
 //! a different SHA cannot induce registration of an untrusted router through the
 //! normal `register-multicall` path.
 //!
 //! # Audit emission
 //!
-//! - `SaMulticallRegistered` — on success.
-//! - `SaMulticallRegistrationRefused` — on CLI-level SHA mismatch or registry-level
+//! The audit writer opens best effort. With a writer open:
+//!
+//! - `SaMulticallRegistered` on success.
+//! - `SaMulticallRegistrationRefused` on CLI-level SHA mismatch or registry-level
 //!   drift refusal.
 //!
 //! # Idempotency
@@ -43,13 +45,17 @@ use stellar_agent_smart_account::verifiers::default_networks_toml_path;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    emit_multicall_registry_error, emit_sa_error, load_command_profile, open_audit_writer,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer, warn_multicall_audit_refusal,
 };
 use crate::commands::value_audit::write_row_logged;
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
-use crate::common::profile_access::profile_access_envelope;
+use crate::common::profile_access::{load_profile_or_synthesize_testnet, profile_access_envelope};
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
+
+/// Hex characters of the `MULTICALL_WASM_SHA256` prefix the mismatch refusal
+/// names first: four bytes, the wallet's short hash form.
+const HASH_PREFIX_HEX_LEN: usize = 8;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI Args
@@ -61,15 +67,15 @@ use crate::common::resolve_profile_name;
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(name = "register-multicall")]
-pub struct RegisterMulticallArgs {
+pub(super) struct RegisterMulticallArgs {
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// Deployed multicall router contract C-strkey (56-char, starts with `C`).
     #[arg(long, value_name = "C_STRKEY")]
-    pub address: String,
+    address: String,
 
     /// SHA-256 of the vendored multicall WASM as 64-char lowercase hex.
     ///
@@ -77,35 +83,36 @@ pub struct RegisterMulticallArgs {
     /// this wallet binary. Any other value is refused at the CLI layer as a
     /// typo-defence and filesystem-attacker config-plant defence.
     #[arg(long, value_name = "HEX", value_parser = parse_wasm_sha256)]
-    pub wasm_sha256: String,
+    wasm_sha256: String,
 
     /// Profile name (used for audit-log path; default `"default"`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// run — main dispatch
+// run: main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the `smart-account register-multicall` subcommand.
 ///
 /// Validates the `--wasm-sha256` against the binary const, then calls
-/// `MulticallRegistry::register` and saves to disk. Emits a
-/// `SaMulticallRegistered` or `SaMulticallRegistrationRefused` audit row.
+/// `MulticallRegistry::register` and saves to disk. With an audit writer
+/// open, emits a `SaMulticallRegistered` or `SaMulticallRegistrationRefused`
+/// audit row.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
 /// # Errors
 ///
-/// Never returns `Err` — all errors are captured into the envelope and exit code.
+/// Never returns `Err`; all errors are captured into the envelope and exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &RegisterMulticallArgs) -> i32 {
+pub(super) async fn run(args: &RegisterMulticallArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(e) => {
             render_json(&profile_access_envelope(&e));
@@ -132,19 +139,19 @@ pub async fn run(args: &RegisterMulticallArgs) -> i32 {
     let network_safename = network_safename_from_passphrase(&network_passphrase);
     let request_id = Uuid::new_v4().to_string();
 
-    // Open audit writer (non-fatal: log warning and continue on failure).
-    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name).ok();
-
-    // CLI-level binary-const check: refuse if --wasm-sha256 != MULTICALL_WASM_SHA256.
-    if args.wasm_sha256 != MULTICALL_WASM_SHA256 {
-        // Emit SaMulticallRegistrationRefused before returning.
+    let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name)
+        .inspect_err(warn_multicall_audit_refusal)
+        .ok();
+    // Writes the `SaMulticallRegistrationRefused` row for `reason` when a
+    // writer is open.
+    let write_refusal = |reason: &'static str| {
         if let Some((writer, _)) = &audit_writer {
             let refused = AuditEntry::new_sa_multicall_registration_refused(
                 &network_safename,
                 RedactedStrkey::from_already_redacted(&address_redacted),
                 &args.wasm_sha256,
                 None,
-                "cli_sha256_check_failed",
+                reason,
                 None::<String>,
                 &request_id,
             );
@@ -155,11 +162,16 @@ pub async fn run(args: &RegisterMulticallArgs) -> i32 {
                 &request_id,
             );
         }
+    };
+
+    // CLI-level binary-const check: refuse if --wasm-sha256 != MULTICALL_WASM_SHA256.
+    if args.wasm_sha256 != MULTICALL_WASM_SHA256 {
+        write_refusal("cli_sha256_check_failed");
         let err = WalletError::Validation(ValidationError::address_check(format!(
             "--wasm-sha256 does not match the MULTICALL_WASM_SHA256 binary constant \
                  ({}). This wallet binary expects SHA-256 = {}. \
                  Verify your wallet binary version is up-to-date with the deployed router.",
-            &MULTICALL_WASM_SHA256[..8],
+            &MULTICALL_WASM_SHA256[..HASH_PREFIX_HEX_LEN],
             MULTICALL_WASM_SHA256
         )));
         render_json(&Envelope::<()>::err(&err));
@@ -186,24 +198,7 @@ pub async fn run(args: &RegisterMulticallArgs) -> i32 {
 
     // Call MulticallRegistry::register (validates sha256 again + drift guard).
     if let Err(e) = registry.register(entry) {
-        // Emit SaMulticallRegistrationRefused audit row on register failure.
-        if let Some((writer, _)) = &audit_writer {
-            let refused = AuditEntry::new_sa_multicall_registration_refused(
-                &network_safename,
-                RedactedStrkey::from_already_redacted(&address_redacted),
-                &args.wasm_sha256,
-                None,
-                "registry_register_failed",
-                None::<String>,
-                &request_id,
-            );
-            write_row_logged(
-                writer,
-                refused,
-                "sa_multicall_registration_refused",
-                &request_id,
-            );
-        }
+        write_refusal("registry_register_failed");
         return emit_sa_error(&e);
     }
 
@@ -223,8 +218,8 @@ pub async fn run(args: &RegisterMulticallArgs) -> i32 {
             .and_then(|mut g| g.write_entry(success_entry).ok())
             .is_some()
     } else {
-        // No audit writer; log and proceed (best-effort — registration path is
-        // lower-risk than force-unregister; no audit writer on first run is expected).
+        // No audit writer; log and proceed (best effort: the registration path
+        // is lower-risk than force-unregister).
         tracing::warn!(
             network_safename = %network_safename,
             "register-multicall: no audit writer; SaMulticallRegistered not emitted"
@@ -247,7 +242,7 @@ pub async fn run(args: &RegisterMulticallArgs) -> i32 {
         return 1;
     }
 
-    // Audit emitted. Now save to disk.
+    // The registered row is written, or no writer is open. Now save to disk.
     if let Err(e) = registry.save() {
         return emit_multicall_registry_error(&e, IoSource::MulticallRegistrySave);
     }
@@ -368,5 +363,70 @@ mod tests {
             "error should describe length without echoing input: {err}"
         );
         assert!(!err.contains("abcdef"));
+    }
+
+    fn register_args(wasm_sha256: &str) -> RegisterMulticallArgs {
+        RegisterMulticallArgs {
+            network: Some(TargetNetwork::Testnet),
+            address: format!("{}", stellar_strkey::Contract([7; 32])),
+            wasm_sha256: wasm_sha256.to_owned(),
+            profile: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_digest_mismatch_warns_about_the_held_audit_writer() {
+        let args = register_args(&"0".repeat(64));
+        crate::commands::smart_account::common::assert_multicall_writer_warning(run(&args)).await;
+    }
+
+    /// The `refusal_reason` of every registration-refused row of the default
+    /// profile's audit log.
+    fn refusal_reasons() -> Vec<serde_json::Value> {
+        let (profile, _) = load_profile_or_synthesize_testnet(&resolve_profile_name(None)).unwrap();
+        crate::test_rpc::audit_rows(&profile, "sa_multicall_registration_refused")
+            .into_iter()
+            .map(|row| row["refusal_reason"].clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_digest_mismatch_writes_the_cli_check_refusal_row() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("default");
+        assert_eq!(run(&register_args(&"0".repeat(64))).await, 1);
+        fixture.assert_refusal(
+            Some("validation.address_invalid"),
+            &["MULTICALL_WASM_SHA256"],
+        );
+        assert_eq!(refusal_reasons(), ["cli_sha256_check_failed"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_drifted_registry_entry_writes_the_register_refusal_row() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("default");
+        let path = fixture.sandbox.path().join("multicall-networks.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[multicall.test-sdf-network---september-2015]\n\
+                 network_passphrase = \"Test SDF Network ; September 2015\"\n\
+                 address = \"{}\"\nwasm_sha256 = \"{}\"\n",
+                stellar_strkey::Contract([7; 32]),
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let _registry = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            stellar_agent_smart_account::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV,
+            Some(path.as_os_str()),
+        );
+        assert_eq!(run(&register_args(MULTICALL_WASM_SHA256)).await, 1);
+        fixture.assert_refusal(None, &[]);
+        assert_eq!(refusal_reasons(), ["registry_register_failed"]);
     }
 }

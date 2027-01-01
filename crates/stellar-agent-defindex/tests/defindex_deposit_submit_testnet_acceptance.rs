@@ -58,7 +58,7 @@ use stellar_agent_defindex::{
     abi::{VaultDepositArgs, VaultWithdrawArgs},
     adapter::DefindexVaultAdapter,
     pins::{DEFINDEX_VAULT_WASM_HASH, verify_defindex_vault_wasm},
-    storage::{read_vault_assets, read_vault_share_balance},
+    storage::{fetch_vault_instance_storage, read_vault_assets},
 };
 use stellar_agent_network::{
     Signer, SoftwareSigningKey, StellarRpcClient, fetch_account,
@@ -72,8 +72,8 @@ use stellar_agent_smart_account::deployment::{
 use stellar_agent_test_support::{
     retry_rpc,
     testnet_helpers::{
-        DeploySmartAccountOutcome, DeploySmartAccountRequest, deploy_funded_smart_account,
-        fund_sac_balance, redact_strkey,
+        DeploySmartAccountOutcome, DeploySmartAccountRequest, assert_submitted_address_v2,
+        deploy_funded_smart_account, fund_sac_balance, redact_strkey,
     },
 };
 use zeroize::Zeroizing;
@@ -185,6 +185,24 @@ const XLM_DEPOSIT_AMOUNT: i128 = 50_000_000; // 5 XLM
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Reads the deposited wallet's dfToken balance through the vault's SEP-41 interface.
+async fn simulate_vault_share_balance(
+    vault_address: &str,
+    holder_address: &str,
+    rpc_url: &str,
+) -> Result<i128, Box<dyn Error + Send + Sync>> {
+    let balance = stellar_agent_defi::simulate::simulate_invoke_returning_scval(
+        vault_address,
+        "balance",
+        vec![stellar_xdr::ScVal::Address(strkey_to_sc_address(
+            holder_address,
+        )?)],
+        rpc_url,
+    )
+    .await?;
+    Ok(stellar_agent_defi::simulate::decode_i128_scval(&balance)?)
+}
 
 fn testnet_rpc() -> StellarRpcClient {
     StellarRpcClient::new(TESTNET_RPC_URL).expect("testnet RPC URL must be valid")
@@ -372,7 +390,8 @@ async fn defindex_deposit_submit_and_confirm() {
         )
     });
 
-    let vault_assets = retry_rpc!(read_vault_assets(DEFINDEX_TESTNET_VAULT, &rpc))
+    let vault_assets = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_assets(&storage))
         .unwrap_or_else(|e| panic!("FAIL — could not read vault assets on-chain: {e:?}"));
 
     eprintln!(
@@ -425,9 +444,6 @@ async fn defindex_deposit_submit_and_confirm() {
     let deposit_request_id = format!("defindex-deposit-acceptance-{}", now_secs());
     let deposit_witness = match dispatch_gate("vault", deposit_request_id.clone()) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            panic!("FAIL — dispatch_gate returned RequireApproval for 'vault' verb (unexpected)")
-        }
         Err(e) => {
             panic!("FAIL — dispatch_gate returned error for 'vault' verb: {e:?}")
         }
@@ -448,7 +464,6 @@ async fn defindex_deposit_submit_and_confirm() {
         StellarRpcClient::new(stellar_agent_test_support::testnet_secondary_rpc_url())
             .expect("secondary RPC URL must be valid");
     let mut deposit_ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &vault_pin,
         &primary_rpc_for_deposit,
         Some(signer.as_ref()),
@@ -483,18 +498,7 @@ async fn defindex_deposit_submit_and_confirm() {
         )
         .expect("open audit writer"),
     ));
-    let audit_legs: Vec<stellar_agent_core::audit_log::ValueLegRecord> =
-        stellar_agent_defindex::value::vault_deposit_value_legs(
-            &deposit_args.amounts_desired,
-            &[XLM_SAC_TESTNET.to_owned()],
-            &deposit_args.vault_address,
-        )
-        .iter()
-        .map(Into::into)
-        .collect();
     deposit_ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
-    deposit_ctx.audit_legs = Some(&audit_legs);
-    deposit_ctx.audit_tool = Some("stellar_defindex_vault_deposit");
 
     // Record the submission before the bytes leave, as the `vault deposit`
     // verb does: the receipt, the pending audit row, the signed-intent charge
@@ -519,7 +523,7 @@ async fn defindex_deposit_submit_and_confirm() {
     );
     deposit_ctx.submission_recorder = Some(&deposit_recorder);
 
-    let defindex_adapter = DefindexVaultAdapter::new();
+    let defindex_adapter = DefindexVaultAdapter::new(&vault_assets);
     let deposit_result = defindex_adapter
         .submit(&deposit_args, &deposit_ctx, deposit_witness)
         .await;
@@ -575,6 +579,14 @@ async fn defindex_deposit_submit_and_confirm() {
                     && receipt.ledger.is_some(),
                 "the receipt of the pending row is Success with a ledger: {receipt:?}"
             );
+            assert_submitted_address_v2(
+                TESTNET_RPC_URL,
+                &receipt.tx_hash,
+                &wallet_c,
+                &[&deployed.signer_g_strkey],
+                TESTNET_PASSPHRASE,
+            )
+            .await;
 
             // The confirmed deposit is charged once against the durable daily
             // `native` window, and its exposure stays open.
@@ -652,7 +664,7 @@ async fn defindex_deposit_submit_and_confirm() {
 /// 1. Deploy a fresh smart-account and fund with XLM SAC.
 /// 2. Read vault assets; confirm XLM SAC address.
 /// 3. Deposit XLM into vault via `DefindexVaultAdapter::submit`.
-/// 4. Query wallet's actual share balance via `read_vault_share_balance`.
+/// 4. Query wallet's actual share balance via `simulate_vault_share_balance`.
 /// 5. Withdraw ALL queried shares via `DefindexVaultAdapter::submit` with
 ///    `VaultWithdrawArgs { withdraw_shares: queried_balance, min_amounts_out: [0] }`.
 /// 6. Assert `submit` returned `Ok(())` — confirmed on-chain.
@@ -721,7 +733,8 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
         )
     });
 
-    let vault_assets = retry_rpc!(read_vault_assets(DEFINDEX_TESTNET_VAULT, &rpc))
+    let vault_assets = retry_rpc!(fetch_vault_instance_storage(DEFINDEX_TESTNET_VAULT, &rpc))
+        .and_then(|storage| read_vault_assets(&storage))
         .unwrap_or_else(|e| panic!("FAIL — could not read vault assets on-chain: {e:?}"));
 
     if vault_assets.is_empty() {
@@ -758,9 +771,6 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     let deposit_request_id = format!("defindex-withdraw-deposit-{}", now_secs());
     let deposit_witness = match dispatch_gate("vault", deposit_request_id.clone()) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            panic!("FAIL — dispatch_gate returned RequireApproval for 'vault' verb (unexpected)")
-        }
         Err(e) => {
             panic!("FAIL — dispatch_gate returned error for 'vault' verb: {e:?}")
         }
@@ -781,7 +791,6 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
         StellarRpcClient::new(stellar_agent_test_support::testnet_secondary_rpc_url())
             .expect("secondary RPC URL must be valid");
     let mut deposit_ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &vault_pin,
         &primary_rpc_for_deposit,
         Some(signer.as_ref()),
@@ -833,7 +842,7 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     );
     deposit_ctx.submission_recorder = Some(&deposit_recorder);
 
-    let defindex_adapter = DefindexVaultAdapter::new();
+    let defindex_adapter = DefindexVaultAdapter::new(&vault_assets);
     let deposit_result = defindex_adapter
         .submit(&deposit_args, &deposit_ctx, deposit_witness)
         .await;
@@ -876,11 +885,10 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     // ── Step 4: Query wallet's actual share balance ──────────────────────────
     eprintln!("Step 4: querying wallet vault share balance on-chain");
 
-    let share_balance = retry_rpc!(read_vault_share_balance(
+    let share_balance = retry_rpc!(simulate_vault_share_balance(
         DEFINDEX_TESTNET_VAULT,
         &wallet_c,
         TESTNET_RPC_URL,
-        TESTNET_PASSPHRASE,
     ))
     .unwrap_or_else(|e| {
         panic!(
@@ -923,11 +931,6 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     let withdraw_request_id = format!("defindex-withdraw-acceptance-{}", now_secs());
     let withdraw_witness = match dispatch_gate("vault", withdraw_request_id.clone()) {
         Ok(GateOutcome::Allow(w)) => w,
-        Ok(GateOutcome::RequireApproval) => {
-            panic!(
-                "FAIL — dispatch_gate returned RequireApproval for 'vault' verb on withdraw (unexpected)"
-            )
-        }
         Err(e) => {
             panic!("FAIL — dispatch_gate returned error for 'vault' verb on withdraw: {e:?}")
         }
@@ -938,7 +941,6 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
         StellarRpcClient::new(stellar_agent_test_support::testnet_secondary_rpc_url())
             .expect("secondary RPC URL must be valid");
     let mut withdraw_ctx = DefiAdapterCtx::new_with_submit_ctx(
-        "default",
         &vault_pin,
         &primary_rpc_for_withdraw,
         Some(signer.as_ref()),
@@ -962,15 +964,7 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
     // keeps the exposure open through its accounting horizon or, without a
     // time bound, until an operator clears it. The pending row stays open.
     // The leg is built from the SAME shares/vault the withdraw uses.
-    let withdraw_audit_legs = vec![stellar_agent_core::audit_log::ValueLegRecord::from(
-        &stellar_agent_defindex::value::vault_withdraw_value_leg(
-            withdraw_args.withdraw_shares,
-            &withdraw_args.vault_address,
-        ),
-    )];
     withdraw_ctx.audit_writer = Some(std::sync::Arc::clone(&withdraw_audit_writer));
-    withdraw_ctx.audit_legs = Some(&withdraw_audit_legs);
-    withdraw_ctx.audit_tool = Some("stellar_defindex_vault_withdraw");
 
     // Record the withdraw before the bytes leave, as the `vault withdraw` verb
     // does, from the same leg the audit rows carry.
@@ -1031,6 +1025,19 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
                     1,
                     "one pending row for {tool}: {audit_rows:?}"
                 );
+                let receipt = record_state.receipt(
+                    pending_rows(tool)[0]["envelope_hash"]
+                        .as_str()
+                        .expect("the pending row carries the envelope hash"),
+                );
+                assert_submitted_address_v2(
+                    TESTNET_RPC_URL,
+                    &receipt.tx_hash,
+                    &wallet_c,
+                    &[&deployed.signer_g_strkey],
+                    TESTNET_PASSPHRASE,
+                )
+                .await;
             }
             assert!(
                 !audit_rows

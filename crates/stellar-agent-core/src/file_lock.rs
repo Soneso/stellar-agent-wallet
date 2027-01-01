@@ -1,13 +1,55 @@
-//! An exclusive or shared file lock ends when its guard drops.
+//! File locks that end when their guard drops, and file identities.
 //!
-//! A `flock` belongs to the open file description, so closing one descriptor
-//! ends it only when the last copy of that descriptor closes. A spawned child
-//! can hold such a copy, and the guard therefore unlocks explicitly when it
-//! drops.
+//! On Unix a lock belongs to the open file description, so closing one
+//! descriptor ends it only when the last copy of that descriptor closes. A
+//! spawned child can hold such a copy. The guard therefore unlocks explicitly
+//! when it drops.
 
 use std::fs::{File, Metadata, TryLockError};
 
-/// Stable identity of an open file on a supported platform.
+/// Tries once to lock an existing file exclusively, without creating it or
+/// changing its content.
+///
+/// Returns `None` when the file is missing; no lock is held then. The open
+/// follows a symbolic link, so the caller validates the path first. On Windows
+/// the held file can be neither renamed nor deleted, as the lock files of the
+/// audit log require.
+///
+/// # Errors
+///
+/// Returns [`TryLockError::WouldBlock`] when another handle holds a lock, or
+/// the I/O error of the open or the lock.
+pub fn try_lock_existing(path: &std::path::Path) -> Result<Option<HeldFileLock>, TryLockError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(TryLockError::Error(error)),
+    };
+    HeldFileLock::try_lock(file).map(Some)
+}
+
+/// Windows `CreateFileW` share mode that lets other handles read the file.
+///
+/// A handle opened without `FILE_SHARE_DELETE` keeps the file from being
+/// renamed or deleted while it is open.
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_READ: u32 = 1;
+
+/// Windows `CreateFileW` share mode that lets other handles write the file.
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_WRITE: u32 = 2;
+
+/// Unix mode of a file that only its owner reads and writes (`rw-------`).
+pub const OWNER_READ_WRITE_MODE: u32 = 0o600;
+
+/// Identity of an open file, independent of its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIdentity {
     /// Unix device and inode.
@@ -27,7 +69,18 @@ pub enum FileIdentity {
 }
 
 impl FileIdentity {
-    /// Canonical protected-store representation.
+    /// Compares Unix inode numbers across a possible device renumbering.
+    pub(crate) fn same_unix_inode(&self, stored: &Self) -> bool {
+        match (self, stored) {
+            (Self::Unix { ino, .. }, Self::Unix { ino: old, .. }) => ino == old,
+            _ => false,
+        }
+    }
+
+    /// The stored text form, which [`Self::parse`] reads back.
+    ///
+    /// `unix:<dev>:<ino>` is decimal. `windows:<volume>:<index>` is lowercase
+    /// hexadecimal, padded to 8 and 16 digits.
     #[must_use]
     pub fn wire(&self) -> String {
         match self {
@@ -39,10 +92,12 @@ impl FileIdentity {
         }
     }
 
-    /// Parses a canonical file identity.
+    /// Parses the text form [`Self::wire`] writes.
     ///
     /// # Errors
-    /// Returns an invalid-data error for any noncanonical representation.
+    ///
+    /// Returns an invalid-data error for any other spelling, so equal
+    /// identities have equal text.
     pub fn parse(value: &str) -> std::io::Result<Self> {
         let invalid =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid file identity");
@@ -63,6 +118,41 @@ impl FileIdentity {
         }
         Ok(identity)
     }
+
+    /// Reads the identity from the open handle, never from the path, so a file
+    /// replaced at the path is not taken for the open one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the platform cannot identify the file.
+    pub(crate) fn of_file(file: &File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = file.metadata()?;
+            Ok(Self::Unix {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let (volume_serial, file_index) = stellar_agent_windows_identity::file_identity(file)
+                .map_err(std::io::Error::other)?;
+            Ok(Self::Windows {
+                volume_serial,
+                file_index,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "file identity unavailable",
+            ))
+        }
+    }
 }
 
 impl serde::Serialize for FileIdentity {
@@ -78,25 +168,29 @@ impl<'de> serde::Deserialize<'de> for FileIdentity {
     }
 }
 
-/// An exclusive or shared advisory file lock released on drop.
+/// A held file lock, exclusive or shared, released on drop.
+///
+/// On Unix the lock binds only processes that also lock the file; it stops no
+/// read or write.
 #[must_use]
 pub struct HeldFileLock {
     file: File,
 }
 
 impl HeldFileLock {
-    /// Takes an exclusive advisory lock without blocking.
+    /// Takes an exclusive lock on `file` without blocking.
     ///
     /// # Errors
     ///
-    /// Returns [`TryLockError::WouldBlock`] on contention, or the underlying I/O error.
+    /// Returns [`TryLockError::WouldBlock`] when another handle holds a lock,
+    /// also one of this process, or the underlying I/O error.
     pub fn try_lock(file: File) -> Result<Self, TryLockError> {
         file.try_lock()?;
         Ok(Self { file })
     }
 
-    /// Takes a shared advisory lock without blocking. Shared locks on one
-    /// file coexist, and an exclusive lock excludes them.
+    /// Takes a shared lock on `file` without blocking. Shared locks coexist,
+    /// and an exclusive lock excludes them.
     ///
     /// # Errors
     ///
@@ -107,7 +201,7 @@ impl HeldFileLock {
         Ok(Self { file })
     }
 
-    /// Reads metadata from the locked file descriptor.
+    /// Reads the metadata of the locked file, not of the file at its path.
     ///
     /// # Errors
     ///
@@ -125,35 +219,13 @@ impl HeldFileLock {
         self.file.sync_all()
     }
 
-    /// Reads identity from the held handle, independently of its path.
+    /// Reads the identity of the locked file, not of the file at its path.
     ///
     /// # Errors
+    ///
     /// Returns an error when the platform cannot identify the file.
     pub fn identity(&self) -> std::io::Result<FileIdentity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata = self.file.metadata()?;
-            Ok(FileIdentity::Unix {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            })
-        }
-        #[cfg(windows)]
-        {
-            let (volume_serial, file_index) =
-                stellar_agent_windows_identity::file_identity(&self.file)
-                    .map_err(std::io::Error::other)?;
-            Ok(FileIdentity::Windows {
-                volume_serial,
-                file_index,
-            })
-        }
-        #[cfg(not(any(unix, windows)))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file identity unavailable",
-        ))
+        FileIdentity::of_file(&self.file)
     }
 
     /// Duplicates the file descriptor for tests of lock lifetime.
@@ -184,6 +256,31 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test-only assertions")]
 
     use super::*;
+
+    #[test]
+    fn only_unix_files_can_share_an_inode() {
+        let unix = |dev, ino| FileIdentity::Unix { dev, ino };
+        let windows = |volume_serial, file_index| FileIdentity::Windows {
+            volume_serial,
+            file_index,
+        };
+        for (current, stored, expected) in [
+            (unix(1, 2), unix(1, 2), true),
+            (unix(1, 2), unix(3, 2), true),
+            (unix(1, 2), unix(1, 3), false),
+            (windows(1, 2), windows(1, 2), false),
+            (windows(1, 2), windows(3, 2), false),
+            (windows(1, 2), windows(1, 3), false),
+            (unix(1, 2), windows(1, 2), false),
+            (windows(1, 2), unix(1, 2), false),
+        ] {
+            assert_eq!(
+                current.same_unix_inode(&stored),
+                expected,
+                "{current:?} vs {stored:?}"
+            );
+        }
+    }
 
     #[test]
     fn file_identity_wire_form_round_trips() {

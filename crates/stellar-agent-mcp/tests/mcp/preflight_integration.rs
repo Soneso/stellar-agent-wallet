@@ -1,19 +1,13 @@
 //! Integration tests for the subentry-aware pre-flight balance checks.
 //!
 //! Verifies that `stellar_create_account` and `stellar_pay` correctly compute
-//! available native balance using the full Stellar protocol formula:
+//! available XLM for accounts without sponsorship or selling liabilities:
 //!
 //! ```text
 //! available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
 //! ```
 //!
-//! for `stellar_create_account`:
-//!
-//! ```text
-//! required = starting_balance + BASE_RESERVE_STROOPS (recipient) + fee
-//! ```
-//!
-//! for `stellar_pay` (native):
+//! for `stellar_create_account` (the starting balance) and `stellar_pay` (native):
 //!
 //! ```text
 //! required = amount + fee
@@ -210,36 +204,27 @@ fn tx_fee_from_envelope_xdr(envelope_xdr: &str) -> u32 {
 // create_account pre-flight — subentry-count matrix
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Computes the minimum balance to pass the create_account pre-flight for a
-/// given `subentry_count`.
+/// The least source balance with which a native payment or an account creation
+/// of `amount` passes the pre-flight at `subentry_count`.
 ///
 /// ```text
 /// available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// required  = starting_balance + BASE_RESERVE_STROOPS + fee
+/// required  = amount + fee
 /// passes when available >= required
 /// i.e. balance >= required + (2 + subentry_count) * BASE_RESERVE_STROOPS
 /// ```
-fn create_account_min_balance(subentry_count: u32, starting_balance: i64, fee: i64) -> i64 {
+fn native_min_balance(subentry_count: u32, amount: i64, fee: i64) -> i64 {
     let source_reserves = (i64::from(subentry_count) + 2).saturating_mul(BASE_RESERVE_STROOPS);
-    let required = starting_balance
-        .saturating_add(BASE_RESERVE_STROOPS)
-        .saturating_add(fee);
+    let required = amount.saturating_add(fee);
     required.saturating_add(source_reserves)
 }
 
 async fn run_create_account_preflight(
-    mock_server: &MockServer,
-    subentry_count: u32,
-    balance_stroops: i64,
-) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    run_create_account_preflight_for("single", mock_server, subentry_count, balance_stroops).await
-}
-
-async fn run_create_account_preflight_for(
     case: &str,
     mock_server: &MockServer,
     subentry_count: u32,
     balance_stroops: i64,
+    starting_balance: &str,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     use base64::Engine;
     use keyring_core::Entry;
@@ -283,8 +268,7 @@ async fn run_create_account_preflight_for(
             chain_id: "stellar:testnet".to_owned(),
             source: SOURCE_G.to_owned(),
             destination: DEST_G.to_owned(),
-            // 1 XLM starting balance = 10_000_000 stroops.
-            starting_balance: serde_json::from_str(r#""1 XLM""#)
+            starting_balance: serde_json::from_value(starting_balance.into())
                 .unwrap_or_else(|e| panic!("case {case}: starting_balance parse failed: {e}")),
             classic_base: None,
             business_id: None,
@@ -336,12 +320,13 @@ async fn create_account_preflight_subentry_matrix() {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mock_server = MockServer::start().await;
-        let min_balance = create_account_min_balance(subentry_count, starting_balance, fee);
-        let result = run_create_account_preflight_for(
+        let min_balance = native_min_balance(subentry_count, starting_balance, fee);
+        let result = run_create_account_preflight(
             case,
             &mock_server,
             subentry_count,
             min_balance + delta,
+            "1 XLM",
         )
         .await;
         match expected_error {
@@ -451,11 +436,21 @@ async fn pay_nonnative_preflight_trustline_missing() {
     let result = server
         .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
         .await;
+    let text = result
+        .as_ref()
+        .ok()
+        .and_then(|tool_result| tool_result.content.first())
+        .and_then(|content| content.as_text())
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    assert!(
+        text.contains(&format!("for asset 'USDC:{USDC_ISSUER_G}'")),
+        "{text}"
+    );
     assert_tool_error(result, "ledger.trustline_missing");
 }
 
-/// Non-native payment: trustline balance insufficient → ledger.insufficient_balance
-/// with asset = USDC.
+/// An insufficient or unreadable USDC balance returns a typed tool error.
 #[tokio::test]
 #[serial(keyring)]
 #[serial]
@@ -473,43 +468,45 @@ async fn pay_nonnative_preflight_trustline_balance_insufficient() {
         .set_password(&nonce_key_b64)
         .expect("set_password");
 
-    let mock_server = MockServer::start().await;
+    for (balance, code) in [
+        (5_000_000, "ledger.insufficient_balance"),
+        (-1, "validation.amount_out_of_range"),
+    ] {
+        let mock_server = MockServer::start().await;
 
-    // Source has ample XLM (20 XLM, 0 subentries) but USDC trustline has only
-    // 5_000_000 stroops (0.5 USDC), while payment requests 10 USDC.
-    let account_xdr = account_entry_xdr(SOURCE_G, 200_000_000, 0);
-    let account_key = account_ledger_key_xdr(SOURCE_G);
-    // Trustline balance: 5_000_000 (below the 100_000_000 requested as "10 USDC").
-    let tl_xdr = trustline_entry_xdr(SOURCE_G, "USDC", USDC_ISSUER_G, 5_000_000);
-    let tl_key = trustline_ledger_key_xdr(SOURCE_G, "USDC", USDC_ISSUER_G);
+        let account_xdr = account_entry_xdr(SOURCE_G, 200_000_000, 0);
+        let account_key = account_ledger_key_xdr(SOURCE_G);
+        let tl_xdr = trustline_entry_xdr(SOURCE_G, "USDC", USDC_ISSUER_G, balance);
+        let tl_key = trustline_ledger_key_xdr(SOURCE_G, "USDC", USDC_ISSUER_G);
 
-    crate::common::mount_testnet_identity(&mock_server).await;
-    crate::common::mount_ready_endpoint(&mock_server).await;
-    Mock::given(method("POST"))
-        .respond_with(EchoIdResponder::new(mock_result_with_trustline(
-            &account_xdr,
-            &account_key,
-            &tl_xdr,
-            &tl_key,
-        )))
-        .up_to_n_times(1)
-        .mount(&mock_server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(EchoIdResponder::new(serde_json::json!({
-            "entries": [],
-            "latestLedger": 1001
-        })))
-        .mount(&mock_server)
-        .await;
+        crate::common::mount_testnet_identity(&mock_server).await;
+        crate::common::mount_ready_endpoint(&mock_server).await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(mock_result_with_trustline(
+                &account_xdr,
+                &account_key,
+                &tl_xdr,
+                &tl_key,
+            )))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [],
+                "latestLedger": 1001
+            })))
+            .mount(&mock_server)
+            .await;
 
-    let profile = testnet_profile_with_rpc(&mock_server.uri());
-    let server = WalletServer::new(profile).expect("WalletServer::new");
+        let profile = testnet_profile_with_rpc(&mock_server.uri());
+        let server = WalletServer::new(profile).expect("WalletServer::new");
 
-    let result = server
-        .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
-        .await;
-    assert_tool_error(result, "ledger.insufficient_balance");
+        let result = server
+            .call_stellar_pay(make_non_native_pay_args(r#""10 USDC""#))
+            .await;
+        assert_tool_error(result, code);
+    }
 }
 
 /// Non-native payment: XLM fee insufficient (not enough XLM after reserves to
@@ -592,28 +589,35 @@ async fn create_account_preflight_subentry_u32_max_returns_insufficient_balance(
     let mock_server = MockServer::start().await;
     // balance = 1 stroop; reserves for u32::MAX subentries are astronomically
     // higher, so saturating_sub(reserves) = 0 < required.
-    let result = run_create_account_preflight(&mock_server, u32::MAX, 1).await;
+    let result = run_create_account_preflight("single", &mock_server, u32::MAX, 1, "1 XLM").await;
     assert_tool_error(result, "ledger.insufficient_balance");
+}
+
+/// An amount that leaves no room for the fee in the amount type is out of
+/// range, whatever the source holds.
+#[tokio::test]
+#[serial]
+async fn native_debit_preflight_overflow_is_out_of_range() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    const AMOUNT: &str = "922337203685.4775807 XLM";
+    let created = MockServer::start().await;
+    let paid = MockServer::start().await;
+    for result in [
+        run_create_account_preflight("create", &created, 0, i64::MAX, AMOUNT).await,
+        run_pay_native_preflight("pay", &paid, 0, i64::MAX, &format!("\"{AMOUNT}\"")).await,
+    ] {
+        assert_eq!(
+            crate::muxed_destination_integration::refusal_code(result),
+            "validation.amount_out_of_range"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // stellar_pay native — subentry matrix (mirrors create_account matrix)
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes the minimum balance to pass the stellar_pay native pre-flight for a
-/// given `subentry_count`.
-///
-/// ```text
-/// available = balance - (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// required  = amount + fee
-/// passes when available >= required
-/// i.e. balance >= required + (2 + subentry_count) * BASE_RESERVE_STROOPS
-/// ```
-fn pay_native_min_balance(subentry_count: u32, amount: i64, fee: i64) -> i64 {
-    let source_reserves = (i64::from(subentry_count) + 2).saturating_mul(BASE_RESERVE_STROOPS);
-    let required = amount.saturating_add(fee);
-    required.saturating_add(source_reserves)
-}
 
 async fn run_pay_native_preflight(
     case: &str,
@@ -775,6 +779,10 @@ async fn pay_native_profile_fee_override_sets_envelope_total_fee() {
         .expect("data.envelope_xdr must be present");
     assert_eq!(tx_fee_from_envelope_xdr(envelope_xdr), 250);
     assert_eq!(data["simulation"]["fee_stroops"], "250");
+    assert_eq!(
+        data["simulation"]["selected_fee_percentile"],
+        "profile_default"
+    );
 }
 
 /// Missing profile fee override falls back to the protocol minimum per-op fee.
@@ -799,6 +807,10 @@ async fn pay_native_profile_fee_none_uses_default_envelope_total_fee() {
     assert_eq!(
         data["simulation"]["fee_stroops"],
         DEFAULT_CLASSIC_FEE_STROOPS.to_string()
+    );
+    assert_eq!(
+        data["simulation"]["selected_fee_percentile"],
+        "built_in_default"
     );
 }
 
@@ -845,7 +857,7 @@ async fn pay_native_preflight_subentry_matrix() {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mock_server = MockServer::start().await;
-        let min_balance = pay_native_min_balance(subentry_count, amount, FEE_STROOPS);
+        let min_balance = native_min_balance(subentry_count, amount, FEE_STROOPS);
         let result = run_pay_native_preflight(
             case,
             &mock_server,

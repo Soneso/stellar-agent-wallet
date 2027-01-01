@@ -1,83 +1,36 @@
-//! Typed preview for the Soroswap `trade` (swap) verb.
-//!
-//! # What this module does
-//!
-//! Produces a [`SwapPreview`] for a [`TradeArgs`] invocation: a typed,
-//! JSON-default preview with the swap parameters in human-readable form.
-//!
-//! # No-escape-hatch discipline
-//!
-//! [`SwapPreview`] has NO raw-vector or opaque-calldata field.  Every field
-//! is typed and human-renderable.
-//!
-//! # Behavior
-//!
-//! The preview carries the absolute `amount_out_min`, the canonicalised path,
-//! and the deadline as typed, human-readable fields.
+//! The preview of a swap.
 
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 use stellar_agent_defi::adapter::DefiPreview;
 
 use crate::abi::TradeArgs;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SwapPreview
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed preview for a Soroswap `trade` (swap) verb invocation.
-///
-/// Embedded in [`stellar_agent_defi::adapter::DefiPreview`] as the
-/// typed preview payload.
-///
-/// # No-escape-hatch
-///
-/// Contains NO raw-vector or opaque-calldata field.
+/// Details of a swap for display, with shortened addresses.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct SwapPreview {
-    /// First-5-last-5 redacted router address.
+    /// Shortened router address.
     pub router_address_redacted: String,
-    /// First-5-last-5 redacted sender/recipient address.
+    /// Shortened smart-account address.
     pub from_address_redacted: String,
-    /// Exact input token amount (native base units).
+    /// Exact input amount, in base units of the input token.
     pub amount_in: i128,
-    /// Minimum output token amount (absolute floor, required).
+    /// Least output amount, in base units of the output token.
     pub amount_out_min: i128,
-    /// Canonicalised path: first-5-last-5 of each C-strkey for display.
-    ///
-    /// Full addresses are redacted.
+    /// Shortened contract address of each token, from input to output.
     pub path_redacted: Vec<String>,
-    /// Deadline Unix timestamp (seconds).
+    /// Unix time in seconds at which the swap expires.
     pub deadline: u64,
-    /// Network identifier (e.g. `"stellar:testnet"`).
-    pub network: String,
-    /// Expected output amount from the on-chain quote, if available.
-    ///
-    /// `None` when the quote was not fetched at preview time (e.g. quote-only
-    /// flow with no pre-sign re-verify).  The pre-sign reverify fills this for
-    /// the signing flow.
-    pub expected_out: Option<i128>,
+    network: String,
+    /// Quoted output, in base units of the output token. `None` when no quote was
+    /// available.
+    expected_out: Option<i128>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// build_swap_preview
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds a [`SwapPreview`] and wraps it in a [`DefiPreview`].
+/// Builds the details of a swap and the [`DefiPreview`] that sums them up.
 ///
-/// The `router_address` is the pinned Soroswap router for the network.
-/// The `canonical_path` must already be canonicalised (C-strkeys).
-/// The `resolved_deadline` is the final Unix timestamp (already resolved from
-/// the `TradeArgs`; `None` → `now + DEFAULT_DEADLINE_OFFSET_SECS`).
-///
-/// # Arguments
-///
-/// - `args` — validated and deadline-resolved `TradeArgs`.
-/// - `router_address` — pinned router C-strkey for display.
-/// - `canonical_path` — canonicalised (C-strkeys) path for display.
-/// - `resolved_deadline` — final deadline Unix timestamp.
-/// - `network` — network identifier (e.g. `"stellar:testnet"`).
-/// - `expected_out` — on-chain quote output amount, if available.
+/// `canonical_path` and `resolved_deadline` are the resolved values, not the
+/// ones in `args`.
 #[must_use]
 pub fn build_swap_preview(
     args: &TradeArgs,
@@ -105,31 +58,26 @@ pub fn build_swap_preview(
         expected_out,
     };
 
-    // The DefiPreview summary is derived from the typed SwapPreview so the typed
-    // preview is the single source of truth for the human-facing summary.
     let summary = preview_summary(&swap_preview);
     let defi_preview = DefiPreview::new("soroswap", "trade", network, router_redacted, summary);
 
     (swap_preview, defi_preview)
 }
 
-/// Returns a human-readable one-line summary of a [`SwapPreview`].
-///
-/// Used as the `summary` field in [`stellar_agent_defi::adapter::DefiPreview`].
 #[must_use]
-pub fn preview_summary(preview: &SwapPreview) -> String {
+fn preview_summary(preview: &SwapPreview) -> String {
+    let expected = preview
+        .expected_out
+        .map(|out| format!("expected out: {out}, "))
+        .unwrap_or_default();
     format!(
-        "Swap {} (min out: {}) via Soroswap ({}-hop path) on {}",
+        "Swap {} ({expected}min out: {}) via Soroswap ({}-hop path) on {}",
         preview.amount_in,
         preview.amount_out_min,
         preview.path_redacted.len().saturating_sub(1),
         preview.network,
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -288,14 +236,26 @@ mod tests {
     #[test]
     fn expected_out_is_propagated() {
         let args = make_trade_args();
-        let (preview, _) = build_swap_preview(
-            &args,
-            "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
-            &args.path,
-            9_999_999_999,
-            "stellar:testnet",
-            Some(995_000_000),
-        );
-        assert_eq!(preview.expected_out, Some(995_000_000));
+        for (expected_out, amounts) in [
+            (None, "(min out: 990000000)"),
+            (
+                Some(995_000_000),
+                "(expected out: 995000000, min out: 990000000)",
+            ),
+        ] {
+            let (preview, defi_preview) = build_swap_preview(
+                &args,
+                "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
+                &args.path,
+                9_999_999_999,
+                "stellar:testnet",
+                expected_out,
+            );
+            assert_eq!(preview.expected_out, expected_out);
+            assert_eq!(
+                defi_preview.summary,
+                format!("Swap 1000000000 {amounts} via Soroswap (1-hop path) on stellar:testnet")
+            );
+        }
     }
 }

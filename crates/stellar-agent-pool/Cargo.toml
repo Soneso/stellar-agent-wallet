@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Channel-account pool with sponsored-reserve funded initialisation and exhaustion-typed errors for concurrent transaction submission in the Stellar agent wallet."
+description = "Channel-account pool with sponsored-reserve initialisation and exhaustion-typed errors for concurrent transaction submission in the Stellar agent wallet."
 readme = "README.md"
 keywords = ["stellar", "channel-account", "pool", "wallet", "soroban"]
 categories = ["cryptography::cryptocurrencies"]
@@ -15,29 +15,21 @@ name = "stellar_agent_pool"
 path = "src/lib.rs"
 
 [dependencies]
-# Workspace deps
 thiserror             = { workspace = true }
-serde                 = { workspace = true }
-serde_json            = { workspace = true }
 tracing               = { workspace = true }
-tokio                 = { workspace = true, features = ["rt", "macros", "time"] }
 zeroize               = { workspace = true }
 secrecy               = { workspace = true }
 base64                = { workspace = true }
-stellar-strkey        = { workspace = true }
-# XDR memo IDs distinguish initialization attempts without changing channel keys.
+stellar-strkey        = { workspace = true, optional = true }
 stellar-xdr = { workspace = true }
-# keyring-core: used by derive::load_pool_master_seed_from_keyring to read the
-# pool master seed with proper Zeroizing on both the base64 string and decoded bytes.
 keyring-core          = { workspace = true }
-
-# Stellar agent workspace crates
 stellar-agent-core    = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-sep5  = { workspace = true }
 
 [dev-dependencies]
-tokio                      = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tokio                      = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+serde_json                 = { workspace = true }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 stellar-xdr                = { workspace = true }
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
@@ -46,7 +38,6 @@ tempfile                   = { workspace = true }
 serial_test                = { workspace = true }
 base64                     = { workspace = true }
 keyring-core               = { workspace = true }
-# testnet-acceptance test deps
 ed25519-dalek              = { workspace = true }
 rand_core                  = { workspace = true }
 stellar-strkey             = { workspace = true }
@@ -54,14 +45,13 @@ reqwest                    = { workspace = true }
 secrecy                    = { workspace = true }
 
 [features]
-# Expose test-only helpers (assert_sandwich_structure, etc.).
-test-helpers = []
-# Gate end-to-end testnet acceptance tests.
-# Run with: cargo test -p stellar-agent-pool --features testnet-acceptance
+# Exposes `init::assert_sandwich_structure`.
+test-helpers = ["dep:stellar-strkey"]
+# Builds the live testnet suites.
 testnet-acceptance = ["test-helpers"]
-# Exposes `submit::SEED_COPIES`, the count of master-seed copies
-# `submit_pooled` makes, for tests that assert a refusal comes before the
-# copy. Never enable in production or release builds.
+# Exposes `submit::SEED_COPIES`, which counts the master-seed copies of
+# `submit_pooled`, so a test can show that a refusal comes before the copy.
+# Never enable in production or release builds.
 test-hooks = []
 
 [[test]]

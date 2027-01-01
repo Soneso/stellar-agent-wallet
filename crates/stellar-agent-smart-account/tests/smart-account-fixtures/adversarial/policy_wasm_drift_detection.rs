@@ -43,8 +43,8 @@ use wiremock::{
 
 use super::combined_rpc_responder::JsonRpcResultResponder;
 use super::rpc_mock_helpers::{
-    ZERO_CONTRACT_REDACTED, assert_refusal_holds_no_marker, build_ledger_entries_contract_instance,
-    manager_one_url, mcp_error_envelope, tmp_audit_writer, wallet_traced,
+    assert_refusal_holds_no_marker, build_ledger_entries_contract_instance, manager_one_url,
+    mcp_error_envelope, tmp_audit_writer, wallet_traced, zero_account,
 };
 
 // ── Address helpers ───────────────────────────────────────────────────────────
@@ -83,13 +83,12 @@ fn policy_wasm_hash_drift_detected_and_audit_row_emitted() {
         .lock()
         .expect("audit writer poisoned")
         .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             rule_id,
             "default",
             1,
             1,
             None,
-            "stellar:testnet",
             &request_id,
             vec![],
             vec![fake_pinned],
@@ -119,7 +118,7 @@ fn policy_wasm_hash_drift_detected_and_audit_row_emitted() {
                 &manager,
                 policy_addr(),
                 rule_id,
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 &request_id,
                 &mut cache,
             )
@@ -207,13 +206,12 @@ async fn an_equal_prefix_policy_twin_refuses_as_drift_outside_the_allowlist() {
             .lock()
             .unwrap()
             .write_entry(AuditEntry::new_sa_context_rule_created_v2(
-                ZERO_CONTRACT_REDACTED,
+                &zero_account(),
                 1,
                 "default",
                 1,
                 1,
                 None,
-                "stellar:testnet",
                 "policy-twin",
                 vec![],
                 vec![WasmHashPin::new(pinned)],
@@ -227,7 +225,7 @@ async fn an_equal_prefix_policy_twin_refuses_as_drift_outside_the_allowlist() {
             &manager,
             policy_addr(),
             1,
-            ZERO_CONTRACT_REDACTED,
+            &zero_account(),
             "policy-twin",
             &mut HashMap::new(),
         )

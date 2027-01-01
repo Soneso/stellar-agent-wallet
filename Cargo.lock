@@ -297,27 +297,11 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
 name = "asn1-rs"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5493c3bedbacf7fd7382c6346bbd66687d12bbaad3a89a2d2c303ee6cf20b048"
-dependencies = [
- "asn1-rs-derive 0.5.1",
- "asn1-rs-impl",
- "displaydoc",
- "nom",
- "num-traits",
- "rusticata-macros",
- "thiserror 1.0.69",
- "time",
-]
-
-[[package]]
-name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
 dependencies = [
- "asn1-rs-derive 0.6.0",
+ "asn1-rs-derive",
  "asn1-rs-impl",
  "displaydoc",
  "nom",
@@ -325,18 +309,6 @@ dependencies = [
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",
-]
-
-[[package]]
-name = "asn1-rs-derive"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "965c2d33e53cb6b267e148a4cb0760bc01f4904c1cd4bb4002a085bb016d1490"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
- "synstructure",
 ]
 
 [[package]]
@@ -520,17 +492,6 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
-name = "base64urlsafedata"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b08e33815c87d8cadcddb1e74ac307368a3751fbe40c961538afa21a1899f21c"
-dependencies = [
- "base64 0.21.7",
- "pastey 0.1.1",
- "serde",
-]
 
 [[package]]
 name = "bip39"
@@ -1024,12 +985,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crunchy"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
 name = "crypto-bigint"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1120,6 +1075,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "darling"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
+dependencies = [
+ "darling_core 0.24.1",
+ "darling_macro 0.24.1",
+]
+
+[[package]]
 name = "darling_core"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1147,6 +1112,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "darling_core"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
+dependencies = [
+ "ident_case",
+ "proc-macro2",
+ "quote",
+ "strsim",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "darling_macro"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1166,6 +1144,17 @@ dependencies = [
  "darling_core 0.23.0",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "darling_macro"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
+dependencies = [
+ "darling_core 0.24.1",
+ "quote",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1251,25 +1240,11 @@ dependencies = [
 
 [[package]]
 name = "der-parser"
-version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cd0a5c643689626bec213c4d8bd4d96acc8ffdb4ad4bb6bc16abf27d5f4b553"
-dependencies = [
- "asn1-rs 0.6.2",
- "displaydoc",
- "nom",
- "num-bigint",
- "num-traits",
- "rusticata-macros",
-]
-
-[[package]]
-name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
 dependencies = [
- "asn1-rs 0.7.2",
+ "asn1-rs",
  "displaydoc",
  "nom",
  "num-bigint",
@@ -1793,17 +1768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "half"
-version = "2.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
-dependencies = [
- "cfg-if",
- "crunchy",
- "zerocopy",
-]
-
-[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2302,6 +2266,41 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
 
 [[package]]
 name = "jni"
@@ -2917,20 +2916,11 @@ dependencies = [
 
 [[package]]
 name = "oid-registry"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8d8034d9489cdaf79228eb9f6a3b8d7bb32ba00d6645ebd48eef4077ceb5bd9"
-dependencies = [
- "asn1-rs 0.6.2",
-]
-
-[[package]]
-name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
- "asn1-rs 0.7.2",
+ "asn1-rs",
 ]
 
 [[package]]
@@ -3056,12 +3046,6 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pastey"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
-
-[[package]]
-name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
@@ -3164,6 +3148,21 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.0",
  "universal-hash",
+]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
 ]
 
 [[package]]
@@ -3437,7 +3436,7 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "time",
- "x509-parser 0.18.1",
+ "x509-parser",
  "yasna",
 ]
 
@@ -3627,14 +3626,16 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
 name = "rmcp"
-version = "1.8.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1f571c72940a19d9532fe52dbea8bc9912bf1d766c2970bb824056b86f3f59"
+checksum = "7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf"
 dependencies = [
- "async-trait",
- "chrono",
  "futures",
- "pastey 0.2.3",
+ "indexmap 2.14.0",
+ "jiff",
+ "libc",
+ "pastey",
+ "percent-encoding",
  "pin-project-lite",
  "rmcp-macros",
  "schemars 1.2.1",
@@ -3644,19 +3645,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]
 name = "rmcp-macros"
-version = "1.8.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aad0035b69380782d78ea95b508327e6deaa2235909053e596eea8f27b5e1d5"
+checksum = "80492819308ea886d698c5a48eef8a717dbf54e8532ee02a81f904ed6cadae64"
 dependencies = [
- "darling 0.23.0",
+ "darling 0.24.1",
  "proc-macro2",
  "quote",
  "serde_json",
- "syn 2.0.118",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -3869,7 +3873,6 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2b42f36aa1cd011945615b92222f6bf73c599a102a300334cd7f8dbeec726cc"
 dependencies = [
- "chrono",
  "dyn-clone",
  "ref-cast",
  "schemars_derive",
@@ -3986,16 +3989,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
 dependencies = [
  "ordered-float",
- "serde",
-]
-
-[[package]]
-name = "serde_cbor_2"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aec2709de9078e077090abd848e967abab63c9fb3fdb5d4799ad359d8d482c"
-dependencies = [
- "half",
  "serde",
 ]
 
@@ -4550,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-anchor"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -4568,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-approval-remote"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "axum",
  "axum-server",
@@ -4577,7 +4570,6 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
- "hmac 0.13.0",
  "keyring-core",
  "p256",
  "rand_core 0.6.4",
@@ -4600,7 +4592,6 @@ dependencies = [
  "stellar-agent-toolsets-runtime",
  "stellar-agent-webauthn-bridge",
  "stellar-strkey 1.0.0",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4609,13 +4600,12 @@ dependencies = [
  "tower-http 0.7.0",
  "tracing",
  "url",
- "uuid",
  "zeroize",
 ]
 
 [[package]]
 name = "stellar-agent-approval-ui"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4648,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-claimable"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4664,14 +4654,13 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-cli"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chromiumoxide",
  "clap",
  "ed25519-dalek",
- "flate2",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -4708,11 +4697,9 @@ dependencies = [
  "stellar-agent-webauthn-bridge",
  "stellar-agent-windows-identity",
  "stellar-agent-xdr-limits",
- "stellar-baselib",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "syn 2.0.118",
- "tar",
  "tempfile",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
@@ -4728,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-core"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -4775,7 +4762,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-defi"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "serde",
@@ -4797,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-defindex"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "serde",
@@ -4808,25 +4795,24 @@ dependencies = [
  "stellar-agent-network",
  "stellar-agent-smart-account",
  "stellar-agent-test-support",
- "stellar-agent-xdr-limits",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wiremock",
  "zeroize",
 ]
 
 [[package]]
 name = "stellar-agent-dex"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "serde",
  "serde_json",
  "serial_test",
- "sha2 0.11.0",
  "stellar-agent-core",
  "stellar-agent-defi",
  "stellar-agent-network",
@@ -4844,17 +4830,17 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-headless-keyring"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "directories",
  "keyring-core",
+ "libc",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
  "serial_test",
- "stellar-agent-core",
  "stellar-agent-headless-keyring",
  "stellar-agent-test-support",
  "stellar-agent-windows-identity",
@@ -4866,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-loopback-http"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "axum",
  "serde_json",
@@ -4877,7 +4863,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-mcp"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4924,7 +4910,6 @@ dependencies = [
  "stellar-agent-x402",
  "stellar-agent-x402-identity",
  "stellar-agent-xdr-limits",
- "stellar-baselib",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
  "tempfile",
@@ -4942,7 +4927,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-mcp-macros"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",
@@ -4953,7 +4938,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-mpp"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4993,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-network"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",
@@ -5048,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-nonce"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.13.0",
@@ -5057,19 +5042,20 @@ dependencies = [
  "serial_test",
  "sha2 0.11.0",
  "stellar-agent-core",
+ "stellar-agent-headless-keyring",
  "stellar-agent-network",
  "stellar-agent-nonce",
  "stellar-agent-test-support",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "zeroize",
 ]
 
 [[package]]
 name = "stellar-agent-pool"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5077,7 +5063,6 @@ dependencies = [
  "rand_core 0.6.4",
  "reqwest 0.12.28",
  "secrecy",
- "serde",
  "serde_json",
  "serial_test",
  "stellar-agent-core",
@@ -5096,7 +5081,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep10"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5108,6 +5093,7 @@ dependencies = [
  "sha2 0.11.0",
  "stellar-agent-core",
  "stellar-agent-network",
+ "stellar-agent-test-support",
  "stellar-agent-xdr-limits",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
@@ -5119,7 +5105,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep43"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5142,7 +5128,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep45"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5153,6 +5139,8 @@ dependencies = [
  "serial_test",
  "sha2 0.11.0",
  "stellar-agent-core",
+ "stellar-agent-network",
+ "stellar-agent-soroban-auth",
  "stellar-agent-xdr-limits",
  "stellar-strkey 1.0.0",
  "stellar-xdr 30.0.0",
@@ -5164,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep48"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5186,9 +5174,8 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep5"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
- "bip39",
  "ed25519-dalek",
  "hex",
  "hmac 0.13.0",
@@ -5201,13 +5188,12 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep53"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "stellar-agent-core",
  "stellar-agent-network",
- "stellar-agent-test-support",
  "stellar-strkey 1.0.0",
  "thiserror 2.0.21",
  "tokio",
@@ -5215,12 +5201,13 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-sep7"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "rand_core 0.6.4",
  "serde_json",
+ "stellar-agent-core",
  "stellar-agent-network",
  "stellar-agent-test-support",
  "stellar-agent-xdr-limits",
@@ -5234,14 +5221,13 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-smart-account"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bon",
  "ed25519-dalek",
  "hex",
- "openssl",
  "p256",
  "proptest",
  "rand_core 0.6.4",
@@ -5268,17 +5254,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webauthn-rs-core",
  "wiremock",
  "zeroize",
 ]
 
 [[package]]
 name = "stellar-agent-smart-account-acceptance"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "chromiumoxide",
@@ -5315,7 +5301,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-soroban-auth"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "serde_json",
  "sha2 0.11.0",
@@ -5326,7 +5312,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-stablecoin"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "ed25519-dalek",
  "rand_core 0.6.4",
@@ -5346,7 +5332,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-test-support"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5376,10 +5362,12 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-toolsets"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "serde",
  "serde_json",
+ "stellar-agent-core",
+ "stellar-agent-test-support",
  "tempfile",
  "thiserror 2.0.21",
  "yaml-rust2",
@@ -5387,7 +5375,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-toolsets-install"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -5412,10 +5400,9 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-toolsets-runtime"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "ed25519-dalek",
- "flate2",
  "serde",
  "serde_json",
  "serial_test",
@@ -5424,7 +5411,6 @@ dependencies = [
  "stellar-agent-toolsets",
  "stellar-agent-toolsets-install",
  "stellar-strkey 1.0.0",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -5433,13 +5419,12 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-webauthn-bridge"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "hex",
  "p256",
- "rand_core 0.6.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -5458,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-windows-identity"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -5466,7 +5451,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-x402"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5494,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-x402-identity"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5516,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "stellar-agent-xdr-limits"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "stellar-xdr 30.0.0",
 ]
@@ -6165,6 +6150,7 @@ dependencies = [
  "thread_local",
  "tracing",
  "tracing-core",
+ "tracing-log",
  "tracing-serde",
 ]
 
@@ -6232,6 +6218,12 @@ checksum = "e1b88fcfe09e89d3866a5c11019378088af2d24c3fbd4f0543f96b479ec90697"
 dependencies = [
  "version_check",
 ]
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"
@@ -6541,60 +6533,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webauthn-attestation-ca"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6475c0bbd1a3f04afaa3e98880408c5be61680c5e6bd3c6f8c250990d5d3e18e"
-dependencies = [
- "base64urlsafedata",
- "openssl",
- "openssl-sys",
- "serde",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "webauthn-rs-core"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "296d2d501feb715d80b8e186fb88bab1073bca17f460303a1013d17b673bea6a"
-dependencies = [
- "base64 0.21.7",
- "base64urlsafedata",
- "der-parser 9.0.0",
- "hex",
- "nom",
- "openssl",
- "openssl-sys",
- "rand 0.9.4",
- "rand_chacha 0.9.0",
- "serde",
- "serde_cbor_2",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
- "url",
- "uuid",
- "webauthn-attestation-ca",
- "webauthn-rs-proto",
- "x509-parser 0.16.0",
-]
-
-[[package]]
-name = "webauthn-rs-proto"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c37393beac9c1ed1ca6dbb30b1e01783fb316ab3a45d90ecd48c99052dd7ef1e"
-dependencies = [
- "base64 0.21.7",
- "base64urlsafedata",
- "serde",
- "serde_json",
- "url",
 ]
 
 [[package]]
@@ -7039,33 +6977,16 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "x509-parser"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcbc162f30700d6f3f82a24bf7cc62ffe7caea42c0b2cba8bf7f3ae50cf51f69"
-dependencies = [
- "asn1-rs 0.6.2",
- "data-encoding",
- "der-parser 9.0.0",
- "lazy_static",
- "nom",
- "oid-registry 0.7.1",
- "rusticata-macros",
- "thiserror 1.0.69",
- "time",
-]
-
-[[package]]
-name = "x509-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
- "asn1-rs 0.7.2",
+ "asn1-rs",
  "data-encoding",
- "der-parser 10.0.0",
+ "der-parser",
  "lazy_static",
  "nom",
- "oid-registry 0.8.1",
+ "oid-registry",
  "ring",
  "rusticata-macros",
  "thiserror 2.0.21",

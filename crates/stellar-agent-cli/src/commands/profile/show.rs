@@ -1,121 +1,57 @@
-//! `stellar-agent profile show <name>` prints a profile's resolved configuration.
+//! `profile show`: prints the settings that a profile resolves to, with the
+//! environment overrides applied, and its halt state.
 //!
-//! Loads the named profile with env-var overlays and prints a JSON envelope.
-//! The envelope also carries the profile's halt state: `halted`, `halted_at`,
-//! and `halt_reason`, plus `halt_marker_error` when a marker exists and cannot
-//! be read.
-//! URL fields are printed as scheme, host, and port only. Keyring entry
-//! references are printed as opaque `{service, account}` objects.
-//!
-//! # Output
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "version": 2,
-//!     "chain_id": "stellar:testnet",
-//!     "rpc_url": "https://soroban-testnet.stellar.org",
-//!     "network_passphrase": "Test SDF Network ; September 2015",
-//!     "mcp_signer_default": { "service": "...", "account": "..." },
-//!     "mcp_nonce_key_alias": { "service": "...", "account": "..." },
-//!     "cross_check_threshold_stroops": 10000000000000,
-//!     "audit_log_path": "...",
-//!     "mcp_disabled": false,
-//!     "halted": false,
-//!     "halted_at": null,
-//!     "halt_reason": null
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile is not found or cannot be loaded.
+//! URLs are printed as scheme, host and port only, because a path or a query
+//! can hold a provider key.
+//! [`Profile::redacted`](stellar_agent_core::profile::schema::Profile::redacted)
+//! does this.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::schema::RedactedProfile;
 
+use super::profile_target;
+use crate::common::help;
 use crate::common::render;
 
-/// Arguments for `stellar-agent profile show`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
-pub struct ShowArgs {
-    /// Profile name to display, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
-    pub name: Option<String>,
+pub(crate) struct ShowArgs {
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
+    name: Option<String>,
 
-    /// Profile name to display, flag form; an alternative to the positional
-    /// `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
+    profile: Option<String>,
 }
 
 impl ShowArgs {
-    /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload of `profile show`: the redacted profile and its halt
-/// state, flattened into one object.
 #[derive(Debug, Serialize)]
-struct ShowData<P: Serialize> {
+struct ShowData {
     #[serde(flatten)]
-    profile: P,
+    profile: RedactedProfile,
     #[serde(flatten)]
     halt: super::halt::HaltStateView,
 }
 
-/// Runs `stellar-agent profile show <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &ShowArgs) -> i32 {
+pub(super) fn run(args: &ShowArgs) -> i32 {
     // RECONCILIATION-EXEMPT, and the only exemption in this crate.
     //
-    // Every other production load routes through `common::profile_access`,
-    // which refuses a profile whose `policy_owner_key_id.service` names a
-    // different profile. This command exists to DISPLAY that field: the
-    // envelope below serialises the redacted view, `policy_owner_key_id`
-    // included, and it is what an operator reads to repair the mismatch.
-    // Reconciling here would make a mismatched profile impossible to inspect
-    // and leave the refusal's own recovery advice — "correct
-    // policy_owner_key_id.service" — uncompletable.
+    // The other commands refuse a profile whose `policy_owner_key_id.service`
+    // names a different profile. The operator needs this output to repair that
+    // field, so a refusal here would leave no way to inspect the mismatch.
     //
     // The exemption is safe because `show` performs no keyed operation: it
-    // opens no store, mints no key, signs nothing, and derives no per-profile
-    // path from the loaded contents. The halt marker it reports is located by
-    // the requested name, not by the loaded contents.
+    // opens no store, writes nothing, and derives no per-profile path from the
+    // loaded contents. The halt marker is located by the requested name.
     //
     // `crates/stellar-agent-cli/tests/cli/profile_reconciliation_discipline.rs`
     // pins this file as the sole allowlist entry.
@@ -134,10 +70,6 @@ pub async fn run(args: &ShowArgs) -> i32 {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -161,15 +93,15 @@ mod tests {
         args: ShowArgs,
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial_test::serial]
-    async fn show_not_found_returns_exit_1() {
+    fn show_not_found_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = ShowArgs {
             name: Some("__nonexistent_profile_for_tests__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),

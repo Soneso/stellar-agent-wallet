@@ -1,10 +1,14 @@
-//! Shared helpers for live testnet acceptance tests.
+//! Set-up steps for acceptance tests on the live testnet: new funded accounts,
+//! deployed contracts, and their transactions.
 //!
-//! This module is gated behind the `testnet-helpers` feature because it pulls
-//! live-network and Soroban dependencies that default `stellar-agent-test-support`
-//! users do not need.  It deliberately avoids depending on wallet crates that
-//! already use test-support in their own tests; callers provide those operations
-//! through small async closures.
+//! The wallet's crates use this crate in their own tests, so it cannot depend on
+//! them. A caller passes the wallet's functions as closures: `fetch_sequence`
+//! returns the current sequence number of an account, `sign_envelope` signs
+//! base64 XDR with a seed, and `submit_signed_xdr` submits it and waits until it
+//! is confirmed.
+//!
+//! The helpers write their progress to stderr, with addresses and hashes
+//! shortened.
 
 #![allow(
     clippy::print_stderr,
@@ -35,21 +39,18 @@ use stellar_baselib::{
 use stellar_rpc_client::Client;
 use zeroize::Zeroizing;
 
+use crate::signed_auth::verified_smart_account_entry;
+
 const BASE_FEE: u32 = 100;
 
-/// Number of attempts for the `retry_rpc!` macro.
-///
-/// Exposed so acceptance tests can reference the same constant when building
-/// log messages or assertions.
+/// The number of attempts of [`retry_rpc!`](crate::retry_rpc).
 pub const RETRY_RPC_ATTEMPTS: u32 = 3;
 
-/// Backoff duration in milliseconds between `retry_rpc!` attempts.
-///
-/// Exposed so acceptance tests can reference the same constant when building
-/// log messages or assertions.
+/// The pause between two attempts of [`retry_rpc!`](crate::retry_rpc), in
+/// milliseconds.
 pub const RETRY_RPC_BACKOFF_MS: u64 = 2_000;
 
-/// Error type used by live testnet helper plumbing.
+/// A failure of a helper, as text.
 #[derive(Debug)]
 pub struct TestnetHelperError {
     message: String,
@@ -71,52 +72,53 @@ impl fmt::Display for TestnetHelperError {
 
 impl Error for TestnetHelperError {}
 
-/// Result alias for live testnet helper functions.
+/// The result of a helper.
 pub type TestnetHelperResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-/// Deployment inputs generated and funded by [`deploy_funded_smart_account`].
+/// What [`deploy_funded_smart_account`] passes to the caller's deployment.
 pub struct DeploySmartAccountRequest<S> {
-    /// Test-specific environment variable label used by the deploy path.
+    /// The name of an environment variable for the deployer's key, as the caller
+    /// chose it.
     pub keypair_var_name: String,
-    /// Initial signer G-strkey to install in the smart account.
+    /// The `G...` address of the smart account's first signer.
     pub initial_signer: String,
-    /// Deployer G-strkey funded by Friendbot.
+    /// The `G...` address of the funded account that deploys and pays.
     pub deployer_g_strkey: String,
-    /// Deployer signer material in the caller's signer type.
+    /// The signer of that account.
     pub deployer_signer: S,
-    /// Random deployment salt.
+    /// A random salt, which makes the contract address new.
     pub salt: [u8; 32],
-    /// Network passphrase to pass through to the deploy path.
+    /// The network passphrase.
     pub network_passphrase: String,
-    /// RPC URL to pass through to the deploy path.
+    /// The RPC endpoint.
     pub rpc_url: String,
-    /// Timeout matching the existing live acceptance tests.
+    /// The time limit of the deployment.
     pub timeout: Duration,
-    /// Explicit deployment fee per operation in stroops.
+    /// The highest fee per operation, in stroops.
     pub fee_per_op_stroops: u32,
 }
 
-/// Minimal deployment output consumed by the shared helper.
+/// What the caller's deployment returns to [`deploy_funded_smart_account`].
 pub struct DeploySmartAccountOutcome {
-    /// The deployed smart-account C-strkey.
+    /// The `C...` address of the smart account.
     pub smart_account: String,
-    /// The deployment transaction hash, when the deploy path returned one.
+    /// The hash of the deployment transaction, if there is one.
     pub tx_hash: Option<String>,
 }
 
-/// A freshly deployed smart account and its initial signer.
+/// A new smart account and its first signer.
 pub struct DeployedSmartAccount<S> {
-    /// The deployed smart-account C-strkey.
+    /// The `C...` address of the smart account.
     pub wallet_c: String,
-    /// The G-strkey for the signer installed as the initial smart-account signer.
+    /// The `G...` address of the signer. This account is funded too.
     pub signer_g_strkey: String,
-    /// The software signer corresponding to [`Self::signer_g_strkey`].
+    /// The signer.
     pub signer: S,
-    /// The deployment transaction hash, when the deploy path returned one.
+    /// The hash of the deployment transaction, if there is one.
     pub deploy_tx_hash: Option<String>,
 }
 
-/// Redacts a Stellar strkey to first-5-last-5 for acceptance-test output.
+/// Shortens an address to its first and last five characters.
 #[must_use]
 pub fn redact_strkey(s: &str) -> String {
     if s.len() > 10 {
@@ -126,7 +128,7 @@ pub fn redact_strkey(s: &str) -> String {
     }
 }
 
-/// Redacts a transaction hash to first-8-last-8 for acceptance-test output.
+/// Shortens a transaction hash to its first and last eight characters.
 #[must_use]
 pub fn redact_hash(h: &str) -> String {
     if h.len() > 16 {
@@ -136,11 +138,11 @@ pub fn redact_hash(h: &str) -> String {
     }
 }
 
-/// Retries an async RPC operation with the acceptance-test retry cadence.
+/// Evaluates an async expression up to three times, until it returns `Ok`.
 ///
-/// Attempts [`RETRY_RPC_ATTEMPTS`] times with [`RETRY_RPC_BACKOFF_MS`] ms
-/// between retries.  This macro is intended for `testnet-helpers` consumers
-/// only; it must not be used in production code paths.
+/// Each attempt evaluates the whole expression again, so it has to be safe to
+/// repeat. Every kind of error is retried and printed to stderr in its `Debug`
+/// form, so the error must not contain a secret.
 #[macro_export]
 macro_rules! retry_rpc {
     ($expr:expr) => {{
@@ -171,15 +173,15 @@ macro_rules! retry_rpc {
     }};
 }
 
-/// Deploys a fresh smart account with a fresh software signer on testnet.
+/// Deploys a smart account with a new signer.
 ///
-/// The signer G-account and deployer G-account are both Friendbot-funded before
-/// deployment, matching the c10 pattern used by the live acceptance tests.
+/// Friendbot funds two new accounts for it: the signer and the deployer. Both
+/// seeds come from the random number generator of the system.
 ///
 /// # Errors
 ///
-/// Returns an error when Friendbot refuses either funding request or when the
-/// caller-provided deployment operation fails.
+/// Returns an error when an account does not become visible on the RPC endpoint or
+/// when `deploy` fails.
 pub async fn deploy_funded_smart_account<S, M, D, Fut>(
     log_prefix: &str,
     keypair_var_name: &str,
@@ -267,18 +269,18 @@ where
     })
 }
 
-/// Funds a smart-account C-address by transferring SAC balance from a fresh
-/// Friendbot-funded G-account.
+/// Sends an amount of native XLM to a contract from a new account that Friendbot
+/// funded.
 ///
-/// This is the eight-step XLM-SAC flow used by the on-chain acceptance tests:
-/// build invoke args, simulate, re-simulate with returned source-account auth
-/// entries, build the final envelope with resource fee, sign, submit, and
-/// confirm.
+/// `sac_contract` is the asset contract of XLM, and `amount` is in stroops.
+///
+/// `submit_signed_xdr` gets the same envelope up to three times when it fails. It
+/// has to accept a repeat of a transaction that the network took the first time.
 ///
 /// # Errors
 ///
-/// Returns an error when Friendbot funding, RPC fetch/simulate, XDR conversion,
-/// signing, or submission fails.
+/// Returns an error when the account does not become visible, or when a
+/// simulation, the signature, or the submission fails.
 #[allow(
     clippy::too_many_arguments,
     reason = "acceptance helper keeps test-specific network hooks explicit at call sites"
@@ -326,7 +328,7 @@ where
 
     let sac_invoke_args = build_sac_transfer_invoke(sac_contract, &funder_g, to_c_address, amount)?;
 
-    // Client::new defaults to a 30-second timeout, matching the acceptance-test RPC timeout requirement.
+    // `Client::new` sets a time limit of 30 seconds.
     let client = Client::new(rpc_url).map_err(|e| TestnetHelperError::new(e.to_string()))?;
 
     let op_no_auth = Operation {
@@ -346,8 +348,6 @@ where
     tx_builder.add_operation(op_no_auth);
     let tx_for_simulate = tx_builder.build_for_simulation();
 
-    // stellar-baselib 0.6.0 re-exports the workspace stellar_xdr directly, so
-    // to_envelope() returns a stellar_xdr::TransactionEnvelope — no bridge needed.
     let sim_envelope = tx_for_simulate
         .to_envelope()
         .map_err(|e| TestnetHelperError::new(e.to_string()))?;
@@ -359,18 +359,13 @@ where
             "SAC transfer simulate returned error: {err}"
         ))));
     }
-    // min_resource_fee is u64 in rpc-client 28 (deserialised from the JSON number-as-string
-    // field, defaulting to 0 when absent).  A value of 0 means the simulate response did not
-    // return resource fee information.
+    // The client reports 0 when the endpoint sent no fee.
     if sim_resp.min_resource_fee == 0 {
         return Err(Box::new(TestnetHelperError::new(
             "SAC transfer first simulate did not return min_resource_fee",
         )));
     }
 
-    // results()[0].auth contains the SorobanAuthorizationEntry values returned by the RPC.
-    // stellar-baselib 0.6.0 uses the same stellar_xdr as the workspace, so these entries
-    // can be embedded directly into the baselib Operation without a type bridge.
     let sim_results = sim_resp
         .results()
         .map_err(|e| TestnetHelperError::new(e.to_string()))?;
@@ -430,8 +425,6 @@ where
         ))
     })?;
 
-    // SorobanTransactionData from the re-simulate response is the same type as
-    // stellar_baselib::xdr::SorobanTransactionData (both are workspace stellar_xdr types).
     let transaction_data = resim_resp
         .transaction_data()
         .map_err(|e| TestnetHelperError::new(e.to_string()))?;
@@ -459,7 +452,6 @@ where
         .to_envelope()
         .map_err(|e| TestnetHelperError::new(format!("SAC transfer envelope build failed: {e}")))?;
 
-    // Serialise to base64; the wallet signer operates on base64 XDR strings.
     let unsigned_xdr = final_envelope
         .to_xdr_base64(Limits::none())
         .map_err(|e| TestnetHelperError::new(format!("envelope XDR base64 encode failed: {e}")))?;
@@ -471,24 +463,17 @@ where
     Ok(result)
 }
 
-/// Builds, signs, and submits a `CreateClaimableBalance` transaction for the
-/// native asset with a single claimant, then derives the created balance's
-/// canonical 72-hex id per CAP-23 (`HashIdPreimage::OpId`).
+/// Creates a claimable balance of native XLM for one claimant and returns its ID.
 ///
-/// Production code has no balance-creation path (`ClassicOpBuilder` only
-/// builds `ClaimClaimableBalance` — creating balances is not a wallet verb),
-/// so the envelope here is built directly with `stellar-baselib`.
-///
-/// Callers inject `fetch_sequence`, `sign_envelope`, and `submit_signed_xdr`
-/// rather than this module depending directly on `stellar-agent-network` —
-/// the same dependency-injection style [`fund_sac_balance`] uses, avoiding a
-/// dependency edge back onto a crate that already depends on
-/// `stellar-agent-test-support` in its own tests.
+/// The wallet itself can only claim a balance, so the transaction is built here.
+/// `None` for `predicate` lets the claimant claim at any time. The ID has 72 hex
+/// characters: eight zeros for the type, then the hash of CAP-23. It is computed
+/// here and not read from the network.
 ///
 /// # Errors
 ///
-/// Returns an error when the sequence fetch, envelope construction, signing,
-/// or submission fails.
+/// Returns an error when the sequence number cannot be fetched, or when the
+/// transaction cannot be built, signed, or submitted.
 #[allow(
     clippy::too_many_arguments,
     reason = "acceptance helper keeps test-specific network hooks explicit at call sites"
@@ -541,11 +526,9 @@ where
 
     submit_signed_xdr(signed_b64).await?;
 
-    // CAP-23 balance-id derivation: SHA-256 of the HashIdPreimage::OpId
-    // preimage built from the creator's account id, the tx's seq_num (the
-    // fetched sequence + 1 — `TransactionBuilder::build` increments the
-    // in-memory `Account` before rendering XDR), and the operation index
-    // (0 — a single-operation transaction).
+    // CAP-23 derives the ID from the source account, the sequence number of the
+    // transaction, and the index of the operation. The builder uses the fetched
+    // sequence number plus one.
     let creator_pubkey = stellar_strkey::ed25519::PublicKey::from_string(creator_g)
         .map_err(|e| TestnetHelperError::new(e.to_string()))?
         .0;
@@ -569,39 +552,36 @@ where
     ))
 }
 
-/// Outcome of a source-account-authorized invocation submitted by
-/// [`invoke_as_source_account`].
+/// The outcome of [`invoke_as_source_account`].
 pub struct SourceAccountInvocation<R> {
-    /// The invocation's return value as the simulation reported it.
+    /// The return value from the simulation, not from the confirmed transaction.
     pub return_value: ScVal,
-    /// The caller's submission result for the confirmed transaction.
+    /// What the caller's submission returned.
     pub submission: R,
-    /// The simulation's Soroban transaction data (footprint and resources),
-    /// attached unchanged to the submitted transaction.
+    /// The footprint and resources from the simulation, which the submitted
+    /// transaction carries unchanged.
     pub transaction_data: SorobanTransactionData,
 }
 
-/// Outcome of [`upload_and_create_contract`].
+/// The outcome of [`upload_and_create_contract`].
 pub struct UploadedContract<R> {
-    /// The created contract's C-strkey.
+    /// The `C...` address of the contract.
     pub contract: String,
-    /// SHA-256 of the uploaded Wasm, the hash the contract's executable names.
+    /// The SHA-256 digest of the WASM.
     pub wasm_hash: [u8; 32],
-    /// The upload transaction's submission result; `None` when a live code
-    /// entry for `wasm_hash` already existed and no upload was submitted.
+    /// What the submission of the upload returned, or `None` when the network
+    /// already had the WASM.
     pub upload: Option<R>,
-    /// The create transaction's submission result.
+    /// What the submission of the creation returned.
     pub create: R,
 }
 
-/// Returns the C-strkey of the contract `deployer` creates with `salt` on the
-/// network named by `network_passphrase`: the SHA-256 of the
-/// `HashIdPreimage::ContractId` preimage over the network id and
-/// `ContractIdPreimage::Address { deployer, salt }`.
+/// Returns the `C...` address of the contract that `deployer` creates with
+/// `salt`.
 ///
 /// # Errors
 ///
-/// Returns an error when the preimage cannot be XDR-encoded.
+/// Returns an error when `deployer` cannot be encoded.
 pub fn derive_contract_address(
     deployer: &ScAddress,
     salt: &[u8; 32],
@@ -622,22 +602,74 @@ pub fn derive_contract_address(
     Ok(format!("{}", stellar_strkey::Contract(contract_id)))
 }
 
-/// Parses a C-strkey into its `ScAddress::Contract`.
+/// Asserts that a confirmed transaction authorized a smart account in the
+/// `AddressV2` form.
+///
+/// It fetches the transaction, checks that the returned envelope has the hash
+/// `tx_hash`, and applies [`verified_smart_account_entry`] for the `G...`
+/// addresses `signers`.
+///
+/// # Panics
+///
+/// Panics if an address or the hash is not valid, if the endpoint returns no
+/// successful transaction, or if an assertion fails.
+#[allow(
+    clippy::expect_used,
+    reason = "a live acceptance assertion; the panic names the failed step"
+)]
+pub async fn assert_submitted_address_v2(
+    rpc_url: &str,
+    tx_hash: &str,
+    smart_account: &str,
+    signers: &[&str],
+    network_passphrase: &str,
+) {
+    let requested: Hash = tx_hash.parse().expect("a hex transaction hash");
+    let envelope = Client::new(rpc_url)
+        .expect("RPC client")
+        .get_transaction_polling(&requested, None)
+        .await
+        .expect("the transaction is confirmed")
+        .envelope
+        .expect("a confirmed transaction retains its envelope");
+    let network_id = Sha256::digest(network_passphrase.as_bytes()).into();
+    assert_eq!(
+        Hash(envelope.hash(network_id).expect("the envelope hashes")),
+        requested,
+        "the endpoint returned another transaction"
+    );
+    let signer_keys: Vec<[u8; 32]> = signers
+        .iter()
+        .map(|signer| {
+            stellar_strkey::ed25519::PublicKey::from_string(signer)
+                .expect("an account strkey")
+                .0
+        })
+        .collect();
+    verified_smart_account_entry(
+        &envelope,
+        &contract_scaddress(smart_account).expect("a contract strkey"),
+        network_passphrase,
+        &signer_keys,
+    );
+}
+
+/// Parses the `C...` address of a contract.
 ///
 /// # Errors
 ///
-/// Returns an error when `contract` is not a valid contract strkey.
+/// Returns an error when `contract` is not such an address.
 pub fn contract_scaddress(contract: &str) -> TestnetHelperResult<ScAddress> {
     let parsed = stellar_strkey::Contract::from_string(contract)
         .map_err(|e| TestnetHelperError::new(format!("invalid contract strkey: {e}")))?;
     Ok(ScAddress::Contract(ContractId(Hash(parsed.0))))
 }
 
-/// Parses a G-strkey into its `ScAddress::Account`.
+/// Parses the `G...` address of an account.
 ///
 /// # Errors
 ///
-/// Returns an error when `account` is not a valid ed25519 account strkey.
+/// Returns an error when `account` is not such an address.
 pub fn account_scaddress(account: &str) -> TestnetHelperResult<ScAddress> {
     let parsed = stellar_strkey::ed25519::PublicKey::from_string(account)
         .map_err(|e| TestnetHelperError::new(format!("invalid account strkey: {e}")))?;
@@ -646,27 +678,18 @@ pub fn account_scaddress(account: &str) -> TestnetHelperResult<ScAddress> {
     )))
 }
 
-/// Invokes `function_name` on `contract` with `args` in a transaction whose
-/// source account `source_g` is the only authorizer, and waits for it to
-/// confirm.
+/// Calls a contract function that needs no authorization but that of the
+/// transaction source.
 ///
-/// The transaction is simulated once; every authorization entry the
-/// simulation requires must carry source-account credentials, which the
-/// envelope signature satisfies, so a call needing any other authorizer is
-/// refused before signing. The simulation's transaction data and resource fee
-/// are attached unchanged. This drives contract functions that no wallet verb
-/// reaches, such as test-infrastructure contracts.
-///
-/// Callers inject `fetch_sequence`, `sign_envelope` and `submit_signed_xdr`,
-/// the dependency-injection style [`fund_sac_balance`] uses, so this module
-/// takes no dependency on the wallet crates that use it in their tests.
+/// It reaches functions that the wallet does not offer, such as those of a test
+/// contract. A call that needs another authorization is refused before it is
+/// signed.
 ///
 /// # Errors
 ///
-/// Returns an error when the contract strkey is invalid, the sequence fetch,
-/// simulation, signing or submission fails, the simulation reports an error
-/// or a required restoration, or it requires a non-source-account
-/// authorization.
+/// Returns an error when `contract` or `function_name` is not valid, or when the
+/// simulation, the signature, or the submission fails. A simulation also counts
+/// as failed when archived entries have to be restored first.
 #[allow(
     clippy::too_many_arguments,
     reason = "acceptance helper keeps test-specific network hooks explicit at call sites"
@@ -714,19 +737,18 @@ where
     .await
 }
 
-/// Uploads `wasm` (skipped when a live code entry for its hash already
-/// exists) and creates a contract from it with `CreateContractV2`, deployer
-/// `deployer_g`, `salt` and `constructor_args`, in two source-account-signed
-/// transactions.
+/// Uploads a WASM and creates a contract from it, paid and signed by
+/// `deployer_g`.
 ///
-/// The created address is checked against [`derive_contract_address`] and
-/// the upload's returned hash against the Wasm's SHA-256.
+/// It skips the upload when the network has a live entry for the WASM. The hash
+/// and the address that the simulations return have to equal the values computed
+/// here.
 ///
 /// # Errors
 ///
-/// Returns an error when any RPC call, simulation, signing or submission
-/// fails, or when the upload or create return value differs from the
-/// locally derived hash or address.
+/// Returns an error when a request, a simulation, a signature, or a submission
+/// fails, or when the hash or the address differs. The upload can already be on
+/// the network then, and also the contract.
 #[allow(
     clippy::too_many_arguments,
     reason = "acceptance helper keeps test-specific network hooks explicit at call sites"
@@ -842,9 +864,7 @@ where
     })
 }
 
-/// Simulates `host_function` from `source_g`, attaches the simulation's
-/// source-account authorization entries, transaction data and resource fee,
-/// signs, and submits once.
+/// Simulates `host_function` from `source_g`, then signs and submits it once.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared body of the source-account helpers; the hooks stay explicit"
@@ -964,38 +984,27 @@ where
     })
 }
 
-/// Bound on existence-check polls per confirm-wait round in
-/// [`fund_with_friendbot`].
 const FRIENDBOT_CONFIRM_POLLS: u32 = 30;
 
-/// Delay between existence-check polls in [`fund_with_friendbot`]'s
-/// confirm-wait (30 polls × 500ms ≈ 15s per round).
 const FRIENDBOT_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The bounds of one Friendbot funding request: how many attempts start, how
-/// long each may take, the pauses before the second and the third, and the
-/// total time every attempt and pause share.
 struct FriendbotRetryPolicy {
-    /// Attempts that may start, the first included.
     attempts: u32,
-    /// The longest one attempt may take, from connection through the body.
+    /// The limit of one attempt, from the connection to the end of the body.
     attempt_timeout: Duration,
-    /// The pause before the second attempt, then the pause before every later
-    /// one.
+    /// The pause before the second attempt, and the one before each later attempt.
     backoffs: [Duration; 2],
-    /// The total time of one invocation, attempts and pauses included.
+    /// The limit of all attempts and pauses together.
     deadline: Duration,
 }
 
 impl FriendbotRetryPolicy {
-    /// The pause before the attempt that follows `started` attempts.
     fn backoff_after(&self, started: u32) -> Duration {
         let [first, later] = self.backoffs;
         if started <= 1 { first } else { later }
     }
 }
 
-/// The bounds of every live Friendbot funding request.
 const FRIENDBOT_RETRY: FriendbotRetryPolicy = FriendbotRetryPolicy {
     attempts: 3,
     attempt_timeout: Duration::from_secs(20),
@@ -1003,63 +1012,45 @@ const FRIENDBOT_RETRY: FriendbotRetryPolicy = FriendbotRetryPolicy {
     deadline: Duration::from_secs(65),
 };
 
-/// The bytes of a failure body [`friendbot_fund`] retains and inspects.
 const FRIENDBOT_FAILURE_BODY_LIMIT: usize = 512;
 
-/// Issues a Friendbot funding GET and returns the last response or error.
+/// Sends a funding request to Friendbot and returns the last response.
 ///
-/// The funding request retries send failures and server errors within three
-/// attempts and one total deadline. Each attempt opens a new connection and
-/// takes at most 20 seconds, or the time left of the 65 second deadline when
-/// that is shorter, from connection through the response body. The pauses
-/// before the second and the third attempt are 250 and 500 milliseconds, and
-/// they count against the same deadline. No attempt starts once the deadline
-/// has passed, the first attempt included.
+/// A send error or a 5xx status leads to another attempt while time is left, up to
+/// three in total. An attempt takes at most 20 seconds, and all attempts with their
+/// pauses take at most 65 seconds. Each attempt opens a new connection.
 ///
-/// A response that receives no further retry returns with its body unread.
-/// That covers every status below 500, and a 5xx response the attempt count
-/// or the deadline leaves without a further attempt. The response keeps the
-/// attempt's timeout while the caller reads its body. A caller that cannot
-/// read the body gets no new request.
-///
-/// URL parsing and client construction failures return before any request
-/// starts.
+/// Any status can come back, so check it. The body is unread, and its attempt's
+/// time limit still applies to it. If the body cannot be read, no new request
+/// follows.
 ///
 /// # Errors
 ///
-/// [`FriendbotRequestError::Request`] with the HTTP client's error when the
-/// URL does not parse or the client cannot be built, and with the last
-/// attempt's error when every attempt failed to send, a timeout included.
-/// [`FriendbotRequestError::DeadlineElapsed`] when the deadline passed before
-/// the first attempt could start.
+/// - [`FriendbotRequestError::Request`] when the URL is not valid, the client
+///   cannot be built, or the last attempt failed to send.
+/// - [`FriendbotRequestError::DeadlineElapsed`] when the time was over before the
+///   first attempt.
 pub async fn friendbot_funding_request(
     url: impl reqwest::IntoUrl,
 ) -> Result<reqwest::Response, FriendbotRequestError> {
     friendbot_request_with_policy(url, &FRIENDBOT_RETRY).await.0
 }
 
-/// Funds an account through the Friendbot request at `url`, a URL that
-/// carries the account as its `addr` query parameter.
+/// Funds the account that `url` names in its query parameter `addr`.
 ///
-/// Funding succeeds on a successful HTTP status or a 400 response whose
-/// bounded body reports that the account is already funded. The request
-/// follows the retry policy of [`friendbot_funding_request`].
-///
-/// Failure diagnostics include the attempt count, the final status or
-/// transport cause, and at most 512 bytes of the final body. The helper reads
-/// failure bodies within the response timeout, and keeps the bytes it read
-/// when the body ends in an error.
+/// It sends the request as [`friendbot_funding_request`] does. An answer of 400
+/// also counts as success when the first 512 bytes of its body contain
+/// `already funded` or `createAccountAlreadyExist`, in any ASCII case. Success does
+/// not mean that an RPC endpoint already shows the account; see
+/// [`poll_until_visible`].
 ///
 /// # Errors
 ///
-/// [`FriendbotFundingError`] when the URL or the client cannot be built,
-/// every attempt failed to send, the deadline passed before the first attempt,
-/// or the final response is neither successful nor an already funded 400.
+/// Returns an error when the request fails or has any other answer.
 pub async fn friendbot_fund(url: &str) -> Result<(), FriendbotFundingError> {
     friendbot_fund_with_policy(url, &FRIENDBOT_RETRY).await
 }
 
-/// [`friendbot_fund`] under `policy`.
 async fn friendbot_fund_with_policy(
     url: &str,
     policy: &FriendbotRetryPolicy,
@@ -1094,8 +1085,7 @@ async fn friendbot_fund_with_policy(
     })
 }
 
-/// Reads at most [`FRIENDBOT_FAILURE_BODY_LIMIT`] bytes of `response`'s body,
-/// chunk by chunk, and keeps what arrived when the body ends in an error.
+/// Returns the start of the body, or what arrived of it before an error.
 async fn read_failure_body_prefix(response: &mut reqwest::Response) -> Vec<u8> {
     let mut prefix = Vec::new();
     while prefix.len() < FRIENDBOT_FAILURE_BODY_LIMIT {
@@ -1110,27 +1100,13 @@ async fn read_failure_body_prefix(response: &mut reqwest::Response) -> Vec<u8> {
     prefix
 }
 
-/// Whether the body contains `already funded` or `createAccountAlreadyExist`,
-/// compared without regard to ASCII case.
-///
-/// Its twin is `reports_already_funded` in `stellar-agent-network`'s
-/// Friendbot module, which production funding uses; both keep one rule.
+/// `reports_already_funded` in the Friendbot module of `stellar-agent-network`
+/// applies the same rule for the wallet. Change both together.
 fn reports_already_funded(body: &[u8]) -> bool {
     let body = String::from_utf8_lossy(body).to_ascii_lowercase();
     body.contains("already funded") || body.contains("createaccountalreadyexist")
 }
 
-/// Runs the Friendbot request at `url` under `policy` and returns the last
-/// outcome with the number of attempts that started.
-///
-/// The client is built once, without idle connections, so every attempt
-/// connects anew. A send error and a 5xx status permit another attempt while
-/// the attempt count and the deadline allow one; every other response ends
-/// the run unread. The deadline is checked before every attempt, the first
-/// included, and before the count rises. A deadline that has passed returns
-/// the latest outcome, or [`FriendbotRequestError::DeadlineElapsed`] when no
-/// attempt started. An earlier response is dropped unread before the next
-/// attempt starts.
 async fn friendbot_request_with_policy(
     url: impl reqwest::IntoUrl,
     policy: &FriendbotRetryPolicy,
@@ -1167,8 +1143,7 @@ async fn friendbot_request_with_policy(
         if !retryable || attempts >= policy.attempts {
             return (outcome, attempts);
         }
-        // The pause counts against the deadline: a pause that would end at or
-        // after it returns this outcome without sleeping.
+        // A pause that would last to the deadline is not worth waiting for.
         let resume = tokio::time::Instant::now() + policy.backoff_after(attempts);
         if resume >= deadline {
             return (outcome, attempts);
@@ -1178,14 +1153,13 @@ async fn friendbot_request_with_policy(
     }
 }
 
-/// Why [`friendbot_funding_request`] returned no response.
+/// Why a funding request to Friendbot has no response.
 #[derive(Debug)]
 pub enum FriendbotRequestError {
-    /// The HTTP client's error: the URL did not parse, the client could not
-    /// be built, or the last attempt failed to send.
+    /// The URL is not valid, the client could not be built, or the last attempt
+    /// failed to send.
     Request(reqwest::Error),
-    /// The deadline passed before the first attempt could start, so no
-    /// request was sent.
+    /// The time was over before the first attempt, so nothing was sent.
     DeadlineElapsed,
 }
 
@@ -1207,42 +1181,31 @@ impl Error for FriendbotRequestError {
     }
 }
 
-/// The text of a deadline that passed before the first Friendbot attempt.
 const DEADLINE_ELAPSED_BEFORE_FIRST_ATTEMPT: &str =
     "the Friendbot request deadline elapsed before the first attempt started";
 
-/// Why [`friendbot_fund`] did not fund the account.
+/// Why Friendbot did not fund an account.
 ///
-/// It carries the number of attempts that started, the final status or
-/// transport cause or the deadline that passed before the first attempt, and
-/// at most 512 bytes of the final response body. Its
-/// `Display` and `Debug` forms show all three.
+/// Its text has the number of attempts, the cause, and at most 512 bytes of the
+/// last answer.
 pub struct FriendbotFundingError {
     attempts: u32,
     cause: FundingCause,
     body: FailureBody,
 }
 
-/// The final outcome of a failed funding request.
 enum FundingCause {
-    /// The final response's status, neither successful nor an already funded
-    /// 400.
     Status(reqwest::StatusCode),
-    /// The final error of the request, or of the URL or client construction.
     Transport(reqwest::Error),
-    /// The deadline passed before the first attempt could start.
     DeadlineElapsed,
 }
 
-/// The retained part of the final response body.
 enum FailureBody {
-    /// No response arrived, so no body exists.
+    /// No answer arrived.
     Unavailable,
-    /// At most [`FRIENDBOT_FAILURE_BODY_LIMIT`] bytes of the body.
     Prefix(Vec<u8>),
 }
 
-/// The error and every source beneath it, joined by `": "`.
 fn error_chain(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
     let mut source = Error::source(error);
@@ -1329,19 +1292,12 @@ impl Error for FriendbotFundingError {
     }
 }
 
-/// Requests Friendbot funding for `account_id`, then confirms the account
-/// became visible on `rpc_url` before returning.
+/// Funds an account and waits until `rpc_url` shows it.
 ///
-/// The funding REQUESTS are best-effort; on-RPC visibility is the sole pass
-/// criterion. This shape covers three environmental flakes without weakening
-/// the check. First, Friendbot accepts a request whose transaction fails to
-/// land under load (the `TxNoAccount` class). Second, the HTTP request times
-/// out while Friendbot may still process it. Third, a re-request reaches an
-/// account that landed late. Friendbot answers it with an already funded 400,
-/// which [`request_friendbot_funding`] counts as funded. After one bounded
-/// confirm-wait the funding is re-requested ONCE and a second bounded wait runs
-/// before giving up. A flow whose account never becomes visible fails, so a
-/// persistent Friendbot outage never becomes a pass.
+/// Only the visible account counts. A failed request is no failure yet, because
+/// Friendbot can still have processed it. An accepted request is no success yet,
+/// because its transaction can fail under load. The account is therefore
+/// requested once more when it does not appear.
 async fn fund_with_friendbot(
     friendbot_url: &str,
     rpc_url: &str,
@@ -1356,7 +1312,8 @@ async fn fund_with_friendbot(
             "{label}: Friendbot request failed ({e}); polling visibility before one re-request"
         );
     }
-    if wait_for_account_visible(&client, account_id).await {
+    let visible = || async { client.get_account(account_id).await.is_ok() };
+    if poll_until_visible(visible).await {
         return Ok(());
     }
 
@@ -1366,7 +1323,7 @@ async fn fund_with_friendbot(
     if let Err(e) = request_friendbot_funding(friendbot_url, account_id, label).await {
         eprintln!("{label}: Friendbot re-request failed ({e}); final visibility poll decides");
     }
-    if wait_for_account_visible(&client, account_id).await {
+    if poll_until_visible(visible).await {
         return Ok(());
     }
 
@@ -1375,21 +1332,6 @@ async fn fund_with_friendbot(
     ))))
 }
 
-/// Requests Friendbot funding for `account_id` through [`friendbot_fund`] at
-/// `{friendbot_url}?addr={account_id}`. It does not confirm that the account
-/// became visible; [`fund_with_friendbot`] runs the confirm-wait.
-///
-/// The request counts as funded on a successful HTTP status. Friendbot answers
-/// an account that already exists with a 400 response. Such a 400 counts as
-/// funded when its bounded body reports `already funded` or
-/// `createAccountAlreadyExist`, compared without regard to ASCII case.
-///
-/// # Errors
-///
-/// Every other outcome is an error. Its text is `Friendbot must fund {label}: `
-/// followed by the [`FriendbotFundingError`] display. That display names the
-/// attempt count and the cause: the final status, the transport error, or the
-/// elapsed deadline. It adds the bounded body prefix when a response arrived.
 async fn request_friendbot_funding(
     friendbot_url: &str,
     account_id: &str,
@@ -1404,14 +1346,20 @@ async fn request_friendbot_funding(
         })
 }
 
-/// Polls `account_id`'s presence on `client`, bounded by
-/// [`FRIENDBOT_CONFIRM_POLLS`] / [`FRIENDBOT_CONFIRM_POLL_INTERVAL`].
-async fn wait_for_account_visible(client: &stellar_rpc_client::Client, account_id: &str) -> bool {
+/// Polls `visible` until it returns true, and returns whether it did.
+///
+/// It polls at most 30 times, with a pause of 500 milliseconds between two polls. A
+/// full wait is about 15 seconds plus the time of `visible` itself.
+pub async fn poll_until_visible<F, Fut>(visible: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
     for attempt in 0..FRIENDBOT_CONFIRM_POLLS {
         if attempt > 0 {
             tokio::time::sleep(FRIENDBOT_CONFIRM_POLL_INTERVAL).await;
         }
-        if client.get_account(account_id).await.is_ok() {
+        if visible().await {
             return true;
         }
     }
@@ -1430,6 +1378,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::signed_auth::{address_v2_payload, rule_bound_digest};
+    use ed25519_dalek::Signer as _;
+    use stellar_baselib::xdr::{
+        Memo, MuxedAccount, Preconditions, ScMapEntry, SorobanAddressCredentials,
+        SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Transaction, TransactionEnvelope,
+        TransactionExt, TransactionV1Envelope,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -1444,16 +1399,12 @@ mod tests {
     const ACCOUNT_EXISTS_UPPER: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nContent-Length: 129\r\n\r\n\
         {\"type\":\"https://stellar.org/horizon-errors/bad_request\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"CREATEACCOUNTALREADYEXIST\"}";
 
-    /// What the fixture does with one request, chosen by the request's
-    /// position among all requests the fixture received.
     #[derive(Clone)]
     enum Answer {
-        /// Writes these bytes and keeps the connection open; no bytes leave
-        /// the request unanswered.
+        /// Writes these bytes and keeps the connection open. Without bytes, the
+        /// request stays unanswered.
         Bytes(Vec<u8>),
-        /// Closes the connection without an answer.
         Close,
-        /// Resets the connection without an answer.
         Reset,
     }
 
@@ -1465,9 +1416,6 @@ mod tests {
         Answer::Bytes(Vec::new())
     }
 
-    /// Accepted connections, the connection of every request, and every
-    /// connection the client closed with the instant the fixture saw it
-    /// close, in arrival order.
     #[derive(Default)]
     struct Record {
         connections: Vec<Instant>,
@@ -1475,8 +1423,7 @@ mod tests {
         closed: Vec<(usize, Instant)>,
     }
 
-    /// A loopback Friendbot that answers each request from a script and keeps
-    /// every accepted connection open until the client closes it.
+    /// A local Friendbot that answers from a script.
     struct Friendbot {
         url: String,
         record: Arc<Mutex<Record>>,
@@ -1496,8 +1443,7 @@ mod tests {
             self.record.lock().expect("record").closed.clone()
         }
 
-        /// The fixture's URL without the `addr` query, the form
-        /// [`request_friendbot_funding`] receives.
+        /// The URL without the query.
         fn base_url(&self) -> &str {
             self.url
                 .strip_suffix(&format!("?addr={FIXTURE_ACCOUNT}"))
@@ -1505,7 +1451,6 @@ mod tests {
         }
     }
 
-    /// The account every fixture request carries in its `addr` query.
     const FIXTURE_ACCOUNT: &str = "test-account";
 
     impl Drop for Friendbot {
@@ -1518,8 +1463,7 @@ mod tests {
         format!("http://{address}/?addr={FIXTURE_ACCOUNT}")
     }
 
-    /// Serves `answers` on a new loopback listener. A request beyond the
-    /// script receives the last answer.
+    /// Starts the server. The last answer repeats for each request after it.
     async fn friendbot_serving(answers: Vec<Answer>) -> Friendbot {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1556,8 +1500,6 @@ mod tests {
         }
     }
 
-    /// Answers every request on `socket` until the client closes it or an
-    /// answer ends the connection.
     async fn answer_connection(
         mut socket: TcpStream,
         connection: usize,
@@ -1605,7 +1547,174 @@ mod tests {
         }
     }
 
-    /// Each request receives `response`.
+    const PASSPHRASE: &str = "Test SDF Network ; September 2015";
+
+    fn smart_account() -> stellar_strkey::Contract {
+        stellar_strkey::Contract([0x57; 32])
+    }
+
+    fn rule_signer() -> SigningKey {
+        SigningKey::from_bytes(&[0x61; 32])
+    }
+
+    /// A contract call with the entry of the smart account, signed by
+    /// [`rule_signer`].
+    fn smart_account_envelope(sequence: i64) -> TransactionEnvelope {
+        let call = InvokeContractArgs {
+            contract_address: ScAddress::Contract(ContractId(Hash([0x30; 32]))),
+            function_name: symbol("ping"),
+            args: VecM::default(),
+        };
+        let root_invocation = SorobanAuthorizedInvocation {
+            function: SorobanAuthorizedFunction::ContractFn(call.clone()),
+            sub_invocations: VecM::default(),
+        };
+        let mut credentials = SorobanAddressCredentials {
+            address: ScAddress::Contract(ContractId(Hash(smart_account().0))),
+            nonce: 7,
+            signature_expiration_ledger: 100,
+            signature: ScVal::Void,
+        };
+        let rule_ids = ScVal::Vec(Some(vec![ScVal::U32(0)].try_into().expect("rule IDs")));
+        let digest = rule_bound_digest(
+            address_v2_payload(PASSPHRASE, &credentials, &root_invocation),
+            &rule_ids,
+        );
+        let signer = ScMapEntry {
+            key: ScVal::Vec(Some(
+                vec![
+                    ScVal::Symbol(symbol("External")),
+                    ScVal::Address(ScAddress::Contract(ContractId(Hash([0xC1; 32])))),
+                    sc_bytes(rule_signer().verifying_key().as_bytes()),
+                ]
+                .try_into()
+                .expect("signer key"),
+            )),
+            val: sc_bytes(&rule_signer().sign(&digest).to_bytes()),
+        };
+        let fields = [
+            ("context_rule_ids", rule_ids),
+            (
+                "signers",
+                ScVal::Map(Some(vec![signer].try_into().expect("signers"))),
+            ),
+        ]
+        .map(|(name, val)| ScMapEntry {
+            key: ScVal::Symbol(symbol(name)),
+            val,
+        });
+        credentials.signature = ScVal::Map(Some(fields.to_vec().try_into().expect("payload")));
+        TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Uint256([1; 32])),
+                fee: 100,
+                seq_num: SequenceNumber(sequence),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: vec![Operation {
+                    source_account: None,
+                    body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                        host_function: HostFunction::InvokeContract(call),
+                        auth: vec![SorobanAuthorizationEntry {
+                            credentials: SorobanCredentials::AddressV2(credentials),
+                            root_invocation,
+                        }]
+                        .try_into()
+                        .expect("one entry"),
+                    }),
+                }]
+                .try_into()
+                .expect("one operation"),
+                ext: TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        })
+    }
+
+    fn symbol(name: &str) -> ScSymbol {
+        ScSymbol::try_from(name).expect("a symbol")
+    }
+
+    fn sc_bytes(bytes: &[u8]) -> ScVal {
+        ScVal::Bytes(ScBytes(bytes.to_vec().try_into().expect("bytes")))
+    }
+
+    /// A server that answers one `getTransaction` request with `envelope`.
+    async fn rpc_returning(envelope: &TransactionEnvelope) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        // A new client gives its first request the ID 0.
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":0,"result":{{"status":"SUCCESS","ledger":1,"latestLedger":1,"oldestLedger":1,"envelopeXdr":"{}"}}}}"#,
+            envelope
+                .to_xdr_base64(Limits::none())
+                .expect("envelope XDR")
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = Vec::new();
+            while !request.ends_with(b"}}") {
+                assert_ne!(
+                    socket.read_buf(&mut request).await.expect("read request"),
+                    0,
+                    "the request is complete"
+                );
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+        url
+    }
+
+    /// The entry in the wrong envelope is valid, so only the hash shows the error.
+    #[tokio::test]
+    async fn a_fetched_envelope_of_another_transaction_is_refused() {
+        let requested = smart_account_envelope(1);
+        let other = smart_account_envelope(2);
+        let tx_hash = Hash(
+            requested
+                .hash(Sha256::digest(PASSPHRASE).into())
+                .expect("the envelope hashes"),
+        )
+        .to_string();
+        let signer = stellar_strkey::ed25519::PublicKey(rule_signer().verifying_key().to_bytes())
+            .to_string();
+        let check = |url: String| {
+            let (tx_hash, signer) = (tx_hash.clone(), signer.clone());
+            tokio::spawn(async move {
+                assert_submitted_address_v2(
+                    &url,
+                    &tx_hash,
+                    smart_account().to_string().as_str(),
+                    &[signer.as_str()],
+                    PASSPHRASE,
+                )
+                .await;
+            })
+        };
+
+        check(rpc_returning(&requested).await)
+            .await
+            .expect("the requested envelope passes");
+        let panic = check(rpc_returning(&other).await)
+            .await
+            .expect_err("another envelope is refused")
+            .into_panic();
+        let message = panic.downcast_ref::<String>().expect("a panic message");
+        assert!(
+            message.contains("the endpoint returned another transaction"),
+            "{message}"
+        );
+    }
+
     async fn friendbot_response(response: &'static [u8]) -> (String, Friendbot) {
         let friendbot = friendbot_serving(vec![bytes(response)]).await;
         (friendbot.url.clone(), friendbot)
@@ -1625,7 +1734,6 @@ mod tests {
         }
     }
 
-    /// A policy whose pauses keep the tests short.
     fn quick() -> FriendbotRetryPolicy {
         policy(3, 2_000, [50, 50], 10_000)
     }
@@ -1634,7 +1742,6 @@ mod tests {
         outcome.expect("HTTP response").status()
     }
 
-    /// The HTTP client's error of an outcome that holds no response.
     fn request_error(
         outcome: Result<reqwest::Response, FriendbotRequestError>,
         context: &str,
@@ -1690,46 +1797,15 @@ mod tests {
         }
     }
 
-    /// A timed out attempt is followed, after the first pause, by a second
-    /// one on a new connection.
-    ///
-    /// The clock is paused and held, so it stands at the call's start, where
-    /// the first attempt arms its timeout, until the test advances it. Each
-    /// bound is proved by the call's own wake: one tick before the bound the
-    /// call is parked and has not woken since it parked in the state the
-    /// bound follows, and after the last tick its first wake reads the bound.
-    /// That wake precedes the I/O it leads to: the close of the stalled
-    /// connection, read at the timeout, and the second connection, read at
-    /// the end of the pause.
+    /// The clock is paused and held, so only the test moves it. `wake_at` proves
+    /// each limit by the wake of the call. The wake comes before the I/O that it
+    /// causes, so the test waits for the closed connection after the timeout and
+    /// for the new one after the pause.
     #[tokio::test(start_paused = true)]
     async fn friendbot_timeout_retries_then_succeeds() {
-        use crate::timing::{ClockHold, Probe, drive_call, wait_until};
+        use crate::timing::{ClockHold, drive_call, wait_until, wake_at};
         const TIMEOUT: Duration = Duration::from_millis(150);
         const PAUSE: Duration = Duration::from_millis(200);
-        const TICK: Duration = Duration::from_millis(1);
-
-        /// Moves the held clock onto `at` through the barrier above; `early`
-        /// runs at one tick before `at`.
-        async fn wake_at(probe: &Probe, at: Instant, what: &str, early: impl FnOnce()) {
-            wait_until("the call parks before the clock moves", || probe.parked()).await;
-            let woken = probe.wakes().len();
-            tokio::time::advance(at - TICK - Instant::now()).await;
-            // A call that ended early never parks again; the check below
-            // reports its wake.
-            wait_until("the call parks one tick before the bound", || {
-                probe.parked() || probe.finished()
-            })
-            .await;
-            let woke_early = probe.wakes().split_off(woken);
-            assert!(
-                woke_early.is_empty(),
-                "the call woke at {woke_early:?}, before {what} at {at:?}"
-            );
-            early();
-            tokio::time::advance(TICK).await;
-            wait_until(what, || probe.wakes().len() > woken).await;
-            assert_eq!(probe.wakes()[woken], at, "{what} wakes the call");
-        }
 
         let _hold = ClockHold::new();
         let friendbot = friendbot_serving(vec![stall(), bytes(OK)]).await;
@@ -1780,7 +1856,6 @@ mod tests {
         assert_eq!(friendbot.requests(), [0, 1]);
     }
 
-    /// A refused connection is followed by a second attempt.
     #[tokio::test]
     async fn friendbot_connection_error_retries_then_succeeds() {
         let probe = TcpListener::bind("127.0.0.1:0")
@@ -1793,8 +1868,7 @@ mod tests {
 
         let ((outcome, attempts), friendbot) =
             tokio::join!(friendbot_request_with_policy(&url, &retry), async {
-                // The first attempt meets no listener; the second meets this
-                // one.
+                // The first attempt finds no listener, the second one finds this.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let listener = TcpListener::bind(address).await.expect("bind again");
                 serve(listener, vec![bytes(OK)])
@@ -1805,7 +1879,6 @@ mod tests {
         assert_eq!(friendbot.requests(), [0], "the listener sees the second");
     }
 
-    /// A connection reset after the request was sent is retried.
     #[tokio::test]
     async fn friendbot_reset_after_send_retries_then_succeeds() {
         let friendbot = friendbot_serving(vec![Answer::Reset, bytes(OK)]).await;
@@ -1828,8 +1901,6 @@ mod tests {
         assert_eq!(friendbot.requests(), [0, 1]);
     }
 
-    /// A status below 500 ends the run on its first answer, its body still
-    /// unread for the caller.
     #[tokio::test]
     async fn friendbot_other_client_errors_stop() {
         for (status, response) in [
@@ -1883,8 +1954,6 @@ mod tests {
         }
     }
 
-    /// The third failure ends the run, and the error reports it, not the
-    /// first.
     #[tokio::test]
     async fn friendbot_attempt_limit_keeps_last_failure() {
         let friendbot = friendbot_serving(vec![Answer::Close, stall(), stall(), bytes(OK)]).await;
@@ -1916,8 +1985,6 @@ mod tests {
         assert!(debug.contains("body: Unavailable"), "{debug}");
     }
 
-    /// A pause that would end past the deadline starts no further attempt and
-    /// keeps the failure before it, and the call returns without that pause.
     #[tokio::test]
     async fn friendbot_total_deadline_includes_backoff() {
         let friendbot = friendbot_serving(vec![stall(), bytes(OK)]).await;
@@ -1937,8 +2004,6 @@ mod tests {
         );
     }
 
-    /// A deadline that has passed before the first attempt starts no attempt,
-    /// and the error names the elapsed deadline.
     #[tokio::test]
     async fn friendbot_expired_deadline_starts_no_attempt() {
         let friendbot = friendbot_serving(vec![bytes(OK)]).await;
@@ -1970,7 +2035,6 @@ mod tests {
         assert!(friendbot.requests().is_empty(), "no request is sent");
     }
 
-    /// The last attempt receives only the time the deadline leaves.
     #[tokio::test]
     async fn friendbot_remaining_budget_bounds_request() {
         let friendbot = friendbot_serving(vec![bytes(BUSY), bytes(BUSY), stall()]).await;
@@ -1994,8 +2058,7 @@ mod tests {
         );
     }
 
-    /// Every attempt opens its own connection: a reusable connection after a
-    /// complete 503 answer carries no second request.
+    /// The complete 503 answer would let a client reuse the connection.
     #[tokio::test]
     async fn friendbot_retries_use_fresh_connections() {
         let friendbot = friendbot_serving(vec![bytes(BUSY), bytes(OK)]).await;
@@ -2065,7 +2128,6 @@ mod tests {
         assert_eq!(friendbot.requests(), [0, 1], "two attempts");
     }
 
-    /// Only the first 512 bytes of a failure body are kept and inspected.
     #[tokio::test]
     async fn friendbot_fund_bounds_failure_body() {
         fn bad_request(body: &[u8]) -> Answer {
@@ -2096,8 +2158,8 @@ mod tests {
             .await
             .expect("the prefix reports an already funded account");
 
-        // The body declares more bytes than it sends and stalls after the
-        // prefix: the read ends at the prefix, well inside the attempt timeout.
+        // The body promises more bytes than it sends and then stalls. The read has
+        // to end at the limit, long before the timeout.
         let mut stalled = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n",
             4 * FRIENDBOT_FAILURE_BODY_LIMIT
@@ -2124,8 +2186,6 @@ mod tests {
         }
     }
 
-    /// The error reports the final answer: its status, its body, and the
-    /// number of attempts.
     #[tokio::test]
     async fn friendbot_fund_reports_final_status_body_and_attempts() {
         let friendbot = friendbot_serving(vec![
@@ -2151,8 +2211,6 @@ mod tests {
         }
     }
 
-    /// A successful status and each already funded 400 count as funded, each
-    /// after one request.
     #[tokio::test]
     async fn request_friendbot_funding_accepts_success_and_already_funded() {
         let mut refused = Vec::new();
@@ -2173,8 +2231,6 @@ mod tests {
         assert!(refused.is_empty(), "each counts as funded: {refused:#?}");
     }
 
-    /// A 400 of another kind fails with the label, the attempt count, the
-    /// status and the body.
     #[tokio::test]
     async fn request_friendbot_funding_names_label_and_status_of_other_400() {
         let friendbot = friendbot_serving(vec![bytes(
@@ -2194,11 +2250,8 @@ mod tests {
         assert_eq!(friendbot.requests(), [0], "one request");
     }
 
-    // ── Fresh key generation of the deploy and funding helpers ───────────────
-
-    /// A loopback stub for Friendbot and Soroban RPC. A `GET` (Friendbot) gets
-    /// `200 OK`. A `POST` (JSON-RPC `getLedgerEntries`) gets one account
-    /// entry under the request's own `id`, so every account is visible.
+    /// A local server for Friendbot and the RPC endpoint. A `GET` request gets 200,
+    /// and a `POST` request gets one account entry, so every account is visible.
     struct FundingStub {
         friendbot_url: String,
         rpc_url: String,
@@ -2303,9 +2356,7 @@ mod tests {
         Err(Box::new(TestnetHelperError::new("the test stops here")))
     }
 
-    /// None of the four signer and deployer seeds of two deploys is the
-    /// all-zero seed, and no two are equal. This detects an omitted RNG fill.
-    /// Each seed stays in its `Zeroizing` wrapper and is compared by borrow.
+    /// Detects a seed that was never filled from the random number generator.
     #[tokio::test]
     async fn deploy_funded_smart_account_draws_fresh_signer_and_deployer_seeds() {
         let stub = funding_stub().await;
@@ -2350,8 +2401,7 @@ mod tests {
         }
     }
 
-    /// The funder account of two funding runs is fresh: neither is the
-    /// account of the all-zero seed and the two differ.
+    /// Detects a seed that was never filled from the random number generator.
     #[tokio::test]
     async fn fund_sac_balance_draws_a_fresh_funder_seed() {
         let stub = funding_stub().await;

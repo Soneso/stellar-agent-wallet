@@ -1,23 +1,12 @@
-//! Typed error enum for `stellar-agent-sep48`.
-//!
-//! [`Sep48Error`] covers the full set of failure modes across the SEP-48
-//! contract-spec fetch + parse + render pipeline and the SEP-47
-//! claim-discovery path.
-//!
-//! # Redaction
-//!
-//! No variant carries secret material. Contract IDs and RPC URLs are
-//! first-5-last-5 redacted before inclusion in variant fields.
+//! The error type of previews and claim discovery.
 
+use stellar_agent_core::error::{NetworkError, RPC_CREDENTIAL_REFUSED};
 use thiserror::Error;
 
-/// Errors from the SEP-48 typed-preview and SEP-47 claim-discovery pipeline.
+/// Why a preview or a list of claims could not be produced.
 ///
-/// # Redaction
-///
-/// All string fields that accept caller-supplied identifiers are expected to
-/// be pre-redacted by the call site before constructing an error variant.
-/// `Sep48Error` never stores raw secret bytes or private key material.
+/// The text fields are displayed as they are. Callers must redact identifiers and
+/// exclude secrets before constructing an error.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Sep48Error {
@@ -25,34 +14,34 @@ pub enum Sep48Error {
     #[error("invalid contract address: contract_id must be a C-strkey")]
     InvalidContractAddress,
 
-    /// An RPC request to fetch the contract WASM or ledger entries failed.
+    /// The code of the contract could not be read over RPC.
     ///
-    /// # Arguments
-    ///
-    /// `reason` — a short description of the failure; never contains secret
-    /// material.
+    /// It covers a request that failed otherwise than by a refused credential, a
+    /// contract without Wasm, and code that does not match its hash.
     #[error("RPC fetch failed: {reason}")]
     RpcFetchFailure {
-        /// Short description of the failure, stripped of any URL that would
-        /// expose private RPC endpoint configuration.
+        /// What failed, with endpoint URLs redacted.
         reason: String,
     },
 
-    /// The fetched WASM bytes could not be parsed by `soroban-spec-tools`.
+    /// The endpoint refused the RPC credential of a request.
     ///
-    /// # Arguments
-    ///
-    /// `reason` — upstream error description from `soroban_spec_tools::Error`.
+    /// The text names the remedy and no endpoint; `source` holds the endpoint's
+    /// authority and the HTTP status.
+    #[error("{}", RPC_CREDENTIAL_REFUSED)]
+    RpcCredentialRefused {
+        /// The [`NetworkError::RpcCredentialRejected`] of the request.
+        source: NetworkError,
+    },
+
+    /// The spec in the Wasm could not be parsed.
     #[error("WASM parse failed: {reason}")]
     WasmParseFailure {
-        /// Upstream error description from `soroban_spec_tools::Spec::from_wasm`.
+        /// The error text of the parser.
         reason: String,
     },
 
-    /// The WASM does not contain a `contractspecv0` custom section.
-    ///
-    /// Per the SEP-48 specification ("Wasm Custom Section"): the spec section
-    /// MUST be present for a contract to conform to SEP-48.
+    /// The Wasm has no `contractspecv0` section, or that section is empty.
     #[error("contract spec section missing from WASM (not a SEP-48 contract)")]
     SpecSectionMissing,
 
@@ -60,54 +49,61 @@ pub enum Sep48Error {
     #[error("function must name a function declared in the contract spec")]
     FunctionNotFound,
 
-    /// Decoding the `InvokeHostFunction` operation from the supplied XDR failed.
+    /// The first contract call of the transaction could not be extracted.
     ///
-    /// # Arguments
-    ///
-    /// `reason` — XDR decode error description.
+    /// It covers an envelope that does not decode, a transaction without a contract
+    /// call, and a first call with a bad target or function name. A later call is not
+    /// tried then.
     #[error("InvokeHostFunction decode failed: {reason}")]
     InvokeDecodeFailed {
-        /// XDR decode error description.
+        /// What is missing or malformed.
         reason: String,
     },
 
-    /// An argument `ScVal` could not be rendered to JSON because its type is
-    /// not supported in the current render path.
-    ///
-    /// # Arguments
-    ///
-    /// `arg_index` — zero-based position of the unsupported argument.
-    /// `type_hint` — human-readable name of the `ScType` that was encountered.
+    /// The renderer failed on an argument, or does not support its type.
     #[error("unsupported arg type at position {arg_index}: {type_hint}")]
     UnsupportedArgType {
-        /// Zero-based index of the argument that could not be rendered.
+        /// Position of the argument, counted from zero.
         arg_index: usize,
-        /// Human-readable description of the `ScType` discriminant.
+        /// The parameter type in the spec, and what went wrong.
         type_hint: String,
     },
 
-    /// The number of positional arguments does not match the number of
-    /// parameters declared in the function spec.
+    /// The call has more or fewer arguments than the spec declares.
     ///
-    /// A Soroban contract function has a fixed arity defined by its SEP-48
-    /// spec. A mismatch indicates a spec/invocation mismatch (e.g. the wrong
-    /// transaction was provided, or the spec is out of sync with the deployed
-    /// bytecode) and MUST fail closed rather than render a misleading partial
-    /// preview.
-    ///
-    /// # Arguments
-    ///
-    /// `expected` — the number of parameters declared in the spec.
-    /// `actual` — the number of positional args supplied by the caller.
+    /// The spec does not describe such a call, so a preview would mislead.
     #[error(
         "argument count mismatch: expected {expected} (from spec), got {actual} (from invocation)"
     )]
     ArgCountMismatch {
-        /// Number of parameters declared in the function spec.
+        /// Number of parameters in the spec.
         expected: usize,
-        /// Number of positional `ScVal` args supplied by the caller.
+        /// Number of arguments in the call.
         actual: usize,
     },
+
+    /// The spec declares two parameters of the invoked function under one name.
+    ///
+    /// A preview names each argument by its parameter, so one of the two
+    /// arguments would be missing from it.
+    #[error("the contract spec declares the parameter \"{parameter}\" more than once")]
+    DuplicateParameterName {
+        /// The repeated name, escaped and bounded, because the contract
+        /// chooses it.
+        parameter: String,
+    },
+}
+
+impl Sep48Error {
+    /// The wire code of a refused RPC credential, or `None` for every other
+    /// error, which the calling tool reports under its own code.
+    #[must_use]
+    pub fn refused_credential_code(&self) -> Option<&'static str> {
+        match self {
+            Self::RpcCredentialRefused { source } => Some(source.code()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

@@ -72,6 +72,30 @@ pub(crate) mod bounds {
         profile.classic_max_fee_per_op_stroops = Some(1000);
         profile
     }
+
+    pub fn build_profile(
+        mut profile: stellar_agent_core::profile::Profile,
+    ) -> stellar_agent_core::profile::Profile {
+        use stellar_agent_core::approval::protected_fixtures::policy_body_for;
+        use stellar_agent_core::profile::schema::PolicyEngineKind;
+        use stellar_agent_test_support::webauthn::fixture_authenticator;
+
+        profile.policy.engine = PolicyEngineKind::V1;
+        let mut policy = policy_body_for("bounds", "rpc.example", 1, &[&fixture_authenticator()])
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        policy["protections"] = policy.remove("mainnet").unwrap();
+        policy["protections"]["chain"] = toml_edit::value("stellar:testnet");
+        let rules = policy["rules"].as_array_of_tables_mut().unwrap();
+        rules.retain(|rule| rule["match"]["tool"].as_str() == Some("stellar_claim"));
+        let rule = rules.get_mut(0).unwrap();
+        rule["match"]["chain"] = toml_edit::value("stellar:testnet");
+        rule["decision"] = toml_edit::value("allow");
+        rule.remove("ttl_secs");
+        super::install_signed_policy(&profile, "bounds", &policy.to_string());
+        profile
+    }
+
     pub fn bounds(xdr: &str, max: u64) {
         let TransactionEnvelope::Tx(tx) = decode(xdr) else {
             panic!("classic")
@@ -122,21 +146,99 @@ pub(crate) mod bounds {
         assert_eq!(TransactionEnvelope::Tx(bounded), standard);
     }
 }
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use stellar_agent_network::clock::TestClockGuard;
+/// Holds the mainnet clock, the calling thread's wall clock and the close
+/// times of every [`ClassicRpc`] at one instant until dropped.
+///
+/// Policy evaluations and approvals take their time from the wall clock, and
+/// the resolver refuses either when it lies after its own now. One instant
+/// for both keeps a test independent of the time its steps take.
+pub(crate) struct PinnedClock {
+    _wall: stellar_agent_core::timefmt::test_clock::Guard,
+    /// Moves the clocks. An endpoint script holds it weakly, because the
+    /// pooled mock server outlives the test.
+    pub(crate) hand: Arc<ClockHand>,
+}
+
+/// Moves the clocks of a [`PinnedClock`] from any thread, and nothing once
+/// that clock is dropped.
+pub(crate) struct ClockHand {
+    /// The mainnet override, `None` after the drop. Its lock orders each move
+    /// against the drop.
+    authorization: Mutex<Option<TestClockGuard>>,
+}
+
+impl ClockHand {
+    /// Moves every pinned clock to `now_ms`.
+    pub(crate) fn set(&self, now_ms: u64) {
+        self.update(|| now_ms);
+    }
+
+    /// Moves every pinned clock to the instant `next_ms` returns. The clock's
+    /// drop waits for `next_ms`, so it can read the state of the test. It must
+    /// not move the clocks itself, because the lock is held.
+    pub(crate) fn update(&self, next_ms: impl FnOnce() -> u64) {
+        if let Some(mainnet) = &*self.authorization.lock().unwrap() {
+            let now_ms = next_ms();
+            mainnet.set(now_ms);
+            PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    /// Moves the mainnet clock alone to `now_ms`.
+    #[cfg(feature = "mainnet-write")]
+    pub(crate) fn set_authorization(&self, now_ms: u64) {
+        if let Some(mainnet) = &*self.authorization.lock().unwrap() {
+            mainnet.set(now_ms);
+        }
+    }
+}
+
+impl PinnedClock {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
+        PINNED_WALL_MS.store(now_ms, Ordering::SeqCst);
+        Self {
+            _wall: stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(|| {
+                    Ok(PINNED_WALL_MS.load(Ordering::SeqCst))
+                }),
+            )),
+            hand: Arc::new(ClockHand {
+                authorization: Mutex::new(Some(mainnet)),
+            }),
+        }
+    }
+}
+
+impl Drop for PinnedClock {
+    fn drop(&mut self) {
+        // A panic inside `update` poisons the lock; the clocks still end here.
+        let mut mainnet = self
+            .hand
+            .authorization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        PINNED_WALL_MS.store(0, Ordering::SeqCst);
+        *mainnet = None;
+    }
+}
 
 use serde_json::{Value, json};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::loader::ProfileLoadError;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_network::policy_state::RecoveryInclusion;
 use stellar_agent_test_support::signed_envelope::{get_network_result, send_transaction_hash_hex};
 use stellar_agent_test_support::xdr_fixtures::{
-    account_entry_xdr_with_seq, account_ledger_key_xdr,
+    account_entry_xdr_with_seq, account_ledger_key_xdr, sac_payment_answer,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The native balance every account the endpoint reports holds: 10 000 XLM.
-const ACCOUNT_BALANCE_STROOPS: i64 = 100_000_000_000;
+pub(crate) use crate::common::classic_rows::ACCOUNT_BALANCE as ACCOUNT_BALANCE_STROOPS;
 
 /// The sequence number of every account [`ClassicRpc::testnet`] reports. An
 /// oracle fixture that agrees with such a primary builds its account entry
@@ -149,7 +251,11 @@ pub(crate) const ACCOUNT_SEQUENCE: i64 = 100;
 /// returned; `None` keeps the endpoint's answer.
 pub(crate) type Script = Arc<dyn Fn(&str, usize, &Value) -> Option<Value> + Send + Sync>;
 
-/// A mocked endpoint for the classic value verbs.
+/// The resource fee [`ClassicRpc`] simulates for a payment to a contract.
+pub(crate) const RESOURCE_FEE: u32 = 40_000;
+
+/// A mocked endpoint for the classic value verbs, which also runs the asset
+/// contract of a payment to a contract address.
 #[derive(Clone)]
 pub(crate) struct ClassicRpc {
     network: Arc<Mutex<String>>,
@@ -179,6 +285,10 @@ pub(crate) struct ClassicRpc {
     health_status: Arc<Mutex<String>>,
     /// The latest ledger `getLedgerEntries` reports.
     entries_ledger: Arc<std::sync::atomic::AtomicU32>,
+    /// The `[oldest, latest]` ledgers whose history a test makes readable:
+    /// `getHealth` reports the range, and `getLedgers` answers a page with the
+    /// requested ledger. `None` reports [`LEDGER_RANGE`] and empty pages.
+    pub(crate) history: Arc<Mutex<Option<[u32; 2]>>>,
 }
 
 impl ClassicRpc {
@@ -198,7 +308,7 @@ impl ClassicRpc {
         )
     }
 
-    fn on_network(passphrase: &'static str, accounts: &[&str]) -> Self {
+    pub(crate) fn on_network(passphrase: &'static str, accounts: &[&str]) -> Self {
         Self {
             network: Arc::new(Mutex::new(passphrase.to_owned())),
             send_passphrase: passphrase,
@@ -210,45 +320,47 @@ impl ClassicRpc {
             health_lead_secs: Arc::default(),
             health_status: Arc::new(Mutex::new("healthy".to_owned())),
             entries_ledger: Arc::new(std::sync::atomic::AtomicU32::new(1001)),
+            history: Arc::default(),
             accounts: Arc::new(accounts.iter().map(|a| (*a).to_owned()).collect()),
             accepted_sends: Arc::default(),
-            entries: Arc::new(
-                accounts
-                    .iter()
-                    .map(|account| {
-                        (
-                            account_ledger_key_xdr(account),
-                            account_entry_xdr_with_seq(
-                                account,
-                                ACCOUNT_BALANCE_STROOPS,
-                                0,
-                                ACCOUNT_SEQUENCE,
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
+            entries: Arc::new(crate::common::classic_rows::funded_entries(accounts)),
         }
     }
 
-    /// Answers for the funded `account` with `balance_stroops` and
-    /// `subentries` until it sends.
-    #[cfg(feature = "mainnet-write")]
+    /// Answers for the funded `account` with `balance_stroops`, `subentries`
+    /// and the native `selling` liabilities until it sends.
     pub(crate) fn with_account(
         mut self,
         account: &str,
         balance_stroops: i64,
         subentries: u32,
+        selling: i64,
     ) -> Self {
+        use stellar_xdr::{
+            AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext, LedgerEntryData,
+            Liabilities, Limits, ReadXdr as _, WriteXdr as _,
+        };
         let key = account_ledger_key_xdr(account);
         for (entry_key, entry) in Arc::make_mut(&mut self.entries) {
             if *entry_key == key {
-                *entry = account_entry_xdr_with_seq(
-                    account,
-                    balance_stroops,
-                    subentries,
-                    ACCOUNT_SEQUENCE,
-                );
+                let mut data = LedgerEntryData::from_xdr_base64(
+                    account_entry_xdr_with_seq(
+                        account,
+                        balance_stroops,
+                        subentries,
+                        ACCOUNT_SEQUENCE,
+                    ),
+                    Limits::none(),
+                )
+                .unwrap();
+                let LedgerEntryData::Account(fields) = &mut data else {
+                    panic!("the fixture builds an account entry")
+                };
+                fields.ext = AccountEntryExt::V1(AccountEntryExtensionV1 {
+                    liabilities: Liabilities { buying: 0, selling },
+                    ext: AccountEntryExtensionV1Ext::V0,
+                });
+                *entry = data.to_xdr_base64(Limits::none()).unwrap();
             }
         }
         self
@@ -261,7 +373,6 @@ impl ClassicRpc {
     }
 
     /// Answers through `script` before the endpoint's own answers.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn with_script(
         mut self,
         script: impl Fn(&str, usize, &Value) -> Option<Value> + Send + Sync + 'static,
@@ -272,7 +383,6 @@ impl ClassicRpc {
 
     /// Answers the next `prompt` requests of `rpc_method` at once and every
     /// later one after `delay`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn stall_after(&self, rpc_method: &str, prompt: usize, delay: std::time::Duration) {
         let asked = self
             .counts
@@ -286,7 +396,6 @@ impl ClassicRpc {
 
     /// Reports `account`'s sequence `sends` higher from now on, as accepted
     /// sends from another wallet would.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn advance_sequence(&self, account: &str, sends: i64) {
         *self
             .accepted_sends
@@ -322,30 +431,38 @@ impl ClassicRpc {
     /// Starts a server answering every `POST` with this endpoint.
     pub(crate) async fn serve(&self) -> MockServer {
         let server = MockServer::start().await;
+        self.mount(&server).await;
+        server
+    }
+    pub(crate) async fn mount(&self, server: &MockServer) {
         Mock::given(method("POST"))
             .respond_with(self.clone())
-            .mount(&server)
+            .mount(server)
             .await;
-        server
+    }
+    /// Share ledger fixtures but isolate request counts and sequence advances.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            accepted_sends: Arc::default(),
+            counts: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// Answers `getLedgerEntries` at the readiness ledger 2000, as an
     /// endpoint whose account reads cover its readiness report does.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn entries_at_readiness_ledger(self) -> Self {
         self.report_entries_ledger(2000);
         self
     }
 
     /// Answers every later `getLedgerEntries` at `ledger`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn report_entries_ledger(&self, ledger: u32) {
         self.entries_ledger
             .store(ledger, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Uses the test's clock for readiness ledger close times.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn with_close_clock(
         mut self,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
@@ -359,7 +476,8 @@ impl ClassicRpc {
         (self.close_clock)() - *self.close_age_secs.lock().unwrap()
     }
 
-    fn ledger_entries(&self, body: &Value) -> Value {
+    /// The endpoint's own answer to the `getLedgerEntries` request `body`.
+    pub(crate) fn ledger_entries(&self, body: &Value) -> Value {
         let requested: Vec<&str> = body["params"]["keys"]
             .as_array()
             .map(|keys| keys.iter().filter_map(Value::as_str).collect())
@@ -426,11 +544,14 @@ impl Respond for ClassicRpc {
             .script
             .as_ref()
             .and_then(|script| script(method_name, index, &body))
+            .or_else(|| sac_payment_answer(method_name, &body, RESOURCE_FEE, LEDGER_RANGE[1]))
         {
             return ResponseTemplate::new(200)
                 .set_body_json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
                 .set_delay(delay);
         }
+        let history = *self.history.lock().unwrap();
+        let range = history.unwrap_or(LEDGER_RANGE);
         let result = match method_name {
             "getNetwork" => get_network_result(&self.network.lock().unwrap()),
             "getLedgerEntries" => self.ledger_entries(&body),
@@ -462,8 +583,13 @@ impl Respond for ClassicRpc {
             "getHealth" => health_result(
                 &self.health_status.lock().unwrap(),
                 self.close_secs() + *self.health_lead_secs.lock().unwrap(),
+                range,
             ),
-            "getLedgers" => ledgers_result(self.close_secs()),
+            "getLedgers" => ledgers_result(
+                self.close_secs(),
+                range,
+                history.map(|_| &body["params"]["startLedger"]),
+            ),
             "getLatestLedger" => json!({
                 "id": "00".repeat(32),
                 "protocolVersion": 23,
@@ -483,33 +609,49 @@ impl Respond for ClassicRpc {
 /// mocks answer those two methods with it.
 pub(crate) fn operational_result(rpc_method: &str) -> Option<Value> {
     match rpc_method {
-        "getHealth" => Some(health_result("healthy", now_secs())),
-        "getLedgers" => Some(ledgers_result(now_secs())),
+        "getHealth" => Some(health_result("healthy", now_secs(), LEDGER_RANGE)),
+        "getLedgers" => Some(ledgers_result(now_secs(), LEDGER_RANGE, None)),
         _ => None,
     }
 }
 
-/// A `getHealth` answer reporting `status` with latest ledger 2000.
-fn health_result(status: &str, close_secs: u64) -> Value {
+/// The `[oldest, latest]` ledgers an endpoint reports by default.
+const LEDGER_RANGE: [u32; 2] = [1, 2000];
+
+/// A `getHealth` answer reporting `status` with the ledger range given.
+fn health_result(status: &str, close_secs: u64, [oldest, latest]: [u32; 2]) -> Value {
     json!({
         "status": status,
-        "latestLedger": 2000,
-        "oldestLedger": 1,
-        "ledgerRetentionWindow": 1999,
+        "latestLedger": latest,
+        "oldestLedger": oldest,
+        "ledgerRetentionWindow": latest - oldest,
         "oldestLedgerCloseTime": 1,
         "latestLedgerCloseTime": close_secs
     })
 }
 
-/// A `getLedgers` answer whose latest ledger 2000 closed at `close_secs`.
-fn ledgers_result(close_secs: u64) -> Value {
+/// A `getLedgers` answer whose latest ledger closed at `close_secs`. With
+/// `ledger`, the page holds that one ledger, closed at the same time.
+fn ledgers_result(close_secs: u64, [oldest, latest]: [u32; 2], ledger: Option<&Value>) -> Value {
+    let page: Vec<Value> = ledger
+        .map(|sequence| {
+            json!({
+                "hash": "00".repeat(32),
+                "sequence": sequence,
+                "ledgerCloseTime": close_secs.to_string(),
+                "headerXdr": "",
+                "metadataXdr": ""
+            })
+        })
+        .into_iter()
+        .collect();
     json!({
-        "latestLedger": 2000,
-        "oldestLedger": 1,
+        "latestLedger": latest,
+        "oldestLedger": oldest,
         "latestLedgerCloseTime": close_secs.to_string(),
         "oldestLedgerCloseTime": 1,
-        "cursor": "2000",
-        "ledgers": []
+        "cursor": latest.to_string(),
+        "ledgers": page
     })
 }
 
@@ -519,8 +661,19 @@ fn ledger_close_now() -> String {
     now_secs().to_string()
 }
 
+/// The wall clock of a test that pins it, in milliseconds, for the endpoints'
+/// own threads; 0 keeps the host clock. Every test that pins the clock and
+/// every test that builds a [`ClassicRpc`] shares the plain `serial` lock, so
+/// no other test reads a pinned value.
+pub(crate) static PINNED_WALL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The current Unix time in seconds.
 fn now_secs() -> u64 {
+    let pinned_ms = PINNED_WALL_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if pinned_ms != 0 {
+        return pinned_ms / 1_000;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -550,6 +703,93 @@ fn sent_source(body: &Value) -> String {
     stellar_strkey::ed25519::PublicKey(key)
         .to_string()
         .to_string()
+}
+
+/// The `getTransaction` answers of `[primary, oracle]`; `None` keeps
+/// the endpoint's own answer.
+pub(crate) type Answers = Arc<Mutex<[Option<Value>; 2]>>;
+
+/// The wallet clock in seconds, fixed or not, as the close time of
+/// each endpoint's latest ledger.
+pub(crate) fn wallet_close_secs() -> u64 {
+    stellar_agent_network::clock::now_ms().expect("clock") / 1_000
+}
+
+/// Close the latest ledger at wallet time and answer transaction
+/// queries with the armed response for this endpoint.
+pub(crate) fn scripted(base: ClassicRpc, answers: &Answers, role: usize) -> ClassicRpc {
+    let answers = Arc::clone(answers);
+    base.with_close_clock(wallet_close_secs)
+        .with_script(move |method, _, _| {
+            if method == "getTransaction" {
+                answers.lock().expect("answers")[role].clone()
+            } else {
+                None
+            }
+        })
+}
+
+/// The including ledger both endpoints report.
+pub(crate) const INCLUDED_LEDGER: u32 = 1005;
+/// The fee a successful result charges, equal to the envelope's cap.
+const FEE_CHARGED: i64 = 100;
+/// The fee a failed result charges, below the envelope's cap.
+pub(crate) const FAILED_FEE_CHARGED: i64 = 60;
+/// The answer that reports the inclusion with `outcome` in
+/// [`INCLUDED_LEDGER`].
+pub(crate) fn included(
+    outcome: RecoveryInclusion,
+    hash: &str,
+    envelope: &str,
+    close: u64,
+    latest: u32,
+) -> Value {
+    let status = match outcome {
+        RecoveryInclusion::Success => "SUCCESS",
+        RecoveryInclusion::Failed => "FAILED",
+    };
+    json!({
+        "status": status,
+        "txHash": hash,
+        "ledger": INCLUDED_LEDGER,
+        "createdAt": close.to_string(),
+        "envelopeXdr": envelope,
+        "resultXdr": included_result(outcome),
+        "latestLedger": latest,
+        "oldestLedger": 1,
+    })
+}
+
+/// The transaction result of an inclusion with `outcome`: a success charging
+/// [`FEE_CHARGED`], or a failure of the one underfunded payment charging
+/// [`FAILED_FEE_CHARGED`].
+pub(crate) fn included_result(outcome: RecoveryInclusion) -> String {
+    use stellar_xdr::{
+        OperationResult, OperationResultTr, PaymentResult, TransactionResultResult, WriteXdr as _,
+    };
+    let (fee_charged, result) = match outcome {
+        RecoveryInclusion::Success => (
+            FEE_CHARGED,
+            TransactionResultResult::TxSuccess(stellar_xdr::VecM::default()),
+        ),
+        RecoveryInclusion::Failed => {
+            let payment =
+                OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded));
+            (
+                FAILED_FEE_CHARGED,
+                TransactionResultResult::TxFailed(
+                    vec![payment].try_into().expect("one operation result"),
+                ),
+            )
+        }
+    };
+    stellar_xdr::TransactionResult {
+        fee_charged,
+        result,
+        ext: stellar_xdr::TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .expect("result XDR")
 }
 
 /// The JSON-RPC methods `server` received, in order.
@@ -713,20 +953,21 @@ pub(crate) fn witness_profile(
     .oracle_provider_url(oracle.map(|url| url::Url::parse(url).unwrap()))
     .audit_log_path(audit_dir.join("audit.jsonl"))
     .build();
-    stellar_agent_network::keyring::rotate_keyring_secret_32(
-        &profile.audit_log_hash_chain_key_id.service,
-        &profile.audit_log_hash_chain_key_id.account,
-    )
-    .unwrap();
+    mint_audit_key(&profile);
     profile
+}
+
+/// Mints the audit chain-root key of `profile`, which a profile that a file
+/// stores has, in the mock keyring [`zero_config`] installed.
+pub(crate) fn mint_audit_key(profile: &Profile) {
+    let key = &profile.audit_log_hash_chain_key_id;
+    stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
 }
 
 /// The audit rows of `kind` in `profile`'s audit log.
 pub(crate) fn audit_rows(profile: &Profile, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(&profile.audit_log_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    crate::common::classic_rows::audit_rows(profile)
+        .into_iter()
         .filter(|row| row["kind"] == kind)
         .collect()
 }
@@ -750,6 +991,65 @@ pub(crate) fn last_rendered() -> Value {
     crate::common::render::take_rendered_for_test()
         .pop()
         .expect("the command printed an envelope")
+}
+
+pub(crate) fn replace_policy_on_audit(profile: &Profile, name: &str, body: &str) {
+    use stellar_agent_test_support::keyring_mock::{ReadHook, install_with_read_hooks};
+    // Audit acquisition falls between the decision and record on both paths.
+    let (path, _) =
+        install_signed_policy(profile, name, &body.replace("sequence = 1", "sequence = 2"));
+    let replacement = path.with_extension("next");
+    std::fs::rename(&path, &replacement).unwrap();
+    let key = &profile.audit_log_hash_chain_key_id;
+    install_with_read_hooks(vec![ReadHook::new(
+        &key.service,
+        &key.account,
+        Arc::new(move || {
+            if replacement.exists() {
+                std::fs::rename(&replacement, &path).unwrap();
+            }
+        }),
+    )])
+    .unwrap();
+    stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+}
+
+/// The policy body of the profile `name` that allows `tool` twice a day.
+pub(crate) fn rate_limit_policy(name: &str, tool: &str) -> String {
+    format!(
+        "version = 2\nsequence = 1\nscope = \"profile:{name}\"\n[[rules]]\n\
+         match = {{tool = \"{tool}\", chain = \"*\"}}\n\
+         criteria = [{{ kind = \"rate_limit\", window = \"1d\", max_calls = 2 }}]\n\
+         decision = \"allow\"\n"
+    )
+}
+
+/// Installs `body` as the policy `name`, signed by an owner key it enrolls for
+/// `profile`. Returns the policy file and the owner's public key.
+pub(crate) fn install_signed_policy(
+    profile: &Profile,
+    name: &str,
+    body: &str,
+) -> (std::path::PathBuf, [u8; 32]) {
+    use stellar_agent_core::policy::v1::{canonical::canonical_bytes, signature};
+    let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
+    let owner_key = owner.verifying_key().to_bytes();
+    let entry = &profile.policy_owner_key_id;
+    keyring_core::Entry::new(&entry.service, &entry.account)
+        .unwrap()
+        .set_password(&stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key))
+        .unwrap();
+    let digest = signature::digest(&canonical_bytes(body).unwrap());
+    let signed = format!(
+        "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+        stellar_strkey::ed25519::PublicKey(owner_key),
+        hex::encode(signature::sign(&digest, &owner)),
+    );
+    let directory = stellar_agent_core::profile::schema::default_policy_dir().unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("{name}.toml"));
+    std::fs::write(&path, signed).unwrap();
+    (path, owner_key)
 }
 
 #[cfg(feature = "mainnet-write")]
@@ -1008,6 +1308,14 @@ pub(crate) async fn signers_resolved_by<F: Future>(call: F) -> (F::Output, usize
     (output, resolved)
 }
 
+/// The envelopes `server` was asked to send, base64.
+pub(crate) async fn sent_envelopes(server: &MockServer) -> Vec<String> {
+    use crate::common::classic_rows;
+    classic_rows::sent_envelopes(&classic_rows::rpc_requests(server).await)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether `server` received a `sendTransaction`.
 pub(crate) async fn sent(server: &MockServer) -> bool {
     methods(server).await.iter().any(|m| m == "sendTransaction")
@@ -1111,9 +1419,7 @@ pub(crate) mod classic_floor_fixture {
         },
         profile::{
             caip2::TESTNET_PASSPHRASE,
-            schema::{
-                PolicyEngineKind, Profile, WalletConfig, default_approval_dir, default_policy_dir,
-            },
+            schema::{PolicyEngineKind, Profile, WalletConfig, default_approval_dir},
         },
         wallet::{DEFAULT_TTL_SECONDS, MlockRequired},
     };
@@ -1126,13 +1432,15 @@ pub(crate) mod classic_floor_fixture {
     };
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
-    use super::{ACCOUNT_SEQUENCE, health_result, ledger_close_now, ledgers_result, now_secs};
+    use super::{
+        ACCOUNT_SEQUENCE, LEDGER_RANGE, health_result, ledger_close_now, ledgers_result, now_secs,
+    };
 
     /// Which classic floor refusal a CLI verb test exercises.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum FloorCase {
         /// The endpoint reports unhealthy once the verb's account read has run,
-        /// failing `classic_floor_source` with `network.endpoint_not_ready`.
+        /// failing `read_floor_source` with `network.endpoint_not_ready`.
         ReadUnhealthy,
         /// The endpoint stays healthy and covered, and the source balance
         /// (`40_000_000`) sits below the signed floor (`50_000_000`), refusing
@@ -1191,9 +1499,9 @@ pub(crate) mod classic_floor_fixture {
                     } else {
                         "healthy"
                     };
-                    health_result(status, now_secs())
+                    health_result(status, now_secs(), LEDGER_RANGE)
                 }
-                "getLedgers" => ledgers_result(now_secs()),
+                "getLedgers" => ledgers_result(now_secs(), LEDGER_RANGE, None),
                 "getFeeStats" => json!({
                     "sorobanInclusionFee": fees,
                     "inclusionFee": fees,
@@ -1358,36 +1666,14 @@ pub(crate) mod classic_floor_fixture {
                 );
             }
 
-            // Enroll owner public key and write a signed V2 policy with a balance floor.
-            let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
-            let owner_key = owner.verifying_key().to_bytes();
-            let owner_entry = &profile.policy_owner_key_id;
-            keyring_core::Entry::new(&owner_entry.service, &owner_entry.account)
-                .unwrap()
-                .set_password(
-                    &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
-                )
-                .unwrap();
             let policy_body = format!(
                 "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n\n\
                  [[rules]]\nmatch = {{ tool = \"*\", chain = \"stellar:testnet\" }}\n\
                  criteria = [{{ kind = \"balance_floor\", min_stroops = \"{FLOOR_MIN_STROOPS}\" }}]\n\
                  decision = \"allow\"\n"
             );
-            let canonical =
-                stellar_agent_core::policy::v1::canonical::canonical_bytes(&policy_body).unwrap();
-            let digest = stellar_agent_core::policy::v1::signature::digest(&canonical);
-            let signature = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
-            let owner_g = stellar_strkey::ed25519::PublicKey(owner_key).to_string();
-            let signed = format!(
-                "{policy_body}\n[signature]\nowner_id = {:?}\nsig = {:?}\n",
-                owner_g.as_str(),
-                hex::encode(signature),
-            );
-            let policy_dir = default_policy_dir().unwrap();
-            std::fs::create_dir_all(&policy_dir).unwrap();
-            let policy_path = policy_dir.join(format!("{name}.toml"));
-            std::fs::write(&policy_path, signed).unwrap();
+            let (policy_path, owner_key) =
+                super::install_signed_policy(&profile, &name, &policy_body);
 
             // Pre-advance the pin and seed covered window/ledger state so the verb
             // run itself must produce zero keyring or file mutations on refusal.

@@ -1,328 +1,193 @@
-//! SEP-10 v3.4.1 HTTP client: challenge fetch + signed-challenge submit.
-//!
-//! [`Sep10Client`] wraps `reqwest::Client` and exposes two async operations:
-//!
-//! - [`Sep10Client::fetch_challenge`] — GET the challenge XDR from the server's
-//!   `WEB_AUTH_ENDPOINT`, parse the JSON response, verify the server signing
-//!   key, and validate via [`Challenge::parse_and_validate`].
-//! - [`Sep10Client::submit_signed_challenge`] — POST the signed XDR to the same
-//!   endpoint, parse the `{"token": "<jwt>"}` response, and extract a
-//!   [`Sep10Session`] via [`Sep10Session::parse`].
-//!
-//! Both methods are fail-closed on non-200 HTTP status and on JSON parse failure.
-//!
-//! # Error texts
-//!
-//! A transport failure, a non-2xx answer, or an answer that is not SEP-10 JSON
-//! is reported by method and class, without the endpoint URL, its query, or
-//! the answer body. A challenge that fails validation or a token whose claims
-//! do not parse can name a decoded field; a caller that relays these texts
-//! bounds them. A network passphrase appears only as its class: the testnet or
-//! mainnet passphrase, or `<other network>`.
-//!
-//! # Wire protocol
-//!
-//! Per SEP-10 v3.4.1:
-//!
-//! **GET** `<WEB_AUTH_ENDPOINT>?account=<G…>&memo=<u64>&home_domain=<domain>
-//! &client_domain=<domain>`
-//!
-//! Response JSON:
-//! ```json
-//! { "transaction": "<xdr_b64>", "network_passphrase": "<passphrase>" }
-//! ```
-//!
-//! **POST** `<WEB_AUTH_ENDPOINT>` with `Content-Type: application/json`:
-//! ```json
-//! { "transaction": "<signed_xdr_b64>" }
-//! ```
-//!
-//! Response JSON:
-//! ```json
-//! { "token": "<jwt>" }
-//! ```
-//!
-//! # Security model
-//!
-//! All connections must use HTTPS (TLS-authenticated). The JWT returned by the
-//! server is trusted based on the TLS channel integrity — see
-//! [`Sep10Session::parse`] for the no-signature-verification rationale.
-//!
-//! [`Sep10Client::new`] enforces HTTPS-only at the `reqwest` layer via
-//! `.https_only(true)`. Any `http://` URL will be rejected by `reqwest` at
-//! request time and surfaced as [`Sep10Error::HttpError`].
-//! Redirect following is disabled; any 3xx response is surfaced as an HTTP
-//! error instead of moving the web-auth request to a different origin.
-//!
-//! # Timeouts
-//!
-//! - **Connect timeout: 10 seconds** — limits initial TCP+TLS handshake.
-//! - **Request timeout: 30 seconds** — total request budget (defence against
-//!   slowloris-style stall attacks).
-//!
-//! # Body limits
-//!
-//! - **Answer body limit: 64 KiB (65,536 bytes)**: a successful answer above
-//!   this limit is refused before the crossing chunk is buffered; the refusal
-//!   is a [`Sep10Error::JwtParseError`]. The request timeout alone does not
-//!   bound the bytes a server can stream without `Content-Length`.
+//! HTTP client for the two requests of a SEP-10 login.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
-use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, MAX_ANSWER_BYTES, read_capped};
+use stellar_agent_core::http_body::{CappedBodyError, MAX_ANSWER_BYTES};
 use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+use stellar_agent_core::redact::describe_json_error;
+use stellar_agent_core::timefmt::now_unix_ms;
+use stellar_agent_core::wallet::WalletLifecycleError;
+use stellar_agent_network::counterparty::fetch::{Lookup, build_checked_client, system_lookup};
+use stellar_agent_network::counterparty::validation::{
+    is_public_fqdn, parse_https_url, strip_trailing_dot,
+};
+use stellar_agent_network::http_body::read_capped_response;
+use stellar_xdr::Memo;
 
 use crate::challenge::Challenge;
 use crate::error::Sep10Error;
 use crate::session::Sep10Session;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// JSON response shape helpers
-// ─────────────────────────────────────────────────────────────────────────────
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Deserialisation target for the GET challenge response per SEP-10 v3.4.1.
+/// Limit for one request, from connect to the last body byte. The connect limit
+/// alone would let a server stall the answer without end.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Deserialize)]
 struct ChallengeResponse {
-    /// The base64-encoded `TransactionEnvelope` XDR.
     transaction: String,
-    /// The Stellar network passphrase.
-    network_passphrase: String,
+    /// The server can omit it. Its signature covers the network in either case.
+    network_passphrase: Option<String>,
 }
 
-/// Deserialisation target for the POST signed-challenge response per SEP-10 v3.4.1.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
-    /// The JWT token string.
     token: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ChallengeRequest
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parameters for [`Sep10Client::fetch_challenge`].
+/// What [`Sep10Client::fetch_challenge`] asks for and what it expects.
 ///
-/// All string parameters are `&str` references bound to the lifetime `'a`.
-/// Grouping them into a struct prevents silent transposition of the several
-/// domain/key fields, which all have the same type.
+/// The fields have names because several share one type, and a swap would still
+/// compile.
 ///
-/// # `web_auth_domain`
-///
-/// When `None`, the expected `web_auth_domain` for challenge validation is
-/// derived from the host component of `web_auth_endpoint` (e.g.
-/// `"anchor.example.com"`). If the endpoint URL cannot be parsed or has no
-/// host, `fetch_challenge` returns
-/// [`Sep10Error::InvalidWebAuthEndpoint`] — fail-closed; no fallback.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_sep10::{Sep10Client, ChallengeRequest};
-///
-/// # async fn example() -> Result<(), stellar_agent_sep10::Sep10Error> {
-/// let client = Sep10Client::new("Test SDF Network ; September 2015")?;
-/// let challenge = client.fetch_challenge(ChallengeRequest {
-///     web_auth_endpoint: "https://anchor.example.com/auth",
-///     account_id: "GABC123",
-///     home_domain: "anchor.example.com",
-///     server_signing_key: "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR",
-///     memo: None,
-///     client_domain: None,
-///     web_auth_domain: None,
-/// }).await?;
-/// # Ok(())
-/// # }
-/// ```
+/// The caller takes the endpoint and the server key from the `stellar.toml` of
+/// `home_domain`, and checks that the host of the endpoint belongs to that
+/// domain. The client does not compare the two.
 pub struct ChallengeRequest<'a> {
-    /// The `WEB_AUTH_ENDPOINT` URL. Must be an `https://` URL in production
-    /// (the client enforces HTTPS-only).
+    /// The `WEB_AUTH_ENDPOINT` of the service. A client from [`Sep10Client::new`]
+    /// accepts only an HTTPS URL on a public domain, without a username or
+    /// password.
     pub web_auth_endpoint: &'a str,
-    /// Stellar account G-key (or M-key) identifying the authenticating
-    /// account. Sent as the `account` query parameter.
+    /// The account to authenticate, a G-strkey or an M-strkey.
     pub account_id: &'a str,
-    /// Expected `home_domain` value in the challenge's first ManageData
-    /// operation key (`"<home_domain> auth"`). Sent as the `home_domain`
-    /// query parameter.
+    /// The domain to log in to. The challenge must name it.
     pub home_domain: &'a str,
-    /// Expected server signing key G-strkey. The challenge server signature
-    /// must verify against this key.
+    /// The `SIGNING_KEY` of the service, a G-strkey. It must have signed the challenge.
     pub server_signing_key: &'a str,
-    /// Optional memo (u64), sent as the `memo` query parameter when `Some`.
+    /// Tells apart the users of a shared account. The challenge must carry exactly
+    /// this memo, or none for `None`.
     pub memo: Option<u64>,
-    /// Optional client domain, sent as the `client_domain` query parameter
-    /// when `Some`.
+    /// Domain of the client application. It is sent, but not compared with the
+    /// challenge.
     pub client_domain: Option<&'a str>,
-    /// Expected `web_auth_domain` in the challenge's ManageData operation.
-    /// When `None`, the host of `web_auth_endpoint` is used; if the endpoint
-    /// URL is unparseable or has no host component, `fetch_challenge` returns
-    /// [`Sep10Error::InvalidWebAuthEndpoint`].
+    /// The web auth domain that the challenge must name. `None` means the host of
+    /// `web_auth_endpoint`, see [`web_auth_domain_for_endpoint`].
     pub web_auth_domain: Option<&'a str>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sep10Client
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Async SEP-10 HTTP client.
+/// HTTP client for SEP-10 logins on one network.
 ///
-/// Wraps `reqwest::Client` and exposes the two SEP-10 HTTP operations.
-/// HTTPS is enforced at the `reqwest` layer with rustls as the TLS backend.
+/// The token has no other protection than TLS, so the client accepts only
+/// HTTPS and follows no redirect. [`build_checked_client`] refuses a host with a
+/// private address and pins direct connections to the addresses that it checked.
 ///
-/// # Construction
-///
-/// ```no_run
-/// use stellar_agent_sep10::Sep10Client;
-///
-/// let client = Sep10Client::new("Test SDF Network ; September 2015")
-///     .expect("reqwest client construction failed");
-/// ```
+/// The name lookup has 10 seconds, and each request then has 30 seconds. An
+/// answer over 64 KiB is refused.
 pub struct Sep10Client {
-    /// Underlying `reqwest` async HTTP client.
-    http: reqwest::Client,
-    /// Stellar network passphrase for `TransactionSignaturePayload` hashing.
+    /// Makes new settings for each request, because [`build_checked_client`] makes
+    /// a client for one host.
+    settings: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
+    lookup: Lookup,
     network_passphrase: String,
+    /// False only for the mock servers of tests.
+    requires_public_endpoint: bool,
 }
 
 impl Sep10Client {
-    /// Constructs a new [`Sep10Client`] for the given network passphrase.
+    /// Creates a client for the network with this passphrase.
     ///
-    /// Initialises a `reqwest::Client` with the following security settings:
-    ///
-    /// - **HTTPS-only** (`.https_only(true)`): any `http://` URL is rejected at
-    ///   request time. HTTPS is the security boundary for SEP-10: TLS
-    ///   authenticates the server and the JWT is trusted via TLS integrity.
-    /// - **No redirects** (`Policy::none()`): any 3xx web-auth response is
-    ///   returned as a non-success HTTP status rather than followed.
-    /// - **Connect timeout: 10 seconds** — limits TCP+TLS handshake duration.
-    /// - **Request timeout: 30 seconds** — total request budget; defence against
-    ///   slowloris-style stall attacks.
-    ///
-    /// # Errors
-    ///
-    /// - [`Sep10Error::HttpError`] if the underlying `reqwest::Client` cannot
-    ///   be constructed (extremely rare; indicates system-level TLS init failure).
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_sep10::Sep10Client;
-    ///
-    /// let client = Sep10Client::new("Test SDF Network ; September 2015").unwrap();
-    /// ```
-    pub fn new(network_passphrase: impl Into<String>) -> Result<Self, Sep10Error> {
-        let http = reqwest::Client::builder()
-            // HTTPS-only enforcement: rejects any http:// URL at request time.
-            // HTTPS is the security boundary for SEP-10: the JWT is trusted
-            // solely via TLS channel integrity.
-            .https_only(true)
-            // Do not move a SEP-10 web-auth request to a different origin.
-            .redirect(reqwest::redirect::Policy::none())
-            // Connect timeout limits TCP+TLS handshake to 10 s.
-            .connect_timeout(Duration::from_secs(10))
-            // Request timeout: total round-trip budget of 30 s; defence against
-            // slowloris-style stall on challenge or submit.
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Sep10Error::HttpError {
-                detail: format!("reqwest client construction failed: {e}"),
-            })?;
-        Ok(Self {
-            http,
+    /// Both requests refuse an endpoint that is not an HTTPS URL on a public
+    /// domain, or that contains a username or password.
+    #[must_use]
+    pub fn new(network_passphrase: impl Into<String>) -> Self {
+        Self {
+            // The token is trusted only because TLS authenticates the server.
+            settings: Box::new(|| Self::common_settings().https_only(true)),
+            lookup: system_lookup,
             network_passphrase: network_passphrase.into(),
-        })
+            requires_public_endpoint: true,
+        }
     }
 
-    /// Returns the network passphrase this client was constructed with.
+    fn common_settings() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            // A redirect could move the login to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+    }
+
+    fn check_endpoint(&self, web_auth_endpoint: &str) -> Result<(), Sep10Error> {
+        if self.requires_public_endpoint {
+            check_public_endpoint(web_auth_endpoint)?;
+        }
+        Ok(())
+    }
+
+    /// An error from here means that no request was sent. The detail of an
+    /// [`Sep10Error::HttpError`] says so.
+    async fn client_for(
+        &self,
+        method: &str,
+        web_auth_endpoint: &str,
+    ) -> Result<reqwest::Client, Sep10Error> {
+        let host = web_auth_domain_for_endpoint(web_auth_endpoint)?;
+        build_checked_client((self.settings)(), &host, self.lookup)
+            .await
+            .map_err(|error| Sep10Error::HttpError {
+                detail: format!("{method} request not sent: {error}"),
+            })
+    }
+
     #[must_use]
-    pub fn network_passphrase(&self) -> &str {
+    pub(super) fn network_passphrase(&self) -> &str {
         &self.network_passphrase
     }
 
     /// Constructs a `Sep10Client` for use against a plain-HTTP mock server.
     ///
-    /// Omits the `.https_only(true)` constraint so that `http://127.0.0.1:...`
-    /// mock server URLs work in tests. All production code must use
-    /// [`Sep10Client::new`] which enforces HTTPS.
+    /// Omits the `.https_only(true)` constraint and the endpoint check so that
+    /// `http://127.0.0.1:...` mock server URLs work in tests. All production
+    /// code must use [`Sep10Client::new`], which enforces both.
     ///
     /// Only available under `#[cfg(test)]` or the `test-helpers` feature, so it
     /// is never compiled into a production binary. Exposed under `test-helpers`
     /// so integration-test binaries in dependent crates (which do not receive
     /// `cfg(test)`) can drive the client against a wiremock server.
     ///
-    /// # Errors
-    ///
-    /// - [`Sep10Error::HttpError`] if the underlying `reqwest::Client` cannot
-    ///   be constructed.
-    ///
     /// # Panics
     ///
     /// Never panics.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn new_for_unit_test(network_passphrase: impl Into<String>) -> Result<Self, Sep10Error> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Sep10Error::HttpError {
-                detail: format!("reqwest client construction failed: {e}"),
-            })?;
-        Ok(Self {
-            http,
+    #[must_use]
+    pub fn new_for_unit_test(network_passphrase: impl Into<String>) -> Self {
+        Self {
+            settings: Box::new(Self::common_settings),
+            lookup: system_lookup,
             network_passphrase: network_passphrase.into(),
-        })
+            requires_public_endpoint: false,
+        }
     }
 
-    /// Fetches and validates a SEP-10 challenge from the server.
+    /// Requests a challenge and validates it.
     ///
-    /// Issues a GET request to
-    /// `<request.web_auth_endpoint>?account=<account_id>&home_domain=<home_domain>`
-    /// (plus optional `&memo=<memo>` and `&client_domain=<client_domain>` when
-    /// `Some`), then:
-    ///
-    /// 1. If `request.web_auth_domain` is `None`, derives it from the host of
-    ///    `request.web_auth_endpoint` (fail-closed: returns
-    ///    [`Sep10Error::InvalidWebAuthEndpoint`] if the URL cannot be parsed or
-    ///    has no host).
-    /// 2. Parses the JSON response `{ "transaction": "<xdr_b64>",
-    ///    "network_passphrase": "<passphrase>" }`.
-    /// 3. Verifies the response `network_passphrase` matches the one this client
-    ///    was constructed with (fail-closed on mismatch).
-    /// 4. Calls [`Challenge::parse_and_validate`] with the derived
-    ///    `web_auth_domain`, `request.server_signing_key`, and `now_unix` from
-    ///    `std::time::SystemTime::now()`.
-    ///
-    /// Per SEP-10 v3.4.1.
+    /// The returned challenge passed [`Challenge::parse_and_validate`] and names the
+    /// requested account and memo.
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::InvalidWebAuthEndpoint`] if `request.web_auth_domain`
-    ///   is `None` and the endpoint URL cannot be parsed or has no host.
-    /// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status.
-    /// - [`Sep10Error::JwtParseError`] if the response is not valid JSON or
-    ///   the expected `transaction` / `network_passphrase` fields are absent.
-    ///   A successful answer above 64 KiB (65,536 bytes) is refused the same
-    ///   way, with the fixed oversized detail.
-    /// - Any [`Sep10Error`] variant from [`Challenge::parse_and_validate`] on
-    ///   challenge validation failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`Sep10Error::InvalidWebAuthEndpoint`] if the endpoint is refused. No
+    ///   request was sent.
+    /// - [`Sep10Error::HttpError`] if the host has no address or a private one, if
+    ///   the request or the body read fails, for a status outside 200-299, or if the
+    ///   system clock is before 1970.
+    /// - [`Sep10Error::JwtParseError`] if the answer is over 64 KiB or is not the
+    ///   expected JSON.
+    /// - [`Sep10Error::NetworkPassphraseMismatch`] if the answer names another
+    ///   network than the client's.
+    /// - The errors of [`Challenge::parse_and_validate`].
+    /// - [`Sep10Error::ChallengeRequestMismatch`] if the challenge is for another
+    ///   account or memo than requested.
     pub async fn fetch_challenge(
         &self,
         request: ChallengeRequest<'_>,
     ) -> Result<Challenge, Sep10Error> {
         let web_auth_endpoint = request.web_auth_endpoint;
+        self.check_endpoint(web_auth_endpoint)?;
 
-        // Resolve web_auth_domain up front (before any network I/O) so a
-        // bad endpoint is rejected fast and the check is purely offline.
         let derived_domain;
         let expected_web_auth_domain: &str = match request.web_auth_domain {
             Some(d) => d,
@@ -344,7 +209,8 @@ impl Sep10Client {
         }
 
         let response = self
-            .http
+            .client_for("GET", web_auth_endpoint)
+            .await?
             .get(web_auth_endpoint)
             .query(&params)
             .send()
@@ -353,8 +219,7 @@ impl Sep10Client {
 
         let status = response.status();
         if !status.is_success() {
-            // The body of a refused answer is the server's text and is not
-            // read; the method and the status are enough to triage.
+            // The body is text of the server and stays unread.
             return Err(Sep10Error::HttpError {
                 detail: format!("GET returned HTTP {}", status.as_u16()),
             });
@@ -363,11 +228,13 @@ impl Sep10Client {
         let body = read_capped_answer("GET", "challenge", response).await?;
         let challenge_response: ChallengeResponse = parse_answer("challenge", &body)?;
 
-        if challenge_response.network_passphrase != self.network_passphrase {
-            return Err(Sep10Error::InvalidServerSignature {
+        if let Some(server_passphrase) = &challenge_response.network_passphrase
+            && *server_passphrase != self.network_passphrase
+        {
+            return Err(Sep10Error::NetworkPassphraseMismatch {
                 detail: format!(
                     "server returned network passphrase '{}' but the client expects '{}'",
-                    passphrase_class(&challenge_response.network_passphrase),
+                    passphrase_class(server_passphrase),
                     passphrase_class(&self.network_passphrase),
                 ),
             });
@@ -375,49 +242,58 @@ impl Sep10Client {
 
         let now_unix = system_time_unix_secs()?;
 
-        Challenge::parse_and_validate(
+        let challenge = Challenge::parse_and_validate(
             &challenge_response.transaction,
             &self.network_passphrase,
             request.home_domain,
             expected_web_auth_domain,
             request.server_signing_key,
             now_unix,
-        )
+        )?;
+        if challenge.client_account != request.account_id {
+            return Err(Sep10Error::ChallengeRequestMismatch {
+                detail: "it is for another account than requested".to_owned(),
+            });
+        }
+        if challenge.memo != request.memo.map_or(Memo::None, Memo::Id) {
+            return Err(Sep10Error::ChallengeRequestMismatch {
+                detail: "it is for another memo than requested".to_owned(),
+            });
+        }
+        Ok(challenge)
     }
 
-    /// Submits a signed challenge XDR to the SEP-10 server and returns the JWT
-    /// session.
+    /// Posts a signed challenge and returns the token.
     ///
-    /// Issues a POST request to `<web_auth_endpoint>` with
-    /// `Content-Type: application/json` and body `{"transaction": "<signed_xdr>"}`,
-    /// then parses the `{"token": "<jwt>"}` response via [`Sep10Session::parse`].
-    ///
-    /// Per SEP-10 v3.4.1.
+    /// `web_auth_endpoint` must be the endpoint that issued the challenge. Before
+    /// it uses the session, the caller must check that [`Sep10Session::sub`] names
+    /// the requested account with exactly the requested memo, or without a memo if
+    /// none was requested.
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status.
-    /// - [`Sep10Error::JwtParseError`] if the response JSON cannot be parsed or
-    ///   the `token` field is absent or empty. A successful answer above
-    ///   64 KiB (65,536 bytes) is refused the same way, with the fixed
-    ///   oversized detail.
-    /// - Any [`Sep10Error`] variant from [`Sep10Session::parse`] if the JWT is
-    ///   malformed.
-    /// - [`Sep10Error::JwtExpired`] if the received JWT is already expired.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`Sep10Error::InvalidWebAuthEndpoint`] if the endpoint is refused. No
+    ///   request was sent.
+    /// - [`Sep10Error::HttpError`] if the host has no address or a private one, if
+    ///   the request or the body read fails, for a status outside 200-299, or if the
+    ///   system clock is before 1970. The server may have accepted the challenge,
+    ///   unless the detail says `request not sent`.
+    /// - [`Sep10Error::JwtParseError`] if the answer is over 64 KiB, is not the
+    ///   expected JSON, or has no token that [`Sep10Session::parse`] accepts.
+    /// - [`Sep10Error::JwtExpired`] if the token has already expired.
     pub async fn submit_signed_challenge(
         &self,
         web_auth_endpoint: &str,
         signed_xdr: &str,
     ) -> Result<Sep10Session, Sep10Error> {
+        self.check_endpoint(web_auth_endpoint)?;
+
         let mut body = HashMap::new();
         body.insert("transaction", signed_xdr);
 
         let response = self
-            .http
+            .client_for("POST", web_auth_endpoint)
+            .await?
             .post(web_auth_endpoint)
             .json(&body)
             .send()
@@ -426,7 +302,6 @@ impl Sep10Client {
 
         let status = response.status();
         if !status.is_success() {
-            // The body of a refused answer is not read (see fetch_challenge).
             return Err(Sep10Error::HttpError {
                 detail: format!("POST returned HTTP {}", status.as_u16()),
             });
@@ -465,55 +340,42 @@ impl std::fmt::Debug for Sep10Client {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Web auth domain
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The web auth domain a challenge from `web_auth_endpoint` must name: the
-/// endpoint URL's host, without scheme, port or path.
-///
-/// [`Sep10Client::fetch_challenge`] applies this rule when the request names
-/// no web auth domain.
+/// Returns the web auth domain for an endpoint: its host, without the port.
 ///
 /// # Errors
 ///
-/// [`Sep10Error::InvalidWebAuthEndpoint`] when `web_auth_endpoint` is not a
-/// URL or has no host.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_sep10::client::web_auth_domain_for_endpoint;
-///
-/// assert_eq!(
-///     web_auth_domain_for_endpoint("https://auth.example.com:8443/auth").unwrap(),
-///     "auth.example.com"
-/// );
-/// assert!(web_auth_domain_for_endpoint("not-a-url").is_err());
-/// ```
+/// Returns [`Sep10Error::InvalidWebAuthEndpoint`] if the text is not a URL or
+/// has no host.
 pub fn web_auth_domain_for_endpoint(web_auth_endpoint: &str) -> Result<String, Sep10Error> {
     reqwest::Url::parse(web_auth_endpoint)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .ok_or_else(|| Sep10Error::InvalidWebAuthEndpoint {
-            detail: format!(
-                "cannot derive web_auth_domain: endpoint \
-                 {:?} has no parseable host; pass web_auth_domain \
-                 explicitly",
-                web_auth_endpoint
-            ),
+            detail: "the endpoint is not a URL with a host".to_owned(),
         })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error-text helpers
-// ─────────────────────────────────────────────────────────────────────────────
+fn check_public_endpoint(web_auth_endpoint: &str) -> Result<(), Sep10Error> {
+    let endpoint = parse_https_url(web_auth_endpoint).map_err(|reason| {
+        Sep10Error::InvalidWebAuthEndpoint {
+            detail: format!("the endpoint {reason}"),
+        }
+    })?;
+    if !endpoint
+        .host_str()
+        .is_some_and(|host| is_public_fqdn(strip_trailing_dot(host)))
+    {
+        return Err(Sep10Error::InvalidWebAuthEndpoint {
+            detail: "the endpoint host must be a public domain name".to_owned(),
+        });
+    }
+    Ok(())
+}
 
-/// The class of a network passphrase for an error or `Debug` text.
+/// Returns the text that stands for a passphrase in an error or in `Debug`.
 ///
-/// The two public passphrases render verbatim, so an operator can read a
-/// mismatch directly; any other value, whether a private network's or one a
-/// server chose, renders as `<other network>`.
+/// A public passphrase appears in full. Any other can be text of the server, so
+/// it is not shown.
 fn passphrase_class(passphrase: &str) -> &'static str {
     match passphrase {
         TESTNET_PASSPHRASE => TESTNET_PASSPHRASE,
@@ -522,13 +384,7 @@ fn passphrase_class(passphrase: &str) -> &'static str {
     }
 }
 
-/// The [`Sep10Error::HttpError`] for a request with `method` that failed
-/// before an answer arrived.
-///
-/// The detail names the method and a fixed class: a timeout, a failed
-/// connection, or the transport's error kind. The URL the transport would
-/// append is removed first, so neither the endpoint's path nor its query (the
-/// account and the home domain) reaches the text.
+/// The error text omits the URL.
 fn transport_failure(method: &str, error: reqwest::Error) -> Sep10Error {
     let detail = if error.is_timeout() {
         format!("{method} request timed out")
@@ -540,79 +396,45 @@ fn transport_failure(method: &str, error: reqwest::Error) -> Sep10Error {
     Sep10Error::HttpError { detail }
 }
 
-/// Lends a response to each chunk read through [`ChunkSource`].
-struct ResponseChunks(reqwest::Response);
-
-impl ChunkSource for ResponseChunks {
-    type Error = reqwest::Error;
-
-    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
-        self.0.chunk().await
-    }
-}
-
-/// Reads a successful answer through `read_capped` with
-/// [`MAX_ANSWER_BYTES`].
-///
-/// A body that crosses the limit is a [`Sep10Error::JwtParseError`] with the
-/// phase's fixed oversized text. A chunk that fails to read is the
-/// [`transport_failure`] for `method`, which strips the URL.
+/// Returns an answer of at most [`MAX_ANSWER_BYTES`]. `phase` names it in the size
+/// refusal.
 async fn read_capped_answer(
     method: &str,
     phase: &str,
     response: reqwest::Response,
 ) -> Result<Vec<u8>, Sep10Error> {
-    read_capped(MAX_ANSWER_BYTES, &mut ResponseChunks(response))
+    read_capped_response(MAX_ANSWER_BYTES, response)
         .await
         .map_err(|e| match e {
             CappedBodyError::TooLarge { .. } => Sep10Error::JwtParseError {
-                detail: format!("{phase} answer exceeds 65536 bytes"),
+                detail: format!("{phase} answer exceeds {MAX_ANSWER_BYTES} bytes"),
             },
             CappedBodyError::Read(err) => transport_failure(method, err),
         })
 }
 
-/// Parses a capped answer as JSON.
-///
-/// The refusal appends only the parser's category, line, and column to the
-/// fixed text, so neither the parser's message nor any answer content
-/// reaches the detail.
 fn parse_answer<T: serde::de::DeserializeOwned>(
     phase: &str,
     bytes: &[u8],
 ) -> Result<T, Sep10Error> {
     serde_json::from_slice(bytes).map_err(|e| Sep10Error::JwtParseError {
-        detail: format!(
-            "{phase} answer is not SEP-10 JSON (category={:?}, line={}, column={})",
-            e.classify(),
-            e.line(),
-            e.column()
-        ),
+        detail: format!("{phase} answer {}", describe_json_error(&e)),
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helper: system clock → Unix seconds
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the current system time as Unix seconds.
-///
-/// # Errors
-///
-/// - [`Sep10Error::HttpError`] if `SystemTime::now()` predates the Unix epoch
-///   (impossible on any real OS; included for type completeness).
-fn system_time_unix_secs() -> Result<u64, Sep10Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|e| Sep10Error::HttpError {
-            detail: format!("system clock is before UNIX epoch: {e}"),
-        })
+pub(crate) fn system_time_unix_secs() -> Result<u64, Sep10Error> {
+    now_unix_ms().map(|ms| ms / 1_000).map_err(|err| match err {
+        WalletLifecycleError::ClockError {
+            source: Some(source),
+            ..
+        } => Sep10Error::HttpError {
+            detail: format!("system clock is before UNIX epoch: {source}"),
+        },
+        other => Sep10Error::HttpError {
+            detail: format!("system clock is before UNIX epoch: {other}"),
+        },
+    })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -623,10 +445,13 @@ mod tests {
         reason = "test-only; panics acceptable in unit tests"
     )]
 
+    use std::net::SocketAddr;
+
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
+    use stellar_agent_test_support::second_loopback_host;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -656,7 +481,7 @@ mod tests {
 
     #[test]
     fn constructor_stores_passphrase() {
-        let client = Sep10Client::new(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new(TEST_PASSPHRASE);
         assert_eq!(client.network_passphrase(), TEST_PASSPHRASE);
     }
 
@@ -665,13 +490,13 @@ mod tests {
     #[test]
     fn debug_does_not_echo_full_passphrase() {
         const PRIVATE: &str = "Operator Private Chain ; March 2026";
-        let client = Sep10Client::new(PRIVATE).unwrap();
+        let client = Sep10Client::new(PRIVATE);
         let debug = format!("{client:?}");
         assert!(!debug.contains(PRIVATE), "{debug}");
         assert!(!debug.contains("Operator"), "{debug}");
         assert!(debug.contains("<other network>"), "{debug}");
 
-        let client = Sep10Client::new(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new(TEST_PASSPHRASE);
         let debug = format!("{client:?}");
         assert!(debug.contains(TEST_PASSPHRASE), "{debug}");
     }
@@ -702,24 +527,152 @@ mod tests {
         }
     }
 
-    // ── HTTPS-only enforcement ────────────────────────────────────────────────
+    // ── Endpoint and address checks ──────────────────────────────────────────
 
-    /// Verifies that the production `Sep10Client::new` constructor rejects
-    /// plain `http://` URLs at request time.
+    /// The production client refuses an unsafe endpoint in both requests,
+    /// also with a given `web_auth_domain`, and names the reason only.
     #[tokio::test]
-    async fn https_only_enforcement_rejects_http_url() {
-        let client = Sep10Client::new(TEST_PASSPHRASE).unwrap();
-        let err = client
-            .fetch_challenge(simple_request(
-                "http://example.com/auth",
-                Some("example.com"),
-            ))
+    async fn an_unsafe_endpoint_is_refused_before_both_requests() {
+        let client = Sep10Client::new(TEST_PASSPHRASE);
+        for (endpoint, reason) in [
+            ("endpoint-marker", "the endpoint is not a valid URL"),
+            (
+                "http://endpoint-marker.example.com/auth",
+                "the endpoint must use https://",
+            ),
+            (
+                "https://user:endpoint-marker@example.com/auth",
+                "the endpoint must not contain a username or password",
+            ),
+            (
+                "https://10.0.0.7/endpoint-marker",
+                "the endpoint host must be a public domain name",
+            ),
+            (
+                "https://[fd00::7]/endpoint-marker",
+                "the endpoint host must be a public domain name",
+            ),
+            (
+                "https://localhost/endpoint-marker",
+                "the endpoint host must be a public domain name",
+            ),
+        ] {
+            let fetch = client
+                .fetch_challenge(simple_request(endpoint, Some("example.com")))
+                .await
+                .unwrap_err();
+            let submit = client
+                .submit_signed_challenge(endpoint, "FAKEXDR")
+                .await
+                .unwrap_err();
+            for err in [fetch, submit] {
+                assert!(
+                    matches!(&err, Sep10Error::InvalidWebAuthEndpoint { detail } if detail == reason),
+                    "{endpoint}: {err:?}"
+                );
+            }
+        }
+    }
+
+    const HOST: &str = "auth.example.com";
+
+    /// A client for a plain-HTTP server with the given settings and lookup.
+    fn client_with(
+        settings: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
+        lookup: Lookup,
+    ) -> Sep10Client {
+        Sep10Client {
+            settings: Box::new(settings),
+            lookup,
+            ..Sep10Client::new_for_unit_test(TEST_PASSPHRASE)
+        }
+    }
+
+    /// The error details of a challenge fetch and of a submission to `endpoint`.
+    async fn both_details(client: &Sep10Client, endpoint: &str) -> [String; 2] {
+        let fetch = client
+            .fetch_challenge(simple_request(endpoint, None))
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, Sep10Error::HttpError { .. }),
-            "http:// URL must produce Sep10Error::HttpError via https_only; got {err:?}"
+        let submit = client
+            .submit_signed_challenge(endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        [fetch, submit].map(|error| match error {
+            Sep10Error::HttpError { detail } => detail,
+            other => panic!("expected HttpError, got {other:?}"),
+        })
+    }
+
+    /// A host with a private address is refused before both requests, directly
+    /// and through a proxy. A client that skips the lookup sends them to the
+    /// mock server.
+    #[tokio::test]
+    async fn a_host_name_with_a_private_address_is_refused_before_both_requests() {
+        let server = MockServer::start().await;
+        let address = *server.address();
+        let proxy = server.uri();
+        let private: Lookup = |_| Ok(vec![SocketAddr::from(([10, 0, 0, 7], 0))]);
+        let direct = client_with(
+            move || Sep10Client::common_settings().resolve(HOST, address),
+            private,
         );
+        let proxied = client_with(
+            move || Sep10Client::common_settings().proxy(reqwest::Proxy::all(&proxy).unwrap()),
+            private,
+        );
+        for client in [direct, proxied] {
+            let endpoint = format!("http://{HOST}:{}/auth", address.port());
+            assert_eq!(
+                both_details(&client, &endpoint).await,
+                [
+                    "GET request not sent: the host name resolves to a private or reserved address",
+                    "POST request not sent: the host name resolves to a private or reserved address",
+                ]
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The builder holds a second answer for the name, with an address where
+    /// no server listens. Both requests reach the server at the checked address.
+    #[tokio::test]
+    async fn both_requests_connect_to_the_checked_address() {
+        let server = MockServer::start().await;
+        let client = client_with(
+            || {
+                Sep10Client::common_settings()
+                    .no_proxy()
+                    .resolve(HOST, SocketAddr::from(([127, 0, 0, 2], 0)))
+            },
+            |_| Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
+        );
+        let endpoint = format!("http://{HOST}:{}/auth", server.address().port());
+        assert_eq!(
+            both_details(&client, &endpoint).await,
+            ["GET returned HTTP 404", "POST returned HTTP 404"]
+        );
+    }
+
+    /// The filter checks the server's name and leaves the proxy's name alone.
+    #[tokio::test]
+    async fn both_requests_reach_a_proxy_on_a_loopback_name() {
+        let server = MockServer::start().await;
+        let proxy = second_loopback_host(&server.uri());
+        let client = client_with(
+            move || Sep10Client::common_settings().proxy(reqwest::Proxy::all(&proxy).unwrap()),
+            |host| {
+                assert_eq!(host, HOST);
+                Ok(vec![SocketAddr::from(([1, 1, 1, 1], 0))])
+            },
+        );
+        assert_eq!(
+            both_details(&client, &format!("http://{HOST}/auth")).await,
+            ["GET returned HTTP 404", "POST returned HTTP 404"]
+        );
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.url.host_str(), Some(HOST));
+        }
     }
 
     // ── web_auth_domain derivation ────────────────────────────────────────────
@@ -738,6 +691,7 @@ mod tests {
         );
         for endpoint in ["not-a-url", "data:text/plain,challenge"] {
             let err = web_auth_domain_for_endpoint(endpoint).unwrap_err();
+            assert!(!err.to_string().contains(endpoint), "{err}");
             assert!(
                 matches!(err, Sep10Error::InvalidWebAuthEndpoint { .. }),
                 "{endpoint}: {err:?}"
@@ -752,7 +706,7 @@ mod tests {
     async fn fetch_challenge_rejects_hostless_endpoint_when_web_auth_domain_none() {
         // "not a url" has no parseable host. Because we pass web_auth_domain:
         // None, derivation must fail-closed with InvalidWebAuthEndpoint.
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let err = client
             .fetch_challenge(simple_request("not-a-url", None))
             .await
@@ -776,7 +730,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -798,7 +752,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -820,7 +774,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -849,7 +803,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -879,7 +833,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -943,7 +897,7 @@ mod tests {
     async fn transport_failure_detail_names_the_class_and_no_url() {
         const ATTEMPTS: usize = 3;
         const GUARD: Duration = Duration::from_secs(5);
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let mut answered = Vec::new();
         let mut refused = None;
         for _ in 0..ATTEMPTS {
@@ -1046,7 +1000,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -1056,8 +1010,7 @@ mod tests {
             matches!(
                 err,
                 Sep10Error::JwtParseError { ref detail }
-                    if detail == "challenge answer is not SEP-10 JSON \
-                                  (category=Syntax, line=1, column=2)"
+                    if detail == "challenge answer is not valid JSON (line 1, column 2)"
             ),
             "expected JwtParseError for malformed JSON, got {err:?}"
         );
@@ -1077,8 +1030,8 @@ mod tests {
             matches!(
                 err,
                 Sep10Error::JwtParseError { ref detail }
-                    if detail == "challenge answer is not SEP-10 JSON \
-                                  (category=Data, line=1, column=12)"
+                    if detail == "challenge answer has a missing field or a field \
+                                  of the wrong type or value (line 1, column 12)"
             ),
             "expected JwtParseError for wrong-type JSON, got {err:?}"
         );
@@ -1104,7 +1057,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -1114,8 +1067,8 @@ mod tests {
             matches!(
                 err,
                 Sep10Error::JwtParseError { ref detail }
-                    if detail == "token answer is not SEP-10 JSON \
-                                  (category=Data, line=1, column=23)"
+                    if detail == "token answer has a missing field or a field \
+                                  of the wrong type or value (line 1, column 23)"
             ),
             "expected JwtParseError for missing token field, got {err:?}"
         );
@@ -1135,8 +1088,8 @@ mod tests {
             matches!(
                 err,
                 Sep10Error::JwtParseError { ref detail }
-                    if detail == "token answer is not SEP-10 JSON \
-                                  (category=Data, line=1, column=12)"
+                    if detail == "token answer has a missing field or a field \
+                                  of the wrong type or value (line 1, column 12)"
             ),
             "expected JwtParseError for wrong-type JSON, got {err:?}"
         );
@@ -1161,7 +1114,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -1186,7 +1139,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -1209,7 +1162,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -1240,11 +1193,11 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         // This will fail at challenge validation (bad XDR), but we only need
-        // to verify the HTTP request was formed correctly — the mock server
-        // will only match if all four query params are present.
+        // to verify the HTTP request was formed correctly, since the mock
+        // server only matches if all four query params are present.
         let result = client
             .fetch_challenge(ChallengeRequest {
                 web_auth_endpoint: &endpoint,
@@ -1256,7 +1209,7 @@ mod tests {
                 web_auth_domain: Some("example.com"),
             })
             .await;
-        // The mock matched (no 404/500) — that proves query params were correct.
+        // The mock matched (no 404/500), which proves query params were correct.
         // The result is an error because "bad_xdr" fails XDR decode, which is fine.
         assert!(result.is_err());
         assert!(
@@ -1280,7 +1233,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let result = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -1309,7 +1262,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -1318,12 +1271,12 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Sep10Error::InvalidServerSignature { ref detail }
+                Sep10Error::NetworkPassphraseMismatch { ref detail }
                     if detail == "server returned network passphrase \
                                   'Public Global Stellar Network ; September 2015' but the \
                                   client expects 'Test SDF Network ; September 2015'"
             ),
-            "expected InvalidServerSignature for passphrase mismatch, got {err:?}"
+            "expected NetworkPassphraseMismatch, got {err:?}"
         );
     }
 
@@ -1347,7 +1300,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_challenge_refuses_an_answer_over_the_body_limit() {
-        for len in [65_537, 4 * 1024 * 1024] {
+        assert_eq!(MAX_ANSWER_BYTES, 65_536);
+        for len in [MAX_ANSWER_BYTES + 1, 4 * 1024 * 1024] {
             let body = padded(MISMATCH_WITH_NOTE, len);
             assert_eq!(body.len(), len);
 
@@ -1358,7 +1312,7 @@ mod tests {
                 .mount(&mock_server)
                 .await;
 
-            let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+            let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
             let endpoint = format!("{}/auth", mock_server.uri());
             let err = client
                 .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -1379,8 +1333,8 @@ mod tests {
 
     #[tokio::test]
     async fn submit_signed_challenge_refuses_an_answer_over_the_body_limit() {
-        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_537);
-        assert_eq!(body.len(), 65_537);
+        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES + 1);
+        assert_eq!(body.len(), MAX_ANSWER_BYTES + 1);
 
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1389,7 +1343,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .submit_signed_challenge(&endpoint, "FAKEXDR")
@@ -1409,27 +1363,27 @@ mod tests {
 
     #[tokio::test]
     async fn answers_at_the_body_limit_reach_the_parser() {
-        let get_body = padded(MISMATCH_WITH_NOTE, 65_536);
-        assert_eq!(get_body.len(), 65_536);
+        let get_body = padded(MISMATCH_WITH_NOTE, MAX_ANSWER_BYTES);
+        assert_eq!(get_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/auth"))
             .respond_with(ResponseTemplate::new(200).set_body_string(get_body))
             .mount(&mock_server)
             .await;
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Sep10Error::InvalidServerSignature { .. }),
+            matches!(err, Sep10Error::NetworkPassphraseMismatch { .. }),
             "expected the passphrase mismatch, got {err:?}"
         );
 
-        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_536);
-        assert_eq!(post_body.len(), 65_536);
+        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, MAX_ANSWER_BYTES);
+        assert_eq!(post_body.len(), MAX_ANSWER_BYTES);
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth"))
@@ -1464,7 +1418,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE);
         let endpoint = format!("{}/auth", mock_server.uri());
         let err = client
             .fetch_challenge(simple_request(&endpoint, Some("example.com")))
@@ -1473,7 +1427,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Sep10Error::InvalidServerSignature { ref detail }
+                Sep10Error::NetworkPassphraseMismatch { ref detail }
                     if detail == "server returned network passphrase '<other network>' \
                                   but the client expects 'Test SDF Network ; September 2015'"
             ),

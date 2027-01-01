@@ -1,33 +1,21 @@
-//! On-chain account view and the `fetch_account` RPC query.
+//! Reads account state through `getLedgerEntries` and projects it for display,
+//! policy and reserve checks.
 //!
-//! [`fetch_account`] reads Stellar account state through `getLedgerEntries`
-//! and projects the returned XDR into a serializable [`AccountView`].
-//!
-//! # Trustline enumeration
-//!
-//! The wallet requests each ledger key it needs. Callers pass the credit
-//! assets to read in the `trustline_assets` slice.
-//! One `getLedgerEntries` request contains the account key and a trustline
-//! key for each credit asset. Native assets add no trustline key.
-//! [`AccountView::balances`] defines the order and omission of projected entries.
-//!
-//! # home_domain surface
-//!
-//! [`AccountView::home_domain`] defines validation of the on-chain domain
-//! during RPC projection.
-//!
-//! # Account lookup
-//!
-//! All account lookups route through `getLedgerEntries`, not the Horizon REST API.
+//! The answers come from an untrusted endpoint, so ledger keys and entries
+//! decode under bounded limits.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 pub use stellar_agent_core::BASE_RESERVE_STROOPS;
-use stellar_agent_core::amount::StellarAmount;
-use stellar_agent_core::error::{NetworkError, ProtocolError, ValidationError, WalletError};
+use stellar_agent_core::amount::{StellarAmount, format_amount};
+use stellar_agent_core::envelope_decode::strict_asset_code;
+use stellar_agent_core::error::{
+    LedgerError, NetworkError, ProtocolError, ValidationError, WalletError,
+};
 pub(crate) use stellar_agent_core::observability::redact_strkey_first5_last5 as redact_account_id;
 use stellar_agent_core::policy::v1::ObservedAccount;
+use stellar_agent_core::protocol_consts::ACCOUNT_BASE_RESERVE_ENTRIES;
 use stellar_rpc_client::Error as RpcError;
 use stellar_xdr::{
     AccountEntry, AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, LedgerKeyData,
@@ -35,38 +23,33 @@ use stellar_xdr::{
 };
 
 use crate::builder::Asset;
-use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_unreachable};
+use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_call_error};
 use crate::counterparty::validation::is_valid_ldh_home_domain;
+use crate::cross_check::WitnessedSource;
 use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
-/// Maximum raw asset entries in a public balance read, including repeats and native aliases.
+/// The most asset entries one [`read_balances`] call accepts, counted before
+/// conversion, with repeats and native entries included.
 pub const MAX_TRUSTLINE_ASSETS_PER_CALL: usize = 100;
 
-/// A balance utility's account or raw asset-count refusal, without rejected input text.
+/// Why [`read_balances`] refuses its arguments. The text never quotes the
+/// input.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BalanceReadError {
-    /// The account is not a canonical, checksum-valid G or M address.
+    /// The account is not a canonical G or M address.
     #[error("invalid balance account")]
     InvalidAccount,
-    /// The raw supplied list exceeds the utility limit.
+    /// The list is longer than [`MAX_TRUSTLINE_ASSETS_PER_CALL`].
     #[error(
         "too many trustline assets requested: {count}; maximum is {}",
         MAX_TRUSTLINE_ASSETS_PER_CALL
     )]
     AssetLimit {
-        /// Number of supplied entries before conversion or native filtering.
+        /// The number of supplied entries.
         count: usize,
     },
 }
 
-/// Validates a balance utility account before bounding its raw asset list.
-///
-/// The returned account supplies the G base for fetching and the canonical G/M
-/// address for the utility response. Generic account reads retain their G-only contract.
-///
-/// # Errors
-/// Returns [`BalanceReadError::InvalidAccount`] before any asset-count refusal.
-/// Returns [`BalanceReadError::AssetLimit`] above 100 entries, including duplicates.
 fn validate_balance_read(
     account: &str,
     asset_count: usize,
@@ -79,67 +62,44 @@ fn validate_balance_read(
     Ok(account)
 }
 
-/// Prepares validated utility assets for a read, preserving credit order and duplicates.
-/// Native aliases request the balance already supplied by the account entry.
-/// Call [`validate_balance_read`] with the raw count before converting this list.
+/// Drops native entries, because the account entry already supplies that
+/// balance.
 #[must_use]
 fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
     assets.retain(|asset| !matches!(asset, Asset::Native));
     assets
 }
 
-/// Phase-distinguishing failures returned by [`read_balances`].
+/// The stage at which [`read_balances`] failed.
 ///
-/// Each variant preserves the stage that failed so CLI and MCP adapters retain
-/// their existing wire error codes, protocol versus tool-envelope channels,
-/// and exit codes.
+/// The command line and the MCP server report the stages through different
+/// codes, so the stage stays visible.
 #[derive(Debug, thiserror::Error)]
 pub enum BalanceReadCompositionError {
-    /// The account address or raw asset count failed validation.
+    /// The account address or the asset count was refused.
     #[error("{0}")]
     Validation(BalanceReadError),
-    /// A raw asset entry failed the surface-supplied conversion grammar.
+    /// The caller's conversion refused an asset entry.
     #[error("{0}")]
     Asset(WalletError),
-    /// Client construction failed in `build_read_client`.
+    /// The endpoint, its credential or its transport was refused.
     #[error("{0}")]
     Client(ReadClientError),
-    /// The batched ledger-entry fetch failed in [`fetch_account`].
+    /// [`fetch_account`] failed.
     #[error("{0}")]
     Fetch(WalletError),
 }
 
-/// Validates, prepares, constructs a client for, and fetches a balance utility read.
+/// Reads the balances of a G or M account for the `balances` command and MCP
+/// tool.
 ///
-/// The caller supplies endpoint provenance explicitly via [`ReadEndpoint`] and
-/// supplies a borrowed raw asset slice together with a side-effect-free item
-/// conversion function (such as [`Asset::parse`] or [`Asset::from_code_and_issuer`]).
-///
-/// # Order and side effects
-///
-/// 1. Validates `account` (canonical G or M strkey) and `raw_assets.len()` against
-///    [`MAX_TRUSTLINE_ASSETS_PER_CALL`] before allocating or invoking `convert_asset`.
-/// 2. Allocates the converted list and converts each raw entry in order, stopping
-///    at the first conversion failure before client construction.
-/// 3. Removes native aliases while preserving credit order and duplicates.
-/// 4. Constructs one RPC client through `build_read_client`; no profile
-///    resolution, policy evaluation, signing-key access, or network request runs
-///    before this step.
-/// 5. Fetches the parsed G base account and prepared credit trustlines in one
-///    batched call through [`fetch_account`], then echoes the canonical G or M
-///    address in [`AccountView::account_id`].
+/// The arguments are checked and `raw_assets` converted before a client exists,
+/// so a bad argument causes no request. An M address reads its G account, and
+/// [`AccountView::account_id`] then holds the M address the caller supplied.
 ///
 /// # Errors
 ///
-/// - [`BalanceReadCompositionError::Validation`] when `account` is invalid or
-///   `raw_assets.len()` exceeds [`MAX_TRUSTLINE_ASSETS_PER_CALL`].
-/// - [`BalanceReadCompositionError::Asset`] on the first entry rejected by
-///   `convert_asset`, before client construction or any RPC call.
-/// - [`BalanceReadCompositionError::Client`] when `build_read_client` rejects
-///   the endpoint input, credential, or transport.
-/// - [`BalanceReadCompositionError::Fetch`] when [`fetch_account`] fails,
-///   including transport errors, HTTP 401/403 credential rejections, missing
-///   accounts, and malformed responses.
+/// The variant of [`BalanceReadCompositionError`] for the stage that failed.
 pub async fn read_balances<T, F>(
     endpoint: ReadEndpoint<'_>,
     account: &str,
@@ -164,136 +124,75 @@ where
     Ok(view)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountView and sub-types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A serialisable, `#[non_exhaustive]` view of a Stellar account's on-chain
-/// state.
-///
-/// Produced generically for G-strkeys by [`fetch_account`] and composed with
-/// canonical G/M address echoing by [`read_balances`] for the `balances` CLI
-/// command and MCP tool. All balance strings use the 7-decimal Stellar
-/// representation (e.g. `"1234.5678900"`) matching [`stellar_agent_core::StellarAmount`]
-/// formatting.
-///
-/// # Non-exhaustive note
-///
-/// New fields may be added in future versions without a breaking API change.
-/// Match arms over this struct must include a `..` wildcard.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::{StellarRpcClient, fetch_account};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// let view = fetch_account(&client, "GABC...XYZ", &[]).await?;
-/// println!("native balance: {}", view.balances[0].balance);
-/// # Ok(()) }
-/// ```
+/// An account's on-chain state. Balance strings have seven decimal places.
 #[non_exhaustive]
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountView {
-    /// The queried G-strkey, or the canonical G/M input echoed by a balance utility.
+    /// The queried G address, or the caller's G or M address from
+    /// [`read_balances`].
     ///
-    /// Full account ID shown to the operator; redaction applies at log
-    /// boundaries only, not in user-facing output.
+    /// It is complete, because the operator needs to recognize it. Only log
+    /// lines redact account addresses.
     pub account_id: String,
 
-    /// The current sequence number of the account.
+    /// The sequence number of the account's last consumed transaction.
     pub sequence_number: i64,
 
-    /// The number of subentries owned by this account (signers, trustlines,
-    /// offers, data entries).
-    ///
-    /// Per the Stellar protocol, each subentry requires an additional
-    /// [`BASE_RESERVE_STROOPS`] of native XLM to be held as a minimum reserve.
-    /// The total minimum reserve is `(2 + subentry_count) * BASE_RESERVE_STROOPS`.
-    ///
-    /// XDR source: `AccountEntry.num_sub_entries` (`Uint32` / `u32`).
+    /// The number of signers, trustlines, offers and data entries the account
+    /// owns.
     pub subentry_count: u32,
 
-    /// Balances included in this view.
-    ///
-    /// RPC projection puts native XLM first, followed by requested credit
-    /// trustlines in the order supplied to [`fetch_account`].
-    /// Requested trustlines absent from the response are omitted.
+    /// The native balance first, then the requested credit trustlines in
+    /// request order. A requested trustline the account does not hold is
+    /// absent.
     pub balances: Vec<BalanceView>,
 
-    /// The low, medium, high, and master-weight thresholds.
     thresholds: ThresholdsView,
 
-    /// Additional signers from the XDR `AccountEntry.signers` list in RPC-derived views.
-    /// The projected master weight is stored separately in `thresholds.master`;
-    /// see [`ThresholdsView`].
+    /// The signers besides the master key, whose weight is `thresholds.master`.
     pub signers: Vec<SignerView>,
 
-    /// The account's self-asserted operator domain.
+    /// The home domain the account claims for itself, which proves no
+    /// ownership.
     ///
-    /// RPC projection decodes `AccountEntry.home_domain` (XDR `String32`, at
-    /// most 32 bytes) as UTF-8 and applies the shared
-    /// [`is_valid_ldh_home_domain`] validator.
-    /// Empty values or values rejected by decoding or validation produce `None`.
-    /// [`AccountView::new`], deserialization, and public-field assignment preserve supplied values without validation.
+    /// A read keeps only a value that passes [`is_valid_ldh_home_domain`], the
+    /// check that SEP-1 fetches and policy loading apply. Any other value reads
+    /// as `None`. [`AccountView::new`] and deserialization do not check it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_domain: Option<String>,
 
-    /// Typed projection of the account's `flags` bitfield.
-    ///
-    /// Successful RPC projection supplies `Some` using [`AccountFlagsView::from_raw`].
-    /// Constructed or deserialized views can supply `None`.
+    /// The account's authorization flags. A read always sets them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_flags: Option<AccountFlagsView>,
 
-    /// The credit assets whose trustlines the read requested, listed or not.
-    /// An asset here without an entry in `balances` has no trustline.
+    /// The credit assets whose trustlines the read requested, whether held or
+    /// not. An asset here without an entry in `balances` has no trustline.
     #[serde(skip)]
     pub(crate) requested_trustlines: Vec<AssetView>,
+
+    /// Reserves this account pays for others minus those others pay for it, in
+    /// base reserves.
+    #[serde(skip)]
+    pub(crate) net_sponsoring: i64,
 }
 
-/// A typed projection of `AccountEntry.flags` into named boolean fields.
-///
-/// Each field corresponds to one bit in the `AccountFlags` XDR enum.
-/// Boolean flags are third-party public facts and may be logged freely.
-///
-/// Bit values from the `AccountFlags` XDR enum:
-/// - `RequiredFlag = 1`
-/// - `RevocableFlag = 2`
-/// - `ImmutableFlag = 4`
-/// - `ClawbackEnabledFlag = 8`
+/// The authorization flags an asset issuer has set on its account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountFlagsView {
-    /// `AUTH_REQUIRED_FLAG = 0x1`: trustlines require explicit issuer authorisation.
+    /// A holder needs the issuer's authorization to hold the asset.
     pub auth_required: bool,
-    /// `AUTH_REVOCABLE_FLAG = 0x2`: issuer can revoke (freeze) trustlines.
+    /// The issuer can revoke a trustline's authorization.
     pub auth_revocable: bool,
-    /// `AUTH_IMMUTABLE_FLAG = 0x4`: all `AUTH_*` flags are now read-only.
+    /// The flags can no longer change, and the account cannot be merged.
     pub auth_immutable: bool,
-    /// `AUTH_CLAWBACK_ENABLED_FLAG = 0x8`: trustlines are created with clawback enabled.
+    /// New trustlines allow the issuer to claw back the asset.
     pub auth_clawback_enabled: bool,
 }
 
 impl AccountFlagsView {
-    /// Projects a raw `u32` flags value into an `AccountFlagsView`.
-    ///
-    /// Bit constants from the `AccountFlags` XDR enum:
-    /// `RequiredFlag = 1`, `RevocableFlag = 2`,
-    /// `ImmutableFlag = 4`, `ClawbackEnabledFlag = 8`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::account::AccountFlagsView;
-    ///
-    /// let v = AccountFlagsView::from_raw(0x0A); // RevocableFlag(0x2) | ClawbackEnabledFlag(0x8)
-    /// assert!(!v.auth_required);
-    /// assert!(v.auth_revocable);
-    /// assert!(!v.auth_immutable);
-    /// assert!(v.auth_clawback_enabled);
-    /// ```
+    /// Reads the flags of a raw `AccountEntry.flags` value and ignores other
+    /// bits.
     #[must_use]
     pub fn from_raw(flags: u32) -> Self {
         Self {
@@ -306,40 +205,8 @@ impl AccountFlagsView {
 }
 
 impl AccountView {
-    /// Constructs an `AccountView`.
-    ///
-    /// Intended for test fixtures and mock-RPC integration tests that need to
-    /// construct a view without going through the network.
-    ///
-    /// Pre-1.0: positional parameters may be extended without a semver break.
-    /// At 1.0 freeze, this will be replaced with a builder.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::{AccountView, AssetView, BalanceView, ThresholdsView};
-    ///
-    /// let view = AccountView::new(
-    ///     "GABC".to_owned(),
-    ///     42,
-    ///     0,
-    ///     vec![BalanceView::new(
-    ///         AssetView::native(),
-    ///         "100.0000000".to_owned(),
-    ///         None,
-    ///         "0.0000000".to_owned(),
-    ///         "0.0000000".to_owned(),
-    ///     )],
-    ///     ThresholdsView::new(1, 0, 0, 0),
-    ///     vec![],
-    ///     None,
-    ///     None,
-    /// );
-    /// assert_eq!(view.account_id, "GABC");
-    /// assert_eq!(view.subentry_count, 0);
-    /// assert_eq!(view.home_domain, None);
-    /// assert_eq!(view.account_flags, None);
-    /// ```
+    /// Builds a view without a read, mainly for tests. It has no sponsorship
+    /// and no requested trustlines.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -362,108 +229,96 @@ impl AccountView {
             home_domain,
             account_flags,
             requested_trustlines: Vec::new(),
+            net_sponsoring: 0,
         }
     }
 
-    /// Computes the minimum native XLM reserve (in stroops) that this account
-    /// must hold and cannot spend.
+    /// The reserve in stroops: [`ACCOUNT_BASE_RESERVE_ENTRIES`] base reserves for
+    /// the account, one for each subentry, and the net of sponsorship.
     ///
-    /// The Stellar protocol formula is `(2 + subentry_count) * base_reserve`.
-    /// The base reserve is a protocol-level constant; the `base_reserve_stroops`
-    /// parameter exists so callers can pass a future operator-configured value
-    /// without requiring a new method.  Pass [`BASE_RESERVE_STROOPS`] for the
-    /// protocol default.
+    /// Refuses a negative number of entries and a negative base reserve, because
+    /// their product could hide either sign.
+    fn native_reserve_stroops(&self, base_reserve_stroops: i64) -> Result<i64, WalletError> {
+        i64::from(self.subentry_count)
+            .checked_add(ACCOUNT_BASE_RESERVE_ENTRIES)
+            .and_then(|entries| entries.checked_add(self.net_sponsoring))
+            .filter(|entries| *entries >= 0 && base_reserve_stroops >= 0)
+            .and_then(|entries| entries.checked_mul(base_reserve_stroops))
+            .ok_or_else(|| {
+                account_malformed(
+                    "the account's entries and the base reserve give no valid reserve",
+                )
+            })
+    }
+
+    /// The native balance, which a read puts first.
+    pub(crate) fn native_balance(&self) -> Result<&BalanceView, WalletError> {
+        self.balances
+            .first()
+            .filter(|b| b.asset.asset_type == AssetType::Native)
+            .ok_or_else(|| account_malformed("no native balance entry"))
+    }
+
+    /// The part of the native balance that the account cannot spend, in stroops:
+    /// its reserve, sponsorship included, and its selling liabilities.
     ///
-    /// Multiplication uses [`i64::saturating_mul`] to guard against adversarial
-    /// input.  In practice `subentry_count` is bounded by the Stellar protocol
-    /// at 1000; the product cannot overflow a real `i64` at that scale.
+    /// `base_reserve_stroops` is [`BASE_RESERVE_STROOPS`] on the current protocol.
     ///
-    /// # Examples
+    /// # Errors
     ///
-    /// ```
-    /// use stellar_agent_network::{
-    ///     AccountView, AssetView, BalanceView, ThresholdsView, BASE_RESERVE_STROOPS,
-    /// };
+    /// - `network.rpc_response_malformed` when the view has no native balance
+    ///   first, or when its entry counts and `base_reserve_stroops` give no valid
+    ///   reserve.
+    /// - The errors of [`BalanceView::unspendable_stroops`].
+    pub fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, WalletError> {
+        let reserves = self.native_reserve_stroops(base_reserve_stroops)?;
+        self.native_balance()?.unspendable_stroops(reserves)
+    }
+
+    /// Refuses unless the native balance covers `need_stroops` after its
+    /// selling liabilities and the account's reserve, sponsorship included.
     ///
-    /// let view = AccountView::new(
-    ///     "GABC".to_owned(),
-    ///     1,
-    ///     3,   // three subentries
-    ///     vec![BalanceView::new(
-    ///         AssetView::native(),
-    ///         "100.0000000".to_owned(),
-    ///         None,
-    ///         "0.0000000".to_owned(),
-    ///         "0.0000000".to_owned(),
-    ///     )],
-    ///     ThresholdsView::new(1, 0, 0, 0),
-    ///     vec![],
-    ///     None,
-    ///     None,
-    /// );
-    /// // (2 + 3) * 5_000_000 = 25_000_000 stroops
-    /// assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 25_000_000);
-    /// ```
+    /// # Errors
     ///
-    /// # Behaviour with negative input
-    ///
-    /// Negative `base_reserve_stroops` is a caller-error; the function does not
-    /// assert against it.  Pass [`BASE_RESERVE_STROOPS`] for protocol-default
-    /// behaviour.  Future profile-driven base_reserve overrides will validate
-    /// non-negativity at the validation boundary.
-    ///
-    #[must_use]
-    pub fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        // i64::from(u32) is always safe; no `as` cast.
-        (i64::from(self.subentry_count).saturating_add(2)).saturating_mul(base_reserve_stroops)
+    /// - `ledger.insufficient_balance` when the balance does not cover the
+    ///   need.
+    /// - `network.rpc_response_malformed` when the view has no native balance
+    ///   first or its entry counts give no valid reserve.
+    /// - The errors of [`BalanceView::balance_stroops`] for an unreadable
+    ///   amount.
+    pub fn check_native_spendable(&self, need_stroops: i64) -> Result<(), WalletError> {
+        let reserves = self.native_reserve_stroops(BASE_RESERVE_STROOPS)?;
+        self.native_balance()?
+            .check_spendable(reserves, need_stroops)
     }
 }
 
-/// A balance entry for native XLM or a credit trustline, identified by `asset`.
-/// See [`BalanceView::limit`] for RPC limit projection.
+/// A native or credit balance.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BalanceView {
-    /// The asset this balance represents.
+    /// The asset of this balance.
     pub asset: AssetView,
 
-    /// The balance amount as a 7-decimal decimal string (e.g. `"1234.5678900"`).
-    ///
-    /// Formatted via the same logic as `stellar_agent_core::StellarAmount::Display`.
+    /// The balance, for example `"1234.5678900"`.
     pub balance: String,
 
-    /// The trustline limit in decimal asset units for RPC-derived entries;
-    /// native entries have `None`.
-    ///
-    /// RPC projection renders seven decimal places: `i64::MAX` stroops becomes
-    /// `Some("922337203685.4775807")`.
-    /// [`BalanceView::new`], deserialization, and public-field assignment preserve supplied strings.
+    /// The trustline limit; `None` for the native balance. A trustline without
+    /// a chosen limit reads as `"922337203685.4775807"`, the largest amount.
     pub limit: Option<String>,
 
-    /// Liabilities from open buy offers, as a 7-decimal decimal string.
+    /// The amount reserved by open buy offers.
     pub buying_liabilities: String,
 
-    /// Liabilities from open sell offers, as a 7-decimal decimal string.
+    /// The amount reserved by open sell offers.
     pub selling_liabilities: String,
 }
 
 impl BalanceView {
-    /// Constructs a `BalanceView`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::{AssetView, BalanceView};
-    ///
-    /// let b = BalanceView::new(
-    ///     AssetView::native(),
-    ///     "100.0000000".to_owned(),
-    ///     None,
-    ///     "0.0000000".to_owned(),
-    ///     "0.0000000".to_owned(),
-    /// );
-    /// assert_eq!(b.balance, "100.0000000");
-    /// ```
+    /// Builds an entry without checking its strings.
     #[must_use]
     pub fn new(
         asset: AssetView,
@@ -481,87 +336,115 @@ impl BalanceView {
         }
     }
 
-    /// Parses `balance` to stroops with [`StellarAmount::parse_with_unit`],
-    /// using integer arithmetic to preserve precision.
+    /// The balance in stroops, parsed with integer arithmetic.
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Validation`] wrapping a [`ValidationError`] variant if
-    ///   `balance` cannot be parsed as a decimal XLM amount.
-    /// - [`WalletError::Validation`] wrapping [`ValidationError::AmountOutOfRange`]
-    ///   if the parsed stroop value is negative.
-    ///   This defense also covers caller-supplied balance strings.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::{AssetView, BalanceView};
-    ///
-    /// let b = BalanceView::new(
-    ///     AssetView::native(),
-    ///     "9999999999.9999999".to_owned(),
-    ///     None,
-    ///     "0.0000000".to_owned(),
-    ///     "0.0000000".to_owned(),
-    /// );
-    /// // 9_999_999_999.9999999 XLM = 99_999_999_999_999_999 stroops
-    /// assert_eq!(b.balance_stroops().unwrap(), 99_999_999_999_999_999i64);
-    /// ```
+    /// [`WalletError::Validation`] when the balance is no decimal amount or is
+    /// negative.
     pub fn balance_stroops(&self) -> Result<i64, WalletError> {
-        // Format as "NNN.NNNNNNN XLM" so parse_with_unit can accept it.
-        // self.balance is already 7-decimal (as_xlm_decimal_string) but lacks
-        // the unit suffix.
-        let with_unit = format!("{} XLM", self.balance);
-        let stroops = StellarAmount::parse_with_unit(&with_unit)
-            .map(|a| a.as_stroops())
-            .map_err(|e: ValidationError| WalletError::Validation(e))?;
-        // Defense against negative balances also covers caller-supplied strings.
-        if stroops < 0 {
-            return Err(WalletError::Validation(ValidationError::AmountOutOfRange {
-                field: "the negative account balance the RPC reported".into(),
+        reported_stroops(&self.balance)
+    }
+
+    pub(crate) fn selling_liabilities_stroops(&self) -> Result<i64, WalletError> {
+        reported_stroops(&self.selling_liabilities)
+    }
+
+    /// The part of the balance that the account cannot spend, in stroops:
+    /// `reserves_stroops` and the selling liabilities. Reserves are in XLM, so a
+    /// credit balance passes zero.
+    ///
+    /// # Errors
+    ///
+    /// - `network.rpc_response_malformed` for a negative reserve, which the sum
+    ///   could hide.
+    /// - The errors of [`Self::balance_stroops`] for the liabilities.
+    pub fn unspendable_stroops(&self, reserves_stroops: i64) -> Result<i128, WalletError> {
+        if reserves_stroops < 0 {
+            return Err(account_malformed("negative reserve"));
+        }
+        Ok(i128::from(reserves_stroops) + i128::from(self.selling_liabilities_stroops()?))
+    }
+
+    /// Refuses unless the balance covers `need_stroops` after its selling
+    /// liabilities and `reserves_stroops`. Reserves are in XLM, so a credit
+    /// balance passes zero.
+    ///
+    /// # Errors
+    ///
+    /// - `ledger.insufficient_balance` when the balance does not cover the need.
+    ///   Its amounts are in whole units of the asset, not in stroops.
+    /// - `network.rpc_response_malformed` for a negative reserve.
+    /// - The errors of [`Self::balance_stroops`] for either amount.
+    pub fn check_spendable(
+        &self,
+        reserves_stroops: i64,
+        need_stroops: i64,
+    ) -> Result<(), WalletError> {
+        let unspendable = self.unspendable_stroops(reserves_stroops)?;
+        let spendable = i128::from(self.balance_stroops()?) - unspendable;
+        if spendable < i128::from(need_stroops) {
+            return Err(WalletError::Ledger(LedgerError::InsufficientBalance {
+                asset: self.asset.full_name(),
+                // A negative amount means that the balance is below the reserve
+                // plus the selling liabilities, so nothing can be spent.
+                have: format_amount(spendable.max(0)),
+                need: format_amount(i128::from(need_stroops)),
             }));
         }
-        Ok(stroops)
+        Ok(())
     }
 }
 
-/// Stellar asset kind for a balance entry.
+fn reported_stroops(amount: &str) -> Result<i64, WalletError> {
+    // The amount lacks the unit suffix `parse_with_unit` requires.
+    let stroops = StellarAmount::parse_with_unit(&format!("{amount} XLM"))?.as_stroops();
+    if stroops < 0 {
+        return Err(WalletError::Validation(ValidationError::AmountOutOfRange {
+            field: "the negative amount the RPC reported".into(),
+        }));
+    }
+    Ok(stroops)
+}
+
+/// The kind of an asset, by the length of its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetType {
     /// Native XLM.
     Native,
-    /// Credit asset whose code has 1 to 4 characters.
+    /// A code of 1 to 4 characters.
     CreditAlphanum4,
-    /// Credit asset whose code has 5 to 12 characters.
+    /// A code of 5 to 12 characters.
     CreditAlphanum12,
 }
 
-/// Asset identifier for a balance entry.
-///
-/// Native XLM uses [`AssetType::Native`] and omits `code` and `issuer`.
-/// Credit assets set `asset_type` by code length and carry `code` and `issuer`.
+/// The asset of a balance.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetView {
-    /// Asset kind: `native`, `credit_alphanum4`, or `credit_alphanum12`.
+    /// The kind of the asset.
     pub asset_type: AssetType,
 
-    /// `None` for native XLM; the alphanumeric asset code otherwise (e.g. `"USDC"`).
+    /// The asset code; `None` for native XLM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 
-    /// `None` for native XLM; the issuer G-strkey otherwise.
+    /// The issuer's G address; `None` for native XLM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
 }
 
 impl AssetView {
-    /// Constructs the native XLM asset view.
+    /// Names the asset of a balance check, including the issuer for credit.
+    pub(crate) fn full_name(&self) -> String {
+        match (&self.code, &self.issuer) {
+            (Some(code), Some(issuer)) => format!("{code}:{issuer}"),
+            _ => "XLM".to_owned(),
+        }
+    }
+
+    /// The view of native XLM.
     #[must_use]
     pub fn native() -> Self {
         Self {
@@ -571,14 +454,7 @@ impl AssetView {
         }
     }
 
-    /// Constructs a non-native asset view.
-    ///
-    /// Selects [`AssetType::CreditAlphanum4`] for codes up to 4 bytes and
-    /// [`AssetType::CreditAlphanum12`] for longer codes.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// The view of a credit asset. Neither the code nor the issuer is checked.
     #[must_use]
     pub fn credit(code: impl Into<String>, issuer: impl Into<String>) -> Self {
         let code = code.into();
@@ -595,32 +471,23 @@ impl AssetView {
     }
 }
 
-/// The three operation thresholds and the master-key weight for an account.
+/// The weights an account's signatures must reach, and the master key's own
+/// weight.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThresholdsView {
-    /// Weight required for low-threshold operations.
+    /// The weight a low-threshold operation needs.
     pub low: u8,
-    /// Weight required for medium-threshold operations.
+    /// The weight a medium-threshold operation needs.
     pub med: u8,
-    /// Weight required for high-threshold operations.
+    /// The weight a high-threshold operation needs.
     pub high: u8,
-    /// The master key weight.
+    /// The weight of the master key. Zero disables it.
     pub master: u8,
 }
 
 impl ThresholdsView {
-    /// Constructs a `ThresholdsView` with all four threshold values.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::ThresholdsView;
-    ///
-    /// let t = ThresholdsView::new(1, 2, 3, 4);
-    /// assert_eq!(t.master, 1);
-    /// assert_eq!(t.low, 2);
-    /// ```
+    /// Builds the thresholds. The master weight comes first, as in the XDR.
     #[must_use]
     pub fn new(master: u8, low: u8, med: u8, high: u8) -> Self {
         Self {
@@ -632,32 +499,21 @@ impl ThresholdsView {
     }
 }
 
-/// A single signer on an account.
+/// A signer of an account besides its master key.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignerView {
-    /// The RPC-projected signer display: a G-strkey for Ed25519, or the
-    /// corresponding strkey variant for pre-auth-tx and hash-x.
-    /// Signed payloads display only their embedded Ed25519 public key as a G-strkey.
+    /// The signer's strkey. A signed-payload signer shows only its Ed25519
+    /// public key, not the payload it is limited to.
     pub key: String,
-    /// The weight assigned to this signer.
+    /// The signer's weight.
     pub weight: u32,
-    /// RPC projection emits `"ed25519"`, `"hash_x"`, `"pre_auth_tx"`, or `"ed25519_signed_payload"`.
-    /// [`SignerView::new`], deserialization, and public-field assignment preserve supplied strings.
+    /// `"ed25519"`, `"hash_x"`, `"pre_auth_tx"` or `"ed25519_signed_payload"`.
     pub signer_type: String,
 }
 
 impl SignerView {
-    /// Constructs a `SignerView`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::SignerView;
-    ///
-    /// let s = SignerView::new("GABC".to_owned(), 1, "ed25519".to_owned());
-    /// assert_eq!(s.weight, 1);
-    /// ```
+    /// Builds an entry without checking its strings.
     #[must_use]
     pub fn new(key: String, weight: u32, signer_type: String) -> Self {
         Self {
@@ -668,63 +524,25 @@ impl SignerView {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// fetch_account
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches the current on-chain state of a G-strkey account via Stellar RPC.
+/// Reads an account and the trustlines of the requested credit assets with one
+/// `getLedgerEntries` request.
 ///
-/// When `trustline_assets` is empty, issues a single `getLedgerEntries` call
-/// for the `LedgerKey::Account` entry and returns an [`AccountView`] with the
-/// native XLM balance only.
-///
-/// When `trustline_assets` is non-empty, issues a **single** batched
-/// `getLedgerEntries` call for one account key and each requested credit trustline.
-/// Native assets add no key; their balance comes from the account entry.
-/// The account entry is projected to the `AccountView` base; each
-/// requested credit asset whose trustline is present is appended to `balances`
-/// in request order, filling repeated slots from the one entry.  Trustline keys
-/// that return no entry (account does not trust that asset) are silently
-/// omitted.
-///
-/// Account IDs appearing in `tracing::debug!` calls are redacted to the
-/// first-5-last-5 form.  The returned `AccountView` carries the full account
-/// ID for user-facing output.
+/// The one request gives every balance at the same ledger.
+/// [`AccountView::balances`] defines which balances the view holds. The answer
+/// may contain only requested entries, each at most once and matching its key,
+/// so an endpoint cannot substitute another account or asset.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`] if the
-///   account does not exist on the network.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcTimeout`] if the RPC
-///   request times out.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
-///   if the endpoint answers HTTP 401 or 403.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
-///   endpoint is unreachable.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
-///   if the response holds the same ledger key twice, carries a native
-///   trustline entry, a substituted account or asset, any unrequested ledger
-///   entry, or entry data conflicting with its key.
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-///   if the returned XDR cannot be decoded or a trustline asset cannot be
-///   converted to XDR (should not occur for validated [`Asset`] values).
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::{AssetType, StellarRpcClient, fetch_account};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// // Native-only (no trustline assets requested):
-/// let account = fetch_account(&client, "GABC...XYZ", &[]).await?;
-/// assert_eq!(account.balances[0].asset.asset_type, AssetType::Native);
-/// # Ok(()) }
-/// ```
+/// - [`NetworkError::AccountNotFound`] when the account does not exist.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP 401
+///   or 403.
+/// - [`NetworkError::RpcUnreachable`] when the request fails otherwise, a
+///   timeout included.
+/// - [`NetworkError::RpcResponseMalformed`] when the answer holds a repeated,
+///   unrequested or mismatched entry.
+/// - [`ProtocolError::XdrCodecFailed`] when `account_id` is no G address, or a
+///   key, an entry or an asset does not convert.
 pub async fn fetch_account(
     client: &StellarRpcClient,
     account_id: &str,
@@ -735,31 +553,36 @@ pub async fn fetch_account(
         .map(|(view, _latest_ledger)| view)
 }
 
-/// Reads `account_id` and the trustlines of `trustline_assets` with one
-/// `getLedgerEntries` request (as [`fetch_account`] reads them) and keeps the
-/// answer's coverage beside the view.
+/// Reads as [`fetch_account`] does and keeps the ledger and time of the answer.
 ///
-/// The observation carries the answer's latest ledger and the host time read
-/// after the answer returns. Its close-time floor is that of `report`, the
-/// same endpoint's readiness report before the read.
+/// `report` is the readiness report of the same endpoint from before this read.
+/// An answer older than that report is refused, so the read cannot fall behind
+/// the ledger the endpoint already reported.
+///
+/// With `confirmed`, [`WitnessedSource::careful_account`] bounds the view. The
+/// observation still holds the ledger of this answer.
 ///
 /// # Errors
 ///
-/// - [`NetworkError::AccountLedgerRegressed`] when the answer's latest
-///   ledger is below `report.latest_ledger`.
-/// - [`NetworkError::RpcResponseMalformed`] when the answer's latest ledger
-///   is not a positive 32-bit ledger number.
-/// - `wallet.clock_error` when the host clock cannot time the answer.
-/// - Every error of [`fetch_account`].
+/// - [`NetworkError::AccountLedgerRegressed`] when the answer's latest ledger
+///   is below `report.latest_ledger`.
+/// - [`NetworkError::RpcResponseMalformed`] when that ledger is not a positive
+///   32-bit number.
+/// - `wallet.clock_error` when the host clock cannot be read.
+/// - The errors of [`fetch_account`] and of [`WitnessedSource::careful_account`].
 pub(crate) async fn fetch_account_observed_requesting(
     client: &StellarRpcClient,
     account_id: &str,
     trustline_assets: &[Asset],
     report: &crate::operational::OperationalReport,
+    confirmed: Option<&WitnessedSource>,
 ) -> Result<ObservedAccount<AccountView>, WalletError> {
-    let (view, latest_ledger) = fetch_account_at(client, account_id, trustline_assets).await?;
+    let (mut view, latest_ledger) = fetch_account_at(client, account_id, trustline_assets).await?;
     let observed_at_ms = crate::clock::now_ms()?;
     let latest_ledger = account_coverage(latest_ledger, report.latest_ledger)?;
+    if let Some(confirmed) = confirmed {
+        view = confirmed.careful_account(&view)?;
+    }
     Ok(ObservedAccount::new(
         view,
         latest_ledger,
@@ -775,8 +598,6 @@ fn account_malformed(detail: &str) -> WalletError {
     })
 }
 
-/// Checks an account answer's latest ledger against the readiness ledger of
-/// the same endpoint: it is a positive `u32` at or above `readiness_ledger`.
 fn account_coverage(latest_ledger: i64, readiness_ledger: u32) -> Result<u32, WalletError> {
     let latest = u32::try_from(latest_ledger)
         .ok()
@@ -791,20 +612,16 @@ fn account_coverage(latest_ledger: i64, readiness_ledger: u32) -> Result<u32, Wa
     Ok(latest)
 }
 
-/// The body of [`fetch_account`], returning the answer's latest ledger too.
 async fn fetch_account_at(
     client: &StellarRpcClient,
     account_id: &str,
     trustline_assets: &[Asset],
 ) -> Result<(AccountView, i64), WalletError> {
-    // Parse the account_id into the XDR AccountId for key construction. The
-    // event below names only an account that passed this parse.
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_id).map_err(|e| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!("invalid account_id for fetch_account: {e}"),
         })
     })?;
-    // Redact account ID at the log boundary.
     let redacted = redact_account_id(account_id);
     tracing::debug!(
         account_id = %redacted,
@@ -813,7 +630,6 @@ async fn fetch_account_at(
     );
     let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes.0)));
 
-    // Build the ledger keys: 1 account key + N trustline keys.
     let account_key = LedgerKey::Account(LedgerKeyAccount {
         account_id: xdr_account_id.clone(),
     });
@@ -822,7 +638,6 @@ async fn fetch_account_at(
     keys.push(account_key);
 
     for asset in trustline_assets {
-        // Native balances come from the account entry, never a trustline key.
         if matches!(asset, Asset::Native) {
             continue;
         }
@@ -833,7 +648,6 @@ async fn fetch_account_at(
         }));
     }
 
-    // Single batched RPC call for all keys.
     let response = client
         .inner
         .get_ledger_entries(&keys)
@@ -856,11 +670,8 @@ fn project_account_response(
     let latest_ledger = response.latest_ledger;
     let entries = response.entries.unwrap_or_default();
 
-    // Native balances come only from the account entry, never a trustline key.
-    // Record requested credit assets in caller order and the distinct requested
-    // set so the response validator accepts each requested ledger key at most
-    // once while preserving requested order and duplicate credit slots on
-    // projection.
+    // The list keeps the caller's order and repeats. The set lets the check
+    // below accept each requested key once.
     let mut requested_credit_assets: Vec<TrustLineAsset> =
         Vec::with_capacity(trustline_assets.len());
     let mut requested_assets: HashSet<TrustLineAsset> =
@@ -874,20 +685,12 @@ fn project_account_response(
         requested_credit_assets.push(tl_asset);
     }
 
-    // Validate every returned ledger entry against the requested account key
-    // and requested credit trustline keys.
-    //
-    // The RPC returns `LedgerEntryResult { key: LedgerKey XDR, xdr: LedgerEntryData XDR }`.
-    // `entry.xdr` is `LedgerEntryData`, NOT a full `LedgerEntry`.  This matches the
-    // `get_account` helper in rs-stellar-rpc-client which decodes via
-    // `LedgerEntryData::read_xdr_base64`.
+    // The endpoint returns `LedgerEntryData`, not a full `LedgerEntry`.
     let mut account_entry_opt: Option<AccountEntry> = None;
     let mut trustlines: HashMap<TrustLineAsset, TrustLineEntry> =
         HashMap::with_capacity(requested_assets.len());
 
     for e in &entries {
-        // Keys and entry data come from an untrusted RPC response; bounded limits
-        // prevent a malformed nested structure from exhausting the stack.
         let lk = LedgerKey::from_xdr_base64(
             &e.key,
             stellar_agent_xdr_limits::untrusted_decode_limits(e.key.len()),
@@ -910,7 +713,6 @@ fn project_account_response(
                         "response contains duplicate account entries",
                     ));
                 }
-                // Decode the entry data as LedgerEntryData (what the RPC returns).
                 let led = LedgerEntryData::from_xdr_base64(
                     &e.xdr,
                     stellar_agent_xdr_limits::untrusted_decode_limits(e.xdr.len()),
@@ -948,8 +750,6 @@ fn project_account_response(
                         "response contains duplicate trustline entries",
                     ));
                 };
-                // Trustline entry data comes from an untrusted RPC response; bounded
-                // limits prevent a malformed nested structure from exhausting the stack.
                 let led = LedgerEntryData::from_xdr_base64(
                     &e.xdr,
                     stellar_agent_xdr_limits::untrusted_decode_limits(e.xdr.len()),
@@ -1001,7 +801,6 @@ fn project_account_response(
         })
         .collect();
 
-    // Request order determines balance order; missing trustlines contribute no entry.
     for tl_asset in &requested_credit_assets {
         let Some(tl_entry) = trustlines.get(tl_asset) else {
             continue;
@@ -1037,37 +836,26 @@ pub(crate) async fn fetch_account_recovery(
     ))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Signer-set query
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches Ed25519 signer sets with one `getLedgerEntries` request, retried
-/// within `deadline` for retryable failures.
+/// Reads the Ed25519 signer sets of accounts with one `getLedgerEntries`
+/// request, repeated within `deadline` after a failure that may pass.
 ///
-/// Each set contains the master key plus additional `SignerKey::Ed25519`
-/// keys from XDR, regardless of weight.
-/// Signed-payload, hash-x, and pre-auth-tx keys are excluded.
-/// Keys are returned as raw 32-byte Ed25519 public keys.
-///
-/// Duplicate entries in `account_ids` are requested once.
-///
-/// Returns the signer sets and the endpoint's `latestLedger` from the same response.
-/// Signature network binding and SEP-43 source membership use these sets;
-/// membership does not establish that signatures meet account thresholds.
+/// A set holds the raw public keys of the master key and the added signers,
+/// whatever their weight. Membership therefore does not show that a signature
+/// meets a threshold. The result also carries the `latestLedger` of the same
+/// answer.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if an
-///   account ID is not a valid G-strkey or the returned account XDR cannot be decoded.
-/// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`]
-///   if any requested account has no Account entry in the
-///   response.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
-///   if the endpoint answers HTTP 401 or 403 (not retried).
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
-///   query fails for another transport or RPC reason, or exhausts `deadline`.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
-///   if the response's `latestLedger` is 0 or does not fit a ledger sequence.
+/// - [`ProtocolError::XdrCodecFailed`] when an account ID is no G address or an
+///   entry does not decode.
+/// - [`NetworkError::AccountNotFound`] when the answer lacks a requested
+///   account.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP 401
+///   or 403, which is not repeated.
+/// - [`NetworkError::RpcUnreachable`] when the request fails otherwise or
+///   `deadline` passes.
+/// - [`NetworkError::RpcResponseMalformed`] when `latestLedger` is not a
+///   positive 32-bit number.
 pub async fn fetch_account_signers(
     client: &StellarRpcClient,
     account_ids: &[String],
@@ -1079,8 +867,7 @@ pub async fn fetch_account_signers(
 
     use crate::retry::{RetryPolicy, is_retryable_identity_error, retry_with_backoff};
 
-    // Request each distinct account once; the caller may name the same account
-    // as both the transaction source and an operation source.
+    // One account can be both the transaction source and an operation source.
     let distinct: BTreeSet<&str> = account_ids.iter().map(String::as_str).collect();
 
     let mut keys: Vec<LedgerKey> = Vec::with_capacity(distinct.len());
@@ -1101,14 +888,14 @@ pub async fn fetch_account_signers(
         client.inner.get_ledger_entries(&keys).await
     })
     .await
-    .map_err(|e| map_signer_fetch_error(&e, &client.url))?;
+    .map_err(|e| {
+        WalletError::Network(rpc_call_error(&client.url, GET_LEDGER_ENTRIES_FAILED, &e))
+    })?;
 
     let entries = response.entries.unwrap_or_default();
     let mut signers_by_account: BTreeMap<String, Vec<[u8; 32]>> = BTreeMap::new();
 
     for entry in &entries {
-        // Entry data comes from an untrusted RPC response; bounded limits
-        // prevent a malformed nested structure from exhausting the stack.
         let data = LedgerEntryData::from_xdr_base64(
             &entry.xdr,
             stellar_agent_xdr_limits::untrusted_decode_limits(entry.xdr.len()),
@@ -1143,12 +930,9 @@ pub async fn fetch_account_signers(
         }
     }
 
-    // The endpoint's view of the chain at the moment the signer sets were
-    // read. The submission that follows is recorded against this ledger, so a
-    // later reconciliation can tell "the endpoint never saw the transaction"
-    // apart from "the endpoint no longer remembers that far back". A value
-    // that is 0 or not a ledger sequence gives reconciliation no retention
-    // boundary to compare, so the answer is refused before anything is
+    // A submission is recorded against this ledger. Reconciliation later needs
+    // it to tell a transaction the endpoint never saw from one it no longer
+    // remembers. An unusable value is therefore refused before anything is
     // recorded or sent.
     let latest_ledger = u32::try_from(response.latest_ledger)
         .ok()
@@ -1166,47 +950,24 @@ pub async fn fetch_account_signers(
     Ok((signers_by_account, latest_ledger))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Projects an XDR `TrustLineEntry` into a [`BalanceView`].
+/// Projects a trustline into a [`BalanceView`].
 ///
-/// The `balance` and `limit` fields are formatted using the same 7-decimal
-/// logic as the native XLM entry.  Liabilities live in
-/// `TrustLineEntryExt::V1(v1).liabilities`; V0 (no extension) is treated as
-/// zero liabilities.
-///
-/// Asset reconstruction:
-/// - `TrustLineAsset::Native` returns `WalletError::Network(RpcResponseMalformed)`;
-///   native XLM balances come only from the account entry, never a trustline.
-/// - `TrustLineAsset::CreditAlphanum4` / `CreditAlphanum12` → `AssetView::credit`
-///   with the null-padded code bytes trimmed and the issuer G-strkey encoded.
-/// - `TrustLineAsset::PoolShare` → returns `WalletError::Protocol`; liquidity-pool
-///   share trustlines are not supported.  Callers should never pass a `PoolShare`
-///   asset to `fetch_account`.
+/// Refuses a native asset, because that balance comes only from the account
+/// entry, a pool share, which this wallet does not support, and an asset code
+/// that the network does not allow.
 pub(crate) fn project_trustline_entry(
     tl: &stellar_xdr::TrustLineEntry,
 ) -> Result<BalanceView, WalletError> {
     use stellar_xdr::TrustLineAsset;
 
-    let asset_view = match &tl.asset {
+    let (code, issuer): (&[u8], _) = match &tl.asset {
         TrustLineAsset::Native => {
             return Err(account_malformed(
                 "native XLM balance cannot be projected from a trustline entry",
             ));
         }
-        TrustLineAsset::CreditAlphanum4(a) => {
-            // Strip trailing null bytes from the 4-byte code array and validate ASCII.
-            let code = trim_asset_code(&a.asset_code.0)?;
-            let issuer = account_id_to_strkey(&a.issuer);
-            AssetView::credit(code, issuer)
-        }
-        TrustLineAsset::CreditAlphanum12(a) => {
-            let code = trim_asset_code(&a.asset_code.0)?;
-            let issuer = account_id_to_strkey(&a.issuer);
-            AssetView::credit(code, issuer)
-        }
+        TrustLineAsset::CreditAlphanum4(a) => (&a.asset_code.0, &a.issuer),
+        TrustLineAsset::CreditAlphanum12(a) => (&a.asset_code.0, &a.issuer),
         TrustLineAsset::PoolShare(_) => {
             return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
                 detail: "liquidity-pool share trustlines are not supported in fetch_account"
@@ -1214,11 +975,17 @@ pub(crate) fn project_trustline_entry(
             }));
         }
     };
+    let asset_code = strict_asset_code(code).map_err(|error| {
+        WalletError::Protocol(ProtocolError::XdrCodecFailed {
+            // Hex keeps control characters of the endpoint out of the message.
+            detail: format!("{error}; hex: {}", stellar_agent_core::hex::encode(code)),
+        })
+    })?;
 
     let (buying_liabilities, selling_liabilities) = extract_trustline_liabilities(tl);
 
     Ok(BalanceView {
-        asset: asset_view,
+        asset: AssetView::credit(asset_code, account_id_to_strkey(issuer)),
         balance: StellarAmount::from_stroops(tl.balance).as_xlm_decimal_string(),
         limit: Some(StellarAmount::from_stroops(tl.limit).as_xlm_decimal_string()),
         buying_liabilities: StellarAmount::from_stroops(buying_liabilities).as_xlm_decimal_string(),
@@ -1227,11 +994,9 @@ pub(crate) fn project_trustline_entry(
     })
 }
 
-/// Extracts buying and selling liabilities from a `TrustLineEntry`, if present.
-///
-/// `TrustLineEntryExt::V1` carries liabilities; `V0` (no extension) returns
-/// zero liabilities.
-fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, i64) {
+/// The buying and selling liabilities of a trustline in stroops; zero for a
+/// trustline without the V1 extension.
+pub fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, i64) {
     use stellar_xdr::TrustLineEntryExt;
     match &tl.ext {
         TrustLineEntryExt::V0 => (0, 0),
@@ -1239,76 +1004,8 @@ fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, i64)
     }
 }
 
-/// Trims trailing null bytes from a fixed-length XDR asset code byte array,
-/// validates strict ASCII-alphanumeric invariant, and returns the code string.
-///
-/// XDR `AssetCode4` and `AssetCode12` are null-padded on the right; e.g. `"USD\0"`
-/// for a 3-character code in a 4-byte array.
-///
-/// # Strict ASCII invariant
-///
-/// All non-null bytes MUST be ASCII alphanumeric (`[A-Za-z0-9]`).  This matches
-/// the `Asset::parse` validation enforced at the T3 boundary; XDR that violates
-/// this invariant would never be produced by a correctly-functioning Stellar node
-/// but is validated here defensively against malformed RPC responses.
-///
-/// # Errors
-///
-/// Returns [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-/// if the byte slice contains non-null bytes after the first null (mid-string null),
-/// if any non-null byte is non-ASCII or non-alphanumeric, or if the trimmed bytes
-/// cannot be encoded as UTF-8 (unreachable after the ASCII check, but included
-/// for exhaustiveness).
-fn trim_asset_code(bytes: &[u8]) -> Result<String, WalletError> {
-    let trimmed: Vec<u8> = bytes.iter().take_while(|&&b| b != 0).copied().collect();
-
-    // Reject codes with mid-string nulls: `take_while(b != 0)` stops at the
-    // FIRST null; a malformed XDR blob such as `[b'U', b'S', 0, b'X']` must
-    // not silently produce "US".  Require that all bytes after the first null
-    // are also null.
-    let trimmed_len = trimmed.len();
-    if bytes[trimmed_len..].iter().any(|&b| b != 0) {
-        return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "asset code has non-null bytes after trailing nulls; hex prefix: {}",
-                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            ),
-        }));
-    }
-
-    if !trimmed.iter().all(|b| b.is_ascii_alphanumeric()) {
-        // Hex-only output avoids control-character injection at downstream
-        // rendering paths.
-        return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "asset code contains non-ASCII or non-alphanumeric byte(s); hex prefix: {}",
-                trimmed
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            ),
-        }));
-    }
-
-    // Safe: all bytes are ASCII (subset of UTF-8) per the check above.
-    String::from_utf8(trimmed).map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("asset code is not valid UTF-8 despite ASCII check: {e}"),
-        })
-    })
-}
-
-/// Encodes an XDR `AccountId` as a G-strkey string.
-///
-/// This function is infallible: the XDR `AccountId` union has only one variant
-/// (`PublicKeyTypeEd25519`), so the `match` is exhaustive at the protocol level.
 fn account_id_to_strkey(account_id: &AccountId) -> String {
     use stellar_xdr::PublicKey;
-    // NOTE: `stellar_strkey::ed25519::PublicKey::to_string()` returns a typed
-    // fixed-length string (`String<56>`), not `std::string::String`.  The
-    // second `.to_string()` converts to the owned heap `String` the caller
-    // expects.  This double-call is a load-bearing coercion; removing either
-    // `.to_string()` is a compile error.  See also `project_signer` below.
     match &account_id.0 {
         PublicKey::PublicKeyTypeEd25519(bytes) => stellar_strkey::ed25519::PublicKey(bytes.0)
             .to_string()
@@ -1316,16 +1013,25 @@ fn account_id_to_strkey(account_id: &AccountId) -> String {
     }
 }
 
-/// Projects an XDR `AccountEntry` into an [`AccountView`].
 pub(crate) fn project_account_entry(
     account_id: &str,
     entry: &AccountEntry,
 ) -> Result<AccountView, WalletError> {
-    // Native XLM balance from the account entry.
-    let native_balance = StellarAmount::from_stroops(entry.balance).as_xlm_decimal_string();
+    use stellar_xdr::{AccountEntryExt, AccountEntryExtensionV1Ext};
 
-    // Liabilities live in AccountEntryExt > V1.
-    let (buying_liabilities, selling_liabilities) = extract_liabilities(entry);
+    let native_balance = StellarAmount::from_stroops(entry.balance).as_xlm_decimal_string();
+    let (buying_liabilities, selling_liabilities, net_sponsoring) = match &entry.ext {
+        AccountEntryExt::V0 => (0, 0, 0),
+        AccountEntryExt::V1(v1) => {
+            let net = match &v1.ext {
+                AccountEntryExtensionV1Ext::V0 => 0,
+                AccountEntryExtensionV1Ext::V2(v2) => {
+                    i64::from(v2.num_sponsoring) - i64::from(v2.num_sponsored)
+                }
+            };
+            (v1.liabilities.buying, v1.liabilities.selling, net)
+        }
+    };
 
     let balances = vec![BalanceView {
         asset: AssetView::native(),
@@ -1336,9 +1042,8 @@ pub(crate) fn project_account_entry(
             .as_xlm_decimal_string(),
     }];
 
-    // Thresholds: bytes [0]=master, [1]=low, [2]=med, [3]=high.
-    // `Thresholds` in XDR is a 4-byte opaque. The byte layout is defined in
-    // the Stellar XDR schema as `[master_weight, low, medium, high]`.
+    // The four bytes are the master weight, then the low, medium and high
+    // thresholds.
     let th = &entry.thresholds.0;
     let thresholds = ThresholdsView {
         master: th[0],
@@ -1349,20 +1054,10 @@ pub(crate) fn project_account_entry(
 
     let signers = entry.signers.iter().map(project_signer).collect();
 
-    // XDR field: AccountEntry.num_sub_entries is Uint32 (a newtype over u32).
-    // `entry.num_sub_entries` is a plain `u32` in the stellar-xdr Rust binding
-    // (the Uint32 newtype is transparent; .0 is not needed for u32).
-    // Verified against stellar-xdr AccountEntry schema: `numSubEntries: Uint32`.
     let subentry_count = entry.num_sub_entries;
 
-    // `entry.home_domain` is a `String32` (newtype over `StringM<32>`).
-    // Via Deref, `as_vec()` yields `&Vec<u8>`.  The same lowercase LDH
-    // validation used by SEP-1 fetch and policy loading is applied so malformed
-    // RPC responses cannot produce a string the cache/fetch path would reject.
     let home_domain = project_home_domain(entry.home_domain.as_vec());
 
-    // Project AccountEntry.flags to AccountFlagsView.
-    // `AccountEntry.flags` is a `u32`; bit constants from the AccountFlags XDR enum.
     let account_flags = Some(AccountFlagsView::from_raw(entry.flags));
 
     Ok(AccountView {
@@ -1375,30 +1070,13 @@ pub(crate) fn project_account_entry(
         home_domain,
         account_flags,
         requested_trustlines: Vec::new(),
+        net_sponsoring,
     })
 }
 
-/// Extracts buying and selling liabilities from the `AccountEntryExt`, if present.
-///
-/// `AccountEntryExt::V1` carries liabilities; `V0` (no extension) returns
-/// zero liabilities. This is safe because V0 accounts have no open offers.
-fn extract_liabilities(entry: &AccountEntry) -> (i64, i64) {
-    use stellar_xdr::AccountEntryExt;
-    match &entry.ext {
-        AccountEntryExt::V0 => (0, 0),
-        AccountEntryExt::V1(v1) => (v1.liabilities.buying, v1.liabilities.selling),
-    }
-}
-
-/// Projects an XDR `Signer` into a [`SignerView`].
 fn project_signer(signer: &XdrSigner) -> SignerView {
     use stellar_xdr::SignerKey;
 
-    // NOTE: `stellar_strkey::<variant>::to_string()` returns a typed
-    // fixed-length string (`String<56>`), not `std::string::String`.
-    // The second `.to_string()` converts to the owned heap `String` the
-    // `SignerView.key` field expects.  This double-call is a load-bearing
-    // coercion; removing either `.to_string()` is a compile error.
     let (key, signer_type) = match &signer.key {
         SignerKey::Ed25519(bytes) => {
             let strkey = stellar_strkey::ed25519::PublicKey(bytes.0)
@@ -1414,8 +1092,6 @@ fn project_signer(signer: &XdrSigner) -> SignerView {
             let strkey = stellar_strkey::HashX(bytes.0).to_string().to_string();
             (strkey, "hash_x".to_owned())
         }
-        // Ed25519SignedPayload is used for multi-op signed payloads (Protocol 19+).
-        // Encode the public key portion as the signer key display.
         SignerKey::Ed25519SignedPayload(payload) => {
             let strkey = stellar_strkey::ed25519::PublicKey(payload.ed25519.0)
                 .to_string()
@@ -1431,7 +1107,6 @@ fn project_signer(signer: &XdrSigner) -> SignerView {
     }
 }
 
-/// Applies the RPC projection contract documented on [`AccountView::home_domain`].
 fn project_home_domain(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -1440,37 +1115,22 @@ fn project_home_domain(bytes: &[u8]) -> Option<String> {
     is_valid_ldh_home_domain(domain).then(|| domain.to_owned())
 }
 
-/// Fetches the value of an account data entry (account `manageData`) by key.
+/// Reads the value of an account data entry, or `None` when the account has
+/// none under that name.
 ///
-/// Constructs a `LedgerKey::Data { account_id, data_name }` key and calls
-/// `getLedgerEntries`. If the entry is present, returns its value bytes.
-/// If absent, returns `None`. The returned bytes are the raw `DataValue`
-/// payload (UTF-8 or binary, up to 64 bytes per the Stellar protocol).
+/// The value is raw bytes, at most 64. The key and the data of the answer must
+/// both name the requested entry. An endpoint can still omit the entry, which
+/// reads as absence.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the key or returned XDR cannot be encoded / decoded.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
-///   if the endpoint answers HTTP 401 or 403.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] or
-///   [`NetworkError::RpcTimeout`] on other transport errors.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::{StellarRpcClient, account::fetch_data_entry};
-///
-/// # async fn run() -> Result<(), stellar_agent_core::WalletError> {
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")?;
-/// let val = fetch_data_entry(&client, "GABC...XYZ", "config.memo_required").await?;
-/// println!("{:?}", val); // Some(b"1") or None
-/// # Ok(()) }
-/// ```
+/// - [`ProtocolError::XdrCodecFailed`] when `account_id` is no G address,
+///   `data_key` is longer than 64 bytes, or the answer carries another entry,
+///   repeats the entry or does not decode.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP 401
+///   or 403.
+/// - [`NetworkError::RpcUnreachable`] when the request fails otherwise, a
+///   timeout included.
 pub async fn fetch_data_entry(
     client: &StellarRpcClient,
     account_id: &str,
@@ -1478,8 +1138,6 @@ pub async fn fetch_data_entry(
 ) -> Result<Option<Vec<u8>>, WalletError> {
     use stellar_xdr::{AccountId, PublicKey, Uint256};
 
-    // Parse the account_id into the XDR AccountId. The event below names only
-    // an account and a key that passed their checks.
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_id).map_err(|e| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!("invalid account_id for data-entry lookup: {e}"),
@@ -1487,8 +1145,6 @@ pub async fn fetch_data_entry(
     })?;
     let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes.0)));
 
-    // Encode the data key as String64 (StringM<64> newtype).
-    // String64 = StringM<64>; construct via StringM<64>::try_from(Vec<u8>).
     let key_bytes = data_key.as_bytes().to_vec();
     let string_m: stellar_xdr::StringM<64> = key_bytes.try_into().map_err(|_| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -1508,62 +1164,29 @@ pub async fn fetch_data_entry(
         data_name,
     });
 
-    let response = client
-        .inner
-        .get_ledger_entries(&[ledger_key])
-        .await
-        .map_err(|e| map_rpc_error_generic(&e, &client.url))?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    // Decode the first (and only) entry's XDR.
-    // The RPC returns `LedgerEntryResult.xdr` as `LedgerEntryData` XDR
-    // (not a full `LedgerEntry`), matching the `get_ledger_entries` wire
-    // format verified against rs-stellar-rpc-client line ~1140.
-    // Data entry XDR comes from an untrusted RPC response; bounded limits
-    // prevent a malformed nested structure from exhausting the stack.
-    let xdr_str = &entries[0].xdr;
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        xdr_str,
-        stellar_agent_xdr_limits::untrusted_decode_limits(xdr_str.len()),
-    )
-    .map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("failed to decode DataEntry XDR: {e}"),
-        })
-    })?;
-
-    match entry_data {
-        LedgerEntryData::Data(data_entry) => Ok(Some(data_entry.data_value.0.to_vec())),
-        other => Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("expected DataEntry, got {:?}", other.discriminant()),
-        })),
+    match fetch_single_ledger_entry(client, &ledger_key, "account data").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::Data(data_entry)) => Ok(Some(data_entry.data_value.0.to_vec())),
+        Some(_) => Err(invalid_ledger_record("account data answer carries another kind").into()),
     }
 }
 
-/// Fetches the raw trustline entry of `account_id` for `asset` via
-/// `getLedgerEntries`.
+/// Reads the trustline of `account_id` for `asset`, or `None` when it has none.
 ///
-/// The cross-check witness compares the trustline's balance, limit, and raw
-/// authorization flags, so the caller needs the entry itself rather than the
-/// balance projection of [`fetch_account`].
-///
-/// The answer is matched by the requested key: every returned entry must
-/// carry that key and decode to a trustline of the requested account and
-/// asset. No entry means the account holds no trustline for the asset.
+/// The cross-check witness compares the raw authorization flags, which the
+/// projection of [`fetch_account`] drops. The answer may contain only the
+/// requested trustline.
 ///
 /// # Errors
 ///
-/// - [`ValidationError::AddressInvalid`] when `account_id` is not a G-strkey.
+/// - [`ValidationError::AddressInvalid`] when `account_id` is no G address.
 /// - [`ProtocolError::XdrCodecFailed`] when the answer carries another key,
-///   the same key twice, entry data that does not decode, or a trustline
-///   whose account or asset differs from the request.
-/// - [`NetworkError::RpcUnreachable`] when the read fails; the reason carries
-///   the server text scrubbed of the endpoint's credential forms and of every
-///   URL part but host and port.
+///   repeats the key, does not decode, or holds the data of another entry.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP 401
+///   or 403.
+/// - [`NetworkError::RpcUnreachable`] when the request fails otherwise. The
+///   server text in it is scrubbed of the endpoint's credentials and of every
+///   URL part but the host and port.
 pub async fn fetch_trustline_entry(
     client: &StellarRpcClient,
     account_id: &str,
@@ -1573,39 +1196,27 @@ pub async fn fetch_trustline_entry(
         .map_err(|_| WalletError::Validation(ValidationError::address_argument("account_id")))?;
     let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
     let key = LedgerKey::Trustline(LedgerKeyTrustLine {
-        account_id: xdr_account_id.clone(),
+        account_id: xdr_account_id,
         asset: asset.clone(),
     });
     tracing::debug!(
         account_id = %redact_account_id(account_id),
         "fetch_trustline_entry: querying RPC"
     );
-    let unusable = |detail: &str| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("trustline answer {detail}"),
-        })
-    };
-    let Some(data) = fetch_single_ledger_entry(client, &key, "trustline").await? else {
-        return Ok(None);
-    };
-    let LedgerEntryData::Trustline(trustline) = data else {
-        return Err(unusable("carries an entry that is not a trustline"));
-    };
-    if trustline.account_id != xdr_account_id || trustline.asset != *asset {
-        return Err(unusable(
-            "carries a trustline of another account or asset than the requested one",
-        ));
+    match fetch_single_ledger_entry(client, &key, "trustline").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::Trustline(trustline)) => Ok(Some(trustline)),
+        Some(_) => Err(invalid_ledger_record("trustline answer carries another kind").into()),
     }
-    Ok(Some(trustline))
 }
 
-/// A ledger read failure, separating endpoint failures from invalid returned records.
+/// Why a single ledger entry could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerReadError {
-    /// The endpoint could not supply a response.
+    /// The request failed or the endpoint refused the credential.
     #[error(transparent)]
     Endpoint(NetworkError),
-    /// The response fails the requested key, identity, kind or encoding contract.
+    /// The answer is not the requested entry or does not decode.
     #[error(transparent)]
     Record(WalletError),
 }
@@ -1625,6 +1236,8 @@ fn invalid_ledger_record(detail: impl Into<String>) -> LedgerReadError {
     }))
 }
 
+/// Reads the entry of `key`, or `None` when the answer holds none. `kind` names
+/// the entry in a refusal.
 async fn fetch_single_ledger_entry(
     client: &StellarRpcClient,
     key: &LedgerKey,
@@ -1637,6 +1250,11 @@ async fn fetch_single_ledger_entry(
     single_ledger_entry(response, key, kind)
 }
 
+/// The one entry of `response`, which must be the entry of `key`.
+///
+/// The answer carries the key and the data apart, so both are compared. An
+/// endpoint could otherwise return the data of another entry under the requested
+/// key.
 fn single_ledger_entry(
     response: stellar_rpc_client::GetLedgerEntriesResponse,
     key: &LedgerKey,
@@ -1663,17 +1281,24 @@ fn single_ledger_entry(
             stellar_agent_xdr_limits::untrusted_decode_limits(entry.xdr.len()),
         )
         .map_err(|_| unusable("carries entry data that does not decode"))?;
+        if &data.to_key() != key {
+            return Err(unusable(
+                "carries the data of an entry other than the requested one",
+            ));
+        }
         found = Some(data);
     }
     Ok(found)
 }
 
-/// Reads exactly the requested claimable balance, preserving absence separately.
+/// Reads one claimable balance, or `None` when the ledger holds no such
+/// balance.
 ///
 /// # Errors
-/// Returns [`LedgerReadError::Endpoint`] for transport or endpoint failures.
-/// Returns [`LedgerReadError::Record`] for malformed, extra, wrong-key,
-/// wrong-kind or wrong-ID entries, with `protocol.xdr_codec_failed`.
+///
+/// - [`LedgerReadError::Endpoint`] when the request fails.
+/// - [`LedgerReadError::Record`], code `protocol.xdr_codec_failed`, when the
+///   answer carries another entry, repeats the entry or does not decode.
 pub async fn fetch_claimable_balance_entry(
     client: &StellarRpcClient,
     id: &stellar_xdr::ClaimableBalanceId,
@@ -1681,63 +1306,25 @@ pub async fn fetch_claimable_balance_entry(
     let key = LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance {
         balance_id: id.clone(),
     });
-    let Some(data) = fetch_single_ledger_entry(client, &key, "claimable balance").await? else {
-        return Ok(None);
-    };
-    match data {
-        LedgerEntryData::ClaimableBalance(entry) if entry.balance_id == *id => Ok(Some(entry)),
-        _ => Err(invalid_ledger_record(
-            "claimable balance answer carries another kind or balance ID",
+    match fetch_single_ledger_entry(client, &key, "claimable balance").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::ClaimableBalance(entry)) => Ok(Some(entry)),
+        Some(_) => Err(invalid_ledger_record(
+            "claimable balance answer carries another kind",
         )),
     }
 }
 
-/// Maps a generic `stellar_rpc_client::Error` to a [`WalletError`] without
-/// an account-ID context. Used by operations that are not account-specific
-/// (e.g. data-entry lookups that already validated the account separately).
-///
-/// Every text field takes the error display scrubbed with
-/// [`RpcEndpoint::scrub`], because that display can carry server text. An
-/// HTTP 401 or 403 answer is the endpoint refusing the credential, so it maps
-/// to [`NetworkError::RpcCredentialRejected`], as the identity request does.
+/// Maps a failed read. The error display can carry server text, so each text
+/// field is scrubbed with [`RpcEndpoint::scrub`].
 fn map_rpc_error_generic(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
     match e {
-        RpcError::TransactionSubmissionTimeout => WalletError::Network(NetworkError::RpcTimeout {
-            url: endpoint.authority(),
-            timeout_secs: 30,
-        }),
         RpcError::Xdr(_) => WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: endpoint.scrub_display(e),
         }),
-        _ => match crate::retry::rejected_status(e) {
-            Some(status @ (401 | 403)) => {
-                WalletError::Network(NetworkError::RpcCredentialRejected {
-                    url: endpoint.authority(),
-                    status,
-                })
-            }
-            _ => WalletError::Network(rpc_unreachable(endpoint, "", e)),
-        },
+        _ => WalletError::Network(rpc_call_error(endpoint, "", e)),
     }
 }
-
-/// Maps a failed signer-set `getLedgerEntries` read against `endpoint` to
-/// [`NetworkError::RpcUnreachable`], with the server text scrubbed. An HTTP
-/// 401 or 403 answer maps to [`NetworkError::RpcCredentialRejected`], as the
-/// other account reads do.
-fn map_signer_fetch_error(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
-    match crate::retry::rejected_status(e) {
-        Some(status @ (401 | 403)) => WalletError::Network(NetworkError::RpcCredentialRejected {
-            url: endpoint.authority(),
-            status,
-        }),
-        _ => WalletError::Network(rpc_unreachable(endpoint, GET_LEDGER_ENTRIES_FAILED, e)),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(
@@ -2259,7 +1846,7 @@ mod tests {
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let before = crate::clock::now_ms().unwrap();
-            let read = fetch_account_observed_requesting(&client, OWNER, &[], &report).await;
+            let read = fetch_account_observed_requesting(&client, OWNER, &[], &report, None).await;
             match (read, expected) {
                 (Ok(observed), Ok(ledger)) => {
                     let observation = observed.observation().unwrap();
@@ -2612,25 +2199,6 @@ mod tests {
         }
     }
 
-    /// A failed signer-set read keeps its prefix and only the echoed host and
-    /// port of the server text.
-    #[test]
-    fn map_signer_fetch_error_scrubs_the_server_text() {
-        for (case, raw) in ERROR_OBJECTS {
-            match map_signer_fetch_error(&call_error(raw), &RpcEndpoint::plain(ENDPOINT)) {
-                WalletError::Network(NetworkError::RpcUnreachable { url, reason }) => {
-                    assert_eq!(url, ENDPOINT_AUTHORITY, "{case}");
-                    assert!(
-                        reason.starts_with("getLedgerEntries failed: "),
-                        "{case}: the prefix stays: {reason}"
-                    );
-                    assert_scrubbed(case, &reason);
-                }
-                other => panic!("{case}: expected RpcUnreachable, got {other:?}"),
-            }
-        }
-    }
-
     fn test_account_id(g: &str) -> AccountId {
         let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
         AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
@@ -2738,6 +2306,32 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn the_data_entry_of_another_name_or_account_refuses() {
+            use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
+
+            const NAME: &str = "config.memo_required";
+            for (foreign, accepted) in [
+                (data_entry_xdr(OWNER, "config.other", b"0"), false),
+                (data_entry_xdr(OTHER, NAME, b"0"), false),
+                (data_entry_xdr(OWNER, NAME, b"0"), true),
+            ] {
+                let server = answer(serde_json::json!([{
+                    "key": data_ledger_key_xdr(OWNER, NAME),
+                    "xdr": foreign,
+                    "lastModifiedLedgerSeq": 6,
+                }]))
+                .await;
+                let client = StellarRpcClient::new(&server.uri()).unwrap();
+                let read = fetch_data_entry(&client, OWNER, NAME).await;
+                if accepted {
+                    assert_eq!(read.unwrap(), Some(b"0".to_vec()));
+                } else {
+                    assert_eq!(read.unwrap_err().code(), "protocol.xdr_codec_failed");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn an_entry_of_another_account_or_asset_refuses() {
             for wrong in [entry(OTHER, usd(ISSUER)), entry(OWNER, usd(OTHER))] {
                 let server = answer(serde_json::json!([{
@@ -2746,7 +2340,7 @@ mod tests {
                     "lastModifiedLedgerSeq": 6,
                 }]))
                 .await;
-                assert!(codec_detail(read(&server).await).contains("another account or asset"));
+                assert!(codec_detail(read(&server).await).contains("other than the requested"));
             }
         }
 
@@ -2889,7 +2483,7 @@ mod tests {
         assert_eq!(redact_account_id("GABC"), "G...?");
     }
 
-    // ─── AccountView::reserves unit tests ────────────────────────────────────
+    // ─── AccountView reserve unit tests ─────────────────────────────────────
 
     fn make_view_with_subentries(subentry_count: u32) -> AccountView {
         AccountView::new(
@@ -2910,43 +2504,37 @@ mod tests {
         )
     }
 
-    /// Zero subentries: (2 + 0) * 5_000_000 = 10_000_000 stroops.
+    /// The reserve counts the account itself twice and each subentry once, up
+    /// to more subentries than the protocol's 1000. A base reserve whose
+    /// product does not fit is refused, and so is a negative number of entries
+    /// or a negative base reserve whose product is zero.
     #[test]
-    fn reserves_zero_subentries() {
-        let view = make_view_with_subentries(0);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 10_000_000);
-    }
-
-    /// 1 subentry: (2 + 1) * 5_000_000 = 15_000_000 stroops.
-    #[test]
-    fn reserves_one_subentry() {
-        let view = make_view_with_subentries(1);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 15_000_000);
-    }
-
-    /// 5 subentries: (2 + 5) * 5_000_000 = 35_000_000 stroops.
-    #[test]
-    fn reserves_five_subentries() {
-        let view = make_view_with_subentries(5);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 35_000_000);
-    }
-
-    /// 25 subentries: (2 + 25) * 5_000_000 = 135_000_000 stroops.
-    #[test]
-    fn reserves_twenty_five_subentries() {
-        let view = make_view_with_subentries(25);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 135_000_000);
-    }
-
-    /// Protocol maximum 1000 subentries: (2 + 1000) * 5_000_000 = 5_010_000_000.
-    /// Must not overflow i64 (max ~9.2 * 10^18; 5 * 10^9 is well within bounds).
-    #[test]
-    fn reserves_max_protocol_subentries() {
-        let view = make_view_with_subentries(1000);
-        assert_eq!(
-            view.reserves_stroops(BASE_RESERVE_STROOPS),
-            5_010_000_000_i64
-        );
+    fn unspendable_native_counts_subentries() {
+        for (subentries, expected) in [
+            (0, 10_000_000),
+            (1, 15_000_000),
+            (1000, 5_010_000_000),
+            (u32::MAX, 21_474_836_485_000_000),
+        ] {
+            let view = make_view_with_subentries(subentries);
+            assert_eq!(
+                view.unspendable_native_stroops(BASE_RESERVE_STROOPS)
+                    .unwrap(),
+                expected
+            );
+        }
+        for (net_sponsoring, base_reserve) in [(0, i64::MAX), (-3, 0), (-2, -1)] {
+            let mut view = make_view_with_subentries(0);
+            view.net_sponsoring = net_sponsoring;
+            let error = view.unspendable_native_stroops(base_reserve).unwrap_err();
+            assert_eq!(error.code(), "network.rpc_response_malformed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the account's entries and the base reserve give no valid reserve"),
+                "{net_sponsoring} at {base_reserve}: {error}"
+            );
+        }
     }
 
     /// `subentry_count` field returns the value set at construction.
@@ -2954,32 +2542,6 @@ mod tests {
     fn subentry_count_field() {
         let view = make_view_with_subentries(7);
         assert_eq!(view.subentry_count, 7);
-    }
-
-    /// `reserves()` with u32::MAX subentries does not overflow and does not panic.
-    ///
-    /// `i64::from(u32::MAX)` is `4_294_967_295`; `saturating_add(2)` gives
-    /// `4_294_967_297`; multiplied by `5_000_000` gives `21_474_836_485_000_000`.
-    /// That value fits inside `i64::MAX` so `saturating_mul` returns the exact
-    /// product.  A second call with `base_reserve_stroops = i64::MAX` exercises
-    /// the saturation path and must return `i64::MAX` without panicking.
-    #[test]
-    fn reserves_u32_max_subentries_no_panic() {
-        let view = make_view_with_subentries(u32::MAX);
-        // (2 + 4_294_967_295) * 5_000_000 = 21_474_836_485_000_000 fits i64.
-        let result = view.reserves_stroops(BASE_RESERVE_STROOPS);
-        assert_eq!(
-            result, 21_474_836_485_000_000_i64,
-            "reserves with u32::MAX subentries must fit i64 exactly"
-        );
-        // Confirm saturating_mul handles a deliberately huge base_reserve without
-        // panicking (adversarial caller; real value is always BASE_RESERVE_STROOPS).
-        let clamped = view.reserves_stroops(i64::MAX);
-        assert_eq!(
-            clamped,
-            i64::MAX,
-            "saturating_mul with i64::MAX base_reserve must return i64::MAX"
-        );
     }
 
     #[test]
@@ -3028,71 +2590,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    // ─── trim_asset_code unit tests ───────────────────────────────────────────
-
-    #[test]
-    fn trim_asset_code_valid_alphanum4() {
-        assert_eq!(trim_asset_code(b"USDC").unwrap(), "USDC");
-    }
-
-    #[test]
-    fn trim_asset_code_null_padded() {
-        let mut bytes = [0u8; 4];
-        bytes[..2].copy_from_slice(b"XL");
-        assert_eq!(trim_asset_code(&bytes).unwrap(), "XL");
-    }
-
-    #[test]
-    fn trim_asset_code_rejects_non_alphanumeric() {
-        // Hyphen is not alphanumeric.
-        let result = trim_asset_code(b"US-D");
-        assert!(result.is_err(), "non-alphanumeric must be rejected");
-        // Error message must use hex, not Debug-print of Vec<u8>.
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            !msg.contains('['),
-            "error must not contain debug-format brackets, got: {msg}"
-        );
-    }
-
-    /// Reject codes with non-null bytes after the first null (mid-string null).
-    ///
-    /// A malformed XDR blob `[b'U', b'S', 0, b'X']` must produce an error;
-    /// `take_while` alone would silently produce `"US"`.
-    #[test]
-    fn trim_asset_code_rejects_middle_null() {
-        // The non-null 'X' after the first NUL makes this code malformed.
-        let bytes = [b'U', b'S', 0, b'X', 0];
-        let result = trim_asset_code(&bytes);
-        assert!(
-            result.is_err(),
-            "mid-string null must be rejected; got: {result:?}"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("5553005800"),
-            "mid-string null error must include full hex bytes: {msg}"
-        );
-    }
-
-    #[test]
-    fn trim_asset_code_error_uses_hex_not_debug() {
-        // Non-ASCII byte (0x80) should produce hex output, not Debug-format.
-        let bytes = [0x80u8, b'S', b'D', b'C'];
-        let result = trim_asset_code(&bytes);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        // Must contain hex-format prefix (e.g. "80"), not Debug-format like "[128, ...]".
-        assert!(
-            msg.contains("80"),
-            "error must contain hex byte '80': {msg}"
-        );
-        assert!(
-            !msg.contains('['),
-            "error must not use Debug-format brackets: {msg}"
-        );
     }
 
     // ─── home_domain projection tests ────────────────────────────────────────
@@ -3169,6 +2666,121 @@ mod tests {
         );
     }
 
+    /// The spendable balance subtracts selling liabilities and a reserve that
+    /// counts sponsorship; equality passes and one stroop more refuses. The
+    /// refusal names both amounts in the unit of the asset, and zero for a
+    /// balance below the reserve.
+    #[test]
+    fn native_spendable_subtracts_liabilities_and_sponsored_reserves() {
+        use stellar_xdr::{
+            AccountEntry, AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext,
+            AccountEntryExtensionV2, AccountEntryExtensionV2Ext, Liabilities, SequenceNumber,
+            Thresholds,
+        };
+
+        const OWNER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let view = |balance, selling, num_sponsored, num_sponsoring| {
+            let entry = AccountEntry {
+                account_id: test_account_id(OWNER),
+                balance,
+                seq_num: SequenceNumber(1),
+                num_sub_entries: 1,
+                inflation_dest: None,
+                flags: 0,
+                home_domain: Default::default(),
+                thresholds: Thresholds([1, 0, 0, 0]),
+                signers: Default::default(),
+                ext: AccountEntryExt::V1(AccountEntryExtensionV1 {
+                    liabilities: Liabilities { buying: 9, selling },
+                    ext: AccountEntryExtensionV1Ext::V2(AccountEntryExtensionV2 {
+                        num_sponsored,
+                        num_sponsoring,
+                        signer_sponsoring_i_ds: Default::default(),
+                        ext: AccountEntryExtensionV2Ext::V0,
+                    }),
+                }),
+            };
+            project_account_entry(OWNER, &entry).unwrap()
+        };
+        // One subentry: a reserve of 15_000_000 without sponsorship.
+        for (selling, sponsored, sponsoring, spendable, have, need) in [
+            (0, 0, 0, 85_000_000, "8.5", "8.5000001"),
+            (7, 0, 0, 84_999_993, "8.4999993", "8.4999994"),
+            (0, 0, 2, 75_000_000, "7.5", "7.5000001"),
+            (0, 1, 0, 90_000_000, "9", "9.0000001"),
+            (7, 3, 0, 99_999_993, "9.9999993", "9.9999994"),
+        ] {
+            let view = view(100_000_000, selling, sponsored, sponsoring);
+            view.check_native_spendable(spendable).unwrap();
+            assert_eq!(
+                view.check_native_spendable(spendable + 1)
+                    .unwrap_err()
+                    .to_string(),
+                format!("insufficient balance of XLM: have {have}, need {need}")
+            );
+        }
+        for (balance, need, message) in [
+            (
+                35_000_000,
+                25_000_000,
+                "insufficient balance of XLM: have 2, need 2.5",
+            ),
+            (
+                14_999_999,
+                5_000_000,
+                "insufficient balance of XLM: have 0, need 0.5",
+            ),
+        ] {
+            assert_eq!(
+                view(balance, 0, 0, 0)
+                    .check_native_spendable(need)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+        assert_eq!(
+            view(i64::MAX, 0, 0, 0)
+                .check_native_spendable(i64::MAX)
+                .unwrap_err()
+                .code(),
+            "ledger.insufficient_balance"
+        );
+        for (view, code) in [
+            (view(14_999_999, 0, 0, 0), "ledger.insufficient_balance"),
+            (view(0, i64::MAX, 0, 0), "ledger.insufficient_balance"),
+            (view(100, 0, 4, 0), "network.rpc_response_malformed"),
+            (view(100, -1, 0, 0), "validation.amount_out_of_range"),
+        ] {
+            assert_eq!(view.check_native_spendable(0).unwrap_err().code(), code);
+        }
+        let trustline = BalanceView::new(
+            AssetView::credit("USDC", OWNER),
+            "5.0000000".to_owned(),
+            None,
+            "0.0000000".to_owned(),
+            "1.0000000".to_owned(),
+        );
+        let mut missing = view(100, 0, 0, 0);
+        missing.balances.clear();
+        assert_eq!(
+            missing.check_native_spendable(0).unwrap_err().code(),
+            "network.rpc_response_malformed"
+        );
+        assert_eq!(
+            trustline.check_spendable(-1, 0).unwrap_err().code(),
+            "network.rpc_response_malformed"
+        );
+        trustline.check_spendable(0, 40_000_000).unwrap();
+        assert_eq!(
+            trustline
+                .check_spendable(0, 40_000_001)
+                .unwrap_err()
+                .to_string(),
+            format!("insufficient balance of USDC:{OWNER}: have 4, need 4.0000001")
+        );
+    }
+
     /// Pins `AccountView::new` positional API shape: `home_domain` is the 7th
     /// argument and `account_flags` is the 8th.
     ///
@@ -3231,8 +2843,8 @@ mod tests {
             EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
         };
         use stellar_xdr::{
-            DataEntry, DataEntryExt, DataValue, LedgerKeyData, Limits, String64, TrustLineAsset,
-            TrustLineEntry, TrustLineEntryExt,
+            AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, DataEntry, DataEntryExt, DataValue,
+            LedgerKeyData, Limits, String64, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
         };
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer};
@@ -3354,6 +2966,39 @@ mod tests {
             let err = project_trustline_entry(&tl_entry(OWNER, TrustLineAsset::Native, 10_000_000))
                 .unwrap_err();
             assert_malformed(&err);
+        }
+
+        /// An empty code and a short code in the 12-byte form are no asset codes
+        /// of the network. The error shows the bytes as hex.
+        #[test]
+        fn project_trustline_entry_refuses_a_malformed_asset_code() {
+            let issuer = test_account_id(OTHER);
+            for (asset, bytes) in [
+                (
+                    TrustLineAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4([0; 4]),
+                        issuer: issuer.clone(),
+                    }),
+                    "hex: 00000000",
+                ),
+                (
+                    TrustLineAsset::CreditAlphanum12(AlphaNum12 {
+                        asset_code: AssetCode12(*b"USD\0\0\0\0\0\0\0\0\0"),
+                        issuer,
+                    }),
+                    "hex: 555344000000000000000000",
+                ),
+            ] {
+                let err = project_trustline_entry(&tl_entry(OWNER, asset, 1)).unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
+                            if detail.ends_with(bytes)
+                    ),
+                    "{err:?}"
+                );
+            }
         }
 
         #[tokio::test]

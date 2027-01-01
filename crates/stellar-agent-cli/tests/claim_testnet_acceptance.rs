@@ -23,13 +23,14 @@
 //!
 //! `claim` reads its secret straight from the named environment variable
 //! (`std::env::var`) and never touches the wallet keyring system, so no
-//! keyring seeding is needed here. No profile is NAMED — neither `--profile`
-//! nor `STELLAR_AGENT_PROFILE`, which is explicitly cleared on the child — so
-//! with no `default.toml` file present the command synthesizes an in-memory
+//! keyring seeding is needed here. No profile is NAMED: the arguments carry no
+//! `--profile`, and the shared acceptance command removes every inherited
+//! `STELLAR_AGENT_*` variable, `STELLAR_AGENT_PROFILE` included. With no
+//! `default.toml` file present the command synthesizes an in-memory
 //! `Noop`-engine testnet profile for its policy gate (see
 //! `crate::common::profile_access::load_profile_or_synthesize_testnet`), and
-//! no profile setup is needed either — the gate is a permissive no-op here.
-//! Clearing the variable is load-bearing: a name inherited from the developer's
+//! no profile setup is needed either; the gate is a permissive no-op here.
+//! The removal is load-bearing: a name inherited from the developer's
 //! environment would be an explicitly-named profile, and the run would refuse
 //! rather than synthesize.
 //!
@@ -233,6 +234,8 @@ async fn t3_cli_single_shot_happy_path() {
             .to_owned();
 
     let bin_path = env!("CARGO_BIN_EXE_stellar-agent");
+    // The shared command removes every inherited `STELLAR_AGENT_*` variable,
+    // `STELLAR_AGENT_PROFILE` included, so the child names no profile.
     let output = acceptance_storage::command(bin_path, storage_sandbox.path(), None)
         .args([
             "claim",
@@ -247,9 +250,6 @@ async fn t3_cli_single_shot_happy_path() {
             TESTNET_RPC_URL,
         ])
         .env(CLAIM_SECRET_ENV_VAR, &claimant_s_strkey)
-        // No profile is named: the zero-config synthesis this test relies on
-        // fires only when neither `--profile` nor the variable supplied one.
-        .env_remove("STELLAR_AGENT_PROFILE")
         .output()
         .expect("stellar-agent claim subprocess must spawn");
 

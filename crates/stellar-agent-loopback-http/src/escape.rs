@@ -1,22 +1,12 @@
-//! The single HTML-escaping definition every server-rendered operator page
-//! uses for dynamic text.
-//!
-//! [`html_escape`] escapes the five markup-significant ASCII characters and
-//! replaces bidirectional and invisible-format code points with U+FFFD. It
-//! lives here, beside [`brand`](crate::brand), because every serving crate
-//! needs it and a second copy would drift: a page that escapes through a
-//! different definition is a page whose escaping guarantees differ.
-//!
-//! The output is safe both as element text and as a double-quoted attribute
-//! value. It is NOT safe in an unquoted attribute, in a `<script>` body, or in
-//! a `<style>` body; no page places a dynamic value in any of those contexts.
+//! The escaping every listener's pages use.
 
-/// `true` for a bidirectional-override or invisible-format code point.
+/// Whether `c` is one of the bidirectional or zero-width characters that
+/// [`html_escape`] replaces.
 ///
-/// U+061C (Arabic letter mark), U+200B..U+200F (zero-width space, joiners, and
-/// the LTR/RTL marks), U+202A..U+202E (the embedding and override controls,
-/// including U+202E RIGHT-TO-LEFT OVERRIDE), U+2066..U+2069 (the isolates),
-/// and U+FEFF (zero-width no-break space).
+/// The set is the Arabic letter mark, the zero-width space, joiners and
+/// direction marks, the embeddings and overrides, the isolates, and the
+/// byte-order mark. Other invisible characters, such as the soft hyphen
+/// U+00AD and the word joiner U+2060, are not in it.
 const fn is_bidi_or_format_control(c: char) -> bool {
     matches!(
         c,
@@ -24,20 +14,17 @@ const fn is_bidi_or_format_control(c: char) -> bool {
     )
 }
 
-/// HTML-escapes a string for safe interpolation into element text or a
-/// double-quoted attribute value, and neutralises bidirectional and
-/// invisible-format controls.
+/// Escapes `s` for element text or a quoted attribute value.
 ///
-/// The five-character escaping stops a value from becoming markup. The control
-/// substitution stops a value from lying about itself while staying valid text:
-/// a memo or asset code carrying U+202E reverses the rendering of everything
-/// after it, so an operator reading a destination or an amount on the decision
-/// surface can see a different string than the one being signed. Every such
-/// code point is replaced with U+FFFD, which is visible, so the tampering shows
-/// rather than takes effect.
+/// The result is not safe in an unquoted attribute, a `<script>` or a
+/// `<style>`; use [`json_data_island`] for script data.
 ///
-/// One pass covers both: the control set and the five escaped ASCII characters
-/// are disjoint, so ordering between them cannot matter.
+/// The bidirectional controls and some zero-width characters become U+FFFD. A
+/// memo with U+202E would otherwise reverse the text after it, and the operator
+/// would read another destination or amount than the one being signed.
+///
+/// Other invisible characters stay. Pass text that a decision depends on through
+/// `escape_untrusted_text` of `stellar-agent-core` first, which shows them.
 ///
 /// # Examples
 ///
@@ -64,8 +51,31 @@ pub fn html_escape(s: &str) -> String {
     out
 }
 
+/// Serializes `value` for a `<script type="application/json">` element.
+///
+/// `<`, `>` and `&` become JSON escapes, so no value can contain `</script>`
+/// and end the element. `JSON.parse` returns the original value.
+///
+/// The page's script must write values with `textContent`, never as markup. That
+/// does not remove direction controls, so escape untrusted text for display before
+/// it goes into `value`.
+#[must_use]
+pub fn json_data_island(value: &serde_json::Value) -> String {
+    value
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test-only"
+    )]
     use super::*;
 
     #[test]
@@ -106,5 +116,27 @@ mod tests {
     #[test]
     fn leaves_ordinary_non_ascii_text_intact() {
         assert_eq!(html_escape("a\u{00E9}\u{4E2D}b"), "a\u{00E9}\u{4E2D}b");
+    }
+
+    #[test]
+    fn json_data_island_escapes_script_breakout_chars() {
+        let out = json_data_island(&serde_json::json!({ "k": "a</script><b>&c" }));
+        assert!(
+            !out.contains("</script>"),
+            "serialised island must not contain a literal </script>, got: {out}"
+        );
+        assert_eq!(out, r#"{"k":"a\u003c/script\u003e\u003cb\u003e\u0026c"}"#);
+        // Still valid JSON that round-trips to the original value.
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["k"], "a</script><b>&c");
+    }
+
+    #[test]
+    fn json_data_island_escapes_quote_and_backslash() {
+        // serde_json escapes quotes and backslashes inside JSON strings, so
+        // the island stays valid JSON for such values.
+        let out = json_data_island(&serde_json::json!({ "k": "a\"b\\c" }));
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["k"], "a\"b\\c");
     }
 }

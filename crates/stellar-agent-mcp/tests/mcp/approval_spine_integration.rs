@@ -10,11 +10,12 @@
 //!    un-parseable nonce returns `policy.approval_required`: its attestation
 //!    gate precedes the nonce parse.
 //! 4. Commit `stellar_create_account_commit` with `RequireApproval` engine and
-//!    an un-parseable nonce returns `nonce.expired`: its nonce parse precedes
-//!    its attestation gate.
+//!    an un-parseable nonce returns `policy.approval_required`: its attestation
+//!    gate precedes the nonce parse.
 //! 5. Commit `stellar_pay_commit` with `Allow` engine, a valid envelope, no
-//!    attestation fields, and an un-parseable nonce returns `nonce.expired`:
-//!    under `Allow` the attestation gate is a no-op and the nonce parse refuses.
+//!    attestation fields, and an un-parseable nonce returns
+//!    `simulation.divergence`: under `Allow` the attestation gate is a no-op, and
+//!    the rebuild refuses before the nonce parse.
 //! 6. `dispatch_gate` with `RequireApproval` engine returns a non-error outcome
 //!    (indirectly verified: the simulate call does NOT return a `policy.deny.*`
 //!    error when the engine says RequireApproval — it returns a tool result with
@@ -33,8 +34,8 @@
 //! regression that reverses the order would instead return `nonce.expired` (HMAC
 //! mismatch collapsed for indistinguishability), and test 7 would fail.
 //!
-//! Tests 3 and 4 remain as parse-failure path exercises and are kept for
-//! completeness; test 7 is the authoritative attestation-before-nonce gate test.
+//! Tests 3 and 4 show that missing attestation stops both commits before
+//! either parses the malformed nonce.
 //!
 //! # `#[serial]` requirement
 //!
@@ -250,8 +251,7 @@ fn profile_name_for_approval_falls_back_to_default() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the dispatch gate returns `RequireApproval` and the commit args carry
-/// no `approval_nonce` / `approval_attestation`, the handler must return a
-/// gate error before signing.
+/// no `approval_nonce`, the handler must return a gate error before signing.
 ///
 /// Gate ordering on `stellar_pay_commit`: endpoint check → account reads →
 /// policy gate → attestation gate → nonce parse. The local endpoint passes
@@ -284,12 +284,11 @@ async fn stellar_pay_commit_require_approval_no_attestation_is_blocked() {
         memo_id: None,
         memo_hash_hex: None,
         memo_return_hex: None,
-        // Unparseable nonce: triggers nonce.expired before attestation gate.
+        // Unparseable, and never read: the attestation gate refuses first.
         nonce: Some("not-a-valid-nonce".to_owned()),
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -337,7 +336,6 @@ async fn stellar_create_account_commit_require_approval_no_attestation_is_blocke
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -357,15 +355,15 @@ async fn stellar_create_account_commit_require_approval_no_attestation_is_blocke
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test 5: stellar_pay_commit with Allow + absent attestation passes the
-// attestation gate and refuses at the nonce parse
+// attestation gate and refuses at the rebuild
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the dispatch gate returns `Allow`, the attestation gate is a no-op.
 ///
 /// The commit carries a valid payment envelope and no attestation fields, so
 /// it passes the endpoint check, the account reads, the policy gate, and the
-/// attestation gate. The un-parseable nonce then refuses with `nonce.expired`.
-/// An attestation gate that fired under `Allow` would refuse with
+/// attestation gate. The rebuild then refuses the envelope's stale fields,
+/// before the un-parseable nonce is read. An attestation gate that fired under `Allow` would refuse with
 /// `policy.approval_required` instead.
 #[tokio::test]
 #[serial]
@@ -394,18 +392,21 @@ async fn stellar_pay_commit_allow_engine_no_attestation_gate() {
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(minimal_payment_envelope_b64(source, dest)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
     let result = server
         .call_stellar_pay_commit(commit_args)
         .await
-        .expect("the nonce refusal is a tool result, not a protocol error");
+        .expect("the rebuild's refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(
-        code, "nonce.expired",
-        "under Allow the attestation gate passes and the nonce parse refuses: {text}"
+        code, "simulation.divergence",
+        "under Allow the attestation gate passes and the rebuild refuses: {text}"
+    );
+    assert!(
+        text.contains("its values or the account no longer match the prepared transaction"),
+        "{text}"
     );
 }
 
@@ -484,23 +485,10 @@ fn t7_account_ledger_key_xdr(account_id: &str) -> String {
         .expect("key XDR encoding must succeed")
 }
 
-/// `RequireApproval` engine + freshly-minted valid nonce + zero attestation
-/// fields → asserts SPECIFICALLY `policy.approval_required`.
-///
-/// # Ordering invariant
-///
-/// The commit path enforces: `dispatch_gate → input_validation → nonce_parse →
-/// rpc_fetch → divergence_check → attestation_gate → nonce_hmac_verify`.
-/// This test ensures the attestation gate fires BEFORE nonce HMAC verify:
-///
-/// - Correct order: `policy.approval_required` (attestation gate) because
-///   `approval_nonce` and `approval_attestation` are both `None`.
-/// - Regression (nonce first): `nonce.expired` (HMAC mismatch collapsed for
-///   indistinguishability).
-///
-/// The mock RPC returns a deterministic account with seq=100.  The test builds
-/// the matching envelope XDR locally using `ClassicOpBuilder` with the same
-/// parameters, so the divergence check passes and the attestation gate is reached.
+/// A payment with a valid nonce but no attestation returns
+/// `policy.approval_required`. After the ledger reads and policy checks,
+/// the attestation gate refuses before the envelope rebuild, witness,
+/// nonce parse and nonce verification.
 #[tokio::test]
 #[serial]
 async fn commit_with_valid_nonce_but_no_attestation_returns_indistinguishable_approval_required() {
@@ -596,7 +584,6 @@ async fn commit_with_valid_nonce_but_no_attestation_returns_indistinguishable_ap
         envelope_xdr: Some(envelope_xdr),
         // Attestation fields absent — attestation gate must fire before nonce HMAC.
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 

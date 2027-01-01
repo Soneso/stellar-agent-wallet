@@ -6,8 +6,8 @@
 )]
 
 use super::*;
-use crate::approval::mainnet_fixtures::{ATTESTATION_KEY, MainnetConsentFixture};
-use crate::approval::{AttestedApprover, MainnetPresenceReceipt};
+use crate::approval::protected_fixtures::{ATTESTATION_KEY, ProtectedConsentFixture};
+use crate::approval::{AttestedApprover, PresenceReceipt};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::{
     Arc,
@@ -17,7 +17,7 @@ use std::sync::{
 #[test]
 #[serial_test::serial]
 fn canonical_first_consent_uses_signed_facts() {
-    let fixture = MainnetConsentFixture::new("canonical-ceremony");
+    let fixture = ProtectedConsentFixture::new("canonical-ceremony");
     let policy = fixture.current_policy();
     let (mut entry, intent) = fixture.intent_payment(120_000);
     entry.created_at_unix_ms -= 60_000;
@@ -96,7 +96,7 @@ fn canonical_first_consent_uses_signed_facts() {
         );
         assert_eq!(
             witness.challenge_subject(),
-            Some(super::super::mainnet_consent_subject(&entry, &fixture.binding()).unwrap())
+            Some(super::super::presence_consent_subject(&entry, &fixture.binding()).unwrap())
         );
     }
     for at in [consent - 1, consent + 120_000, consent + 120_001] {
@@ -132,13 +132,7 @@ fn canonical_first_consent_uses_signed_facts() {
         let mut wire = serde_json::to_value(&receipt).unwrap();
         match label {
             "policy" => wire["policy_digest_hex"] = "77".repeat(32).into(),
-            "assertion" => {
-                let client = wire["assertion"]["client_data_json"]
-                    .as_array_mut()
-                    .unwrap();
-                assert_eq!(client.pop().unwrap(), serde_json::json!(b'}'));
-                client.extend(b",\"extra\":1}".iter().map(|byte| serde_json::json!(byte)));
-            }
+            "assertion" => super::tamper_client_data_wire(&mut wire),
             "lifetime" => altered_entry.expires_at_unix_ms = consent,
             "challenge-subject" => {
                 let super::super::ApprovalKind::PaymentSimulated {
@@ -151,7 +145,7 @@ fn canonical_first_consent_uses_signed_facts() {
                 };
                 *envelope_xdr_b64 = crate::approval::fixtures::payment_envelope(
                     intent.base().source(),
-                    crate::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+                    crate::approval::protected_fixtures::ALLOWED_DESTINATION,
                     "XLM",
                     10,
                     None,
@@ -165,7 +159,7 @@ fn canonical_first_consent_uses_signed_facts() {
             "subject-kind" => altered_entry.subject_kind = SubjectKind::EnvelopeText,
             _ => unreachable!(),
         }
-        let altered: MainnetPresenceReceipt = serde_json::from_value(wire).unwrap();
+        let altered: PresenceReceipt = serde_json::from_value(wire).unwrap();
         let approver = AttestedApprover::MainnetPasskey {
             credential_id_b64url: altered.credential_id_b64url(),
         };
@@ -185,7 +179,7 @@ fn canonical_first_consent_uses_signed_facts() {
             .insert(altered_entry, entry.created_at_unix_ms)
             .unwrap();
         forged
-            .record_mainnet_attestation_at(
+            .record_protected_attestation_at(
                 &entry.approval_nonce,
                 proof,
                 approver,

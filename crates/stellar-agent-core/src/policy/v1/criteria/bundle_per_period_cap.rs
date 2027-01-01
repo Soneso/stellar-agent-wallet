@@ -1,121 +1,41 @@
-//! Bundle-aware per-period aggregate amount cap criterion.
-//!
-//! [`BundlePerPeriodCapCriterion`] enforces that the aggregate amount transferred
-//! within a rolling time window does not exceed a configured maximum for a given
-//! asset, when evaluated across a multicall bundle.
-//!
-//! This criterion is **bundle-level** (`is_bundle_level() = true`): it runs once
-//! with the full `BundleView` available and inspects all `TokenTransfer` inners
-//! in the bundle.  It does NOT participate in per-inner evaluation.
-//!
-//! # Why a separate criterion variant instead of extending `PerPeriodCapCriterion`
-//!
-//! Extending `PerPeriodCapCriterion::evaluate` to also fire under
-//! `tool = "wallet_multicall"` would silently change the semantics of existing
-//! rules that carry `per_period_cap` against `stellar_pay` — those rules would
-//! also fire against multicall bundles, which operators may not intend.
-//!
-//! `BundlePerPeriodCapCriterion` is an additive variant: existing `per_period_cap`
-//! rules are unaffected; operators who want per-period caps under multicall
-//! explicitly install `bundle_per_period_cap`.
-//!
-//! # TOML shape
+//! Per-period amount cap over the inners of a bundle.
 //!
 //! ```toml
 //! { kind = "bundle_per_period_cap", asset = "native", window = "1h", max_stroops = 10_000_000_000 }
 //! ```
 //!
-//! Supported `window` values: `"1m"`, `"5m"`, `"1h"`, `"1d"`, `"1w"`.
-//!
-//! # Generic-inner coupling
-//!
-//! This criterion sums only `TokenTransfer` inners; a `Generic` inner
-//! contributes zero to the period sum. A rule carrying this criterion
-//! therefore implicitly enforces
-//! [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]'s
-//! Generic-rejection check at evaluation time
-//! ([`crate::policy::v1::PolicyEngineV1::evaluate_bundle`]), independent of
-//! whether that criterion is configured on the rule, so a bundle cannot bypass
-//! the cap with an invocation whose ABI shape decodes as `Generic` but whose
-//! on-chain effect is a token transfer.
-//!
-//! # Single-tx path
-//!
-//! When `ctx.bundle` is `None`, the criterion passes unconditionally.
-//!
-//! # State store interaction
-//!
-//! This criterion reads from the same `PolicyStateStore` and uses the same
-//! `StateKey` derivation as `PerPeriodCapCriterion` so that period usage
-//! recorded on single-tx calls also counts toward the bundle cap (shared sliding
-//! window across both call paths).
+//! [`Window::parse`] lists the `window` values.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::Criterion;
+use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
+use crate::policy::v1::loader::ScopeId;
 use crate::policy::v1::value::asset_normalise;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BundlePerPeriodCapCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Bundle-aware per-period aggregate amount cap criterion.
+/// Caps the amount of one asset that a bundle and the recorded usage of the
+/// rolling window move together.
 ///
-/// Inspects all `TokenTransfer` inners in the bundle and checks that the sum
-/// of their amounts plus the already-recorded period usage does not exceed
-/// `max_stroops` for the configured asset within the rolling window.
-///
-/// Returns [`DenyReason::BundleDenied`] wrapping
-/// [`DenyReason::PerPeriodCapExceeded`] at the first inner that tips the cap.
-///
-/// # Bundle semantics
-///
-/// This criterion is bundle-level (`is_bundle_level() = true`).  It runs once
-/// with the full [`crate::policy::v1::bundle::BundleView`] available.
-/// It does not run at per-inner evaluation.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::bundle_per_period_cap::BundlePerPeriodCapCriterion;
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let w = Window::parse("1h").unwrap();
-/// let c = BundlePerPeriodCapCriterion::new("native".into(), w, 10_000_000_000);
-/// assert_eq!(c.kind(), "bundle_per_period_cap");
-/// ```
-///
+/// A single call has no bundle and passes. A `Generic` inner adds nothing to
+/// the sum, although it may move tokens on chain.
+/// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] therefore refuses a
+/// bundle with a generic inner under any rule that carries this cap.
 #[derive(Debug, Clone)]
 pub struct BundlePerPeriodCapCriterion {
-    /// Asset identifier: `"native"` or `"CODE:G…ISSUER"`.
+    /// A native alias, `"CODE:GISSUER"`, or a contract address.
     asset: String,
     /// Rolling window duration.
     window: Window,
-    /// Maximum aggregate stroops within the window (per-period + bundle total).
-    ///
-    /// `i128` because a token quantity aggregated over many legs (e.g.
-    /// Soroban SAC transfers) can exceed `i64::MAX`.
+    /// Maximum for the recorded usage plus the bundle, in stroops.
     max_stroops: i128,
 }
 
 impl BundlePerPeriodCapCriterion {
-    /// Constructs a new [`BundlePerPeriodCapCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::bundle_per_period_cap::BundlePerPeriodCapCriterion;
-    /// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-    ///
-    /// let w = Window::parse("1d").unwrap();
-    /// let c = BundlePerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
-    /// assert_eq!(c.max_stroops(), 5_000_000_000);
-    /// ```
+    /// Constructs a cap of `max_stroops` for `asset` within `window`.
     #[must_use]
     pub fn new(asset: String, window: Window, max_stroops: i128) -> Self {
         Self {
@@ -125,8 +45,8 @@ impl BundlePerPeriodCapCriterion {
         }
     }
 
-    /// The limit every entry this criterion records carries, so the durable
-    /// reservation write re-applies the comparison `evaluate` makes.
+    /// The limit that every recorded entry carries, so the durable reservation
+    /// write repeats the comparison of `evaluate`.
     fn window_limit(&self) -> WindowLimit {
         WindowLimit::Amount {
             asset: self.asset.clone(),
@@ -148,6 +68,17 @@ impl BundlePerPeriodCapCriterion {
     pub fn max_stroops(&self) -> i128 {
         self.max_stroops
     }
+
+    /// The key of [`super::PerPeriodCapCriterion`] for the same asset spelling
+    /// and window, so single calls and bundles share one usage.
+    fn state_key(&self, profile_name: &str) -> StateKey {
+        StateKey::new(
+            profile_name,
+            ScopeId::AllProfiles.specificity(),
+            &asset_normalise(&self.asset),
+            self.window.as_secs(),
+        )
+    }
 }
 
 impl Criterion for BundlePerPeriodCapCriterion {
@@ -155,62 +86,45 @@ impl Criterion for BundlePerPeriodCapCriterion {
         true
     }
 
+    fn descriptors(&self) -> Vec<BucketDescriptor> {
+        vec![BucketDescriptor::accumulating(
+            BucketKind::BundlePeriod,
+            &self.asset,
+            self.max_stroops,
+            Some(self.window.label()),
+            &self.state_key(""),
+        )]
+    }
+
     fn kind(&self) -> &'static str {
         "bundle_per_period_cap"
     }
 
-    /// Returns `true` — this criterion runs once at bundle-level with the full
-    /// bundle available.  It is skipped at per-inner evaluation.
-    /// Its semantics are inherently bundle-scoped: iterate all inners and
-    /// apply the per-period cap as a running sum.
+    /// `true`: the cap applies to the running sum over all inners.
     fn is_bundle_level(&self) -> bool {
         true
     }
 
-    /// Evaluates the bundle per-period cap.
+    /// Adds the matching transfers to the recorded usage, in order.
     ///
-    /// Reads the period usage already recorded in the state store, then iterates
-    /// through all `TokenTransfer` inners in the bundle that match the configured
-    /// asset.  Accumulates their amounts as a running sum.  At each inner,
-    /// checks whether `period_used + running_sum + inner_amount > max_stroops`.
-    /// If the cap would be exceeded, returns
-    /// [`DenyReason::BundleDenied`] wrapping
-    /// [`DenyReason::PerPeriodCapExceeded`] for the first offending inner.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)` — `ctx.bundle` is `None` (single-tx), or no matching
-    ///   `TokenTransfer` inners exist, or the aggregate amount does not exceed
-    ///   the cap.
-    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: PerPeriodCapExceeded { .. } }))` —
-    ///   the running sum tips the cap at inner `inner_index`.
-    /// - Stored history overflow returns `BundleDenied` at index 0 with
-    ///   `PerPeriodCapOverflow`, which omits the unrepresentable usage total.
+    /// The first inner that exceeds the cap returns
+    /// [`DenyReason::BundleDenied`] with its index around
+    /// [`DenyReason::PerPeriodCapExceeded`]. Recorded usage that does not fit
+    /// `i128` returns `BundleDenied` at index 0 around
+    /// [`DenyReason::PerPeriodCapOverflow`], which omits the usage.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the state store
-    /// detects clock skew exceeding 30 seconds against `ctx.now_ms`.
+    /// fails for another reason, such as clock skew.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let Some(view) = ctx.bundle else {
-            // Single-tx path: criterion does not apply.
             return Ok(None);
         };
 
-        let criterion_asset = asset_normalise(&self.asset);
-
         let now_ms = ctx.now_ms;
 
-        // Use the same StateKey derivation as PerPeriodCapCriterion so that
-        // period usage recorded on single-tx `stellar_pay` calls counts toward
-        // the bundle cap (shared sliding window).
-        let state_key = StateKey::new(
-            ctx.profile_name,
-            // Scope specificity 1 (AllProfiles) — matches PerPeriodCapCriterion default.
-            1,
-            &criterion_asset,
-            self.window.as_secs(),
-        );
+        let state_key = self.state_key(ctx.profile_name);
 
         let period_used_recorded = match ctx.state_store.query_window(&state_key, now_ms) {
             Ok((amount, _)) => amount,
@@ -227,33 +141,21 @@ impl Criterion for BundlePerPeriodCapCriterion {
             }
         };
 
-        // Accumulate inner amounts against the period cap, tracking which inner
-        // tips the sum.  Only `TokenTransfer` inners whose asset matches fire.
-        // `i128` end-to-end (no clamp): `period_used_recorded` is already
-        // `i128` from the state store (see `PolicyStateStore::query_window`).
-        // `period_used` is the recorded usage plus every earlier matching
-        // inner; each earlier check proved it representable.
+        // The recorded usage plus every earlier matching inner; each earlier
+        // check proved that it fits.
         let mut period_used = period_used_recorded;
 
         for (idx, inner) in view.inners.iter().enumerate() {
             let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
-                // Generic inners do not contribute to the period cap.
                 continue;
             };
 
-            let inner_asset = asset_normalise(asset);
-            if !assets_equivalent(
-                &inner_asset,
-                &criterion_asset,
-                &ctx.profile.network_passphrase,
-            ) {
-                // Asset mismatch: this inner does not count toward this criterion.
+            if !assets_equivalent(asset, &self.asset, &ctx.profile.network_passphrase) {
                 continue;
             }
 
             let inner_stroops = *amount;
 
-            // Check cap: period_used + inner_stroops > max, or not representable?
             match period_used
                 .checked_add(inner_stroops)
                 .filter(|sum| *sum <= self.max_stroops)
@@ -277,24 +179,22 @@ impl Criterion for BundlePerPeriodCapCriterion {
         Ok(None)
     }
 
-    /// Appends one entry per matching `TokenTransfer` inner into
-    /// `ctx.state_store`, using the SAME `StateKey` derivation `evaluate`
-    /// uses. No-op on the single-tx path (`ctx.bundle` is `None`).
+    /// Appends one entry for each matching transfer of the bundle. A single
+    /// call records nothing.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let Some(view) = ctx.bundle else {
             return Ok(Vec::new());
         };
 
-        let criterion_asset = asset_normalise(&self.asset);
         let now_ms = ctx.now_ms;
-        let state_key = StateKey::new(ctx.profile_name, 1, &criterion_asset, self.window.as_secs());
+        let state_key = self.state_key(ctx.profile_name);
 
         let mut recorded = Vec::new();
         for inner in view.inners {
             let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
                 continue;
             };
-            if !assets_equivalent(asset, &criterion_asset, &ctx.profile.network_passphrase) {
+            if !assets_equivalent(asset, &self.asset, &ctx.profile.network_passphrase) {
                 continue;
             }
             ctx.state_store
@@ -315,10 +215,6 @@ impl Criterion for BundlePerPeriodCapCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -332,48 +228,27 @@ mod tests {
     use super::*;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
+    use crate::policy::v1::criteria::test_fixtures::{
+        TEST_NOW_MS, USDC_ASSET, make_bundle_ctx, make_profile, make_tool as make_named_tool,
+        token_transfer,
+    };
+    use crate::policy::{DenyReason, ToolDescriptor};
     use crate::profile::schema::Profile;
 
-    const USDC_ASSET: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
     fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "wallet_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
+        make_named_tool("wallet_multicall")
     }
 
     fn token_transfer_native(amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: "native".to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
+        token_transfer("native", amount)
     }
 
     fn token_transfer_usdc(amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: USDC_ASSET.to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
+        token_transfer(USDC_ASSET, amount)
     }
 
-    /// The fixture evaluation instant every context of this module carries.
     fn now_ms() -> u64 {
-        1_700_000_000_000
+        TEST_NOW_MS
     }
 
     fn make_ctx_with_bundle<'a>(
@@ -382,24 +257,7 @@ mod tests {
         store: &'a PolicyStateStore,
         view: Option<&'a BundleView<'a>>,
     ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args: &serde_json::Value::Null,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: now_ms(),
-        }
+        make_bundle_ctx(tool, profile, &serde_json::Value::Null, store, view)
     }
 
     // ── single-tx path passes unconditionally ────────────────────────────
@@ -498,10 +356,10 @@ mod tests {
         let c = BundlePerPeriodCapCriterion::new("native".into(), w, 1_000_000_000); // 100 XLM
         // 4 inners × 30 XLM = 120 total > 100 cap; inner 3 (0-based) tips it.
         let inners = vec![
-            token_transfer_native(300_000_000), // 30 XLM — 0
-            token_transfer_native(300_000_000), // 30 XLM — 1
-            token_transfer_native(300_000_000), // 30 XLM — 2; running=90
-            token_transfer_native(300_000_000), // 30 XLM — 3; 90+30=120 > 100 → deny
+            token_transfer_native(300_000_000), // 30 XLM (inner 0)
+            token_transfer_native(300_000_000), // 30 XLM (inner 1)
+            token_transfer_native(300_000_000), // 30 XLM (inner 2); running=90
+            token_transfer_native(300_000_000), // 30 XLM (inner 3); 90+30=120 > 100 -> deny
         ];
         let overlay = BundleStateOverlay::default();
         let view = BundleView {
@@ -657,7 +515,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1h").unwrap();
         let c = BundlePerPeriodCapCriterion::new("native".into(), w, 1_000_000_000); // 100 native
-        // All USDC — over any amount, no native inners.
+        // All USDC: over any amount, no native inners.
         let inners = vec![
             token_transfer_usdc(10_000_000_000),
             token_transfer_usdc(10_000_000_000),

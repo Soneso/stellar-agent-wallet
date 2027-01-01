@@ -15,13 +15,16 @@ impl WalletServer {
     /// Runs the message-signing checks that precede key access and returns the
     /// audit writer for the signature row.
     ///
-    /// The order is fixed: an overlaid `mcp_signer_default` refuses with
-    /// `profile.non_overlayable_field`, then the message-signing key scope
-    /// refuses with `profile.key_scope_conflict`, then the protected signer
-    /// binding refuses with `auth.enrolled_identity_unusable`, then the audit pre-flight
-    /// refuses with its `audit.*` code. These checks read profile files and the
-    /// identity record and audit chain key only, never the signing key.
-    pub(crate) fn message_signing_preflight(
+    /// The checks read profile files, the identity record and the audit chain
+    /// key, never the signing key. Their order fixes which code a caller sees.
+    ///
+    /// # Errors
+    ///
+    /// In order: `profile.non_overlayable_field` for an overlaid
+    /// `mcp_signer_default`, `profile.key_scope_conflict` for the key scope,
+    /// `auth.enrolled_identity_unusable` for the signer binding, then an
+    /// `audit.*` code.
+    pub(super) fn message_signing_preflight(
         &self,
     ) -> Result<Arc<Mutex<AuditWriter>>, CallToolResult> {
         if self.profile.is_overlaid("mcp_signer_default") {
@@ -61,7 +64,7 @@ impl WalletServer {
 ///
 /// The row carries the redacted hex SEP-53 digest of `message` and the redacted
 /// signer, never the message or the signature.
-pub(crate) fn message_signed_row(
+pub(super) fn message_signed_row(
     tool: &'static str,
     chain_id: &str,
     message: &[u8],

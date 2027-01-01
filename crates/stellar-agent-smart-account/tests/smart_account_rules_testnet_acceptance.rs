@@ -70,7 +70,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{TESTNET_PASSPHRASE, TESTNET_RPC_URL, fund_via_friendbot};
+use common::{
+    TESTNET_PASSPHRASE, TESTNET_RPC_URL, assert_change_is_address_v2, fresh_signer,
+    fund_via_friendbot,
+};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 use stellar_agent_core::audit_log::entry::AuditEntry;
@@ -78,7 +81,10 @@ use stellar_agent_core::audit_log::schema::{
     EventKind, PinsUpdateReason, SaInvocationResult, WasmHashPin,
 };
 use stellar_agent_core::audit_log::signer_set::BaselineReason;
-use stellar_agent_core::audit_log::test_helpers::{verified_audit_entries, verified_audit_lines};
+use stellar_agent_core::audit_log::test_helpers::{
+    assert_row_names_testnet_account, testnet_account_digest_hex, testnet_rule_account,
+    verified_audit_entries, verified_audit_lines,
+};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::{Signer, SoftwareSigningKey};
@@ -116,26 +122,6 @@ const FAR_FUTURE_LEDGER: u32 = 4_000_000_000;
 /// through the manager into the `SaRawInvocation` audit row.
 fn rid() -> String {
     Uuid::new_v4().to_string()
-}
-
-/// Generates a fresh ed25519 keypair and returns
-/// `(g_strkey, software_signer)`. The signer is `Box<dyn Signer + Send + Sync>`
-/// for direct passing to manager methods.
-fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::from_bytes(&{
-        let mut bytes = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
-        bytes
-    });
-    let verifying_key = signing_key.verifying_key();
-    let g_strkey = format!(
-        "{}",
-        stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
-    );
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
-    let signer: Box<dyn Signer + Send + Sync> =
-        Box::new(SoftwareSigningKey::new_from_zeroizing(seed));
-    (g_strkey, signer)
 }
 
 /// Generates a fresh deployer keypair wrapped in `DeployerKeypair::SecretEnv`
@@ -328,6 +314,7 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("install_rule must succeed against a freshly deployed smart-account");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let rule_id = out.rule_id;
     assert!(
         rule_id != 0,
@@ -370,6 +357,7 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("update_name must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     // Confirm the rule still exists post-rename. Field-level
     // decoding of the renamed `name` is deferred to the `smart-account rules list`
@@ -403,6 +391,7 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("update_valid_until(Some(N)) must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     assert!(
         manager
             .get_rule(smart_account.clone(), rule_id, &signer_g)
@@ -427,6 +416,7 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("update_valid_until(None) must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     assert!(
         manager
             .get_rule(smart_account.clone(), rule_id, &signer_g)
@@ -450,6 +440,19 @@ async fn full_metadata_only_lifecycle_on_testnet() {
         )
         .await
         .expect("delete_rule must succeed");
+    let deleted_rows: Vec<AuditEntry> = verified_audit_entries(&audit_arc)
+        .into_iter()
+        .filter(|e| {
+            matches!(e.event_kind, EventKind::SaContextRuleDeleted { rule_id: rid, .. } if rid == rule_id)
+        })
+        .collect();
+    assert_eq!(deleted_rows.len(), 1, "one SaContextRuleDeleted row");
+    assert_row_names_testnet_account(
+        &deleted_rows[0],
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     // ── get_rules_count post-delete = 1 ─────────────────────────────────
     let count_after_delete = manager
@@ -580,6 +583,7 @@ async fn e1_install_rule_emits_audit_rows_via_self_audit_writer() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let rule_id = out.rule_id;
 
     assert!(
@@ -753,6 +757,7 @@ async fn e2_metadata_updates_emit_typed_forensic_rows() {
         )
         .await
         .expect("install_rule must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let rule_id = out.rule_id;
 
     // ── update_name with audit_writer: None (production CLI pattern) ─────────
@@ -770,6 +775,7 @@ async fn e2_metadata_updates_emit_typed_forensic_rows() {
         )
         .await
         .expect("update_name must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     // ── update_valid_until(None) — the clear-expiry carve-out, which has
     //    no horizon-cap interaction ─────────────────────────────────────────
@@ -787,6 +793,7 @@ async fn e2_metadata_updates_emit_typed_forensic_rows() {
         )
         .await
         .expect("update_valid_until(None) must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     drop(manager);
     let entries = verified_audit_entries(&audit_arc);
@@ -969,6 +976,7 @@ async fn e3_self_authorized_rename_through_the_production_manager_shape() {
         )
         .await
         .expect("install_rule with a vendored threshold policy must succeed");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
     let rule_id = installed.rule_id;
     assert_ne!(
         rule_id, 0,
@@ -1032,26 +1040,31 @@ async fn e3_self_authorized_rename_through_the_production_manager_shape() {
         )
         .await
         .expect("a rename authorized by the rule itself must pass both checks and confirm");
+    assert_change_is_address_v2(&signer_box, &smart_account_strkey).await;
 
     let entries = verified_audit_entries(&audit_arc);
 
-    let (created_smart_account, created_verifier_pins, created_policy_pins) = entries
+    let (created, created_verifier_pins, created_policy_pins) = entries
         .iter()
         .find_map(|e| match &e.event_kind {
             EventKind::SaContextRuleCreatedV2 {
-                smart_account,
                 rule_id: rid,
                 pinned_verifier_wasm_hashes,
                 pinned_policy_wasm_hashes,
                 ..
             } if *rid == rule_id => Some((
-                smart_account.clone(),
+                e,
                 pinned_verifier_wasm_hashes.clone(),
                 pinned_policy_wasm_hashes.clone(),
             )),
             _ => None,
         })
         .expect("install_rule must write SaContextRuleCreatedV2 for the rule");
+    assert_row_names_testnet_account(
+        created,
+        &smart_account_strkey,
+        &testnet_account_digest_hex(&smart_account_strkey),
+    );
     // The pin is the full hash.
     let deployed_policy_hash =
         WasmHashPin::parse(&policy.policy_wasm_sha256).expect("deployed hash is 64 hex");
@@ -1100,10 +1113,9 @@ async fn e3_self_authorized_rename_through_the_production_manager_shape() {
         .lock()
         .expect("audit writer lock")
         .write_entry(AuditEntry::new_sa_context_rule_pins_updated_v2(
-            created_smart_account,
+            &testnet_rule_account(&smart_account_strkey),
             rule_id,
             PinsUpdateReason::PolicyAdded,
-            CHAIN_ID,
             rid(),
             created_verifier_pins,
             vec![wrong_policy_hash],

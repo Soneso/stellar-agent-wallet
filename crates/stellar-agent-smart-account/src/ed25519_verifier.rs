@@ -3,8 +3,8 @@
 //! Built from OZ `stellar-contracts` at SHA `a9c4216` (tag `v0.7.2`) via
 //! `stellar contract build --package multisig-ed25519-verifier-example`
 //! (stellar-cli 25.2.0). The resulting cdylib is the `release` profile output
-//! (`target/wasm32v1-none/release/multisig_ed25519_verifier_example.wasm`)
-//! — the deployable production contract, not a `contractimport!` artefact.
+//! (`target/wasm32v1-none/release/multisig_ed25519_verifier_example.wasm`),
+//! which is the deployable production contract, not a `contractimport!` artefact.
 //!
 //! # What this WASM does
 //!
@@ -13,18 +13,18 @@
 //! at SHA `a9c4216`) with three exported functions:
 //!
 //! - `verify(signature_payload: Bytes, key_data: BytesN<32>, sig_data: BytesN<64>)
-//!     -> bool` — the Ed25519 signature-verification entry point. Unlike the
+//!     -> bool`: the Ed25519 signature-verification entry point. Unlike the
 //!   WebAuthn verifier, `key_data` is exactly the raw 32-byte Ed25519 public
 //!   key (no credential-id suffix), and `sig_data` is exactly the raw 64-byte
 //!   Ed25519 signature (no XDR ceremony blob). `signature_payload` is verified
 //!   as-is. The body delegates to `stellar_accounts::verifiers::ed25519::verify`
 //!   (`packages/accounts/src/verifiers/ed25519.rs:31-40`, SHA `a9c4216`), which
 //!   calls `e.crypto().ed25519_verify(public_key, signature_payload, signature)`
-//!   — a standard Ed25519 verification with no additional hashing or wrapping.
-//! - `canonicalize_key(key_data: BytesN<32>) -> Bytes` — returns the 32-byte
+//!   (standard Ed25519 verification with no additional hashing or wrapping).
+//! - `canonicalize_key(key_data: BytesN<32>) -> Bytes`: returns the 32-byte
 //!   key verbatim as `Bytes`; the Ed25519 public-key encoding is already
 //!   canonical.
-//! - `batch_canonicalize_key(keys_data: Vec<BytesN<32>>) -> Vec<Bytes>` — batch
+//! - `batch_canonicalize_key(keys_data: Vec<BytesN<32>>) -> Vec<Bytes>`: batch
 //!   variant of `canonicalize_key`.
 //!
 //! # How the wallet uses it

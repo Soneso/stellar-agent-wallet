@@ -1,25 +1,17 @@
-//! The one place the CLI turns a profile's `[served_pages]` block into the
-//! identity its HTTP listeners render.
+//! The identity that the served pages show.
 //!
-//! Four commands serve operator-facing pages — `approve serve`, `approve serve
-//! --remote`, `approve operator enroll --interactive`, and `credentials
-//! add-passkey`. All four resolve the identity here, so a profile that
-//! configures a name gets it on every surface and one that configures nothing
-//! gets neutral pages everywhere.
+//! Every command that serves pages takes it from [`page_identity_for`], so a configured name
+//! appears on all of them.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_loopback_http::brand::PageIdentity;
 
-/// The identity `profile`'s served pages announce.
+/// The name and mark that the pages of `profile` show.
 ///
-/// A profile with no `[served_pages]` block, or one whose `display_name` is
-/// absent or empty, yields [`PageIdentity::neutral`]: a plain page title, no
-/// name, and no project mark. Absent configuration never falls back to the
-/// project's own identity — this wallet is a self-hosted runtime, and a
-/// third-party deployment must not serve the project's name and mark as if
-/// they were its own.
+/// Without configuration the pages are neutral. They never fall back to this project's name or mark,
+/// because another party can run this wallet and must not appear as the project.
 #[must_use]
-pub fn page_identity_for(profile: &Profile) -> PageIdentity {
+pub(crate) fn page_identity_for(profile: &Profile) -> PageIdentity {
     profile
         .served_pages
         .as_ref()
@@ -77,7 +69,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(Some("   ".to_owned()), false));
-        assert_eq!(page_identity_for(&p).display_name(), None);
+        assert_eq!(page_identity_for(&p), PageIdentity::neutral());
     }
 
     #[test]
@@ -88,9 +80,10 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(Some("Acme Ops".to_owned()), true));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), Some("Acme Ops"));
-        assert!(identity.shows_project_mark());
+        assert_eq!(
+            page_identity_for(&p),
+            PageIdentity::new(Some("Acme Ops"), true)
+        );
     }
 
     /// The mark can be enabled without a name, and a name without the mark.
@@ -102,13 +95,12 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut p = profile();
         p.served_pages = Some(ServedPagesConfig::new(None, true));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), None);
-        assert!(identity.shows_project_mark());
+        assert_eq!(page_identity_for(&p), PageIdentity::new(None, true));
 
         p.served_pages = Some(ServedPagesConfig::new(Some("Acme Ops".to_owned()), false));
-        let identity = page_identity_for(&p);
-        assert_eq!(identity.display_name(), Some("Acme Ops"));
-        assert!(!identity.shows_project_mark());
+        assert_eq!(
+            page_identity_for(&p),
+            PageIdentity::new(Some("Acme Ops"), false)
+        );
     }
 }

@@ -16,12 +16,13 @@ use stellar_xdr::{LedgerKey, Limits, ReadXdr};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer};
 
-const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+pub(super) const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 const CREDIT: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const OTHER_CREDIT: &str = "EURC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const ABSENT_CREDIT: &str = "ABST:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-async fn endpoint() -> MockServer {
+/// An endpoint that answers every RPC with the ledger entry of [`ACCOUNT`].
+pub(super) async fn endpoint() -> MockServer {
     endpoint_with_credits(false).await
 }
 
@@ -352,7 +353,7 @@ async fn balances_table_error_sanitizes_returned_control_characters() {
 /// holds a read end. A pipe without one gains one only through a `/proc`
 /// reopen, which no test does. After a failed probe write every later write
 /// fails, and a pipe whose probe write succeeds is replaced.
-fn readerless_pipe() -> std::io::PipeWriter {
+pub(super) fn readerless_pipe() -> std::io::PipeWriter {
     use std::io::Write as _;
     for _ in 0..100 {
         let (reader, mut writer) = std::io::pipe().unwrap();
@@ -370,14 +371,13 @@ fn readerless_pipe() -> std::io::PipeWriter {
 async fn balances_json_broken_pipe_exits_one() {
     let home = StateSandbox::new().unwrap();
     let server = endpoint().await;
-    let child = command(&home)
-        .args(["balances", "--account", ACCOUNT, "--rpc-url", &server.uri()])
-        .stdout(readerless_pipe())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    super::output_failure_exit_code::assert_output_failure(command(&home).args([
+        "balances",
+        "--account",
+        ACCOUNT,
+        "--rpc-url",
+        &server.uri(),
+    ]));
     assert_eq!(keys(&server).await.len(), 1);
 }
 
@@ -472,6 +472,34 @@ async fn balance_fee_endpoint_binding_matrix() {
             assert_eq!(output.status.code(), Some(0));
             assert_eq!(payload(&output)["data"]["latest_ledger"], 12345);
             assert_eq!(fees.received_requests().await.unwrap().len(), before + 1);
+        }
+        for override_url in [url, server.uri()] {
+            if !protected && !mainnet && override_url == fees.uri() {
+                // That endpoint answers fee requests only.
+                continue;
+            }
+            let before = server.received_requests().await.unwrap().len();
+            let output = command(&home)
+                .args(["balances", "--account", ACCOUNT, "--profile", name])
+                .args(["--rpc-url", &override_url])
+                .output()
+                .unwrap();
+            let after = server.received_requests().await.unwrap().len();
+            if protected || mainnet {
+                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(
+                    payload(&output)["error"]["code"],
+                    "profile.non_overlayable_field"
+                );
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(output.status.code(), Some(0), "{output:?}");
+                assert_eq!(
+                    payload(&output)["data"]["balances"][0]["balance"],
+                    "2.5000000"
+                );
+                assert_eq!(after, before + 1);
+            }
         }
     }
 }

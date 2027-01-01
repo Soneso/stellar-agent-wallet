@@ -13,12 +13,14 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import ntpath
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import unittest.mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -97,7 +99,7 @@ class Fixture:
     def git(self, *args):
         return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
                                '-c', 'commit.gpgsign=false', *args], cwd=self.root, check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              capture_output=True, text=True, encoding='utf-8').stdout.strip()
 
     def write(self, files):
         for path, text in files.items():
@@ -106,7 +108,7 @@ class Fixture:
                 target.unlink()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
+                target.write_text(text, encoding='utf-8', newline='\n')
 
     def counts(self):
         with inside(self.root):
@@ -189,7 +191,8 @@ class Fixture:
                   'm.BASELINE_LITERALS = json.loads(sys.argv[2])\n'
                   'sys.exit(m.main(sys.argv[2:]))\n')
         result = subprocess.run([sys.executable, '-c', runner, self.m.__file__, json.dumps(self.m.BASELINE_LITERALS),
-                                 *argv], cwd=self.root, text=True, capture_output=True, env={**os.environ, **env})
+                                 *argv], cwd=self.root, text=True, encoding='utf-8', capture_output=True,
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8', **env})
         return result.returncode, result.stderr
 
 
@@ -295,6 +298,40 @@ def case_test_sites(m, tmp):
                      ('src/helpers.rs', 1): False, ('tests/suite.rs', 1): True}, f'test-sites: {found}'
 
 
+@unit('windows-path-routes')
+def case_windows_path_routes(m, tmp):
+    win_rel = str(pathlib.PureWindowsPath('sub', 'win.rs'))
+    win_manifest = str(pathlib.PureWindowsPath('tests', 'sub', 'custom.rs'))
+    source = (SOURCE + '#[cfg(test)]\n#[path = "elsewhere.rs"]\nmod renamed;\n'
+              f'#[cfg(test)]\n#[path = {q(win_rel)}]\nmod win_mod;\n'
+              '#[cfg(test)]\nmod included {\n    include!("included.rs");\n}\n')
+    fixture = Fixture(m, tmp, source)
+    gate = FEATURE + '\npub fn g() {}\n'
+    fixture.commit({
+        'crates/a/Cargo.toml': (f'[package]\nname = "{A}"\nversion = "0.0.0"\n'
+                                f'[[test]]\nname = "custom"\npath = {q(win_manifest)}\n'),
+        'crates/a/tests/sub/custom.rs': gate,
+        'crates/a/src/elsewhere.rs': gate,
+        'crates/a/src/sub/win.rs': gate,
+        'crates/a/src/included.rs': gate,
+    })
+    with inside(fixture.root):
+        tree = m.Tree()
+        original = m.os.path
+        m.os.path = ntpath
+        try:
+            test_files = tree.routes()[0]
+        finally:
+            m.os.path = original
+        found = {(s['path'].split('crates/a/')[1], s['line']): s['test']
+                 for s in tree.sites()[0] if s['path'] != LIB}
+    expected = {'crates/a/tests/sub/custom.rs', 'crates/a/src/elsewhere.rs',
+                'crates/a/src/sub/win.rs', 'crates/a/src/included.rs'}
+    assert test_files == expected, f'windows-path-routes: {test_files}'
+    assert found == {('tests/sub/custom.rs', 1): True, ('src/elsewhere.rs', 1): True,
+                     ('src/sub/win.rs', 1): True, ('src/included.rs', 1): True}, f'windows-path-routes: {found}'
+
+
 @unit('required-features')
 def case_required_features(m, tmp):
     fixture = Fixture(m, tmp)
@@ -395,10 +432,18 @@ def case_r3_shrunk(m, tmp):
 def case_r3_moved(m, tmp):
     fixture = Fixture(m, tmp)
     moved = [{'crate': A, 'from': f'{A}:src/lib::fn gamma', 'to': f'{A}:src/moved::fn gamma', 'change': 'g'}]
-    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
-                    'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
+    first = fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod moved;\n'),
+                            'crates/a/src/moved.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=moved)
     clean(fixture.pair_errors(), 'r3-moved-accept')
     clean(fixture.tree_errors(), 'r3-moved-accept covered')
+    again = [{**moved[0], 'from': moved[0]['to'], 'to': f'{A}:src/again::fn gamma'}]
+    fixture.change({LIB: SOURCE.replace(FEATURE + '\npub fn gamma() {}\n', 'mod again;\n'), 'crates/a/src/moved.rs': None,
+                    'crates/a/src/again.rs': FEATURE + '\npub fn gamma() {}\n'}, moved=again)
+    clean(fixture.pair_errors(first), 'r3-moved-accept second')
+    clean(fixture.pair_errors(), 'r3-moved-accept both')
+    fixture.tables['moved'].reverse()
+    fixture.change()
+    expect(fixture.pair_errors(), f'R3: moved {A}:src/moved::fn gamma was not gated', 'r3-moved-accept reversed')
 
 
 @unit('moved-delivery')
@@ -547,9 +592,25 @@ def case_manifest_tree(m, tmp):
                            (head.replace('schema = 1', 'schema = 2') + f'landed = ["g"]\nchange = [{row}]\n',
                             'schema must be 1'),
                            (head + 'landed = ["g"]\nchange = [{key = "g", depends = ["z"], change = "c"}]\n',
-                            'change g: unknown depends key z')):
+                            'change g: unknown depends key z'),
+                           (head + 'landed = ["h", "g"]\nchange = ['
+                            '{key = "h", depends = ["z", "k"], change = "c"},'
+                            '{key = "g", depends = ["z", "k"], change = "c"},'
+                            '{key = "z", depends = [], change = "c"},'
+                            '{key = "k", depends = [], change = "c"}]\n',
+                            [f'{m.DONORS}: landed {key} depends on unlanded {dep}'
+                             for key in ('g', 'h') for dep in ('k', 'z')])):
         fixture.data(manifest=manifest)
-        expect(fixture.tree_errors(), text, f'manifest-tree {text}')
+        errors = fixture.tree_errors()
+        if isinstance(text, list):
+            assert errors == text, f'manifest-tree landed dependencies: {errors}'
+        elif text == 'change g: unknown depends key z':
+            assert errors == [f'{m.DONORS}: {text}'], f'manifest-tree {text}: {errors}'
+        else:
+            expect(errors, text, f'manifest-tree {text}')
+    fixture.landed = []
+    fixture.data(changes=[('g', ['h']), ('h', [])])
+    clean(fixture.tree_errors(), 'manifest-tree unlanded dependencies')
     fixture.write({'.github/scripts/feature-gates.toml': None})
     expect(fixture.tree_errors(), 'feature-gates.toml: missing', 'manifest-tree missing')
 
@@ -1231,7 +1292,103 @@ def case_donor_pair(m, tmp):
                              landed=['k'], ungated=ungated('beta'))
     fixture.tables['donor'] = [donor(summary='u')]
     fixture.change()
-    expect(fixture.pair_errors(deleted), 'pair: donor row r1 changed after its deletion landed', 'donor-pair deleted')
+    expect(fixture.pair_errors(deleted), 'pair: donor row r1 changed after its deletion landed: summary differs',
+           'donor-pair deleted')
+
+
+OLD, NEW, KEPT = 'crates/a/src/old.rs', 'crates/a/src/new.rs', 'crates/a/src/kept.rs'
+# One row holds the six fields a rename may change; old_never and void are a name and a path that were gone before.
+CLOSED = donor(deletes='h', scope=[OLD, 'crates/a/src/void'], absent=['fn old_gone', 'old_never', 'old_gone ('], single='old_owner',
+               sequences=[['old_first', 'old_last']], retain=['fn old_adapter'], delegates_to='old_owner', reason='r')
+CLOSED_FILES = {LIB: SOURCE + 'mod old;\nmod kept;\npub fn old_gone() {}\npub type Call = fn(u8);\n', KEPT: '',
+                OLD: 'fn old_first() {}\nfn old_last() {}\nfn old_owner() {\n    old_first();\n    old_last();\n}\n'
+                     'fn old_adapter() {\n    old_owner();\n}\n' + '// These lines keep the renamed file similar.\n' * 8}
+
+
+def renamed(value):
+    """value with old spelled new in each of its strings but old_never, which nothing defines."""
+    if isinstance(value, str):
+        return value.replace('old', 'new').replace('new_never', 'old_never')
+    return [renamed(item) for item in value]
+
+
+MERGED = renamed(CLOSED_FILES[OLD]).replace('fn new_last() {}\n', '').replace('new_last', 'new_first')
+
+
+@unit('donor-rename')
+def case_donor_rename(m, tmp):
+    fixture = Fixture(m, tmp)
+    fixture.tables['donor'] = [CLOSED]
+    parent = fixture.change(CLOSED_FILES, landed=['h'])
+    fields = {name: renamed(CLOSED[name]) for name in ('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')}
+    lib, moved = renamed(CLOSED_FILES[LIB]), renamed(CLOSED_FILES[OLD])
+    def errors(row, source=lib, files=None):
+        fixture.git('checkout', '-q', parent)
+        fixture.tables['donor'] = [donor(**{**CLOSED, **fields, **row})]
+        fixture.change({OLD: None, LIB: source, **(files or {NEW: moved})})
+        return fixture.pair_errors(parent)
+    clean(errors({}), 'donor-rename')
+    gone = fields['absent']
+    for name, text, row, source, files in (
+            ('undefined', 'the parent does not define old_never', {'absent': [gone[0], 'new_never', gone[2]]},
+             lib + 'fn new_never() {}\n', None),
+            ('still defined', 'old_gone is defined on both sides', {}, lib + 'fn old_gone() {}\n', None),
+            ('defined before', 'gamma is defined on both sides', {'absent': ['fn gamma', 'old_never', 'gamma (']}, lib, None),
+            ('nowhere', 'the child does not define new_none', {'absent': ['fn new_none', 'old_never', 'new_none (']},
+             lib + '// fn new_none() {}\n', None),
+            ('merged', 'old_first -> new_first is not one to one', {'sequences': [['new_first', 'new_first']]}, lib,
+             {NEW: MERGED}),
+            ('shorter', 'a list of absent has 2 entries, not 3', {'absent': gone[:2]}, lib, None),
+            ('tokens', "'fn old_gone' and 'new_gone' differ in their token count", {'absent': ['new_gone', *gone[1:]]}, lib, None),
+            ('punctuation', 'the parent does not define (', {'absent': [*gone[:2], 'new_gone {']},
+             lib.replace('fn(u8)', 'u8') + 'fn block() {\n    const {}\n}\n', None),
+            ('removed field', 'a field appears or disappears', {'reason': None}, lib, None),
+            ('spans', 'spans differs', {'spans': [f'{LIB}:7-8']}, lib, None),
+            ('path before', f'git finds no rename of {OLD} to {KEPT}', {'scope': [KEPT, fields['scope'][1]]},
+             lib.replace('mod new;\n', ''), {KEPT: moved}),
+            ('path absent', 'git finds no rename of crates/a/src/void to fresh', {'scope': [NEW, 'fresh']}, lib, None),
+            ('third file', f'git finds no rename of {OLD} to fresh', {'scope': ['fresh', fields['scope'][1]]},
+             lib.replace('mod new;\n', 'mod elsewhere;\nfn fresh() {}\n'),
+             {'crates/a/src/elsewhere.rs': moved, 'fresh/part.rs': ''}),
+            ('empty file', f'git finds no rename of {OLD} to {NEW}', {}, lib, {NEW: '', KEPT: moved})):
+        expect(errors(row, source, files), f'pair: donor row r1 changed after its deletion landed: {text}',
+               f'donor-rename {name}')
+
+
+@unit('donor-rename-root')
+def case_donor_rename_root(m, tmp):
+    fixture = Fixture(m, tmp)
+    # The folder new and the function new share a spelling and come from different old ones.
+    source = SOURCE + '#[path = "../../../old.rs"]\nmod file;\n#[path = "../../../old/part.rs"]\nmod part;\npub fn gone() {}\n'
+    fixture.tables['donor'] = [donor(deletes='h', scope=['old.rs', 'old/'], absent=['fn gone'])]
+    old = {'old.rs': '// file\n', 'old/part.rs': '// part\n', 'old/möre.rs': '// more\n'}
+    parent = fixture.change({LIB: source, **old}, landed=['h'])
+    fixture.tables['donor'] = [donor(deletes='h', scope=['new.rs', 'new'], absent=['fn new'])]
+    fixture.change({LIB: renamed(source.replace('fn gone', 'fn new')), **dict.fromkeys(old),
+                    **{renamed(path): text for path, text in old.items()}})
+    clean(fixture.pair_errors(parent), 'donor-rename-root')
+    fixture.commit({'new/möre.rs': None, 'lost.rs': old['old/möre.rs']})
+    expect(fixture.pair_errors(parent), 'git finds no rename of old/ to new', 'donor-rename-root part')
+
+
+@unit('donor-rename-rows')
+def case_donor_rename_rows(m, tmp):
+    fixture = Fixture(m, tmp)
+    start, moved = fixture.commit(CLOSED_FILES), renamed(CLOSED_FILES[OLD])
+    fixture.landed.append('h')
+    def change(names, files=None):
+        fixture.tables['donor'] = [
+            donor(deletes='h', scope=[KEPT], absent=[names[0]]),
+            donor(key='r2', deletes='h', spans=[f'{LIB}:14'], symbols=['delta'], scope=[KEPT], absent=[names[1]])]
+        return fixture.change(files)
+    for name, old, new, text in (
+            ('one new', ('old_first', 'old_last'), ('new_first', 'new_first'), MERGED),
+            ('one old', ('old_first', 'old_first'), ('new_first', 'new_last'), moved)):
+        fixture.git('checkout', '-q', start)
+        parent = change(old)
+        change(new, {OLD: None, LIB: renamed(CLOSED_FILES[LIB]), NEW: text})
+        expect(fixture.pair_errors(parent), 'pair: donor row r1 changed after its deletion landed: '
+               'old_first -> new_first is not one to one', f'donor-rename-rows {name}')
 
 
 SCAN = 'crates/a/tests/scan.rs'
@@ -1259,8 +1416,8 @@ def case_scanner_rows(m, tmp):
     fixture.tables['scanner'] = [{**row, 'allowlists': {'ALLOWED': 3}}]
     fixture.change({SCAN: scan_source('abc')})
     expect(fixture.pair_errors(parent), f'pair: {SCAN} allowlist ALLOWED rose to 3', 'scanner-rows rose')
-    reads = ['../../src/mainnet/audit_readiness.rs',
-             '../../../stellar-agent-cli/src/commands/profile/enable_mainnet.rs']
+    reads = ['../../src/checked/audit_readiness.rs',
+             '../../../stellar-agent-cli/src/commands/profile/enable_protections.rs']
     row = {'suite': SCAN, 'reads': reads, 'allowlists': {}}
     fixture.tables['scanner'] = [row]
     fixture.change({SCAN: '\n'.join(f'const SOURCE_{i}: &str = include_str!({q(p)});'
@@ -1686,7 +1843,8 @@ def case_multi_donor_deleted(m, tmp):
     fixture, parent = multi_donors(m, tmp, deleted=True)
     child = fixture.change(landed=['h', 'k'])
     errors = fixture.pair_errors(parent, child)
-    assert errors == [f'pair {parent} -> {child}:', 'pair: donor row r1 changed after its deletion landed'], \
+    assert errors == [f'pair {parent} -> {child}:',
+                      'pair: donor row r1 changed after its deletion landed: summary differs'], \
         f'multi-donor-deleted: {errors}'
 
 
@@ -1786,7 +1944,26 @@ def case_event_range_unchanged(m, tmp):
     assert (code, output.splitlines()) == (0, []), f'event-range-unchanged: {output}'
 
 
+@unit('grep-answers')
+def case_grep_answers(m, tmp):
+    """Only a completed search is an answer; a pattern that git refuses raises its error text."""
+    fixture = Fixture(m, tmp)
+    # Another pattern type of the user accepts '[', and another locale translates the error text.
+    fixture.git('config', 'grep.patternType', 'basic')
+    with inside(fixture.root), unittest.mock.patch.dict(os.environ, LC_ALL='C'):
+        for tree in (m.Tree(), m.Tree('HEAD')):
+            assert tree.grep('no_such_name') == [], 'grep-answers no match'
+            try:
+                found = tree.grep('[')
+            except ValueError as error:
+                assert 'fatal: ' in str(error), f'grep-answers text: {error}'
+            else:
+                raise AssertionError(f'grep-answers refused pattern: {found}')
+
+
 MUTATIONS = {
+    'grep-answers': ('grep-answers', 'answers=(0, 1))', 'answers=range(256))', 'grep-answers refused pattern:'),
+    'grep-no-match': ('grep-answers', 'answers=(0, 1))', 'answers=(0,))', 'git grep'),
     'moved-covered': ('moved-delivery', "        covered.add(row['to'])", '        pass', 'moved-delivery:'),
     'landed-multiline-order': ('landed-multiline', 'return set(value) if L(value) else set()',
                               'return value if L(value) else []', 'landed-multiline pull request:'),
@@ -1857,8 +2034,11 @@ MUTATIONS = {
     'append-only': ('r3-ungated-shrunk', 'if new[:len(old)] != old:', 'if False:', 'r3-ungated-shrunk:'),
     'moved-to': ('r3-moved-accept', "justified |= {(r['crate'], r['to']) for r in new_moves}", 'pass',
                  'r3-moved-accept:'),
-    'moved-from': ('r3-moved-ungated-from', "if (row['crate'], row['from']) not in was:", 'if False:',
+    'moved-from': ('r3-moved-ungated-from', "if (row['crate'], row['from']) not in movable:", 'if False:',
                    'r3-moved-ungated-from:'),
+    'moved-chain': ('r3-moved-accept', "movable.add((row['crate'], row['to']))", 'pass', 'r3-moved-accept both:'),
+    'moved-chain-order': ('r3-moved-accept', 'movable = set(was)',
+                          "movable = set(was) | {(r['crate'], r['to']) for r in new_moves}", 'r3-moved-accept reversed:'),
     'moved-crate': ('r3-moved-cross-crate', "if not (row['from'].startswith(row['crate'] + ':') and row['to'].startswith(row['crate'] + ':')):",
                     'if False:', 'r3-moved-cross-crate:'),
     'r4-identity': ('regate-offset', "if site['cls'] != 'doctest' and any(", "if False and any(", 'regate-offset:'),
@@ -1911,9 +2091,15 @@ MUTATIONS = {
                    'module-form-rows-invalid class must be test or production:'),
     'lib-and-main': ('route-lib-and-main', "parts in (['src', 'lib.rs'], ['src', 'main.rs'], ['build.rs'])",
                      "parts in (['src', 'lib.rs'], ['build.rs'])", 'route-lib-and-main:'),
-    'path-mod-rs': ('route-path-parent-child', "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]",
-                    "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, False)]",
+    'path-mod-rs': ('route-path-parent-child', "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, True)]",
+                    "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, False)]",
                     'route-path-parent-child:'),
+    'windows-manifest-path': ('windows-path-routes', "root(posixpath.normpath(f'{directory}/{entry[\"path\"]}'.replace('\\\\', '/')), kind not in ('lib', 'bin'))",
+                              "root(os.path.normpath(f'{directory}/{entry[\"path\"]}'), kind not in ('lib', 'bin'))",
+                              'windows-path-routes:'),
+    'windows-route-path': ('windows-path-routes', "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, True)]",
+                           "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]",
+                           'windows-path-routes:'),
     'spaced-hash': ('candidate-spellings', "TOKEN = re.compile(r'#\\s*!?\\s*\\[|", "TOKEN = re.compile(r'#!?\\[|",
                     'candidate-spellings'),
     'raw-ident': ('candidate-spellings', "r'(mod)\\s+(?:r#)?(\\w+)\\s*$'", "r'(mod)\\s+(\\w+)\\s*$'", 'candidate-spellings'),
@@ -1989,6 +2175,48 @@ MUTATIONS = {
     'donor-changed': ('donor-pair', "elif row['owner'] not in changes and row['deletes'] not in changes:", 'elif False:',
                       'donor-pair changed:'),
     'donor-deleted': ('donor-pair', "if row['deletes'] in old_donors['landed']:", 'if False:', 'donor-pair deleted:'),
+    'rename-faults': ('donor-pair', 'for key, fault in rename_faults(parent, child, closed).items():',
+                      'for key, fault in ():', 'donor-pair deleted:'),
+    'rename-row': ('donor-rename', 'closed[key] = old.get(key, {}), rows[key]', 'closed[key] = rows[key], rows[key]',
+                   'donor-rename undefined:'),
+    'rename-fields': ('donor-rename', "('scope', 'absent', 'single', 'sequences', 'retain', 'delegates_to')",
+                      "('scope', 'absent', 'single', 'sequences', 'retain')", 'donor-rename:'),
+    'rename-flat': ('donor-rename', 'else [len(value), *', 'else [*', 'donor-rename shorter:'),
+    'rename-keys': ('donor-rename', 'if old.keys() != new.keys():', 'if False:', 'donor-rename removed field:'),
+    'rename-equal': ('donor-rename', 'if old[field] == new[field]:', 'if False:', 'donor-rename:'),
+    'rename-other-field': ('donor-rename', 'if field not in RENAMED:', "if field not in (*RENAMED, 'spans'):",
+                           'donor-rename spans:'),
+    'rename-length': ('donor-rename', 'if before != after:', 'if False:', 'donor-rename shorter:'),
+    'rename-scope': ('donor-rename', "[text] if field == 'scope' else lexed(text)", 'lexed(text)', 'donor-rename:'),
+    'rename-words': ('donor-rename', "else lexed(text)[0].split('\\0') for text in", 'else [text] for text in',
+                     'donor-rename:'),
+    'rename-count': ('donor-rename', 'if len(words) != len(others):', 'if False:', 'donor-rename tokens:'),
+    'rename-pairs': ('donor-rename', ' if pair[0] != pair[1])', ')', 'donor-rename:'),
+    'rename-moved': ('donor-rename', "'--diff-filter=R'", "'--diff-filter=T'", 'donor-rename:'),
+    'rename-quoted': ('donor-rename-root', "'-z', parent.rev, *filter(None, [child.rev])).split('\\0')",
+                      "parent.rev, *filter(None, [child.rev])).replace('\\t', '\\0').replace('\\n', '\\0').split('\\0')",
+                      'donor-rename-root:'),
+    'rename-slash-old': ('donor-rename-root', "len(old.rstrip('/'))", 'len(old)', 'donor-rename-root:'),
+    'rename-path': ('donor-rename', 'if scoped and {', 'if False and {', 'donor-rename path before:'),
+    'rename-path-any': ('donor-rename', '[old])} != {True}:', '[old])} == {False}:', 'donor-rename path absent:'),
+    'rename-path-each': ('donor-rename-root', '[old])} != {True}:', '[old])}.isdisjoint({True}):', 'donor-rename-root part:'),
+    'rename-names': ('donor-rename', 'in () if scoped else (', 'in (', 'donor-rename:'),
+    'rename-kind': ('donor-rename-root', "(field == 'scope', *pair)", '(False, *pair)', 'donor-rename-root:'),
+    'rename-identifier': ('donor-rename', 'return name.isidentifier() and any(', 'return any(', 'donor-rename punctuation:'),
+    'rename-production': ('donor-rename', 'any(name in tree.read(path) and definitions(tree.production(path), name)',
+                          'any(name in tree.read(path)', 'donor-rename nowhere:'),
+    'rename-one-to-one': ('donor-rename', 'if sum(scoped == s and (old == a or new == b) for s, a, b in every) > 1:',
+                          'if False:', 'donor-rename merged:'),
+    'rename-one-old': ('donor-rename-rows', '(old == a or new == b)', 'new == b', 'donor-rename-rows one old:'),
+    'rename-one-kind': ('donor-rename-root', 'scoped == s and (', '(', 'donor-rename-root:'),
+    'rename-across-rows': ('donor-rename-rows', '    every = set().union(*renames.values())\n'
+                           '    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):\n',
+                           '    for key, scoped, old, new in sorted((key, *pair) for key, pairs in renames.items() for pair in pairs):\n'
+                           '        every = renames[key]\n',
+                           'donor-rename-rows one new:'),
+    'rename-sides': ('donor-rename', ", (new, 'child', child, parent)):", ',):', 'donor-rename defined before:'),
+    'rename-defined': ('donor-rename', 'if not exists(tree, name):', 'if False:', 'donor-rename undefined:'),
+    'rename-both': ('donor-rename', 'elif exists(other, name):', 'elif False:', 'donor-rename still defined:'),
     'scanner-unlisted': ('scanner-rows', 'for suite in sorted(found.keys() - rows.keys()):', 'for suite in []:',
                          'scanner-rows:'),
     'scanner-reads': ('scanner-rows', "if sorted(rows[suite]['reads']) != found[suite]['reads']:", 'if False:',
@@ -2157,6 +2385,13 @@ MUTATIONS = {
                         'if False:', 'unassigned-rose:'),
     'manifest-depends': ('manifest-tree', 'if key not in known:\n                errors.append', 'if False:\n                errors.append',
                          'manifest-tree change g: unknown depends key z:'),
+    'manifest-landed-depends': ('manifest-tree',
+                               "errors.append(f'{DONORS}: landed {key} depends on unlanded {dep}')", 'pass',
+                               'manifest-tree landed dependencies:'),
+    'manifest-unlanded-depends': ('manifest-tree', "for row in donors['change'] if row['key'] in landed)",
+                                 "for row in donors['change'])", 'manifest-tree unlanded dependencies:'),
+    'manifest-unknown-depends': ('manifest-tree', 'dep in known and dep not in landed',
+                                'dep not in landed', 'manifest-tree change g: unknown depends key z:'),
     'manifest-landed': ('manifest-pair', "if key not in donors['landed']:", 'if False:', 'manifest-pair landed:'),
     'base-pairs': ('base-pairs', "for a, b in first_parent(base, 'HEAD')]", 'for a, b in []]', 'base-pairs:'),
     'base-dirty': ('base-dirty', "pairs.append((Tree('HEAD'), Tree()))", 'pass', 'base-dirty:'),
@@ -2173,24 +2408,25 @@ MUTATIONS.update({f'defines-{kind}': ('definition-forms', DEFINES_LINE,
 
 def run_case(script, checker, case):
     return subprocess.run([sys.executable, str(script), '--case', case, '--checker', str(checker)],
-                          text=True, capture_output=True)
+                          text=True, encoding='utf-8', capture_output=True,
+                          env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
 
 
 def named_mutations(checker, directory):
-    source = checker.read_text()
+    source = checker.read_text(encoding='utf-8')
     shutil.copy(checker.parent / 'check-feature-discipline.py', directory / 'check-feature-discipline.py')
     assert set(UNITS) <= {case for case, *_ in MUTATIONS.values()}, \
         f'cases without a mutation: {sorted(set(UNITS) - {case for case, *_ in MUTATIONS.values()})}'
     for name, (case, needle, replacement, diagnostic) in MUTATIONS.items():
         assert source.count(needle) == 1, f'{name}: mutation target differs'
         path = directory / 'check-consolidation.py'
-        path.write_text(source.replace(needle, replacement, 1))
+        path.write_text(source.replace(needle, replacement, 1), encoding='utf-8', newline='\n')
         path.touch()
         result = run_case(pathlib.Path(__file__), path, case)
         assert result.returncode == 1 and 'FAIL ' + diagnostic in result.stderr, \
             f'{name}: expected assertion does not fail: {result.stdout}\n{result.stderr}'
         print(f'ok mutation-{name}: {result.stderr.strip().splitlines()[-1][:160]}')
-        path.write_text(source)
+        path.write_text(source, encoding='utf-8', newline='\n')
         assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), 'restore differs'
         path.touch()
         result = run_case(pathlib.Path(__file__), path, case)

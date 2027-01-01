@@ -1,54 +1,66 @@
-//! Opens a bearer URL in the browser without placing the URL in any child
-//! process's arguments.
+//! Opens a loopback URL that carries a secret, without putting the URL into process arguments.
 //!
-//! The approval inbox, the interactive operator enrollment and the passkey
-//! registration each hand the browser a loopback URL that carries a
-//! single-use secret. A platform launcher passes its argument to a child
-//! process (on Linux and the BSDs, `xdg-open` or the browser itself), whose
-//! argument vector other local users can read. [`open_private`] therefore
-//! never gives the launcher the bearer URL:
+//! A platform launcher passes its argument to a child process, and other local users can read the
+//! arguments of a process. [`open_private`] therefore writes the URL into a redirect file that only
+//! the current user can read, and gives the launcher the `file://` URL of that file.
 //!
-//! 1. It accepts only the wallet's loopback HTTP destinations
-//!    (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
-//!    `http://[::1]:<port>`).
-//! 2. It creates a fresh directory that only the current user can open: mode
-//!    `0700` on Unix; on Windows a protected DACL whose single ACE grants the
-//!    current user access and is inherited by the file inside. A path that
-//!    already exists, a symbolic link included, is refused.
-//! 3. It creates the redirect file inside it, mode `0600` on Unix, verifies
-//!    both are private, and only then writes a minimal HTML page that
-//!    redirects to the bearer URL, with a `no-referrer` policy and no external
-//!    resource.
-//! 4. It flushes and closes the file, then gives the launcher only the file's
-//!    `file://` URL.
-//!
-//! The returned [`PrivateOpen`] keeps the file for as long as the browser may
-//! still need it; the caller holds it until the ceremony or the server ends.
-//! [`PrivateOpen::close`] and its `Drop` remove the file and the directory.
-//! Every failure removes whatever was created and returns an error whose text
-//! never contains the URL; the caller then falls back to its printed manual
-//! handoff. There is no retry that passes the bearer URL to the launcher.
-//!
-//! A platform without a private-directory implementation refuses, so the
-//! manual handoff is the only path there.
+//! The order in [`open_private_at`] must hold: create the directory, create the file, verify that
+//! both are private, and only then write the URL. No failure falls back to giving the URL to the
+//! launcher. A platform without private directories refuses.
 
+#[cfg(any(unix, windows))]
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(any(unix, windows))]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rand_core::{OsRng, RngCore as _};
 use url::{Host, Url};
 
-/// Name of the redirect file inside the private directory.
+#[cfg(any(unix, windows))]
 const REDIRECT_FILE_NAME: &str = "open.html";
 
-/// Prefix of the private directory's name; a random suffix follows.
 const DIRECTORY_PREFIX: &str = "stellar-agent-open-";
 
-/// Owns a private redirect file and its directory.
+/// Length of the random name suffix: 128 bits, so nobody can guess the name and create the path
+/// first.
+const DIRECTORY_SUFFIX_BYTES: usize = 16;
+
+#[cfg(any(unix, windows))]
+const PRINTED_URL_HINT: &str =
+    "If it does not open, use the address the command printed in the terminal.";
+
+/// A remote terminal can be on a different computer from the browser.
+pub(crate) const PRIVATE_NOTICE: &str = "The page opens in the browser of this computer.";
+
+/// The terminal shows no address here, so only a new run gives the operator another one.
+pub(crate) const PRIVATE_HINT: &str =
+    "If it does not open, press Ctrl-C in the terminal and run the command again.";
+
+/// Whether the command that opens a redirect file also printed the URL. The redirect page tells the
+/// operator accordingly what to do when the redirect does not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    PrintedUrl,
+    Private,
+}
+
+#[cfg(any(unix, windows))]
+impl Handoff {
+    fn hint(self) -> &'static str {
+        match self {
+            Self::PrintedUrl => PRINTED_URL_HINT,
+            Self::Private => PRIVATE_HINT,
+        }
+    }
+}
+
+/// Owns a redirect file and its directory, and tries to remove both on [`PrivateOpen::close`] or
+/// drop.
 ///
-/// Dropping it, or calling [`PrivateOpen::close`], removes both. `Debug`
-/// shows nothing: the file holds a bearer URL.
+/// Hold it for as long as the browser may still read the file. `Debug` shows nothing, so a log
+/// never says where the secret is.
 pub(crate) struct PrivateOpen {
     directory: PathBuf,
     file: PathBuf,
@@ -62,11 +74,11 @@ impl std::fmt::Debug for PrivateOpen {
 }
 
 impl PrivateOpen {
-    /// Removes the redirect file and its directory.
+    /// Removes the file and its directory, and reports a failure, which a drop only logs.
     ///
     /// # Errors
     ///
-    /// Returns the first removal error other than an already absent path.
+    /// The first removal error. A path that is already gone is no error.
     pub(crate) fn close(mut self) -> io::Result<()> {
         self.remove()
     }
@@ -106,34 +118,33 @@ fn remove_if_present(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Opens `url` through a private redirect file in the system temporary
-/// directory, giving `opener` only the file's `file://` URL.
+/// Opens `url` through a private redirect file in the system's temporary directory.
+///
+/// `opener` receives only the file's `file://` URL.
 ///
 /// # Errors
 ///
-/// Returns an error, after removing everything it created, when `url` is not
-/// a wallet loopback destination, when the private directory or file cannot
-/// be created and verified, or when `opener` fails. No error text contains
-/// `url`.
+/// When `url` is no wallet loopback URL, when the directory or the file cannot be created and
+/// verified, or when `opener` fails. The guard then tries to remove what was created, as a drop
+/// does. No error text contains `url`.
 pub(crate) fn open_private(
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<PrivateOpen> {
-    open_private_in(&std::env::temp_dir(), url, opener, |_, _| {})
+    open_private_in(&std::env::temp_dir(), url, handoff, opener)
 }
 
-/// Opens `url` through [`open_private`] and returns the guard, or, when the
-/// open fails, tells the operator on stderr to use `handoff`, the place the
-/// command printed the URL, and returns `None`.
+/// [`open_private`] for a command that already printed the URL.
 ///
-/// The notice names only the error kind, never the URL; the manual handoff is
-/// the only fallback.
+/// When the open fails, it tells the operator to use `printed_at`, the place where the URL was
+/// printed, and returns `None`.
 pub(crate) fn open_or_point_to_handoff(
     url: &str,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    handoff: &str,
+    printed_at: &str,
 ) -> Option<PrivateOpen> {
-    match open_private(url, opener) {
+    match open_private(url, Handoff::PrintedUrl, opener) {
         Ok(guard) => Some(guard),
         Err(error) => {
             #[allow(
@@ -142,7 +153,7 @@ pub(crate) fn open_or_point_to_handoff(
             )]
             {
                 eprintln!(
-                    "stellar-agent: could not open the browser ({}); open {handoff}.",
+                    "stellar-agent: could not open the browser ({}); open {printed_at}.",
                     error.kind()
                 );
             }
@@ -151,65 +162,73 @@ pub(crate) fn open_or_point_to_handoff(
     }
 }
 
-/// The launcher [`open_private`] uses outside tests: the system default
-/// browser.
 pub(crate) fn browser_opener(file_url: &str) -> io::Result<()> {
     webbrowser::open(file_url)
 }
 
-/// [`open_private`] under `base`, with `before_write` called after the
-/// directory and the file exist and are verified private, and before any byte
-/// is written.
 fn open_private_in(
     base: &Path,
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    before_write: impl FnOnce(&Path, &Path),
 ) -> io::Result<PrivateOpen> {
-    let mut suffix = [0u8; 16];
+    let mut suffix = [0u8; DIRECTORY_SUFFIX_BYTES];
     OsRng.fill_bytes(&mut suffix);
     let directory = base.join(format!("{DIRECTORY_PREFIX}{}", hex::encode(suffix)));
-    open_private_at(&directory, url, opener, before_write)
+    open_private_at(&directory, url, handoff, opener)
 }
 
-/// [`open_private_in`] with an explicit directory path, which must not exist.
+/// Opens `url` through a file in `directory`, which must not exist.
+///
+/// Another platform than Unix or Windows refuses with `Unsupported`.
 fn open_private_at(
     directory: &Path,
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    before_write: impl FnOnce(&Path, &Path),
 ) -> io::Result<PrivateOpen> {
     let target = loopback_destination(url)?;
-    create_private_directory(directory)?;
-    // From here on the guard owns cleanup: every early return removes the
-    // directory and whatever is inside it.
-    let guard = PrivateOpen {
-        directory: directory.to_path_buf(),
-        file: directory.join(REDIRECT_FILE_NAME),
-        removed: false,
-    };
-    let mut file = create_private_file(&guard.file)?;
-    verify_private(&guard.directory, &guard.file)?;
-    before_write(&guard.directory, &guard.file);
-    file.write_all(redirect_page(&target).as_bytes())?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (directory, handoff, opener, target);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a private browser handoff is not available on this platform",
+        ))
+    }
+    #[cfg(any(unix, windows))]
+    {
+        create_private_directory(directory)?;
+        // From here on a failure drops the guard, which tries to remove the file and the directory.
+        let guard = PrivateOpen {
+            directory: directory.to_path_buf(),
+            file: directory.join(REDIRECT_FILE_NAME),
+            removed: false,
+        };
+        let mut file = create_private_file(&guard.file)?;
+        verify_private(&guard.directory, &guard.file)?;
+        #[cfg(test)]
+        tests::run_before_write(&guard.directory, &guard.file);
+        file.write_all(redirect_page(&target, handoff).as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
 
-    let file_url = Url::from_file_path(&guard.file).map_err(|()| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the redirect file path has no file URL form",
-        )
-    })?;
-    opener(file_url.as_str())?;
-    Ok(guard)
+        let file_url = Url::from_file_path(&guard.file).map_err(|()| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the redirect file path has no file URL form",
+            )
+        })?;
+        opener(file_url.as_str())?;
+        Ok(guard)
+    }
 }
 
-/// Parses `url` and accepts only a wallet loopback HTTP destination: scheme
-/// `http`, host `127.0.0.1`, `localhost` or `::1`, an explicit port, no
-/// credentials, and a serialization free of characters that would need
-/// quoting in the redirect page.
+/// Accepts only an `http` URL on `127.0.0.1`, `localhost` or `::1` with an explicit port and
+/// without credentials.
+///
+/// It also refuses characters that would need quoting in the redirect page.
 fn loopback_destination(url: &str) -> io::Result<Url> {
     let refuse = || {
         io::Error::new(
@@ -240,9 +259,11 @@ fn loopback_destination(url: &str) -> io::Result<Url> {
     Ok(parsed)
 }
 
-/// The redirect page: a meta refresh to `target`, a `no-referrer` policy, and
-/// a content security policy that loads nothing.
-fn redirect_page(target: &Url) -> String {
+/// The content security policy loads nothing and `no-referrer` keeps the file's path from the
+/// target.
+#[cfg(any(unix, windows))]
+fn redirect_page(target: &Url, handoff: Handoff) -> String {
+    let hint = handoff.hint();
     let target = stellar_agent_loopback_http::escape::html_escape(target.as_str());
     format!(
         r#"<!DOCTYPE html>
@@ -255,7 +276,7 @@ fn redirect_page(target: &Url) -> String {
 <title>Opening the wallet page</title>
 </head>
 <body>
-<p>Opening the wallet page. If it does not open, use the address the command printed in the terminal.</p>
+<p>Opening the wallet page. {hint}</p>
 </body>
 </html>
 "#
@@ -315,27 +336,7 @@ fn verify_private(directory: &Path, file: &Path) -> io::Result<()> {
     if private { Ok(()) } else { Err(not_private()) }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn create_private_directory(_directory: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "a private browser handoff is not available on this platform",
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_private_file(_file: &Path) -> io::Result<File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "a private browser handoff is not available on this platform",
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn verify_private(_directory: &Path, _file: &Path) -> io::Result<()> {
-    Err(not_private())
-}
-
+#[cfg(any(unix, windows))]
 fn not_private() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -346,9 +347,8 @@ fn not_private() -> io::Error {
 /// Test probe for the command sites' handoff phases.
 ///
 /// A phase takes its opener and its interrupt as parameters. The probe's
-/// opener records every URL it receives; the probe's interrupt future, polled
-/// only while the phase waits, records whether the redirect file is present
-/// at that moment and what it holds, then ends the wait.
+/// opener records every URL it receives. The interrupt records the redirect
+/// file during the wait, after any initial poll to register the handler.
 #[cfg(test)]
 pub(crate) mod handoff_probe {
     #![allow(
@@ -362,10 +362,17 @@ pub(crate) mod handoff_probe {
     use std::io;
     use std::path::PathBuf;
 
+    /// The redirect page at `file_url`, or `None` when the file is absent.
+    pub(crate) fn page_at(file_url: &str) -> Option<String> {
+        let file = url::Url::parse(file_url).ok()?.to_file_path().ok()?;
+        std::fs::read_to_string(file).ok()
+    }
+
     /// Records what a phase's opener receives and what the redirect file held
     /// while the phase waited.
     #[derive(Default)]
     pub(crate) struct HandoffProbe {
+        registered: std::cell::Cell<bool>,
         launched: RefCell<Vec<String>>,
         during_wait: RefCell<Option<Option<String>>>,
     }
@@ -382,16 +389,27 @@ pub(crate) mod handoff_probe {
             }
         }
 
+        /// Models a Ctrl-C handler installed on the first poll. The redirect
+        /// file only exists when the command polls again after the launch.
+        pub(crate) async fn registered_interrupt(&self) -> io::Result<()> {
+            self.registered.set(true);
+            tokio::task::yield_now().await;
+            self.interrupt().await
+        }
+
+        /// Even a failed browser launch must start with the handler installed.
+        pub(crate) fn refuse_after_registration(&self, url: &str) -> io::Result<()> {
+            assert!(
+                self.registered.get(),
+                "interrupt not polled before browser launch"
+            );
+            self.opener(Err(io::Error::other("no browser")))(url)
+        }
+
         /// An interrupt that, once the phase waits on it, records the redirect
         /// file's content (`None` when the file is absent) and resolves.
         pub(crate) async fn interrupt(&self) -> io::Result<()> {
-            let page = self
-                .launched
-                .borrow()
-                .first()
-                .and_then(|launched| url::Url::parse(launched).ok())
-                .and_then(|launched| launched.to_file_path().ok())
-                .and_then(|file| std::fs::read_to_string(file).ok());
+            let page = self.launched.borrow().first().and_then(|url| page_at(url));
             *self.during_wait.borrow_mut() = Some(page);
             Ok(())
         }
@@ -463,6 +481,42 @@ mod tests {
 
     use super::*;
 
+    /// A hook run on the next open after the directory and the file exist and
+    /// are verified private, and before any byte is written.
+    type BeforeWrite = Box<dyn FnOnce(&Path, &Path)>;
+
+    thread_local! {
+        static BEFORE_WRITE: RefCell<Option<BeforeWrite>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the hook [`set_before_write`] installed when dropped, whether
+    /// or not an open ran it.
+    #[cfg(unix)]
+    struct BeforeWriteGuard;
+
+    #[cfg(unix)]
+    impl Drop for BeforeWriteGuard {
+        fn drop(&mut self) {
+            BEFORE_WRITE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Installs `hook` for the next open on this thread until the returned
+    /// guard drops.
+    #[cfg(unix)]
+    #[must_use]
+    fn set_before_write(hook: impl FnOnce(&Path, &Path) + 'static) -> BeforeWriteGuard {
+        BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        BeforeWriteGuard
+    }
+
+    /// Runs and clears the installed before-write hook, if any.
+    pub(super) fn run_before_write(directory: &Path, file: &Path) {
+        if let Some(hook) = BEFORE_WRITE.with(|slot| slot.borrow_mut().take()) {
+            hook(directory, file);
+        }
+    }
+
     const TOKEN: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
     fn bearer_url() -> String {
@@ -483,15 +537,10 @@ mod tests {
     fn private_open_hides_bearer_and_keeps_file_alive() {
         let base = tempfile::tempdir().unwrap();
         let seen = RefCell::new(Vec::<String>::new());
-        let guard = open_private_in(
-            base.path(),
-            &bearer_url(),
-            |arg| {
-                seen.borrow_mut().push(arg.to_owned());
-                Ok(())
-            },
-            |_, _| {},
-        )
+        let guard = open_private_in(base.path(), &bearer_url(), Handoff::Private, |arg| {
+            seen.borrow_mut().push(arg.to_owned());
+            Ok(())
+        })
         .unwrap();
 
         let seen = seen.into_inner();
@@ -504,6 +553,17 @@ mod tests {
         // The browser reads the file after the launcher returned.
         let path = launched.to_file_path().unwrap();
         assert_eq!(path, guard.file_path());
+        let directory = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let suffix = directory.strip_prefix(DIRECTORY_PREFIX).unwrap();
+        // 128 random bits, hex-encoded.
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{suffix}");
         let page = std::fs::read_to_string(&path).unwrap();
         assert!(
             page.contains(&format!(
@@ -531,24 +591,21 @@ mod tests {
     fn private_open_permissions_precede_secret_write() {
         use std::os::unix::fs::PermissionsExt as _;
         let base = tempfile::tempdir().unwrap();
-        let observed = RefCell::new(None);
-        let guard = open_private_in(
-            base.path(),
-            &bearer_url(),
-            |_| Ok(()),
-            |dir, file| {
-                let dir_meta = std::fs::symlink_metadata(dir).unwrap();
-                let file_meta = std::fs::symlink_metadata(file).unwrap();
-                *observed.borrow_mut() = Some((
-                    dir_meta.permissions().mode() & 0o777,
-                    file_meta.permissions().mode() & 0o777,
-                    file_meta.len(),
-                    std::fs::read(file).unwrap(),
-                ));
-            },
-        )
-        .unwrap();
-        let (dir_mode, file_mode, len, content) = observed.into_inner().expect("hook ran");
+        let observed = std::rc::Rc::new(RefCell::new(None));
+        let seen = std::rc::Rc::clone(&observed);
+        let _hook = set_before_write(move |dir, file| {
+            let dir_meta = std::fs::symlink_metadata(dir).unwrap();
+            let file_meta = std::fs::symlink_metadata(file).unwrap();
+            *seen.borrow_mut() = Some((
+                dir_meta.permissions().mode() & 0o777,
+                file_meta.permissions().mode() & 0o777,
+                file_meta.len(),
+                std::fs::read(file).unwrap(),
+            ));
+        });
+        let guard =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
+        let (dir_mode, file_mode, len, content) = observed.take().expect("hook ran");
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
         assert_eq!(len, 0);
@@ -575,15 +632,14 @@ mod tests {
 
         for path in [&existing, &linked, &dangling] {
             let launched = RefCell::new(false);
-            let error = open_private_at(
-                path,
-                &bearer_url(),
-                |_| {
-                    *launched.borrow_mut() = true;
-                    Ok(())
-                },
-                |_, _| panic!("nothing may be written under {}", path.display()),
-            )
+            let refused = path.clone();
+            let _hook = set_before_write(move |_, _| {
+                panic!("nothing may be written under {}", refused.display())
+            });
+            let error = open_private_at(path, &bearer_url(), Handoff::Private, |_| {
+                *launched.borrow_mut() = true;
+                Ok(())
+            })
             .unwrap_err();
             assert_eq!(
                 error.kind(),
@@ -594,6 +650,8 @@ mod tests {
             assert!(!launched.into_inner());
             assert!(!error.to_string().contains(TOKEN));
         }
+        // The unused hooks were cleared, so no later open on this thread runs one.
+        assert!(BEFORE_WRITE.with(|slot| slot.borrow().is_none()));
         assert!(entries(&existing).is_empty());
         assert!(entries(elsewhere.path()).is_empty());
         assert!(!dangling_target.exists());
@@ -605,22 +663,21 @@ mod tests {
     fn private_open_cleans_up_on_all_exits() {
         let base = tempfile::tempdir().unwrap();
 
-        let closed = open_private_in(base.path(), &bearer_url(), |_| Ok(()), |_, _| {}).unwrap();
+        let closed =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         assert_eq!(entries(base.path()).len(), 1);
         closed.close().unwrap();
         assert!(entries(base.path()).is_empty());
 
-        let dropped = open_private_in(base.path(), &bearer_url(), |_| Ok(()), |_, _| {}).unwrap();
+        let dropped =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         assert_eq!(entries(base.path()).len(), 1);
         drop(dropped);
         assert!(entries(base.path()).is_empty());
 
-        let failed = open_private_in(
-            base.path(),
-            &bearer_url(),
-            |_| Err(io::Error::other("no browser")),
-            |_, _| {},
-        )
+        let failed = open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| {
+            Err(io::Error::other("no browser"))
+        })
         .unwrap_err();
         assert_eq!(failed.to_string(), "no browser");
         assert!(entries(base.path()).is_empty());
@@ -630,7 +687,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let guard = open_private_in(base.path(), &bearer_url(), |_| Ok(()), |_, _| {}).unwrap();
+            let guard =
+                open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
             let task = tokio::spawn(async move {
                 let _held = guard;
                 std::future::pending::<()>().await;
@@ -669,15 +727,10 @@ mod tests {
             TOKEN.to_owned(),
         ] {
             let launched = RefCell::new(false);
-            let error = open_private_in(
-                base.path(),
-                &refused,
-                |_| {
-                    *launched.borrow_mut() = true;
-                    Ok(())
-                },
-                |_, _| {},
-            )
+            let error = open_private_in(base.path(), &refused, Handoff::Private, |_| {
+                *launched.borrow_mut() = true;
+                Ok(())
+            })
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{refused}");
             assert!(!error.to_string().contains(TOKEN), "{refused}");
@@ -686,10 +739,46 @@ mod tests {
         assert!(entries(base.path()).is_empty());
     }
 
+    /// The redirect page names what the operator can do in each handoff, after
+    /// the same opening sentence. A command that printed its URL points to it.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_redirect_page_names_the_way_its_handoff_leaves() {
+        let target = Url::parse(&bearer_url()).unwrap();
+        for (handoff, hint) in [
+            (
+                Handoff::PrintedUrl,
+                "If it does not open, use the address the command printed in the terminal.",
+            ),
+            (
+                Handoff::Private,
+                "If it does not open, press Ctrl-C in the terminal and run the command again.",
+            ),
+        ] {
+            let page = redirect_page(&target, handoff);
+            assert!(
+                page.contains(&format!("<p>Opening the wallet page. {hint}</p>")),
+                "{page}"
+            );
+        }
+        let page = RefCell::new(String::new());
+        let guard = open_or_point_to_handoff(
+            &bearer_url(),
+            |file_url| {
+                *page.borrow_mut() = handoff_probe::page_at(file_url).unwrap();
+                Ok(())
+            },
+            "the URL printed above",
+        );
+        assert!(guard.is_some());
+        assert!(page.borrow().contains(PRINTED_URL_HINT), "{page:?}");
+    }
+
     #[test]
     fn private_open_debug_is_redacted() {
         let base = tempfile::tempdir().unwrap();
-        let guard = open_private_in(base.path(), &bearer_url(), |_| Ok(()), |_, _| {}).unwrap();
+        let guard =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         let rendered = format!("{guard:?}");
         assert_eq!(rendered, "PrivateOpen { .. }");
     }

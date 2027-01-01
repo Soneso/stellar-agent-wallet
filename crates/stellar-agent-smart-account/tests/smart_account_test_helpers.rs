@@ -12,3 +12,12 @@ mod deterministic_address_derivation;
 mod execute_path_drift_check_mock;
 #[path = "smart_account_test_helpers/recover_strkey_from_seed_and_deployer.rs"]
 mod recover_strkey_from_seed_and_deployer;
+
+#[path = "smart-account-fixtures/adversarial/rpc_mock_helpers.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "shared test helpers assert fixture invariants"
+)]
+mod rpc_mock_helpers;

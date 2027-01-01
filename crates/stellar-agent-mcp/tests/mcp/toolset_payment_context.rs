@@ -41,7 +41,7 @@ use stellar_agent_test_support::xdr_fixtures::{
 use stellar_agent_toolsets_install::{ToolsetInstallError, lock_toolsets};
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, ToolsetRuntimeError, record_first_invoke_grant,
-    resolve_toolset_sign_payment_gated,
+    resolve_toolset_gated,
 };
 use tempfile::TempDir;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
@@ -97,7 +97,7 @@ impl PerToolEngine {
         self.decisions.lock().unwrap().insert(tool, decision);
     }
 
-    fn arguments_for(&self, tool: &str) -> Vec<serde_json::Value> {
+    pub(super) fn arguments_for(&self, tool: &str) -> Vec<serde_json::Value> {
         self.evaluated
             .lock()
             .unwrap()
@@ -340,48 +340,6 @@ fn signal_and_wait(marker: &str) {
     std::io::stdin().read_exact(&mut [0]).unwrap();
 }
 
-fn reinstall(root: &Path) -> Result<(), ToolsetInstallError> {
-    use base64::Engine as _;
-    use ed25519_dalek::Signer as _;
-    let lock = lock_toolsets(root)?;
-    // A deterministic tar.gz containing the fixture's payment manifest.
-    let package = base64::engine::general_purpose::STANDARD.decode("H4sIAAAAAAACA+3SsU4DMQwG4Mx5iryAy5UrHW5E6obUgb6AyVlVpLskio1E3560EgywMCAW/m9xZMuxB8eSTd6MKl/ISllU7O50PD49H06bdXa/Yuj2u90tdl/jcL8dP9+3/HYcH/YuDO4PvKpx6+Pd/0REPvMqU4jfL8HPorGlaqnkKfTCKtmCiZpfxXhm48mHoCbLwo343MsUufJLWpIl0SloOmf66Kyt1KJC1jgrx+u3/rrAY5kvG+8AAAAAAAAAAAAAAAAAAAAAAADg594B5+fN7gAoAAA=").unwrap();
-    let hash = stellar_agent_toolsets_install::sha256_hex_of(&package);
-    let signer = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
-    let publisher = signer.verifying_key().to_bytes();
-    let signature = signer
-        .sign(&stellar_agent_toolsets_install::signature::build_preimage(
-            TOOLSET, "1.0.0", &hash,
-        ))
-        .to_bytes();
-    std::fs::write(
-        root.join("trust.txt"),
-        stellar_strkey::ed25519::PublicKey(publisher).to_string(),
-    )
-    .unwrap();
-    std::fs::write(root.join("auditor-trust.txt"), "").unwrap();
-    stellar_agent_toolsets_install::install_toolset(
-        TOOLSET,
-        "1.0.0",
-        &package,
-        &hash,
-        &signature,
-        &publisher,
-        root,
-        &root.join("trust.txt"),
-        None,
-        &root.join("auditor-trust.txt"),
-        &stellar_agent_toolsets_install::InstallOptions {
-            force: true,
-            override_attestation: true,
-            ..Default::default()
-        },
-        &lock,
-        &crate::common::toolset_pin_key(),
-    )
-    .map(drop)
-}
-
 fn uninstall(root: &Path) -> Result<(), ToolsetInstallError> {
     let lock = lock_toolsets(root)?;
     stellar_agent_toolsets_install::uninstall_toolset(TOOLSET, root, &lock)
@@ -407,7 +365,14 @@ fn lock_child(role: &str) {
             "grant revocation must refuse while the lease is held"
         );
         assert!(
-            matches!(reinstall(&root), Err(ToolsetInstallError::Busy)),
+            matches!(
+                stellar_agent_toolsets_install::pack::reinstall_payment_for_test(
+                    &root,
+                    TOOLSET,
+                    &crate::common::toolset_pin_key()
+                ),
+                Err(ToolsetInstallError::Busy)
+            ),
             "force reinstall must refuse while the lease is held"
         );
         assert!(
@@ -423,7 +388,12 @@ fn lock_child(role: &str) {
                 .unwrap(),
             2
         );
-        reinstall(&root).unwrap();
+        stellar_agent_toolsets_install::pack::reinstall_payment_for_test(
+            &root,
+            TOOLSET,
+            &crate::common::toolset_pin_key(),
+        )
+        .unwrap();
         uninstall(&root).unwrap();
     } else if role == "root" {
         let _lock = lock_toolsets(&root).unwrap();
@@ -434,7 +404,7 @@ fn lock_child(role: &str) {
         let pin = crate::common::toolset_pin_key();
         let binding = AttestationBinding::new(&name, "stellar:testnet");
         let GatedResolveOutcome::Resolved { grant, .. } =
-            resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+            resolve_toolset_gated(&GatedInvokeParams {
                 toolset_name: TOOLSET,
                 action: ACTION,
                 toolsets_root: &root,
@@ -506,6 +476,7 @@ fn grant(
 ) -> Result<(), ToolsetRuntimeError> {
     record_first_invoke_grant(
         name,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET,
         INSTALL_ID,
         "1.0.0",
@@ -551,6 +522,8 @@ struct Harness {
     toolsets: TempDir,
     writers: Arc<Mutex<Option<Arc<Writers>>>>,
     nonce_lease_seen: Arc<Mutex<Vec<bool>>>,
+    /// Revokes the signer's enrollment at the next read of the nonce key.
+    revoke_at_nonce: Arc<std::sync::atomic::AtomicBool>,
     _grant_dir: TempDir,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     _sandbox: stellar_agent_test_support::sandbox::StateSandbox,
@@ -569,11 +542,22 @@ impl Harness {
         let nonce_lease_seen = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&nonce_lease_seen);
         let during_nonce = Arc::clone(&writers);
+        let revoke_at_nonce = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked = Arc::clone(&revoke_at_nonce);
+        let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+            &stellar_agent_core::profile::schema::KeyringEntryRef::new("svc", name),
+        );
         stellar_agent_test_support::keyring_mock::install_with_read_hooks(vec![
             stellar_agent_test_support::keyring_mock::ReadHook::new(
                 "n-svc",
                 "n-acct",
                 Arc::new(move || {
+                    if revoked.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        keyring_core::Entry::new(&identity.service, &identity.account)
+                            .unwrap()
+                            .delete_credential()
+                            .unwrap();
+                    }
                     if let Some(writers) = during_nonce.lock().unwrap().as_ref() {
                         let locked = matches!(writers.revoke(), Err(ApprovalError::WriterLocked));
                         let unchanged = writers.bytes() == *writers.before.lock().unwrap();
@@ -672,6 +656,7 @@ impl Harness {
             toolsets,
             writers,
             nonce_lease_seen,
+            revoke_at_nonce,
             _grant_dir: grant_dir,
             _home: home,
             _sandbox: sandbox,
@@ -727,7 +712,7 @@ impl Harness {
     fn resolve_at(&self, destination: &str, amount: i64, now_ms: u64) -> GatedResolveOutcome {
         let pin = crate::common::toolset_pin_key();
         let uid = process_uid_for_attestation().unwrap();
-        resolve_toolset_sign_payment_gated(&GatedInvokeParams {
+        resolve_toolset_gated(&GatedInvokeParams {
             toolset_name: TOOLSET,
             action: ACTION,
             toolsets_root: self.toolsets.path(),
@@ -937,10 +922,101 @@ fn code(body: &serde_json::Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+/// An unknown field in the `args` of a payment action refuses before the outer
+/// gate, so nothing is prepared, queued or sent and the nonce stays unspent.
+/// An action outside both matrices and `null` args get the refusals of the
+/// dispatcher, and the same calls without the field run.
+#[tokio::test]
+#[serial]
+async fn an_unknown_field_in_toolset_args_refuses_before_the_gate() {
+    let h = Harness::new("unknown-toolset-field").await;
+    let prepared = h.prepare(DEST_G, AMOUNT).await;
+    let commit = h.commit_args(&prepared, DEST_G, AMOUNT);
+    let mut payment = commit.clone();
+    for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
+        payment.as_object_mut().unwrap().remove(field);
+    }
+    let with_field = |args: &serde_json::Value, field: &str| {
+        let mut args = args.clone();
+        args[field] = json!("invoice-42");
+        args
+    };
+    let with_memo = |args: &serde_json::Value| with_field(args, "memo");
+    let call = async |action: &str, args: serde_json::Value| {
+        super::rejected_client_input::tool_response_on(
+            h.server.clone(),
+            "stellar_toolset_invoke",
+            json!({ "toolset": TOOLSET, "action": action,
+                "chain_id": "stellar:testnet", "args": args }),
+        )
+        .await
+    };
+    h.engine.clear();
+    let requests = h.rpc.received_requests().await.unwrap().len();
+    for (action, args, allowed) in [
+        (
+            "stellar_pay",
+            &payment,
+            "amount, amount_in_stroops, asset, business_id, chain_id, destination, \
+             fee, memo_hash_hex, memo_id, memo_return_hex, memo_text, source",
+        ),
+        (
+            ACTION,
+            &commit,
+            "amount, amount_in_stroops, approval_nonce, asset, business_id, \
+             chain_id, destination, envelope_xdr, expires_at_unix_ms, \
+             memo_hash_hex, memo_id, memo_return_hex, memo_text, nonce, source",
+        ),
+    ] {
+        for field in ["memo", "approval_attestation"] {
+            // Only the commit takes a nonce, so only it names what to send.
+            let reason = if (action, field) == (ACTION, "approval_attestation") {
+                ". The wallet reads the recorded approval itself; send approval_nonce only."
+            } else {
+                ""
+            };
+            let response = call(action, with_field(args, field)).await;
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                format!("{action}: unknown field \"{field}\"; allowed fields: {allowed}{reason}")
+            );
+        }
+    }
+    assert!(h.engine.evaluations().is_empty());
+    for action in ["no_such_action", "stellar_approval_status"] {
+        let response = call(action, with_memo(&payment)).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "toolset.unknown_action: the requested action is not in the capability-to-tool matrix"
+        );
+    }
+    let response = call("stellar_pay", serde_json::Value::Null).await;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "toolset.args_deserialise: stellar_pay: \
+         the arguments have a missing field or a field of the wrong type or value"
+    );
+    assert!(h.pending().is_empty());
+    assert!(h.engine.arguments_for("stellar_pay").is_empty());
+    assert!(h.engine.arguments_for(ACTION).is_empty());
+    assert_eq!(h.rpc.received_requests().await.unwrap().len(), requests);
+
+    for (action, args) in [("stellar_pay", payment), (ACTION, commit)] {
+        let response = call(action, args).await;
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["ok"], true, "{action}: {body}");
+    }
+    assert_eq!(h.sends().await, 1);
+}
+
 /// The strict outer evaluation adds no execution route. Off mainnet an
 /// early outer denial still refuses both toolset payment actions before the
 /// routed evaluation, the routed account read, grant work, approval, nonce
-/// use or send, and evaluates the outer rule once. On a protected testnet
+/// use or send, and evaluates the outer rule once. On an unenabled protected testnet
 /// profile, and on mainnet in a build without `mainnet-write`, the direct
 /// and toolset payment calls refuse before any policy evaluation, account
 /// read or send. An admitted toolset preparation evaluates the outer rule
@@ -1038,7 +1114,7 @@ async fn toolset_outer_change_preserves_execution_boundaries() {
         [true, false]
     );
 
-    // Profiles the admission latches refuse.
+    // Profiles without write evidence.
     let mut cases = vec![(
         "protected testnet",
         Profile::builder_testnet_named(
@@ -1125,7 +1201,8 @@ async fn toolset_outer_change_preserves_execution_boundaries() {
 /// A context binds the exact invocation it was resolved for: a G grant
 /// covers the G, M0, and M`u64::MAX` spellings as distinct leases, and a
 /// context resolved for one spelling refuses another's envelope with
-/// `toolset.grant_invocation_mismatch` before its nonce is consumed.
+/// `toolset.grant_invocation_mismatch` before its nonce is consumed. The
+/// outcome of a protected profile without a grant builds no context.
 #[tokio::test]
 #[serial]
 async fn context_binds_the_exact_resolved_invocation() {
@@ -1144,6 +1221,14 @@ async fn context_binds_the_exact_resolved_invocation() {
     assert_eq!(
         code(&refused),
         "toolset.grant_invocation_mismatch",
+        "{refused}"
+    );
+    let refused = h
+        .commit_with(&args, GatedResolveOutcome::FirstInvokeUnavailable)
+        .await;
+    assert_eq!(
+        code(&refused),
+        "toolset.first_invoke_unavailable",
         "{refused}"
     );
     assert_eq!(h.sends().await, 0);
@@ -1212,7 +1297,7 @@ async fn direct_commit_after_a_context_commit_equals_a_fresh_server() {
 /// facts and the same raw names in the routed snapshot.
 #[tokio::test]
 #[serial]
-async fn carried_outer_outcome_governs_off_mainnet() {
+async fn carried_outer_outcome_governs_on_standard_testnet() {
     fn distinct_instants(h: &mut Harness) -> (u64, stellar_agent_core::timefmt::test_clock::Guard) {
         let early = now_unix_ms().unwrap();
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(early));
@@ -1439,7 +1524,8 @@ async fn composition_bounds_ties_and_denials() {
 /// A composed approval requirement without a proof queues once, under the
 /// composed interval, before any nonce use or send. A repeat and a direct
 /// preparation of the same envelope reuse that approval, and the attested
-/// proof then submits once under the original nonce.
+/// request then submits once under the original nonce. An unknown nonce
+/// queues nothing.
 #[tokio::test]
 #[serial]
 async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() {
@@ -1453,10 +1539,20 @@ async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() 
         .decide("stellar_pay_commit", approval("routed", 300));
     h.engine
         .decide("stellar_toolset_invoke", approval("outer", 120));
-    let mut queued = Vec::new();
+    // An unknown nonce refuses as the direct commit does and queues nothing.
+    let mut unknown = args.clone();
+    unknown["approval_nonce"] = json!("A".repeat(43));
+    let refused = h.commit(&unknown, DEST_G, AMOUNT).await;
+    let direct = h.direct_commit(&unknown).await;
+    assert_eq!(code(&refused), "policy.approval_required", "{refused}");
+    assert_eq!(refused["error"], direct["error"]);
+    assert!(refused["error"].get("details").is_none(), "{refused}");
+    assert!(h.pending().is_empty());
+    let (mut queued, mut blocks) = (Vec::new(), Vec::new());
     for _ in 0..2 {
         let body = h.commit(&args, DEST_G, AMOUNT).await;
         assert_eq!(code(&body), "policy.approval_required", "{body}");
+        blocks.push(body["error"]["details"]["approval"].clone());
         let pending = h.pending();
         assert_eq!(pending.len(), 1);
         queued.push((
@@ -1478,11 +1574,15 @@ async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() 
     let again = h.prepare(DEST_G, AMOUNT).await;
     assert_eq!(again["envelope_xdr"], prepared["envelope_xdr"]);
     assert_eq!(again["approval"]["approval_nonce"], json!(queued[0].0));
+    assert_eq!(
+        blocks,
+        [again["approval"].clone(), again["approval"].clone()]
+    );
     assert_eq!(h.pending().len(), 1);
 
     let envelope = prepared["envelope_xdr"].as_str().unwrap();
     args["approval_nonce"] = json!(queued[0].0);
-    args["approval_attestation"] = json!(h.attest(&queued[0].0, envelope));
+    h.attest(&queued[0].0, envelope);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
@@ -1560,8 +1660,7 @@ async fn approved_context_commit_consumes_its_approval_after_the_lease_drops() {
         assert_eq!(code(&body), "policy.approval_required", "{origin}: {body}");
         let nonce = h.pending()[0].approval_nonce.clone();
         args["approval_nonce"] = json!(nonce);
-        args["approval_attestation"] =
-            json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
+        h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap());
         let store = h.approval.path().join(format!("{}.toml", h.name));
         let consumed = move |nonce: &str| {
             PendingApprovalStore::open(store.clone())
@@ -1657,7 +1756,6 @@ async fn legacy_unbound_approval_is_accepted_when_policy_requires_it() {
     h.engine
         .decide("stellar_pay_commit", approval("routed", 600));
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(attestation);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
@@ -1772,7 +1870,9 @@ async fn public_payment_reports_coordination_busy_without_writing() {
 }
 
 /// A grant revoked or expired before acquisition refuses with its own code
-/// before the nonce is used; after a new grant the same commit submits.
+/// before the nonce is used, and so does a missing signer key, also on a direct
+/// commit and before an expired nonce. With a new grant and the key the same
+/// commit submits.
 #[tokio::test]
 #[serial]
 async fn changed_or_expired_grant_refuses_before_the_nonce() {
@@ -1797,9 +1897,50 @@ async fn changed_or_expired_grant_refuses_before_the_nonce() {
     assert_eq!(h.sends().await, 0);
 
     grant(&h.name, &h.grants, DEST_G, now_unix_ms().unwrap()).unwrap();
+    let signer = keyring_core::Entry::new("svc", &h.name).unwrap();
+    let seed = signer.get_password().unwrap();
+    signer.delete_credential().unwrap();
+    let mut expired = args.clone();
+    expired["expires_at_unix_ms"] = json!(1);
+    for args in [&args, &expired] {
+        for body in [
+            h.commit(args, DEST_G, AMOUNT).await,
+            h.direct_commit(args).await,
+        ] {
+            assert_eq!(code(&body), "auth.keyring_not_found", "{body}");
+        }
+    }
+    signer.set_password(&seed).unwrap();
+    let body = h.direct_commit(&expired).await;
+    assert_eq!(code(&body), "nonce.expired", "{body}");
+    assert_eq!(h.sends().await, 0);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
+}
+
+/// An enrollment revoked while the nonce is spent blocks the signature on
+/// both routes. The nonce is used, so the same commit cannot run again.
+#[tokio::test]
+#[serial]
+async fn an_enrollment_revoked_at_the_nonce_blocks_the_signature() {
+    for toolset in [true, false] {
+        let h = Harness::new(&format!("revoked-at-nonce-{toolset}")).await;
+        let prepared = h.prepare(DEST_G, AMOUNT).await;
+        let args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        h.revoke_at_nonce
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for expected in ["auth.enrolled_identity_unusable", "nonce.replayed"] {
+            let body = if toolset {
+                h.commit(&args, DEST_G, AMOUNT).await
+            } else {
+                h.direct_commit(&args).await
+            };
+            assert_eq!(code(&body), expected, "{toolset}: {body}");
+            crate::common::store_signer_identity("svc", &h.name, [0x61; 32]);
+        }
+        assert_eq!(h.sends().await, 0, "{toolset}");
+    }
 }
 
 /// A grant whose end passes between lease acquisition and nonce recording
@@ -1807,7 +1948,7 @@ async fn changed_or_expired_grant_refuses_before_the_nonce() {
 /// nonce; the same commit then submits on a current clock. Each commit
 /// acquires the lease once and drops it once.
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn grant_end_is_checked_again_at_the_nonce() {
     use stellar_agent_core::approval::TOOLSET_GRANT_DEFAULT_TTL_MS;
@@ -1883,7 +2024,7 @@ async fn context_proof_is_bounded_by_the_composed_interval_and_renews_after_rete
     );
     let mut proven = proofless.clone();
     proven["approval_nonce"] = json!(first[0].approval_nonce);
-    proven["approval_attestation"] = json!(h.attest(&first[0].approval_nonce, envelope));
+    h.attest(&first[0].approval_nonce, envelope);
 
     for (instant, case) in [
         (now - 1, "before the consent was created"),
@@ -1916,7 +2057,7 @@ async fn context_proof_is_bounded_by_the_composed_interval_and_renews_after_rete
     );
     let mut renewed_proof = proofless.clone();
     renewed_proof["approval_nonce"] = json!(renewed[0].approval_nonce);
-    renewed_proof["approval_attestation"] = json!(h.attest(&renewed[0].approval_nonce, envelope));
+    h.attest(&renewed[0].approval_nonce, envelope);
     let body = h.commit(&renewed_proof, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);

@@ -37,6 +37,8 @@
 mod common;
 #[cfg(feature = "testnet-acceptance")]
 mod live {
+    use std::time::Duration;
+
     use ed25519_dalek::SigningKey as DalekSigningKey;
     use rand_core::OsRng;
     use secrecy::ExposeSecret;
@@ -53,6 +55,7 @@ mod live {
     const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
     const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
     const TESTNET_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
+    const TEST_SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// Number of channels to initialise for this acceptance test.
     ///
@@ -181,7 +184,7 @@ mod live {
         let recording = crate::common::RecorderFixture::new();
         let params = InitParams {
             attempt: 0,
-            timeout: stellar_agent_pool::init::INIT_SUBMIT_TIMEOUT,
+            timeout: TEST_SUBMIT_TIMEOUT,
             recorder: &recording.recorder(),
             funder_strkey: &funder_strkey,
             funder_sequence,

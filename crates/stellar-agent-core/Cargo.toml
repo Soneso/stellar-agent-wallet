@@ -32,8 +32,7 @@ url = { workspace = true }
 directories = { workspace = true }
 hmac = { workspace = true }
 subtle = { workspace = true }
-# "alloc" is required for `Zeroizing<String>` / `Zeroizing<Vec<u8>>`, used by
-# the attestation-key load path (`approval::attest::load_attestation_key`).
+# "alloc" supplies `Zeroizing<String>` and `Zeroizing<Vec<u8>>`.
 zeroize = { workspace = true, features = ["alloc"] }
 base64 = { workspace = true }
 rand_core = { workspace = true }
@@ -42,29 +41,23 @@ schemars = { workspace = true }
 toml_edit = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
-# P-256 for approval credentials: SEC1 key validation in the signed mainnet
-# policy and ES256 verification of WebAuthn assertions. Pure Rust, so core
-# links no OpenSSL.
+# Pure Rust, so core links no OpenSSL.
 p256 = { workspace = true }
 region = { workspace = true }
-# File identity for the audit writer's replaced-underneath-the-handle check:
-# `Handle` compares device+inode on Unix and the volume serial plus file index
-# from `GetFileInformationByHandle` on Windows, which std exposes on neither
-# platform through a portable API.
+# std exposes no portable file identity. The audit writer needs it to notice a
+# log file that was replaced under its open handle.
 same-file = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 proptest = { workspace = true, optional = true }
 stellar-agent-test-support = { workspace = true, optional = true }
 stellar-agent-xdr-limits = { workspace = true }
 stellar-agent-soroban-auth = { workspace = true }
-# Reads the attestation-key entry from whichever platform backend the host
-# process (CLI, MCP server) has already registered as the default keyring
-# store via `stellar_agent_network::keyring::init_platform_keyring_store`.
-# Core itself never registers a platform backend.
+# Core registers no keyring backend. The host process must first call
+# `stellar_agent_network::keyring::init_platform_keyring_store`.
 keyring-core = { workspace = true }
 
-# `O_NOFOLLOW` and `O_NONBLOCK` for the audit log's regular-file open, so a
-# FIFO or symlink beside the log never blocks or redirects a read.
+# libc: `O_NOFOLLOW` and `O_NONBLOCK`, so a symlink cannot redirect a read and a
+# FIFO cannot block it. On macOS, `sysctlbyname` reads the boot session UUID.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true }
@@ -76,14 +69,12 @@ stellar-agent-windows-identity = { workspace = true }
 security-framework = { workspace = true }
 
 [features]
-# Mainnet write support: the minimum mainnet policy for a mainnet profile's
-# v2 policy with a [mainnet] table, the mainnet window-state and reset errors,
-# and the build information that reports the feature. Disabled by default.
+# Accepts the v2 mainnet policy with its minimum rules, and makes the build
+# information report the feature.
 mainnet-write = []
 
 # Exposes policy strategies, verified audit reads and the mainnet consent
-# fixture to integration tests, which do not receive cfg(test). The fixture
-# signs WebAuthn assertions with the test-support authenticator.
+# fixture to integration tests, which do not receive cfg(test).
 test-helpers = [
     "dep:proptest",
     "dep:stellar-agent-test-support",
@@ -96,9 +87,7 @@ proptest = { workspace = true }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 serial_test = { workspace = true }
 rand_core = { workspace = true }
-# `test-util` (paused-clock control for `rpc_budget`'s deterministic timeout
-# tests) is dev-only: it is never enabled on the production `tokio` dependency
-# above, so it cannot affect a release build's behavior.
+# `test-util` gives the `rpc_budget` tests a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

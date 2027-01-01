@@ -1,45 +1,39 @@
-//! Typed error surface for toolset format parse and validation failures.
+//! Refusals of the `TOOLSET.md` reader and parser.
 //!
-//! [`ToolsetFormatError`] is the closed-set of all distinct refusal reasons returned
-//! by [`crate::parse_toolset`].  Every variant carries enough context to surface a
-//! useful error message without echoing secret material (toolsets contain no key
-//! material, but can contain attacker-controlled strings whose Display output is
-//! sanitised to prevent terminal-spoof and log-injection).
+//! A toolset author controls some of the text in these errors. `Display` passes
+//! that text through [`crate::sanitise_display`]; `Debug` prints it raw.
 
+use crate::parse::{COMPAT_MAX_LEN, DESC_MAX_LEN, MAX_DEPTH, NAME_MAX_LEN};
 use crate::sanitise::sanitise_display;
 
-/// Maximum byte length echoed in rendered error variants that carry
-/// attacker-controlled content.  Strings longer than this are truncated.
+/// Maximum number of characters of a `detail` text that `Display` prints.
 const ECHO_CAP: usize = 256;
 
-/// The rule a capability token fails on a character outside `[a-z0-9-]`.
-///
-/// The manifest parser and the stored-record deserialiser state one text.
+/// The charset rule for capability tokens, shared by the manifest parser and
+/// the deserializer of stored records.
 pub(crate) const CAPABILITY_TOKEN_CHARSET_RULE: &str =
     "capability token must contain only characters from [a-z0-9-]";
 
-/// All distinct reasons a toolset directory can be refused by [`crate::parse_toolset`].
+/// A reason a toolset's `TOOLSET.md` is refused.
 ///
-/// The set is closed: a match on `ToolsetFormatError` that is exhaustive today will
-/// require an update if new variants are added.  The `#[non_exhaustive]` attribute
-/// is intentionally absent — the parity test in this module locks the surface by
-/// failing to compile when a variant is added without updating the test.
+/// The enum deliberately has no `#[non_exhaustive]`, so a caller can match every
+/// variant and a new one is a breaking change. The test `variant_count_parity`
+/// lists the variants and must be extended with it.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolsetFormatError {
-    /// The `TOOLSET.md` file could not be read from the toolset directory.
+    /// `TOOLSET.md` is missing, is not a regular file, or could not be read.
     ///
-    /// The `detail` string is the sanitised I/O error message; it never contains
-    /// attacker-controlled path contents longer than `ECHO_CAP` bytes.
+    /// An install also returns it for a package without a file of this exact name.
     #[error("I/O error reading TOOLSET.md: {}", sanitise_display(.detail, ECHO_CAP))]
     Io {
-        /// Sanitised I/O error description.
+        /// The raw error text; `Display` sanitizes it.
         detail: String,
     },
 
-    /// The `TOOLSET.md` file exceeds the 256 KiB size cap (enforced before parsing).
+    /// `TOOLSET.md` exceeds the size cap.
     #[error("TOOLSET.md is too large: {size} bytes (cap is {cap} bytes)")]
     ToolsetFileTooLarge {
-        /// Actual file size in bytes.
+        /// Size of the file or of the given bytes.
         size: u64,
         /// Maximum permitted size in bytes.
         cap: u64,
@@ -53,45 +47,40 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md has no frontmatter (file must begin with '---')")]
     MissingFrontmatter,
 
-    /// The YAML inside the frontmatter fence could not be parsed.
+    /// The frontmatter is not valid YAML, or it has a shape that the format does
+    /// not allow.
     ///
-    /// `detail` is the parser's error message (not a file-content snippet).
+    /// The second kind includes a `metadata` that is a text or a list. Ignoring it
+    /// would drop the declared capabilities.
     #[error("TOOLSET.md frontmatter is malformed YAML: {}", sanitise_display(.detail, ECHO_CAP))]
     MalformedFrontmatter {
-        /// Parser error description.
+        /// The problem; a message of the YAML parser can quote the file.
         detail: String,
     },
 
-    /// The frontmatter YAML contains an anchor (`&a`) or alias (`*a`).
+    /// The frontmatter contains a YAML anchor (`&a`) or alias (`*a`).
     ///
-    /// Anchors and aliases are forbidden to prevent alias-expansion DoS
-    /// (billion-laughs attack class).  The parser rejects them before any tree
-    /// is materialised.
+    /// Refusing both stops alias expansion from exhausting memory (the
+    /// billion-laughs attack).
     #[error("TOOLSET.md frontmatter contains YAML anchors or aliases (forbidden)")]
     YamlAnchorsForbidden,
 
-    /// The frontmatter nesting depth exceeds the limit of 8.
-    ///
-    /// Deeply-nested input is refused before full materialisation to prevent
-    /// stack-overflow or runaway recursion during mapping.
-    #[error("TOOLSET.md frontmatter nesting exceeds the maximum depth of 8")]
+    /// The frontmatter nests deeper than the parser limit `MAX_DEPTH`.
+    #[error("TOOLSET.md frontmatter nesting exceeds the maximum depth of {MAX_DEPTH}")]
     FrontmatterTooDeep,
 
-    /// A mapping key appears more than once in the frontmatter (at the top level
-    /// or inside the `metadata` block).
+    /// A mapping key appears twice at the top level or inside `metadata`.
     ///
-    /// Duplicate keys are a common confusion vector: a human reviewer sees one
-    /// value while a parser resolves another.  We refuse rather than silently
-    /// resolving to first-wins or last-wins.
+    /// Resolving a duplicate would let a reviewer read one value while the
+    /// parser uses the other.
     #[error("TOOLSET.md frontmatter must contain each mapping key only once")]
     DuplicateKey,
 
-    /// A `metadata` key begins with the reserved prefix `stellar-agent-` but is
-    /// not a recognised wallet key.
+    /// A `metadata` key uses the prefix `stellar-agent-` and is not
+    /// `stellar-agent-capabilities`.
     ///
-    /// Currently the only recognised wallet-reserved key is
-    /// `stellar-agent-capabilities`.  Any other `stellar-agent-`-prefixed key is
-    /// refused to prevent future collision with wallet-defined extensions.
+    /// The prefix is reserved, so that a toolset cannot occupy a key that the
+    /// wallet defines later.
     #[error(
         "TOOLSET.md metadata keys using the 'stellar-agent-' prefix must be recognized wallet keys"
     )]
@@ -105,16 +94,14 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md 'name' is empty")]
     NameEmpty,
 
-    /// The `name` field exceeds 64 characters.
-    #[error("TOOLSET.md 'name' exceeds 64 characters")]
+    /// The `name` field exceeds the parser limit `NAME_MAX_LEN` characters.
+    #[error("TOOLSET.md 'name' exceeds {NAME_MAX_LEN} characters")]
     NameTooLong,
 
     /// The `name` field contains a character outside `[a-z0-9-]`.
     ///
-    /// The agentskills spec's "unicode lowercase alphanumeric" wording is resolved
-    /// in favour of the ASCII range it explicitly enumerates (`a-z`, `0-9`).
-    /// Non-ASCII characters — including unicode homoglyphs of ASCII letters — are
-    /// refused here rather than silently normalised.
+    /// The agentskills format speaks of "unicode lowercase alphanumeric"
+    /// characters. The wallet accepts only ASCII, which excludes homoglyphs.
     #[error("TOOLSET.md 'name' contains a character outside [a-z0-9-]")]
     NameInvalidChar,
 
@@ -126,11 +113,10 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md 'name' must not contain consecutive hyphens ('--')")]
     NameConsecutiveHyphens,
 
-    /// The `name` field does not match the parent directory name (byte-exact).
+    /// The `name` field differs from the toolset directory name.
     ///
-    /// Because `name` is constrained to ASCII `[a-z0-9-]` and the comparison is
-    /// byte-exact, a unicode-homoglyph directory name (e.g. containing Cyrillic
-    /// look-alikes) always fails here rather than matching by visual equivalence.
+    /// The comparison is byte-exact, so a directory name with homoglyphs does
+    /// not match.
     #[error("TOOLSET.md 'name' must match the toolset directory name")]
     NameDirMismatch,
 
@@ -142,52 +128,37 @@ pub enum ToolsetFormatError {
     #[error("TOOLSET.md 'description' must not be empty")]
     DescriptionEmpty,
 
-    /// The `description` field exceeds 1024 characters.
-    #[error("TOOLSET.md 'description' exceeds 1024 characters")]
+    /// The `description` field exceeds the parser limit `DESC_MAX_LEN` characters.
+    #[error("TOOLSET.md 'description' exceeds {DESC_MAX_LEN} characters")]
     DescriptionTooLong,
 
-    /// The `compatibility` field (if present) exceeds 500 characters.
-    #[error("TOOLSET.md 'compatibility' exceeds 500 characters")]
+    /// The `compatibility` field (if present) exceeds the parser limit
+    /// `COMPAT_MAX_LEN` characters.
+    #[error("TOOLSET.md 'compatibility' exceeds {COMPAT_MAX_LEN} characters")]
     CompatibilityTooLong,
 
     /// A capability token contains a character outside `[a-z0-9-]`.
-    ///
-    /// The charset gate is applied BEFORE name-matching so that no casing variant
-    /// of a recognised or forbidden token can reach the matching step.
-    /// `Sign-Transaction`, `SIGN-TRANSACTION`, `sign_transaction`, a tab-padded
-    /// token, or a unicode-homoglyph are each refused here.
     #[error("{CAPABILITY_TOKEN_CHARSET_RULE}")]
     CapabilityTokenInvalidChar,
 
-    /// A capability token passed the charset gate but is not in the recognised
-    /// taxonomy.
+    /// A capability token names no known capability.
     ///
-    /// Unknown tokens are refused rather than silently ignored so that a toolset
-    /// author's typo (`reed-balance`) does not silently produce an empty
-    /// capability set.
+    /// Ignoring it would let a typo such as `reed-balance` silently remove a
+    /// capability.
     #[error("capability token must name a capability in the recognized taxonomy")]
     UnknownCapability,
 
-    /// The token `sign-transaction` was found in the capability manifest.
+    /// The capability manifest declares `sign-transaction`.
     ///
-    /// Signing is not grantable as a flat capability declaration.  Toolsets may not
-    /// declare `sign-transaction`; the signing path is governed by the first-invoke
-    /// gate and the attestation gate.
-    ///
-    /// This is a distinct error from [`ToolsetFormatError::UnknownCapability`] to
-    /// make the "no bare sign" rule legible: an author who writes
-    /// `sign-transaction` gets a clear explanation rather than a generic
-    /// "unknown token" message.
+    /// No capability grants signing of arbitrary transactions. A separate error
+    /// tells the author that this is a rule and not a typo.
     #[error(
         "capability token 'sign-transaction' is not grantable; signing is \
         gated and cannot be declared as a flat capability"
     )]
     BareSignTransactionForbidden,
 
-    /// The `stellar-agent-capabilities` metadata value is not a YAML string.
-    ///
-    /// The agentskills spec defines `metadata` values as strings; a YAML list or
-    /// mapping value is a spec violation and is refused.
+    /// The `stellar-agent-capabilities` value is a YAML list or mapping, not text.
     #[error(
         "stellar-agent-capabilities metadata value is malformed: {}",
         sanitise_display(.detail, ECHO_CAP)
@@ -195,6 +166,13 @@ pub enum ToolsetFormatError {
     CapabilityManifestMalformed {
         /// Description of the malformation.
         detail: String,
+    },
+
+    /// A top-level text field has a structured YAML value.
+    #[error("TOOLSET.md '{key}' must be text, not a list or a mapping")]
+    FieldMustBeText {
+        /// The recognized field name.
+        key: &'static str,
     },
 }
 
@@ -215,7 +193,7 @@ mod tests {
     /// unit test in `parse` or `capability` that exercises the new variant.
     #[test]
     fn variant_count_parity() {
-        // 24 variants. Count the arms in the match below.
+        // 25 variants. Count the arms in the match below.
         fn count_variants(e: &ToolsetFormatError) -> u32 {
             match e {
                 ToolsetFormatError::Io { .. } => 1,
@@ -242,6 +220,7 @@ mod tests {
                 ToolsetFormatError::UnknownCapability => 22,
                 ToolsetFormatError::BareSignTransactionForbidden => 23,
                 ToolsetFormatError::CapabilityManifestMalformed { .. } => 24,
+                ToolsetFormatError::FieldMustBeText { .. } => 25,
             }
         }
 
@@ -277,6 +256,7 @@ mod tests {
             ToolsetFormatError::CapabilityManifestMalformed {
                 detail: String::new(),
             },
+            ToolsetFormatError::FieldMustBeText { key: "name" },
         ];
 
         let max = variants.iter().map(count_variants).max().unwrap_or(0);
@@ -285,10 +265,32 @@ mod tests {
         // to `variants`) is caught even if the match numbering looks correct.
         assert_eq!(
             variants.len(),
-            24,
+            25,
             "constructor array length changed; add the new variant to `variants`"
         );
-        assert_eq!(max, 24, "variant count changed; update parity test + doc");
+        assert_eq!(max, 25, "variant count changed; update parity test + doc");
+    }
+
+    /// Each variant with a free text renders it as one line without an ESC byte.
+    #[test]
+    fn details_render_sanitised() {
+        let detail = || "\x1b[31mbad\ndetail\x1b[0m".to_owned();
+        for (error, rendered) in [
+            (
+                ToolsetFormatError::Io { detail: detail() },
+                "I/O error reading TOOLSET.md: bad?detail",
+            ),
+            (
+                ToolsetFormatError::MalformedFrontmatter { detail: detail() },
+                "TOOLSET.md frontmatter is malformed YAML: bad?detail",
+            ),
+            (
+                ToolsetFormatError::CapabilityManifestMalformed { detail: detail() },
+                "stellar-agent-capabilities metadata value is malformed: bad?detail",
+            ),
+        ] {
+            assert_eq!(error.to_string(), rendered);
+        }
     }
 
     /// The BareSignTransactionForbidden Display message must describe the refusal

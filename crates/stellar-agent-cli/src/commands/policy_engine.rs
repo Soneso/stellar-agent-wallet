@@ -1,98 +1,69 @@
-//! Shared V1 policy-engine builder for value-moving CLI verbs.
+//! Builds the policy engine of the profile for the CLI's write verbs, and
+//! evaluates the operator policy with it.
 //!
-//! # What this module does
+//! # Refusal
 //!
-//! Provides [`load_policy_engine`] for `trustline`, `pay`, `claim`, and
-//! sponsored `accounts create`. It retains the concrete V1 engine for floor reads.
-//! [`build_v1_policy_engine`] wraps that loader for callers needing only the
-//! policy trait, including `vault` and `trade`. Both fail closed.
-//! Its V1 branch is [`load_v1_policy_engine`], which `smart-account multicall`
-//! calls directly: the bundle gate is inherent to `PolicyEngineV1`, and
-//! multicall refuses every other engine kind.
+//! A caller must refuse its operation on every error from this module. It must
+//! not go on with another engine: a no-op engine in place of a policy that did
+//! not load would remove the operator's limits.
 //!
-//! Also provides [`evaluate_value_moving_policy`] for shared policy evaluation
-//! and refusal-envelope construction. The
-//! zero-config profile resolution `pay`/`claim`/`accounts create` use instead
-//! of a hard `--profile` requirement lives in
-//! [`crate::common::profile_access`].
-//!
-//! # Fail-closed invariant
-//!
-//! Every failure path returns `Err(message)`.  The caller MUST refuse the
-//! value-moving operation and return exit code 1.  It MUST NOT fall back to a
-//! permissive engine: silently dropping to `NoopPolicyEngine` on a load failure
-//! would defeat the operator's configured policy on a value-moving path.
-//!
-//! # Invariants preserved
-//!
-//! - `PolicyEngineKind::Noop` checks enrollment and verifies the signed engine
-//!   selection when an owner exists. Genuine ownerless profiles remain permissive.
-//! - `PolicyEngineKind::V1` → [`load_v1_policy_engine`]: full owner-key fetch,
-//!   G-strkey decode, OS-state-dir resolve, window-state
-//!   hydration, and the verified signed-policy load with its pin comparison;
-//!   every failure arm returns `Err`.
-//! - Unknown engine kinds → `Err` (fail-closed), matching the MCP server.
-//! - The `verb` argument appears verbatim in every `Err` message so callers
-//!   can attribute the failure to the right operation.
-//!
-//! # Owner PUBLIC key source (production vs. test)
-//!
-//! [`load_v1_policy_engine`] resolves the owner **PUBLIC** key through
-//! [`owner_pubkey_raw`], which reads it from the OS keyring in production. A
-//! test-only file source, gated behind `#[cfg(any(test, feature =
-//! "test-helpers"))]` and armed only when `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE`
-//! is set, exists solely so a subprocess testnet-acceptance test can supply the
-//! owner public key without touching the OS keyring. There is no file-based
-//! owner **seed**/secret-key source anywhere in this codebase.
+//! The no-op engine is not a way around a policy either. The shared builder
+//! refuses it when an enrolled owner has not signed that choice. See
+//! [`stellar_agent_network::policy_engine::build_policy_engine`].
 
 use std::sync::Arc;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{WalletError, WalletStateError};
-use stellar_agent_core::mainnet::decision::{
-    EvaluationScope, MainnetDecision, MainnetEvaluationRequest, MainnetRefusal, evaluate_mainnet,
+use stellar_agent_core::policy::v1::{
+    AccountIdentityView, AccountReservesView, CounterpartyCacheView,
 };
-use stellar_agent_core::policy::v1::{AccountIdentityView, AccountReservesView, PolicyEngineV1};
-use stellar_agent_core::policy::{
-    Decision, McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind, policy_now_ms,
+use stellar_agent_core::policy::{Decision, PolicyEngine, ToolValueKind, policy_now_ms};
+use stellar_agent_core::protected::decision::{
+    EvaluationScope, ProtectedEvaluationRequest, ProtectedRefusal, evaluate_protected,
 };
 use stellar_agent_core::wallet::WalletLifecycleError;
-// `OWNER_KEY_SERVICE_PREFIX` and the strip that inverts it are owned by
-// `stellar-agent-core`, beside `KeyringEntryRef::default_owner_key`, which is
-// the only writer of the coordinate. Both binaries import them, so the
-// construction and its inverse cannot drift apart.
-use stellar_agent_core::mainnet::enablement::EnablementRecord;
-use stellar_agent_core::mainnet::verified_policy::{MainnetBody, VerifiedPolicy};
+// `stellar-agent-core` owns the owner-key coordinate and its inverse, so both
+// binaries derive the same profile name.
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
     OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
+    enroll_owner_key_command,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
-use stellar_agent_network::MainnetWriteContext;
+use stellar_agent_core::protected::enablement::EnablementRecord;
+use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_network::policy_engine::{
     BuiltPolicyEngine, PolicyEngineBuildError, ProfileSelection, build_policy_engine,
 };
-use stellar_agent_network::policy_state::{
-    ClassicFloorRequest, FloorSource, read_classic_floor, refuse_uncovered_floor,
-};
+use stellar_agent_network::policy_state::refuse_uncovered_floor;
+use stellar_agent_network::{CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot};
 
-/// A policy build refusal with its stable business code.
+use crate::commands::submission_record::denial_envelope;
+use crate::common::protected_confirm::{CliAuthorityRefusal, render_authority_refusal};
+
 #[derive(Debug)]
-pub(crate) struct EngineLoadError {
+pub(super) struct EngineLoadError {
     code: &'static str,
     message: String,
 }
 
 impl EngineLoadError {
-    pub(crate) fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> &'static str {
         self.code
     }
-    pub(crate) fn code_or(&self, fallback: &'static str) -> &'static str {
+    /// Replaces only the shared engine code, so a typed refusal keeps its own.
+    pub(super) fn or_code(mut self, code: &'static str) -> Self {
         if self.code == "policy.engine_unavailable" {
-            fallback
-        } else {
-            self.code
+            self.code = code;
         }
+        self
+    }
+}
+
+impl From<EngineLoadError> for Envelope<()> {
+    fn from(error: EngineLoadError) -> Self {
+        Self::err_raw(error.code, error.message)
     }
 }
 
@@ -111,29 +82,8 @@ impl std::fmt::Display for EngineLoadError {
     }
 }
 
-/// Constructs the [`PolicyEngine`] for a value-moving CLI verb from the
-/// profile's `policy.engine` kind.
-///
-/// `verb` is the operation name, such as `"vault"`, `"trade"`, or `"trustline"`.
-/// It appears in every error message to attribute the failure.
-///
-/// `requested_profile_name` is the name the operator selected (`--profile`,
-/// `STELLAR_AGENT_PROFILE`, or the fallback), already resolved. It selects the
-/// policy-window-state FILE, and nothing else; see [`load_v1_policy_engine`].
-///
-/// - [`PolicyEngineKind::Noop`] returns the authorized Noop engine.
-/// - [`PolicyEngineKind::V1`] → [`load_v1_policy_engine`], shared through `Arc`.
-/// - Any failure for `V1` → `Err(human-readable message)`. The caller MUST
-///   refuse the value-moving operation (render the error, exit non-zero).
-///   It MUST NOT fall back to a permissive engine.
-/// - Unknown engine kinds → `Err` (fail-closed), matching the MCP server.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` on any V1 build failure or unknown
-/// engine kind. The message names the verb, profile, and cause but carries no
-/// secret material or account address.
-pub(crate) fn build_v1_policy_engine(
+/// [`load_policy_engine`] for callers that need no verified policy.
+pub(super) fn build_v1_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -142,12 +92,29 @@ pub(crate) fn build_v1_policy_engine(
     load_policy_engine(verb, kind, profile, requested_profile_name).map(|loaded| loaded.engine)
 }
 
-pub(crate) struct LoadedPolicyEngine {
-    pub(crate) engine: Arc<dyn PolicyEngine>,
-    pub(crate) v1: Option<Arc<PolicyEngineV1>>,
+pub(super) use stellar_agent_network::policy_view::{LoadedPolicyEngine, tool_descriptor};
+
+/// Keeps the code of a keyring failure and of an unsigned engine choice.
+/// Every other build failure gets `fallback`.
+fn common_build_error_code(error: &PolicyEngineBuildError, fallback: &'static str) -> &'static str {
+    match error {
+        PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
+        PolicyEngineBuildError::Policy(
+            error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
+        ) => error.wire_code(),
+        _ => fallback,
+    }
 }
 
-pub(crate) fn load_policy_engine(
+/// Builds the engine that `kind` names, and keeps the verified policy of a V1
+/// engine for the reads that need it.
+///
+/// `requested_profile_name` selects the window-state file. A caller that passes
+/// another name than the recorder's reads a window that lacks this profile's
+/// spending. The name attached to each loaded entry comes from the owner-key
+/// coordinate instead, and [`build_policy_engine`] explains why it must. Engine
+/// kinds this build does not know are refused.
+pub(super) fn load_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -164,26 +131,17 @@ pub(crate) fn load_policy_engine(
         )
         .map(|built| LoadedPolicyEngine {
             engine: built.engine,
-            v1: None,
+            verified: None,
         })
         .map_err(|error| EngineLoadError {
-            code: match &error {
-                PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
-                PolicyEngineBuildError::Policy(
-                    error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned {
-                        ..
-                    },
-                ) => error.wire_code(),
-                _ => "policy.engine_unavailable",
-            },
+            code: common_build_error_code(&error, "policy.engine_unavailable"),
             message: format!("{error}; {verb} refuses (fail closed)"),
         }),
         PolicyEngineKind::V1 => {
-            let v1 = load_v1_policy_engine(verb, profile, requested_profile_name)?;
-            let engine: Arc<dyn PolicyEngine> = Arc::clone(&v1) as Arc<dyn PolicyEngine>;
+            let verified = load_v1_policy_engine(verb, profile, requested_profile_name)?;
             Ok(LoadedPolicyEngine {
-                engine,
-                v1: Some(v1),
+                engine: verified.engine(),
+                verified: Some(verified),
             })
         }
         _ => Err(
@@ -192,80 +150,22 @@ pub(crate) fn load_policy_engine(
     }
 }
 
-/// Loads the operator-signed V1 policy for `profile` and hydrates its
-/// persisted window state.
+/// Loads the signed V1 policy of `profile` with its persisted window state.
 ///
-/// Derives the profile name from the owner-key service entry by stripping
-/// [`OWNER_KEY_SERVICE_PREFIX`], and fetches the owner public key from the OS
-/// keyring. Verifies the signed policy file in the OS state directory, then
-/// loads the rolling-window store selected by `requested_profile_name`. The
-/// caller selects this loader for a `v1` profile; it does not read
-/// `profile.policy.engine`.
-///
-/// `verb` appears in every error message to attribute the failure.
-///
-/// # Which name keys the window state
-///
-/// The rolling-window store is READ from the file for
-/// `requested_profile_name`, because that is the name every CLI writer of this
-/// store already uses: `record_authorized_window_state` takes the caller's
-/// resolved name, `profile reset-window-state` resets that file, and
-/// `profile rotate-policy-state-key` re-signs it. Reading under the derived
-/// name would hydrate caps from a file no CLI writer ever appends to.
-///
-/// The MCP server keys the same store on the DERIVED name, on both its read
-/// and its write. The two surfaces cannot disagree in practice, because
-/// neither one operates on a profile whose derived and requested names differ:
-/// both reconcile the selected name against
-/// `policy_owner_key_id.service` before any state path is built: the server at
-/// startup, this binary at `crate::common::profile_access`. For every profile
-/// either surface acts on, the two names are the same string, so which of them
-/// keys the store is unobservable. This loader keeps the CLI keying; unifying
-/// the keying across both binaries is a separate decision.
-///
-/// Only the FILE moves. The name attached to each hydrated entry
-/// (`load_into`) and the engine's own `StateKey` namespace (`new_with_store`)
-/// stay derived and stay EQUAL TO EACH OTHER: the wire format does not persist
-/// the name, so the load re-attaches it, and an entry hydrated under a
-/// namespace the engine never queries would read as a permanently empty
-/// window with every cap silently unbound.
-///
-/// ## What a copied profile file does to the window
-///
-/// The store's HMAC and anti-rollback generation keys come from the loaded
-/// profile's `policy_window_state_key_id`, and the loader derives that
-/// coordinate from the name the file was LOADED BY when the TOML omits the
-/// field. Copying `<a>.toml` to `<b>.toml` therefore has two outcomes:
-///
-/// - The copy carries the field (everything `profile init` writes does): the
-///   coordinate still names `a`, so `b` shares `a`'s generation counter while
-///   reading a `<b>.window` file that does not exist. That is a rollback by
-///   the store's own definition and every value-moving command fails closed
-///   with `GenerationMismatch`. No verb recovers such state;
-///   create a profile under a new name.
-/// - The copy omits the field: the coordinate is derived as `b`'s, so `b`
-///   starts a FRESH window with no accumulated history, and `a`'s spend does
-///   not carry over. Copying a profile file is not a way to inherit a spend
-///   window, and `docs/profiles.md` says so.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` when the owner key, the signed
-/// policy, or the window store cannot be read or verified. The caller MUST
-/// refuse the operation and MUST NOT fall back to a permissive engine. The
-/// message names the verb, profile, and cause but carries no secret material
-/// or account address.
-pub(crate) fn load_v1_policy_engine(
+/// The caller selects this loader for a V1 profile. [`build_policy_engine`]
+/// reads `profile.policy.engine`, and another engine yields no verified policy
+/// and is refused. `requested_profile_name` is the name that
+/// [`load_policy_engine`] describes.
+pub(super) fn load_v1_policy_engine(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
     requested_profile_name: &str,
-) -> Result<Arc<PolicyEngineV1>, EngineLoadError> {
+) -> Result<VerifiedPolicy, EngineLoadError> {
     let owner = resolve_owner_key(verb, profile)?;
 
-    // The CLI selects no profile for installation verification, so no profile
-    // directory is resolved. The owner-key source travels into the verified
-    // load. Both builds refuse the test-only source when the verified bytes
-    // require protected-policy minimums.
+    // Without a selection the builder does not verify the enablement. The
+    // source of the owner key travels along, because a policy with mainnet
+    // protections refuses a key from the test-only file.
     let built = build_policy_engine(
         profile,
         None,
@@ -276,68 +176,46 @@ pub(crate) fn load_v1_policy_engine(
     )
     .map_err(|error| {
         let code = match &error {
-            PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
-            PolicyEngineBuildError::Policy(
-                error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
-            ) => error.wire_code(),
             PolicyEngineBuildError::WindowState { source, .. }
                 if source.chain_validation_error().is_some()
                     || source.operation_error().is_some() =>
             {
                 source.submission_code()
             }
-            _ => "policy.engine_unavailable",
+            _ => common_build_error_code(&error, "policy.engine_unavailable"),
         };
         EngineLoadError {
             code,
             message: build_error_message(error, verb, &owner.policy_path),
         }
     })?;
-    built
-        .verified
-        .map(|verified| verified.engine())
-        .ok_or_else(|| {
-            format!(
-                "policy.engine is 'v1' but no verified policy was built; {verb} refuses \
-                 (fail closed)"
-            )
-            .into()
-        })
+    built.verified.ok_or_else(|| {
+        format!(
+            "policy.engine is 'v1' but no verified policy was built; {verb} refuses (fail closed)"
+        )
+        .into()
+    })
 }
 
-/// The owner public key a V1 engine verifies its signed policy under, and
-/// where that policy lives.
-struct OwnerKeyPrelude {
-    /// The owner's 32-byte ed25519 public key.
-    public_key: [u8; 32],
-    /// Where the key was read from.
-    source: OwnerKeySource,
-    /// The OS policy state directory.
+pub(super) struct OwnerKeyPrelude {
+    pub(super) public_key: [u8; 32],
+    pub(super) source: OwnerKeySource,
     policy_dir: std::path::PathBuf,
-    /// The signed policy file of the profile's owner-key namespace.
-    policy_path: std::path::PathBuf,
-    /// The owner-key namespace the policy file and the owner key resolve
-    /// through.
+    pub(super) policy_path: std::path::PathBuf,
+    /// The name in the owner-key coordinate. It selects the policy file.
     profile_name: String,
 }
 
-/// Derives the owner-key namespace of `profile`, reads and decodes the owner
-/// public key as a G-strkey, and resolves the policy directory.
+/// Resolves the owner key and the policy file of `profile`.
 ///
-/// Every V1 loader runs this before it builds its engine, so the testnet and
-/// the mainnet loader verify the signed policy under the same key.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` naming `verb` when the owner-key
-/// service lacks its prefix, the key cannot be read or decoded, or the policy
-/// directory is unavailable.
-fn resolve_owner_key(
+/// Each V1 loader starts here, so the standard and the protected loader verify
+/// the policy under the same key.
+pub(super) fn resolve_owner_key(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Result<OwnerKeyPrelude, String> {
-    // Derive profile name from the service field (strips prefix).
-    // `account` is always the literal "default", so we MUST use `service`.
+    // Only `service` names the profile. The key is read under the default
+    // account, whatever `account` the coordinate carries.
     let service = &profile.policy_owner_key_id.service;
     let profile_name = match derive_profile_name_from_owner_key(profile) {
         Some(n) => n.to_owned(),
@@ -357,8 +235,8 @@ fn resolve_owner_key(
             return Err(format!(
                 "policy.engine is 'v1' but the owner key entry of profile '{profile_name}' is in \
                  the older base64 form, which owner readers refuse; enroll the owner public key \
-                 again with `stellar-agent profile enroll-owner-key --profile {profile_name} \
-                 --force`; {verb} refuses (fail closed)"
+                 again with `{} --force`; {verb} refuses (fail closed)",
+                enroll_owner_key_command(&profile_name)
             ));
         }
         Err(_) => {
@@ -369,7 +247,6 @@ fn resolve_owner_key(
         }
     };
 
-    // Resolve the policy directory.
     let policy_dir = match default_policy_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -389,7 +266,6 @@ fn resolve_owner_key(
     })
 }
 
-/// The human-readable message for an engine build failure, naming `verb`.
 fn build_error_message(
     error: PolicyEngineBuildError,
     verb: &str,
@@ -419,40 +295,34 @@ fn build_error_message(
     }
 }
 
-/// The engine, the verified signed policy and the installation's enablement
-/// a mainnet write is evaluated and authorized under.
-pub(crate) struct MainnetPolicy {
-    /// The verified signed policy, which has a `[mainnet]` table.
-    pub(crate) verified: VerifiedPolicy,
-    /// The verified policy's `[mainnet]` table.
-    pub(crate) body: MainnetBody,
-    /// The enablement bound to the verified policy and the explicit selection.
-    pub(crate) enablement: EnablementRecord,
-}
+pub(crate) use stellar_agent_network::policy_view::{
+    ProtectedEvaluation, ProtectedPolicy, ProtectedVerdict,
+};
 
-/// Loads the verified V1 policy of the context's stored profile, with the
-/// installation's enablement bound to the operator's explicit selection.
-///
-/// The owner key, the policy directory and the window state are resolved as
-/// [`load_v1_policy_engine`] resolves them. The selection makes the builder
-/// verify the enablement against the stored profile in `profile_dir`.
+/// Loads the verified policy of a protected profile, and verifies that this
+/// installation has enabled it for the profile the operator selected.
 ///
 /// # Errors
 ///
-/// - `profile.mainnet_enablement_invalid` when the enablement does not verify.
-/// - `engine_code` with the build failure's message for every other build
-///   failure: `policy.engine_unavailable` for pay, claim and accounts create,
-///   `trustline.policy_engine_unavailable` for trustline.
-/// - `network.mainnet_write_forbidden` naming the next ceremony step when the
-///   verified policy has no `[mainnet]` table or no enablement was built.
-pub(crate) fn load_mainnet_policy_engine(
+/// - `profile.protections_enablement_invalid` when the enablement does not
+///   verify.
+/// - `network.mainnet_write_forbidden` when a mainnet policy has no
+///   `[protections]` or `[mainnet]` table. The message names the next step.
+/// - `policy.engine_selection_unsigned` when the signed policy selects another
+///   engine than the profile.
+/// - The original code of a window-state failure that concerns the chain or an
+///   operation.
+/// - `engine_code` for every other failure. An owner key that cannot be read is
+///   one of them. A protected testnet policy without the table is another,
+///   because it does not verify.
+pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     source: ProfileNameSource,
     profile_dir: &std::path::Path,
-) -> Result<MainnetPolicy, Envelope<()>> {
-    let built = build_mainnet_engine(
+) -> Result<ProtectedPolicy, Envelope<()>> {
+    let built = build_protected_engine(
         verb,
         engine_code,
         context,
@@ -462,54 +332,45 @@ pub(crate) fn load_mainnet_policy_engine(
             profile_dir,
         }),
     )?;
-    mainnet_policy_from(built, verb)
+    protected_policy_from(built, verb, context.profile_name())
 }
 
-/// Rebuilds the engine of `enabled` over the window state as it stands now,
-/// for a verb whose reconcile pass ran after [`load_mainnet_policy_engine`]
-/// verified the enablement.
+/// Rebuilds the engine after a reconcile pass, so the evaluation reads the
+/// window state that the pass left.
 ///
-/// The verb verifies the enablement before its pass and evaluates after it,
-/// so the evaluation reads the window state the pass left. The rebuild runs no
-/// second enablement verification and keeps `enabled`'s record.
-///
-/// # Errors
-///
-/// - The build errors of [`load_mainnet_policy_engine`].
-/// - `network.mainnet_write_forbidden` when the signed policy's facts differ
-///   from the ones `enabled` verified.
-pub(crate) fn reload_mainnet_policy_engine(
+/// The enablement is not verified again. The rebuilt policy must carry the
+/// facts that `enabled` verified, so a policy file exchanged during the pass
+/// is refused with `network.protected_write_refused`.
+pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
-    enabled: MainnetPolicy,
-) -> Result<MainnetPolicy, Envelope<()>> {
-    let built = build_mainnet_engine(verb, engine_code, context, None)?;
+    context: &CheckedWriteContext<C>,
+    enabled: ProtectedPolicy,
+) -> Result<ProtectedPolicy, Envelope<()>> {
+    let built = build_protected_engine(verb, engine_code, context, None)?;
     match built.verified {
         Some(verified) if verified.fact_digest() == enabled.verified.fact_digest() => {
-            Ok(MainnetPolicy {
+            Ok(ProtectedPolicy {
                 verified,
                 body: enabled.body,
                 enablement: enabled.enablement,
             })
         }
         _ => Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
+            "network.protected_write_refused",
             format!(
-                "the signed policy changed after {verb} verified the mainnet enablement; run \
+                "the signed policy changed after {verb} verified the profile's enablement; run \
                  {verb} again"
             ),
         )),
     }
 }
 
-/// Builds the engine of the context's stored profile, verifying the
-/// enablement when `selection` is given, and maps a build failure to the
-/// verb's envelope.
-fn build_mainnet_engine(
+/// Verifies the enablement only when `selection` is given.
+fn build_protected_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
-    context: &MainnetWriteContext,
+    context: &CheckedWriteContext<C>,
     selection: Option<ProfileSelection<'_>>,
 ) -> Result<BuiltPolicyEngine, Envelope<()>> {
     let profile = context.profile();
@@ -523,67 +384,64 @@ fn build_mainnet_engine(
         owner.public_key,
         owner.source,
     )
-    .map_err(|error| match error {
-        PolicyEngineBuildError::OwnerKeyring(error) => Envelope::<()>::err(&error),
-        PolicyEngineBuildError::Policy(
-            error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
-        ) => Envelope::<()>::err_raw(error.wire_code(), error.to_string()),
-        PolicyEngineBuildError::WindowState { source, .. }
-            if source.chain_validation_error().is_some() || source.operation_error().is_some() =>
-        {
-            Envelope::<()>::err_raw(source.submission_code(), source.to_string())
+    .map_err(|error| {
+        let code = common_build_error_code(&error, engine_code);
+        match error {
+            PolicyEngineBuildError::OwnerKeyring(error) => {
+                Envelope::<()>::err_raw(code, error.message())
+            }
+            PolicyEngineBuildError::Policy(
+                error @ stellar_agent_core::policy::PolicyError::EngineSelectionUnsigned { .. },
+            ) => Envelope::<()>::err_raw(code, error.to_string()),
+            PolicyEngineBuildError::WindowState { source, .. }
+                if source.chain_validation_error().is_some()
+                    || source.operation_error().is_some() =>
+            {
+                Envelope::<()>::err_raw(source.submission_code(), source.to_string())
+            }
+            PolicyEngineBuildError::Enablement(e) => {
+                Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(e))
+            }
+            other => {
+                Envelope::<()>::err_raw(code, build_error_message(other, verb, &owner.policy_path))
+            }
         }
-        PolicyEngineBuildError::Enablement(e) => {
-            Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(e))
-        }
-        other => Envelope::<()>::err_raw(
-            engine_code,
-            build_error_message(other, verb, &owner.policy_path),
-        ),
     })
 }
 
-/// Verifies the enablement of a selected mainnet profile for a verb that
-/// runs settlement steps outside a value write: `tx status` and
-/// `tx receipt clear`.
+/// Decides whether `tx status` and `tx receipt clear` may run settlement steps
+/// for a protected profile.
 ///
-/// The signed policy loads compare-only over an empty window image, so the
-/// check writes no pin and hydrates no state. A verb runs settlement steps on
-/// `Ok(Some(_))` only, with clients built from `profile`, whose primary and
-/// oracle hosts the record binds.
+/// The caller runs them on `Ok(Some(_))` only, with clients built from
+/// `profile`: the record binds the hosts of its primary and its witness.
 ///
-/// Returns `Ok(None)` when the profile holds no enablement record: the
-/// verified policy has no `[mainnet]` table, or the owner key or the signed
-/// policy does not load and the installation holds no enablement nonce.
+/// The policy loads over an empty window and compares its pin without writing
+/// one, so this check changes no state.
+///
+/// `Ok(None)` means that the installation holds no enablement: the policy has
+/// no `[protections]` or `[mainnet]` table, or the policy does not load and no
+/// enablement nonce exists.
 ///
 /// # Errors
 ///
-/// - `policy.engine_unavailable` when the owner key does not load on an
-///   installation that holds or cannot read its enablement nonce.
-/// - The load's own `policy.*` code, such as
-///   `policy.owner_signature_invalid`, when the signed policy does not load on
-///   such an installation.
-/// - `profile.mainnet_enablement_invalid` when the policy has a `[mainnet]`
-///   table and [`verify_enablement`] refuses.
+/// - `policy.engine_unavailable`, or the load's own `policy.*` code, when the
+///   policy does not load and a nonce exists or cannot be read.
+/// - `profile.protections_enablement_invalid` when the enablement does not
+///   verify.
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
-///
-/// [`verify_enablement`]: stellar_agent_core::mainnet::enablement::verify_enablement
-pub(crate) fn settlement_enablement(
+pub(super) fn settlement_enablement(
     verb: &str,
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
     profile: &Profile,
     window_path: &std::path::Path,
 ) -> Result<Option<EnablementRecord>, Envelope<()>> {
-    use stellar_agent_core::mainnet::enablement::{
-        has_enablement_nonce, read_enablement_nonce, verify_enablement,
-    };
     use stellar_agent_core::policy::v1::PolicyStateStore;
     use stellar_agent_core::policy::v1::verified::{PinMode, PolicyLoad, load_verified_policy};
+    use stellar_agent_core::protected::enablement::{
+        has_enablement_nonce, read_enablement_nonce, verify_enablement,
+    };
     let loaded = resolve_owner_key(verb, profile)
-        .map_err(|message| {
-            let error = EngineLoadError::from(message);
-            Envelope::<()>::err_raw(error.code(), error.to_string())
-        })
+        .map_err(|message| Envelope::<()>::err_raw("policy.engine_unavailable", message))
         .and_then(|owner| {
             load_verified_policy(
                 &PolicyLoad {
@@ -611,16 +469,15 @@ pub(crate) fn settlement_enablement(
         });
     let verified = match loaded {
         Ok(verified) => verified,
-        // An installation without an enablement nonce was never enabled, so
-        // its load failure leaves it without a record. Every other load
-        // failure refuses with its own code.
+        // Without a nonce this installation holds no enablement now. With one,
+        // a policy that does not load must not pass as "not enabled".
         Err(_) if matches!(has_enablement_nonce(profile), Ok(false)) => return Ok(None),
         Err(refusal) => return Err(refusal),
     };
-    if verified.mainnet().is_none() {
+    if verified.protections().is_none() {
         return Ok(None);
     }
-    let profiles_dir = crate::common::mainnet_write::mainnet_profiles_dir()
+    let profiles_dir = crate::common::protected_write::protected_profiles_dir()
         .map_err(|error| Envelope::<()>::err(&error))?;
     verify_enablement(
         &verified,
@@ -634,153 +491,47 @@ pub(crate) fn settlement_enablement(
     .map_err(|error| Envelope::<()>::err(&WalletError::Validation(error)))
 }
 
-/// Requires a built engine to carry a verified policy with a `[mainnet]`
-/// table and an enablement, and returns that table with the policy.
+/// Requires the table that carries the owner's protections.
 ///
-/// # Errors
-///
-/// `network.mainnet_write_forbidden` with the message naming the missing
-/// precondition and the ceremony step that supplies it.
-fn mainnet_policy_from(
+/// The builder has verified the enablement of a selected policy with a table.
+/// Only a mainnet policy verifies without one, so the refusal names mainnet.
+fn protected_policy_from(
     built: BuiltPolicyEngine,
     verb: &str,
-) -> Result<MainnetPolicy, Envelope<()>> {
-    let BuiltPolicyEngine {
-        engine: _,
-        verified,
-        enablement,
-        policy_path: _,
-    } = built;
-    let Some((verified, body)) = verified.and_then(|verified| {
-        let body = verified.mainnet()?.clone();
-        Some((verified, body))
-    }) else {
-        return Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
-            format!(
-                "{verb} on mainnet requires a signed policy with a [mainnet] table; run profile \
-                 enable-mainnet, complete the [mainnet] table, then run profile sign-policy"
-            ),
-        ));
-    };
-    let Some(enablement) = enablement else {
-        return Err(Envelope::<()>::err_raw(
-            MAINNET_WRITE_FORBIDDEN,
-            format!(
-                "{verb} on mainnet requires the profile's mainnet enablement; run profile \
-                 enable-mainnet, then profile sign-policy"
-            ),
-        ));
-    };
-    Ok(MainnetPolicy {
-        verified,
-        body,
-        enablement,
-    })
+    profile_name: &str,
+) -> Result<ProtectedPolicy, Envelope<()>> {
+    built
+        .verified
+        .zip(built.enablement)
+        .and_then(|(verified, enablement)| {
+            let body = verified.protections()?.clone();
+            Some(ProtectedPolicy {
+                verified,
+                body,
+                enablement,
+            })
+        })
+        .ok_or_else(|| {
+            Envelope::<()>::err_raw(
+                "network.mainnet_write_forbidden",
+                format!(
+                    "{verb} on mainnet requires a signed policy with a [protections] or \
+                     [mainnet] table. Enroll a passkey in version 2 rules, then run `{}` \
+                     (alias profile enable-mainnet). Add --rotate for an existing installation.",
+                    stellar_agent_core::profile::name::enable_protections_command(profile_name)
+                ),
+            )
+        })
 }
 
-/// The wire code of a refused mainnet write.
-const MAINNET_WRITE_FORBIDDEN: &str = "network.mainnet_write_forbidden";
-
-/// Returns `args` with `"total_fee_stroops"` set to `fee` as a JSON number.
+/// Evaluates the operator policy for a write on a protected profile.
 ///
-/// The full-mode argument maps, and those of `pay --build-only` and
-/// `claim --build-only`, carry the unsigned envelope's total fee, the value
-/// `minimum_reserve` adds to the debit. The decoder of a staged
-/// envelope writes the same key with the same type.
-#[must_use]
-pub(crate) fn with_total_fee(mut args: serde_json::Value, fee: u32) -> serde_json::Value {
-    if let Some(map) = args.as_object_mut() {
-        map.insert("total_fee_stroops".to_owned(), serde_json::Value::from(fee));
-    }
-    args
-}
-
-/// The total fee of an unsigned version 1 transaction envelope, `tx.fee`.
+/// `Allow` lets the wallet sign with policy authority. `RequireApproval` obliges
+/// the caller to run the confirmation, under the lifetime of the rule. A denial
+/// and an unknown decision are errors and grant nothing.
 ///
-/// # Errors
-///
-/// `protocol.xdr_codec_failed` when `envelope_xdr` is not a version 1
-/// transaction envelope.
-pub(crate) fn envelope_total_fee(
-    envelope_xdr: &str,
-) -> Result<u32, stellar_agent_core::error::WalletError> {
-    use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
-    let codec = |detail: String| {
-        stellar_agent_core::error::WalletError::Protocol(
-            stellar_agent_core::error::ProtocolError::XdrCodecFailed { detail },
-        )
-    };
-    match TransactionEnvelope::from_xdr_base64(
-        envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    )
-    .map_err(|e| codec(e.to_string()))?
-    {
-        TransactionEnvelope::Tx(tx) => Ok(tx.tx.fee),
-        _ => Err(codec(
-            "the built envelope is not a version 1 transaction envelope".to_owned(),
-        )),
-    }
-}
-
-/// The cap a mainnet summary shows: the tighter of the profile's classic fee
-/// cap and the signed one, the cap [`check_classic_fee_cap_signed`] enforces.
-///
-/// [`check_classic_fee_cap_signed`]: stellar_agent_network::fees::check_classic_fee_cap_signed
-pub(crate) use stellar_agent_network::fees::effective_classic_fee_cap;
-
-/// A mainnet policy verdict: the decisions a mainnet write proceeds under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MainnetVerdict {
-    /// The policy allows the write without a confirmation ceremony.
-    Allow,
-    /// The policy requires approval; the confirmation lives `ttl_ms`.
-    RequireApproval {
-        /// The approval lifetime the evaluated rule permits, in milliseconds.
-        ttl_ms: u64,
-    },
-}
-
-impl MainnetVerdict {
-    /// The policy decision the submission's audit rows carry.
-    ///
-    /// The arms are those of the MCP server's dispatch outcome: an allow
-    /// records `Allow`, an approval requirement records `RequireApproval`.
-    #[must_use]
-    pub(crate) fn audit_decision(self) -> stellar_agent_core::audit_log::PolicyDecision {
-        match self {
-            Self::Allow => stellar_agent_core::audit_log::PolicyDecision::Allow,
-            Self::RequireApproval { .. } => {
-                stellar_agent_core::audit_log::PolicyDecision::RequireApproval
-            }
-        }
-    }
-}
-
-/// What a mainnet policy evaluation decided and sized.
-pub(crate) struct MainnetEvaluation {
-    /// The decision the write proceeds under.
-    pub(crate) verdict: MainnetVerdict,
-    /// The provenance-bearing decision; its value effects are the
-    /// recorder's legs.
-    pub(crate) decision: MainnetDecision,
-}
-
-/// Evaluates operator policy for a mainnet write, with the inputs of
-/// [`evaluate_value_moving_policy`].
-///
-/// Allow grants policy authority. An approval requirement runs confirmation
-/// under the rule's lifetime. A denial grants no authority.
-///
-/// The evaluation reads one instant, sampled through [`policy_now_ms`], and
-/// covers the [`EvaluationScope::Classic`] scope of a write whose authority
-/// binds to its own transaction.
-///
-/// # Errors
-///
-/// Typed denial, engine, and clock refusals travel to the CLI boundary.
-/// An unknown decision returns an internal authority error.
+/// The evaluation gets no counterparty cache, because a protected policy may
+/// not contain a home-domain rule.
 #[allow(
     clippy::result_large_err,
     reason = "the shared authority refusal preserves typed gate errors"
@@ -789,7 +540,7 @@ pub(crate) struct MainnetEvaluation {
     clippy::too_many_arguments,
     reason = "the evaluation requires the policy, tool, arguments, and account views"
 )]
-pub(crate) fn evaluate_mainnet_policy(
+pub(crate) fn evaluate_protected_policy(
     policy: &VerifiedPolicy,
     profile: &Profile,
     tool_name: &'static str,
@@ -798,20 +549,17 @@ pub(crate) fn evaluate_mainnet_policy(
     policy_args: &serde_json::Value,
     account_view: Option<&dyn AccountReservesView>,
     identity_view: Option<&dyn AccountIdentityView>,
-) -> Result<
-    MainnetEvaluation,
-    stellar_agent_network::mainnet::authority::AuthorityRefusal<WalletError>,
-> {
-    use stellar_agent_network::mainnet::authority::{AuthorityRefusal, MainnetAuthority};
-    let tool_descriptor = value_descriptor(tool_name, value_kind, chain_id);
+) -> Result<ProtectedEvaluation, CliAuthorityRefusal> {
+    use stellar_agent_network::checked::authority::ProtectedAuthority;
+    let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let decision = policy_now_ms()
-        .map_err(MainnetRefusal::Clock)
+        .map_err(ProtectedRefusal::Clock)
         .and_then(|now_ms| {
-            evaluate_mainnet(
+            evaluate_protected(
                 policy,
                 EvaluationScope::Classic,
                 now_ms,
-                MainnetEvaluationRequest {
+                ProtectedEvaluationRequest {
                     chain_id,
                     tool: &tool_descriptor,
                     args: policy_args,
@@ -826,10 +574,10 @@ pub(crate) fn evaluate_mainnet_policy(
             )
         })
         .and_then(|decision| refuse_uncovered_floor(policy, decision, account_view))
-        .map_err(AuthorityRefusal::Refusal)?;
+        .map_err(CliAuthorityRefusal::Refusal)?;
     let verdict = match decision.decision() {
-        Decision::Allow => MainnetVerdict::Allow,
-        Decision::RequireApproval(_) => MainnetVerdict::RequireApproval {
+        Decision::Allow => ProtectedVerdict::Allow,
+        Decision::RequireApproval(_) => ProtectedVerdict::RequireApproval {
             ttl_ms: decision.governing_ttl_ms(),
         },
         _ => {
@@ -837,152 +585,38 @@ pub(crate) fn evaluate_mainnet_policy(
                 clippy::unwrap_used,
                 reason = "the factory rejects every decision except Allow and RequireApproval, which are matched above"
             )]
-            let error = MainnetAuthority::from_decision(&decision, None).unwrap_err();
-            return Err(AuthorityRefusal::Internal(error));
+            let error = ProtectedAuthority::from_decision(&decision, None).unwrap_err();
+            return Err(CliAuthorityRefusal::Internal(error));
         }
     };
-    Ok(MainnetEvaluation { verdict, decision })
-}
-
-/// The observed source facts of a classic mainnet `tool_name` evaluation:
-/// `Some` when the first rule matching the tool carries a balance floor.
-/// The read runs before [`evaluate_mainnet_policy`] samples its instant.
-///
-/// # Errors
-///
-/// The readiness, account read, and native exposure refusals of
-/// [`FloorSource::read`].
-pub(crate) async fn mainnet_floor_source(
-    context: &MainnetWriteContext,
-    client: &stellar_agent_network::StellarRpcClient,
-    policy: &VerifiedPolicy,
-    tool_name: &'static str,
-    source: &str,
-) -> Result<Option<FloorSource>, WalletError> {
-    mainnet_floor_source_requesting(context, client, policy, tool_name, source, &[]).await
-}
-
-pub(crate) struct FloorRequest<'a> {
-    pub(crate) client: &'a stellar_agent_network::StellarRpcClient,
-    pub(crate) profile: &'a Profile,
-    pub(crate) profile_name: &'a str,
-    pub(crate) chain_id: &'a str,
-    pub(crate) tool_name: &'static str,
-    pub(crate) source: &'a str,
-    pub(crate) trustline_assets: &'a [stellar_agent_network::Asset],
+    Ok(ProtectedEvaluation { verdict, decision })
 }
 
 #[cfg(test)]
 #[path = "../../../stellar-agent-network/tests/support/classic_floor_cases.rs"]
 mod classic_floor_cases;
 
-async fn read_floor_source(
-    engine: &PolicyEngineV1,
-    request: FloorRequest<'_>,
-) -> Result<Option<FloorSource>, WalletError> {
-    let tool = value_descriptor(
-        request.tool_name,
-        ToolValueKind::MovesValue,
-        request.chain_id,
-    );
-    let store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
-        request.profile_name,
-    );
-    read_classic_floor(ClassicFloorRequest {
-        client: request.client,
-        source: request.source,
-        trustline_assets: request.trustline_assets,
-        store: &store,
-        profile: request.profile,
-        engine,
-        tools: &[tool],
-        deadline: stellar_agent_network::operational::readiness_deadline(),
-    })
-    .await
-    .map_err(WalletError::from)
-}
-
-pub(crate) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
+pub(super) fn floor_error_envelope(err: &WalletError, verb: &str) -> Envelope<()> {
     crate::commands::submission_record::policy_denial_envelope(err, verb)
         .unwrap_or_else(|| Envelope::<()>::err(err))
 }
 
-pub(crate) async fn classic_floor_source(
-    engine: Option<&PolicyEngineV1>,
-    client: &stellar_agent_network::StellarRpcClient,
-    profile: &Profile,
-    profile_name: &str,
-    chain_id: &str,
-    tool_name: &'static str,
-    source: &str,
-) -> Result<Option<FloorSource>, WalletError> {
-    classic_floor_source_requesting(
-        engine,
-        FloorRequest {
-            client,
-            profile,
-            profile_name,
-            chain_id,
-            tool_name,
-            source,
-            trustline_assets: &[],
-        },
-    )
-    .await
-}
+#[cfg(test)]
+use stellar_agent_network::policy_state::{
+    FloorRequest, read_floor_source as classic_floor_source_requesting,
+};
 
-pub(crate) async fn classic_floor_source_requesting(
-    engine: Option<&PolicyEngineV1>,
-    request: FloorRequest<'_>,
-) -> Result<Option<FloorSource>, WalletError> {
-    let Some(engine) = engine else {
-        return Ok(None);
-    };
-    read_floor_source(engine, request).await
-}
-
-/// [`mainnet_floor_source`] whose account read also requests the trustlines
-/// of `trustline_assets`.
-///
-/// # Errors
-///
-/// The errors of [`mainnet_floor_source`].
-pub(crate) async fn mainnet_floor_source_requesting(
-    context: &MainnetWriteContext,
-    client: &stellar_agent_network::StellarRpcClient,
-    policy: &VerifiedPolicy,
-    tool_name: &'static str,
-    source: &str,
-    trustline_assets: &[stellar_agent_network::Asset],
-) -> Result<Option<FloorSource>, WalletError> {
-    read_floor_source(
-        &policy.engine(),
-        FloorRequest {
-            client,
-            profile: context.profile(),
-            profile_name: context.profile_name(),
-            chain_id: context.chain().caip2_str(),
-            tool_name,
-            source,
-            trustline_assets,
-        },
-    )
-    .await
-}
-
-/// The refusal of a policy evaluation whose instant cannot be read.
 pub(crate) fn clock_refusal(error: &WalletLifecycleError) -> Envelope<()> {
     Envelope::<()>::err(&WalletError::WalletState(WalletStateError::clock_error(
         error,
     )))
 }
 
-/// The one instant an off-mainnet policy evaluation reads.
+/// One instant for the whole evaluation, so its windows and expiries agree.
 fn evaluation_instant() -> Result<u64, Envelope<()>> {
     policy_now_ms().map_err(|error| clock_refusal(&error))
 }
 
-/// The refusal of a policy decision this build does not know.
 fn unexpected_decision() -> Envelope<()> {
     Envelope::<()>::err_raw(
         "policy.unexpected_decision",
@@ -990,56 +624,14 @@ fn unexpected_decision() -> Envelope<()> {
     )
 }
 
-/// The descriptor of a value-moving tool the CLI gates on `chain_id`.
-fn value_descriptor(
-    tool_name: &'static str,
-    value_kind: ToolValueKind,
-    chain_id: &str,
-) -> ToolDescriptor {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
-    tool_descriptor
-}
-
-/// Resolves the operator's owner **PUBLIC** key, as stored, for
-/// `profile_name`, for `PolicyEngineV1`'s owner-signature verification step
-/// only.
+/// Reads the stored owner public key that verifies the policy signature.
 ///
-/// This function supplies a PUBLIC key exclusively. It is used solely to
-/// verify the operator's ed25519 signature over the policy document; there is
-/// no file-based owner **seed**/secret-key source anywhere in this codebase,
-/// and there must never be one — owner seeds are only ever read from the OS
-/// keyring (`enroll-owner-key`) or a `--secret-env` variable at signing time
-/// (`profile sign-policy`), never from a caller-supplied file path at
-/// verification time.
+/// Whoever replaces this key can sign a policy, so a release reads it from the
+/// OS keyring only. `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` works in test builds
+/// alone, and the returned source marks a key that came from that file.
 ///
-/// # Test-only file override
-///
-/// When the environment variable `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` is
-/// set, the owner public key is read from the file at that path instead of
-/// the OS keyring. This branch is gated behind
-/// `#[cfg(any(test, feature = "test-helpers"))]`: production release builds
-/// never compile this branch, so `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` has no
-/// effect in a released binary — this closes the env-injection
-/// owner-key-swap surface for the policy-signature verification path. Absent
-/// the env var (or outside a test/`test-helpers` build), this function reads
-/// the owner public key from the OS keyring exactly as production always has.
-///
-/// The caller accepts only a G-strkey and refuses older base64 entries.
-/// The source tracks whether the key came from the keyring or the test file.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` — naming `verb` and carrying no
-/// secret material — when the file (test-only path) or keyring (production
-/// path) cannot be read.
+/// A source for the owner's secret key must never be added here: the check of
+/// a signature needs the public key alone.
 fn owner_pubkey_raw(
     profile_name: &str,
     verb: &str,
@@ -1086,96 +678,85 @@ fn owner_pubkey_raw(
         .map_err(|e| failure(e, KeyringOperation::Read))
 }
 
-/// Builds the `stellar_pay` policy args the dispatch gate derives the value
-/// descriptor from.
-///
-/// Single source of truth shared by the `pay` verb call site and its parity
-/// tests, byte-identical to the `stellar_pay` MCP twin's dispatch args: the
-/// resolved amount as a decimal stroop string, the raw (unreformatted)
-/// caller-supplied asset string (`derive_value_class` normalises it), and the
-/// destination.
-#[must_use]
-pub(crate) fn pay_policy_args(
-    amount_stroops: i64,
-    asset_raw: &str,
-    destination: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "amount_stroops": amount_stroops.to_string(),
-        "asset": asset_raw,
-        "destination": destination,
-    })
+fn args_object<const N: usize>(
+    entries: [(&'static str, serde_json::Value); N],
+) -> serde_json::Map<String, serde_json::Value> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
 }
 
-/// Builds the `stellar_create_account` policy args for sponsored `create`.
-///
-/// `derive_value_class` forces the asset to native for account creation, so
-/// only the resolved starting balance (decimal stroop string) and the
-/// destination are supplied. Shared by the verb call site and its parity tests.
+#[cfg(test)]
+pub(crate) use stellar_agent_network::policy_view::{
+    create_policy_args, pay_policy_args, with_total_fee,
+};
+
+/// The policy arguments of a claim. Each spelling of the id is derived from the
+/// ledger id, so all of them name the same balance.
 #[must_use]
-pub(crate) fn create_policy_args(
-    starting_balance_stroops: i64,
-    destination: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "starting_balance_stroops": starting_balance_stroops.to_string(),
-        "destination": destination,
-        "memo_kind": "none",
-        "memo": null,
-    })
+pub(crate) fn claim_policy_args(
+    id: &stellar_xdr::ClaimableBalanceId,
+) -> serde_json::Map<String, serde_json::Value> {
+    let (hex, strkey) = stellar_agent_core::envelope_decode::claimable_balance_ids(id);
+    args_object([
+        ("balance_id", hex.clone().into()),
+        ("balance_id_hex72", hex.into()),
+        ("balance_id_strkey", strkey.into()),
+    ])
 }
 
-/// Builds the `stellar_claim` policy args.
-///
-/// `derive_value_class` ignores the args for `stellar_claim` (a claim is always
-/// a non-debit `Claim` leg); the balance id is carried for audit parity with
-/// the MCP twin. Shared by the verb call site and its parity tests.
+/// The policy arguments of a trustline. It debits nothing, so the policy sizes
+/// the asset alone. `from` is there to match the MCP tool's arguments.
 #[must_use]
-pub(crate) fn claim_policy_args(balance_id: &str) -> serde_json::Value {
-    serde_json::json!({ "balance_id": balance_id })
+pub(crate) fn trustline_policy_args(
+    from: &str,
+    asset: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    args_object([("from", from.into()), ("asset", asset.into())])
 }
 
-/// Builds the `stellar_trustline` / `stellar_trustline_commit` policy args.
+/// Returns the value effects of an allowed call, and refuses everything else.
 ///
-/// `derive_value_class` reads only the `asset` field for the trustline arm
-/// (a `Trustline` leg carries no debit); `from` is carried for audit parity
-/// with the MCP `stellar_trustline` twin's dispatch args, which supplies
-/// `{chain_id, from, asset}` (`chain_id` is applied separately via
-/// [`ToolDescriptor::chain_id`](stellar_agent_core::policy::ToolDescriptor),
-/// so it is not duplicated here). Shared by the `trustline` CLI verb call
-/// site and its parity tests.
-#[must_use]
-pub(crate) fn trustline_policy_args(from: &str, asset: &str) -> serde_json::Value {
-    serde_json::json!({ "from": from, "asset": asset })
+/// `include_mcp_approval_hint` is for verbs that have a two-phase approval on
+/// the MCP server.
+fn evaluation_to_result(
+    result: Result<stellar_agent_core::policy::Evaluation, stellar_agent_core::policy::PolicyError>,
+    verb: &str,
+    include_mcp_approval_hint: bool,
+) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
+    match result {
+        Ok(evaluation) => match evaluation.decision {
+            Decision::Allow => Ok(evaluation.value_effects),
+            Decision::Deny(reason) => Err(denial_envelope(&reason, verb)),
+            Decision::RequireApproval(_) => {
+                let message = if include_mcp_approval_hint {
+                    format!(
+                        "{verb} operation requires approval; use the MCP server for two-phase approval"
+                    )
+                } else {
+                    format!("{verb} operation requires approval")
+                };
+                Err(Envelope::<()>::err_raw("policy.approval_required", message))
+            }
+            _ => Err(unexpected_decision()),
+        },
+        Err(e) => Err(render_authority_refusal(
+            verb,
+            CliAuthorityRefusal::Refusal(ProtectedRefusal::Engine(e)),
+        )),
+    }
 }
 
-/// Evaluates operator policy for `pay`, `claim`, sponsored `accounts create`,
-/// and `trustline` through [`PolicyEngine::evaluate_full`].
+/// Evaluates the operator policy for a classic write.
 ///
-/// Constructs the [`ToolDescriptor`] from `tool_name`, `value_kind`, and
-/// `chain_id`, then evaluates `policy_args` against `profile`.
-/// On [`Decision::Allow`], returns `Ok(value_effects)` with the value descriptor
-/// derived from `policy_args`. A value-moving allow carries `Some`; a
-/// read-only allow or the Noop engine carries `None`. Callers record exactly
-/// the legs the gate evaluated. Other outcomes return `Err(envelope)` with a
-/// rendered refusal. V1 denials carry the same wire code as the corresponding
-/// MCP tool for the same rule.
+/// The returned effects are what the gate sized. The caller must record these
+/// and derive no others, so that the caps and the audit row count the same
+/// value. The no-op engine sizes nothing and yields `None`.
 ///
-/// Callers render the envelope with their own `print_error` (JSON vs table)
-/// and exit `1`.
-///
-/// All four verbs supply the operating source as `account_view`, matching
-/// their MCP twins. A matched balance floor supplies an observed read with
-/// retained reservations; otherwise the caller supplies its original account view.
-/// Only `pay` supplies a destination-derived `identity_view` when available.
-/// Claim, sponsored creation, and trustline pass `None` for identity.
-/// Trustline includes the requested trustline in its source read.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
+/// `account_view` is the operating account. `identity` is the destination
+/// account with the counterparty cache; only a payment has one. A denial has
+/// the same code as in the MCP tool.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors evaluate_full's parameter set (engine, profile, descriptor \
@@ -1184,7 +765,7 @@ pub(crate) fn trustline_policy_args(from: &str, asset: &str) -> serde_json::Valu
               hide the per-call-site view-population contract this function's \
               rustdoc documents (which view is Some/None per verb)"
 )]
-pub(crate) fn evaluate_value_moving_policy(
+pub(super) fn evaluate_value_moving_policy(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,
@@ -1193,67 +774,36 @@ pub(crate) fn evaluate_value_moving_policy(
     policy_args: &serde_json::Value,
     verb: &str,
     account_view: Option<&dyn AccountReservesView>,
-    identity_view: Option<&dyn AccountIdentityView>,
+    identity: Option<(&dyn AccountIdentityView, Option<&CounterpartyCacheSnapshot>)>,
 ) -> Result<Option<stellar_agent_core::policy::v1::ValueEffects>, Envelope<()>> {
-    let tool_descriptor = value_descriptor(tool_name, value_kind, chain_id);
+    let tool_descriptor = tool_descriptor(tool_name, value_kind, chain_id);
     let now_ms = evaluation_instant()?;
 
-    match policy_engine.evaluate_full(
-        &tool_descriptor,
-        policy_args,
-        profile,
-        account_view,
-        identity_view,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(evaluation.value_effects),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!(
-                    "{verb} operation requires approval; use the MCP server for two-phase approval"
-                ),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_full(
+            &tool_descriptor,
+            policy_args,
+            profile,
+            account_view,
+            identity.map(|(view, _)| view),
+            identity
+                .and_then(|(_, cache)| cache)
+                .map(|cache| cache as &dyn CounterpartyCacheView),
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        true,
+    )
 }
 
-/// Evaluates operator policy for `trade` and `vault` using a supplied value
-/// descriptor, matching the MCP DeFi tools'
-/// `WalletServer::dispatch_gate_with_value` mechanism.
+/// Evaluates the operator policy for a DeFi write whose value the caller has
+/// derived from the requirements it signs.
 ///
-/// Constructs the same [`ToolDescriptor`] shape as
-/// [`evaluate_value_moving_policy`], with `ToolValueKind::MovesValue` and the
-/// selected `chain_id`. Evaluates through [`PolicyEngine::evaluate_with_value_full`]
-/// using the caller-supplied `value_class`. The CLI derives this descriptor
-/// from the same parsed requirements it signs. Returns `Ok(())` on
-/// [`Decision::Allow`]; returns `Err(envelope)` for every other outcome,
-/// mirroring the `evaluate_value_moving_policy` deny messages verbatim so a
-/// V1-engine deny produces the identical wire code the MCP twin returns for
-/// the same rule. The approval-required message names only the requirement,
-/// because the MCP server has no approval path for `trade` or `vault`.
-///
-/// Callers render the envelope with their own `print_error` (JSON vs table)
-/// and exit `1`.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
-pub(crate) fn evaluate_value_moving_policy_with_value(
+/// The caller must record the same `value_class`. The refusal names no MCP
+/// approval, because the server has none for these verbs.
+pub(super) fn evaluate_value_moving_policy_with_value(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,
@@ -1262,79 +812,35 @@ pub(crate) fn evaluate_value_moving_policy_with_value(
     value_class: stellar_agent_core::policy::v1::ValueClass,
     verb: &str,
 ) -> Result<(), Envelope<()>> {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind: ToolValueKind::MovesValue,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
+    let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::MovesValue, chain_id);
 
-    // Dispatch through the value-surfacing method so no production dispatch path
-    // calls the decision-only `evaluate_with_value` view. The caller supplies the
-    // value descriptor and retains it for its own audit row (single-decode
-    // invariant), so the effects the engine echoes here are not re-read.
     let now_ms = evaluation_instant()?;
-    match policy_engine.evaluate_with_value_full(
-        &tool_descriptor,
-        policy_args,
-        profile,
-        value_class,
-        None,
-        None,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(()),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!("{verb} operation requires approval"),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_with_value_full(
+            &tool_descriptor,
+            policy_args,
+            profile,
+            value_class,
+            None,
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        false,
+    )
+    .map(|_| ())
 }
 
-/// Evaluates operator policy for a call whose value effect cannot be sized —
-/// an envelope [`stellar_agent_core::envelope_decode::decode_authoritative_args`]
-/// could not classify into a sized shape (staged `--sign-only` /
-/// `--submit-only` XDR the decoder does not recognise).
+/// Evaluates the operator policy for an envelope whose value cannot be sized.
 ///
-/// Mirrors the MCP `stellar_sep43_sign_transaction` / `stellar_sep43_sign_auth_entry`
-/// opaque-signing posture exactly: builds a [`ToolDescriptor`] with
-/// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue` —
-/// [`PolicyEngineV1`]'s population guard debug-asserts a `MovesValue`
-/// descriptor always carries a resolved [`stellar_agent_core::policy::v1::ValueClass::Value`],
-/// so an opaque call must use the `OpaqueSign` tool-kind instead) and
-/// evaluates through [`PolicyEngine::evaluate_with_value_full`] with
-/// `ValueClass::Opaque(reason)`. Under a matched value rule this denies
-/// `policy.deny.unsizable_value_effect` unless the rule sets
-/// `allow_opaque_signing = true` — the same code, the same rule flag, no new
-/// taxonomy.
-///
-/// Returns `Ok(())` on [`Decision::Allow`]; returns `Err(envelope)` — a
-/// fully-rendered refusal envelope — for every other outcome, mirroring
-/// [`evaluate_value_moving_policy`]'s refusal-message shapes verbatim.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
-pub(crate) fn evaluate_opaque_signing_policy(
+/// Under a rule that limits value this is denied with
+/// `policy.deny.unsizable_value_effect`, unless the rule sets
+/// `allow_opaque_signing`. The tool kind must stay `OpaqueSign`: `MovesValue`
+/// promises the engine a sized value.
+pub(super) fn evaluate_opaque_signing_policy(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
     tool_name: &'static str,
@@ -1342,58 +848,29 @@ pub(crate) fn evaluate_opaque_signing_policy(
     reason: stellar_agent_core::policy::v1::OpaqueReason,
     verb: &str,
 ) -> Result<(), Envelope<()>> {
-    let reg = McpToolRegistration {
-        name: tool_name,
-        destructive_hint: true,
-        read_only_hint: false,
-        chain_id_required: true,
-        value_kind: ToolValueKind::OpaqueSign,
-    };
-    let mut tool_descriptor = ToolDescriptor::from_registration(&reg);
-    tool_descriptor.chain_id = chain_id.to_owned();
+    let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::OpaqueSign, chain_id);
 
-    // No structured args are available — the envelope did not decode into a
-    // recognised shape, so there is nothing to carry beyond the opaque
-    // classification itself.
     let policy_args = serde_json::json!({});
     let now_ms = evaluation_instant()?;
 
-    match policy_engine.evaluate_with_value_full(
-        &tool_descriptor,
-        &policy_args,
-        profile,
-        stellar_agent_core::policy::v1::ValueClass::Opaque(reason),
-        None,
-        None,
-        None,
-        None,
-        None,
-        now_ms,
-    ) {
-        Ok(evaluation) => match evaluation.decision {
-            Decision::Allow => Ok(()),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
-            Decision::RequireApproval(_) => Err(Envelope::<()>::err_raw(
-                "policy.approval_required",
-                format!(
-                    "{verb} operation requires approval; use the MCP server for two-phase approval"
-                ),
-            )),
-            _ => Err(unexpected_decision()),
-        },
-        Err(e) => Err(Envelope::<()>::err_raw(
-            "policy.engine_required",
-            format!("{e}"),
-        )),
-    }
+    evaluation_to_result(
+        policy_engine.evaluate_with_value_full(
+            &tool_descriptor,
+            &policy_args,
+            profile,
+            stellar_agent_core::policy::v1::ValueClass::Opaque(reason),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        ),
+        verb,
+        true,
+    )
+    .map(|_| ())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1404,6 +881,7 @@ mod tests {
         reason = "test-only fixture construction"
     )]
 
+    use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
     use super::*;
@@ -1450,15 +928,7 @@ mod tests {
     ) {
         let engine = build_v1_policy_engine(verb, &profile.policy.engine, profile, profile_name)
             .expect("policy engine must rebuild for the record step");
-        let reg = McpToolRegistration {
-            name: tool_name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        };
-        let mut descriptor = ToolDescriptor::from_registration(&reg);
-        descriptor.chain_id = chain_id.to_owned();
+        let descriptor = tool_descriptor(tool_name, ToolValueKind::MovesValue, chain_id);
         let entries = engine
             .record_confirmed(&descriptor, profile, &ValueClass::Value(effects.clone()))
             .expect("the engine must account for the action");
@@ -1477,7 +947,7 @@ mod tests {
 
     // ── Noop path ────────────────────────────────────────────────────────────
 
-    /// A Noop profile without an enrolled owner allows every testnet verb.
+    /// A Noop profile without an enrolled owner builds its engine for every verb.
     #[test]
     #[serial_test::serial]
     fn noop_engine_succeeds_for_all_verbs() {
@@ -1753,9 +1223,8 @@ mod tests {
     // `engine_derives_descriptor_and_denies_over_cap_pay`), rather than through
     // `build_v1_policy_engine`'s keyring/file-backed loader. The `policy_args`
     // literals below MUST stay byte-for-byte in sync with the shapes built by
-    // `crate::commands::pay::evaluate_pay_policy`,
-    // `crate::commands::claim::evaluate_claim_policy`, and
-    // `crate::commands::accounts::create::evaluate_create_policy` — that
+    // `stellar_agent_network::policy_view::pay_policy_args`,
+    // `claim_policy_args`, and `create_policy_args` — that
     // identity is exactly what proves the CLI verb gates like its MCP twin.
 
     use stellar_agent_core::policy::DenyReason;
@@ -1945,7 +1414,7 @@ decision = "allow"
                     .expect("parsed memo");
             // Both halves read this one map: the comparison pins the core
             // derivation, and each surface's own map has its own test.
-            let mut policy_args = pay_policy_args(amount, "native", PARITY_DEST_G);
+            let mut policy_args = Value::Object(pay_policy_args(amount, "native", PARITY_DEST_G));
             memo.insert_policy_fields(&mut policy_args);
             let cli_result = evaluate_value_moving_policy(
                 cli.as_ref(),
@@ -2000,8 +1469,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_pay", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        // Mirrors `crate::commands::pay::evaluate_pay_policy`'s policy_args shape.
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2036,7 +1505,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_pay", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        let policy_args = pay_policy_args(1_500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(1_500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2085,7 +1555,7 @@ decision = "allow"
             "stellar_pay",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &pay_policy_args(10_000_000, "native", PARITY_DEST_G),
+            &serde_json::Value::Object(pay_policy_args(10_000_000, "native", PARITY_DEST_G)),
             "pay",
             None,
             None,
@@ -2105,9 +1575,7 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_create_account", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        // Mirrors `crate::commands::accounts::create::evaluate_create_policy`'s
-        // policy_args shape.
-        let policy_args = create_policy_args(500_000_000, PARITY_DEST_G);
+        let policy_args = serde_json::Value::Object(create_policy_args(500_000_000, PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2149,7 +1617,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = per_tx_cap_engine("stellar_create_account", 1_000_000_000); // 100 XLM cap
         let profile = parity_profile();
-        let policy_args = create_policy_args(1_500_000_000, PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(create_policy_args(1_500_000_000, PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2180,9 +1649,17 @@ decision = "allow"
         // is equally not-applicable for the same reason.
         let engine = per_tx_cap_engine("stellar_claim", 1_000_000_000);
         let profile = parity_profile();
-        // Mirrors `crate::commands::claim::evaluate_claim_policy`'s policy_args
-        // shape.
-        let policy_args = claim_policy_args(&"0".repeat(72));
+        let policy_args = serde_json::Value::Object(claim_policy_args(
+            &stellar_xdr::ClaimableBalanceId::default(),
+        ));
+        assert_eq!(policy_args["balance_id"], "0".repeat(72));
+        assert_eq!(policy_args["balance_id_hex72"], policy_args["balance_id"]);
+        assert_eq!(
+            policy_args["balance_id_strkey"],
+            stellar_strkey::ClaimableBalance::V0([0; 32])
+                .to_string()
+                .as_str()
+        );
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2223,7 +1700,8 @@ decision = "allow"
         // with no legs rather than re-deriving them from args.
         let engine = stellar_agent_core::policy::NoopPolicyEngine;
         let profile = parity_profile();
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2273,7 +1751,9 @@ decision = "allow"
         };
         let engine = PolicyEngineV1::new(doc, "alice".to_owned());
         let profile = parity_profile();
-        let policy_args = claim_policy_args(&"0".repeat(72));
+        let policy_args = serde_json::Value::Object(claim_policy_args(
+            &stellar_xdr::ClaimableBalanceId::default(),
+        ));
         let result = evaluate_value_moving_policy(
             &engine,
             &profile,
@@ -2447,16 +1927,8 @@ decision = "allow"
     /// `identity_view` — the second view `pay`'s MCP twin supplies that
     /// `claim` / `accounts create` do not.
     ///
-    /// `home_domain_resolved` also requires `counterparty_cache` (a separate,
-    /// separately-scoped view — only `account_view` /
-    /// `identity_view` are named), so a fully-populated `identity_view` alone
-    /// cannot reach `Allow` here. The proof this test pins is narrower and
-    /// exact: with a populated `identity_view` the failure mode is
-    /// "counterparty_cache was not populated" (an unpopulated `identity_view`
-    /// would fail as "identity_view was not populated" instead) — and the
-    /// message embeds the resolved `"circle.com"` home_domain read FROM
-    /// `identity_view` — showing `identity_view` was genuinely consulted,
-    /// not merely non-`None`.
+    /// Without a captured cache the refusal names the missing cache and the
+    /// domain read from the destination account.
     #[test]
     #[serial_test::serial]
     fn pay_gate_home_domain_resolved_reads_identity_view() {
@@ -2465,7 +1937,8 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = home_domain_engine("stellar_pay");
         let profile = parity_profile();
-        let policy_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let policy_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let source_view = parity_account_view(1_000_000_000, 0, None);
         let dest_view = parity_account_view(1_000_000_000, 0, Some("circle.com"));
         let source_adapter = AccountViewAdapter::new(&source_view);
@@ -2479,12 +1952,10 @@ decision = "allow"
             &policy_args,
             "pay",
             Some(&source_adapter),
-            Some(&dest_adapter),
+            Some((&dest_adapter, None)),
         );
-        let err = result.expect_err(
-            "home_domain_resolved must still fail closed pending counterparty_cache \
-             (a separately-scoped view), not allow",
-        );
+        let err =
+            result.expect_err("home_domain_resolved must fail closed without a captured cache");
         let message = err
             .error
             .as_ref()
@@ -2514,7 +1985,10 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = minimum_reserve_engine("stellar_claim", 0);
         let profile = parity_profile();
-        let policy_args = with_total_fee(claim_policy_args(&"0".repeat(72)), 0);
+        let policy_args = with_total_fee(
+            claim_policy_args(&stellar_xdr::ClaimableBalanceId::default()),
+            0,
+        );
         let source_view = parity_account_view(0, 0, None);
         let source_adapter = AccountViewAdapter::new(&source_view);
         let result = evaluate_value_moving_policy(
@@ -2648,7 +2122,7 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let engine = home_domain_engine("stellar_trustline");
         let profile = parity_profile();
-        let policy_args = trustline_policy_args(PARITY_DEST_G, "native");
+        let policy_args = serde_json::Value::Object(trustline_policy_args(PARITY_DEST_G, "native"));
         let source_view = parity_account_view(1_000_000_000, 0, None);
         let source_adapter = AccountViewAdapter::new(&source_view);
         let result = evaluate_value_moving_policy(
@@ -2805,11 +2279,11 @@ decision = "allow"
             ("stellar_create_account", "accounts create"),
         ] {
             let args = |amount| {
-                if tool == "stellar_pay" {
+                serde_json::Value::Object(if tool == "stellar_pay" {
                     pay_policy_args(amount, "native", PARITY_DEST_G)
                 } else {
                     create_policy_args(amount, PARITY_DEST_G)
-                }
+                })
             };
             let engine = approval_above_engine(tool);
             let evaluate = |amount| {
@@ -2854,11 +2328,17 @@ decision = "allow"
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let profile = parity_profile();
         for (tool, verb, args) in [
-            ("stellar_claim", "claim", claim_policy_args(&"0".repeat(72))),
+            (
+                "stellar_claim",
+                "claim",
+                serde_json::Value::Object(claim_policy_args(
+                    &stellar_xdr::ClaimableBalanceId::default(),
+                )),
+            ),
             (
                 "stellar_trustline",
                 "trustline",
-                trustline_policy_args(PARITY_DEST_G, "native"),
+                serde_json::Value::Object(trustline_policy_args(PARITY_DEST_G, "native")),
             ),
         ] {
             let engine = rule_engine(
@@ -3057,6 +2537,34 @@ decision = "allow"
         assert_eq!(raw.as_str(), "keyring-owner");
     }
 
+    /// The refusal of an older-form entry writes the profile name as one shell
+    /// argument.
+    #[test]
+    #[serial_test::serial]
+    fn the_older_form_refusal_quotes_the_profile_name() {
+        use base64::Engine as _;
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        put_owner_entry(
+            NAME_TO_QUOTE,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x61; 32]),
+        );
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            NAME_TO_QUOTE,
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        let refusal = resolve_owner_key("pay", &profile).err().unwrap();
+        assert_commands_quote_the_name(&refusal);
+    }
+
     /// An older-form entry refuses the build and stays byte-identical.
     #[test]
     #[serial_test::serial]
@@ -3085,7 +2593,8 @@ decision = "allow"
         assert!(error.to_string().contains("older base64 form"), "{error}");
         assert!(
             error.to_string().contains(
-                "stellar-agent profile enroll-owner-key --profile engine-rewrite --force"
+                "stellar-agent profile enroll-owner-key --profile engine-rewrite \
+                 --secret-env OWNER_KEY --force"
             ),
             "{error}"
         );
@@ -3129,7 +2638,7 @@ decision = "allow"
         assert!(
             error
                 .to_string()
-                .contains("enroll-owner-key --profile engine-file --force"),
+                .contains("enroll-owner-key --profile engine-file --secret-env OWNER_KEY --force"),
             "{error}"
         );
         assert!(
@@ -3306,7 +2815,9 @@ decision = "allow"
             effects: None,
             unvalued: Some(stellar_agent_core::policy::v1::OpaqueReason::UnvaluedContractCall),
             audit: None,
+            request_id: "request".to_owned(),
             now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            sac_payment: None,
         }
     }
 
@@ -3976,7 +3487,7 @@ decision = "allow"
     /// exact envelopes.
     #[test]
     #[serial_test::serial]
-    fn mainnet_policy_refusals_render_today() {
+    fn protected_policy_refusals_render_today() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3984,38 +3495,40 @@ decision = "allow"
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
         let render = |result: Result<
-            MainnetEvaluation,
-            stellar_agent_network::mainnet::authority::AuthorityRefusal<WalletError>,
+            ProtectedEvaluation,
+            crate::common::protected_confirm::CliAuthorityRefusal,
         >| {
             let Err(refusal) = result else {
                 panic!("the evaluation must refuse");
             };
             let mut envelope =
-                crate::common::mainnet_confirm::render_authority_refusal("pay", refusal);
+                crate::common::protected_confirm::render_authority_refusal("pay", refusal);
             envelope.request_id = "guard".to_owned();
             serde_json::to_string(&envelope).expect("envelope JSON")
         };
-        let denied = evaluate_mainnet_policy(
+        let denied = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_pay",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &pay_policy_args(1_000, "native", PARITY_DEST_G),
+            &serde_json::Value::Object(pay_policy_args(1_000, "native", PARITY_DEST_G)),
             None,
             None,
         );
         assert_eq!(
             render(denied),
-            r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy"},"request_id":"guard"}"#
+            r#"{"ok":false,"error":{"code":"policy.deny.per_tx_cap_exceeded","message":"pay operation denied by operator policy: 0.0001 XLM is above the limit of 0.00001 XLM per transaction"},"request_id":"guard"}"#
         );
-        let failed = evaluate_mainnet_policy(
+        let failed = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:testnet",
-            &claim_policy_args("00000000"),
+            &serde_json::Value::Object(claim_policy_args(
+                &stellar_xdr::ClaimableBalanceId::default(),
+            )),
             None,
             None,
         );
@@ -4043,25 +3556,87 @@ decision = "allow"
         let dir = tempfile::TempDir::new().expect("tempdir");
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
-        let Err(envelope) = evaluate_mainnet_policy(
+        let Err(envelope) = evaluate_protected_policy(
             &verified,
             &profile,
             "stellar_claim",
             ToolValueKind::MovesValue,
             "stellar:mainnet",
-            &claim_policy_args("00000000"),
+            &serde_json::Value::Object(claim_policy_args(
+                &stellar_xdr::ClaimableBalanceId::default(),
+            )),
             None,
             None,
         ) else {
             panic!("an evaluator error must refuse");
         };
         assert_eq!(
-            crate::common::mainnet_confirm::render_authority_refusal("claim", envelope)
+            crate::common::protected_confirm::render_authority_refusal("claim", envelope)
                 .error
                 .unwrap()
                 .code,
             "policy.engine_required"
         );
+    }
+
+    /// A gate denial that time alone resolves says when to repeat it, and an
+    /// evaluation error names its cause.
+    #[test]
+    #[serial_test::serial]
+    fn a_gate_denial_shows_the_retry_hint_and_the_cause() {
+        use stellar_agent_core::policy::{DenyReason, NoopPolicyEngine};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet("s", "a", "n", "a").build();
+        let tool = tool_descriptor("stellar_pay", ToolValueKind::MovesValue, "stellar:testnet");
+        let args = serde_json::json!({});
+        for (reason, end) in [
+            (
+                DenyReason::AccountCoveragePending {
+                    retry_after_seconds: 310,
+                },
+                ": the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds",
+            ),
+            (
+                DenyReason::EvaluationError {
+                    detail: "no quorum".to_owned(),
+                },
+                ": no quorum",
+            ),
+        ] {
+            let mut evaluation = NoopPolicyEngine
+                .evaluate_full(&tool, &args, &profile, None, None, None, None, None, 0)
+                .unwrap();
+            evaluation.decision = Decision::Deny(reason);
+            let refusal = evaluation_to_result(Ok(evaluation), "pay", true).unwrap_err();
+            assert_eq!(
+                refusal.error.unwrap().message,
+                format!("pay operation denied by operator policy{end}")
+            );
+        }
+    }
+
+    /// Off mainnet an accounting error keeps its own code, as it does on
+    /// mainnet and over MCP; every other engine error is `engine_required`.
+    #[test]
+    fn a_testnet_accounting_error_keeps_its_code() {
+        use stellar_agent_core::policy::PolicyError;
+        for (error, code) in [
+            (PolicyError::AccountingInvalid, "policy.accounting_invalid"),
+            (
+                PolicyError::AccountingOverflow,
+                "policy.accounting_overflow",
+            ),
+            (
+                PolicyError::NotImplemented {
+                    chain: stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                },
+                "policy.engine_required",
+            ),
+        ] {
+            let result = evaluation_to_result(Err(error), "pay", true);
+            assert_eq!(envelope_code(&result), code);
+        }
     }
 
     /// A mainnet evaluation whose instant cannot be read refuses with
@@ -4081,13 +3656,13 @@ decision = "allow"
         let profile = make_profile(PolicyEngineKind::V1, "stellar-agent-owner-guard");
         let verified = refusal_guard_policy(dir.path(), &profile);
         let evaluate = || {
-            evaluate_mainnet_policy(
+            evaluate_protected_policy(
                 &verified,
                 &profile,
                 "stellar_pay",
                 ToolValueKind::MovesValue,
                 "stellar:mainnet",
-                &pay_policy_args(50, "native", PARITY_DEST_G),
+                &serde_json::Value::Object(pay_policy_args(50, "native", PARITY_DEST_G)),
                 None,
                 None,
             )
@@ -4098,7 +3673,7 @@ decision = "allow"
         let Err(envelope) = evaluate() else {
             panic!("a clock failure must refuse");
         };
-        let error = crate::common::mainnet_confirm::render_authority_refusal("pay", envelope)
+        let error = crate::common::protected_confirm::render_authority_refusal("pay", envelope)
             .error
             .expect("refusal envelope must carry an error block");
         assert_eq!(error.code, "wallet.clock_error");
@@ -4111,7 +3686,7 @@ decision = "allow"
         let Ok(evaluation) = evaluate() else {
             panic!("the call under the cap allows once the clock reads");
         };
-        assert!(matches!(evaluation.verdict, MainnetVerdict::Allow));
+        assert!(matches!(evaluation.verdict, ProtectedVerdict::Allow));
     }
 
     /// Each off-mainnet evaluation refuses with `wallet.clock_error` when its
@@ -4119,7 +3694,7 @@ decision = "allow"
     /// readable clock and no criterion reads time.
     #[test]
     #[serial_test::serial]
-    fn off_mainnet_clock_failure_renders_wallet_clock_error() {
+    fn standard_testnet_clock_failure_renders_wallet_clock_error() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4146,7 +3721,8 @@ decision = "allow"
             },
             "alice".to_owned(),
         );
-        let pay_args = pay_policy_args(500_000_000, "native", PARITY_DEST_G);
+        let pay_args =
+            serde_json::Value::Object(pay_policy_args(500_000_000, "native", PARITY_DEST_G));
         let trade_args = serde_json::json!({ "from_address": PARITY_DEST_G });
         let value_moving = || {
             evaluate_value_moving_policy(
@@ -4221,7 +3797,7 @@ decision = "allow"
             )
             .build();
             profile.classic_max_fee_per_op_stroops = profile_cap;
-            let cap = effective_classic_fee_cap(&profile, signed);
+            let cap = stellar_agent_network::fees::effective_classic_fee_cap(&profile, signed);
             assert_eq!(cap, expected, "{profile_cap:?}");
             check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, Some(signed))
                 .unwrap();
@@ -4268,12 +3844,12 @@ decision = "allow"
         for (mcp_arm, verdict, decision) in [
             (
                 "Self::Allow(_)=>stellar_agent_core::audit_log::PolicyDecision::Allow",
-                MainnetVerdict::Allow,
+                ProtectedVerdict::Allow,
                 stellar_agent_core::audit_log::PolicyDecision::Allow,
             ),
             (
                 "Self::RequireApproval(_)=>{stellar_agent_core::audit_log::PolicyDecision::RequireApproval}",
-                MainnetVerdict::RequireApproval { ttl_ms: 300_000 },
+                ProtectedVerdict::RequireApproval { ttl_ms: 300_000 },
                 stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
             ),
         ] {
@@ -4285,29 +3861,45 @@ decision = "allow"
     #[test]
     fn classic_floor_adapters_delegate_to_one_observed_owner() {
         let body = stellar_agent_test_support::source_order::function_body(
-            "policy_engine.rs",
-            include_str!("policy_engine.rs"),
-            "async fn read_floor_source(",
+            "accounting.rs",
+            include_str!("../../../stellar-agent-network/src/policy_state/accounting.rs"),
+            "pub async fn read_floor_source(",
         );
         assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
         assert!(!body.contains("floor_rule_matches("));
         assert!(!body.contains("FloorSource::read_requesting("));
+        // The criterion already refuses an unobserved source, so only the
+        // source shows that the gate keeps the second check.
+        let gate = stellar_agent_test_support::source_order::function_body(
+            "policy_engine.rs",
+            include_str!("policy_engine.rs"),
+            "pub(crate) fn evaluate_protected_policy(",
+        );
+        assert!(gate.contains("refuse_uncovered_floor(policy"));
     }
 
     #[test]
     fn profile_summary_producers_use_effective_requirements() {
+        for source in [
+            include_str!("profile/add_counterparty.rs"),
+            include_str!("profile/set_limit.rs"),
+        ] {
+            let production = source.split("mod tests {").next().unwrap();
+            assert!(!production.contains("summarize("));
+            assert!(production.contains("impl EditCommand for"));
+        }
         for (file, source) in [
             (
-                "add_counterparty.rs",
-                include_str!("profile/add_counterparty.rs"),
+                "policy_authoring.rs",
+                include_str!("profile/policy_authoring.rs"),
             ),
             (
-                "enable_mainnet.rs",
-                include_str!("profile/enable_mainnet.rs"),
+                "enable_protections.rs",
+                include_str!("profile/enable_protections.rs"),
             ),
             ("init.rs", include_str!("profile/init.rs")),
         ] {
-            let production = source.split("\nmod tests {").next().unwrap();
+            let production = source.split("mod tests {").next().unwrap();
             assert!(
                 !production.contains("summarize("),
                 "{file} must use profile requirements"
@@ -4372,7 +3964,7 @@ decision = "allow"
                 "stellar_pay",
                 ToolValueKind::MovesValue,
                 "stellar:testnet",
-                &pay_policy_args(101, "native", PARITY_DEST_G),
+                &serde_json::Value::Object(pay_policy_args(101, "native", PARITY_DEST_G)),
                 "pay",
                 None,
                 None,
@@ -4388,39 +3980,6 @@ decision = "allow"
         }
     }
 
-    /// A verified policy with a `[mainnet]` table but no enablement refuses
-    /// with the message naming the enablement.
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
-    async fn a_mainnet_policy_without_its_enablement_refuses() {
-        let fixture =
-            crate::common::mainnet_write_fixture::Spec::new("mainnet-policy-no-enablement")
-                .build()
-                .await;
-        let profile = fixture.profile();
-        let owner = resolve_owner_key("pay", &profile).unwrap();
-        let built = stellar_agent_network::policy_engine::build_policy_engine(
-            &profile,
-            None,
-            fixture.name,
-            None,
-            owner.public_key,
-            owner.source,
-        )
-        .unwrap();
-        assert!(built.verified.as_ref().unwrap().mainnet().is_some());
-        assert!(built.enablement.is_none());
-        let envelope = mainnet_policy_from(built, "pay").err().unwrap();
-        let error = envelope.error.unwrap();
-        assert_eq!(error.code, "network.mainnet_write_forbidden");
-        assert_eq!(
-            error.message,
-            "pay on mainnet requires the profile's mainnet enablement; run profile \
-             enable-mainnet, then profile sign-policy"
-        );
-    }
-
     /// The reload after a verb's reconcile pass keeps the enablement the
     /// verb verified and takes a freshly hydrated engine of the same signed
     /// policy; a policy whose facts differ from the verified one refuses.
@@ -4428,18 +3987,19 @@ decision = "allow"
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn the_reload_after_the_pass_requires_the_verified_policy() {
-        let fixture = crate::common::mainnet_write_fixture::Spec::new("mainnet-policy-reload")
+        let fixture = crate::common::protected_write_fixture::Spec::new("mainnet-policy-reload")
             .build()
             .await;
-        let context = crate::common::mainnet_write::mainnet_context(
+        let context = crate::common::protected_write::checked_context(
+            stellar_agent_network::NetworkContext::mainnet_write,
             &fixture.profile(),
             &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name),
-            stellar_agent_network::MainnetEndpointFlags::default(),
+            stellar_agent_network::CheckedEndpointFlags::default(),
         )
         .unwrap();
-        let profiles = crate::common::mainnet_write::mainnet_profiles_dir().unwrap();
+        let profiles = crate::common::protected_write::protected_profiles_dir().unwrap();
         let load = || {
-            load_mainnet_policy_engine(
+            load_protected_policy_engine(
                 "pay",
                 "policy.engine_unavailable",
                 &context,
@@ -4457,13 +4017,17 @@ decision = "allow"
         // pass changes it, reaches the reloaded engine only.
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         fixture.seed_hold_since(&"a1".repeat(32), &"b2".repeat(32), now_ms);
+        let window_secs =
+            stellar_agent_core::policy::v1::criteria::per_period_cap::Window::parse("1d")
+                .unwrap()
+                .as_secs();
         let key = stellar_agent_core::policy::v1::criteria::state_store::StateKey::new(
             fixture.name,
             1,
             "native",
-            86_400,
+            window_secs,
         );
-        let used = |policy: &MainnetPolicy| {
+        let used = |policy: &ProtectedPolicy| {
             policy
                 .verified
                 .engine()
@@ -4474,7 +4038,7 @@ decision = "allow"
         };
         assert_eq!(used(&enabled), 0, "the verified image predates the hold");
         let reloaded =
-            reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
+            reload_protected_policy_engine("pay", "policy.engine_unavailable", &context, enabled)
                 .unwrap();
         assert_eq!(reloaded.verified.fact_digest(), digest);
         assert_eq!(reloaded.enablement.fact_digest(), record);
@@ -4487,27 +4051,27 @@ decision = "allow"
         let mut other = load();
         other.verified = VerifiedPolicy::for_test([9; 32], other.verified.engine());
         let result =
-            reload_mainnet_policy_engine("pay", "policy.engine_unavailable", &context, other);
+            reload_protected_policy_engine("pay", "policy.engine_unavailable", &context, other);
         assert!(result.is_err(), "a changed policy refuses the reload");
         let envelope = result.err().unwrap();
         let error = envelope.error.unwrap();
-        assert_eq!(error.code, "network.mainnet_write_forbidden");
+        assert_eq!(error.code, "network.protected_write_refused");
         assert_eq!(
             error.message,
-            "the signed policy changed after pay verified the mainnet enablement; run pay again"
+            "the signed policy changed after pay verified the profile's enablement; run pay again"
         );
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_preserves_observed_source() {
         use super::classic_floor_cases::{Fixture, SOURCE};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let f = Fixture::new("covered").await;
-        let floor = read_floor_source(
-            &f.engine,
+        let floor = classic_floor_source_requesting(
+            Some(&f.engine),
             FloorRequest {
                 client: &f.client,
                 profile: &f.profile,
@@ -4516,6 +4080,7 @@ decision = "allow"
                 tool_name: "stellar_pay",
                 source: SOURCE,
                 trustline_assets: &f.assets(),
+                write_admitted: false,
             },
         )
         .await
@@ -4525,7 +4090,7 @@ decision = "allow"
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn shared_classic_floor_delegate_refusal_codes() {
         use super::classic_floor_cases::{Fixture, SOURCE};
@@ -4540,17 +4105,21 @@ decision = "allow"
         ] {
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            // The marker and the close time are one instant.
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000 * 1_000;
+            let _clock = (case == "missing-coverage")
+                .then(|| stellar_agent_network::clock::set_now_ms_for_test(now_ms));
             let f = Fixture::new(case).await;
             let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
                 std::time::Duration::from_millis(if case == "deadline" { 100 } else { 5000 }),
             );
-            for tool_name in [
-                "stellar_pay",
-                "stellar_pay_commit",
-                "stellar_claim",
-                "stellar_claim_commit",
-                "stellar_create_account",
-                "stellar_trustline",
+            for (tool_name, write_admitted) in [
+                ("stellar_pay_commit", false),
+                ("stellar_claim_commit", false),
+                ("stellar_pay", true),
+                ("stellar_claim", true),
+                ("stellar_create_account", true),
+                ("stellar_trustline", true),
             ] {
                 let result = classic_floor_source_requesting(
                     Some(&f.engine),
@@ -4562,6 +4131,7 @@ decision = "allow"
                         tool_name,
                         source: SOURCE,
                         trustline_assets: &f.assets(),
+                        write_admitted,
                     },
                 )
                 .await;
@@ -4570,13 +4140,20 @@ decision = "allow"
                 } else {
                     let error = result.expect_err("a failed floor read must stop the delegate");
                     assert_eq!(error.code(), expected, "{case} {tool_name}");
-                    assert_eq!(
-                        floor_error_envelope(&error, "floor-test")
-                            .error
-                            .unwrap()
-                            .code,
-                        expected
-                    );
+                    let rendered = floor_error_envelope(&error, "floor-test").error.unwrap();
+                    assert_eq!(rendered.code, expected);
+                    if case == "missing-coverage" {
+                        assert_eq!(f.window_exists(), write_admitted, "{tool_name}");
+                        assert_eq!(
+                            rendered.message,
+                            if write_admitted {
+                                "floor-test operation denied by operator policy: the wallet has no usable reading of the account balance; repeat the operation after about 310 seconds"
+                            } else {
+                                "floor-test operation denied by operator policy: the wallet has no usable reading of the account balance"
+                            },
+                            "{tool_name}"
+                        );
+                    }
                 }
             }
         }
@@ -4621,14 +4198,18 @@ decision = "allow"
         );
         let engine = balance_floor_engine("stellar_pay");
 
-        let err = classic_floor_source(
+        let err = classic_floor_source_requesting(
             Some(&engine),
-            &client,
-            &profile,
-            "floor-err",
-            "stellar:testnet",
-            "stellar_pay",
-            source,
+            FloorRequest {
+                client: &client,
+                profile: &profile,
+                profile_name: "floor-err",
+                chain_id: "stellar:testnet",
+                tool_name: "stellar_pay",
+                source,
+                trustline_assets: &[],
+                write_admitted: true,
+            },
         )
         .await
         .expect_err("unhealthy endpoint must refuse the floor read");
@@ -4674,14 +4255,18 @@ decision = "allow"
             std::time::Duration::from_millis(20),
         );
 
-        let err = classic_floor_source(
+        let err = classic_floor_source_requesting(
             Some(&engine),
-            &client,
-            &profile,
-            "floor-deadline",
-            "stellar:testnet",
-            "stellar_pay",
-            source,
+            FloorRequest {
+                client: &client,
+                profile: &profile,
+                profile_name: "floor-deadline",
+                chain_id: "stellar:testnet",
+                tool_name: "stellar_pay",
+                source,
+                trustline_assets: &[],
+                write_admitted: true,
+            },
         )
         .await
         .expect_err("delayed readiness check must exceed the readiness deadline");

@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account list-rules` — enumerate active context rules on a smart account.
+//! `stellar-agent smart-account list-rules`: enumerate active context rules on a smart account.
 //!
 //! Scans the OZ on-chain `[0, max_scan_id)` rule-ID space for a smart account and
 //! returns every active context rule in monotonic rule-ID order.  The scan
@@ -61,27 +61,22 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
 
-use stellar_agent_smart_account::error::SaError;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::managers::read_source::resolve_rule_read_source;
 use stellar_agent_smart_account::managers::rules::{
     ContextRuleManager, ContextRuleManagerConfig, DEFAULT_MAX_SCAN_ID, UPPER_BOUND_MAX_SCAN_ID,
-    parse_c_strkey_to_smart_account,
 };
 use tracing::{info, warn};
 
 use crate::commands::smart_account::common::{
-    load_command_profile, map_access_error, open_audit_writer_read_only,
+    map_access_error, open_audit_writer_read_only, parse_contract_flag, smart_account_error,
 };
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
+use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
-
-// ── Constants ──────────────────────────────────────────────────────────────────
-
-/// Default submission-equivalent timeout (simulate only) in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ── CLI Args ───────────────────────────────────────────────────────────────────
 
@@ -102,12 +97,12 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
                   max-scan-id defaults to the profile value if set, else 50. \
                   Values above 10000 are rejected at parse time."
 )]
-pub struct ListRulesArgs {
+pub(super) struct ListRulesArgs {
     /// Smart-account contract C-strkey to query.
     ///
     /// Must be a valid Stellar contract address (`C...` strkey).
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// Soroban simulation source account G-strkey.
     ///
@@ -120,32 +115,32 @@ pub struct ListRulesArgs {
     /// Standard testnet defaults to the interop deployer when omitted.
     /// Supply an exact, funded G-strkey. The account is never debited.
     #[arg(long, value_name = "G_STRKEY")]
-    pub source_account: Option<String>,
+    source_account: Option<String>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On standard testnet, this flag overrides the profile endpoint.
     /// Protected profiles refuse this flag, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    pub(super) network: Option<TargetNetwork>,
 
     /// Profile name for config/audit-log lookup.
     ///
     /// Defaults to the value of `STELLAR_AGENT_PROFILE` env var, or `"default"`.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Optional override for the rule-ID scan upper bound.
     ///
@@ -161,20 +156,20 @@ pub struct ListRulesArgs {
         value_name = "N",
         value_parser = parse_max_scan_id
     )]
-    pub max_scan_id: Option<u32>,
+    max_scan_id: Option<u32>,
 
     /// Simulation timeout in seconds.
     ///
     /// Covers the full enumeration (not per-rule).  Increase for accounts with
     /// many rules on a slow RPC.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Output format: `json` (default) or `table`.
     ///
     /// `--output table` is accepted and renders the same JSON envelope.
     #[arg(long, default_value = "json", value_name = "FORMAT")]
-    pub output: OutputFormat,
+    output: OutputFormat,
 }
 
 /// Clap value-parser for `--max-scan-id`.
@@ -242,7 +237,7 @@ pub struct ListRulesEntry {
 /// Scanned rule-ID range reported in the envelope.
 ///
 /// `start` is always `0` (scan begins at ID 0 per the OZ `NextId` allocation
-/// contract). `end` is one-past-the-last probed ID — the first ID that was NOT
+/// contract). `end` is one-past-the-last probed ID: the first ID that was NOT
 /// probed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -276,7 +271,7 @@ pub struct ListRulesResult {
     ///
     /// Equals `rules.len()` on a clean enumeration.  When
     /// `active_count > rules.len() + rules_skipped + gaps_seen` the on-chain
-    /// count disagrees with the observed scan — possible RPC data
+    /// count disagrees with the observed scan, a sign of possible RPC data
     /// suppression or audit-log desync.
     pub active_count: u32,
 
@@ -287,12 +282,12 @@ pub struct ListRulesResult {
     /// defensively skipped (anomalous skips).
     ///
     /// Does NOT include legitimate sparse-gap signals (`ContextRuleNotFound`
-    /// `Ok(None)` from `get_rule`) — those are counted in `gaps_seen`.
+    /// `Ok(None)` from `get_rule`); those are counted in `gaps_seen`.
     /// Surfaces operator-actionable anomalies only.
     pub rules_skipped: u32,
 
     /// Number of rule IDs that returned `ContextRuleNotFound` during the
-    /// scan — legitimate sparse-gap signals from previously-deleted rules.
+    /// scan: legitimate sparse-gap signals from previously-deleted rules.
     ///
     /// Normal for any account that has had rules deleted: the OZ contract
     /// retains the monotonic `NextId` counter but decrements `Count`,
@@ -318,14 +313,14 @@ pub struct ListRulesResult {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &ListRulesArgs) -> i32 {
+pub(super) async fn run(args: &ListRulesArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
@@ -348,13 +343,9 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
     };
 
     // ── Parse --account C-strkey ──────────────────────────────────────────────
-    let smart_account = match parse_c_strkey_to_smart_account(&args.account) {
+    let smart_account = match parse_contract_flag("--account", &args.account) {
         Ok(a) => a,
-        Err(e) => {
-            return emit_error(&WalletError::Validation(ValidationError::address_check(
-                format!("--account: {e}"),
-            )));
-        }
+        Err(e) => return emit_error(&e),
     };
 
     let source_account_strkey = match resolve_rule_read_source(
@@ -395,8 +386,7 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
              is the only data source"
         );
     }
-    // Log a warn! when the operator requests `--output table` so the JSON
-    // fallback does not surprise them. The table renderer is not yet shipped.
+    // `--output table` renders the JSON envelope; the warning says so.
     if matches!(args.output, OutputFormat::Table) {
         warn!(
             "--output table is accepted for forward compatibility but only the \
@@ -438,7 +428,7 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
     {
         Ok(e) => e,
         Err(e) => {
-            return emit_sa_error(&e);
+            return emit_error(&smart_account_error(&e));
         }
     };
 
@@ -450,13 +440,12 @@ pub async fn run(args: &ListRulesArgs) -> i32 {
     // `rules_skipped` surfaces ANOMALOUS skips only; legitimate sparse gaps
     // are in `gaps_seen`.
     //
-    // invariant: enumeration.rules_skipped + enumeration.gaps_seen <=
-    // UPPER_BOUND_MAX_SCAN_ID (10_000) — bounded by the scan loop in
-    // `list_active_context_rules`. `unwrap_or(u32::MAX)` is unreachable in
-    // production but defends against future bound-lift refactors.
+    // The scan probes each rule ID below `max_scan_id` (a `u32`) once and
+    // counts each probe at most once, so both counters fit in a `u32` and the
+    // casts never truncate.
     let active_count = enumeration.active_count_on_chain;
-    let rules_skipped = u32::try_from(enumeration.rules_skipped).unwrap_or(u32::MAX);
-    let gaps_seen = u32::try_from(enumeration.gaps_seen).unwrap_or(u32::MAX);
+    let rules_skipped = enumeration.rules_skipped as u32;
+    let gaps_seen = enumeration.gaps_seen as u32;
     let scanned_id_range_end = enumeration.scanned_id_range_end;
     let audit_log_missing_count = enumeration.audit_log_missing.len();
 
@@ -518,17 +507,6 @@ fn emit_error(e: &WalletError) -> i32 {
     let envelope: Envelope<()> = Envelope::err(e);
     render_json(&envelope);
     1
-}
-
-/// Serialises a [`SaError`] into a JSON envelope and prints to stdout.
-///
-/// Returns exit code `1`.
-fn emit_sa_error(e: &SaError) -> i32 {
-    let wallet_err = WalletError::SmartAccount {
-        wire_code: e.wire_code(),
-        message: e.to_string(),
-    };
-    emit_error(&wallet_err)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

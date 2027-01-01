@@ -11,7 +11,7 @@
 //! |------|----------|-------------|
 //! | `--invocation '<target>:<fn>:<json-args>'` | yes (1+) | Invocation descriptor. Repeatable. |
 //! | `--smart-account <C_STRKEY>` | yes | Smart-account contract address. |
-//! | `--rule-id <U32>` | yes | Context-rule ID under which the bundle is authorised. |
+//! | `--rule-id <U32>` | yes | Context-rule ID under which the bundle is authorized. |
 //! | `--secondary-rpc-url <URL>` | see below | Secondary RPC for 4-way trust-anchor equality. |
 //! | `--network` | no | `testnet` (default) or `mainnet`. |
 //! | `--rpc-url <URL>` | no | Primary Soroban RPC endpoint. |
@@ -32,8 +32,8 @@
 //! # Invocation format
 //!
 //! Each `--invocation` value MUST have the form `<target>:<fn>:<json-args>`:
-//! - `<target>` — C-strkey of the target contract.
-//! - `<fn>` — Soroban function name (≤32 bytes, no special characters).
+//! - `<target>`: C-strkey of the target contract.
+//! - `<fn>`: Soroban function name (≤32 bytes, no special characters).
 //! - `<json-args>`: JSON array of integers, strings, null, or exact objects
 //!   `{"scval": "<base64 XDR ScVal>"}`. Use the object form for addresses.
 //!
@@ -86,46 +86,38 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Args};
 use serde::{Deserialize, Serialize};
+use stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{IoSource, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::PolicyEngineKind;
 use stellar_agent_network::{ClassicFeeChoice, parse_classic_fee_choice};
-use stellar_agent_smart_account::ResolvedFeePerOp;
 use stellar_agent_smart_account::multicall::{
     MULTICALL_BUNDLE_CAP, MulticallInvocation, MulticallRegistry, MulticallSubmitArgs,
     submit_multicall_bundle,
 };
 use stellar_agent_smart_account::verifiers::default_networks_toml_path;
+use stellar_agent_smart_account::{DEFAULT_TIMEOUT_SECONDS, ResolvedFeePerOp};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::commands::policy_engine::load_v1_policy_engine;
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, construct_signers_manager_from_fields, emit_multicall_registry_error,
-    emit_sa_error, load_command_profile, map_access_error, open_audit_writer, resolve_signer,
-    signing_secondary_rpc_url,
+    SignerSourceFlags, WriteEntry, construct_signers_manager_from_fields,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer, resolve_signer,
+    signing_secondary_rpc_url, write_entry,
 };
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
-};
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::record_mlock_degradation;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
-
 /// `target_contract` of an invocation string with fewer than three fields.
 /// The bundle check refuses it as an invalid C-strkey; it holds none of the
 /// invocation string because the refusal is for that string.
 const MISSING_FIELDS_SENTINEL: &str = "<parse_error: missing fields>";
-
-/// Default per-op base fee in stroops.
-const DEFAULT_FEE_STROOPS: u32 = 100;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI Args
@@ -145,14 +137,14 @@ const DEFAULT_FEE_STROOPS: u32 = 100;
             .required(true)
     )
 )]
-pub struct MulticallArgs {
+pub(super) struct MulticallArgs {
     /// C-strkey of the smart-account contract executing the multicall.
     #[arg(long, value_name = "C_STRKEY")]
-    pub smart_account: String,
+    smart_account: String,
 
     /// Context-rule ID under which the bundle is authorised.
     #[arg(long, value_name = "U32")]
-    pub rule_id: u32,
+    rule_id: u32,
 
     /// Invocation descriptor: `<target_c_strkey>:<fn_name>:<json_args_array>`.
     ///
@@ -173,55 +165,54 @@ pub struct MulticallArgs {
         num_args = 1..,
         required = true,
     )]
-    pub invocation: Vec<String>,
+    invocation: Vec<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
-    /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// Submission timeout in seconds (default 60).
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
-    /// Per-op base fee in stroops. `auto[:pNN]` is rejected during CLI parsing.
+    /// Per-op base fee in stroops. Defaults to 100 stroops.
+    /// `auto[:pNN]` is rejected during CLI parsing.
     #[arg(
         long,
         value_name = "STROOPS",
         value_parser = parse_multicall_fee_choice,
     )]
-    pub fee: Option<ClassicFeeChoice>,
+    fee: Option<u32>,
 
     /// Profile name (default `"default"`).
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     // ── Signer-source flags (exactly one required) ──────────────────────────
     /// S-strkey environment variable holding the signing key.
     #[arg(long, value_name = "VAR", group = "signer_source")]
-    pub signer_secret_env: Option<String>,
+    signer_secret_env: Option<String>,
 
     /// Use a Ledger hardware-wallet signer.
     #[arg(long, group = "signer_source")]
-    pub sign_with_ledger: bool,
+    sign_with_ledger: bool,
 
     /// BIP-44 account index for Ledger derivation (default 0).
     #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
-    pub account_index: u32,
+    account_index: u32,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -230,36 +221,36 @@ pub struct MulticallArgs {
 
 /// JSON envelope payload for a successful multicall bundle submission.
 ///
-/// Serialised to stdout as deterministic JSON output.
+/// Serialized to stdout as deterministic JSON output.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct MulticallOutput {
+struct MulticallOutput {
     /// Transaction hash of the confirmed bundle (first-8-last-8 redacted).
-    pub bundle_tx_hash: String,
+    bundle_tx_hash: String,
     /// Ledger sequence at which the bundle was confirmed.
-    pub ledger: u32,
+    ledger: u32,
     /// Number of inner invocations in the confirmed bundle.
-    pub inner_count: u32,
+    inner_count: u32,
     /// Per-inner result summaries.
-    pub inner_results: Vec<InnerResultOutput>,
+    inner_results: Vec<InnerResultOutput>,
     /// `true` when the bundle landed on-chain but audit emission failed post-submit.
-    pub audit_degraded: bool,
+    audit_degraded: bool,
 }
 
 /// Per-inner result summary in the multicall output envelope.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct InnerResultOutput {
+struct InnerResultOutput {
     /// Zero-based index of this inner within the bundle.
-    pub inner_index: u32,
+    inner_index: u32,
     /// Target contract C-strkey (redacted first-5-last-5).
-    pub target_contract: String,
+    target_contract: String,
     /// Soroban function name that was called.
-    pub fn_name: String,
+    fn_name: String,
     /// Base64-encoded `ScVal` return value, or empty string for `Void`.
-    pub return_scval_b64: String,
+    return_scval_b64: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// run — main dispatch
+// run: main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the `smart-account multicall` subcommand.
@@ -274,18 +265,14 @@ pub struct InnerResultOutput {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — all errors are captured into the envelope and exit code.
+/// Never returns `Err`; all errors are captured into the envelope and exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &MulticallArgs) -> i32 {
-    // Validate bundle cardinality before anything else.
-    if args.invocation.is_empty() {
-        let err = WalletError::Validation(ValidationError::BundleEmpty);
-        render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
+pub(super) async fn run(args: &MulticallArgs) -> i32 {
+    // Validate bundle cardinality before anything else. The flag requires at
+    // least one invocation.
     if args.invocation.len() > MULTICALL_BUNDLE_CAP as usize {
         let err = WalletError::Validation(ValidationError::BundleTooLarge {
             got: args.invocation.len(),
@@ -295,41 +282,26 @@ pub async fn run(args: &MulticallArgs) -> i32 {
         return 1;
     }
 
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let profile_name = resolved_profile.name.clone();
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            render_json(&Envelope::<()>::err(&map_access_error(&error)));
-            return 1;
-        }
-    };
-    // Halt check: before the policy engine, the keyring, the signer and any RPC request.
-    if let Err(error) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
-        render_json(&Envelope::<()>::err(&error));
-        return 1;
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &profile_name,
+    let WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    } = match write_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
     ) {
-        Ok(context) => context,
+        Ok(entry) => entry,
         Err(e) => {
             render_json(&Envelope::<()>::err(&e));
             return 1;
         }
     };
-    if context.chain_id.is_mainnet() {
-        let e =
-            WalletError::Network(stellar_agent_core::error::NetworkError::MainnetWriteForbidden);
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
+    let profile_name = resolved.name;
 
     // Load the multicall registry.
     let networks_toml_path = match default_networks_toml_path() {
@@ -363,14 +335,7 @@ pub async fn run(args: &MulticallArgs) -> i32 {
     let network_passphrase = context.network_passphrase().to_owned();
     let chain_id = context.chain_id.caip2_str().to_owned();
 
-    // Parse the fee.
-    let fee = match resolve_multicall_fee(args.fee.as_ref()) {
-        Ok(fee) => fee,
-        Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
+    let fee = resolve_multicall_fee(args.fee);
 
     // Parse invocations. CLI-side parsing errors produce MulticallInvocation
     // values with sentinel data; Step 1 (build) validation in submit_multicall_bundle
@@ -390,7 +355,6 @@ pub async fn run(args: &MulticallArgs) -> i32 {
                 return 1;
             }
         };
-    let audit_writer = Some(Arc::clone(&profile_audit_writer));
 
     // The signature rests on a second endpoint's ledger observation, and the
     // trust anchor compares the same two endpoints.
@@ -429,7 +393,7 @@ pub async fn run(args: &MulticallArgs) -> i32 {
     // Hydrate persisted window state, then load and verify the signed policy.
     // A load failure refuses; there is no permissive fallback.
     let policy_engine = match load_v1_policy_engine("multicall", &profile, &profile_name) {
-        Ok(engine) => engine,
+        Ok(verified) => verified.engine(),
         Err(msg) => {
             render_json(&Envelope::<()>::err_raw(msg.code(), msg.to_string()));
             return 1;
@@ -459,7 +423,7 @@ pub async fn run(args: &MulticallArgs) -> i32 {
         &profile_name,
         &context,
         Duration::from_secs(args.timeout_seconds),
-        profile_audit_writer,
+        Arc::clone(&profile_audit_writer),
         &audit_log_path,
         None,
     ) {
@@ -472,14 +436,12 @@ pub async fn run(args: &MulticallArgs) -> i32 {
 
     let request_id = Uuid::new_v4().to_string();
 
-    if let Some(writer) = &audit_writer {
-        record_mlock_degradation(
-            writer,
-            mlock_degradation.as_ref(),
-            &profile_name,
-            &request_id,
-        );
-    }
+    record_mlock_degradation(
+        &profile_audit_writer,
+        mlock_degradation.as_ref(),
+        &profile_name,
+        &request_id,
+    );
 
     let submit_args = MulticallSubmitArgs {
         smart_account: &args.smart_account,
@@ -491,7 +453,7 @@ pub async fn run(args: &MulticallArgs) -> i32 {
         network_passphrase: &network_passphrase,
         policy_engine,
         profile: &profile,
-        audit_writer: audit_writer.as_ref().map(Arc::clone),
+        audit_writer: Some(profile_audit_writer),
         timeout: Duration::from_secs(args.timeout_seconds),
         fee,
         chain_id: &chain_id,
@@ -539,37 +501,23 @@ fn parse_invocations(raw: &[String]) -> Vec<MulticallInvocation> {
     raw.iter().map(|s| parse_single_invocation(s)).collect()
 }
 
-fn parse_multicall_fee_choice(raw: &str) -> Result<ClassicFeeChoice, String> {
+/// Parses a `--fee` value to its explicit stroops. A present value never
+/// parses to the profile default, and `auto[:pNN]` is refused.
+fn parse_multicall_fee_choice(raw: &str) -> Result<u32, String> {
     match parse_classic_fee_choice(Some(raw)).map_err(|e| e.to_string())? {
-        ClassicFeeChoice::Auto(_) => Err(
+        ClassicFeeChoice::Explicit(stroops) => Ok(stroops),
+        _ => Err(
             "auto[:pNN] fee resolution is not yet supported for multicall; pass an explicit <stroops> value"
                 .to_owned(),
         ),
-        choice => Ok(choice),
     }
 }
 
-fn resolve_multicall_fee(
-    raw_fee: Option<&ClassicFeeChoice>,
-) -> Result<ResolvedFeePerOp, WalletError> {
-    let fee_stroops = match raw_fee {
-        None => DEFAULT_FEE_STROOPS,
-        Some(ClassicFeeChoice::Explicit(stroops)) => *stroops,
-        Some(ClassicFeeChoice::ProfileDefault) => DEFAULT_FEE_STROOPS,
-        Some(ClassicFeeChoice::Auto(_)) => {
-            return Err(WalletError::Validation(
-                ValidationError::UnsupportedFeeMode {
-                    mode: "auto".to_owned(),
-                    reason: "smart-account multicall rejects auto fee mode during CLI parsing"
-                        .to_owned(),
-                },
-            ));
-        }
-    };
-
-    Ok(ResolvedFeePerOp {
-        base_stroops: fee_stroops,
-    })
+/// The per-op base fee of a bundle: the `--fee` stroops, else the default.
+fn resolve_multicall_fee(fee_stroops: Option<u32>) -> ResolvedFeePerOp {
+    ResolvedFeePerOp {
+        base_stroops: fee_stroops.unwrap_or(DEFAULT_CLASSIC_FEE_STROOPS),
+    }
 }
 
 /// Parses a single `<target>:<fn>:<json-args>` invocation string.
@@ -709,8 +657,12 @@ mod tests {
 
     #[test]
     fn resolve_multicall_fee_accepts_explicit_stroops() {
-        let fee = resolve_multicall_fee(Some(&ClassicFeeChoice::Explicit(250))).unwrap();
+        let fee = resolve_multicall_fee(Some(parse_multicall_fee_choice("250").unwrap()));
         assert_eq!(fee.base_stroops, 250);
+        assert_eq!(
+            resolve_multicall_fee(None).base_stroops,
+            DEFAULT_CLASSIC_FEE_STROOPS
+        );
     }
 
     #[test]

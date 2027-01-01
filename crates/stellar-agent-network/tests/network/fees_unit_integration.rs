@@ -10,14 +10,19 @@
 )]
 
 use serde_json::json;
-use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::error::{FeeSource, ValidationError, WalletError};
+use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::{
     ClassicFeeChoice, FeeDistribution, FeePercentile, FeeStatsView, RpcUrlError, StellarRpcClient,
-    fetch_fee_stats, parse_classic_fee_choice, resolve_classic_fee_selection, validate_rpc_url,
+    default_classic_fee, fetch_fee_stats, parse_classic_fee_choice, resolve_classic_fee_selection,
+    validate_rpc_url,
 };
 use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
+
+/// The default fee of a choice that does not use it.
+const DEFAULT_FEE: (u32, FeeSource) = (150, FeeSource::ProfileDefault);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fee-stats JSON fixture helpers
@@ -384,7 +389,7 @@ fn parse_fee_choice_invalid_text_returns_amount_malformed() {
         matches!(
             err,
             WalletError::Validation(ValidationError::AmountMalformed { ref field })
-                if field == "--fee"
+                if field == "fee"
         ),
         "AmountMalformed must name the fee argument; got: {err:?}"
     );
@@ -418,7 +423,7 @@ fn parse_fee_choice_auto_unknown_percentile_returns_amount_malformed() {
         matches!(
             err,
             WalletError::Validation(ValidationError::AmountMalformed { ref field })
-                if field == "--fee"
+                if field == "fee"
         ),
         "AmountMalformed must name the fee argument; got: {err:?}"
     );
@@ -442,15 +447,27 @@ async fn no_call_client() -> (StellarRpcClient, MockServer) {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn resolve_profile_default_returns_default_fee_without_rpc() {
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let (client, server) = no_call_client().await;
 
-    let selection = resolve_classic_fee_selection(&client, 150, ClassicFeeChoice::ProfileDefault)
-        .await
-        .unwrap();
-
-    assert_eq!(selection.per_op_stroops, 150);
-    assert_eq!(selection.selected_fee_percentile, "profile_default");
+    let mut profile = Profile::builder_testnet("signer", "default", "nonce", "default").build();
+    for (stored, fee, label) in [
+        (Some(150), 150, "profile_default"),
+        (Some(100), 100, "profile_default"),
+        (None, 100, "built_in_default"),
+    ] {
+        profile.classic_fee_per_op_stroops = stored;
+        let default = default_classic_fee(&profile);
+        let selection =
+            resolve_classic_fee_selection(&client, default, ClassicFeeChoice::ProfileDefault)
+                .await
+                .unwrap();
+        assert_eq!(selection.per_op_stroops, fee);
+        assert_eq!(selection.selected_fee_percentile, label);
+    }
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         0,
@@ -462,9 +479,10 @@ async fn resolve_profile_default_returns_default_fee_without_rpc() {
 async fn resolve_explicit_returns_explicit_fee_without_rpc() {
     let (client, server) = no_call_client().await;
 
-    let selection = resolve_classic_fee_selection(&client, 150, ClassicFeeChoice::Explicit(5000))
-        .await
-        .unwrap();
+    let selection =
+        resolve_classic_fee_selection(&client, DEFAULT_FEE, ClassicFeeChoice::Explicit(5000))
+            .await
+            .unwrap();
 
     assert_eq!(selection.per_op_stroops, 5000);
     assert_eq!(selection.selected_fee_percentile, "explicit");
@@ -475,37 +493,71 @@ async fn resolve_explicit_returns_explicit_fee_without_rpc() {
     );
 }
 
+/// Only a fee the caller or the profile names is held to the minimum: the
+/// fee of a prepared envelope passes unchanged.
 #[tokio::test]
-async fn resolve_explicit_zero_stroops() {
-    let (client, _server) = no_call_client().await;
-    let selection = resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Explicit(0))
-        .await
-        .unwrap();
-    assert_eq!(selection.per_op_stroops, 0);
-    assert_eq!(selection.selected_fee_percentile, "explicit");
+async fn resolve_refuses_a_named_fee_below_the_minimum() {
+    let (client, server) = no_call_client().await;
+    for (default, choice, expected) in [
+        (
+            DEFAULT_FEE,
+            ClassicFeeChoice::Explicit(99),
+            Err("fee is below the minimum of 100 stroops"),
+        ),
+        (DEFAULT_FEE, ClassicFeeChoice::Explicit(100), Ok(100)),
+        (
+            (99, FeeSource::ProfileDefault),
+            ClassicFeeChoice::ProfileDefault,
+            Err("classic_fee_per_op_stroops is below the minimum of 100 stroops"),
+        ),
+        (
+            (99, FeeSource::Envelope),
+            ClassicFeeChoice::ProfileDefault,
+            Ok(99),
+        ),
+    ] {
+        let result = resolve_classic_fee_selection(&client, default, choice).await;
+        match expected {
+            Ok(fee) => assert_eq!(result.unwrap().per_op_stroops, fee),
+            Err(text) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), "validation.amount_malformed");
+                assert_eq!(error.to_string(), text);
+            }
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // resolve_classic_fee_selection: Auto with mock RPC
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A percentile below the minimum is raised to it.
 #[tokio::test]
 async fn resolve_auto_p50_fetches_inclusion_fee_p50() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .respond_with(EchoIdResponder::new(fee_stats_result_full()))
-        .mount(&server)
-        .await;
+    for (p50, expected) in [("160", 160), ("0", 100)] {
+        let server = MockServer::start().await;
+        let mut stats = fee_stats_result_full();
+        stats["inclusionFee"]["p50"] = json!(p50);
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(EchoIdResponder::new(stats))
+            .mount(&server)
+            .await;
 
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P50))
-            .await
-            .unwrap();
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let selection = resolve_classic_fee_selection(
+            &client,
+            DEFAULT_FEE,
+            ClassicFeeChoice::Auto(FeePercentile::P50),
+        )
+        .await
+        .unwrap();
 
-    assert_eq!(selection.per_op_stroops, 160);
-    assert_eq!(selection.selected_fee_percentile, "p50");
+        assert_eq!(selection.per_op_stroops, expected);
+        assert_eq!(selection.selected_fee_percentile, "p50");
+    }
 }
 
 #[tokio::test]
@@ -518,10 +570,13 @@ async fn resolve_auto_p95_fetches_inclusion_fee_p95() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P95))
-            .await
-            .unwrap();
+    let selection = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P95),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(selection.per_op_stroops, 210);
     assert_eq!(selection.selected_fee_percentile, "p95");
@@ -537,10 +592,13 @@ async fn resolve_auto_p99_uses_inclusion_fee_not_soroban() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let selection =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P99))
-            .await
-            .unwrap();
+    let selection = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P99),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         selection.per_op_stroops, 220,
@@ -582,10 +640,13 @@ async fn resolve_auto_fee_exceeds_u32_max_returns_amount_out_of_range() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let err =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P95))
-            .await
-            .unwrap_err();
+    let err = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P95),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(
         err.code(),
@@ -1125,10 +1186,13 @@ async fn resolve_auto_propagates_rpc_error_on_http_500() {
         .await;
 
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    let err =
-        resolve_classic_fee_selection(&client, 100, ClassicFeeChoice::Auto(FeePercentile::P50))
-            .await
-            .unwrap_err();
+    let err = resolve_classic_fee_selection(
+        &client,
+        DEFAULT_FEE,
+        ClassicFeeChoice::Auto(FeePercentile::P50),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(
         err.category(),

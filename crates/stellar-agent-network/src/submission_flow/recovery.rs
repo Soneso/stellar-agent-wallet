@@ -1,7 +1,7 @@
-//! Checked receipt repair: the receipt of each retained committed recovery
-//! decision, projected from the verified window and acknowledged on it.
+//! Rewrites the display receipts of committed recovery decisions from the
+//! verified window and marks each as projected.
 //!
-//! The receipt is display data. The authenticated projection marker on the
+//! A receipt is display data. The authenticated projection marker on the
 //! decision, never the receipt, admits a successor attempt.
 
 use std::sync::{Arc, Mutex};
@@ -18,34 +18,31 @@ use crate::policy_state::{
     WindowStoreError,
 };
 
-/// The maximum number of repair decisions named in a diagnostic detail.
 const REPAIR_DECISION_DETAIL_LIMIT: usize = 16;
 
-/// A checked receipt repair pass that refuses at least one decision, or
-/// refuses its verified read.
+/// A repair pass that refused at least one decision or could not read the
+/// window.
 ///
-/// It retains every repaired and refused decision. Its display names the
-/// first `REPAIR_DECISION_DETAIL_LIMIT` decisions with exact total counts.
-/// Each displayed refusal carries its code and detail. It holds no receipt
-/// or window content.
+/// The display names at most `REPAIR_DECISION_DETAIL_LIMIT` decisions and gives
+/// exact total counts. It holds no receipt or window content.
 #[derive(Debug)]
 pub(crate) struct RepairRefused {
     repaired: Vec<CommitId>,
-    /// Each refusal in pass order; `None` names the verified read.
+    /// The refusals in pass order. `None` stands for the window read.
     refused: Vec<(Option<CommitId>, WalletError)>,
-    /// The bounded prefix of decisions in their stored order.
+    /// The decisions that the display names.
     displayed: Vec<CommitId>,
 }
 
 impl RepairRefused {
-    /// Whether the exact decision, or the read that selects it, refused repair.
+    /// Whether the repair of `decision`, or the read that lists the decisions,
+    /// was refused.
     pub(in crate::submission_flow) fn includes(&self, decision: CommitId) -> bool {
         self.refused
             .iter()
             .any(|(commit, _)| commit.is_none_or(|commit| commit == decision))
     }
 
-    /// The first refusal's stable code.
     pub(in crate::submission_flow) fn code(&self) -> &'static str {
         self.refused
             .first()
@@ -53,8 +50,8 @@ impl RepairRefused {
     }
 }
 
-/// The detail of `error` without the pre-send wording of its display: the
-/// inner detail of a record refusal, or the display of any other error.
+/// The detail without the wording of a refusal before a send, because a repair
+/// sends nothing.
 fn refusal_detail(error: &WalletError) -> String {
     match error {
         WalletError::Submission(SubmissionError::RecordUnavailable { detail }) => detail.clone(),
@@ -108,35 +105,31 @@ impl std::fmt::Display for RepairRefused {
     }
 }
 
-/// Projects the receipt of every retained committed recovery decision, then
-/// acknowledges each projection on its decision.
+/// Rewrites the receipt of every retained committed recovery decision, then
+/// sets the decision's projection marker.
 ///
-/// Two verified window reads enumerate the decisions, acknowledged ones
-/// included: [`OperationStatus::committed_decisions`] for operation decisions
-/// and [`OperationStatus::detached_projections`] for detached projections;
-/// `tx_hash` selects one attempt's decisions. A refused read projects nothing.
-/// Detached projections are repaired before operation decisions, and each
-/// decision still runs after an earlier refusal.
+/// `tx_hash` limits the repair to the decisions of one transaction. Decisions
+/// that already carry the marker are repaired too, so a lost or edited receipt
+/// heals. A refusal of one decision does not stop the others.
 ///
-/// A refused projection or a refusal before the receipt rename leaves that
-/// decision's durable receipt and marker unchanged. A refusal after the
-/// rename can leave the complete replacement visible with the marker unset.
-/// An acknowledgement that reaches its window commit point keeps its true
-/// marker even when an error returns.
+/// The marker follows the receipt, so a set marker proves that the receipt was
+/// written:
 ///
-/// After a replacement succeeds and the receipt lock is released, the exact
-/// operation, attempt and commit are acknowledged. A decision already
-/// acknowledged keeps its marker, and its repeated acknowledgement commits
-/// nothing; its receipt is still repaired. Repair makes no RPC request,
-/// changes no accounting or native release, and appends no audit row.
+/// - A refusal before the receipt rename changes neither.
+/// - A refusal after the rename can leave the new receipt with an unset marker.
+///   A later pass repeats the repair.
+/// - A marker that reached its window commit point stays set, even when the
+///   call returns an error.
+///
+/// Repair makes no RPC request, changes no accounting, releases nothing and
+/// appends no audit row.
 ///
 /// # Errors
 ///
-/// [`RepairRefused`] after every decision is attempted, retaining the repaired
-/// and refused decisions; its first refusal is the earliest. An
-/// incomplete decision refuses with `submission.record_unavailable` and
-/// detail `missing_projection_fact:<field>`. A replacement or an
-/// acknowledgement refuses with its receipt-store or window-store refusal.
+/// [`RepairRefused`] with every repaired and refused decision. When the window
+/// cannot be read, no receipt changes. A decision that lacks a required fact
+/// refuses with `submission.record_unavailable` and the detail
+/// `missing_projection_fact:<field>`.
 pub(crate) fn repair_committed_receipts(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -206,8 +199,6 @@ pub(crate) fn repair_committed_receipts(
     }
 }
 
-/// Replaces one decision's receipt with `projection`, then acknowledges it
-/// through a fresh [`OperationRecorder`] under `writer`.
 fn replace_and_acknowledge(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -233,11 +224,6 @@ fn replace_and_acknowledge(
     acknowledge(&mut recorder).map_err(|error| window_refusal(&error))
 }
 
-/// Repairs one decision: replaces its receipt with `projection`, then
-/// acknowledges the decision. An acknowledgement of a set marker commits
-/// nothing. A refused projection or a refusal before the receipt rename
-/// leaves the durable receipt and the marker unchanged; a refusal after the
-/// rename can leave the replacement visible with the marker unset.
 fn repair_proof(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -660,6 +646,7 @@ pub(crate) mod tests {
                     client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: crate::RecoverySurface::CliStatus,
                 },
                 || Ok(approvals),
                 || Ok(Arc::clone(&self.writer)),
@@ -1678,6 +1665,7 @@ pub(crate) mod tests {
                             Some(&nonce),
                             Some(lineage),
                             &PaymentDestinations::None,
+                            false,
                         )
                     },
                 )
@@ -1894,6 +1882,7 @@ pub(crate) mod tests {
                     &SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     },
                 )
                 .await;
@@ -2020,6 +2009,7 @@ pub(crate) mod tests {
                         )
                     })
                     .unwrap_or_default(),
+                false,
             )
             .unwrap();
         rig.receipts.mark_submitted(&envelope_id(n)).unwrap();
@@ -2508,7 +2498,6 @@ pub(crate) mod tests {
             .reconcile_due(
                 &rig.fx.profile,
                 &client,
-                None,
                 Some(&rig.receipts),
                 T0,
                 RECONCILE_BUDGET,
@@ -2642,7 +2631,9 @@ pub(crate) mod tests {
                 pass,
                 ReconcilePass::RecoveryFailed {
                     error: RecoveryError::NeedsEvidence(RecoveryFailure {
-                        reason: RecoveryReason::MissingField,
+                        // No oracle is configured, so no field of an answer is
+                        // missing and no retry can supply one.
+                        reason: RecoveryReason::ConfigurationRequired,
                         endpoint: RecoveryEndpoint::Oracle,
                         method: RecoveryMethod::GetNetwork,
                         ledger: None,
@@ -2960,7 +2951,7 @@ pub(crate) mod tests {
     /// rebuilt from the exposure and the attempt's authority alone.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
-    #[serial(mainnet_clock)]
+    #[serial(clock)]
     #[serial]
     async fn recovery_exposure_persists_zero_entry_identity() {
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -2972,7 +2963,7 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        use crate::mainnet::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED};
+        use crate::checked::fixtures::{self, LedgerFixture, SEQUENCE, SIGNER_SEED};
         use crate::policy_state::operations::tests::{
             decide, not_included_proof, policy_authority,
         };
@@ -3079,7 +3070,7 @@ pub(crate) mod tests {
             "the exposure adds only the source and the submission ledger"
         );
         let exact = ReceiptProjectionIdentity {
-            unsigned_envelope_sha256: Some(crate::mainnet::digest::approval_subject_classic(
+            unsigned_envelope_sha256: Some(crate::checked::digest::approval_subject_classic(
                 unsigned.envelope_xdr(),
             )),
             destinations: Default::default(),
@@ -3206,6 +3197,7 @@ pub(crate) mod tests {
                     client: &pair[0].1,
                     oracle: Some(&pair[1].1),
                     retry_recovery: false,
+                    surface: crate::RecoverySurface::CliStatus,
                 },
                 || Ok(approvals),
                 || Ok(Arc::clone(&rig.writer)),
@@ -3266,7 +3258,8 @@ pub(crate) mod tests {
                 );
             }
 
-            let x402 = x402_exposed(&mut rig.fx, 2, OperationState::SentOutcomeUnknown);
+            let x402 = x402_exposed(&mut rig.fx, 2, OperationState::Sending);
+            let next = x402_exposed(&mut rig.fx, 5, OperationState::SentOutcomeUnknown);
             let timed = terminal_classic(&mut rig.fx, 3, CLOSE);
             let before = rig.window_bytes();
             let (pass, edges) = dispatch_on(&rig, &idle).await;
@@ -3282,7 +3275,7 @@ pub(crate) mod tests {
             assert_eq!(rig.window_bytes(), before, "a candidate is no proof");
             assert_eq!(
                 owed(&rig),
-                sorted(vec![untimed.id(), x402.id(), timed.id()])
+                sorted(vec![untimed.id(), x402.id(), next.id(), timed.id()])
             );
 
             unknown_due(&mut rig.fx, 4);
@@ -3293,7 +3286,14 @@ pub(crate) mod tests {
                 assert_eq!(count(server, "getHealth").await, 1);
                 assert_eq!(count(server, "getTransaction").await, 1);
             }
-            assert_eq!(edges, vec![(x402.id(), OperationState::Expired)]);
+            assert_eq!(
+                edges,
+                vec![
+                    (x402.id(), OperationState::SentOutcomeUnknown),
+                    (x402.id(), OperationState::Expired),
+                    (next.id(), OperationState::Expired)
+                ]
+            );
             assert_eq!(owed(&rig), vec![untimed.id()]);
         }
 

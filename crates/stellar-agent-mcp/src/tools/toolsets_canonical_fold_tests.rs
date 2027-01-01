@@ -2,7 +2,7 @@
 /// for policy and approval authority. The lease spans nonce verification,
 /// resolution and submission, and is released exactly once.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
     use stellar_agent_core::approval::{ToolsetGrantStore, build_attested_grant};
@@ -24,7 +24,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
         if decision == "require_approval" {
             let entry = run.pending().pop().unwrap();
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
         }
         let now = now_unix_ms().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
@@ -33,6 +33,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
         )));
         let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET.into(),
             INSTALL.into(),
             "1.0.0".into(),
@@ -136,7 +137,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
 /// Stored canonical facts changed during source reads cannot renew the
 /// canonical operation or authorize a different payment.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
 async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
@@ -158,7 +159,7 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
         let entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let before =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
                 .view(&id)
@@ -226,7 +227,7 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
             // The gate's settlement check reloads the signed policy.
             "policy" => {
                 assert_eq!(
-                    result["error"]["code"], "network.mainnet_write_forbidden",
+                    result["error"]["code"], "network.protected_write_refused",
                     "{changed}: {result}"
                 );
                 assert_eq!(
@@ -288,66 +289,81 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
     }
 }
 
-/// An endpoint failure after proof consumption keeps the nonce spent and
-/// releases the grant once without minting an attempt or touching the signer.
+/// An endpoint failure at the last readiness check, before proof consumption,
+/// leaves the nonce usable without minting an attempt or touching the signer:
+/// of a toolset, which releases its grant once, and of a direct commit of an
+/// envelope record.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
-async fn toolset_canonical_late_failure_keeps_nonce_spent() {
+async fn payment_late_failure_keeps_nonce_usable() {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
-    let mut run = Run::with_recording(
-        "allow",
-        "allow",
-        &["propose-transaction", "sign-payment"],
-        |raw| raw,
-        true,
-    )
-    .await;
-    run.grant(DESTINATIONS[0].0);
-    let args = Tool::Pay.prepare_args(&run.f);
-    let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
-    let prepared = run.prepare_route(&args, true).await;
-    assert_eq!(prepared["ok"], true, "{prepared}");
-    run.source_sequence(8);
-    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let released = releases.clone();
-    run.f
-        .server
-        .set_toolset_lease_release_probe_for_test(Arc::new(move || {
-            released.fetch_add(1, Ordering::SeqCst);
-        }));
-    let control = run.control.clone();
-    super::common::tests::mainnet::observe(&run.f.on_nonce_read, move || {
-        control.unhealthy.store(true, Ordering::SeqCst);
-    });
-    let commit = run.commit_args(args, &prepared);
-    let result = run.commit_route(commit.clone(), true).await;
-    *run.f.on_nonce_read.lock().unwrap() = None;
-    assert_eq!(
-        result["error"]["code"], "network.endpoint_not_ready",
-        "{result}"
-    );
-    assert!(!run.f.server.replay_window.lock().await.is_empty());
-    assert!(
-        run.f.server.prepared_payments.lock().await[prepared["data"]["nonce"].as_str().unwrap()]
+    for toolset in [true, false] {
+        let mut run = Run::with_recording(
+            "allow",
+            "allow",
+            &["propose-transaction", "sign-payment"],
+            |raw| raw,
+            true,
+        )
+        .await;
+        run.grant(DESTINATIONS[0].0);
+        let (args, prepared) = if toolset {
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, true).await;
+            run.source_sequence(8);
+            (args, prepared)
+        } else {
+            retained_envelope_payment(&run, None).await
+        };
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let id = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
+        let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = releases.clone();
+        run.f
+            .server
+            .set_toolset_lease_release_probe_for_test(Arc::new(move || {
+                released.fetch_add(1, Ordering::SeqCst);
+            }));
+        // The entry reads the endpoint's health before, and so does the rebuild
+        // of a stored intent.
+        let last = 1 + usize::from(toolset);
+        let control = run.control.clone();
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        run.control.on_request(move |method| {
+            if method == "getHealth" && checks.fetch_add(1, Ordering::SeqCst) == last {
+                control.unhealthy.store(true, Ordering::SeqCst);
+            }
+        });
+        let commit = run.commit_args(args, &prepared);
+        let result = run.commit_route(commit.clone(), toolset).await;
+        assert_eq!(
+            result["error"]["code"], "network.endpoint_not_ready",
+            "{result}"
+        );
+        assert!(run.f.server.replay_window.lock().await.is_empty());
+        assert!(
+            !run.f.server.prepared_payments.lock().await
+                [prepared["data"]["nonce"].as_str().unwrap()]
             .consumed
-    );
-    assert_eq!(releases.load(Ordering::SeqCst), 1);
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
-    assert!(run.control.sent().is_empty());
-    assert!(authorizations(&run.f).is_empty());
-    assert_eq!(
-        OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
-            .view(&id)
-            .unwrap()
-            .unwrap()
-            .attempts,
-        0
-    );
-    drop(stellar_agent_toolsets_install::lock_toolsets(run.root.path()).unwrap());
-    run.control.unhealthy.store(false, Ordering::SeqCst);
-    let repeated = run.commit_route(commit, true).await;
-    assert_eq!(repeated["error"]["code"], "nonce.replayed", "{repeated}");
-    assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
-    assert!(authorizations(&run.f).is_empty());
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), usize::from(toolset));
+        assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+        assert!(run.control.sent().is_empty());
+        assert!(authorizations(&run.f).is_empty());
+        assert_eq!(
+            OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                .view(&id)
+                .unwrap()
+                .unwrap()
+                .attempts,
+            0
+        );
+        drop(stellar_agent_toolsets_install::lock_toolsets(run.root.path()).unwrap());
+        run.control.unhealthy.store(false, Ordering::SeqCst);
+        let repeated = run.commit_route(commit, toolset).await;
+        assert_eq!(repeated["ok"], true, "{repeated}");
+        assert_eq!(run.control.sent().len(), 1);
+        assert_eq!(authorizations(&run.f).len(), 1);
+    }
 }

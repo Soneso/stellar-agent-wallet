@@ -1,40 +1,21 @@
-//! The exclusive and shared lock over one window-state keyring entry.
+//! The advisory file lock over the window state of a profile.
 //!
-//! The HMAC key, the generation commitment, and the policy pin that the
-//! window store, its authorization ledger, and the pin operations read and
-//! write are named by a profile's window-state keyring entry, not by a file
-//! path. They therefore share one OFD-advisory lock named by that entry:
-//! `policy-state-<digest>.lock` in the directory of the window-state file.
-//! That gives one lock file per entry in the policy-state directory, whatever
-//! store path a handle names.
+//! The lock protects three keyring values and the store file: the HMAC key, the
+//! generation commitment, and the policy pin. All handles that name the same
+//! keyring entry share one lock file, `policy-state-<digest>.lock` in the
+//! directory of the store file.
 //!
-//! The exclusive guard,
-//! [`WindowStoreLock`](crate::policy::state_lock::WindowStoreLock), makes a
-//! read-verify-write sequence over any of them atomic with respect to every
-//! other process on the host. The store's own transitions take it, and a
-//! caller that reads, compares, and writes the pin holds one exclusive guard
-//! across all three steps.
+//! - [`WindowStoreLock`](crate::policy::state_lock::WindowStoreLock) is
+//!   exclusive. A caller that reads, compares, and writes must hold one such
+//!   guard across all three steps.
+//! - [`WindowStoreReadLock`](crate::policy::state_lock::WindowStoreReadLock) is
+//!   shared. It serves a reader that writes nothing, and it excludes every
+//!   writer.
 //!
-//! A reader that compares the pin and writes nothing holds the shared guard,
-//! [`WindowStoreReadLock`](crate::policy::state_lock::WindowStoreReadLock).
-//! Shared guards coexist, in one process or in several. An exclusive
-//! acquisition conflicts with any held guard, and a shared acquisition
-//! conflicts with a held exclusive guard. No writer changes an entry while a
-//! reader holds a guard of it.
-//!
-//! A guard is never upgraded. A holder that must write drops its shared guard
-//! before it acquires the exclusive one, so another writer can run in between.
-//! That holder therefore reads the pin again under the exclusive guard.
-//!
-//! A conflict answers
-//! [`StateLockError::WriterLocked`](crate::policy::state_lock::StateLockError::WriterLocked).
-//! [`WindowStoreLock::acquire_for`](crate::policy::state_lock::WindowStoreLock::acquire_for)
-//! answers it at once. Every acquisition whose name ends in `_with_retry`
-//! makes [`LOCK_ATTEMPTS`](crate::policy::state_lock::LOCK_ATTEMPTS) attempts
-//! [`LOCK_RETRY_DELAY`](crate::policy::state_lock::LOCK_RETRY_DELAY) apart.
-//! It answers the conflict when the final attempt conflicts. A holder never
-//! acquires a guard that conflicts with one it holds, since that acquisition
-//! conflicts until the holder drops its own guard.
+//! A guard cannot be upgraded. A reader that must write drops its guard, takes
+//! the exclusive one, and reads again, because another writer can run in
+//! between. A caller that already holds a guard must not request a conflicting
+//! one: its own guard makes that request fail.
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -44,35 +25,34 @@ use sha2::{Digest as _, Sha256};
 use crate::file_lock::HeldFileLock;
 use crate::profile::schema::{KeyringEntryRef, keyring_entry_alias};
 
-/// Why the window-state lock could not be taken.
+/// Why the window-state lock was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StateLockError {
-    /// A conflicting guard is held: any guard for an exclusive acquisition,
-    /// an exclusive guard for a shared one.
+    /// Another guard is in the way. A shared request conflicts only with an
+    /// exclusive guard.
     #[error("policy window-state store writer is locked by another process")]
     WriterLocked,
 
     /// The lock file could not be created, opened, or locked.
     #[error("policy window-state store I/O error: {kind:?}")]
     Io {
-        /// The underlying I/O error kind.
+        /// The kind of the I/O error.
         kind: std::io::ErrorKind,
     },
 }
 
-/// The domain separator of the lock file digest.
 const LOCK_NAME_DOMAIN: &[u8] = b"stellar-agent-policy-state-lock:v1";
 
-/// Derives the lock file of the window-state keyring entry `window_key`:
-/// `policy-state-<64 lowercase hex>.lock` in the directory of `window_path`.
+/// Returns the lock file of the keyring entry `window_key`, in the directory of
+/// `window_path`.
 ///
-/// The hex is the SHA-256 of a domain separator and the case-folded name a
-/// joining keyring store answers for the entry, so every spelling one keyring
-/// entry answers shares the lock. The name carries no path component beyond
-/// the directory, so every store path in one directory, and every alias of
-/// that directory, opens one file. A path without a parent component resolves
-/// in the current directory.
+/// The digest covers the entry name in lower case, because some keyring stores
+/// ignore case. All spellings of one entry therefore share the lock.
+///
+/// Every handle of an entry must use the same directory, and the directory must
+/// not change while one is in use. Handles in different directories do not
+/// exclude each other.
 ///
 /// # Examples
 ///
@@ -102,22 +82,15 @@ pub fn window_lock_path(window_path: &Path, window_key: &KeyringEntryRef) -> Pat
         .map_or_else(|| PathBuf::from(&name), |directory| directory.join(&name))
 }
 
-/// An exclusive OFD-advisory lock over one window-state keyring entry.
+/// An exclusive lock over the window state of one keyring entry. Dropping it
+/// releases the lock.
 ///
-/// Acquired with [`WindowStoreLock::acquire_for`]; explicitly unlocked when
-/// the guard drops.
-///
-/// The guard retains the lock file it holds and the keyring coordinate it was
-/// acquired for. Operations that require the guard check both against the
-/// scope they are asked to act on, so a guard over one entry never authorizes
-/// a write to another's.
+/// An operation that requires this guard must check it with [`Self::guards`]. A
+/// guard for one entry then never permits a write to another.
 pub struct WindowStoreLock {
-    /// The guard explicitly releases the lock on drop.
     _file: HeldFileLock,
-    /// The lock file this guard holds.
     path: PathBuf,
-    /// The window-state key coordinate the guard was acquired for; a test
-    /// fixture's bare lock has none.
+    /// Only a test fixture creates a guard without a key.
     window_key: Option<KeyringEntryRef>,
 }
 
@@ -127,29 +100,33 @@ impl std::fmt::Debug for WindowStoreLock {
     }
 }
 
-/// Attempts a retried lock acquisition makes before it reports contention.
+/// Number of attempts of a lock acquisition that retries.
 pub const LOCK_ATTEMPTS: u32 = 3;
 
-/// The pause between two attempts of a retried lock acquisition.
+/// Pause between two attempts.
 pub const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Runs `attempt` up to [`LOCK_ATTEMPTS`] times, sleeping
-/// [`LOCK_RETRY_DELAY`] after each [`StateLockError::WriterLocked`] but the
-/// last. Any other result, success or I/O error, returns at once: only
-/// contention is transient.
-fn with_retry<T>(
-    mut attempt: impl FnMut() -> Result<T, StateLockError>,
-) -> Result<T, StateLockError> {
+/// Repeats `attempt` while `is_contention` accepts its error, for at most
+/// [`LOCK_ATTEMPTS`] attempts. Another error returns at once, because waiting
+/// does not repair it.
+pub(crate) fn with_retry<T, E>(
+    is_contention: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
     let mut made = 0;
     loop {
         made += 1;
         match attempt() {
-            Err(StateLockError::WriterLocked) if made < LOCK_ATTEMPTS => {
+            Err(error) if is_contention(&error) && made < LOCK_ATTEMPTS => {
                 std::thread::sleep(LOCK_RETRY_DELAY);
             }
             result => return result,
         }
     }
+}
+
+fn writer_locked(error: &StateLockError) -> bool {
+    matches!(error, StateLockError::WriterLocked)
 }
 
 impl WindowStoreLock {
@@ -168,68 +145,65 @@ impl WindowStoreLock {
     /// The errors of [`Self::acquire_for`].
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn acquire(path: &Path) -> Result<Self, StateLockError> {
-        Self::acquire_inner(path, None)
+        Self::open_and_lock(path, None, true)
     }
 
-    /// Acquires the lock of the keyring entry `window_key` in the directory
-    /// of `window_path`, the file [`window_lock_path`] names.
+    /// Takes the exclusive lock of `window_key` once, without waiting.
     ///
-    /// Opens (or creates) the lock file with mode `0o600`, then calls
-    /// `File::try_lock()`. The lock is acquired before any content check: a
-    /// check made before the lock is a time-of-check race.
-    ///
-    /// The guard records the lock file and the coordinate, and the policy pin
-    /// operations accept it only for that lock file and that coordinate.
+    /// A missing lock file is created with mode `0o600`. Its directory must
+    /// exist. The caller must check the state only after it holds the lock,
+    /// because another process can change it before.
     ///
     /// # Errors
     ///
-    /// - [`StateLockError::WriterLocked`] at once when any guard of the lock
-    ///   is held, exclusive or shared.
-    /// - [`StateLockError::Io`] when the lock file could not be created or
-    ///   opened.
+    /// - [`StateLockError::WriterLocked`] when another exclusive or shared
+    ///   guard holds the lock.
+    /// - [`StateLockError::Io`] when the lock file cannot be created, opened,
+    ///   or locked.
     pub fn acquire_for(
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
-        Self::acquire_inner(
+        Self::open_and_lock(
             &window_lock_path(window_path, window_key),
             Some(window_key.clone()),
+            true,
         )
     }
 
-    /// Acquires the scoped lock of [`WindowStoreLock::acquire_for`], retrying
-    /// contention with [`LOCK_ATTEMPTS`] attempts [`LOCK_RETRY_DELAY`] apart.
+    /// Works as [`Self::acquire_for`] and makes up to [`LOCK_ATTEMPTS`]
+    /// attempts, [`LOCK_RETRY_DELAY`] apart.
     ///
     /// # Errors
     ///
-    /// The first I/O error, or [`StateLockError::WriterLocked`] when the lock
-    /// stays held through the final attempt.
+    /// The first I/O error, or [`StateLockError::WriterLocked`] when the last
+    /// attempt still finds the lock held.
     pub fn acquire_for_with_retry(
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
-        with_retry(|| Self::acquire_for(window_path, window_key))
+        with_retry(writer_locked, || Self::acquire_for(window_path, window_key))
     }
 
-    /// Acquires the scoped lock of [`WindowStoreLock::acquire_for`] only when
-    /// its lock file exists, retrying contention like
-    /// [`WindowStoreLock::acquire_for_with_retry`].
+    /// Works as [`Self::acquire_for_with_retry`], but creates nothing and
+    /// returns `None` without a lock file.
     ///
-    /// A writer that must not establish a new store uses this acquisition, so
-    /// it creates neither the lock file nor its directory. An absent lock file
-    /// returns `Ok(None)` without inspecting the keyring. An advancing load
-    /// recreates the lock and checks any existing pin.
+    /// It serves a writer that must not start a new store. `None` does not mean
+    /// that no pin exists: the keyring can hold one whose lock file was
+    /// removed.
     ///
     /// # Errors
     ///
-    /// The errors of [`WindowStoreLock::acquire_for_with_retry`], except that
-    /// a missing lock file or directory is `Ok(None)`.
+    /// The errors of [`Self::acquire_for_with_retry`], except for a missing
+    /// lock file or directory.
     pub fn acquire_existing_for_with_retry(
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Option<Self>, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        match with_retry(|| Self::open_and_lock(&path, Some(window_key.clone()), false)) {
+        match with_retry(writer_locked, || {
+            Self::open_and_lock(&path, Some(window_key.clone()), false)
+        }) {
             Ok(lock) => Ok(Some(lock)),
             Err(StateLockError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -238,15 +212,6 @@ impl WindowStoreLock {
         }
     }
 
-    fn acquire_inner(
-        path: &Path,
-        window_key: Option<KeyringEntryRef>,
-    ) -> Result<Self, StateLockError> {
-        Self::open_and_lock(path, window_key, true)
-    }
-
-    /// Opens the lock file, creating it when `create` is set, and takes the
-    /// exclusive lock without blocking.
     fn open_and_lock(
         path: &Path,
         window_key: Option<KeyringEntryRef>,
@@ -260,14 +225,14 @@ impl WindowStoreLock {
         })
     }
 
-    /// The lock file this guard holds.
+    /// Returns the lock file of this guard.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Whether this guard holds the lock that [`window_lock_path`] names for
-    /// `window_path` and `window_key`, acquired for that coordinate.
+    /// Whether this guard locks the window state of `window_key` in the
+    /// directory of `window_path`.
     #[must_use]
     pub fn guards(&self, window_path: &Path, window_key: &KeyringEntryRef) -> bool {
         self.path == window_lock_path(window_path, window_key)
@@ -275,18 +240,13 @@ impl WindowStoreLock {
     }
 }
 
-/// A shared OFD-advisory lock over one window-state keyring entry.
+/// A shared lock over the window state of one keyring entry. Dropping it
+/// releases the lock.
 ///
-/// A reader that compares the policy pin and writes nothing holds this guard.
-/// Readers hold it together; a [`WindowStoreLock`] of the same entry excludes
-/// it and is excluded by it. The pin read accepts this guard, and every write
-/// requires a [`WindowStoreLock`].
+/// It permits reads only; every write requires a [`WindowStoreLock`].
 pub struct WindowStoreReadLock {
-    /// The guard explicitly releases the lock on drop.
     _file: HeldFileLock,
-    /// The lock file this guard holds.
     path: PathBuf,
-    /// The window-state key coordinate the guard was acquired for.
     window_key: KeyringEntryRef,
 }
 
@@ -298,38 +258,42 @@ impl std::fmt::Debug for WindowStoreReadLock {
 }
 
 impl WindowStoreReadLock {
-    /// Takes the shared lock of the keyring entry `window_key` in the
-    /// directory of `window_path`, the file [`window_lock_path`] names,
-    /// retrying contention with [`LOCK_ATTEMPTS`] attempts
-    /// [`LOCK_RETRY_DELAY`] apart. The lock file is created with mode `0o600`
-    /// when absent; its directory must exist.
+    /// Takes the shared lock with the attempts of
+    /// [`WindowStoreLock::acquire_for_with_retry`].
+    ///
+    /// A missing lock file is created with mode `0o600`. Its directory must
+    /// exist.
     ///
     /// # Errors
     ///
     /// The first I/O error, or [`StateLockError::WriterLocked`] when an
-    /// exclusive guard stays held through the final attempt.
+    /// exclusive guard still holds the lock at the last attempt.
     pub fn acquire_for_with_retry(
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        with_retry(|| Self::open_and_lock(&path, window_key, true))
+        with_retry(writer_locked, || {
+            Self::open_and_lock(&path, window_key, true)
+        })
     }
 
-    /// Takes the shared lock of [`WindowStoreReadLock::acquire_for_with_retry`]
-    /// only when its lock file exists, so it creates neither the lock file nor
-    /// its directory. An absent lock file returns `Ok(None)`.
+    /// Works as [`Self::acquire_for_with_retry`], but creates nothing and
+    /// returns `None` without a lock file. `None` does not mean that no pin
+    /// exists.
     ///
     /// # Errors
     ///
-    /// The errors of [`WindowStoreReadLock::acquire_for_with_retry`], except
-    /// that a missing lock file or directory is `Ok(None)`.
+    /// The errors of [`Self::acquire_for_with_retry`], except for a missing
+    /// lock file or directory.
     pub fn acquire_existing_for_with_retry(
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Option<Self>, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        match with_retry(|| Self::open_and_lock(&path, window_key, false)) {
+        match with_retry(writer_locked, || {
+            Self::open_and_lock(&path, window_key, false)
+        }) {
             Ok(lock) => Ok(Some(lock)),
             Err(StateLockError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -352,17 +316,14 @@ impl WindowStoreReadLock {
         })
     }
 
-    /// Whether this guard holds the lock that [`window_lock_path`] names for
-    /// `window_path` and `window_key`, acquired for that coordinate.
+    /// Whether this guard locks the window state of `window_key` in the
+    /// directory of `window_path`.
     #[must_use]
     pub fn guards(&self, window_path: &Path, window_key: &KeyringEntryRef) -> bool {
         self.path == window_lock_path(window_path, window_key) && self.window_key == *window_key
     }
 }
 
-/// Opens the lock file for writing with mode `0o600`, creating it when
-/// `create` is set. The lock is taken on the open handle before any content
-/// check: a check made before the lock is a time-of-check race.
 fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, StateLockError> {
     #[cfg(any(test, feature = "test-helpers"))]
     lock_requests::note(path);
@@ -371,7 +332,7 @@ fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, StateLockE
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
     options
         .open(path)
@@ -420,8 +381,6 @@ pub mod lock_requests {
     }
 }
 
-/// Maps a failed non-blocking lock attempt: contention is
-/// [`StateLockError::WriterLocked`], anything else keeps its I/O kind.
 fn lock_error(error: std::fs::TryLockError) -> StateLockError {
     match error {
         std::fs::TryLockError::WouldBlock => StateLockError::WriterLocked,
@@ -468,6 +427,12 @@ mod tests {
         let lock_path = dir.path().join(".window.lock");
         let _lock = WindowStoreLock::acquire(&lock_path).unwrap();
         assert!(lock_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

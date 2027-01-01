@@ -57,7 +57,7 @@ const FEE_STROOPS: u32 = 100_000;
 
 /// Starting balance sponsored to the new destination account: 5 XLM.
 const STARTING_BALANCE_STROOPS: i64 = 50_000_000;
-/// `McpAmountArgument`-shaped JSON literal for [`STARTING_BALANCE_STROOPS`].
+/// [`STARTING_BALANCE_STROOPS`] as a JSON string with an XLM amount.
 const STARTING_BALANCE_XLM_JSON: &str = "\"5 XLM\"";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -201,7 +201,7 @@ async fn t1_sponsored_create_account_two_phase_happy_path() {
             source: sponsor_g.clone(),
             destination: destination_g.clone(),
             starting_balance: serde_json::from_str(STARTING_BALANCE_XLM_JSON)
-                .expect("starting_balance parses as McpAmountArgument"),
+                .expect("starting_balance is a JSON string with an XLM amount"),
             classic_base: Some(FEE_STROOPS.to_string()),
             business_id: None,
         })
@@ -232,12 +232,11 @@ async fn t1_sponsored_create_account_two_phase_happy_path() {
             source: sponsor_g.clone(),
             destination: destination_g.clone(),
             starting_balance: serde_json::from_str(STARTING_BALANCE_XLM_JSON)
-                .expect("starting_balance parses as McpAmountArgument"),
+                .expect("starting_balance is a JSON string with an XLM amount"),
             nonce: Some(nonce),
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await

@@ -1,62 +1,144 @@
-//! Sidecar advisory-lock substrate for the audit-log writer.
-//!
-//! Mirrors `stellar_agent_network::policy_state::lock::WindowStoreLock` and
-//! `stellar_agent_network::counterparty::lock::CacheLock`: an exclusive
-//! `File::try_lock` held on a small sidecar file next to the resource it
-//! protects, rather than on the resource itself.
+//! The advisory locks of the audit log: the writer, drain and outbox carriers.
 //!
 //! # Why the log file itself is never locked
 //!
-//! `File::try_lock()` maps to `LockFileEx` on Windows, whose exclusivity is
-//! enforced against ALL I/O issued through any OTHER handle to the SAME file
-//! — including reads, and including a second handle opened by the SAME
-//! process. POSIX advisory locks (OFD/flock) never restrict I/O through a
-//! different descriptor, only other lock requests. Locking the audit log file
-//! directly would therefore make every concurrent reader fail on Windows
-//! (`ERROR_LOCK_VIOLATION`) while a writer was alive. Locking a sidecar file
-//! instead preserves cross-process single-writer exclusivity without ever
-//! placing an OS lock on the data readers need to touch, on any platform.
+//! On Windows, `File::try_lock` maps to `LockFileEx`. That lock blocks reads
+//! and writes through every other handle to the file, even in the same process.
+//! The lock therefore sits on a sidecar file, so readers can open the log while
+//! a writer lives. POSIX advisory locks stop other lock requests only.
 //!
 //! # Lifetime across rotation
 //!
-//! The sidecar lock's path is derived from the active log path's stem (see
-//! `lock_sidecar_path`) and never changes when the
-//! active file is renamed to a rotated archive. [`AuditWriterLock`] is
-//! acquired once in `AuditWriter::open` and held for the writer's entire
-//! lifetime, including across every rotation — rotation never releases or
-//! re-acquires it. This is what guarantees the archive rename in
-//! `AuditWriter::rotate` is safe against a concurrent second writer: no other
-//! process can ever hold the writer role while the current one is rotating.
+//! The writer sidecar keeps its path when the log is renamed to an archive. A
+//! writer takes it once at open and holds it until it drops, across every
+//! rotation. No second writer that takes the same sidecar file can therefore
+//! open the log while a rotation renames it.
 //!
 //! # Carrier identity
 //!
-//! A keyed log has three carriers: the writer sidecar `<log>.lock`, the drain
-//! lock `<log>.drain.lock` and the outbox lock `<log>.outbox.lock`. The
-//! protected audit state records the file identity of each in a
-//! [`CarrierRecord`]. [`AuditWriterLock::acquire_bound`] opens a carrier,
-//! locks that handle, and only then reads the record and compares the
-//! identity of the locked handle with it. The identity comes from the handle,
-//! never from the path, so a lock file renamed or replaced after the record
-//! was written refuses with `audit.carrier_replaced` instead of admitting a
-//! second holder of the same role.
+//! A log opened with an anchor store has three carriers: `<log>.lock`,
+//! `<log>.drain.lock` and `<log>.outbox.lock`. An enrollment or a binding stores
+//! the file identity of each in the [`CarrierRecord`] of the protected audit
+//! state.
+//!
+//! A lock on a path excludes nobody once that path names another file. A bound
+//! acquisition therefore locks the file first, then reads the record and
+//! compares the identity of the locked handle with it. A mismatch refuses
+//! the acquisition so that a replacement cannot admit a second holder.
+//! A restart ends every holder, and macOS can assign new device numbers.
+//! Until the first open records the new boot, a matching Unix inode suffices
+//! when the running boot is known to differ from the record.
+//!
+//! A writer without an anchor store has no record to compare with. It takes the
+//! file it finds at the sidecar path.
 
 use sha2::{Digest as _, Sha256};
-use std::fs::OpenOptions;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use std::{io, sync::LazyLock};
+use uuid::Uuid;
 
 use super::outbox::{OutboxLoss, OutboxState};
 use super::tip_anchor::{CarrierRecord, TipAnchorStore, TipAnchorStoreError};
+use super::verify::open_regular_file_io;
 use super::writer::WriterError;
 use crate::file_lock::{FileIdentity, HeldFileLock};
+use crate::regular_file::FileAccess;
 
-/// The protected coordination role of a lock file.
+/// A hyphenated UUID and the kernel's trailing newline or NUL.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const BOOT_ID_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1;
+
+/// The kernel generates this UUID once per boot.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// This sysctl identifies the boot even when the clock changes.
+#[cfg(target_os = "macos")]
+const BOOT_SESSION: &std::ffi::CStr = c"kern.bootsessionuuid";
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_boot_id() -> io::Result<Vec<u8>> {
+    use crate::regular_file::{FinalLink, read_regular_file};
+
+    read_regular_file(
+        Path::new(BOOT_ID_PATH),
+        FinalLink::Refuse,
+        BOOT_ID_BYTES as u64,
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "boot UUID too long"))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "macOS exposes its boot session UUID through sysctlbyname"
+)]
+fn read_boot_id() -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; BOOT_ID_BYTES];
+    let mut len = bytes.len();
+    // SAFETY: The name is NUL-terminated. The buffer holds len writable bytes
+    // and len is a separate writable size_t. A null newp and zero newlen
+    // request a read only. All pointers stay valid throughout the call.
+    let result = unsafe {
+        libc::sysctlbyname(
+            BOOT_SESSION.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(super) fn running_boot() -> Option<Uuid> {
+    None
+}
+
+/// An unknown boot keeps the exact identity check for the life of the process.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(super) fn running_boot() -> Option<Uuid> {
+    static BOOT: LazyLock<Option<Uuid>> = LazyLock::new(|| {
+        let result = read_boot_id().and_then(|mut bytes| {
+            if matches!(bytes.last(), Some(b'\n' | 0)) {
+                bytes.pop();
+            }
+            Uuid::try_parse_ascii(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        });
+        match result {
+            Ok(boot) => Some(boot),
+            Err(error) => {
+                tracing::warn!(%error, "boot UUID unavailable, requiring exact audit carrier identities");
+                None
+            }
+        }
+    });
+    *BOOT
+}
+
+impl CarrierRecord {
+    /// A record without a boot comes from an earlier wallet and counts as
+    /// an earlier boot until the first open renews it.
+    pub(super) fn needs_renewal(&self, boot: Option<Uuid>) -> bool {
+        boot.is_some() && self.boot != boot
+    }
+}
+
+/// The coordination role of a carrier, as the refusals name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
-    /// The writer role.
+    /// The writer role: `<log>.lock`.
     Writer,
-    /// The drain role.
+    /// The drain role: `<log>.drain.lock`.
     Drain,
-    /// The outbox role.
+    /// The outbox role: `<log>.outbox.lock`.
     Outbox,
 }
 
@@ -72,29 +154,29 @@ impl std::fmt::Display for Carrier {
 
 /// A held carrier whose identity matched the protected record under the lock.
 ///
-/// The record read under the lock is stable while the lock is held.
-/// Enrollment and binding store carrier identities while holding all three
-/// carriers. Acknowledgement holds all three while updating only the retired
-/// watch. The guard keeps the generation that record named, so the holder
-/// reads and writes the outbox commitment of that generation only.
+/// Every command that changes the [`CarrierRecord`] holds all three carriers.
+/// The record is therefore stable while a recorded carrier is held. A carrier
+/// file replaced on disk breaks that exclusion, so a holder calls
+/// [`check_generation`](Self::check_generation) before it relies on outbox
+/// data. The guard names one generation, and its holder uses the outbox state
+/// of that generation only.
 #[derive(Debug)]
-pub struct BoundCarrierLock {
+pub(crate) struct BoundCarrierLock {
     lock: AuditWriterLock,
     generation: u64,
 }
 
 impl BoundCarrierLock {
-    /// The outbox generation the record named when the lock was taken.
     #[must_use]
-    pub fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Checks that the record still names the generation of this guard.
     ///
-    /// A binding can retire the generation between the acquisition and the
-    /// open of the outbox data file. A holder calls this after it opens the
-    /// data file: a matching generation then fixes which file the handle holds.
+    /// A binding can retire the generation between the acquisition and the open
+    /// of the outbox file. A holder calls this after it opens that file: a
+    /// matching generation then fixes which file the handle holds.
     ///
     /// # Errors
     ///
@@ -102,7 +184,7 @@ impl BoundCarrierLock {
     /// - [`WriterError::CarrierGenerationChanged`] when the record names
     ///   another generation.
     /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
-    pub(crate) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
+    pub(super) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
@@ -115,90 +197,59 @@ impl BoundCarrierLock {
         Ok(())
     }
 
-    /// Releases the identity check and keeps the held lock.
-    pub(crate) fn into_lock(self) -> AuditWriterLock {
+    pub(super) fn lock(&self) -> &AuditWriterLock {
+        &self.lock
+    }
+
+    pub(super) fn into_lock(self) -> AuditWriterLock {
         self.lock
     }
 
-    /// A carrier whose identity the caller just recorded under the record of
-    /// `generation` while holding `lock`.
-    pub(crate) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
+    /// Wraps `lock` without a check.
+    ///
+    /// The caller must have stored the identity of `lock` in the record of
+    /// `generation` while it held `lock`.
+    pub(super) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
         Self { lock, generation }
     }
 }
 
-/// An exclusive OFD/handle advisory lock over an audit-log writer's sidecar
-/// lock file.
-///
-/// Acquired via [`AuditWriterLock::acquire`]; explicitly unlocked when the guard drops.
-pub struct AuditWriterLock {
-    /// The locked handle. Its identity is read for the carrier record, and
-    /// the guard releases the lock on drop.
+/// An exclusive advisory lock on a carrier file, released when the guard drops.
+#[derive(Debug)]
+pub(super) struct AuditWriterLock {
     file: HeldFileLock,
 }
 
-impl std::fmt::Debug for AuditWriterLock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditWriterLock").finish_non_exhaustive()
-    }
-}
-
 impl AuditWriterLock {
-    /// Acquires the exclusive advisory lock for the given lock-file path.
+    /// Creates the lock file when it is missing and locks it without waiting. The
+    /// file is not compared with the [`CarrierRecord`].
     ///
-    /// Opens (or creates) the file at `path` with mode `0o600`, then calls
-    /// `File::try_lock()`. If another holder already owns the lock,
-    /// `try_lock` returns `WouldBlock`, mapped to [`WriterError::FileLocked`].
+    /// The file stays when the lock is refused. A file created on Unix gets
+    /// mode `0o600`. An existing file keeps its mode and its content.
     ///
-    /// The file opens for reading and writing on every platform: Windows reads
-    /// the identity through `GetFileInformationByHandle`, which needs a handle
-    /// with read access. On Windows the share mode omits delete sharing, so a
-    /// held carrier cannot be renamed or deleted.
+    /// A link at the path is refused, and a FIFO never makes the call wait. A
+    /// link would let two paths name one lock, or create a file elsewhere.
+    ///
+    /// On Windows a held carrier cannot be renamed or deleted (see
+    /// [`FileAccess::Lock`]).
     ///
     /// # Errors
     ///
-    /// - [`WriterError::FileLocked`] — another process or task holds the
-    ///   exclusive lock.
-    /// - [`WriterError::Io`] — the lock file could not be created, opened, or
-    ///   locked for a reason other than contention.
-    pub fn acquire(path: &Path) -> Result<Self, WriterError> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                // Do NOT truncate: the lock file is only an advisory-lock
-                // carrier; its content is irrelevant.
-                .truncate(false)
-                .mode(0o600)
-                .open(path)?
-        };
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_SHARE_READ: u32 = 1;
-            const FILE_SHARE_WRITE: u32 = 2;
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .open(path)?
-        };
-        #[cfg(not(any(unix, windows)))]
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+    /// - [`WriterError::FileLocked`] when another handle holds the lock, in
+    ///   this process or another.
+    /// - [`WriterError::Io`] when the file cannot be opened or locked for
+    ///   another reason. The kind is `InvalidInput` when the path names
+    ///   something other than a regular file.
+    pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
+        Self::acquire_with_access(path, FileAccess::Lock)
+    }
 
-        // Acquire the lock BEFORE any content check — a pre-lock check is a
-        // TOCTOU race (see CacheLock::acquire / WindowStoreLock::acquire for
-        // the identical rationale).
+    pub(super) fn acquire_with_access(
+        path: &Path,
+        access: FileAccess,
+    ) -> Result<Self, WriterError> {
+        let file = open_regular_file_io(path, access)?;
+
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => WriterError::FileLocked,
             std::fs::TryLockError::Error(io_err) => WriterError::Io(io_err),
@@ -207,84 +258,100 @@ impl AuditWriterLock {
         Ok(Self { file })
     }
 
-    /// Identifies the locked handle.
+    /// Reads the file identity from the locked handle, never from the path.
     ///
     /// # Errors
     ///
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
-    /// identify the file. The underlying error is logged at `warn`.
-    pub fn identity(&self) -> Result<FileIdentity, WriterError> {
+    /// identify the file. The cause goes to the log at `warn`.
+    pub(super) fn identity(&self) -> Result<FileIdentity, WriterError> {
         self.file.identity().map_err(|error| {
             tracing::warn!(%error, "audit carrier identity unavailable");
             WriterError::CarrierIdentityUnavailable
         })
     }
 
-    /// Syncs the lock file, so its creation is durable before its identity is
-    /// recorded.
+    /// Makes the lock file durable.
+    ///
+    /// An enrollment and a binding run this before they record the identity, and
+    /// then sync the directory. On Unix the record then names no file that a crash
+    /// can lose.
     ///
     /// # Errors
     ///
     /// [`WriterError::Io`] when the sync fails.
-    pub(crate) fn sync_all(&self) -> Result<(), WriterError> {
+    pub(super) fn sync_all(&self) -> Result<(), WriterError> {
         Ok(self.file.sync_all()?)
     }
 
-    /// Locks a carrier and checks its identity under that lock.
+    /// Locks a carrier, then checks its identity under that lock.
     ///
-    /// Opens and try-locks the path first, then loads the record and compares
-    /// the identity of the locked handle with the record's identity for
-    /// `carrier`. An outbox acquisition also runs the retired watch.
+    /// The lock comes before the record is read. While the recorded files stay at
+    /// their paths, no binding can then change the record between the check and
+    /// the use. An outbox acquisition also runs [`check_retired`].
     ///
     /// # Errors
     ///
-    /// - [`WriterError::FileLocked`] and [`WriterError::Io`] as
-    ///   [`AuditWriterLock::acquire`] returns them.
+    /// - The errors of [`acquire`](Self::acquire) and
+    ///   [`check_identity`](Self::check_identity).
     /// - [`WriterError::CarriersUnbound`] when no record exists.
-    /// - [`WriterError::CarrierReplaced`] when the locked file is not the
-    ///   recorded one.
-    /// - [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
-    ///   identify the locked file.
-    /// - [`WriterError::RetiredOutboxChanged`] when an outbox acquisition finds
-    ///   the retired generation's commitment changed.
-    /// - [`WriterError::TipAnchorStore`] when the record or a commitment cannot
-    ///   be read.
-    pub fn acquire_bound(
+    /// - [`WriterError::RetiredOutboxChanged`] from an outbox acquisition.
+    /// - [`WriterError::TipAnchorStore`] when the record or the watched state
+    ///   cannot be read.
+    pub(super) fn acquire_bound(
         path: &Path,
         carrier: Carrier,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
-        Self::acquire_checked(path, carrier, store, carrier == Carrier::Outbox)
+        Self::acquire_checked(
+            path,
+            carrier,
+            store,
+            carrier == Carrier::Outbox,
+            FileAccess::Lock,
+        )
     }
 
-    /// Locks the outbox carrier for a keyed queue append and checks its
-    /// identity under that lock, without the retired watch.
+    /// Locks the outbox carrier for a keyed queue append, without the retired
+    /// watch.
     ///
-    /// A keyed append reads and writes no commitment, so the retired watch
-    /// belongs to the drain, which runs it on every acquisition.
+    /// A keyed append stores no commitment of the queue and reads only the state
+    /// of its own generation, so it cannot act on a changed retired one. The
+    /// drain runs the watch.
     ///
     /// # Errors
     ///
     /// The errors of [`AuditWriterLock::acquire_bound`] except
     /// [`WriterError::RetiredOutboxChanged`].
-    pub(crate) fn acquire_queue_bound(
+    pub(super) fn acquire_queue_bound(
         path: &Path,
         store: &dyn TipAnchorStore,
     ) -> Result<BoundCarrierLock, WriterError> {
-        Self::acquire_checked(path, Carrier::Outbox, store, false)
+        Self::acquire_checked(path, Carrier::Outbox, store, false, FileAccess::Lock)
     }
 
-    fn acquire_checked(
+    pub(super) fn acquire_checked(
         path: &Path,
         carrier: Carrier,
         store: &dyn TipAnchorStore,
         watch_retired: bool,
+        access: FileAccess,
     ) -> Result<BoundCarrierLock, WriterError> {
-        let lock = Self::acquire(path)?;
+        let lock = match Self::acquire_with_access(path, access) {
+            Ok(lock) => Some(lock),
+            Err(WriterError::Io(error))
+                if access == FileAccess::ExistingLock
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let record = store
             .load_carrier_record()?
             .ok_or(WriterError::CarriersUnbound)?;
-        lock.check_identity(carrier, &record)?;
+        let lock = lock.ok_or(WriterError::CarrierReplaced { carrier })?;
+        lock.check_identity(carrier, &record, running_boot())?;
         if watch_retired {
             check_retired(store, &record)?;
         }
@@ -302,42 +369,42 @@ impl AuditWriterLock {
     /// [`WriterError::CarrierReplaced`] on a mismatch, and
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
     /// identify the locked file.
-    pub(crate) fn check_identity(
+    pub(super) fn check_identity(
         &self,
         carrier: Carrier,
         record: &CarrierRecord,
-    ) -> Result<(), WriterError> {
+        boot: Option<Uuid>,
+    ) -> Result<FileIdentity, WriterError> {
         let expected = match carrier {
             Carrier::Writer => &record.writer,
             Carrier::Drain => &record.drain,
             Carrier::Outbox => &record.outbox_lock,
         };
-        if &self.identity()? != expected {
-            return Err(WriterError::CarrierReplaced { carrier });
+        let held = self.identity()?;
+        if held == *expected || (record.needs_renewal(boot) && held.same_unix_inode(expected)) {
+            Ok(held)
+        } else {
+            Err(WriterError::CarrierReplaced { carrier })
         }
-        Ok(())
     }
 }
 
-/// A retired generation whose commitment differs from the value the record
-/// captured when the generation was retired.
+/// A change to the store value of a retired generation since its retirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetiredChange {
-    /// The retired generation.
-    pub(crate) generation: u64,
-    /// The commitment the store holds now, in its keyring form, or the empty
-    /// string for an absent entry.
-    pub(crate) observed: String,
-    /// Rows the commitment counted at retirement.
-    pub(crate) recorded_rows: u64,
-    /// Rows the commitment counts now.
-    pub(crate) observed_rows: u64,
+pub(super) struct RetiredChange {
+    generation: u64,
+    /// The current value in the form the record stores: the v1 commitment,
+    /// empty when absent, or the owner-state watch with a row count of zero.
+    pub(super) observed: String,
+    /// Rows the watched value counted at retirement.
+    recorded_rows: u64,
+    /// Rows the current v1 commitment counts. Zero for an owner-state watch.
+    observed_rows: u64,
 }
 
 impl RetiredChange {
-    /// The change as a loss of queued rows: the rows counted at retirement
-    /// against the rows counted now.
-    pub(crate) fn loss(&self) -> OutboxLoss {
+    /// The change as a loss of queued rows, for the acknowledgement row.
+    pub(super) fn loss(&self) -> OutboxLoss {
         OutboxLoss {
             expected_rows: self.recorded_rows,
             found_rows: self.observed_rows,
@@ -345,18 +412,19 @@ impl RetiredChange {
     }
 }
 
-/// Reads the commitment of the record's retired generation and returns the
-/// change when it differs from the value captured at retirement.
+/// Compares the store value of the retired generation with the value captured
+/// at retirement.
 ///
-/// A holder of a retired generation writes only that generation's commitment
-/// and the retired file, so any write it makes after the binding surfaces
-/// here.
+/// A holder of the old carriers can still commit to the retired generation, and
+/// no writer drains those rows. Such a commit changes the value. A deleted or
+/// restored value looks the same. An unreserved keyed append changes no store
+/// value, so this check does not see it.
 ///
 /// # Errors
 ///
-/// [`WriterError::TipAnchorStore`] when a commitment cannot be read or the
-/// captured value is not a commitment.
-pub(crate) fn retired_changed(
+/// [`WriterError::TipAnchorStore`] when a value cannot be read, or the captured
+/// value is malformed.
+pub(super) fn retired_changed(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<Option<RetiredChange>, WriterError> {
@@ -372,11 +440,8 @@ pub(crate) fn retired_changed(
             .and_then(|value| value.split_once(':'))
             .ok_or_else(unusable)?;
         let count: u64 = count.parse().map_err(|_| unusable())?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || retired.state != format!("owner:sha256:{hash}:{count}")
+        if crate::hex::decode_lower_hex32(hash).is_err()
+            || retired.state != format_owner_watch(hash, count)
         {
             return Err(unusable());
         }
@@ -416,21 +481,23 @@ pub(crate) fn retired_changed(
     }))
 }
 
-/// Captures the raw retired owner value and the selected row count.
-pub(crate) fn owner_watch(raw: &str, rows: u64) -> String {
-    format!(
-        "owner:sha256:{}:{rows}",
-        crate::hex::encode(&Sha256::digest(raw.as_bytes()))
-    )
+/// Builds the retirement watch of an owner state: the hash of its raw store
+/// value and the rows the binding selected.
+pub(super) fn owner_watch(raw: &str, rows: u64) -> String {
+    format_owner_watch(&crate::hex::encode(&Sha256::digest(raw.as_bytes())), rows)
 }
 
-/// Refuses when the record's retired generation changed after the binding.
+fn format_owner_watch(hash: &str, rows: u64) -> String {
+    format!("owner:sha256:{hash}:{rows}")
+}
+
+/// Refuses when the retired generation changed after its retirement.
 ///
 /// # Errors
 ///
 /// [`WriterError::RetiredOutboxChanged`] on a change, and the errors of
 /// [`retired_changed`].
-pub(crate) fn check_retired(
+pub(super) fn check_retired(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
 ) -> Result<(), WriterError> {
@@ -451,7 +518,26 @@ mod tests {
     )]
 
     use super::*;
-    use tempfile::TempDir;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn running_boot_matches_the_system_uuid() {
+        // Independent names catch a persistent ID such as /etc/machine-id in production.
+        #[cfg(target_os = "linux")]
+        let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        #[cfg(target_os = "macos")]
+        let raw = {
+            // Use the system utility independently of the wallet's libc call.
+            const SYSCTL: &str = "/usr/sbin/sysctl";
+            let output = std::process::Command::new(SYSCTL)
+                .args(["-n", "kern.bootsessionuuid"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(running_boot(), Some(Uuid::parse_str(raw.trim()).unwrap()));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -473,40 +559,72 @@ mod tests {
         ));
     }
 
+    /// A link at a lock file's path is refused, whether its target exists or not:
+    /// nothing is created or locked at the target. A FIFO there never waits. A
+    /// directory and a socket, whose open fails, are named as the others are. A
+    /// regular file keeps the error of its open.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_not_a_regular_file_refuses() {
+        use crate::audit_log::writer::audit_log_unusable_detail;
+        use std::os::unix::fs::PermissionsExt as _;
+        let refuses = |result: Result<AuditWriterLock, WriterError>| {
+            let detail = audit_log_unusable_detail(&result.unwrap_err()).unwrap();
+            assert!(
+                detail.ends_with(
+                    ".lock' is not a regular file; move it away and run the command again"
+                ),
+                "{detail}"
+            );
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other.lock");
+        let link = dir.path().join("audit.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        refuses(AuditWriterLock::acquire(&link));
+        assert!(!target.exists());
+        let _held = AuditWriterLock::acquire(&target).unwrap();
+        refuses(AuditWriterLock::acquire(&link));
+
+        let fifo = dir.path().join("fifo.lock");
+        let path = fifo.clone();
+        refuses(stellar_agent_test_support::fifo::read_planted_fifo(
+            &fifo,
+            move || AuditWriterLock::acquire(&path),
+        ));
+
+        let folder = dir.path().join("folder.lock");
+        std::fs::create_dir(&folder).unwrap();
+        refuses(AuditWriterLock::acquire(&folder));
+        let socket = dir.path().join("socket.lock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        refuses(AuditWriterLock::acquire(&socket));
+
+        let read_only = dir.path().join("read_only.lock");
+        std::fs::write(&read_only, b"").unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // A process with CAP_DAC_OVERRIDE opens the file despite its mode.
+        let opens_anyway = std::fs::File::options()
+            .write(true)
+            .open(&read_only)
+            .is_ok();
+        let acquired = AuditWriterLock::acquire(&read_only);
+        if opens_anyway {
+            acquired.unwrap();
+        } else {
+            assert!(
+                matches!(&acquired, Err(WriterError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "{acquired:?}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_held_carrier_cannot_be_renamed() {
-        let dir = TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("audit.lock");
         let _held = AuditWriterLock::acquire(&path).unwrap();
         assert!(std::fs::rename(&path, dir.path().join("moved.lock")).is_err());
-    }
-
-    #[test]
-    fn acquire_creates_lock_file() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let _lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        assert!(lock_path.exists());
-    }
-
-    #[test]
-    fn second_acquire_returns_file_locked() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        let _lock1 = AuditWriterLock::acquire(&lock_path).unwrap();
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(matches!(result, Err(WriterError::FileLocked)));
-    }
-
-    #[test]
-    fn lock_released_on_drop() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("audit.jsonl.lock");
-        {
-            let _lock = AuditWriterLock::acquire(&lock_path).unwrap();
-        }
-        let result = AuditWriterLock::acquire(&lock_path);
-        assert!(result.is_ok());
     }
 }

@@ -1,12 +1,33 @@
-//! Sponsored Stellar charge preparation and authorization construction.
+//! Prepares and signs a transfer whose fee the payee pays.
+//!
+//! The wallet signs only the authorization entry of one token transfer, never a
+//! transaction. The transaction has a placeholder as its source, and the payee's
+//! server puts in its own account.
+//!
+//! Before it returns the credential, the wallet simulates the transfer again
+//! with the signed entry. The configured RPC endpoint therefore sees a signed
+//! payment and must be trusted.
 
-use std::fmt;
+use std::{fmt, time::Instant};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest as _, Sha256};
-use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
-use stellar_agent_network::{sep41::build_sep41_transfer_invoke, signing::Signer};
+use stellar_agent_core::{
+    observability::redact_strkey_first5_last5,
+    profile::caip2::TESTNET_PASSPHRASE,
+    protocol_consts::{
+        DEFAULT_CLASSIC_FEE_STROOPS, ESTIMATED_LEDGER_CLOSE_SECONDS, SPONSORED_PLACEHOLDER_SOURCE,
+    },
+};
+use stellar_agent_network::{
+    StellarRpcClient, operational,
+    sep41::build_sep41_transfer_invoke,
+    signing::Signer,
+    simulated_resources::{
+        FeeCeiling, SimulatedResources, check_simulated_resources, decode_simulation_results,
+    },
+};
 use stellar_agent_sep43::signing::sign_soroban_auth_entry;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_baselib::{
@@ -14,7 +35,7 @@ use stellar_baselib::{
     transaction::TransactionBehavior,
     transaction_builder::{TransactionBuilder, TransactionBuilderBehavior},
 };
-use stellar_rpc_client::{Client, SimulateHostFunctionResult, SimulateTransactionResponse};
+use stellar_rpc_client::SimulateTransactionResponse;
 use stellar_strkey::Strkey;
 use stellar_xdr::{
     AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
@@ -28,42 +49,47 @@ use crate::{
     SelectedChallenge,
     credential::{CredentialOutput, build_credential},
     error::{MppError, MppErrorCode},
-    limits::{MAX_XDR_BYTES, MIN_CHALLENGE_LIFETIME_SECS},
+    limits::{
+        MAX_CHALLENGE_LIFETIME_SECS, MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES,
+        MIN_CHALLENGE_LIFETIME_SECS,
+    },
 };
 
-const BASE_FEE_STROOPS: u32 = 100;
-const MAX_RESOURCE_FEE_STROOPS: u32 = 10_000_000;
-const ESTIMATED_LEDGER_CLOSE_SECONDS: u32 = 5;
-const PLACEHOLDER_SOURCE: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-
-/// RPC boundary used by the sponsored MPP flow.
+/// Simulates the transactions of a charge.
 #[async_trait]
 pub trait SponsoredRpc: Send + Sync {
-    /// Simulates a transaction envelope without submitting it.
+    /// Simulates a transaction without submitting it. The transaction of a commit
+    /// holds the signed authorization entry.
     ///
     /// # Errors
     ///
-    /// Returns a bounded, redacted simulation error.
+    /// Returns `network.rpc_credential_refused` when the endpoint refuses the
+    /// credential, and `mpp.simulation_failed` otherwise. The text holds nothing
+    /// from the endpoint.
     async fn simulate(
         &self,
         envelope: &TransactionEnvelope,
     ) -> Result<SimulateTransactionResponse, MppError>;
-}
 
-/// Production [`SponsoredRpc`] backed by `stellar-rpc-client`.
-pub struct StellarSponsoredRpc {
-    client: Client,
-}
-
-impl StellarSponsoredRpc {
-    /// Creates a client for the profile-selected RPC URL.
+    /// Reads the sequence of the latest ledger the endpoint knows.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.simulation_failed` when the URL cannot construct a client.
-    pub fn new(rpc_url: &str) -> Result<Self, MppError> {
-        let client = Client::new(rpc_url).map_err(|_error| simulation_error())?;
-        Ok(Self { client })
+    /// Returns the error [`Self::simulate`] returns for a failed request.
+    async fn latest_ledger(&self) -> Result<u32, MppError>;
+}
+
+/// Simulates through the RPC endpoint of the profile.
+pub struct StellarSponsoredRpc {
+    client: StellarRpcClient,
+}
+
+impl StellarSponsoredRpc {
+    /// Uses `client`, which the caller must build from the wallet profile, so that
+    /// it carries the profile's RPC credential.
+    #[must_use]
+    pub const fn new(client: StellarRpcClient) -> Self {
+        Self { client }
     }
 }
 
@@ -73,20 +99,26 @@ impl SponsoredRpc for StellarSponsoredRpc {
         &self,
         envelope: &TransactionEnvelope,
     ) -> Result<SimulateTransactionResponse, MppError> {
-        stellar_agent_network::retry::retry_preflight_busy(None, || {
-            self.client.simulate_transaction_envelope(envelope, None)
-        })
-        .await
-        .map_err(|_error| simulation_error())
+        // The client retries a busy endpoint itself.
+        self.client
+            .simulate_transaction_envelope(envelope)
+            .await
+            .map_err(|error| MppError::from_read(&error, simulation_error))
+    }
+
+    async fn latest_ledger(&self) -> Result<u32, MppError> {
+        self.client
+            .read_latest_ledger(operational::readiness_deadline())
+            .await
+            .map_err(|error| MppError::from_read(&error, simulation_error))
     }
 }
 
-/// Prepared sponsored transaction artifact. It contains no signature and is
-/// intentionally redacted from `Debug`.
+/// A simulated charge without a signature.
 #[derive(Clone)]
 pub struct PreparedSponsoredCharge {
-    pub(crate) selected: SelectedChallenge,
-    pub(crate) payer: String,
+    selected: SelectedChallenge,
+    payer: String,
     pub(crate) invoke: InvokeContractArgs,
     pub(crate) auth_entry: SorobanAuthorizationEntry,
     latest_ledger: u32,
@@ -116,31 +148,32 @@ impl StoredPreparedCharge {
 }
 
 impl PreparedSponsoredCharge {
-    /// Returns the validated challenge and charge terms.
+    /// Returns the challenge that the charge pays.
     #[must_use]
     pub const fn selected(&self) -> &SelectedChallenge {
         &self.selected
     }
 
-    /// Returns the payer G-strkey.
+    /// Returns the G-strkey of the payer.
     #[must_use]
     pub fn payer(&self) -> &str {
         &self.payer
     }
 
-    /// Returns the prepared-artifact SHA-256 digest.
+    /// Returns the digest of the challenge, the payer, the call, the entry, the
+    /// ledger and the fee. An approval binds it.
     #[must_use]
     pub const fn artifact_hash(&self) -> &[u8; 32] {
         &self.artifact_hash
     }
 
-    /// Returns the ledger observed during initial simulation.
+    /// Returns the latest ledger that the simulation reported.
     #[must_use]
     pub const fn latest_ledger(&self) -> u32 {
         self.latest_ledger
     }
 
-    /// Returns the bounded total simulated transaction fee in stroops.
+    /// Returns the simulated fee in stroops, which the payee pays.
     #[must_use]
     pub const fn simulated_fee_stroops(&self) -> u32 {
         self.simulated_fee_stroops
@@ -165,25 +198,14 @@ impl PreparedSponsoredCharge {
     }
 
     pub(crate) fn from_stored(stored: StoredPreparedCharge) -> Result<Self, MppError> {
-        if stored.invoke_xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
-            || stored.auth_entry_xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
+        if stored.invoke_xdr.len() > MAX_ENCODED_XDR_BYTES
+            || stored.auth_entry_xdr.len() > MAX_ENCODED_XDR_BYTES
         {
             return Err(simulation_error());
         }
         stored.selected.context().validate()?;
-        // The stored artifact is HMAC-authenticated before it reaches this
-        // decode; the workspace bounded-decode convention still applies as
-        // defense-in-depth.
-        let invoke = InvokeContractArgs::from_xdr_base64(
-            &stored.invoke_xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(stored.invoke_xdr.len()),
-        )
-        .map_err(|_error| simulation_error())?;
-        let auth_entry = SorobanAuthorizationEntry::from_xdr_base64(
-            &stored.auth_entry_xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(stored.auth_entry_xdr.len()),
-        )
-        .map_err(|_error| simulation_error())?;
+        let invoke: InvokeContractArgs = decode_bounded_xdr(&stored.invoke_xdr)?;
+        let auth_entry: SorobanAuthorizationEntry = decode_bounded_xdr(&stored.auth_entry_xdr)?;
         let payer = payer_sc_address(&stored.payer)?;
         validate_auth_entry(&auth_entry, &payer, &invoke)?;
         let expected_hash = prepared_artifact_hash(
@@ -213,7 +235,7 @@ impl fmt::Debug for PreparedSponsoredCharge {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PreparedSponsoredCharge")
-            .field("payer", &redact_strkey(&self.payer))
+            .field("payer", &redact_strkey_first5_last5(&self.payer))
             .field("latest_ledger", &self.latest_ledger)
             .field("artifact_hash", &hex::encode(self.artifact_hash))
             .field("transaction", &"[redacted]")
@@ -221,16 +243,20 @@ impl fmt::Debug for PreparedSponsoredCharge {
     }
 }
 
-/// Simulates and validates an unsigned sponsored SEP-41 transfer.
+/// Simulates the unsigned transfer and checks the answer.
 ///
-/// This function has no signer parameter and therefore cannot request a
-/// signature. The caller supplies the already selected payer identity.
+/// It takes no signer, so it cannot sign. The simulation must return exactly one
+/// authorization entry: the payer's, unsigned, for this transfer and without a
+/// nested call.
 ///
 /// # Errors
 ///
-/// Returns a stable MPP error if the profile is not testnet, the payer or terms
-/// are invalid, simulation fails, or simulation does not return exactly the
-/// expected single payer authorization entry.
+/// - `mpp.network_forbidden` for a network other than testnet, before any
+///   request
+/// - `mpp.challenge_invalid` when `payer` is not a G-strkey
+/// - `network.rpc_credential_refused` when the endpoint refuses the credential
+/// - `mpp.simulation_failed` when the simulation fails otherwise or its answer
+///   breaks a check
 pub async fn prepare_sponsored(
     selected: SelectedChallenge,
     payer: &str,
@@ -252,7 +278,7 @@ pub async fn prepare_sponsored(
     let envelope = build_envelope(
         operation,
         selected.effective_expires_at(),
-        BASE_FEE_STROOPS,
+        DEFAULT_CLASSIC_FEE_STROOPS,
         None,
     )?;
     inspect_envelope(
@@ -265,7 +291,7 @@ pub async fn prepare_sponsored(
 
     let response = rpc.simulate(&envelope).await?;
     validate_simulation_response(&response)?;
-    let mut results = decode_simulation_results(&response)?;
+    let mut results = decode_simulation_results(&response).map_err(|_error| simulation_error())?;
     if results.len() != 1 {
         return Err(simulation_error());
     }
@@ -279,14 +305,7 @@ pub async fn prepare_sponsored(
         .next()
         .ok_or_else(simulation_error)?;
     validate_auth_entry(&auth_entry, &payer_address, &invoke)?;
-    let resource_fee =
-        u32::try_from(response.min_resource_fee).map_err(|_error| simulation_error())?;
-    if resource_fee > MAX_RESOURCE_FEE_STROOPS {
-        return Err(simulation_error());
-    }
-    let simulated_fee_stroops = BASE_FEE_STROOPS
-        .checked_add(resource_fee)
-        .ok_or_else(simulation_error)?;
+    let simulated_fee_stroops = simulated_resources(&response)?.total_fee;
     let artifact_hash = prepared_artifact_hash(
         &selected,
         payer,
@@ -307,18 +326,26 @@ pub async fn prepare_sponsored(
     })
 }
 
-/// Signs, re-simulates, locally inspects, and returns the one-shot sponsored
-/// MPP credential.
+/// Signs the charge, simulates it with the signed entry and returns the
+/// credential.
 ///
-/// The prepared artifact is consumed so a single in-process caller cannot
-/// accidentally commit it twice. Cross-process replay protection is provided
-/// by the authorization store at the service boundary.
+/// The caller must refuse a protected profile and claim the charge in the
+/// store first. This function does not see whether another process signed the
+/// same charge.
 ///
 /// # Errors
 ///
-/// Returns a stable MPP error on expiry, signer mismatch, signing failure,
-/// re-simulation failure or mutation, final envelope invariant failure, or
-/// credential construction failure.
+/// - `mpp.network_forbidden` for a network other than testnet
+/// - `mpp.challenge_expired` when too little time remains
+/// - `mpp.signing_failed` when the signer is not the payer or does not sign
+/// - `network.rpc_credential_refused` when the endpoint refuses the credential
+/// - `mpp.simulation_failed` when the read of the latest ledger, the second
+///   simulation or a check fails otherwise
+/// - `mpp.credential_too_large` or `mpp.challenge_invalid` when the credential
+///   cannot be encoded
+///
+/// After the signed entry may have left the wallet, the error names its
+/// expiration ledger.
 pub async fn commit_sponsored(
     prepared: PreparedSponsoredCharge,
     now_unix: i64,
@@ -326,32 +353,88 @@ pub async fn commit_sponsored(
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
 ) -> Result<CredentialOutput, MppError> {
-    commit_sponsored_staged(prepared, now_unix, network_passphrase, signer, rpc)
+    require_testnet(network_passphrase)?;
+    let read = latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
+    commit_sponsored_staged(prepared, read, network_passphrase, signer, rpc)
         .await
+        .map(|(credential, _)| credential)
         .map_err(|(error, _stage)| error)
 }
 
-/// Which side of the signed re-simulation send a [`commit_sponsored`] error
-/// came from.
+/// The ledger read of one commit. The claim and the signature count from the
+/// time after it, so a slow answer never extends the signature.
+pub(crate) struct LedgerRead {
+    /// The latest ledger that the endpoint reported.
+    latest_ledger: u32,
+    /// The time after the read (Unix seconds): the caller's time plus the whole
+    /// seconds that the read took.
+    pub(crate) finished_unix: i64,
+    /// The seconds from `finished_unix` until the challenge expires, at most
+    /// [`MAX_CHALLENGE_LIFETIME_SECS`]. Without this limit, a clock set back
+    /// after the preparation would let the signature outlive every challenge the
+    /// wallet accepts.
+    remaining_secs: i64,
+}
+
+/// Reads the latest ledger, and how much of the challenge lifetime is left after
+/// the read.
 ///
-/// The sign call is the first boundary and the send is the second. The
-/// `MppError` itself keeps its static code and message; the stage travels
-/// beside it.
+/// A challenge that is too close to its expiry is refused, at `now_unix` without
+/// a request and otherwise after the read.
+///
+/// # Errors
+///
+/// Returns `mpp.challenge_expired` when less than
+/// [`MIN_CHALLENGE_LIFETIME_SECS`] remain, `mpp.state_unavailable` when a time
+/// is out of range, and the error of [`SponsoredRpc::latest_ledger`].
+pub(crate) async fn latest_ledger_for_commit(
+    prepared: &PreparedSponsoredCharge,
+    now_unix: i64,
+    rpc: &(dyn SponsoredRpc + Send + Sync),
+) -> Result<LedgerRead, MppError> {
+    let remaining_at = |unix: i64| {
+        let remaining = prepared
+            .selected
+            .effective_expires_at()
+            .checked_sub(unix)
+            .ok_or_else(MppError::state_unavailable)?;
+        if remaining < MIN_CHALLENGE_LIFETIME_SECS {
+            return Err(MppError::new(
+                MppErrorCode::ChallengeExpired,
+                "challenge is expired or too close to expiry",
+            ));
+        }
+        Ok(remaining)
+    };
+    remaining_at(now_unix)?;
+    let began = Instant::now();
+    let latest_ledger = rpc.latest_ledger().await?;
+    let finished_unix = i64::try_from(began.elapsed().as_secs())
+        .ok()
+        .and_then(|elapsed| now_unix.checked_add(elapsed))
+        .ok_or_else(MppError::state_unavailable)?;
+    Ok(LedgerRead {
+        latest_ledger,
+        finished_unix,
+        remaining_secs: remaining_at(finished_unix)?.min(MAX_CHALLENGE_LIFETIME_SECS),
+    })
+}
+
+/// How far a commit got before it failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitStage {
-    /// Before the sign call. The signing key was not used: the signer's
-    /// `public_key()` returns cached bytes.
+    /// Before the signing call. The secret key was not used.
     PreSigning,
-    /// From the sign call to just before the send. The key was used and the
-    /// signed entry has not left the wallet.
+    /// From the signing call until the second simulation is sent. The signed entry
+    /// is still in the wallet.
     Signing,
-    /// At or after the send, a transport error included. The signed entry
-    /// reached, or may have reached, the configured RPC.
+    /// The second simulation was sent, or sending it failed. The endpoint may have
+    /// the signed entry.
     Resimulation,
 }
 
 impl CommitStage {
-    /// The `failure_stage` label the withheld row records.
+    /// The value of `failure_stage` in the audit row.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::PreSigning => "pre_signing",
@@ -360,52 +443,44 @@ impl CommitStage {
         }
     }
 
-    /// Whether the signing key had been used when the error arose.
+    /// Whether the secret key may have been used.
     pub(crate) fn key_access_began(self) -> bool {
         !matches!(self, Self::PreSigning)
     }
 }
 
-/// Tags an error with the stage it arose in.
 fn at(stage: CommitStage) -> impl FnOnce(MppError) -> (MppError, CommitStage) {
     move |error| (error, stage)
 }
 
-/// [`commit_sponsored`], returning each error with the [`CommitStage`] it
-/// arose in.
+/// Does what [`commit_sponsored`] does after its ledger read, and tells how far a
+/// failed commit got.
+///
+/// `read` comes from [`latest_ledger_for_commit`]. The lifetime of the signature
+/// counts from its ledger, or from the ledger of the preparation when that one is
+/// later. An endpoint can lag behind its own earlier answer.
 pub(crate) async fn commit_sponsored_staged(
     mut prepared: PreparedSponsoredCharge,
-    now_unix: i64,
+    read: LedgerRead,
     network_passphrase: &str,
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
-) -> Result<CredentialOutput, (MppError, CommitStage)> {
+) -> Result<(CredentialOutput, stellar_agent_core::error::SignedRequest), (MppError, CommitStage)> {
     use CommitStage::{PreSigning, Resimulation, Signing};
 
-    // ── Before the sign call ─────────────────────────────────────────────────
     require_testnet(network_passphrase).map_err(at(PreSigning))?;
-    let remaining = prepared
-        .selected
-        .effective_expires_at()
-        .saturating_sub(now_unix);
-    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
-        return Err((
-            MppError::new(
-                MppErrorCode::ChallengeExpired,
-                "challenge is expired or too close to expiry",
-            ),
-            PreSigning,
-        ));
-    }
-
     let signer_key = signer
         .public_key()
         .await
-        .map_err(|_error| (signing_error(), PreSigning))?;
+        .map_err(|_error| (MppError::signing_failed(), PreSigning))?;
     if signer_key.to_string().as_str() != prepared.payer {
-        return Err((signing_error(), PreSigning));
+        return Err((MppError::signing_failed(), PreSigning));
     }
-    let expiration_ledger = compute_expiration_ledger(prepared.latest_ledger, remaining);
+    let expiration_ledger = compute_expiration_ledger(
+        prepared.latest_ledger.max(read.latest_ledger),
+        read.remaining_secs,
+    )
+    .map_err(at(PreSigning))?;
     let nonce = match &mut prepared.auth_entry.credentials {
         SorobanCredentials::Address(credentials) => {
             credentials.signature_expiration_ledger = expiration_ledger;
@@ -425,21 +500,20 @@ pub(crate) async fn commit_sponsored_staged(
     });
     let preimage_xdr = preimage
         .to_xdr_base64(Limits::none())
-        .map_err(|_error| (signing_error(), PreSigning))?;
+        .map_err(|_error| (MppError::signing_failed(), PreSigning))?;
 
-    // ── From the sign call to just before the send ───────────────────────────
     let signature =
         sign_soroban_auth_entry(&preimage_xdr, signer, &signer_key, network_passphrase, None)
             .await
-            .map_err(|_error| (signing_error(), Signing))?;
+            .map_err(|_error| (MppError::signing_failed(), Signing))?;
     let signature: [u8; 64] = STANDARD
         .decode(signature)
-        .map_err(|_error| (signing_error(), Signing))?
+        .map_err(|_error| (MppError::signing_failed(), Signing))?
         .try_into()
-        .map_err(|_bytes: Vec<u8>| (signing_error(), Signing))?;
+        .map_err(|_bytes: Vec<u8>| (MppError::signing_failed(), Signing))?;
     let payer_key = match Strkey::from_string(&prepared.payer) {
         Ok(Strkey::PublicKeyEd25519(key)) => key.0,
-        _ => return Err((signing_error(), Signing)),
+        _ => return Err((MppError::signing_failed(), Signing)),
     };
     let signature_value = account_signature_scval(&payer_key, &signature).map_err(at(Signing))?;
     let SorobanCredentials::Address(credentials) = &mut prepared.auth_entry.credentials else {
@@ -454,7 +528,7 @@ pub(crate) async fn commit_sponsored_staged(
     let resim_envelope = build_envelope(
         invoke_operation(prepared.invoke.clone(), auth),
         prepared.selected.effective_expires_at(),
-        BASE_FEE_STROOPS,
+        DEFAULT_CLASSIC_FEE_STROOPS,
         None,
     )
     .map_err(at(Signing))?;
@@ -467,32 +541,35 @@ pub(crate) async fn commit_sponsored_staged(
     )
     .map_err(at(Signing))?;
 
-    // ── At and after the send ────────────────────────────────────────────────
-    // Every error from here on, a transport error included, follows a request
-    // that carried the signed entry or may have.
-    finish_after_send(prepared, rpc, &resim_envelope, signed_entries)
-        .await
-        .map_err(at(Resimulation))
+    // From here on, the endpoint may have the signed entry, also when the request
+    // fails.
+    let mut request = stellar_agent_core::error::SignedRequest {
+        ledger: Some(expiration_ledger),
+        tx_hash: None,
+        envelope_hash: None,
+    };
+    match finish_after_send(prepared, rpc, &resim_envelope, signed_entries, &mut request).await {
+        Ok(credential) => Ok((credential, request)),
+        Err(mut error) => {
+            error.request = Some(request);
+            Err((error, Resimulation))
+        }
+    }
 }
 
-/// The send of the signed re-simulation and everything after it.
 async fn finish_after_send(
     prepared: PreparedSponsoredCharge,
     rpc: &(dyn SponsoredRpc + Send + Sync),
     resim_envelope: &TransactionEnvelope,
     signed_entries: Vec<SorobanAuthorizationEntry>,
+    request: &mut stellar_agent_core::error::SignedRequest,
 ) -> Result<CredentialOutput, MppError> {
     let response = rpc.simulate(resim_envelope).await?;
     validate_simulation_response(&response)?;
     validate_resimulation_auth(&response, &signed_entries)?;
-    let resource_fee =
-        u32::try_from(response.min_resource_fee).map_err(|_error| simulation_error())?;
-    if resource_fee > MAX_RESOURCE_FEE_STROOPS {
-        return Err(simulation_error());
-    }
-    let soroban_data: stellar_xdr::SorobanTransactionData =
-        decode_rpc_xdr(&response.transaction_data)?;
-    let data_size = soroban_data
+    let resources = simulated_resources(&response)?;
+    let data_size = resources
+        .transaction_data
         .to_xdr(Limits::none())
         .map_err(|_error| simulation_error())?
         .len();
@@ -506,8 +583,8 @@ async fn finish_after_send(
     let final_envelope = build_envelope(
         invoke_operation(prepared.invoke.clone(), final_auth),
         prepared.selected.effective_expires_at(),
-        BASE_FEE_STROOPS.saturating_add(resource_fee),
-        Some(soroban_data),
+        resources.total_fee,
+        Some(resources.transaction_data),
     )?;
     inspect_envelope(
         &final_envelope,
@@ -519,6 +596,7 @@ async fn finish_after_send(
     let transaction_xdr = final_envelope
         .to_xdr_base64(Limits::none())
         .map_err(|_error| simulation_error())?;
+    request.envelope_hash = Some(stellar_agent_network::envelope_hash_hex(&transaction_xdr));
     build_credential(&prepared.selected, &prepared.payer, &transaction_xdr)
 }
 
@@ -559,43 +637,32 @@ fn invoke_operation(
     }
 }
 
-// Simulation responses expose encoded fields; each decode applies both wallet limits.
-fn decode_rpc_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
+/// Decodes XDR of a stored charge within limits, although the store checked the
+/// record's HMAC before.
+fn decode_bounded_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
     T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
         .map_err(|_error| simulation_error())
 }
 
-fn decode_simulation_results(
+fn simulated_resources(
     response: &SimulateTransactionResponse,
-) -> Result<Vec<SimulateHostFunctionResult>, MppError> {
-    response
-        .results
-        .iter()
-        .map(|result| {
-            Ok(SimulateHostFunctionResult {
-                auth: result
-                    .auth
-                    .iter()
-                    .map(|entry| decode_rpc_xdr(entry))
-                    .collect::<Result<_, _>>()?,
-                xdr: decode_rpc_xdr(&result.xdr)?,
-            })
-        })
-        .collect()
+) -> Result<SimulatedResources, MppError> {
+    check_simulated_resources(response, DEFAULT_CLASSIC_FEE_STROOPS, FeeCeiling::Call)
+        .map_err(|_error| simulation_error())
 }
 
 fn validate_simulation_response(response: &SimulateTransactionResponse) -> Result<(), MppError> {
     if response.error.is_some()
         || response.min_resource_fee == 0
         || response.transaction_data.is_empty()
-        || response.transaction_data.len() > MAX_XDR_BYTES.saturating_mul(2)
+        || response.transaction_data.len() > MAX_ENCODED_XDR_BYTES
         || response.results.len() != 1
         || response.results.iter().any(|result| {
-            result.xdr.len() > MAX_XDR_BYTES.saturating_mul(2)
+            result.xdr.len() > MAX_ENCODED_XDR_BYTES
                 || result
                     .auth
                     .iter()
-                    .any(|entry| entry.len() > MAX_XDR_BYTES.saturating_mul(2))
+                    .any(|entry| entry.len() > MAX_ENCODED_XDR_BYTES)
         })
     {
         return Err(simulation_error());
@@ -603,11 +670,12 @@ fn validate_simulation_response(response: &SimulateTransactionResponse) -> Resul
     Ok(())
 }
 
+/// Requires that the second simulation returned the signed entry or none.
 fn validate_resimulation_auth(
     response: &SimulateTransactionResponse,
     expected: &[SorobanAuthorizationEntry],
 ) -> Result<(), MppError> {
-    let results = decode_simulation_results(response)?;
+    let results = decode_simulation_results(response).map_err(|_error| simulation_error())?;
     let Some(result) = results.first() else {
         return Err(simulation_error());
     };
@@ -617,6 +685,8 @@ fn validate_resimulation_auth(
     Ok(())
 }
 
+/// Requires the payer's unsigned entry for exactly this transfer. The approval
+/// and the policy know nothing of a nested call.
 fn validate_auth_entry(
     entry: &SorobanAuthorizationEntry,
     payer: &ScAddress,
@@ -636,6 +706,8 @@ fn validate_auth_entry(
     Ok(())
 }
 
+/// Checks that the transaction holds only the transfer, and has no memo and no
+/// signature.
 fn inspect_envelope(
     envelope: &TransactionEnvelope,
     invoke: &InvokeContractArgs,
@@ -709,16 +781,20 @@ fn prepared_artifact_hash(
     Ok(hash.finalize().into())
 }
 
-fn update_length_prefixed(hash: &mut Sha256, value: &[u8]) {
+pub(crate) fn update_length_prefixed(hash: &mut Sha256, value: &[u8]) {
     hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
     hash.update(value);
 }
 
+/// Builds the signature value of a classic account. The network requires the map
+/// keys in this order.
 fn account_signature_scval(key: &[u8; 32], signature: &[u8; 64]) -> Result<ScVal, MppError> {
     let public_key = ScMapEntry {
         key: symbol("public_key")?,
         val: ScVal::Bytes(ScBytes(
-            key.to_vec().try_into().map_err(|_error| signing_error())?,
+            key.to_vec()
+                .try_into()
+                .map_err(|_error| MppError::signing_failed())?,
         )),
     };
     let signature = ScMapEntry {
@@ -727,29 +803,31 @@ fn account_signature_scval(key: &[u8; 32], signature: &[u8; 64]) -> Result<ScVal
             signature
                 .to_vec()
                 .try_into()
-                .map_err(|_error| signing_error())?,
+                .map_err(|_error| MppError::signing_failed())?,
         )),
     };
     let map = ScMap(
         vec![public_key, signature]
             .try_into()
-            .map_err(|_error| signing_error())?,
+            .map_err(|_error| MppError::signing_failed())?,
     );
     let vector = ScVec(
         vec![ScVal::Map(Some(map))]
             .try_into()
-            .map_err(|_error| signing_error())?,
+            .map_err(|_error| MppError::signing_failed())?,
     );
     Ok(ScVal::Vec(Some(vector)))
 }
 
 fn symbol(value: &str) -> Result<ScVal, MppError> {
-    let string: StringM<32> = value.try_into().map_err(|_error| signing_error())?;
+    let string: StringM<32> = value
+        .try_into()
+        .map_err(|_error| MppError::signing_failed())?;
     Ok(ScVal::Symbol(ScSymbol(string)))
 }
 
 fn placeholder_source_account() -> Result<BaselibAccount, MppError> {
-    BaselibAccount::new(PLACEHOLDER_SOURCE, "0").map_err(|_error| simulation_error())
+    BaselibAccount::new(SPONSORED_PLACEHOLDER_SOURCE, "0").map_err(|_error| simulation_error())
 }
 
 fn contract_id(value: &str) -> Result<ContractId, MppError> {
@@ -781,45 +859,33 @@ fn recipient_sc_address(value: &str) -> Result<ScAddress, MppError> {
     }
 }
 
-// Rounds DOWN so the signed authorization entry expires no later than the
-// challenge under the nominal ledger close time — the entry expiry is the
-// only wallet-imposed bound once the server rebuilds the outer transaction.
-// The minimum of one ledger keeps a usable window; the 30-second minimum
-// challenge lifetime guarantees at least six nominal ledgers remain.
-fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> u32 {
-    let seconds = u64::try_from(remaining_seconds).unwrap_or(0);
+/// Computes the last ledger at which the signed entry is valid.
+///
+/// It rounds down to whole ledgers, with a minimum of one. After the payee has
+/// rebuilt the transaction, this is the only time limit that the wallet set.
+///
+/// An overflow is refused, because `latest_ledger` comes from the endpoint and a
+/// saturated value would never expire.
+fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> Result<u32, MppError> {
+    let seconds = u64::try_from(remaining_seconds).map_err(|_error| simulation_error())?;
     let ledgers = (seconds / u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS)).max(1);
-    latest_ledger.saturating_add(u32::try_from(ledgers).unwrap_or(u32::MAX))
+    u32::try_from(ledgers)
+        .ok()
+        .and_then(|ledgers| latest_ledger.checked_add(ledgers))
+        .ok_or_else(simulation_error)
 }
 
-fn require_testnet(passphrase: &str) -> Result<(), MppError> {
+pub(crate) fn require_testnet(passphrase: &str) -> Result<(), MppError> {
     if passphrase != TESTNET_PASSPHRASE {
-        return Err(MppError::new(
-            MppErrorCode::NetworkForbidden,
-            "MPP charge is enabled only on Stellar testnet",
-        ));
+        return Err(MppError::network_forbidden());
     }
     Ok(())
-}
-
-fn redact_strkey(value: &str) -> String {
-    if value.len() <= 10 {
-        return "[redacted]".to_owned();
-    }
-    format!("{}...{}", &value[..5], &value[value.len() - 5..])
 }
 
 const fn simulation_error() -> MppError {
     MppError::new(
         MppErrorCode::SimulationFailed,
         "sponsored transaction simulation failed validation",
-    )
-}
-
-const fn signing_error() -> MppError {
-    MppError::new(
-        MppErrorCode::SigningFailed,
-        "sponsored authorization signing failed",
     )
 }
 
@@ -833,15 +899,15 @@ pub(crate) mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use stellar_agent_network::signing::SoftwareSigningKey;
+    use stellar_agent_network::simulated_resources::test_helpers::{
+        deep_value, on_decode_fixture_stack,
+    };
     use stellar_xdr::{SorobanAddressCredentials, SorobanAuthorizedInvocation};
 
     use super::*;
-    use crate::{
-        ChallengeInput, HttpRequestContext, limits::MAX_CHALLENGE_LIFETIME_SECS,
-        select_and_validate,
-    };
+    use crate::{ChallengeInput, HttpRequestContext, select_and_validate};
 
     const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
     const RECIPIENT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -882,9 +948,8 @@ pub(crate) mod tests {
                 .build_for_simulation()
                 .to_envelope()
                 .expect("envelope");
-            let rpc = StellarSponsoredRpc {
-                client: stellar_rpc_client::Client::new(&server.uri()).expect("client"),
-            };
+            let rpc =
+                StellarSponsoredRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
             let result = rpc.simulate(&envelope).await;
             if busy == 1 {
                 assert_eq!(result.expect("simulation").latest_ledger, 123);
@@ -901,14 +966,41 @@ pub(crate) mod tests {
     }
     const TRANSACTION_DATA: &str = "AAAAAAAAAAIAAAAGAAAAAcwD/nT9D7Dc2LxRdab+2vEUF8B+XoN7mQW21oxPT8ALAAAAFAAAAAEAAAAHy8vNUZ8vyZ2ybPHW0XbSrRtP7gEWsJ6zDzcfY9P8z88AAAABAAAABgAAAAHMA/50/Q+w3Ni8UXWm/trxFBfAfl6De5kFttaMT0/ACwAAABAAAAABAAAAAgAAAA8AAAAHQ291bnRlcgAAAAASAAAAAAAAAAAg4dbAxsGAGICfBG3iT2cKGYQ6hK4sJWzZ6or1C5v6GAAAAAEAHfKyAAAFiAAAAIgAAAAAAAAAAw==";
 
+    /// The nonce a simulation assigns to the payment entry of a fixture.
+    pub(crate) const SIMULATED_NONCE: i64 = 7;
+
+    /// The latest ledger in every simulation answer of [`DeterministicRpc`].
+    pub(crate) const PREPARED_LEDGER: u32 = 1000;
+
     pub(crate) struct DeterministicRpc {
         calls: AtomicUsize,
+        nonce: i64,
         payer: ScAddress,
+        /// The simulation, counted from 1, whose field takes the value.
+        edited: Option<(usize, &'static str, String)>,
+        /// The latest ledger, or `None` for a read that fails.
+        pub(crate) latest_ledger: Option<u32>,
+        ledger_reads: AtomicUsize,
     }
 
     impl DeterministicRpc {
+        fn new(payer: &str) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                nonce: SIMULATED_NONCE,
+                payer: payer_sc_address(payer).expect("payer"),
+                edited: None,
+                latest_ledger: Some(PREPARED_LEDGER),
+                ledger_reads: AtomicUsize::new(0),
+            }
+        }
+
         pub(crate) fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn ledger_read_count(&self) -> usize {
+            self.ledger_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -918,7 +1010,7 @@ pub(crate) mod tests {
             &self,
             envelope: &TransactionEnvelope,
         ) -> Result<SimulateTransactionResponse, MppError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let simulation = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let TransactionEnvelope::Tx(transaction) = envelope else {
                 return Err(simulation_error());
             };
@@ -937,7 +1029,7 @@ pub(crate) mod tests {
                 let entry = SorobanAuthorizationEntry {
                     credentials: SorobanCredentials::Address(SorobanAddressCredentials {
                         address: self.payer.clone(),
-                        nonce: 7,
+                        nonce: self.nonce,
                         signature_expiration_ledger: 0,
                         signature: ScVal::Void,
                     }),
@@ -954,16 +1046,26 @@ pub(crate) mod tests {
             } else {
                 Vec::new()
             };
-            serde_json::from_value(serde_json::json!({
+            let mut response = serde_json::json!({
                 "transactionData": TRANSACTION_DATA,
                 "minResourceFee": "1000",
                 "results": [{
                     "auth": auth,
                     "xdr": ScVal::Void.to_xdr_base64(Limits::none()).map_err(|_| simulation_error())?
                 }],
-                "latestLedger": 1000
-            }))
-            .map_err(|_| simulation_error())
+                "latestLedger": PREPARED_LEDGER
+            });
+            if let Some((edited, field, value)) = &self.edited
+                && *edited == simulation
+            {
+                response[field] = value.as_str().into();
+            }
+            serde_json::from_value(response).map_err(|_| simulation_error())
+        }
+
+        async fn latest_ledger(&self) -> Result<u32, MppError> {
+            self.ledger_reads.fetch_add(1, Ordering::SeqCst);
+            self.latest_ledger.ok_or_else(simulation_error)
         }
     }
 
@@ -1071,11 +1173,22 @@ pub(crate) mod tests {
         SoftwareSigningKey,
         DeterministicRpc,
     ) {
+        prepared_fixture_with_nonce(selected, SIMULATED_NONCE).await
+    }
+
+    pub(crate) async fn prepared_fixture_with_nonce(
+        selected: SelectedChallenge,
+        nonce: i64,
+    ) -> (
+        PreparedSponsoredCharge,
+        SoftwareSigningKey,
+        DeterministicRpc,
+    ) {
         let signer = SoftwareSigningKey::new_from_bytes([1; 32]);
         let payer = signer.public_key().await.expect("public key").to_string();
         let rpc = DeterministicRpc {
-            calls: AtomicUsize::new(0),
-            payer: payer_sc_address(&payer).expect("payer"),
+            nonce,
+            ..DeterministicRpc::new(&payer)
         };
         let prepared = prepare_sponsored(selected, &payer, TESTNET_PASSPHRASE, &rpc)
             .await
@@ -1084,11 +1197,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expiration_floors_to_the_challenge_window_and_saturates() {
-        assert_eq!(compute_expiration_ledger(100, 1), 101);
-        assert_eq!(compute_expiration_ledger(100, 6), 101);
-        assert_eq!(compute_expiration_ledger(100, 300), 160);
-        assert_eq!(compute_expiration_ledger(u32::MAX - 1, 300), u32::MAX);
+    fn expiration_floors_to_the_challenge_window_and_refuses_an_overflow() {
+        for (seconds, ledger) in [(1, 101), (6, 101), (300, 160)] {
+            assert_eq!(
+                compute_expiration_ledger(100, seconds).expect("ledger in range"),
+                ledger
+            );
+        }
+        for (latest_ledger, seconds) in [(u32::MAX - 1, 300), (100, i64::MAX), (100, -1)] {
+            assert_eq!(
+                compute_expiration_ledger(latest_ledger, seconds)
+                    .expect_err("no bounded expiry")
+                    .code(),
+                "mpp.simulation_failed"
+            );
+        }
     }
 
     #[test]
@@ -1109,10 +1232,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn mainnet_refusal_makes_zero_rpc_calls() {
-        let rpc = DeterministicRpc {
-            calls: AtomicUsize::new(0),
-            payer: payer_sc_address(RECIPIENT).expect("payer"),
-        };
+        let rpc = DeterministicRpc::new(RECIPIENT);
         let error = prepare_sponsored(
             selected_challenge(1_700_000_000),
             RECIPIENT,
@@ -1123,83 +1243,109 @@ pub(crate) mod tests {
         .expect_err("mainnet must be refused");
         assert_eq!(error.code(), "mpp.network_forbidden");
         assert_eq!(rpc.calls.load(Ordering::SeqCst), 0);
+
+        let (prepared, signer, rpc) = prepared_fixture(1_700_000_000).await;
+        let error = commit_sponsored(
+            prepared,
+            1_700_000_001,
+            "Public Global Stellar Network ; September 2015",
+            &signer,
+            &rpc,
+        )
+        .await
+        .expect_err("a mainnet commit must be refused");
+        assert_eq!(error.code(), "mpp.network_forbidden");
+        assert_eq!(rpc.ledger_read_count(), 0);
     }
 
-    fn deep_value() -> ScVal {
-        let mut value = ScVal::Void;
-        for _ in 0..600 {
-            value = ScVal::Vec(Some(vec![value].try_into().expect("one child")));
+    /// The signature counts its lifetime from the later of the ledger read at
+    /// the commit and the ledger of the preparation.
+    #[tokio::test]
+    async fn the_signature_lifetime_counts_from_the_later_ledger() {
+        let now = 1_700_000_000;
+        for (read, base) in [
+            (PREPARED_LEDGER + 48, PREPARED_LEDGER + 48),
+            (PREPARED_LEDGER - 1, PREPARED_LEDGER),
+        ] {
+            let (prepared, signer, mut rpc) = prepared_fixture_expiring(now, now + 300).await;
+            rpc.latest_ledger = Some(read);
+            let CredentialOutput::Http { authorization } =
+                commit_sponsored(prepared, now + 240, TESTNET_PASSPHRASE, &signer, &rpc)
+                    .await
+                    .expect("commit")
+            else {
+                panic!("HTTP challenge must produce HTTP credential")
+            };
+            // 60 of the 300 seconds remain: 12 ledgers.
+            assert_eq!(signed_expiration(&authorization), base + 12);
         }
-        value
     }
 
-    fn on_decode_fixture_stack(test: fn()) {
-        std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(test)
-            .expect("fixture thread")
-            .join()
-            .expect("decode assertion");
+    /// With a clock one hour before the preparation, the signature lives as
+    /// long as the longest challenge and no longer.
+    #[tokio::test]
+    async fn a_clock_set_back_does_not_extend_the_signature_lifetime() {
+        let now = 1_700_000_000;
+        let (prepared, signer, rpc) = prepared_fixture(now).await;
+        let CredentialOutput::Http { authorization } =
+            commit_sponsored(prepared, now - 3_600, TESTNET_PASSPHRASE, &signer, &rpc)
+                .await
+                .expect("commit")
+        else {
+            panic!("HTTP challenge must produce HTTP credential")
+        };
+        assert_eq!(
+            signed_expiration(&authorization),
+            compute_expiration_ledger(PREPARED_LEDGER, MAX_CHALLENGE_LIFETIME_SECS)
+                .expect("ledger in range")
+        );
     }
 
-    #[test]
-    fn simulation_result_decode_rejects_excess_depth() {
-        on_decode_fixture_stack(|| {
-            let response = SimulateTransactionResponse {
-                results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
-                    auth: vec![],
-                    xdr: deep_value()
-                        .to_xdr_base64(Limits::none())
-                        .expect("fixture XDR"),
-                }],
-                ..Default::default()
-            };
-            let error =
-                decode_simulation_results(&response).expect_err("deep result must be refused");
-            assert_eq!(error.code(), "mpp.simulation_failed");
-        });
+    /// The signature expiration ledger of the entry in an HTTP credential.
+    pub(crate) fn signed_expiration(authorization: &str) -> u32 {
+        let credential = crate::credential::tests::decode_authorization(authorization);
+        let transaction = credential["payload"]["transaction"]
+            .as_str()
+            .expect("transaction credential");
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
+                .expect("payment envelope")
+        else {
+            panic!("v1 envelope")
+        };
+        let OperationBody::InvokeHostFunction(host) = &envelope.tx.operations[0].body else {
+            panic!("contract invocation")
+        };
+        let SorobanCredentials::Address(credentials) = &host.auth[0].credentials else {
+            panic!("address credentials")
+        };
+        credentials.signature_expiration_ledger
     }
 
-    #[test]
-    fn simulation_auth_decode_rejects_excess_depth() {
-        on_decode_fixture_stack(|| {
-            let entry = SorobanAuthorizationEntry {
-                credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                    address: ScAddress::Contract(ContractId(Hash([1; 32]))),
-                    nonce: 7,
-                    signature_expiration_ledger: 1000,
-                    signature: deep_value(),
-                }),
-                root_invocation: SorobanAuthorizedInvocation {
-                    function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                        contract_address: ScAddress::Contract(ContractId(Hash([2; 32]))),
-                        function_name: "transfer".try_into().expect("function name"),
-                        args: VecM::default(),
-                    }),
-                    sub_invocations: VecM::default(),
-                },
-            };
-            let response = SimulateTransactionResponse {
-                results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
-                    auth: vec![entry.to_xdr_base64(Limits::none()).expect("fixture XDR")],
-                    xdr: ScVal::Void.to_xdr_base64(Limits::none()).expect("void XDR"),
-                }],
-                ..Default::default()
-            };
-            let error = decode_simulation_results(&response)
-                .expect_err("deep authorization must be refused");
-            assert_eq!(error.code(), "mpp.simulation_failed");
-        });
+    /// The decoded [`TRANSACTION_DATA`].
+    fn fixture_data() -> stellar_xdr::SorobanTransactionData {
+        stellar_xdr::SorobanTransactionData::from_xdr_base64(TRANSACTION_DATA, Limits::none())
+            .expect("fixture data")
     }
 
     #[test]
-    fn simulation_transaction_data_decode_rejects_excess_depth() {
+    fn a_resimulation_result_that_does_not_decode_is_a_failed_simulation() {
+        let response = SimulateTransactionResponse {
+            results: vec![stellar_rpc_client::SimulateHostFunctionResultRaw {
+                auth: vec![],
+                xdr: "AAAA".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let error = validate_resimulation_auth(&response, &[])
+            .expect_err("an undecodable result must be refused");
+        assert_eq!(error.code(), "mpp.simulation_failed");
+    }
+
+    #[test]
+    fn preparation_rejects_transaction_data_of_excess_depth() {
         on_decode_fixture_stack(|| {
-            let mut data = stellar_xdr::SorobanTransactionData::from_xdr_base64(
-                TRANSACTION_DATA,
-                Limits::none(),
-            )
-            .expect("fixture data");
+            let mut data = fixture_data();
             data.resources.footprint.read_only = vec![stellar_xdr::LedgerKey::ContractData(
                 stellar_xdr::LedgerKeyContractData {
                     contract: ScAddress::Contract(ContractId(Hash([3; 32]))),
@@ -1210,15 +1356,79 @@ pub(crate) mod tests {
             .try_into()
             .expect("one footprint key");
             let encoded = data.to_xdr_base64(Limits::none()).expect("fixture XDR");
-            let error = decode_rpc_xdr::<stellar_xdr::SorobanTransactionData>(&encoded)
+            let rpc = DeterministicRpc {
+                edited: Some((1, "transactionData", encoded)),
+                ..DeterministicRpc::new(RECIPIENT)
+            };
+            let error = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("fixture runtime")
+                .block_on(prepare_sponsored(
+                    selected_challenge(1_700_000_000),
+                    RECIPIENT,
+                    TESTNET_PASSPHRASE,
+                    &rpc,
+                ))
                 .expect_err("deep footprint must be refused");
             assert_eq!(error.code(), "mpp.simulation_failed");
         });
     }
 
+    /// A minimum resource fee above the ceiling, one below the 3 stroops
+    /// [`TRANSACTION_DATA`] embeds, and data that does not decode refuse on
+    /// each simulation.
+    #[tokio::test]
+    async fn fees_and_transaction_data_are_checked_on_both_simulations() {
+        let now = 1_700_000_000;
+        for (field, value) in [
+            ("minResourceFee", "10000001"),
+            ("minResourceFee", "2"),
+            ("transactionData", "AAAA"),
+        ] {
+            let edited = |simulation| Some((simulation, field, value.to_owned()));
+            let (prepared, signer, mut rpc) = prepared_fixture(now).await;
+            rpc.edited = edited(2);
+            let (error, stage) = commit_sponsored_staged(
+                prepared,
+                LedgerRead {
+                    latest_ledger: PREPARED_LEDGER,
+                    finished_unix: now,
+                    remaining_secs: MAX_CHALLENGE_LIFETIME_SECS,
+                },
+                TESTNET_PASSPHRASE,
+                &signer,
+                &rpc,
+            )
+            .await
+            .expect_err("the re-simulation must be refused");
+            assert_eq!(error.code(), "mpp.simulation_failed", "{field} {value}");
+            assert_eq!(stage, CommitStage::Resimulation, "{field} {value}");
+
+            let payer = signer.public_key().await.expect("public key").to_string();
+            let rpc = DeterministicRpc {
+                edited: edited(1),
+                ..DeterministicRpc::new(&payer)
+            };
+            let error =
+                prepare_sponsored(selected_challenge(now), &payer, TESTNET_PASSPHRASE, &rpc)
+                    .await
+                    .expect_err("the first simulation must be refused");
+            assert_eq!(error.code(), "mpp.simulation_failed", "{field} {value}");
+        }
+    }
+
     #[tokio::test]
     async fn sponsored_prepare_and_commit_builds_one_shot_credential() {
-        let (prepared, signer, rpc) = prepared_fixture(1_700_000_000).await;
+        let (prepared, signer, mut rpc) = prepared_fixture(1_700_000_000).await;
+        // The re-simulation embeds zero, and the payment embeds its minimum.
+        let mut data = fixture_data();
+        data.resource_fee = 0;
+        rpc.edited = Some((
+            2,
+            "transactionData",
+            data.to_xdr_base64(Limits::none()).expect("fixture XDR"),
+        ));
+        data.resource_fee = 1000;
         let payer = signer.public_key().await.expect("public key").to_string();
         assert_eq!(rpc.calls.load(Ordering::SeqCst), 1);
         assert_eq!(prepared.simulated_fee_stroops(), 1_100);
@@ -1231,16 +1441,18 @@ pub(crate) mod tests {
         let CredentialOutput::Http { authorization } = credential else {
             panic!("HTTP challenge must produce HTTP credential")
         };
-        let encoded: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(authorization.strip_prefix("Payment ").expect("scheme"))
-                .expect("base64url credential"),
-        )
-        .expect("credential JSON");
+        let encoded = crate::credential::tests::decode_authorization(&authorization);
         let transaction = encoded["payload"]["transaction"]
             .as_str()
             .expect("transaction credential");
-        assert!(STANDARD.decode(transaction).is_ok());
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(transaction, Limits::none())
+                .expect("payment envelope")
+        else {
+            panic!("v1 envelope")
+        };
+        assert_eq!(envelope.tx.fee, 1100);
+        assert_eq!(envelope.tx.ext, stellar_xdr::TransactionExt::V1(data));
         assert_eq!(
             encoded["source"],
             format!("did:pkh:stellar:testnet:{payer}")

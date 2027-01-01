@@ -1,57 +1,9 @@
-//! `stellar-agent profile enroll-rpc-credential`: store an RPC provider key
-//! in the keyring and name it in the role's provider record.
+//! `profile enroll-rpc-credential`: stores the key of an RPC or oracle provider
+//! in the keyring and names that entry in the profile file.
 //!
-//! A provider record (`[providers.primary]`, `[providers.secondary]`, or
-//! `[providers.oracle]`) can name a keyring `credential` and a `placement`
-//! for its endpoint. This command stores the provider's key at that entry,
-//! read from a hidden terminal prompt or from standard input. When the record
-//! names no entry yet, the command adds the default reference
-//! (`stellar-agent-rpc-<profile>` / `<role>`) and the placement to the record
-//! and changes nothing else in the profile file.
-//!
-//! # Order
-//!
-//! 1. Load and reconcile the profile; the loader checks every provider record.
-//! 2. Require the role's endpoint URL and record.
-//! 3. Choose the reference (the record's, else the default) and the placement
-//!    (the record's, else the flag; a flag must equal the record's), then run
-//!    the loader's credential checks on that record against the role's merged
-//!    URL. A refusal leaves the file and the keyring unchanged.
-//! 4. Register the keyring store.
-//! 5. Refuse an existing entry without `--force`, before any input is read.
-//! 6. Read the value and apply the value rules.
-//! 7. Add the reference and the placement to the record when it had none.
-//!    This precedes the keyring write: when the write fails, a rerun finds
-//!    the reference and retries the write.
-//! 8. Write the keyring entry.
-//! 9. Record a `keyring_key_written` audit row, best effort.
-//!
-//! # Secret handling
-//!
-//! The value lives in [`Zeroizing`] holders from the read to the keyring
-//! write. From standard input it is read into a fixed buffer of
-//! [`MAX_INPUT_BYTES`] plus one byte and copied into a string allocated once
-//! with room for the longest accepted input, so the read never reallocates.
-//! Neither the value nor its length reaches the output, a log line, or the
-//! audit row.
-//!
-//! # Output (JSON envelope)
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "role": "primary",
-//!     "keyring_service": "stellar-agent-rpc-default",
-//!     "keyring_account": "primary",
-//!     "placement": { "kind": "header", "name": "X-API-Key" },
-//!     "replaced": false,
-//!     "record_patched": true
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
+//! The key stays in [`Zeroizing`] memory from the read to the keyring write.
+//! Neither its value nor its length reaches the output, a log line or the audit
+//! row.
 
 use std::io::{IsTerminal as _, Read};
 use std::path::PathBuf;
@@ -62,32 +14,36 @@ use zeroize::Zeroizing;
 
 use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
+use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::loader::{self, ProfileLoadError, ProfileSaveError};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, MAX_RPC_CREDENTIAL_BYTES, Profile, ProviderRole, RpcCredentialDefect,
-    RpcCredentialPlacement, check_rpc_credential_value,
+    RpcCredentialPlacement, check_placed_rpc_credential,
 };
 use stellar_agent_network::keyring::{
     init_platform_keyring_store, rpc_credential_present, write_rpc_credential,
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
+use crate::common::tty::{HiddenLine, read_hidden_line};
 use crate::common::{render, resolve_profile_name};
 
 use super::audit_emit::emit_keyring_key_written;
 
-/// The most bytes read from standard input: the value limit plus a `\r\n`
-/// line end and one byte, so a longer input is known to be too long without
-/// decoding it.
-pub(crate) const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
+/// The read limit for standard input: the value limit, a `\r\n` line end and one
+/// spare byte. The buffer has room for one further byte, so that longer input is
+/// refused and not cut. [`read_value`] applies the value limit after it removes
+/// the line end.
+const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
 
-/// The RPC role whose provider record and credential the command sets.
+const CREDENTIAL_PROMPT: &str = "RPC credential: ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum RoleArg {
+enum RoleArg {
     /// The endpoint of `rpc_url`.
     Primary,
     /// The endpoint of `secondary_rpc_url`.
@@ -106,45 +62,39 @@ impl From<RoleArg> for ProviderRole {
     }
 }
 
-/// Arguments for `stellar-agent profile enroll-rpc-credential`.
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("placement").args(["header", "query", "path"])))]
 #[non_exhaustive]
 pub(crate) struct EnrollRpcCredentialArgs {
-    /// Profile whose provider credential is stored.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 
-    /// The RPC role: `primary`, `secondary`, or `oracle`.
+    /// Endpoint that the key is for.
     #[arg(long, value_enum)]
-    pub(crate) role: RoleArg,
+    role: RoleArg,
 
-    /// Send the credential as the value of this request header.
+    /// Send the key in this request header. Needed, or `--query` or `--path`, unless the
+    /// profile already says how to send it.
     #[arg(long, value_name = "NAME")]
-    pub(crate) header: Option<String>,
+    header: Option<String>,
 
-    /// Send the credential as this query parameter.
+    /// Send the key as this query parameter.
     #[arg(long, value_name = "NAME")]
-    pub(crate) query: Option<String>,
+    query: Option<String>,
 
-    /// Send the credential as the last segment of the URL path.
+    /// Send the key as the last part of the URL path.
     #[arg(long, default_value_t = false)]
-    pub(crate) path: bool,
+    path: bool,
 
-    /// Read the credential from standard input instead of a hidden prompt.
+    /// Read the key from stdin instead of the hidden prompt.
     #[arg(long, default_value_t = false)]
-    pub(crate) stdin: bool,
+    stdin: bool,
 
-    /// Replace a credential already stored at the entry.
-    #[arg(long, default_value_t = false)]
-    pub(crate) force: bool,
+    #[arg(long, default_value_t = false, help = help::REPLACE_KEY)]
+    force: bool,
 }
 
 impl EnrollRpcCredentialArgs {
-    /// The placement the flags name, if any.
     fn flag_placement(&self) -> Option<RpcCredentialPlacement> {
         if let Some(name) = &self.header {
             Some(RpcCredentialPlacement::Header { name: name.clone() })
@@ -158,43 +108,29 @@ impl EnrollRpcCredentialArgs {
     }
 }
 
-/// Success payload for the `enroll-rpc-credential` envelope.
 #[derive(Debug, Serialize)]
 struct EnrollRpcCredentialData {
-    /// Name of the profile.
     profile: String,
-    /// The RPC role.
     role: &'static str,
-    /// Keyring service the credential was written to.
     keyring_service: String,
-    /// Keyring account the credential was written to.
     keyring_account: String,
-    /// Where requests carry the credential.
     placement: RpcCredentialPlacement,
-    /// `true` when a stored credential was replaced (`--force`).
+    /// Whether `--force` replaced a stored key.
     replaced: bool,
-    /// `true` when this run added the reference and the placement to the
-    /// provider record.
+    /// Whether this run added the keyring reference to the provider record.
     record_patched: bool,
 }
 
-/// Where the credential value comes from.
-pub(crate) enum ValueSource<'a> {
-    /// `--stdin`: the given reader.
+enum ValueSource<'a> {
     Stdin(&'a mut dyn Read),
-    /// The hidden terminal prompt.
     Terminal {
-        /// Whether standard input is a terminal.
         is_terminal: bool,
-        /// Reads one line from the terminal without echo.
-        read_hidden: &'a dyn Fn() -> std::io::Result<String>,
+        /// Must not echo what the operator types.
+        read_hidden: &'a dyn Fn(&str, &mut dyn std::io::Write) -> HiddenLine,
     },
 }
 
-/// Runs `stellar-agent profile enroll-rpc-credential`.
-///
-/// Returns `0` on success, `1` on any refusal.
-pub(crate) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
+pub(super) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
     let stdin = std::io::stdin();
     let is_terminal = stdin.is_terminal();
     let mut locked = stdin.lock();
@@ -217,20 +153,16 @@ pub(crate) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
     )
 }
 
-/// Writes the prompt to standard error and reads one terminal line without
-/// echo.
-#[allow(
-    clippy::print_stderr,
-    reason = "the prompt belongs on standard error so standard output stays the JSON envelope"
-)]
-fn read_hidden_line() -> std::io::Result<String> {
-    eprint!("RPC credential: ");
-    rpassword::read_password()
-}
-
-/// The command with profile access, the write check, the record patch, the
-/// keyring registration, the value source, and the output injected.
-pub(crate) fn run_with_dependencies<LoadProfile, CheckWrite, PatchRecord, InitKeyring>(
+/// Checks the target, reads the key and stores it.
+///
+/// The profile, the placement and the keyring entry are checked before the
+/// operator types the key. The profile file changes before the keyring: when the
+/// keyring write fails, a second run finds the reference and writes the key
+/// again.
+///
+/// The change of the file reads the record again. It is refused when the record is
+/// gone or meanwhile names a credential or a placement.
+fn run_with_dependencies<LoadProfile, CheckWrite, PatchRecord, InitKeyring>(
     args: &EnrollRpcCredentialArgs,
     load_profile: LoadProfile,
     check_write: CheckWrite,
@@ -263,13 +195,11 @@ where
         render::write_envelope(out, &Envelope::<()>::err_raw(code, message), 1)
     };
 
-    // 1. Load and reconcile; the loader validates every provider record.
     let profile = match reconcile_loaded_profile(load_profile(&name), &resolved) {
         Ok(profile) => profile,
         Err(e) => return render::write_envelope(out, &profile_access_envelope(&e), 1),
     };
 
-    // 2. The role's URL and record.
     let record = profile
         .role_url(role)
         .and(profile.providers.as_ref())
@@ -289,7 +219,6 @@ where
         );
     };
 
-    // 3. Reference and placement, then the loader's checks on that record.
     let entry = record
         .credential
         .cloned()
@@ -335,12 +264,10 @@ where
     }
     let record_patched = record.credential.is_none();
 
-    // 4. Keyring store.
     if let Err(e) = init_keyring() {
         return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
 
-    // 5. An existing entry refuses without --force, before any input.
     let replaced = match rpc_credential_present(&entry) {
         Ok(present) => present,
         Err(e) => return render::write_envelope(out, &Envelope::<()>::err(&e), 1),
@@ -357,27 +284,22 @@ where
         );
     }
 
-    // 6. The value.
-    let value = match read_value(source, &entry) {
+    let value = match read_value(source, &entry, &placement) {
         Ok(value) => value,
         Err(ReadFailure::Refused(error)) => {
             return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
         }
-        Err(ReadFailure::Raw { code, message }) => return refuse(out, code, message.to_owned()),
+        Err(ReadFailure::Raw { code, message }) => return refuse(out, code, message),
     };
 
-    // 7. The record gains the reference before the keyring write.
     if record_patched && let Err(e) = patch_record(&name, role, &entry, &placement) {
-        let error = WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "failed to add the credential reference to [{}] of profile '{name}': {e}",
-                role.record_field()
-            ),
-        });
+        let error = e.to_wallet_error(&format!(
+            "failed to add the credential reference to [{}] of profile '{name}'",
+            role.record_field()
+        ));
         return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
     }
 
-    // 8. The keyring write.
     let written = write_rpc_credential(&entry, &value);
     drop(value);
     if let Err(e) = written {
@@ -385,7 +307,6 @@ where
         return render::write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
 
-    // 9. Best-effort audit row.
     let request_id = Uuid::new_v4().to_string();
     emit_keyring_key_written(
         &profile,
@@ -412,22 +333,19 @@ where
     )
 }
 
-/// Why no value was read.
 enum ReadFailure {
-    /// The value breaks a value rule.
     Refused(WalletError),
-    /// The input could not be read.
-    Raw {
-        code: &'static str,
-        message: &'static str,
-    },
+    Raw { code: &'static str, message: String },
 }
 
-/// Reads the credential value from `source` and applies the value rules,
-/// reporting a refused value under the label of `entry`.
+/// Reads the key and applies the value rules, which depend on `placement`.
+///
+/// Standard input goes to a fixed buffer and then to a string with its full
+/// capacity, because a growing buffer would leave copies of the key behind.
 fn read_value(
     source: ValueSource<'_>,
     entry: &KeyringEntryRef,
+    placement: &RpcCredentialPlacement,
 ) -> Result<Zeroizing<String>, ReadFailure> {
     let refused = |reason| {
         ReadFailure::Refused(WalletError::Network(NetworkError::RpcCredentialInvalid {
@@ -435,7 +353,7 @@ fn read_value(
             reason,
         }))
     };
-    let unreadable = |message| ReadFailure::Raw {
+    let unreadable = |message: String| ReadFailure::Raw {
         code: "enroll_rpc_credential.input_unreadable",
         message,
     };
@@ -448,7 +366,9 @@ fn read_value(
                     Ok(0) => break,
                     Ok(read) => filled += read,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return Err(unreadable("standard input could not be read")),
+                    Err(e) => {
+                        return Err(unreadable(format!("standard input could not be read: {e}")));
+                    }
                 }
             }
             if filled > MAX_INPUT_BYTES {
@@ -461,8 +381,9 @@ fn read_value(
             if bytes.len() > MAX_RPC_CREDENTIAL_BYTES {
                 return Err(refused(RpcCredentialDefect::TooLong));
             }
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| unreadable("the credential on standard input is not UTF-8 text"))?;
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                unreadable("the credential on standard input is not UTF-8 text".to_owned())
+            })?;
             let mut value = Zeroizing::new(String::with_capacity(MAX_INPUT_BYTES));
             value.push_str(text);
             value
@@ -475,15 +396,17 @@ fn read_value(
                 return Err(ReadFailure::Raw {
                     code: "enroll_rpc_credential.terminal_required",
                     message: "standard input is not a terminal; pass --stdin to read the \
-                              credential from standard input",
+                              credential from standard input"
+                        .to_owned(),
                 });
             }
-            Zeroizing::new(
-                read_hidden().map_err(|_| unreadable("the terminal input could not be read"))?,
-            )
+            // Standard output must hold the JSON envelope only.
+            read_hidden(CREDENTIAL_PROMPT, &mut std::io::stderr())
+                .map_err(|e| unreadable(format!("the terminal input could not be read: {e}")))?
+                .ok_or_else(|| unreadable("the terminal input ended".to_owned()))?
         }
     };
-    check_rpc_credential_value(&value).map_err(refused)?;
+    check_placed_rpc_credential(&value, placement).map_err(refused)?;
     Ok(value)
 }
 
@@ -505,6 +428,7 @@ mod tests {
     use stellar_agent_test_support::keyring_mock;
 
     use super::*;
+    use crate::common::test_support::obstruct_profile_write;
 
     const NAME: &str = "p";
     const SENTINEL: &str = "SENTINEL-k3y value";
@@ -601,6 +525,95 @@ mod tests {
             .map(|value| value.as_str().to_owned())
     }
 
+    type Patch = fn(
+        &str,
+        ProviderRole,
+        &KeyringEntryRef,
+        &RpcCredentialPlacement,
+    ) -> Result<PathBuf, ProfileSaveError>;
+
+    #[test]
+    #[serial]
+    fn a_refused_credential_patch_keeps_its_code() {
+        // The third column is the message, where the save error decides it.
+        let patches: [(Patch, &str, Option<&str>); 4] = [
+            (
+                |_, _, _, _| {
+                    Err(ProfileSaveError::DeletionPending(
+                        ProfileLoadError::DeletionPending {
+                            record: "p.delete.json".into(),
+                        },
+                    ))
+                },
+                "profile.deletion_pending",
+                None,
+            ),
+            (
+                |_, _, _, _| Err(ProfileSaveError::Busy),
+                "profile.busy",
+                None,
+            ),
+            (
+                |_, _, _, _| {
+                    Err(ProfileSaveError::ProviderRecordRefused {
+                        field: "providers.primary",
+                        problem: "already names a credential or a placement; run the command again",
+                    })
+                },
+                "validation.config_invalid",
+                Some(
+                    "configuration invalid for 'profile': [providers.primary] already names a \
+                     credential or a placement; run the command again",
+                ),
+            ),
+            (
+                |name, role, entry, placement| {
+                    obstruct_profile_write(&loader::default_profile_dir().unwrap(), name);
+                    loader::set_provider_credential(name, role, entry, placement)
+                },
+                "io.profile_save",
+                Some(
+                    "io (profile save): failed to add the credential reference to \
+                     [providers.primary] of profile 'p': the lock file `<name>.profile.lock` of the \
+                     profile cannot be used: invalid input parameter",
+                ),
+            ),
+        ];
+        for (patch, code, message) in patches {
+            assert_credential_patch_refusal(patch, code, message);
+        }
+    }
+
+    fn assert_credential_patch_refusal(patch: Patch, code: &str, message: Option<&str>) {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let dir = loader::default_profile_dir().unwrap();
+        save_profile(&dir, "https://rpc.example", |_| {});
+        let mutations = keyring_mock::record_mutations().unwrap();
+        let mut out = Vec::new();
+        let status = run_with_dependencies(
+            &args(RoleArg::Primary, Some(header("X-API-Key"))),
+            |name| loader::load_from_dir(name, &dir, None),
+            |name, profile, role, entry, placement| {
+                loader::check_provider_credential_for_write_in_dir(
+                    name, &dir, profile, role, entry, placement,
+                )
+            },
+            patch,
+            || Ok(()),
+            ValueSource::Stdin(&mut Cursor::new(b"fixture")),
+            &mut out,
+        );
+        assert_eq!(status, 1);
+        let refusal = render::single_json_document(&out);
+        assert_eq!(refusal["error"]["code"], code);
+        if let Some(message) = message {
+            assert_eq!(refusal["error"]["message"], message);
+        }
+        assert!(mutations.mutations().is_empty());
+    }
+
     #[test]
     #[serial]
     fn enroll_rpc_credential_stores_the_value_and_patches_the_record() {
@@ -652,6 +665,38 @@ mod tests {
         assert_eq!(data["data"]["record_patched"], false);
         assert_eq!(stored().as_deref(), Some("replacement"));
         assert_eq!(profile_text(dir.path()), before);
+    }
+
+    /// A value of only dots refuses for a path placement, before the record or
+    /// the keyring changes.
+    #[test]
+    #[serial]
+    fn enroll_rpc_credential_refuses_a_dot_segment_for_a_path() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        save_profile(dir.path(), "https://rpc.example", |_| {});
+        let before = profile_text(dir.path());
+        for value in [".", ".."] {
+            let (code, output) = run_stdin(
+                dir.path(),
+                &args(RoleArg::Primary, Some(RpcCredentialPlacement::Path {})),
+                value.as_bytes(),
+            );
+            assert_eq!(code, 1, "{output}");
+            assert_eq!(error_code(&output), "network.rpc_credential_refused");
+            assert!(output.contains("is only dots"), "{output}");
+            assert_eq!(profile_text(dir.path()), before);
+            assert_eq!(stored(), None);
+        }
+        let (code, output) = run_stdin(
+            dir.path(),
+            &args(RoleArg::Primary, Some(header("X-API-Key"))),
+            b"..",
+        );
+        assert_eq!(code, 0, "{output}");
     }
 
     /// The record gains the reference before the keyring write: a failed
@@ -759,7 +804,9 @@ mod tests {
         let before = profile_text(dir.path());
         let mut prompt_args = args(RoleArg::Primary, Some(header("X-Key")));
         prompt_args.stdin = false;
-        let never = || -> std::io::Result<String> { panic!("no prompt without a terminal") };
+        let never = |_: &str, _: &mut dyn std::io::Write| -> HiddenLine {
+            panic!("no prompt without a terminal")
+        };
         let (code, output) = run_in(
             dir.path(),
             &prompt_args,
@@ -776,7 +823,8 @@ mod tests {
         assert_eq!(profile_text(dir.path()), before);
         assert_eq!(stored(), None);
 
-        let typed = || Ok(SENTINEL.to_owned());
+        let typed =
+            |_: &str, _: &mut dyn std::io::Write| Ok(Some(Zeroizing::new(SENTINEL.to_owned())));
         let (code, output) = run_in(
             dir.path(),
             &prompt_args,

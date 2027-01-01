@@ -15,12 +15,12 @@
 //! 3. Invalid destination G-strkey — returns `invalid_params`.
 //! 4. `chain_id` mismatch: returns `invalid_params` once the endpoint check
 //!    and the source read pass.
-//! 5. An endpoint serving another network, or mainnet, refuses the simulate
-//!    before any read, as an `is_error` envelope.
+//! 5. An endpoint serving another network refuses the simulate before any
+//!    read, and a mainnet profile before any request, as an `is_error` envelope.
 //!
 //! ## Commit step (`stellar_create_account_commit`)
 //!
-//! 6. Mainnet profile rejects commit with `network.mainnet_write_forbidden`.
+//! 6. Mainnet profile rejects commit at entry.
 //! 7. Replayed nonce returns `nonce.replayed`.
 //! 8. Expired nonce returns `nonce.expired`.
 //! 9. Envelope divergence returns `simulation.divergence`.
@@ -249,12 +249,12 @@ fn tx_fee_from_envelope_xdr(envelope_xdr: &str) -> u32 {
 }
 
 /// Builds a minimal but structurally valid `TransactionV1Envelope` base64 string
-/// containing a single `CreateAccount` operation from `SOURCE_G` to `DEST_G`.
+/// containing a single `CreateAccount` operation from `source` to `DEST_G`.
 ///
 /// The commit handler decodes `envelope_xdr` as the first gate.  Tests that
 /// exercise downstream gates (policy, nonce) must supply valid XDR so the
 /// re-derivation step succeeds.
-fn valid_create_account_envelope_b64() -> String {
+fn valid_create_account_envelope_b64(source: &str) -> String {
     use stellar_xdr::{
         AccountId, CreateAccountOp, Limits, Memo, MuxedAccount, Operation, OperationBody,
         Preconditions, PublicKey, SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
@@ -266,7 +266,7 @@ fn valid_create_account_envelope_b64() -> String {
             .0
     }
     let tx = Transaction {
-        source_account: MuxedAccount::Ed25519(Uint256(g_bytes(SOURCE_G))),
+        source_account: MuxedAccount::Ed25519(Uint256(g_bytes(source))),
         fee: 100,
         seq_num: SequenceNumber(101),
         cond: Preconditions::None,
@@ -440,9 +440,10 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
     }
 }
 
-/// A mainnet simulate refuses with `network.mainnet_write_forbidden` in an
-/// `is_error` envelope. Without `mainnet-write`, entry admission sends no
-/// request. With the feature, this fixture probes the endpoint before refusing.
+/// A mainnet simulate refuses in an `is_error` envelope and sends no request:
+/// without `mainnet-write` the build refuses with
+/// `network.mainnet_write_forbidden`, with it the missing startup comparison of
+/// the policy does with `network.protected_write_refused`.
 #[tokio::test]
 #[serial]
 async fn simulate_refuses_an_endpoint_reporting_mainnet() {
@@ -460,15 +461,8 @@ async fn simulate_refuses_an_endpoint_reporting_mainnet() {
         .await
         .expect("the refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
-    #[cfg(not(feature = "mainnet-write"))]
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     assert!(crate::common::received_methods(&endpoint).await.is_empty());
-    #[cfg(feature = "mainnet-write")]
-    assert_eq!(
-        crate::common::received_methods(&endpoint).await,
-        ["getNetwork"],
-        "the endpoint check precedes every read"
-    );
 }
 
 #[tokio::test]
@@ -621,8 +615,8 @@ async fn simulate_create_account_fee_explicit_above_profile_cap_fails() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Commit step: mainnet refusal and policy gate (four-property suite)
 //
-// Property A: a mainnet profile is refused at entry with
-//   network.mainnet_write_forbidden, before the policy gate and any request.
+// Property A: a mainnet profile is refused at entry,
+//   before the policy gate and any request.
 // Property B: V1 engine + matching allow rule → commit proceeds past the gate.
 // Property C: V1 engine + no matching rule → policy.deny.no_matching_rule.
 // Property D: V1 engine + explicit deny rule → policy.deny.explicit_rule_deny.
@@ -630,14 +624,14 @@ async fn simulate_create_account_fee_explicit_above_profile_cap_fails() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Property A: on a mainnet profile with the Noop engine, the commit step
-/// answers `network.mainnet_write_forbidden` and sends no request.
+/// answers the entry refusal of the build and sends no request.
 ///
 /// The Noop engine's own mainnet verdict (`policy.engine_required`) stays
 /// pinned in core and through the friendbot tool; the commit refusal precedes
 /// it.
 #[tokio::test]
 #[serial]
-async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
+async fn mainnet_profile_commit_refuses_at_entry() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
     let mock_server = MockServer::start().await;
@@ -661,20 +655,16 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("dGVzdA".to_owned()), // arbitrary base64
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
         .call_stellar_create_account_commit(args)
         .await
         .expect("mainnet commit must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(
-        code, "network.mainnet_write_forbidden",
-        "error must be network.mainnet_write_forbidden, got: {code}"
-    );
+    let (code, _message, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, crate::common::UNADMITTED_MAINNET_CODE, "{text}");
     let received = mock_server
         .received_requests()
         .await
@@ -690,11 +680,10 @@ async fn mainnet_profile_commit_refuses_with_mainnet_write_forbidden() {
 /// `Decision::Allow`, `dispatch_gate` returns `Ok(DispatchOutcome::Allow)`
 /// and the commit step proceeds past the policy gate.
 ///
-/// The commit step is expected to fail at the nonce gate — the nonce `"dGVzdA"`
-/// is too short to verify as a valid HMAC-minted 48-byte blob, so `nonce.expired`
-/// is the expected post-policy-gate error.  The key assertion is the absence of
+/// The commit step then refuses with `audit.chain_key_unavailable`, because the
+/// fixture stores no audit chain key.  The key assertion is the absence of
 /// `policy.engine_required`, which proves the V1 engine was consulted and
-/// returned Allow before the nonce gate was reached.
+/// returned Allow before the audit pre-flight was reached.
 #[tokio::test]
 #[serial]
 async fn policy_v1_engine_allow_rule_passes_gate() {
@@ -717,23 +706,22 @@ async fn policy_v1_engine_allow_rule_passes_gate() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
         .call_stellar_create_account_commit(args)
         .await
-        .expect("commit reaches the nonce gate, surfaced as Ok(is_error) envelope");
+        .expect("commit reaches the audit pre-flight, surfaced as Ok(is_error) envelope");
     let (code, _message, _text) = crate::common::assert_business_envelope(&result);
     assert_ne!(
         code, "policy.engine_required",
         "V1 Allow path must NOT emit policy.engine_required"
     );
     assert_eq!(
-        code, "nonce.expired",
-        "V1 Allow path must reach the nonce gate (proof of gate-pass)"
+        code, "audit.chain_key_unavailable",
+        "V1 Allow path must reach the audit pre-flight (proof of gate-pass)"
     );
 }
 
@@ -765,9 +753,8 @@ async fn policy_v1_engine_no_matching_rule_emits_wire_code() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -810,9 +797,8 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("dGVzdA".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -832,7 +818,7 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Commit step with a malformed nonce (not valid base64-48-bytes) returns
-/// `nonce.expired` (agent should re-simulate).
+/// `nonce.expired`.
 #[tokio::test]
 #[serial]
 async fn commit_returns_nonce_expired_on_bad_nonce() {
@@ -851,9 +837,8 @@ async fn commit_returns_nonce_expired_on_bad_nonce() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("!!invalid-base64!!".to_owned()),
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -891,9 +876,8 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some(short_nonce),
         expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1115,7 +1099,8 @@ async fn nonce_mint_hmac_mismatch_via_corrupted_nonce() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// An RPC error during the commit's rebuild ends the commit as the account
-/// fetch's own refusal, and nothing is sent.
+/// fetch's own refusal, and nothing is sent. The same error at the simulate
+/// step's source read ends it with the same refusal.
 ///
 /// The endpoint reports testnet and answers every other method with a
 /// JSON-RPC error. The commit carries a valid create-account envelope, so it
@@ -1170,9 +1155,8 @@ async fn commit_handles_rpc_error_during_rebuild() {
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some(zero_nonce),
         expires_at_unix_ms: Some(3_000_000_000_000),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
+        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1188,6 +1172,23 @@ async fn commit_handles_rpc_error_during_rebuild() {
         crate::common::received_methods(&mock_server).await,
         ["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"],
         "the account fetch follows the endpoint identity and readiness checks and ends the commit"
+    );
+
+    let simulated = server
+        .call_stellar_create_account(StellarCreateAccountArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .expect("the account-fetch failure is a tool result, not a protocol error");
+    let (code, _message, text) = crate::common::assert_business_envelope(&simulated);
+    assert_eq!(
+        code, "network.rpc_unreachable",
+        "the RPC error at the simulate step's source read must surface: {text}"
     );
 }
 
@@ -1211,12 +1212,20 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
     use stellar_agent_nonce::mint::Nonce;
 
     keyring_mock::install().expect("mock keyring store init");
+    // The signer loads before the nonce is verified, so the key must exist.
+    let seed = [0xAA_u8; 32];
+    keyring_core::Entry::new("svc", "acct")
+        .expect("Entry::new")
+        .set_password(&sstrkey_for_seed(seed))
+        .expect("set_password");
+    crate::common::store_signer_identity("svc", "acct", seed);
+    let source = gstrkey_for_seed(seed);
 
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(AccountOnlyResponder {
-            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
-            account_xdr: account_entry_xdr_with_balance(SOURCE_G, 100_000_000_000),
+            account_key_xdr: account_ledger_key_xdr(&source),
+            account_xdr: account_entry_xdr_with_balance(&source, 100_000_000_000),
         })
         .mount(&mock_server)
         .await;
@@ -1230,7 +1239,7 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
     // expiry/HMAC gate.  The nonce HMAC is over the envelope_xdr bytes (the
     // base64 string), so minting and committing with the same string produces a
     // matching HMAC pre-corruption.
-    let envelope_a = valid_create_account_envelope_b64();
+    let envelope_a = valid_create_account_envelope_b64(&source);
 
     // ── Path A: Expired ───────────────────────────────────────────────────────
     // Mint a valid nonce, then submit with expires_at_unix_ms = 1 (far past).
@@ -1250,14 +1259,13 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
 
     let args_a = StellarCreateAccountCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
+        source: source.clone(),
         destination: DEST_G.to_owned(),
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some(nonce_a.to_base64()),
         expires_at_unix_ms: Some(1), // far past → Expired
         envelope_xdr: Some(envelope_a.clone()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_a = server
@@ -1273,7 +1281,7 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
     let expiry_b: u64 = now_b + 120_000;
     // Use the same XDR as path A — the HMAC corruption (below) ensures path B
     // reaches HmacMismatch, not Expired.
-    let envelope_b = valid_create_account_envelope_b64();
+    let envelope_b = valid_create_account_envelope_b64(&source);
     let nonce_b = mint
         .mint(
             &AnyTool,
@@ -1300,14 +1308,13 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
 
     let args_b = StellarCreateAccountCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
+        source: source.clone(),
         destination: DEST_G.to_owned(),
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some(corrupted_b.to_base64()),
         expires_at_unix_ms: Some(expiry_b), // valid (far future) so expiry passes
         envelope_xdr: Some(envelope_b.to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_b = server
@@ -1322,14 +1329,13 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
     // testnet Allow so the call reaches the nonce-parse gate before any verify.
     let args_c = StellarCreateAccountCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
+        source: source.clone(),
         destination: DEST_G.to_owned(),
         starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
         nonce: Some("!!! not a valid nonce !!!".to_owned()),
         expires_at_unix_ms: Some(expiry_b), // valid; parse fails before expiry is read
         envelope_xdr: Some(envelope_a.clone()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_c = server
@@ -1349,6 +1355,10 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
             "{label} path must carry wire code nonce.expired; got: {code}"
         );
     }
+    assert_eq!(
+        message_a,
+        "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce"
+    );
     // `details` is part of the comparison: an object present on one refusal
     // and absent on another tells the caller which refusal it got.
     let pair_a = (
@@ -1628,7 +1638,6 @@ async fn create_account_commit_full_round_trip_succeeds_with_string_encoded_amou
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let (commit_result, commit_clients) =
@@ -1787,7 +1796,6 @@ async fn create_account_two_phase_round_trip_succeeds_under_satisfied_minimum_re
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1811,27 +1819,27 @@ async fn create_account_two_phase_round_trip_succeeds_under_satisfied_minimum_re
     );
 }
 
-/// `stellar_create_account_commit` denies under a `minimum_reserve` rule when
-/// the source account's real (mocked, low) on-chain balance breaches the
-/// reserve floor — `policy.deny.minimum_reserve_breached`, not
-/// `policy.criterion_evaluation_failed` (which would indicate a missing
-/// `account_view`) and not any RPC-error envelope.
+/// `stellar_create_account` and `stellar_create_account_commit` deny under a
+/// `minimum_reserve` rule when only the fee brings the source below its
+/// reserve and the margin. The code is `policy.deny.minimum_reserve_breached`,
+/// not `policy.criterion_evaluation_failed`, which a missing `account_view`
+/// would give.
 #[tokio::test]
 #[serial]
-async fn create_account_commit_denies_under_unsatisfied_minimum_reserve_rule() {
+async fn create_account_denies_under_unsatisfied_minimum_reserve_rule() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
 
-    let account_key_xdr = account_ledger_key_xdr(SOURCE_G);
-    // 2 XLM: below the ~1.5 XLM base reserve plus the 5 XLM margin configured
-    // below — the rule must deny, not fail closed on a missing view.
-    let account_xdr = account_entry_xdr_with_balance(SOURCE_G, 20_000_000);
+    const MARGIN: i64 = 50_000_000;
+    // The starting balance of 1 XLM, the reserve of an account without
+    // subentries, and the margin: the 100 stroops of the fee lack one.
+    let balance = 10_000_000 + 10_000_000 + MARGIN + 99;
 
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(CreateAccountSubmitSuccessRpcResponder {
-            account_key_xdr,
-            account_xdr,
+            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
+            account_xdr: account_entry_xdr_with_balance(SOURCE_G, balance),
             network: crate::common::EndpointNetwork::testnet(),
         })
         .mount(&mock_server)
@@ -1842,35 +1850,46 @@ async fn create_account_commit_denies_under_unsatisfied_minimum_reserve_rule() {
     server.set_policy_engine_for_test(std::sync::Arc::new(
         crate::common::v1_engine_mock::minimum_reserve_engine(
             &["stellar_create_account", "stellar_create_account_commit"],
-            5_0000000, // 5 XLM margin — the mocked 2 XLM balance cannot satisfy it.
+            MARGIN,
         ),
     ));
 
-    // Commit is reached directly: the gate denies before nonce parsing, so an
-    // arbitrary nonce/envelope pair (not minted by a prior simulate call) is
-    // sufficient — nonce verification is never reached.
-    let args = StellarCreateAccountCommitArgs {
-        chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
-        destination: DEST_G.to_owned(),
-        starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
-        nonce: Some("dGVzdA".to_owned()),
-        expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64()),
-        approval_nonce: None,
-        approval_attestation: None,
-        business_id: None,
-    };
-    let result = server
-        .call_stellar_create_account_commit(args)
+    let prepared = server
+        .call_stellar_create_account(StellarCreateAccountArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            classic_base: None,
+            business_id: None,
+        })
         .await
-        .expect("unsatisfied minimum_reserve rule must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(
-        code, "policy.deny.minimum_reserve_breached",
-        "commit under an unsatisfied minimum_reserve rule must deny with \
-         minimum_reserve_breached, not fail closed on a missing account_view; got: {code}"
-    );
+        .expect("a policy denial returns an Ok(is_error) envelope");
+
+    // The commit is called directly: the gate denies before it reads the
+    // nonce, so a nonce that no preparation issued is enough.
+    let committed = server
+        .call_stellar_create_account_commit(StellarCreateAccountCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            nonce: Some("dGVzdA".to_owned()),
+            expires_at_unix_ms: Some(u64::MAX),
+            envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
+            approval_nonce: None,
+            business_id: None,
+        })
+        .await
+        .expect("a policy denial returns an Ok(is_error) envelope");
+
+    for (phase, result) in [("prepare", &prepared), ("commit", &committed)] {
+        let (code, message, _text) = crate::common::assert_business_envelope(result);
+        assert_eq!(
+            code, "policy.deny.minimum_reserve_breached",
+            "{phase}: {message}"
+        );
+    }
 }
 
 // ── Envelope-shape regression guard: nonce.mint_failed ───────────────────────
@@ -1975,6 +1994,9 @@ mod helpers {
 /// call and asserting the mismatch code again would discriminate nothing,
 /// because the check precedes the nonce gate and answers identically whether
 /// or not the nonce was consumed.
+///
+/// Before that commit the witness and then the submission recorder refuse the
+/// same nonce once each, so neither of these later checks spends it either.
 #[tokio::test]
 #[serial]
 async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
@@ -1995,17 +2017,22 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
 
     // The endpoint serves the profile's testnet for the simulate.
     let network = crate::common::EndpointNetwork::testnet();
+    let witness_network = crate::common::EndpointNetwork::testnet();
     let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(CreateAccountSubmitSuccessRpcResponder {
-            account_key_xdr,
-            account_xdr,
-            network: network.clone(),
-        })
-        .mount(&mock_server)
-        .await;
+    let oracle = MockServer::start().await;
+    for (endpoint, network) in [(&mock_server, &network), (&oracle, &witness_network)] {
+        Mock::given(method("POST"))
+            .respond_with(CreateAccountSubmitSuccessRpcResponder {
+                account_key_xdr: account_key_xdr.clone(),
+                account_xdr: account_xdr.clone(),
+                network: network.clone(),
+            })
+            .mount(endpoint)
+            .await;
+    }
 
-    let profile = testnet_profile_with_rpc(&mock_server.uri());
+    let mut profile = testnet_profile_with_rpc(&mock_server.uri());
+    profile.oracle_provider_url = Some(url::Url::parse(&oracle.uri()).expect("oracle URL"));
     let server = WalletServer::new(profile).expect("WalletServer::new");
 
     // ── Simulate: mints a real nonce over a real envelope ──────────────────
@@ -2013,7 +2040,7 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         chain_id: "stellar:testnet".to_owned(),
         source: source_g.clone(),
         destination: DEST_G.to_owned(),
-        starting_balance: serde_json::from_str(r#""100 XLM""#).expect("parse amount"),
+        starting_balance: serde_json::from_str(r#""2000 XLM""#).expect("parse amount"),
         classic_base: None,
         business_id: None,
     };
@@ -2053,7 +2080,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2076,8 +2102,34 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         "the refused commit's endpoint check is its first and only request"
     );
 
-    // ── Commit again once the endpoint serves the profile's network ────────
-    network.set(stellar_agent_test_support::signed_envelope::TESTNET_PASSPHRASE);
+    // ── Commit past the endpoint: the witness, then the recorder refuses ───
+    let testnet = stellar_agent_test_support::signed_envelope::TESTNET_PASSPHRASE;
+    network.set(testnet);
+    witness_network.set(crate::common::FUTURENET_PASSPHRASE);
+    let receipts = stellar_agent_core::profile::receipt::default_receipts_dir().expect("receipts");
+    std::fs::write(&receipts, b"not a directory").expect("block the receipt store");
+    for expected in [
+        "network.witness_unavailable",
+        "submission.record_unavailable",
+    ] {
+        let refused = server
+            .call_stellar_create_account_commit(commit_args.clone())
+            .await
+            .expect("a business refusal");
+        let (code, _, text) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(code, expected, "{text}");
+        witness_network.set(testnet);
+    }
+    std::fs::remove_file(&receipts).expect("unblock the receipt store");
+    assert!(
+        !crate::common::received_methods(&mock_server)
+            .await
+            .iter()
+            .any(|method| method == "sendTransaction"),
+        "a refused commit sends nothing"
+    );
+
+    // ── Commit again with every check satisfied ────────────────────────────
     let committed = server
         .call_stellar_create_account_commit(commit_args)
         .await
@@ -2086,8 +2138,8 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
     assert_ne!(
         committed.is_error,
         Some(true),
-        "the same nonce must still commit after the endpoint is corrected, \
-         which it can only do if the refused call left the replay window \
+        "the same nonce must still commit after the fixture is corrected, \
+         which it can only do if the refused calls left the replay window \
          empty; got: {committed_json}"
     );
     assert!(
@@ -2114,7 +2166,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(CreateAccountSubmitSuccessRpcResponder {
             account_key_xdr: account_ledger_key_xdr(&source_g),
@@ -2160,7 +2212,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -2313,7 +2364,6 @@ async fn witness_create_case(amount: &str, mode: &str, expected: &str) {
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
         envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().into()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     assert!(crate::common::received_methods(&oracle).await.is_empty());

@@ -1,52 +1,12 @@
-//! Signature-network binding verification.
+//! Checks that the signatures of an envelope were made for the endpoint's network.
 //!
-//! A Stellar signature commits to a network: the SEP-23
-//! `TransactionSignaturePayload` hashed by the signer carries
-//! `network_id = SHA-256(passphrase)`, so the same transaction signed for two
-//! networks produces two different signatures. The wire format does not record
-//! the signature's network. Verification tests a candidate passphrase by
-//! hashing its payload and checking the signature against it.
-//!
-//! `verify_signature_network_binding` performs that check for every
-//! decorated signature on an envelope, against the ed25519 signers of the
-//! accounts whose authority the transaction actually invokes. It is the
-//! reason an envelope signed for one network cannot be submitted under
-//! another's passphrase.
-//!
-//! # What is checked
-//!
-//! - Every decorated signature must verify under the network the endpoint
-//!   serves, against some ed25519 signer of the relevant source accounts.
-//! - Endpoint-hash verification succeeds first, including for a mainnet endpoint.
-//!   Otherwise, a signature that verifies under the mainnet hash is refused
-//!   as `NetworkError::EnvelopeSignedForMainnet`.
-//! - A signature that verifies under neither is refused: an envelope carrying
-//!   a signature this layer cannot account for is not submitted.
-//! - A signature set with no signatures at all is refused before the round
-//!   trip, per set: a fee-bump's outer and inner transactions each need one.
-//!
-//! # Which accounts are relevant
-//!
-//! For a `Tx` envelope, the transaction's own source account and every
-//! distinct operation-level source account: an operation-level source
-//! contributes its own authority and is signed for separately. For a
-//! `TxFeeBump` envelope, the outer signatures answer to the fee source and the
-//! inner signatures to the inner transaction's sources. Muxed accounts resolve
-//! to the underlying G-account, which is where the signer set lives.
-//!
-//! The network checks every operation's signatures before applying the first operation.
-//! A source account absent then requires its account ID's own key.
-//! An earlier `SetOptions` in the same transaction does not change that requirement.
-//! For an operation source created earlier in the transaction, this verifier
-//! uses that key locally instead of fetching a ledger entry.
-//! This covers the new account's `EndSponsoringFutureReserves` signature in a
-//! CAP-33 sponsored-creation transaction.
-//!
-//! Legacy `TxV0` envelopes are refused, matching the signing path.
+//! A signature covers the network id, but the envelope does not record it. The
+//! check therefore hashes the transaction for a candidate network and verifies the
+//! signature against the result.
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
-use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
+use stellar_agent_core::error::{MissingSignatures, NetworkError, ProtocolError, WalletError};
 use stellar_xdr::{
     DecoratedSignature, FeeBumpTransactionInnerTx, Hash, MuxedAccount, Transaction,
     TransactionEnvelope, TransactionSignaturePayloadTaggedTransaction,
@@ -58,65 +18,52 @@ use crate::client::StellarRpcClient;
 use crate::signing::payload::tagged_hash_for_network_id;
 use crate::submit::MAINNET_PASSPHRASE;
 
-/// The `Display` detail used when a legacy V0 envelope reaches a path that
-/// only handles the SEP-23 tagged-transaction variants.
-///
-/// Identical to the signing path's rejection: V0 is not part of the SEP-23
-/// tagged-transaction set, so neither signing nor binding verification can
-/// construct a payload for it.
 const V0_UNSUPPORTED: &str = "legacy V0 transaction envelopes are not supported; \
                               use a V1 Tx or TxFeeBump envelope";
 
-/// One set of decorated signatures, the SEP-23 tagged transaction they cover,
-/// and the accounts whose signers may have produced them.
 struct SignatureGroup<'a> {
     signatures: &'a [DecoratedSignature],
     tagged: TransactionSignaturePayloadTaggedTransaction,
     accounts: Vec<AccountRef>,
 }
 
-/// One account whose authority a signature group may invoke.
 struct AccountRef {
-    /// The G-strkey, used to key the fetched signer sets.
     id: String,
-    /// The account's own ed25519 key, which is also its master key.
     key: [u8; 32],
-    /// Set when an earlier operation of the same transaction creates this
-    /// account. Such an account has no ledger entry to read and, once created,
-    /// exactly one signer: its master key.
+    /// Set when an earlier operation of the same transaction creates this account.
+    ///
+    /// Such an account has no ledger entry to read. The network accepts only the
+    /// key of its account ID, because it checks all operation signatures before it
+    /// applies the first operation.
     created_in_transaction: bool,
 }
 
-/// Verifies that every signature on `envelope` was produced under
-/// `endpoint_passphrase`.
+/// Refuses an envelope unless each signature on it was made for `endpoint_passphrase`.
 ///
-/// `endpoint_passphrase` must be the passphrase the RPC endpoint itself
-/// reported, established by [`StellarRpcClient::endpoint_identity`] before
-/// this call. Passing a caller-declared value that the endpoint has not
-/// confirmed would verify the binding against the wrong network and defeat the
-/// check.
+/// This stops an envelope signed for one network from being sent as if it belonged
+/// to another. `endpoint_passphrase` has to be confirmed by the endpoint itself, through
+/// [`StellarRpcClient::endpoint_identity`] or [`StellarRpcClient::probe_endpoint`]. A value
+/// that only the caller declares would defeat the check.
 ///
-/// Signer sets are fetched in a single bounded, retried `getLedgerEntries`
-/// under `deadline`.
+/// Each signature has to match a current ed25519 signer of a source account of its
+/// transaction. Hash signers and pre-authorized transaction signers have no such
+/// key, so the preimage of a hash signer is refused. Signer weights and thresholds
+/// are left to the network.
 ///
-/// Returns that response's `latestLedger`: the endpoint's view of the chain
-/// immediately before the send, which is the ledger the submission is recorded
-/// against. `getNetwork` carries no ledger, so this is the read that supplies
-/// it at no extra round trip.
+/// Returns the `latestLedger` of the signer read. An ordinary submission is recorded
+/// against this ledger, which saves another request.
 ///
 /// # Errors
 ///
-/// - [`NetworkError::EnvelopeUnsigned`] if any signature set on the envelope
-///   is empty.
-/// - [`NetworkError::EnvelopeSignedForMainnet`] if a signature verifies under
-///   the mainnet network id.
-/// - [`NetworkError::EnvelopeSignatureUnverifiable`] if a signature verifies
-///   under neither network id for any gathered signer, including when no
-///   gathered ed25519 signer matches its hint.
-/// - [`NetworkError::AccountNotFound`] if a source account is absent from the
-///   ledger and is not created by the transaction itself.
-/// - [`WalletError::Protocol`] for a legacy V0 envelope or an XDR encode
-///   failure.
+/// - [`NetworkError::EnvelopeUnsigned`] when a signature list is empty, before any request.
+/// - [`NetworkError::EnvelopeSignedForMainnet`] when a signature fails for the
+///   endpoint's network and verifies for mainnet.
+/// - [`NetworkError::EnvelopeSignatureUnverifiable`] when a signature verifies for
+///   neither network.
+/// - [`NetworkError::AccountNotFound`] when a source account does not exist and no
+///   earlier operation creates it.
+/// - [`WalletError::Protocol`] for a legacy V0 envelope or a failed encoding.
+/// - Any error of the signer read, which ends at `deadline`.
 pub(crate) async fn verify_signature_network_binding(
     client: &StellarRpcClient,
     envelope: &TransactionEnvelope,
@@ -125,22 +72,16 @@ pub(crate) async fn verify_signature_network_binding(
 ) -> Result<u32, WalletError> {
     let groups = signature_groups(envelope)?;
 
-    // An unsigned envelope is the natural mistake after a build-only stage.
-    // It carries no hint to report, so it gets its own refusal rather than
-    // being reported as an unverifiable signature.
-    //
-    // Each group is checked on its own: a fee-bump whose outer transaction is
-    // signed and whose inner transaction is not carries no authority for the
-    // inner operations, and counting across groups would let the outer
-    // signature stand in for the missing inner one.
-    if groups.iter().any(|g| g.signatures.is_empty()) {
-        return Err(WalletError::Network(NetworkError::EnvelopeUnsigned));
+    // Each list counts on its own. Otherwise the outer signature of a fee bump
+    // could stand in for a missing inner one.
+    if let Some(missing) = missing_signatures(&groups) {
+        return Err(WalletError::Network(NetworkError::EnvelopeUnsigned {
+            missing,
+        }));
     }
 
-    // One round trip covers every account that already exists. Accounts the
-    // transaction creates have no entry to read; their master key is derived
-    // below. Every group names at least one account that is not created here
-    // (a transaction source, or a fee source), so this list is never empty.
+    // The transaction source or fee source is never marked as created, so the list
+    // is never empty.
     let mut accounts_to_fetch: Vec<String> = Vec::new();
     for group in &groups {
         for account in &group.accounts {
@@ -156,9 +97,6 @@ pub(crate) async fn verify_signature_network_binding(
     let mainnet_network_id = network_id(MAINNET_PASSPHRASE);
 
     for group in &groups {
-        // The candidate pool for a group is the union of its accounts' signer
-        // sets: any of them could have produced any of the group's signatures,
-        // and the hint narrows it further per signature.
         let mut candidate_keys: Vec<[u8; 32]> = Vec::new();
         for account in &group.accounts {
             if account.created_in_transaction {
@@ -179,9 +117,20 @@ pub(crate) async fn verify_signature_network_binding(
     Ok(latest_ledger)
 }
 
-/// Splits an envelope into the signature groups that must be verified, each
-/// carrying the payload its signatures cover and the accounts that may have
-/// signed it.
+fn missing_signatures(groups: &[SignatureGroup<'_>]) -> Option<MissingSignatures> {
+    match groups {
+        [transaction] if transaction.signatures.is_empty() => Some(MissingSignatures::Transaction),
+        [outer, inner] => match (outer.signatures.is_empty(), inner.signatures.is_empty()) {
+            (true, false) => Some(MissingSignatures::FeeBump),
+            (false, true) => Some(MissingSignatures::Inner),
+            (true, true) => Some(MissingSignatures::FeeBumpAndInner),
+            (false, false) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Puts the outer transaction of a fee bump first, as [`missing_signatures`] expects.
 fn signature_groups(
     envelope: &TransactionEnvelope,
 ) -> Result<Vec<SignatureGroup<'_>>, WalletError> {
@@ -212,11 +161,10 @@ fn signature_groups(
     }
 }
 
-/// Returns the transaction's source account followed by every distinct
-/// operation-level source account.
+/// Returns the accounts that authorize the transaction or one of its operations.
 ///
-/// The transaction source supplies the sequence number and must already exist.
-/// It is never marked as created here.
+/// The transaction source supplies the sequence number, so it has to exist already
+/// and is never marked as created.
 fn transaction_source_accounts(tx: &Transaction) -> Vec<AccountRef> {
     let mut accounts = vec![account_ref(&tx.source_account, false)];
     for (index, op) in tx.operations.iter().enumerate() {
@@ -232,10 +180,6 @@ fn transaction_source_accounts(tx: &Transaction) -> Vec<AccountRef> {
     accounts
 }
 
-/// Returns true when an operation before `index` creates the account `key`.
-///
-/// Operations apply in order, so only a creation at a strictly earlier index
-/// leaves the account present when the operation at `index` applies.
 fn created_before_index(tx: &Transaction, index: usize, key: &[u8; 32]) -> bool {
     tx.operations.iter().take(index).any(|op| {
         let stellar_xdr::OperationBody::CreateAccount(create) = &op.body else {
@@ -246,7 +190,6 @@ fn created_before_index(tx: &Transaction, index: usize, key: &[u8; 32]) -> bool 
     })
 }
 
-/// Builds an [`AccountRef`] for the account a `MuxedAccount` resolves to.
 fn account_ref(muxed: &MuxedAccount, created_in_transaction: bool) -> AccountRef {
     let key = muxed_account_key(muxed);
     AccountRef {
@@ -256,10 +199,7 @@ fn account_ref(muxed: &MuxedAccount, created_in_transaction: bool) -> AccountRef
     }
 }
 
-/// Resolves a `MuxedAccount` to the 32 key bytes of the underlying account.
-///
-/// The mux id selects a sub-account for memo purposes; the signer set and the
-/// ledger entry belong to the underlying G-account.
+/// Drops the mux id, because signers belong to the underlying account.
 fn muxed_account_key(muxed: &MuxedAccount) -> [u8; 32] {
     match muxed {
         MuxedAccount::Ed25519(uint256) => uint256.0,
@@ -267,18 +207,15 @@ fn muxed_account_key(muxed: &MuxedAccount) -> [u8; 32] {
     }
 }
 
-/// Returns `SHA-256(passphrase)`, the SEP-23 network id.
 fn network_id(passphrase: &str) -> Hash {
     Hash(Sha256::digest(passphrase.as_bytes()).into())
 }
 
-/// Classifies one decorated signature against the candidate signer keys.
+/// Requires one signature to verify for the endpoint's network.
 ///
-/// The hint narrows the candidates to keys whose last four bytes match; a hint
-/// collision is resolved by trying every match, so a colliding wrong key does
-/// not shadow the right one. `verify_strict` rejects small-order and
-/// non-canonical points, so a signature cannot be made to verify under an
-/// attacker-chosen key.
+/// The hint is only 4 bytes, so the keys that match it are tried until one verifies. Strict
+/// verification refuses small-order keys, under which one signature can fit several
+/// payloads.
 fn verify_one_signature(
     signature: &DecoratedSignature,
     candidate_keys: &[[u8; 32]],
@@ -311,8 +248,7 @@ fn verify_one_signature(
         }
     }
 
-    // Not made for this network. Distinguish a mainnet authorisation, which is
-    // structurally refused, from a signature this layer cannot place at all.
+    // A mainnet signature gets its own error, so the user learns which network it is for.
     for key in &candidates {
         if let Ok(verifying_key) = VerifyingKey::from_bytes(key)
             && verifying_key
@@ -326,10 +262,9 @@ fn verify_one_signature(
     Err(unverifiable())
 }
 
-/// Whether `signature` is `key`'s ed25519 signature over `payload`.
+/// Whether `signature` is the ed25519 signature of `key` over `payload`.
 ///
-/// Uses the strict verification of [`verify_signature_network_binding`], so a
-/// small-order or non-canonical key never verifies.
+/// The verification is strict, so a small-order key never verifies.
 pub(in crate::signing) fn signature_verifies(
     key: &[u8; 32],
     payload: &[u8; 32],
@@ -342,14 +277,10 @@ pub(in crate::signing) fn signature_verifies(
     })
 }
 
-/// Whether one signature on a `Tx` envelope is `signer_key`'s signature over
-/// the transaction's payload on the authorized network.
+/// Whether `signer_key` signed this `Tx` envelope for `network_passphrase`.
 ///
-/// The check a checked-chain submit grant adds to
-/// [`verify_signature_network_binding`], which has already accounted for
-/// every signature on the envelope: the grant's signer must be among them.
-/// Only signatures whose hint matches the key are tried. Any other envelope
-/// kind has no such signature.
+/// `false` obliges a submission under a grant to refuse: the envelope then lacks
+/// the signature that the grant authorizes. Any envelope other than a `Tx` gives `false`.
 ///
 /// # Errors
 ///
@@ -373,10 +304,7 @@ pub(crate) fn grant_signer_signed(
     }))
 }
 
-/// Refuses a legacy V0 envelope with the same error the signing path uses.
-///
-/// Called before the endpoint identity probe so a V0 envelope costs no round
-/// trip.
+/// Refuses a legacy V0 envelope, so that the caller can do so before its first request.
 pub(crate) fn reject_v0_envelope(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
     if matches!(envelope, TransactionEnvelope::TxV0(_)) {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {

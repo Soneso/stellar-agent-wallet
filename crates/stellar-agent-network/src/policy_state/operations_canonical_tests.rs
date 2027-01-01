@@ -112,7 +112,7 @@ pub(crate) fn revoke_in_other_process(
 }
 
 #[test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 fn canonical_mint_binds_the_previous_attempt() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -131,13 +131,13 @@ fn canonical_mint_binds_the_previous_attempt() {
         let mut wrong = mint.clone();
         let expected = if case == "digest" {
             wrong.intent_digest = Some([0xff; 32]);
-            MainnetPrecondition::IntentDivergence
+            CheckedPrecondition::IntentDivergence
         } else if case == "predecessor-without-digest" {
             wrong.intent_digest = None;
-            MainnetPrecondition::IntentMismatch
+            CheckedPrecondition::IntentMismatch
         } else {
             wrong.predecessor = Some(AuthorizationId::from_bytes([0xff; 32]));
-            MainnetPrecondition::PredecessorMismatch
+            CheckedPrecondition::PredecessorMismatch
         };
         let bytes = file_bytes(&fx);
         for _ in 0..2 {
@@ -154,7 +154,7 @@ fn canonical_mint_binds_the_previous_attempt() {
     assert!(matches!(
         fx.store.mint_authorization(&fx.profile, &mint),
         Err(WindowStoreError::AuthorizationRefused {
-            precondition: MainnetPrecondition::IntentMismatch
+            precondition: CheckedPrecondition::IntentMismatch
         })
     ));
     assert_eq!(file_bytes(&fx), bytes);
@@ -176,9 +176,9 @@ fn canonical_mint_binds_the_previous_attempt() {
         wrong.intent_digest = Some(handle.intent().intent_digest());
         wrong.predecessor = Some(previous);
         let expected = if matches!(handle.intent(), IntentSlot::Canonical { .. }) {
-            MainnetPrecondition::PredecessorMismatch
+            CheckedPrecondition::PredecessorMismatch
         } else {
-            MainnetPrecondition::IntentMismatch
+            CheckedPrecondition::IntentMismatch
         };
         assert!(matches!(fx.begin_mint(&handle, &wrong),
             Err(WindowStoreError::AuthorizationRefused { precondition }) if precondition == expected));
@@ -196,7 +196,7 @@ fn canonical_mint_binds_the_previous_attempt() {
 /// On the begin path, a mint whose intent digest differs from the stored
 /// canonical intent refuses with `intent_divergence`, which
 /// `operation_refusal` renders as `simulation.divergence`; a predecessor
-/// mismatch keeps `network.mainnet_authorization_refused`. Neither writes.
+/// mismatch keeps `network.protected_authorization_refused`. Neither writes.
 #[test]
 #[serial]
 fn canonical_divergence_renders_at_the_begin_exit() {
@@ -212,13 +212,13 @@ fn canonical_divergence_renders_at_the_begin_exit() {
     for (request, precondition, code) in [
         (
             diverged,
-            MainnetPrecondition::IntentDivergence,
+            CheckedPrecondition::IntentDivergence,
             "simulation.divergence",
         ),
         (
             stale,
-            MainnetPrecondition::PredecessorMismatch,
-            "network.mainnet_authorization_refused",
+            CheckedPrecondition::PredecessorMismatch,
+            "network.protected_authorization_refused",
         ),
     ] {
         let bytes = file_bytes(&fx);

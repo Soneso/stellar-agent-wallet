@@ -17,7 +17,7 @@ use stellar_agent_core::{
         McpToolRegistration,
         v1::{
             canonical::canonical_bytes,
-            mainnet_minimum::MAINNET_READ_ONLY_TOOLS,
+            protected_minimum::PROTECTED_READ_ONLY_TOOLS,
             signature::{digest, sign},
         },
     },
@@ -30,7 +30,7 @@ use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_test_support::{CaptureWriter, StellarAgentHomeGuard, keyring_mock};
 
 #[test]
-fn mainnet_read_only_tools_match_registry_both_directions() {
+fn protected_read_only_tools_match_registry_both_directions() {
     use std::collections::BTreeSet;
     let mut registry: BTreeSet<&str> = inventory::iter::<McpToolRegistration>
         .into_iter()
@@ -38,7 +38,10 @@ fn mainnet_read_only_tools_match_registry_both_directions() {
         .map(|r| r.name)
         .collect();
     registry.insert("stellar_transaction_status");
-    assert_eq!(registry, MAINNET_READ_ONLY_TOOLS.iter().copied().collect());
+    assert_eq!(
+        registry,
+        PROTECTED_READ_ONLY_TOOLS.iter().copied().collect()
+    );
     assert!(!registry.contains("stellar_sep43_sign_message"));
     assert!(!registry.contains("stellar_sep53_sign_message"));
     assert!(!registry.contains("stellar_toolset_invoke"));
@@ -194,7 +197,7 @@ async fn selected_startup_verifies_the_installation_binding() {
         policy::BuildRegistryError,
         profile::{
             name::ProfileNameSource,
-            schema::{default_profile_dir, mainnet_enablement_entry_ref},
+            schema::{default_profile_dir, protections_enablement_entry_ref},
         },
     };
     use stellar_agent_mcp::transport::{build_selected_server, build_server};
@@ -229,7 +232,7 @@ async fn selected_startup_verifies_the_installation_binding() {
             .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
             .build();
         }
-        stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+        stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
         stellar_agent_core::profile::loader::save_to_dir(
             "operator",
             &profile,
@@ -264,31 +267,74 @@ async fn selected_startup_verifies_the_installation_binding() {
         }
         let chain = profile.chain_id.caip2_str();
         body.push_str(&format!("\n[[rules]]\nmatch = {{ chain = \"{chain}\", tool = \"stellar_sep43_get_network\" }}\ncriteria = []\ndecision = \"allow\"\n"));
-        let signature = sign(&digest(&canonical_bytes(&body).unwrap()), &key);
         let dir = default_policy_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("operator.toml"),
-            format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(pk),
-                stellar_agent_core::hex::encode(&signature)
-            ),
-        )
-        .unwrap();
-        drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
-        let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
-        let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
-        entry.set_password(nonce).unwrap();
+        let path = dir.join("operator.toml");
+        let signed =
+            stellar_agent_core::approval::protected_fixtures::signed_policy_text(&body, &key);
+        let mut unbound = signed.parse::<toml_edit::DocumentMut>().unwrap();
+        stellar_agent_core::approval::protected_fixtures::remove_installation_binding(
+            unbound["mainnet"].as_table_like_mut().unwrap(),
+        );
         let selected =
             |source| build_selected_server(profile.clone(), source, BindingCheck::Enforce);
+        for tampered in [true, false] {
+            let text = if tampered {
+                unbound.to_string()
+            } else {
+                unbound.remove("signature");
+                stellar_agent_core::approval::protected_fixtures::signed_policy_text(
+                    &unbound.to_string(),
+                    &key,
+                )
+            };
+            std::fs::write(&path, text).unwrap();
+            let Err(BuildRegistryError::PolicyFileLoadFailed { source, .. }) =
+                selected(ProfileNameSource::Flag)
+            else {
+                panic!("startup must refuse the policy");
+            };
+            if tampered {
+                assert_eq!(source.wire_code(), "policy.owner_signature_invalid");
+            } else {
+                assert_eq!(source.wire_code(), "policy.protections_unbound");
+                assert_eq!(
+                    source.to_string(),
+                    stellar_agent_test_support::rejected_value::PROTECTIONS_UNBOUND
+                );
+            }
+        }
+        std::fs::write(&path, signed).unwrap();
+        drop(build_server(profile.clone(), BindingCheck::Enforce).unwrap());
+        let coordinate = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
+        let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
+        entry.set_password(nonce).unwrap();
         let refusal = |binding| {
             BuildRegistryError::PolicyEngineError {
-                detail: ValidationError::MainnetEnablementInvalid { binding }.to_string(),
+                detail: ValidationError::ProtectionsEnablementInvalid { binding }.to_string(),
             }
             .to_string()
         };
-        let server = selected(ProfileNameSource::Flag).unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method": "getNetwork"}),
+        ))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            stellar_agent_test_support::signed_envelope::get_network_result(
+                &profile.network_passphrase,
+            ),
+        ))
+        .expect(u64::from(!mainnet))
+        .mount(&rpc)
+        .await;
+        let server = WalletServer::new_with_selection_and_routes_for_test(
+            profile.clone(),
+            ProfileNameSource::Flag,
+            &default_profile_dir().unwrap(),
+            &[("rpc.example.invalid", &rpc.uri())],
+        )
+        .unwrap()
+        .with_audit_binding_check(BindingCheck::Enforce);
         assert_selected_tools(server, &profile).await;
         let by_env = selected(ProfileNameSource::Env);
         assert!(by_env.is_err());
@@ -387,9 +433,9 @@ async fn assert_selected_tools(server: WalletServer, profile: &Profile) {
                 assert_eq!(
                     envelope["error"]["code"],
                     if profile.chain_id.is_mainnet() {
-                        "network.mainnet_write_forbidden"
+                        crate::common::UNADMITTED_MAINNET_CODE
                     } else {
-                        "profile.protected_writes_unavailable"
+                        "validation.business_id_required"
                     },
                     "{envelope}"
                 );

@@ -1,10 +1,12 @@
-//! Shared observability redaction helpers for non-secret public identifiers.
+//! Shortening of public identifiers and escaping of untrusted text.
+//!
+//! No function here protects a secret: a shortened value keeps ten of its
+//! characters, and an escaped value keeps all of them.
 
-/// Applies the first-5-last-5 redaction rule to Stellar strkeys.
+/// Shortens a Stellar strkey to its first and last five characters.
 ///
-/// Returns `"G...?"` for inputs shorter than 11 characters, which cannot
-/// accommodate `first5 + "..." + last5` without overlap. Real public account
-/// and contract strkeys are longer; the fallback is defensive.
+/// An input of 10 or fewer characters gives `G...?`, because its two ends would
+/// show all of it.
 #[must_use]
 pub fn redact_strkey_first5_last5(value: &str) -> String {
     if value.chars().count() > 10 {
@@ -23,24 +25,23 @@ pub fn redact_strkey_first5_last5(value: &str) -> String {
     }
 }
 
-/// Maximum byte length of the string returned by [`untrusted_display_bounded`],
-/// including the truncation marker.
+/// Maximum byte length of an [`untrusted_display_bounded`] result, including
+/// the truncation marker.
 pub const UNTRUSTED_DISPLAY_MAX_BYTES: usize = 64;
 
-/// Marker appended by [`untrusted_display_bounded`] when it truncates.
 const TRUNCATION_MARKER: &str = "...";
 
-/// Whether `c` is a character untrusted text must never carry raw onto an
-/// approval surface, a terminal or a log line.
+/// Whether `c` can move the cursor, recolor, reorder, or hide the text around
+/// it on an approval surface, a terminal, or a log line.
 ///
-/// The set is C0, DEL and C1 (`char::is_control`), the line and paragraph
-/// separators U+2028 and U+2029, and every Unicode format character (general
-/// category Cf), among them the bidirectional overrides and isolates, the
-/// zero-width characters including U+200C and U+200D, the soft hyphen, the
-/// byte-order mark and the tag characters. These characters move the cursor,
-/// recolor, reorder or hide the text around them. [`escape_untrusted_text`]
-/// and [`untrusted_display_bounded`] render each as a visible escape, and memo
-/// input refuses them, so an accepted memo never needs one.
+/// The set is C0, DEL, and C1 (`char::is_control`), the line and paragraph
+/// separators U+2028 and U+2029, and every format character of Unicode 16
+/// (general category Cf). Cf includes the bidirectional overrides, the
+/// zero-width characters, the byte-order mark, and the tag characters.
+///
+/// Memo input refuses this set. For display, [`escape_untrusted_text`] also
+/// escapes backslashes and other default-ignorable characters, including
+/// variation selectors.
 ///
 /// # Examples
 ///
@@ -65,34 +66,26 @@ pub const fn is_untrusted_format_character(c: char) -> bool {
         | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
 }
 
-/// Renders untrusted bytes (for example an owner-chosen ledger string) for a
-/// log line, error string, audit row or MCP envelope.
+/// Renders untrusted bytes, such as an owner-chosen ledger string, as one short
+/// printable line for a log, an error, an audit row, or an MCP answer.
 ///
-/// The bytes are decoded lossily as UTF-8. Backslash, double quote and every
-/// character [`is_untrusted_format_character`] names (C0, DEL, C1, U+2028,
-/// U+2029 and every Unicode format character, category Cf) are rendered as
-/// Rust escape sequences, so the output is a single printable
-/// line whose escapes are unambiguous. The result is at most
-/// [`UNTRUSTED_DISPLAY_MAX_BYTES`] bytes; a longer rendering is cut at an
-/// escape-sequence and character boundary and ends in `...`.
+/// Invalid UTF-8 becomes U+FFFD. Backslash, double quote, and each
+/// [`is_untrusted_format_character`] become Rust escape sequences.
 ///
-/// Only a bounded prefix of the input is decoded, so the cost is independent
-/// of the input length.
+/// The result has at most [`UNTRUSTED_DISPLAY_MAX_BYTES`] bytes. A longer
+/// rendering is cut between characters or escapes and ends in `...`. Only a
+/// bounded prefix is decoded, so a huge input costs no more than a short one.
 #[must_use]
 pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
-    // Every input byte renders to at least one output byte (a valid character
-    // keeps its width, an invalid sequence of up to three bytes renders as the
-    // three-byte replacement character, escapes only widen). A prefix of
-    // `MAX + 4` bytes therefore renders past the cap whenever the input is
-    // longer than the prefix, and the at most one replacement character a
-    // prefix cut can introduce sits beyond the truncation point.
+    // Each input byte renders to at least one output byte, so a cut prefix of
+    // `MAX + 4` bytes renders past the cap. The one replacement character that
+    // the cut can introduce lies beyond the truncation point.
     let prefix_len = bytes.len().min(UNTRUSTED_DISPLAY_MAX_BYTES + 4);
     let input_cut = prefix_len < bytes.len();
     let decoded = String::from_utf8_lossy(&bytes[..prefix_len]);
 
-    let mut rendered = String::with_capacity(UNTRUSTED_DISPLAY_MAX_BYTES + 8);
-    // Byte offset after each rendered character or escape sequence; the
-    // truncation point is always one of these, so no escape is split.
+    let mut rendered = String::with_capacity(prefix_len);
+    // The end of each rendered character or escape, so a cut splits neither.
     let mut boundaries: Vec<usize> = Vec::with_capacity(prefix_len);
     for c in decoded.chars() {
         if c == '\\' || c == '"' || is_untrusted_format_character(c) {
@@ -120,19 +113,15 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
 
 /// Renders untrusted text for an approval surface, in full.
 ///
-/// Backslash and every character [`is_untrusted_format_character`] names
-/// (C0, DEL, C1, U+2028, U+2029 and every Unicode format character, category
-/// Cf) are rendered as Rust escape sequences such as `\u{1b}` and
-/// `\u{202e}`; every other character is kept.
-/// Nothing is removed, so a value that carried such a character shows that
-/// it did, and the escaped backslash keeps a literal `\u{1b}` in the input
-/// distinguishable from an escaped control character. The result holds no
-/// character a terminal or a browser interprets as a cursor movement, a
-/// color change or a direction change.
+/// In addition to the characters refused by [`is_untrusted_format_character`]
+/// for memo input, this escapes backslashes and every Unicode
+/// `Default_Ignorable_Code_Point`. Even variation selectors appear as Rust
+/// escapes such as `\u{fe0f}`. Nothing is removed, so the reader sees that the
+/// value carried such a character. The escaped backslash keeps a literal
+/// `\u{1b}` in the input distinguishable from an escaped control character.
 ///
-/// Every approval surface renders memo text, asset codes, addresses and the
-/// other summary fields through this one rule: the CLI writes the result to
-/// the terminal, and the HTML surfaces HTML-escape the result.
+/// The CLI approval prompt and the HTML approval pages share this rule. The
+/// result is not HTML-escaped; an HTML caller does that afterwards.
 ///
 /// # Examples
 ///
@@ -148,7 +137,14 @@ pub fn untrusted_display_bounded(bytes: &[u8]) -> String {
 pub fn escape_untrusted_text(text: &str) -> String {
     let mut rendered = String::with_capacity(text.len());
     for c in text.chars() {
-        if c == '\\' || is_untrusted_format_character(c) {
+        // Unicode 16 DerivedCoreProperties.txt, Default_Ignorable_Code_Point
+        // minus the format characters already covered by the memo check.
+        let display_only = matches!(c,
+            '\u{034F}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{2065}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{E0000}' | '\u{E0002}'..='\u{E001F}' | '\u{E0080}'..='\u{E0FFF}');
+        if c == '\\' || is_untrusted_format_character(c) || display_only {
             rendered.extend(c.escape_default());
         } else {
             rendered.push(c);
@@ -201,7 +197,13 @@ mod tests {
         );
         let over = vec![b'y'; UNTRUSTED_DISPLAY_MAX_BYTES + 1];
         let out = untrusted_display_bounded(&over);
-        assert_eq!(out, format!("{}...", "y".repeat(61)));
+        assert_eq!(
+            out,
+            format!(
+                "{}...",
+                "y".repeat(UNTRUSTED_DISPLAY_MAX_BYTES - TRUNCATION_MARKER.len())
+            )
+        );
     }
 
     #[test]
@@ -242,6 +244,39 @@ mod tests {
                 escape_untrusted_text(&format!("x{control}y")),
                 format!("x{escaped}y"),
                 "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_ignorables_outside_the_memo_check_are_visible_on_display() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2065}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0080}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert!(!is_untrusted_format_character(c), "{c:?}");
+            assert_eq!(
+                escape_untrusted_text(&format!("x{c}y")),
+                format!("x{}y", c.escape_unicode())
             );
         }
     }

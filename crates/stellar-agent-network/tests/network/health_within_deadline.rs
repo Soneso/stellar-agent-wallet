@@ -134,18 +134,23 @@ async fn a_401_or_403_answer_is_not_retried() {
             .await
             .expect_err("a refused request fails the read");
 
-        assert_eq!(
-            unreachable_reason(err),
-            format!("getHealth failed: \"Request rejected `{status}`\"")
+        assert!(
+            matches!(&err, NetworkError::RpcCredentialRejected { status: got, .. } if *got == status),
+            "{err:?}"
         );
         assert_eq!(rpc_request_count(&server, "getHealth").await, 1, "{status}");
     }
 }
 
 /// An endpoint that always answers with an error object is read until the
-/// deadline, then the read fails with the last error.
-#[tokio::test]
+/// deadline, then the read fails with the last error. The clock moves only once
+/// the first error is read, so a slow host cannot use up the budget.
+#[tokio::test(start_paused = true)]
 async fn a_failing_endpoint_is_read_until_the_deadline() {
+    use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, wait_until};
+
+    let hold = ClockHold::new();
+    let (answers, _guard) = RpcAnswers::count();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ErrorObject)
@@ -154,11 +159,16 @@ async fn a_failing_endpoint_is_read_until_the_deadline() {
     let budget = Duration::from_millis(600);
     let started = tokio::time::Instant::now();
 
-    let err = StellarRpcClient::new(&server.uri())
-        .unwrap()
-        .get_health_within(started + budget)
-        .await
-        .expect_err("every attempt fails");
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let mut read = std::pin::pin!(client.get_health_within(started + budget));
+    tokio::select! {
+        biased;
+        result = &mut read => panic!("the read ended before the deadline: {result:?}"),
+        () = wait_until("the first error answer", || answers.read() >= 1) => {}
+    }
+    tokio::time::advance(budget + Duration::from_millis(1)).await;
+    drop(hold);
+    let err = read.await.expect_err("every attempt fails");
 
     let elapsed = started.elapsed();
     assert!(

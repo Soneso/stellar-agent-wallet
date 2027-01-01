@@ -1,62 +1,43 @@
-//! Strkey rendering for XDR [`stellar_xdr::ScAddress`] values.
+//! Contract-side addresses: their text forms, the search for muxed contract
+//! addresses, and the ledger key of an executable tag.
 //!
-//! Account (`G...`) and contract (`C...`) addresses have a canonical strkey
-//! form that every wallet surface renders. The remaining `ScAddress` variants
-//! (muxed account, muxed contract, claimable balance, liquidity pool) are never valid
-//! principals on the wallet's signing, pinning or storage-inspection paths,
-//! so [`crate::sc_address::scaddress_to_strkey`] returns a typed
-//! [`crate::sc_address::ScAddressStrkeyError`] for them and callers that only
-//! display the address render
-//! [`crate::sc_address::UNSUPPORTED_ADDRESS_PLACEHOLDER`] instead.
-//! The multicall bundle decoder renders destinations with
-//! [`crate::sc_address::scaddress_destination_strkey`], which keeps M and W ids.
-//!
-//! The module also builds the ledger key of a CAP-85 executable-tag entry
-//! ([`crate::sc_address::executable_tag_ledger_key`]) and its SHA-256 digest
-//! ([`crate::sc_address::executable_tag_key_digest`]), which identifies one
-//! owner and tag pair across the network fetch, the smart-account pin and the
-//! audit log.
+//! The wallet signs for, pins and inspects accounts (`G...`) and contracts
+//! (`C...`) only. [`scaddress_to_strkey`] refuses the other variants. A
+//! destination can also be an M or W address, whose ID
+//! [`scaddress_destination_strkey`] keeps.
 
 use sha2::{Digest as _, Sha256};
 use stellar_xdr::{
     AccountId, ContractDataDurability, ContractExecutable, ContractId, ContractIdPreimage,
-    FeeBumpTransactionInnerTx, Hash, HashIdPreimage, HostFunction, InvokeContractArgs, LedgerKey,
-    LedgerKeyContractData, Limits, Operation, OperationBody, PublicKey, RevokeSponsorshipOp,
-    ScAddress, ScMap, ScString, ScVal, SorobanAddressCredentials, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, SorobanDelegateSignature, TransactionEnvelope,
-    TransactionExt, Uint256, WriteXdr,
+    CreateContractArgs, CreateContractArgsV2, FeeBumpTransactionInnerTx, Hash, HashIdPreimage,
+    HostFunction, InvokeContractArgs, LedgerKey, LedgerKeyContractData, Limits, Operation,
+    OperationBody, PublicKey, RevokeSponsorshipOp, ScAddress, ScMap, ScString, ScVal,
+    SorobanAddressCredentials, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+    SorobanCredentials, SorobanDelegateSignature, TransactionEnvelope, TransactionExt, Uint256,
+    WriteXdr,
 };
 
-/// Fixed display text for an [`ScAddress`] that has no account or contract
-/// strkey form.
-///
-/// Display-only callers render this placeholder so a ledger-supplied address
-/// of an unexpected variant never reaches a message as its `Debug` form.
+/// Display text for an address that is neither an account nor a contract. It
+/// keeps the `Debug` form of a ledger-supplied address out of messages.
 pub const UNSUPPORTED_ADDRESS_PLACEHOLDER: &str = "<unsupported address>";
 
-/// Refusal detail for a muxed contract address on a path that cannot execute it.
+/// The refusal text for a muxed contract address, where one is not supported.
 pub const MUXED_CONTRACT_REFUSAL: &str =
     "a muxed contract address (W) is not accepted on this path";
 
-/// Error returned by [`scaddress_to_strkey`] for an address variant that has
-/// no account or contract strkey form.
+/// The refusal of an address without the requested strkey form.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("address variant {variant} has no account or contract strkey form")]
 pub struct ScAddressStrkeyError {
-    /// XDR variant name of the rejected address (for example `MuxedAccount`).
+    /// The XDR variant name.
     pub variant: &'static str,
 }
 
-/// Renders an account or contract [`ScAddress`] as its canonical strkey.
-///
-/// `stellar_strkey` returns a fixed-capacity `heapless::String` from its
-/// inherent `to_string`; the result is converted through `as_str()` so the
-/// returned value is an owned `std::string::String`.
+/// Renders an account as its G strkey or a contract as its C strkey.
 ///
 /// # Errors
 ///
-/// Returns [`ScAddressStrkeyError`] for every variant other than
-/// `ScAddress::Account` and `ScAddress::Contract`.
+/// Returns [`ScAddressStrkeyError`] for every other variant.
 pub fn scaddress_to_strkey(addr: &ScAddress) -> Result<String, ScAddressStrkeyError> {
     match addr {
         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes)))) => {
@@ -69,19 +50,20 @@ pub fn scaddress_to_strkey(addr: &ScAddress) -> Result<String, ScAddressStrkeyEr
             .to_string()
             .as_str()
             .to_owned()),
-        // Every other variant, including feature-gated ones, shares the same
-        // typed refusal: none of them is a wallet principal.
         other => Err(ScAddressStrkeyError {
             variant: other.name(),
         }),
     }
 }
 
-/// Renders a destination as a full G, C, M or W strkey, including its mux id.
+/// Renders a payment destination as its complete G, C, M or W strkey.
+///
+/// The ID of an M or W address names the recipient within the account or the
+/// contract, so it is never dropped.
 ///
 /// # Errors
 ///
-/// Returns [`ScAddressStrkeyError`] for claimable balances and liquidity pools.
+/// Returns [`ScAddressStrkeyError`] for a claimable balance or a liquidity pool.
 pub fn scaddress_destination_strkey(addr: &ScAddress) -> Result<String, ScAddressStrkeyError> {
     match addr {
         ScAddress::MuxedAccount(m) => Ok(stellar_strkey::ed25519::MuxedAccount {
@@ -116,7 +98,10 @@ fn executable_has_muxed_contract(executable: &ContractExecutable) -> bool {
         if address_has_muxed_contract(&reference.executable_owner))
 }
 
-/// Detects CAP-84 W addresses in a value, including collections and storage.
+/// Finds a muxed contract (W) address of CAP-84 in a value, at any depth.
+///
+/// `true` obliges a caller that cannot execute such an address to refuse with
+/// [`MUXED_CONTRACT_REFUSAL`].
 #[must_use]
 pub fn scval_has_muxed_contract(value: &ScVal) -> bool {
     match value {
@@ -144,17 +129,25 @@ fn call_has_muxed_contract(call: &InvokeContractArgs) -> bool {
         || call.args.iter().any(scval_has_muxed_contract)
 }
 
+fn create_contract_has_muxed_contract(create: &CreateContractArgs) -> bool {
+    contract_id_has_muxed_contract(&create.contract_id_preimage)
+        || executable_has_muxed_contract(&create.executable)
+}
+
+fn create_contract_v2_has_muxed_contract(create: &CreateContractArgsV2) -> bool {
+    contract_id_has_muxed_contract(&create.contract_id_preimage)
+        || executable_has_muxed_contract(&create.executable)
+        || create.constructor_args.iter().any(scval_has_muxed_contract)
+}
+
 fn invocation_has_muxed_contract(invocation: &SorobanAuthorizedInvocation) -> bool {
     let found = match &invocation.function {
         SorobanAuthorizedFunction::ContractFn(call) => call_has_muxed_contract(call),
         SorobanAuthorizedFunction::CreateContractHostFn(create) => {
-            contract_id_has_muxed_contract(&create.contract_id_preimage)
-                || executable_has_muxed_contract(&create.executable)
+            create_contract_has_muxed_contract(create)
         }
         SorobanAuthorizedFunction::CreateContractV2HostFn(create) => {
-            contract_id_has_muxed_contract(&create.contract_id_preimage)
-                || executable_has_muxed_contract(&create.executable)
-                || create.constructor_args.iter().any(scval_has_muxed_contract)
+            create_contract_v2_has_muxed_contract(create)
         }
     };
     found
@@ -164,7 +157,9 @@ fn invocation_has_muxed_contract(invocation: &SorobanAuthorizedInvocation) -> bo
             .any(invocation_has_muxed_contract)
 }
 
-/// Detects CAP-84 W addresses in a hash preimage and its authorization tree.
+/// Finds a muxed contract address in a hash preimage and its authorization tree.
+///
+/// `true` obliges a signer without support for W addresses to refuse.
 #[must_use]
 pub fn preimage_has_muxed_contract(preimage: &HashIdPreimage) -> bool {
     use stellar_agent_soroban_auth::{preimage_invocation, preimage_parts};
@@ -200,14 +195,9 @@ fn operation_has_muxed_contract(operation: &Operation) -> bool {
         OperationBody::InvokeHostFunction(op) => {
             let found = match &op.host_function {
                 HostFunction::InvokeContract(call) => call_has_muxed_contract(call),
-                HostFunction::CreateContract(create) => {
-                    contract_id_has_muxed_contract(&create.contract_id_preimage)
-                        || executable_has_muxed_contract(&create.executable)
-                }
+                HostFunction::CreateContract(create) => create_contract_has_muxed_contract(create),
                 HostFunction::CreateContractV2(create) => {
-                    contract_id_has_muxed_contract(&create.contract_id_preimage)
-                        || executable_has_muxed_contract(&create.executable)
-                        || create.constructor_args.iter().any(scval_has_muxed_contract)
+                    create_contract_v2_has_muxed_contract(create)
                 }
                 HostFunction::UploadContractWasm(_) => false,
             };
@@ -233,8 +223,10 @@ fn operation_has_muxed_contract(operation: &Operation) -> bool {
     }
 }
 
-/// Detects CAP-84 W addresses in operations, authorization and the footprint.
-/// A fee bump checks its inner transaction; V0 checks its operations.
+/// Finds a muxed contract address in the operations, the authorizations and the
+/// footprint of an envelope, or of the inner transaction of a fee bump.
+///
+/// `true` obliges a signer or submitter to refuse before it signs or sends.
 #[must_use]
 pub fn envelope_has_muxed_contract(envelope: &TransactionEnvelope) -> bool {
     let tx = match envelope {
@@ -260,9 +252,8 @@ pub fn envelope_has_muxed_contract(envelope: &TransactionEnvelope) -> bool {
         }
 }
 
-/// Renders an [`ScAddress`] for a log line or error string: the
-/// first-5-last-5 redacted strkey of an account or contract address, or
-/// [`UNSUPPORTED_ADDRESS_PLACEHOLDER`] for any other variant.
+/// Renders an address for a log line or an error: the first and last five
+/// characters of its strkey, or [`UNSUPPORTED_ADDRESS_PLACEHOLDER`].
 #[must_use]
 pub fn scaddress_redacted(addr: &ScAddress) -> String {
     scaddress_to_strkey(addr).map_or_else(
@@ -271,13 +262,11 @@ pub fn scaddress_redacted(addr: &ScAddress) -> String {
     )
 }
 
-/// Returns the ledger key of the persistent `ContractData` entry in which
-/// `owner` stores the Wasm hash for an external-reference `tag`
-/// (`ScVal::ExecutableTag(tag)`, persistent durability).
+/// Returns the key of the ledger entry in which `owner` stores the Wasm hash
+/// for `tag`.
 ///
-/// A CAP-85 instance whose executable is
-/// `ContractExecutable::ExternalRef { executable_owner, tag }` runs the Wasm
-/// whose hash this entry holds.
+/// A contract whose executable is an external reference (CAP-85) runs the Wasm
+/// that this entry names.
 #[must_use]
 pub fn executable_tag_ledger_key(owner: &ScAddress, tag: &ScString) -> LedgerKey {
     LedgerKey::ContractData(LedgerKeyContractData {
@@ -287,19 +276,15 @@ pub fn executable_tag_ledger_key(owner: &ScAddress, tag: &ScString) -> LedgerKey
     })
 }
 
-/// Returns the SHA-256 digest of the XDR encoding of
-/// [`executable_tag_ledger_key`] for `owner` and `tag`.
+/// Returns the SHA-256 digest of the XDR of [`executable_tag_ledger_key`].
 ///
-/// Two external references name the same owner-managed code slot exactly when
-/// their digests are equal, so the digest is the identity a pin records and a
-/// later observation is compared against. The owner and the tag are
-/// ledger-supplied; the digest carries neither in readable form.
+/// The digest identifies one owner and tag, so a pin records it and compares a
+/// later observation with it. It shows neither of the two ledger-supplied values.
 ///
 /// # Errors
 ///
-/// Returns the XDR encoder's error when the key cannot be encoded. The key is
-/// built from values that already passed XDR length checks and is encoded
-/// without depth or length limits, so no current input produces an error.
+/// Returns the error of the XDR encoder. No current input causes one: the values
+/// already satisfy the XDR length bounds.
 pub fn executable_tag_key_digest(
     owner: &ScAddress,
     tag: &ScString,

@@ -1,18 +1,28 @@
-// Stellar Agent Wallet — remote-approval passkey enrollment helper page.
+// Page script of the remote approval server's passkey enrollment page.
 //
-// Same-origin, no build step. Served ungated at GET /static/enroll.js: like
-// the login ceremony, enrollment must run before any session exists. Runs
-// navigator.credentials.create() against THIS origin's rp_id (read from the
-// #enroll-data island — a WebAuthn credential is bound to its rp.id at
-// creation, so this page must be served from https://<rp_id> for the result
-// to be usable against this listener) and displays the resulting credential
-// id, SEC1-uncompressed public key, and a best-effort seeded sign count for
-// manual entry into the loopback-only `approve operator enroll` CLI command.
-// This page persists nothing: there is no write endpoint on the
-// remote-approval surface.
+// It creates a passkey for the rp_id of the #enroll-data island and shows the
+// credential ID, the public key, and a sign count. The operator passes them to
+// `approve operator enroll` on the wallet host. The page sends and stores
+// nothing: no route of the server accepts a new credential.
+//
+// The island also holds the profile name for that command, already quoted as
+// one shell word.
+//
+// The page needs no session, because enrollment comes before any session.
+//
+// A browser accepts the page host or a parent domain of it as rp_id. The
+// listener answers only at its configured host and port, and that host is the
+// rp_id.
 
 (function () {
   "use strict";
+
+  // COSE algorithm identifier of ES256 (RFC 9053 section 2.1), the length of
+  // the client-side challenge (WebAuthn Level 2 section 13.4.3 asks for at
+  // least 16 random bytes) and of the random user handle, in bytes.
+  var COSE_ALG_ES256 = -7;
+  var CHALLENGE_BYTES = 32;
+  var USER_ID_BYTES = 16;
 
   function b64urlFromBytes(bytes) {
     var bin = "";
@@ -35,23 +45,20 @@
     }
   }
 
-  // Extracts the uncompressed SEC1 EC point (65 bytes: 0x04 || X || Y) from a
-  // P-256 SubjectPublicKeyInfo DER blob, as returned by
-  // PublicKeyCredential.response.getPublicKey(). A P-256 SPKI's ASN.1 header
-  // (the algorithm identifier for id-ecPublicKey + the prime256v1 OID) is
-  // fixed-length, so the raw point is always exactly the LAST 65 bytes.
+  // Returns the uncompressed SEC1 point (65 bytes: 0x04 || X || Y) of a P-256
+  // SubjectPublicKeyInfo DER blob, as getPublicKey() returns it. The ASN.1
+  // header of a P-256 key has a fixed length and the point follows it, so the
+  // point is the last 65 bytes.
   function sec1FromSpki(spkiBuf) {
     var bytes = new Uint8Array(spkiBuf);
     return bytes.slice(bytes.length - 65);
   }
 
-  // Extracts the 32-bit big-endian signature counter from authenticatorData
-  // bytes [33..37) — rp_id_hash (0..32) + flags (32) + counter (33..37) —
-  // the same offsets stellar-agent-approval-remote::verify reads at
-  // assertion time. Returns 0 ("counter unsupported", per WebAuthn Level 2)
-  // when the browser lacks getAuthenticatorData() rather than parsing the
-  // CBOR attestationObject client-side; the seed is best-effort by design
-  // (see OperatorApprovalCredential::sign_count rustdoc).
+  // Returns the signature counter, the big-endian 32-bit value at bytes 33 to
+  // 36 of the authenticator data, after the RP ID hash (32) and the flags (1).
+  // Returns 0, the value of an authenticator without a counter, when the
+  // browser lacks getAuthenticatorData(). The seed is best-effort by design;
+  // OperatorApprovalCredential::sign_count states the effect.
   function extractSignCount(response) {
     if (typeof response.getAuthenticatorData !== "function") {
       return 0;
@@ -69,9 +76,10 @@
     );
   }
 
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face. Writes are textContent only.
+  // Sets the status line and the page's ceremony state, one of "busy", "ok",
+  // and "error". The text goes in as textContent, never as markup. The
+  // stylesheet turns the state into the pill's color and the brand mark's
+  // face.
   function setStatus(text, state) {
     var el = document.getElementById("status");
     if (el) {
@@ -96,7 +104,7 @@
     container.appendChild(wrap);
   }
 
-  function renderResult(container, rpId, credentialIdB64url, pubkeyB64url, signCount) {
+  function renderResult(container, rpId, profileWord, credentialIdB64url, pubkeyB64url, signCount) {
     container.textContent = "";
 
     labeledOutput(container, "Credential id:", credentialIdB64url, "cred-id-output");
@@ -110,10 +118,12 @@
     var cmd = document.createElement("textarea");
     cmd.className = "output";
     cmd.readOnly = true;
+    // One row for each line of the command: a long line scrolls and does not wrap.
     cmd.rows = 6;
+    cmd.wrap = "off";
     cmd.id = "enroll-command-output";
     cmd.value =
-      "stellar-agent approve operator enroll \\\n" +
+      "stellar-agent approve operator enroll --profile " + profileWord + " \\\n" +
       "  --credential-id " + credentialIdB64url + " \\\n" +
       "  --public-key " + pubkeyB64url + " \\\n" +
       "  --rp-id " + rpId + " \\\n" +
@@ -124,15 +134,15 @@
 
   function enroll(island) {
     setStatus("Creating passkey\u2026", "busy");
-    var challenge = crypto.getRandomValues(new Uint8Array(32));
-    var userId = crypto.getRandomValues(new Uint8Array(16));
+    var challenge = crypto.getRandomValues(new Uint8Array(CHALLENGE_BYTES));
+    var userId = crypto.getRandomValues(new Uint8Array(USER_ID_BYTES));
     return navigator.credentials
       .create({
         publicKey: {
           rp: { id: island.rp_id, name: "Stellar Agent Wallet" },
           user: { id: userId, name: "operator", displayName: "Operator" },
           challenge: challenge,
-          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          pubKeyCredParams: [{ type: "public-key", alg: COSE_ALG_ES256 }],
           authenticatorSelection: {
             residentKey: "required",
             userVerification: "required",
@@ -144,7 +154,14 @@
         var pubkey = b64urlFromBytes(sec1FromSpki(credential.response.getPublicKey()));
         var signCount = extractSignCount(credential.response);
         setStatus("Passkey created. Copy the values below.", "ok");
-        renderResult(document.getElementById("result"), island.rp_id, credentialId, pubkey, signCount);
+        renderResult(
+          document.getElementById("result"),
+          island.rp_id,
+          island.profile_word,
+          credentialId,
+          pubkey,
+          signCount
+        );
       })
       .catch(function () {
         setStatus("Passkey creation failed. Try again.", "error");

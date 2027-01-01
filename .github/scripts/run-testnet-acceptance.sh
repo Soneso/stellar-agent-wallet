@@ -1,17 +1,32 @@
 #!/usr/bin/env bash
 # Serialized driver for the live testnet-acceptance suites.
 #
-# Runs every live suite one binary at a time (and --test-threads=1 inside each
-# binary) with a pause between suites: the suites share the public testnet's
-# Friendbot and RPC load balancer, and back-to-back fund/deploy bursts trip
-# rate limits and eventual-consistency windows that have nothing to do with
-# the code under test. For the same reason a failing suite is retried once
-# after a cooldown. The first failure remains a failure; every attempt has
-# a retained log and exit status, including a successful diagnostic retry.
+# Runs one suite binary at a time, with --test-threads=1 inside it and a pause
+# between suites. The suites share the public testnet's Friendbot and RPC load
+# balancer, so back-to-back fund and deploy bursts trip rate limits and
+# eventual-consistency windows.
+#
+# A suite whose attempt returns 1 is retried once after a cooldown, and a
+# browser suite that returns 1 again is retried once more. A retry is
+# diagnostic: the first status decides the result.
 #
 # A suite that executes zero tests fails the run: several test files are
 # compiled empty when their feature flag is missing, so an empty test binary
 # would otherwise report a vacuous pass.
+#
+# Modes, as the first argument. Without one, the selected suites run.
+#   --delegate-provider-preflight
+#                   runs the selected suites except the provider, oracle,
+#                   platform and browser-origin targets, which it prints as
+#                   delegated to a prebuilt execution.
+#   --build-provider-preflight, --build-oracle-outcome
+#                   build one target into PROVIDER_ARTIFACT or ORACLE_ARTIFACT.
+#   --build-platform-provisioning, --build-browser-origin
+#                   build the CLI and one target into
+#                   STELLAR_AGENT_ACCEPTANCE_BUNDLE.
+# A build mode compiles only when SHARE and FILTER select its target. In both
+# cases it records EXPECTED_REVISION, MAINNET_WRITE and the selection, and the
+# execution refuses an artifact that differs in one.
 #
 # Environment:
 #   SHARE           k/N selects registry indices i where i % N == k - 1.
@@ -19,55 +34,34 @@
 #   FILTER          only run suites whose "<crate>/<target>" contains this
 #                   substring (empty runs everything)
 #   STELLAR_AGENT_KEYRING_BACKEND
-#                   keyring backend for the spawned binary. Unset selects the
-#                   encrypted headless store with a key generated for this
-#                   run, so no suite reaches the machine's own keyring.
+#                   keyring backend for the spawned binary in headless mode.
+#                   Unset or empty selects the encrypted headless store. Its
+#                   key is STELLAR_AGENT_HEADLESS_KEYRING_KEY, or one generated
+#                   for this run when that is unset or empty.
 #   STELLAR_AGENT_TEST_KEYRING
-#                   headless (the default) or platform. With platform, the driver unsets
-#                   STELLAR_AGENT_KEYRING_BACKEND and
-#                   STELLAR_AGENT_HEADLESS_KEYRING_KEY and skips the headless
-#                   default. Declared native routes use the session keyring;
-#                   fixture routes retain their own stores. Any other value, the empty one included,
-#                   fails the run before the first suite. Unfiltered local headless
-#                   execution refuses the protected provisioning and browser-origin targets.
-#   MAINNET_WRITE   on or off (default off). With on, every suite of a crate
-#                   that declares a mainnet-write feature builds with that
-#                   feature beside the suite's own, which is the build the
-#                   binaries ship by default; a crate without the feature
-#                   builds as with off. Any other value fails the run before
-#                   the first suite.
+#                   headless (the default) or platform. With platform, the
+#                   driver unsets both keyring variables above, and the
+#                   native-capable suites use the session keyring. The
+#                   provisioning and browser-origin targets need platform.
+#   MAINNET_WRITE   on or off (default off). With on, the suites of each crate
+#                   that declares mainnet-write build with that feature.
 #   PACE            seconds to sleep between suites (default 30)
-#   RETRY_COOLDOWN  seconds to sleep before the single retry (default 60)
-#   TESTNET_ATTEMPT_DIR  retained attempt logs and statuses (default $REPO_ROOT/target/tmp/testnet-attempts)
+#   RETRY_COOLDOWN  seconds to sleep before the first retry (default 60)
+#   BROWSER_RETRY_COOLDOWN
+#                   seconds to sleep before the second retry of a browser suite
+#                   (default 90)
+#   TESTNET_ATTEMPT_DIR
+#                   retained attempt logs and statuses
+#                   (default $REPO_ROOT/target/tmp/testnet-attempts)
 #
-# Each result line, the summary, and the step summary carry the wall seconds
-# of the last attempt, and for a retried suite the
-# seconds of all its attempts; the summary closes with the leg's wall time.
+# The suites of BROWSER_SUITE_TARGETS launch a headless Chromium. They need
+# chromium or google-chrome on PATH, or its path in CHROME; the HTTPS cases
+# read CHROMIUM first. The suites of TRUSTED_BROWSER_SUITES run on Linux only
+# and need openssl and certutil (libnss3-tools) on PATH.
 #
-# The WebAuthn suite (smart_account_rules_webauthn_testnet_acceptance), the
-# remote-approval browser suite (remote_approval_browser_testnet_acceptance),
-# and the rule-proposal remote browser suite
-# (rule_proposal_remote_browser_testnet_acceptance) each launch a headless
-# Chromium and need chromium/google-chrome on PATH or the CHROME env var
-# pointing at the executable. The ergonomics suite
-# (smart_account_ergonomics_testnet_acceptance) has the same Chromium
-# dependency for its ONE `#[ignore]`d passkey-genesis test only — its other
-# five tests need no browser. The operator-enroll browser acceptance suite
-# (operator_enroll_browser_acceptance) has the same Chromium dependency for
-# its one browser-driven test only; its two negative-path tests drive the
-# real HTTP surface directly and need no browser. The mainnet consent browser
-# suite (mainnet_presence_browser_acceptance) has the same Chromium
-# dependency. Both suites need no testnet or RPC. Their loopback cases serve
-# plain HTTP; their HTTPS cases serve a signed origin whose certificate a
-# test authority issues. Before each attempt the driver generates that
-# authority and installs it into fresh NSS databases that only the suite's
-# Chromium reads, so these suites run on Linux only and need openssl and
-# certutil (libnss3-tools) on PATH. Chromium validates the certificates
-# itself: no certificate error is ignored and no host trust store changes.
-# The protected browser-origin suite (browser_origin_testnet_acceptance) also
-# launches headless Chromium with a fresh CDP virtual authenticator on Linux
-# using certutil (libnss3-tools), the operator-configured origin and per-run TLS
-# material; it requires platform storage and fails when prerequisites are absent.
+# The protected browser-origin suite needs Linux, certutil and the origin that
+# the operator configures. It makes one payment between two accounts that
+# Friendbot funds.
 #
 # Every suite that signs a smart-account authorization needs
 # secondary.url from the inline TOML in STELLAR_AGENT_ACCEPTANCE_PROVIDERS,
@@ -76,9 +70,8 @@
 #
 # The oracle outcome suite (oracle_outcome_testnet_acceptance) reads the
 # manifest's primary and oracle roles and their credential slots. Under
-# --delegate-provider-preflight both shares delegate it, with the provider,
-# platform and browser targets, to a credentialed execution of the binary
-# that --build-oracle-outcome builds without credentials.
+# --delegate-provider-preflight the driver leaves it to a credentialed execution
+# of the binary that --build-oracle-outcome builds without credentials.
 #
 # The multicall suites deploy the vendored router themselves. The library
 # suite (smart_account_multicall_testnet_acceptance) also reads an optional
@@ -86,15 +79,6 @@
 # router to use instead. An override that does not parse fails the suite.
 
 set -u -o pipefail
-
-TEMP_PATHS=()
-cleanup_temporary_paths() {
-  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
-    rm -rf -- "${TEMP_PATHS[@]}"
-  fi
-}
-trap cleanup_temporary_paths EXIT
-trap 'exit 1' HUP INT TERM
 
 PACE="${PACE:-30}"
 RETRY_COOLDOWN="${RETRY_COOLDOWN:-60}"
@@ -109,13 +93,34 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 storage_root="$REPO_ROOT/target/tmp/test-sandboxes"
 # Each attempt of a trusted browser suite gets a fresh directory below it.
 trust_root=${storage_root%/*}/browser-trust
+
+# Creates a fresh directory with the name prefix $2 below $1 and sets
+# CREATED_DIR to it. The exit cleanup of the attempt, or of the driver outside
+# an attempt, removes it. Returns 3 with an error that names the path when it
+# cannot be created.
+create_temporary_directory() {
+  if ! mkdir -p "$1"; then
+    echo "error: cannot create $1" >&2
+    return 3
+  fi
+  if ! CREATED_DIR=$(mktemp -d "$1/$2.XXXXXX"); then
+    echo "error: cannot create a directory below $1" >&2
+    return 3
+  fi
+  TEMP_PATHS+=("$CREATED_DIR")
+}
+
 # Legacy suites use this marked wallet home. Protected attempts own their home in Rust.
+# Returns 3 without exporting a new home when the home or its marker cannot be created.
 prepare_legacy_home() {
-  mkdir -p "$storage_root"
-  STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
-  TEMP_PATHS+=("$STELLAR_AGENT_HOME")
-  touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
-  export STELLAR_AGENT_HOME
+  local marker
+  create_temporary_directory "$storage_root" acceptance || return
+  marker="$CREATED_DIR/.stellar-agent-test-sandbox"
+  if ! touch "$marker"; then
+    echo "error: cannot create $marker" >&2
+    return 3
+  fi
+  export STELLAR_AGENT_HOME="$CREATED_DIR"
 }
 
 # Legacy native-capable routes use the selected headless or platform store.
@@ -126,35 +131,41 @@ if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
   export STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
 elif [ -z "${STELLAR_AGENT_KEYRING_BACKEND:-}" ]; then
   export STELLAR_AGENT_KEYRING_BACKEND=headless-env
-  # 32 random bytes, URL-safe base64, unpadded: the key format the headless
-  # store requires. The store decodes the value strictly, as the encoding of
-  # exactly 32 bytes, so the key is encoded from the bytes. It lives for this
-  # run only, so the store it protects is discarded with it.
+  # The headless store requires 32 bytes as unpadded URL-safe base64. A
+  # generated key lives for this run only.
   STELLAR_AGENT_HEADLESS_KEYRING_KEY="${STELLAR_AGENT_HEADLESS_KEYRING_KEY:-$(
     head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
   )}"
   export STELLAR_AGENT_HEADLESS_KEYRING_KEY
 fi
 
-# Suites that launch a headless Chromium (see the module comment above for
-# which test within each suite actually drives the browser). Page-load
-# failures in a headless Chromium under CI load are a distinct environmental
-# flake from the rest of the suites' RPC/Friendbot flakiness, so these get
-# ONE additional retry beyond the universal retry-once default, preceded by
-# BROWSER_RETRY_COOLDOWN instead of RETRY_COOLDOWN.
+# Suites that launch a headless Chromium. Page loads in a headless Chromium
+# fail under CI load independently of RPC and Friendbot, so these suites get a
+# second retry, after BROWSER_RETRY_COOLDOWN.
 BROWSER_SUITE_TARGETS=(
   "smart_account_rules_webauthn_testnet_acceptance"
   "smart_account_ergonomics_testnet_acceptance"
   "operator_enroll_browser_acceptance"
-  "mainnet_presence_browser_acceptance"
+  "presence_browser_acceptance"
   "remote_approval_browser_testnet_acceptance"
   "rule_proposal_remote_browser_testnet_acceptance"
   "browser_origin_testnet_acceptance"
 )
 
+# Whether the first argument equals one of the others. A pipe into `grep -q`
+# can answer wrongly under pipefail: grep ends at the hit, and the writer then
+# dies of SIGPIPE.
+is_listed() {
+  local wanted="$1" entry
+  shift
+  for entry in "$@"; do
+    [ "$entry" = "$wanted" ] && return 0
+  done
+  return 1
+}
+
 is_browser_suite() {
-  local target="$1"
-  printf '%s\n' "${BROWSER_SUITE_TARGETS[@]}" | grep -qxF "$target"
+  is_listed "$1" "${BROWSER_SUITE_TARGETS[@]}"
 }
 
 # MCP suites that compile the shared tests/common module, whose child-driver
@@ -171,7 +182,7 @@ CHILD_DRIVER_SUITES=(
 
 needs_server_child() {
   local crate="$1" target="$2"
-  [ "$crate" = stellar-agent-mcp ] && printf '%s\n' "${CHILD_DRIVER_SUITES[@]}" | grep -qxF "$target"
+  [ "$crate" = stellar-agent-mcp ] && is_listed "$target" "${CHILD_DRIVER_SUITES[@]}"
 }
 
 # Browser suites whose HTTPS cases need a test certificate authority that
@@ -180,7 +191,7 @@ needs_server_child() {
 # STELLAR_AGENT_BROWSER_TRUST_DIR; nothing else in the environment changes.
 TRUSTED_BROWSER_SUITES=(
   "operator_enroll_browser_acceptance"
-  "mainnet_presence_browser_acceptance"
+  "presence_browser_acceptance"
 )
 # The DNS names of the leaf certificates: the signed host of the suites'
 # fixtures and a host of another RP. The suites map both to loopback.
@@ -188,7 +199,7 @@ BROWSER_TRUST_HOST=approve.example.invalid
 BROWSER_TRUST_FOREIGN_HOST=foreign.example.invalid
 
 needs_browser_trust() {
-  printf '%s\n' "${TRUSTED_BROWSER_SUITES[@]}" | grep -qxF "$1"
+  is_listed "$1" "${TRUSTED_BROWSER_SUITES[@]}"
 }
 
 # Writes a certificate authority and a leaf it signs for both trust hosts:
@@ -214,7 +225,8 @@ make_test_chain() {
 # <dir>/home, and an untrusted chain from an authority no database holds.
 # <dir>/<name>.pin holds the SHA-256 of each leaf's SubjectPublicKeyInfo.
 # Chromium reads the databases only when a suite starts it with
-# HOME=<dir>/home.
+# HOME=<dir>/home. It validates the certificates itself, and no host trust
+# store changes.
 prepare_browser_trust() {
   local dir="$1" tool db name
   if [ "$(uname -s)" != Linux ]; then
@@ -249,12 +261,10 @@ prepare_browser_trust() {
   done
 }
 
-# Completeness guard: every live test file on disk, a *testnet* file or a
-# *_browser_acceptance file, must be listed in SUITES below. The per-suite
-# zero-tests guard cannot catch a file that is never invoked at all, so an
-# unlisted file would silently not execute while the run reports green.
-# Match repository-relative paths so checkout directory names do not affect discovery.
-# Failed discovery refuses the run; a successful empty listing is valid.
+# Completeness guard: the target name of every *testnet* and
+# *_browser_acceptance test file outside a fixtures path must be in SUITES. The
+# zero-tests guard of a suite cannot catch a file that never runs. The guard
+# compares target names only, not the crate of the entry.
 check_suite_completeness() {
   local missing=0 files
   if ! files=$(cd "$REPO_ROOT" && find crates -path '*/tests/*' \( -name '*testnet*.rs' -o -name '*_browser_acceptance.rs' \) \
@@ -361,7 +371,7 @@ suite_storage() {
     stellar-agent-smart-account-acceptance/smart_account_policy_observability_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account-acceptance/smart_account_ergonomics_testnet_acceptance) echo fixture ;;
     stellar-agent-approval-remote/operator_enroll_browser_acceptance) echo fixture ;;
-    stellar-agent-approval-remote/mainnet_presence_browser_acceptance) echo fixture ;;
+    stellar-agent-approval-remote/presence_browser_acceptance) echo fixture ;;
     stellar-agent-approval-remote/remote_approval_browser_testnet_acceptance) echo fixture ;;
     stellar-agent-approval-remote/rule_proposal_remote_browser_testnet_acceptance) echo fixture ;;
     *) echo "error: unclassified acceptance suite $1/$2" >&2; return 1 ;;
@@ -388,11 +398,20 @@ suite_features() {
   fi
 }
 
-# "<crate> <feature> <test target>", ordered light-to-heavy: auth round-trips
-# and read-only previews first, single-tx submit flows next, then the
-# smart-account deploy-heavy suites so Friendbot usage ramps up gradually.
-# The timelock and WebAuthn suites go last: they are the longest and the most
-# sensitive to testnet propagation delay.
+# "<crate> <feature> <test target>", one quoted entry per line. Auth round-trips
+# and read-only previews come first, single-transaction submit flows next, then
+# the smart-account deploy-heavy suites, so Friendbot usage ramps up gradually.
+# The timelock and WebAuthn suites are the longest and the most sensitive to
+# testnet propagation delay.
+#
+# An entry's index fixes its share, so append new entries: in a run with more
+# than one share, an insertion moves the later suites to another share.
+# run-provider-preflight.sh accepts the provider target in share 2/2 only, and
+# testnet.yml builds the platform target in share 1/2 and the browser-origin
+# target in share 2/2.
+#
+# run-testnet-attempt.sh, check-payment-evidence.py and
+# check-feature-discipline.py read this list as text and do not run the driver.
 SUITES=(
   "stellar-agent-sep10 testnet-integration sep10_round_trip_testnet_acceptance"
   "stellar-agent-sep10 testnet-integration sep10_replay_adversarial"
@@ -450,7 +469,7 @@ SUITES=(
   "stellar-agent-smart-account-acceptance testnet-integration smart_account_policy_observability_testnet_acceptance"
   "stellar-agent-smart-account-acceptance testnet-integration smart_account_ergonomics_testnet_acceptance"
   "stellar-agent-approval-remote operator-enroll-browser-acceptance operator_enroll_browser_acceptance"
-  "stellar-agent-approval-remote operator-enroll-browser-acceptance mainnet_presence_browser_acceptance"
+  "stellar-agent-approval-remote operator-enroll-browser-acceptance presence_browser_acceptance"
   "stellar-agent-approval-remote testnet-acceptance remote_approval_browser_testnet_acceptance"
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
@@ -461,7 +480,8 @@ SUITES=(
   "stellar-agent-mcp testnet-acceptance transaction_status_testnet_acceptance"
 )
 
-# Validate decimal shares before any build. Length comparisons avoid overflow.
+# Sets SHARE_K and SHARE_N from a nonempty SHARE. Returns 2 when it is not k/N
+# with 1 <= k <= N. Comparing lengths first avoids integer overflow.
 check_share() {
   [ -z "$SHARE" ] && return 0
   if [[ "$SHARE" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
@@ -476,7 +496,8 @@ check_share() {
   return 2
 }
 
-# Selection keeps registry order. A denominator beyond the registry selects at most one.
+# Whether SHARE selects registry index $1. A denominator beyond the registry
+# selects at most one entry.
 in_share() {
   [ -z "$SHARE" ] && return 0
   local count=${#SUITES[@]}
@@ -487,7 +508,7 @@ in_share() {
   fi
 }
 
-# Builds the isolated CLI once per share in the selected feature state.
+# Builds the release CLI in the selected feature state.
 build_acceptance_binary() {
   if [ "$MAINNET_WRITE" = on ]; then
     cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers
@@ -496,31 +517,19 @@ build_acceptance_binary() {
   fi
 }
 
-# Streams and records each attempt without replacing earlier records.
-# Returns 3 with RECORD_ERROR when the directory or record reservation fails.
 # shellcheck source=.github/scripts/run-testnet-attempt.sh
 # shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"
+trap cleanup_temporary_paths EXIT
+trap 'exit 1' HUP INT TERM
 
-# Runs one suite; prints the cargo output as it streams. Returns 0 on a real
-# pass (at least one test executed), 1 on test failure, 2 on a vacuous pass
-# (the binary ran zero tests, which means the feature gating is broken), 3 on
-# a deterministic cargo error (compile failure, unknown test target, unknown
-# feature) that a retry cannot change.
-#
-# Sets LAST_SKIPS to the number of self-skip markers the suite printed. Tests
-# in legacy suites may print a SKIP line for unavailable prerequisites. Provider
-# preflight fails instead; the summary keeps a green run honest about
-# what did not execute. Sets LAST_SECONDS to the wall seconds of the last attempt.
-#
-# Every suite builds with --no-default-features and the list suite_features
-# prints, so mainnet-write is on only under MAINNET_WRITE=on and only for a
-# crate that declares the feature.
-#
-# A suite of CHILD_DRIVER_SUITES first runs the paired prebuild of the CLI
-# and MCP tests with the same flags. A failed prebuild returns 3 before the
-# suite runs. A suite of TRUSTED_BROWSER_SUITES first prepares its trust
-# directory; a failed setup returns 3 before any cargo call.
+# Runs one suite; prints the cargo output as it streams. The ordinary path
+# returns the class of assess_attempt and sets LAST_SECONDS to the wall seconds
+# and LAST_SKIPS to the count of log lines with the word SKIP. A test may print
+# such a line when a prerequisite is unavailable. On that path, a failed
+# feature lookup, trust setup, log creation or prebuild returns 3 before the
+# suite runs. The trust directory and the log stay in TEMP_PATHS for the
+# attempt to remove.
 run_suite() {
   local crate="$1" feature="$2" target="$3" features log status tmp_root start
   local -a trust_env=()
@@ -557,25 +566,25 @@ run_suite() {
   start=$SECONDS
   LAST_SKIPS=0
   if needs_browser_trust "$target"; then
-    local trust_dir
-    mkdir -p "$trust_root"
-    trust_dir=$(mktemp -d "$trust_root/attempt.XXXXXX")
-    TEMP_PATHS+=("$trust_dir")
-    if ! prepare_browser_trust "$trust_dir"; then
+    if ! create_temporary_directory "$trust_root" attempt || ! prepare_browser_trust "$CREATED_DIR"; then
       LAST_SECONDS=$((SECONDS - start))
       echo "error: the browser trust setup for $crate/$target failed; the suite does not run" >&2
       return 3
     fi
-    trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$trust_dir")
+    trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$CREATED_DIR")
   fi
-  log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX")
+  if ! log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX"); then
+    LAST_SECONDS=$((SECONDS - start))
+    echo "error: cannot create the log of $crate/$target below $tmp_root; the suite does not run" >&2
+    return 3
+  fi
+  # shellcheck disable=SC2031 # The list belongs to the attempt that this suite runs in.
   TEMP_PATHS+=("$log")
   if needs_server_child "$crate" "$target"; then
     cargo test -p stellar-agent-cli -p "$crate" --no-default-features --features "$features" --no-run 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
     if [ "$status" -ne 0 ]; then
       LAST_SECONDS=$((SECONDS - start))
-      rm -f "$log"
       echo "error: the paired prebuild for $crate/$target failed with status $status" >&2
       return 3
     fi
@@ -585,14 +594,10 @@ run_suite() {
   status=${PIPESTATUS[0]}
   LAST_SECONDS=$((SECONDS - start))
   assess_attempt "$log" "$status" "$crate" "$target"
-  status=$?
-  rm -f "$log"
-  return "$status"
 }
 
-# Prints a suite result: the outcome, then in parentheses its notes, the wall
-# seconds of the last attempt, and for a retried suite the wall
-# seconds of all attempts. A first failure retains every attempt status.
+# Prints a suite result: outcome, notes, seconds of the last attempt, and for a
+# retried suite the seconds of all attempts.
 format_result() {
   local outcome="$1" notes="$2" attempts="$3" last="$4" total="$5" detail
   detail="${notes:+$notes, }${last} s"
@@ -602,7 +607,9 @@ format_result() {
   printf '%s (%s)\n' "$outcome" "$detail"
 }
 
-# Builds the selected provider target without any acceptance credentials.
+# Builds the provider target into PROVIDER_ARTIFACT when the share and filter
+# select it. The caller must hold no acceptance credential: the compiler
+# inherits this environment.
 build_provider_preflight() {
   check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
   local index crate feature target selected=no features
@@ -629,7 +636,9 @@ shutil.copy2(binaries[0], root / "provider-preflight")
 PYBUILD
 }
 
-# Builds the selected oracle outcome target without any acceptance credentials.
+# Builds the oracle outcome target into ORACLE_ARTIFACT when the share and
+# filter select it. The caller must hold no acceptance credential: the compiler
+# inherits this environment.
 build_oracle_outcome() {
   check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
   local index crate feature target selected=no features
@@ -656,7 +665,10 @@ shutil.copy2(binaries[0], root / "oracle-outcome")
 PYBUILD
 }
 
-# One integration-only no-run build yields the matching CLI and harness.
+# Builds the CLI and the platform harness in one cargo call into
+# STELLAR_AGENT_ACCEPTANCE_BUNDLE. HEAD must be EXPECTED_REVISION. The manifest
+# is written also when the target is not selected, so that the execution can
+# confirm the selection.
 build_platform_provisioning() {
   check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
   local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
@@ -701,7 +713,8 @@ if selected == 'yes':
 PYPLATFORM
 }
 
-# One integration-only no-run build yields the matching CLI and browser harness.
+# Builds the CLI and the browser harness under the contract of
+# build_platform_provisioning.
 build_browser_origin() {
   check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
   local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
@@ -848,7 +861,8 @@ main() {
     attempts=1
     suite_seconds=$LAST_SECONDS
     # A vacuous pass (2) and a compile, unknown-target, or unknown-feature
-    # error (3) are deterministic; retrying cannot change them. A test
+    # error (3) are deterministic; retrying cannot change them. A payment that
+    # was sent and not proven (3) must not be repeated. A test
     # failure (1) is retried once after a cooldown.
     if [ "$rc" -eq 1 ]; then
       echo "suite $suite failed; retrying once after ${RETRY_COOLDOWN}s cooldown"
@@ -858,9 +872,6 @@ main() {
       attempts=2
       suite_seconds=$((suite_seconds + LAST_SECONDS))
       if [ "$rc" -eq 1 ] && is_browser_suite "$target"; then
-        # Headless-Chromium page-load failures are a distinct environmental
-        # flake from the rest of this suite's dependencies; browser suites
-        # get one additional retry beyond the universal retry-once default.
         echo "browser suite $suite failed twice; retrying once more after \
 ${BROWSER_RETRY_COOLDOWN}s cooldown"
         sleep "$BROWSER_RETRY_COOLDOWN"
@@ -884,7 +895,7 @@ ${BROWSER_RETRY_COOLDOWN}s cooldown"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 2 ]; then
         notes="vacuous: zero tests executed"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 3 ]; then
-        notes="build or target error"
+        notes="setup, build, or target error, or a sent payment not proven"
       fi
       if [ -n "$ATTEMPT_STATUSES" ]; then
         notes="${notes:+$notes, }$ATTEMPT_STATUSES"

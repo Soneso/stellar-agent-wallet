@@ -1,62 +1,25 @@
-//! Short-in-memory-unlock window: `mlock`-protected signing seed with RAII dispose.
+//! The unlock window: bounded-time access to one signing seed in memory.
 //!
-//! This module provides:
+//! [`Wallet::unlock`] copies a borrowed seed into its own page, which is locked
+//! in RAM as the [`MlockRequired`] posture demands. [`Wallet`] refuses new access
+//! to the seed and the signing key while the window is expired. [`LockedSeed`]
+//! owns the page. It clears the seed and the key before the unlock, and wipes
+//! the whole allocation afterward.
 //!
-//! - [`MlockRequired`] — the three-posture config enum (`true` / `"warn"` / `false`)
-//!   controlling how `mlock` failures are handled.
-//! - [`LockedSeed`]: a seed and its signing key in one page, pinned in RAM via
-//!   `region::lock` when the lock succeeds, with both zeroized on drop.
-//! - [`Wallet`]: clock-checked seed access, ownership transfer, and RAII disposal.
-//! - [`WalletLifecycleError`] — typed error taxonomy for all lifecycle failure
-//!   modes.
+//! The CLI uses the window for seeds from the environment: signing on standard
+//! testnet, signer enrollment, and the owner ceremonies. A protected profile
+//! refuses such a seed for runtime signing, because the environment keeps the
+//! exported seed for the life of the process. Keyring signers do not use this
+//! module.
 //!
-//! # Mechanism overview
+//! # What the window does not cover
 //!
-//! CLI environment signers call `Wallet::unlock(profile, &seed, ttl, posture)`.
-//! The wallet allocates a stable zeroed home, attempts the configured memory
-//! lock, then copies the borrowed seed and builds its signing key in that page.
-//! Clock checks refuse seed and key access and transfer after the TTL. The page
-//! lives until its wallet or signer drops. Mainnet refuses environment signers
-//! for transactions; an owner ceremony keeps its page for its operation.
-//! Testnet environment signers keep it for the command, past the TTL
-//! if needed. Drop zeroizes before unlocking and freeing, including on unwind.
+//! Expiry clears nothing. The page lives until the wallet is disposed or
+//! dropped, or until the signer that took the seed is dropped.
 //!
-//! # `mlock(2)` vs `mlock2(MLOCK_ONFAULT)`
-//!
-//! The `region` crate calls plain `mlock(2)` only; it does not expose
-//! `MLOCK_ONFAULT` or `mlock2(2)`.  Plain `mlock(2)` is at least as strong
-//! as `mlock2(MLOCK_ONFAULT)` for the wallet's small, definitely-accessed
-//! signing-key region: it requires the kernel to populate and pin pages
-//! eagerly at lock time, closing any pre-first-fault swap-disclosure window
-//! that `MLOCK_ONFAULT` would leave open for never-faulted pages.  For a
-//! 32-byte seed that is immediately read at signing time, the
-//! eager-vs-deferred distinction is operationally inert; the security
-//! argument runs in `mlock(2)`'s favour.
-//!
-//! # `MlockRequired` postures
-//!
-//! | Value | Behaviour on `mlock` failure |
-//! |-------|------------------------------|
-//! | `true` (default Linux/macOS) | Typed `WalletLifecycleError::MlockUnavailable`; unlock aborted. |
-//! | `"warn"` (default Windows) | Proceeds with unprotected memory; emits `tracing::warn!`. |
-//! | `false` | No lock attempted; no warning. |
-//!
-//! Operators set this field in their profile TOML:
-//! ```toml
-//! [wallet]
-//! mlock_required = true      # default on Linux/macOS
-//! mlock_required = "warn"    # default on Windows; opt-in elsewhere
-//! mlock_required = false     # operator opt-out (accepts T6 swap-disclosure risk)
-//! ```
-//!
-//! # Audit-log integration
-//!
-//! This layer emits `tracing::warn!` with structured fields (`profile`,
-//! `reason`, `errno`) when `mlock` fails under `MlockRequired::Warn`, and
-//! exposes the same details via [`Wallet::mlock_degradation`]. This module
-//! is deliberately ignorant of the audit-log writer; the caller that has one
-//! (the CLI secret-env signer ceremony) records the `WalletMlockFailed`
-//! entry.
+//! A locked page is not written to swap, but a hibernation image still holds
+//! it. Copies that the strkey parser, the signing library, and the compiler
+//! make are not locked.
 
 pub mod config;
 pub mod error;

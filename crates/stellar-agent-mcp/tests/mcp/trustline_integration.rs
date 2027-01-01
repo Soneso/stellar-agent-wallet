@@ -2,8 +2,7 @@
 //! `stellar_trustline_commit`.
 //!
 //! `stellar_trustline` has no offline simulate/commit integration coverage
-//! elsewhere in this crate (`trustline.rs`'s own `#[cfg(test)]` module only
-//! covers the pure `parse_denomination_input` helper). This file establishes
+//! elsewhere in this crate. This file establishes
 //! the success-path precedent already present for `stellar_pay` /
 //! `stellar_create_account`: a wiremock RPC server provides deterministic
 //! responses for the wallet source account, the pinned USDC issuer account
@@ -16,6 +15,9 @@
     clippy::panic,
     reason = "test-only; panics and unwraps acceptable in integration tests"
 )]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serial_test::serial;
 use stellar_agent_core::profile::schema::Profile;
@@ -284,7 +286,6 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let (commit_result, commit_clients) =
@@ -335,6 +336,33 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
     );
     assert_eq!(network_checks(&simulate_methods), 1, "{simulate_methods:?}");
     assert_eq!(network_checks(commit_methods), 2, "{commit_methods:?}");
+    let accounts: Vec<_> = mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|r| r["method"] == "getLedgerEntries")
+        .map(|r| r["params"]["keys"][0].clone())
+        .collect();
+    let issuer = account_ledger_key_xdr(USDC_TESTNET_ISSUER);
+    let holder = account_ledger_key_xdr(&source_g);
+    let trustline = stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
+        &source_g,
+        "USDC",
+        USDC_TESTNET_ISSUER,
+    );
+    assert_eq!(
+        accounts,
+        [
+            issuer.clone(),
+            holder.clone(),
+            holder.clone(),
+            issuer,
+            trustline,
+            holder
+        ]
+    );
     assert_eq!(simulate_clients, 1, "the simulate reads through one client");
     assert_eq!(
         commit_clients, 1,
@@ -573,7 +601,6 @@ async fn commit_rejects_invalid_from_strkey_before_any_rpc_call() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = commit_server
@@ -584,10 +611,106 @@ async fn commit_rejects_invalid_from_strkey_before_any_rpc_call() {
         "a malformed `from` must return the dedicated invalid_params protocol error, \
          not a business-error envelope from a fetch attempt",
     );
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     assert!(
         err.message.contains("invalid from"),
         "error message must name the invalid `from` field: {err:?}"
     );
+}
+
+/// `stellar_trustline` refuses a malformed `from` with the `invalid_params`
+/// protocol error, before any RPC call.
+#[tokio::test]
+#[serial]
+async fn simulate_rejects_invalid_from_strkey() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+
+    let server = WalletServer::new(testnet_profile_with_rpc("http://198.51.100.1:1"))
+        .expect("WalletServer::new");
+    let err = server
+        .call_stellar_trustline(StellarTrustlineArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: "not-a-valid-g-strkey".to_owned(),
+            asset: "USDC".to_owned(),
+            limit_stroops: None,
+            classic_base: None,
+            business_id: None,
+        })
+        .await
+        .expect_err("a malformed `from` is a protocol error");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message.starts_with("invalid from (expected G-strkey):"),
+        "{err:?}"
+    );
+}
+
+/// A source account the endpoint does not hold refuses `stellar_trustline`
+/// and `stellar_trustline_commit` with `network.account_not_found`, whose
+/// message redacts the account.
+#[tokio::test]
+#[serial]
+async fn absent_source_account_refuses_simulate_and_commit_redacted() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key(213);
+
+    let source_g = gstrkey_for_seed([0x48_u8; 32]);
+    let other_g = gstrkey_for_seed([0x49_u8; 32]);
+    let endpoint_holding = |account: &str| TrustlineSubmitSuccessRpcResponder {
+        source_key_xdr: account_ledger_key_xdr(account),
+        source_xdr: account_entry_xdr_with_balance(account, 100_000_000_000_000),
+        issuer_key_xdr: account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        issuer_xdr: account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, 100_000_000_000_000),
+        network: crate::common::EndpointNetwork::testnet(),
+    };
+    let funded = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(endpoint_holding(&source_g))
+        .mount(&funded)
+        .await;
+    // This endpoint holds another account, not the source.
+    let absent = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(endpoint_holding(&other_g))
+        .mount(&absent)
+        .await;
+    let args = StellarTrustlineArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: source_g.clone(),
+        asset: "USDC".to_owned(),
+        limit_stroops: Some("1000000000".to_owned()),
+        classic_base: None,
+        business_id: None,
+    };
+
+    let prepared = WalletServer::new(testnet_profile_with_rpc(&funded.uri()))
+        .expect("WalletServer::new")
+        .call_stellar_trustline(args.clone())
+        .await
+        .expect("simulate must not error");
+    let data = call_result_json(&prepared)["data"].clone();
+    let absent_server =
+        WalletServer::new(testnet_profile_with_rpc(&absent.uri())).expect("WalletServer::new");
+    let simulated = absent_server.call_stellar_trustline(args).await;
+    let committed = absent_server
+        .call_stellar_trustline_commit(StellarTrustlineCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            from: source_g.clone(),
+            nonce: data["nonce"].as_str().map(str::to_owned),
+            expires_at_unix_ms: data["expires_at_unix_ms"].as_u64(),
+            envelope_xdr: data["envelope_xdr"].as_str().map(str::to_owned),
+            approval_nonce: None,
+            business_id: None,
+        })
+        .await;
+    for (step, result) in [("simulate", simulated), ("commit", committed)] {
+        let result = result.expect("an absent source is a tool-level error");
+        let (code, message, _text) = crate::common::assert_business_envelope(&result);
+        assert_eq!(code, "network.account_not_found", "{step}");
+        assert!(!message.contains(&source_g), "{step}: {message}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -689,7 +812,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -750,7 +872,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(TrustlineSubmitSuccessRpcResponder {
             source_key_xdr: account_ledger_key_xdr(&source_g),
@@ -796,7 +918,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -902,8 +1023,9 @@ async fn trustline_endpoint(seed: [u8; 32]) -> (MockServer, String) {
     (server, source_g)
 }
 
-/// Answers a source read that requests the USDC trustline with the source
-/// account and that trustline, and every other request through `inner`.
+/// Answers a read that requests the held trustline with that trustline, after
+/// the source account when the read requests it too, and every other request
+/// through `inner`.
 struct HeldTrustlineResponder {
     inner: TrustlineSubmitSuccessRpcResponder,
     trustline_key_xdr: String,
@@ -918,24 +1040,20 @@ impl Respond for HeldTrustlineResponder {
         }
         let request_value: serde_json::Value =
             serde_json::from_slice(&request.body).unwrap_or_default();
+        let entries: Vec<_> = [
+            (&self.inner.source_key_xdr, &self.inner.source_xdr),
+            (&self.trustline_key_xdr, &self.trustline_xdr),
+        ]
+        .into_iter()
+        .filter(|(key, _)| body.contains(key.as_str()))
+        .map(
+            |(key, xdr)| serde_json::json!({"key": key, "xdr": xdr, "lastModifiedLedgerSeq": 1000}),
+        )
+        .collect();
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_value.get("id").cloned().unwrap_or_else(|| serde_json::json!(1)),
-            "result": {
-                "entries": [
-                    {
-                        "key": self.inner.source_key_xdr,
-                        "xdr": self.inner.source_xdr,
-                        "lastModifiedLedgerSeq": 1000
-                    },
-                    {
-                        "key": self.trustline_key_xdr,
-                        "xdr": self.trustline_xdr,
-                        "lastModifiedLedgerSeq": 1000
-                    }
-                ],
-                "latestLedger": 1001
-            },
+            "result": {"entries": entries, "latestLedger": 1001},
         }))
     }
 }
@@ -961,6 +1079,48 @@ const SOURCE_BALANCE: i64 = 100_000_000_000_000;
 /// The envelope fee of a one-operation trustline at the default profile fee.
 const TRUSTLINE_FEE: i64 = 100;
 
+fn commit_args(data: &serde_json::Value, from: &str) -> StellarTrustlineCommitArgs {
+    StellarTrustlineCommitArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: from.to_owned(),
+        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
+        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
+        envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
+        approval_nonce: None,
+        business_id: None,
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn trustline_commit_explains_an_invalid_limit() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    install_test_nonce_key(216);
+    let (rpc, source) = trustline_endpoint([0x4e; 32]).await;
+    crate::common::report_failed_transaction(
+        &rpc,
+        Some(stellar_agent_test_support::xdr_fixtures::invalid_trustline_limit_xdr()),
+    )
+    .await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+    let prepared = server
+        .call_stellar_trustline(trustline_args(&source))
+        .await
+        .unwrap();
+    let result = server
+        .call_stellar_trustline_commit(commit_args(&call_result_json(&prepared)["data"], &source))
+        .await
+        .unwrap();
+    crate::common::assert_failed_submission(
+        &rpc,
+        &result,
+        "ledger.trustline_limit_invalid",
+        stellar_agent_test_support::rejected_value::INVALID_TRUSTLINE_LIMIT,
+    )
+    .await;
+}
+
 /// The source read requests the USDC trustline and the endpoint lists none,
 /// so the view answers that it is absent and the trustline opens one: the
 /// commit at the raised reserve plus fee signs and sends, and a commit one
@@ -968,10 +1128,6 @@ const TRUSTLINE_FEE: i64 = 100;
 #[tokio::test]
 #[serial]
 async fn trustline_commit_counts_the_opened_reserve() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     let _data_root = crate::common::isolated_data_root();
     let reads = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&reads);
@@ -990,16 +1146,6 @@ async fn trustline_commit_counts_the_opened_reserve() {
         std::sync::Arc::new(crate::common::v1_engine_mock::minimum_reserve_engine(
             &tools, margin,
         ))
-    };
-    let commit_args = |data: &serde_json::Value, from: &str| StellarTrustlineCommitArgs {
-        chain_id: "stellar:testnet".to_owned(),
-        from: from.to_owned(),
-        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
-        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
-        envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
-        approval_nonce: None,
-        approval_attestation: None,
-        business_id: None,
     };
     let sent = |methods: Vec<String>| methods.iter().filter(|m| *m == "sendTransaction").count();
 
@@ -1070,27 +1216,137 @@ async fn trustline_commit_counts_the_opened_reserve() {
 
 /// The source holds one USDC trustline: 1.6 XLM against a reserve of
 /// 1.5 XLM. Removing it with limit 0 at margin 0 opens no subentry, so
-/// prepare and commit admit it and the envelope is sent, however the caller
-/// spells the asset the resolver accepts.
+/// prepare and commit admit it and the envelope is sent. That holds for an
+/// asset the wallet refuses to open, for an issuer that allows clawback and for
+/// one that is gone, and no opt-in is read or requested. A bare code reads the
+/// pin in any case, and an explicit code names the line of its exact case.
 #[tokio::test]
 #[serial]
 async fn removing_a_held_trustline_adds_no_reserve() {
     let _data_root = crate::common::isolated_data_root();
-    keyring_mock::install().expect("mock keyring store init");
+    // Reading an opt-in starts with the attestation key.
+    let opt_in_reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opt_in_reads);
+    let attestation_key = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+        .build()
+        .attestation_key_id;
+    keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+        &attestation_key.service,
+        &attestation_key.account,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    )])
+    .expect("mock keyring store init");
     install_test_nonce_key(217);
-    // One signer per spelling, so each removal is its own envelope.
-    for (seed, spelling) in [
-        ([0x4f; 32], "USDC".to_owned()),
-        ([0x50; 32], "usdc".to_owned()),
-        ([0x51; 32], format!("usdc:{USDC_TESTNET_ISSUER}")),
+    let usdc = format!("USDC:{USDC_TESTNET_ISSUER}");
+    let lower = format!("usdc:{USDC_TESTNET_ISSUER}");
+    let refused = Some("trustline.denomination_refused");
+    // One signer per case, so each removal is its own envelope.
+    for (seed, spelling, held, issuer_flags, opening_refusal) in [
+        ([0x4f; 32], "USDC", usdc.as_str(), Some(0), None),
+        ([0x50; 32], "usdc", &usdc, Some(0), None),
+        ([0x51; 32], &lower, &lower, Some(0), None),
+        ([0x52; 32], USDT, USDT, Some(0), refused),
+        (
+            [0x53; 32],
+            EURAU_LOOKALIKE,
+            EURAU_LOOKALIKE,
+            Some(0),
+            refused,
+        ),
+        (
+            [0x54; 32],
+            &usdc,
+            &usdc,
+            Some(8),
+            Some("trustline.clawback_opt_in_required"),
+        ),
+        (
+            [0x55; 32],
+            &usdc,
+            &usdc,
+            None,
+            Some("trustline.gate_refused"),
+        ),
     ] {
-        remove_held_trustline(seed, &spelling).await;
+        remove_held_trustline(
+            seed,
+            spelling,
+            held,
+            issuer_flags,
+            opening_refusal,
+            &opt_in_reads,
+        )
+        .await;
     }
 }
 
-/// Prepares and commits the removal of the held USDC trustline of the
-/// signer of `seed`, with the asset spelled `spelling`.
-async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
+/// A `USDT` line, which the wallet opens for no issuer.
+const USDT: &str = "USDT:GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+/// An entry of the denylist of known lookalikes.
+const EURAU_LOOKALIKE: &str = "EURAU:GCMHTNLK3N2QYQENZTJAKO34J3GGNL26BILAWPWVRB37JLV7TXDBHNFT";
+
+/// A removal still needs an issuer for `USDT`, and no change has a negative
+/// limit. Neither reaches the endpoint.
+#[tokio::test]
+#[serial]
+async fn a_bare_usdt_removal_and_a_negative_limit_refuse() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key(218);
+    let (rpc, source) = trustline_endpoint([0x56; 32]).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+    let mut args = trustline_args(&source);
+    for (asset, limit) in [(USDT, None), ("USDT", Some("0"))] {
+        args.asset = asset.to_owned();
+        args.limit_stroops = limit.map(str::to_owned);
+        let refused = server.call_stellar_trustline(args.clone()).await.unwrap();
+        let (code, message, _) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(code, "trustline.denomination_refused");
+        assert_eq!(
+            message,
+            stellar_agent_test_support::rejected_value::USDT_REFUSAL
+        );
+    }
+    args.limit_stroops = Some("-1".to_owned());
+    let refused = server.call_stellar_trustline(args).await.unwrap_err();
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        refused.message.starts_with("limit_stroops must be >= 0"),
+        "{refused:?}"
+    );
+    assert!(crate::common::received_methods(&rpc).await.is_empty());
+}
+
+/// Replaces the limit of the one `ChangeTrust` of `envelope`.
+fn with_limit(envelope: &str, limit: i64) -> String {
+    use stellar_xdr::{Limits, OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
+    let mut envelope = TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap();
+    let TransactionEnvelope::Tx(tx) = &mut envelope else {
+        panic!("a V1 transaction is prepared");
+    };
+    let mut operations = tx.tx.operations.to_vec();
+    let OperationBody::ChangeTrust(change) = &mut operations[0].body else {
+        panic!("a ChangeTrust is prepared");
+    };
+    change.limit = limit;
+    tx.tx.operations = operations.try_into().unwrap();
+    envelope.to_xdr_base64(Limits::none()).unwrap()
+}
+
+/// Prepares and commits the removal of the trustline `held` of the signer of
+/// `seed`, with the asset spelled `spelling`. `issuer_flags` is `None` for an
+/// issuer that is gone. With `opening_refusal`, another limit for the same
+/// asset refuses with that code.
+async fn remove_held_trustline(
+    seed: [u8; 32],
+    spelling: &str,
+    held: &str,
+    issuer_flags: Option<u32>,
+    opening_refusal: Option<&str>,
+    opt_in_reads: &AtomicUsize,
+) {
     use stellar_agent_test_support::xdr_fixtures::{
         account_entry_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
     };
@@ -1100,18 +1356,24 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let source = gstrkey_for_seed(seed);
+    let (code, issuer) = held.split_once(':').unwrap();
+    // No request holds the text `no key`, so a gone issuer answers no entry.
+    let (issuer_key_xdr, issuer_xdr) = issuer_flags.map_or_else(
+        || ("no key".to_owned(), String::new()),
+        |flags| issuer_entry(held, issuer, flags),
+    );
     let rpc = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(HeldTrustlineResponder {
             inner: TrustlineSubmitSuccessRpcResponder {
                 source_key_xdr: account_ledger_key_xdr(&source),
                 source_xdr: account_entry_xdr(&source, 16_000_000, 1),
-                issuer_key_xdr: account_ledger_key_xdr(USDC_TESTNET_ISSUER),
-                issuer_xdr: account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, SOURCE_BALANCE),
+                issuer_key_xdr,
+                issuer_xdr,
                 network: crate::common::EndpointNetwork::testnet(),
             },
-            trustline_key_xdr: trustline_ledger_key_xdr(&source, "USDC", USDC_TESTNET_ISSUER),
-            trustline_xdr: trustline_entry_xdr(&source, "USDC", USDC_TESTNET_ISSUER, 0),
+            trustline_key_xdr: trustline_ledger_key_xdr(&source, code, issuer),
+            trustline_xdr: trustline_entry_xdr(&source, code, issuer, 0),
         })
         .mount(&rpc)
         .await;
@@ -1125,7 +1387,9 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
     let mut args = trustline_args(&source);
     args.asset = spelling.to_owned();
     args.limit_stroops = Some("0".to_owned());
-    let prepared = server.call_stellar_trustline(args).await.unwrap();
+    opt_in_reads.store(0, Ordering::SeqCst);
+    let prepared = server.call_stellar_trustline(args.clone()).await.unwrap();
+    assert_eq!(opt_in_reads.load(Ordering::SeqCst), 0, "{spelling}");
     assert_ne!(
         prepared.is_error,
         Some(true),
@@ -1133,19 +1397,43 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         call_result_text(&prepared)
     );
     let data = call_result_json(&prepared)["data"].clone();
-    let committed = server
-        .call_stellar_trustline_commit(StellarTrustlineCommitArgs {
-            chain_id: "stellar:testnet".to_owned(),
-            from: source.clone(),
-            nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
-            expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
-            envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
-            approval_nonce: None,
-            approval_attestation: None,
-            business_id: None,
-        })
+    let preview = &data["preview"];
+    assert_eq!(preview["code"], code, "{preview}");
+    assert_eq!(preview["issuer"], issuer, "{preview}");
+    assert_eq!(preview["limit_stroops"], "0", "{preview}");
+    assert_eq!(preview["gate_decision"]["kind"], "proceed", "{preview}");
+    assert_eq!(
+        preview["issuer_flags"]["auth_clawback_enabled"].as_bool(),
+        issuer_flags.map(|flags| flags == 8),
+        "{preview}"
+    );
+    let envelope = data["envelope_xdr"].as_str().unwrap();
+    let mut commit = StellarTrustlineCommitArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: source.clone(),
+        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
+        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
+        envelope_xdr: Some(with_limit(envelope, i64::MAX)),
+        approval_nonce: None,
+        business_id: None,
+    };
+    let changed = server
+        .call_stellar_trustline_commit(commit.clone())
         .await
         .unwrap();
+    let (refusal, _, _) = crate::common::assert_business_envelope(&changed);
+    assert_eq!(
+        refusal,
+        match issuer_flags {
+            Some(0) => "nonce.expired",
+            _ => opening_refusal.unwrap(),
+        },
+        "the nonce of the removal of {spelling} opens no line"
+    );
+    commit.envelope_xdr = Some(envelope.to_owned());
+    opt_in_reads.store(0, Ordering::SeqCst);
+    let committed = server.call_stellar_trustline_commit(commit).await.unwrap();
+    assert_eq!(opt_in_reads.load(Ordering::SeqCst), 0, "{spelling}");
     assert_ne!(
         committed.is_error,
         Some(true),
@@ -1158,6 +1446,17 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         1,
         "{spelling}"
     );
+    let approvals = stellar_agent_core::profile::schema::default_approval_dir()
+        .unwrap()
+        .join(format!("{}.toml", server.profile_name_for_approval()));
+    assert!(!approvals.exists(), "{spelling} parks no opt-in request");
+    if let Some(expected) = opening_refusal {
+        args.limit_stroops = Some("1".to_owned());
+        let refused = server.call_stellar_trustline(args).await.unwrap();
+        let (refusal, _, _) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(refusal, expected, "{spelling}");
+        let _ = std::fs::remove_file(&approvals);
+    }
 }
 
 #[tokio::test]
@@ -1184,6 +1483,16 @@ async fn trustline_reserve_uses_the_selected_fee() {
         Some(true),
         "the selected fee meets the reserve exactly"
     );
+    let approvals = tempfile::tempdir().unwrap();
+    server.set_approval_dir_for_test(approvals.path().to_owned());
+    issuer_read(
+        &account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        crate::common::TimeoutRpc::new(vec![witness_issuer_entry("reserve", 8)]),
+    )
+    .up_to_n_times(2)
+    .expect(2)
+    .mount(&rpc)
+    .await;
     args.classic_base = Some("501".to_owned());
     let below = server.call_stellar_trustline(args).await.unwrap();
     assert_eq!(
@@ -1191,6 +1500,48 @@ async fn trustline_reserve_uses_the_selected_fee() {
         "policy.deny.minimum_reserve_breached",
         "one more selected fee stroop breaches the reserve"
     );
+    let path = approvals
+        .path()
+        .join(format!("{}.toml", server.profile_name_for_approval()));
+    assert!(
+        !path.exists(),
+        "a policy denial must not park a clawback opt-in"
+    );
+    let mut profile = testnet_profile_with_rpc(&rpc.uri());
+    profile.classic_max_fee_per_op_stroops = Some(1000);
+    let mut server = WalletServer::new(profile).unwrap();
+    server.set_approval_dir_for_test(approvals.path().to_owned());
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method":"getLedgerEntries"}),
+        ))
+        .respond_with(crate::common::TimeoutRpc::new(vec![
+            (
+                account_ledger_key_xdr(&source),
+                account_entry_xdr_with_balance(
+                    &source,
+                    2 * stellar_agent_core::BASE_RESERVE_STROOPS + 500,
+                ),
+            ),
+            witness_issuer_entry("spendable", 0),
+        ]))
+        .with_priority(2)
+        .mount(&rpc)
+        .await;
+    for (fee, error) in [
+        (501, Some("trustline.clawback_opt_in_required")),
+        (500, None),
+        (501, Some("ledger.insufficient_balance")),
+    ] {
+        let mut args = trustline_args(&source);
+        args.classic_base = Some(fee.to_string());
+        let reply = call_result_json(&server.call_stellar_trustline(args).await.unwrap());
+        if let Some(code) = error {
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+        } else {
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+    }
 }
 
 /// The prepare's profile fee above the cap refuses with the profile-fee text.
@@ -1268,7 +1619,6 @@ async fn trustline_commit_fee_above_cap_refuses() {
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
             envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1295,9 +1645,14 @@ async fn trustline_commit_fee_above_cap_refuses() {
 }
 
 fn witness_issuer_entry(label: &str, flags: u32) -> (String, String) {
+    issuer_entry(label, USDC_TESTNET_ISSUER, flags)
+}
+
+/// The ledger key and entry of the account `issuer` with `flags`.
+fn issuer_entry(label: &str, issuer: &str, flags: u32) -> (String, String) {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
     let mut data = LedgerEntryData::from_xdr_base64(
-        account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, 100_000_000_000),
+        account_entry_xdr_with_balance(issuer, 100_000_000_000),
         Limits::none(),
     )
     .unwrap_or_else(|e| panic!("case {label}: issuer XDR decode failed: {e}"));
@@ -1306,7 +1661,7 @@ fn witness_issuer_entry(label: &str, flags: u32) -> (String, String) {
     };
     account.flags = flags;
     (
-        account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        account_ledger_key_xdr(issuer),
         data.to_xdr_base64(Limits::none())
             .unwrap_or_else(|e| panic!("case {label}: issuer XDR encode failed: {e}")),
     )
@@ -1384,11 +1739,11 @@ impl TrustlineCase {
 fn credential_echoing_server_text() -> String {
     format!(
         "upstream {} refused at https://rpc.test/private-route",
-        crate::common::RPC_CREDENTIAL
+        stellar_agent_test_support::rpc_credential::RPC_CREDENTIAL
     )
 }
 
-/// The part of [`crate::common::RPC_CREDENTIAL`] that names the secret.
+/// The part of [`stellar_agent_test_support::rpc_credential::RPC_CREDENTIAL`] that names the secret.
 const RPC_CREDENTIAL_TOKEN: &str = "mcp-rpc-credential-0123456789";
 
 fn seed_witness_opt_in(label: &str, profile: &Profile, dir: &std::path::Path, case: TrustlineCase) {
@@ -1633,7 +1988,6 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let path = approval
@@ -1696,6 +2050,34 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
             .unwrap_or_else(|e| panic!("case {label}: capped WalletServer::new failed: {e}"));
         server.set_approval_dir_for_test(approval.path().to_owned());
     }
+    if case == TrustlineCase::NoOracle {
+        use std::time::Duration;
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            Duration::from_secs(1),
+        );
+        issuer_read(
+            &entries[1].0,
+            TimeoutRpc::new(entries.clone()).with_delay(Duration::from_secs(2)),
+        )
+        .up_to_n_times(2)
+        .mount(&primary)
+        .await;
+        for refused in [
+            server
+                .call_stellar_trustline(trustline_args(&commit.from))
+                .await
+                .unwrap(),
+            server
+                .call_stellar_trustline_commit(commit.clone())
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(
+                crate::common::assert_business_envelope_for(&refused, label).0,
+                "network.endpoint_not_ready"
+            );
+        }
+    }
     let before = std::fs::read(&path).ok();
     reads.store(0, Ordering::SeqCst);
     let result = server
@@ -1733,6 +2115,18 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
                 .respond_with(TimeoutRpc::new(entries))
                 .mount(&oracle)
                 .await;
+            let signer = keyring_core::Entry::new("svc", &account).unwrap();
+            signer.delete_credential().unwrap();
+            let missing = server
+                .call_stellar_trustline_commit(commit.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::common::assert_business_envelope_for(&missing, label).0,
+                "auth.keyring_not_found"
+            );
+            signer.set_password(&sstrkey_for_seed([0x73; 32])).unwrap();
+            reads.store(0, Ordering::SeqCst);
             let retried = server
                 .call_stellar_trustline_commit(commit.clone())
                 .await
@@ -1754,8 +2148,8 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
             assert_eq!(code, "nonce.replayed", "case {label}");
             assert_eq!(
                 reads.load(Ordering::SeqCst),
-                2,
-                "case {label}: a replay loads no signer"
+                3,
+                "case {label}: a replay loads the signer once and never signs"
             );
         }
         return;

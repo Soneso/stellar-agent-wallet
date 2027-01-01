@@ -181,8 +181,8 @@ async fn credentials_path_refuses_the_malformed_verifier_without_its_fragments()
         &malformed_v1_state(),
     );
 
-    // One endpoint serves both roles: the drift check's rule read, then each
-    // comparison endpoint's rule read, then each one's threshold read.
+    // One endpoint serves both roles: the drift check's two rule reads, then
+    // the comparison's two rule reads, then its two threshold reads.
     let policy = policy_sc_address();
     let rule = build_simulate_response(&build_context_rule_scval_xdr(
         RULE_ID,
@@ -194,7 +194,7 @@ async fn credentials_path_refuses_the_malformed_verifier_without_its_fragments()
     Mock::given(method("POST"))
         .respond_with(SorobanRpcDispatcher::new_multi_simulate(
             build_ledger_entries_contract_instance(&policy, KNOWN_WASM_HASH),
-            vec![rule.clone(), rule.clone(), rule, threshold],
+            vec![rule.clone(), rule.clone(), rule.clone(), rule, threshold],
         ))
         .mount(&server)
         .await;

@@ -1,29 +1,15 @@
-//! Static web assets for the interactive enrollment server.
-//!
-//! Holds the wallet-authored, same-origin `operator-enroll.js` served at
-//! `GET /static/operator-enroll.js`. Vanilla JS, no build step, no external
-//! dependency. It reads the server-rendered data island, requests the
-//! server's challenge at `POST /enroll/challenge`, runs the WebAuthn
-//! registration ceremony over it, POSTs the response to
-//! `POST /enroll/credential`, and shows the confirmation code of the
-//! credential it created.
-//!
-//! A signed-origin listener also serves `operator-enroll-code.js` before a
-//! session exists. It posts the terminal's enrollment code to
-//! `POST /enroll/code`, stores the session proof of the reply and opens
-//! `/enroll`.
+//! Browser scripts that the enrollment servers serve themselves, so no page loads
+//! a file from another origin.
 
-/// Wallet-authored operator-enrollment browser glue served at
-/// `GET /static/operator-enroll.js`.
-///
-/// Source-of-truth: `src/operator_enroll/web/operator-enroll.js`.
-pub(crate) const OPERATOR_ENROLL_JS: &[u8] = include_bytes!("operator-enroll.js");
+/// Runs the WebAuthn registration over the server's challenge, posts the response
+/// and shows the confirmation code.
+pub(super) const OPERATOR_ENROLL_JS: &[u8] = include_bytes!("operator-enroll.js");
 
-/// The enrollment code form's script, served at
-/// `GET /static/operator-enroll-code.js` by a signed-origin listener only.
+/// The script of the enrollment code form, on a signed-origin listener only.
 ///
-/// Source-of-truth: `src/operator_enroll/web/operator-enroll-code.js`.
-pub(crate) const OPERATOR_ENROLL_CODE_JS: &[u8] = include_bytes!("operator-enroll-code.js");
+/// It posts the code from the terminal, stores the session proof of the reply and
+/// opens `/enroll`.
+pub(super) const OPERATOR_ENROLL_CODE_JS: &[u8] = include_bytes!("operator-enroll-code.js");
 
 #[cfg(test)]
 mod tests {
@@ -41,7 +27,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         assert_eq!(
             hex::encode(Sha256::digest(OPERATOR_ENROLL_JS)),
-            "da747bdae1c0422427f443ed7fdae094c4177fedd7316c30e803d08ee9895b7a"
+            "dae13a65ad567924eeeaf3d16d9951952dd95e028ce40a41988ed563d8ce3c4e"
         );
     }
 
@@ -90,7 +76,7 @@ mod tests {
         let body = std::str::from_utf8(OPERATOR_ENROLL_JS).unwrap();
         for purpose in [
             EnrollmentPurpose::RemoteOperator,
-            EnrollmentPurpose::MainnetApproval,
+            EnrollmentPurpose::PresenceApproval,
         ] {
             let domain = std::str::from_utf8(purpose.code_domain()).unwrap();
             let entry = body
@@ -114,7 +100,7 @@ mod tests {
         let body = std::str::from_utf8(OPERATOR_ENROLL_JS).unwrap();
         for purpose in [
             crate::auth::SessionPurpose::OperatorEnroll,
-            crate::auth::SessionPurpose::MainnetApprovalEnroll,
+            crate::auth::SessionPurpose::PresenceApprovalEnroll,
         ] {
             assert!(body.contains(&format!("proofKey: \"{}\"", purpose.proof_storage_key())));
         }

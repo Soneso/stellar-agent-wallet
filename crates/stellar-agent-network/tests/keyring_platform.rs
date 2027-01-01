@@ -61,6 +61,11 @@ fn keyring_platform_roundtrip() {
         vendor.starts_with("macOS Keychain Store"),
         "the macOS platform store is the Keychain, not {vendor}"
     );
+    #[cfg(target_os = "windows")]
+    assert!(
+        vendor.starts_with("Windows Credential Manager"),
+        "the Windows platform store is the Credential Manager, not {vendor}"
+    );
 
     let account = format!("round-trip-{}", std::process::id());
     let entry = Entry::new(SERVICE, &account).expect("the test entry opens");
@@ -79,6 +84,10 @@ fn keyring_platform_roundtrip() {
     match entry.get_password() {
         Err(keyring_core::Error::NoEntry) => {}
         other => panic!("a deleted entry reads as missing, not {other:?}"),
+    }
+    match entry.delete_credential() {
+        Err(keyring_core::Error::NoEntry) => {}
+        other => panic!("a second deletion finds no entry, not {other:?}"),
     }
     assert_eq!(
         active_keyring_backend(),

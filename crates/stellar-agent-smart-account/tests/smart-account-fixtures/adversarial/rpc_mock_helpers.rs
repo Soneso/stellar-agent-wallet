@@ -34,7 +34,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use stellar_agent_core::audit_log::entry::AuditEntry;
-use stellar_agent_core::audit_log::signer_set::{BaselineReason, ObservedSignerSet, SignerPubkey};
+use stellar_agent_core::audit_log::signer_set::{
+    BaselineReason, ObservedSignerSet, RuleAccount, SignerPubkey,
+};
+use stellar_agent_core::audit_log::test_helpers::{COLLIDING_ACCOUNTS, testnet_rule_account};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_smart_account::managers::signers::{SignersManager, SignersManagerConfig};
@@ -96,7 +99,7 @@ pub const SOURCE_G: &str = stellar_agent_core::constants::SIMULATE_SENTINEL_G;
 
 // ── Address helpers ───────────────────────────────────────────────────────────
 
-/// A zero-hash smart-account contract address (`CAAAA...AD2KM`).
+/// A zero-hash smart-account contract address (`CAAAA...ABSC4`).
 pub fn zero_sc_address() -> ScAddress {
     ScAddress::Contract(ContractId(Hash([0u8; 32])))
 }
@@ -1210,3 +1213,48 @@ pub fn write_baseline(
 /// `stellar_strkey::Contract([0u8; 32]).to_string()` → `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4`
 /// redacted to first-5 / last-5: `CAAAA...ABSC4`.
 pub const ZERO_CONTRACT_REDACTED: &str = "CAAAA...ABSC4";
+
+/// The zero contract address as the pin rows of the test managers name it.
+pub fn zero_account() -> RuleAccount {
+    testnet_rule_account(COLLIDING_ACCOUNTS[0])
+}
+
+pub async fn assert_sent_request(
+    server: &wiremock::MockServer,
+    error: &stellar_agent_smart_account::SaError,
+    ledger: Option<u32>,
+) {
+    let last_hash = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            (body["method"] == "sendTransaction").then(|| {
+                stellar_agent_test_support::signed_envelope::envelope_hash(
+                    body["params"]["transaction"].as_str().unwrap(),
+                )
+            })
+        })
+        .expect("a signed transaction");
+    assert_eq!(
+        error.signed_request(),
+        Some(&stellar_agent_core::error::SignedRequest {
+            ledger,
+            tx_hash: None,
+            envelope_hash: Some(last_hash),
+        })
+    );
+}
+
+#[allow(clippy::panic, reason = "a panic under the lock poisons the writer")]
+pub fn poison_audit_writer(audit: Arc<Mutex<AuditWriter>>) {
+    let joined = std::thread::spawn(move || {
+        let _guard = audit.lock().unwrap();
+        panic!("poisoning the audit writer from the mock RPC");
+    })
+    .join();
+    assert!(joined.is_err(), "the poisoning thread panicked");
+}

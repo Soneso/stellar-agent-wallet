@@ -1,4 +1,4 @@
-//! Durable records for policy-sized bundles and timelock executions.
+//! Durable records for policy-sized bundles and timelock operations.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,9 +23,9 @@ use stellar_agent_core::policy::v1::criteria::state_store::{
     PolicyStateStore, StateKey, WindowEntry, WindowLimit,
 };
 use stellar_agent_core::policy::v1::loader::{PolicyDocument, PolicyRule, RuleMatch, ScopeId};
+use stellar_agent_core::profile::ProtectionSetting;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_network::SoftwareSigningKey;
 use stellar_agent_network::policy_state::{PersistedWindowStore, SubmissionHold};
 use stellar_agent_network::submission_record::WalletSubmissionRecorder;
 use stellar_agent_smart_account::SaError;
@@ -34,6 +34,7 @@ use stellar_agent_smart_account::multicall::{
     MulticallSubmitArgs, submit_multicall_bundle,
 };
 use stellar_agent_smart_account::submit::ResolvedFeePerOp;
+use stellar_agent_smart_account::timelock::TimelockScheduleError;
 use stellar_agent_test_support::signed_envelope::{
     account_id_for_seed, get_network_result, send_transaction_hash_hex,
 };
@@ -96,6 +97,8 @@ struct Rpc {
     on_signed_or_send: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The envelopes this endpoint saw, in order.
     seen: Arc<Mutex<SeenEnvelopes>>,
+    /// An override for the router simulation.
+    exec_return: Option<ScVal>,
 }
 
 /// The envelopes a mock endpoint received.
@@ -183,12 +186,13 @@ impl Respond for Rpc {
                     panic!("expected contract function")
                 };
                 let function = invoke.function_name.0.to_utf8_string().unwrap();
-                let value = match function.as_str() {
-                    "get_operation_ledger" => ScVal::U32(500),
-                    "hash_operation" | "schedule" => {
+                let value = match (function.as_str(), &self.exec_return) {
+                    ("get_operation_ledger", _) => ScVal::U32(500),
+                    ("exec", Some(value)) => value.clone(),
+                    ("hash_operation" | "schedule", _) => {
                         ScVal::Bytes(vec![0x46; 32].try_into().unwrap())
                     }
-                    "exec" => ScVal::Vec(Some(
+                    ("exec", None) => ScVal::Vec(Some(
                         vec![ScVal::Void; exec_subtree(invoke).len()]
                             .try_into()
                             .unwrap(),
@@ -208,10 +212,17 @@ impl Respond for Rpc {
                         .signed_simulations
                         .push(TransactionEnvelope::Tx(tx.clone()));
                     if self.fail_signed {
-                        return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"error": "signed simulation refuses"}}));
+                        return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"latestLedger": 1000, "error": "signed simulation refuses: Error(Auth, InvalidAction)"}}));
                     }
                     op.auth.to_vec()
-                } else if function == "exec" {
+                } else if function == "exec" || (self.fail_signed && function == "schedule") {
+                    // The wallet authorizes a bundle, the proposer a schedule.
+                    let address = match invoke.args.last() {
+                        Some(ScVal::Address(proposer)) if function == "schedule" => {
+                            proposer.clone()
+                        }
+                        _ => ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                    };
                     let sub_invocations = if self.exec_subtree {
                         let mut calls = exec_subtree(invoke);
                         if self.extra_transfer {
@@ -247,7 +258,7 @@ impl Respond for Rpc {
                     };
                     vec![SorobanAuthorizationEntry {
                         credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                            address: ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                            address,
                             nonce: self.nonce,
                             signature_expiration_ledger: 0,
                             signature: ScVal::Void,
@@ -386,9 +397,8 @@ impl Fixture {
             "owned wallet root is marked before the home guard"
         );
         let home = StellarAgentHomeGuard::new(root.path());
-        let mut profile = Profile::builder_testnet("svc", PROFILE, "nonce", PROFILE)
-            .with_profile_name(PROFILE)
-            .build();
+        let mut profile =
+            Profile::builder_testnet_named(PROFILE, "svc", PROFILE, "nonce", PROFILE).build();
         profile.audit_log_path = root.path().join("audit.jsonl");
         let audit = Arc::new(Mutex::new(
             AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
@@ -615,6 +625,108 @@ impl Fixture {
         .await
     }
 
+    async fn timelock_error(
+        &self,
+        case: &str,
+        server: &MockServer,
+        count: stellar_agent_core::policy::v1::CheckedSizing,
+    ) -> TimelockScheduleError {
+        if case == "cancel" {
+            let admission =
+                stellar_agent_network::NoValueAdmission::new(self.profile.clone(), PROFILE, count)
+                    .unwrap();
+            stellar_agent_smart_account::timelock::cancel(
+                stellar_agent_smart_account::timelock::TimelockCancelArgs::builder()
+                    .timelock_contract_strkey(&contract(0x49))
+                    .operation_id(
+                        &stellar_agent_smart_account::timelock::TimelockOperationId::from_bytes(
+                            [0x46; 32],
+                        ),
+                    )
+                    .signer(&self.signer)
+                    .primary_rpc_url(&server.uri())
+                    .secondary_rpc_url(&second_loopback_host(&server.uri()))
+                    .network_passphrase(PASSPHRASE)
+                    .audit_writer(&self.audit)
+                    .request_id("timelock-record")
+                    .intent_admission(&admission)
+                    .build(),
+            )
+            .await
+            .unwrap_err()
+            .into()
+        } else {
+            let entries = if case == "missing_sizing" {
+                vec![]
+            } else {
+                count.entries().to_vec()
+            };
+            let recorder = WalletSubmissionRecorder::new(
+                &self.profile,
+                PROFILE,
+                timelock_tool(case),
+                Some("stellar:testnet".into()),
+                stellar_agent_core::audit_log::PolicyDecision::Allow,
+                vec![],
+                entries,
+                ReceiptStore::open(PROFILE).unwrap(),
+                PersistedWindowStore::for_profile(PROFILE),
+                Some(Arc::clone(&self.audit)),
+                None,
+                "timelock-record",
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            );
+            let recorder = if case == "missing_sizing" {
+                recorder
+            } else {
+                recorder.with_signing_sizing(count)
+            };
+            if case == "execute" {
+                stellar_agent_smart_account::timelock::execute(
+                    stellar_agent_smart_account::timelock::TimelockExecuteArgs::builder()
+                        .timelock_contract_strkey(&contract(0x49))
+                        .target_strkey(&contract(0x47))
+                        .function("transfer")
+                        .salt([0x50; 32])
+                        .signer(&self.signer)
+                        .primary_rpc_url(&server.uri())
+                        .secondary_rpc_url(&second_loopback_host(&server.uri()))
+                        .network_passphrase(PASSPHRASE)
+                        .audit_writer(&self.audit)
+                        .request_id("timelock-record")
+                        .expected_operation_id(
+                            &stellar_agent_smart_account::timelock::TimelockOperationId::from_bytes(
+                                [0x46; 32],
+                            ),
+                        )
+                        .submission_recorder(&recorder)
+                        .build(),
+                )
+                .await
+                .unwrap_err()
+                .into()
+            } else {
+                stellar_agent_smart_account::timelock::schedule_upgrade(
+                    stellar_agent_smart_account::timelock::TimelockScheduleArgs::builder()
+                        .timelock_contract_strkey(&contract(0x49))
+                        .target_strkey(&contract(0x47))
+                        .function("transfer")
+                        .delay_ledgers(10)
+                        .signer(&self.signer)
+                        .primary_rpc_url(&server.uri())
+                        .secondary_rpc_url(&second_loopback_host(&server.uri()))
+                        .network_passphrase(PASSPHRASE)
+                        .audit_writer(&self.audit)
+                        .request_id("timelock-record")
+                        .submission_recorder(&recorder)
+                        .build(),
+                )
+                .await
+                .unwrap_err()
+            }
+        }
+    }
+
     fn rows(&self, kind: &str) -> Vec<Value> {
         verified_audit_lines(&self.audit)
             .into_iter()
@@ -645,9 +757,26 @@ async fn rpc_with_hook(
     status: &'static str,
     before_simulate: Option<SimulateHook>,
 ) -> (MockServer, Arc<AtomicUsize>, Arc<Mutex<String>>) {
+    let (server, sends, sent_hash, _) = rpc_with_seen(status, before_simulate, false).await;
+    (server, sends, sent_hash)
+}
+
+/// The endpoint of [`rpc_with_hook`] with the envelopes it received. With
+/// `fail_signed` it refuses the simulation of a signed request.
+async fn rpc_with_seen(
+    status: &'static str,
+    before_simulate: Option<SimulateHook>,
+    fail_signed: bool,
+) -> (
+    MockServer,
+    Arc<AtomicUsize>,
+    Arc<Mutex<String>>,
+    Arc<Mutex<SeenEnvelopes>>,
+) {
     let server = MockServer::start().await;
     let sends = Arc::new(AtomicUsize::new(0));
     let sent_hash = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::new(Mutex::new(SeenEnvelopes::default()));
     Mock::given(method("POST"))
         .respond_with(Rpc {
             poll_status: status,
@@ -657,14 +786,38 @@ async fn rpc_with_hook(
             before_simulate: Arc::new(Mutex::new(before_simulate)),
             exec_subtree: false,
             extra_transfer: false,
+            fail_signed,
+            source_only: false,
+            on_signed_or_send: None,
+            seen: Arc::clone(&seen),
+            exec_return: None,
+        })
+        .mount(&server)
+        .await;
+    (server, sends, sent_hash, seen)
+}
+
+/// A confirming endpoint whose router simulation returns `value`.
+async fn rpc_returning(value: ScVal) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(Rpc {
+            poll_status: "SUCCESS",
+            nonce: 7,
+            sends: Arc::default(),
+            sent_hash: Arc::default(),
+            before_simulate: Arc::default(),
+            exec_subtree: false,
+            extra_transfer: false,
             fail_signed: false,
             source_only: false,
             on_signed_or_send: None,
             seen: Arc::default(),
+            exec_return: Some(value),
         })
         .mount(&server)
         .await;
-    (server, sends, sent_hash)
+    server
 }
 
 /// A confirming endpoint whose `exec` simulation authorizes a sub-invocation
@@ -707,6 +860,7 @@ async fn rpc_with_tree_failure_nonce(
             source_only: false,
             on_signed_or_send: None,
             seen: Arc::clone(&seen),
+            exec_return: None,
         })
         .mount(&server)
         .await;
@@ -871,18 +1025,21 @@ async fn timed_out_multicall_reserves_sized_legs_and_denies_a_second_bundle() {
     .unwrap_err();
     assert_eq!(err.wire_code(), "submission.tx_timeout", "{err:?}");
     let SaError::SubmissionUnresolved {
+        kind: stellar_agent_smart_account::SubmissionUnresolvedKind::Timeout,
         tx_hash: Some(tx_hash),
         envelope_hash: Some(envelope_hash),
+        timeout_seconds: Some(2),
         ..
-    } = err
+    } = err.inner()
     else {
         panic!("timeout must retain submission identity")
     };
-    assert_eq!(tx_hash, *sent_hash.lock().unwrap());
+    assert_eq!(tx_hash, &*sent_hash.lock().unwrap());
     assert_eq!(tx_hash.len(), 64);
+    assert_submitted_request(&err, envelope_hash);
     let receipt = ReceiptStore::open(PROFILE)
         .unwrap()
-        .get(&envelope_hash)
+        .get(envelope_hash)
         .unwrap()
         .unwrap();
     assert_eq!(receipt.status, ReceiptStatus::Pending);
@@ -917,6 +1074,17 @@ async fn timed_out_multicall_reserves_sized_legs_and_denies_a_second_bundle() {
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
+fn assert_submitted_request(error: &SaError, envelope_hash: &str) {
+    assert_eq!(
+        error.signed_request(),
+        Some(&stellar_agent_core::error::SignedRequest {
+            ledger: Some(1100),
+            tx_hash: None,
+            envelope_hash: Some(envelope_hash.to_owned()),
+        })
+    );
+}
+
 /// A success report retains exposure and preserves each debit exactly once.
 #[tokio::test]
 #[serial]
@@ -934,6 +1102,69 @@ async fn confirmed_multicall_counts_each_leg_once() {
     assert_eq!(fixture.rows("value_action_pending").len(), 1);
     assert!(fixture.rows("value_action_submitted").is_empty());
     assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+/// A landed bundle whose router return has another count or shape is denied
+/// after the submission: a count mismatch with its code and the observed
+/// count, every other shape as a parse failure.
+#[tokio::test]
+#[serial]
+async fn a_landed_bundle_of_another_return_shape_is_denied_with_its_code() {
+    for (value, code, observed) in [
+        (
+            ScVal::Vec(Some(vec![ScVal::Void].try_into().unwrap())),
+            "multicall.post_submit_inner_count_mismatch",
+            json!(1),
+        ),
+        (
+            ScVal::U32(1),
+            "multicall.post_submit_xdr_parse_failed",
+            Value::Null,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let server = rpc_returning(value).await;
+        let error = fixture.multicall(&server.uri()).await.unwrap_err();
+        assert!(
+            matches!(
+                error.inner(),
+                SaError::MulticallFailed {
+                    phase: "post_submit_verification",
+                    ..
+                }
+            ),
+            "{code}: {error:?}"
+        );
+        let [receipt] =
+            <[_; 1]>::try_from(ReceiptStore::open(PROFILE).unwrap().all().unwrap()).unwrap();
+        assert_submitted_request(&error, &receipt.envelope_hash);
+        let [row] = <[Value; 1]>::try_from(fixture.rows("sa_multicall_bundle_denied")).unwrap();
+        assert_eq!(row["deny_wire_code"], code);
+        assert_eq!(row["refusal_phase"], "post_submit_verification");
+        assert_eq!(row["observed_inner_count"], observed, "{code}");
+    }
+}
+
+/// Each inner row of a landed bundle keeps at most the first 32 characters
+/// of its base64 return value.
+#[tokio::test]
+#[serial]
+async fn a_landed_bundle_keeps_32_return_characters_per_inner_row() {
+    let long = ScVal::Bytes(vec![7; 32].try_into().unwrap());
+    let long_b64 = long.to_xdr_base64(Limits::none()).unwrap();
+    assert!(long_b64.len() > 32);
+    let fixture = Fixture::new();
+    let server = rpc_returning(ScVal::Vec(Some(
+        vec![long, ScVal::Void].try_into().unwrap(),
+    )))
+    .await;
+    fixture.multicall(&server.uri()).await.unwrap();
+    let prefixes: Vec<Value> = fixture
+        .rows("sa_multicall_inner_executed")
+        .iter()
+        .map(|row| row["return_scval_b64_prefix"].clone())
+        .collect();
+    assert_eq!(prefixes, [json!(&long_b64[..32]), json!("AAAAAQ==")]);
 }
 
 /// An invalid bundle function name is refused with the check before any
@@ -1006,16 +1237,13 @@ async fn confirmed_multicall_submits_the_router_exec_under_wallet_authorization(
 
     let subtree = exec_subtree(&invoke);
     assert_eq!(subtree.len(), 2, "one sub-invocation per inner call");
-    let wallet_entries: Vec<&SorobanAuthorizationEntry> = auth
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.credentials, SorobanCredentials::Address(credentials)
-                if credentials.address == wallet)
-        })
-        .collect();
-    let [entry] = wallet_entries.as_slice() else {
-        panic!("the wallet authorizes the bundle with one entry: {auth:?}")
-    };
+    // The signatures bind the wallet as the authorizing account.
+    let entry = stellar_agent_test_support::signed_auth::verified_smart_account_entry(
+        sent,
+        &wallet,
+        PASSPHRASE,
+        &[fixture.signer.inner.key_bytes()],
+    );
     assert_eq!(
         entry.root_invocation.function,
         SorobanAuthorizedFunction::ContractFn(invoke.clone()),
@@ -1096,66 +1324,244 @@ async fn profile_chain_multicall_cap_precedes_wildcard_and_persists_accounting()
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
+fn timelock_tool(case: &str) -> &'static str {
+    if case == "cancel" {
+        "stellar_smart_account_timelock_cancel"
+    } else if case == "execute" {
+        "stellar_smart_account_timelock_execute"
+    } else {
+        "stellar_smart_account_timelock_schedule"
+    }
+}
+
 #[tokio::test]
 #[serial]
-async fn timed_out_timelock_execute_keeps_receipt_and_pending_row() {
-    let fixture = Fixture::new();
-    let (server, sends, sent_hash) = rpc("UNKNOWN").await;
-    let signer = SoftwareSigningKey::new_from_bytes(SEED);
-    let recorder = WalletSubmissionRecorder::new(
-        &fixture.profile,
-        PROFILE,
-        "stellar_smart_account_timelock_execute",
-        Some("stellar:testnet".to_owned()),
-        stellar_agent_core::audit_log::PolicyDecision::Allow,
+async fn timed_out_and_confirmed_timelock_execute_keep_the_request() {
+    check_timelock("execute", "operation_executed").await;
+}
+
+#[tokio::test]
+#[serial]
+async fn confirmed_timelock_cancel_keeps_the_request() {
+    check_timelock("cancel", "operation_cancelled").await;
+}
+
+/// Only the contract's `InvalidOperationState` ends the reason of a failed
+/// cancel with the check on `operation_id`: a refused repeated simulation
+/// states it, a simulation request that fails does not.
+#[tokio::test]
+#[serial]
+async fn a_failed_cancel_states_the_check_only_for_the_contract_refusal() {
+    let refusal = json!({"result": {
+        "error": "HostError: Error(Contract, #4002)", "latestLedger": 1000
+    }});
+    let failure = json!({"error": {"code": -32000, "message": "upstream unavailable"}});
+    for (simulation, answer, failure_reason, states_the_check) in [
+        (1, &failure, "SimulationFailed", false),
+        (2, &failure, "SimulationFailed", false),
+        (2, &refusal, "InvalidOperationState", true),
+    ] {
+        let case = format!("simulation {simulation}: {answer}");
+        let fixture = Fixture::new();
+        let (server, sends, _) = rpc("SUCCESS").await;
+        let simulations = AtomicUsize::new(0);
+        let answer = answer.clone();
+        Mock::given(wiremock::matchers::body_partial_json(
+            json!({"method": "simulateTransaction"}),
+        ))
+        .and(move |_: &Request| simulations.fetch_add(1, Ordering::SeqCst) + 1 == simulation)
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let mut answer = answer.clone();
+            answer["jsonrpc"] = json!("2.0");
+            answer["id"] = body["id"].clone();
+            ResponseTemplate::new(200).set_body_json(answer)
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        let error = fixture
+            .timelock_error("cancel", &server, no_limit())
+            .await
+            .error;
+        assert_eq!(error.wire_code(), "sa.timelock_cancel_failed", "{case}");
+        let context = serde_json::to_value(error.inner()).unwrap()["context"].clone();
+        assert_eq!(context["failure_reason"], failure_reason, "{case}");
+        assert_eq!(
+            context["redacted_reason"]
+                .as_str()
+                .unwrap()
+                .ends_with("; operation_id must identify a pending scheduled operation"),
+            states_the_check,
+            "{case}: {context}"
+        );
+        assert_eq!(
+            error.to_string().contains("operation_id must identify"),
+            states_the_check,
+            "{case}: {error}"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "{case}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn timed_out_and_confirmed_timelock_schedule_keep_the_request() {
+    check_timelock("schedule", "operation_scheduled").await;
+}
+
+fn no_limit() -> stellar_agent_core::policy::v1::CheckedSizing {
+    stellar_agent_core::policy::v1::CheckedSizing::for_test(
+        stellar_agent_core::policy::v1::SizingBasis::NoApplicableLimit,
         Vec::new(),
-        Vec::new(),
-        ReceiptStore::open(PROFILE).unwrap(),
-        PersistedWindowStore::for_profile(PROFILE),
-        Some(Arc::clone(&fixture.audit)),
-        None,
-        "timelock-record",
-        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
     )
-    .with_signing_sizing(
-        stellar_agent_core::policy::v1::CheckedSizing::for_test(
-            stellar_agent_core::policy::v1::SizingBasis::NoApplicableLimit,
-            Vec::new(),
-        )
-        .unwrap(),
-    );
-    let operation =
-        stellar_agent_smart_account::timelock::TimelockOperationId::from_bytes([0x46; 32]);
-    let result = stellar_agent_smart_account::timelock::execute(
-        stellar_agent_smart_account::timelock::TimelockExecuteArgs::builder()
-            .timelock_contract_strkey(&contract(0x49))
-            .target_strkey(&contract(0x47))
-            .function("transfer")
-            .salt([0x50; 32])
-            .signer(&signer)
-            .primary_rpc_url(&server.uri())
-            .secondary_rpc_url(&second_loopback_host(&server.uri()))
-            .network_passphrase(PASSPHRASE)
-            .audit_writer(&fixture.audit)
-            .request_id("timelock-record")
-            .expected_operation_id(&operation)
-            .submission_recorder(&recorder)
-            .build(),
-    )
-    .await;
-    let error = result.unwrap_err();
-    assert_eq!(error.wire_code(), "submission.tx_timeout", "{error:?}");
-    let hash = sent_hash.lock().unwrap().clone();
-    let receipt = ReceiptStore::open(PROFILE)
-        .unwrap()
-        .find_by_tx_hash(&hash)
-        .unwrap()
-        .unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Pending);
-    assert!(receipt.submitted);
-    assert_eq!(fixture.rows("value_action_pending").len(), 1);
-    assert!(fixture.rows("value_action_submitted").is_empty());
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    .unwrap()
+}
+
+async fn check_timelock(verb: &str, topic: &str) {
+    use stellar_agent_smart_account::timelock::TimelockOperationId;
+    for failure in [
+        "EventConfirmationMissing",
+        "AuditWriterPoisoned",
+        "Timeout",
+        "SimulationFailed",
+    ] {
+        let timeout = failure == "Timeout";
+        let refused = failure == "SimulationFailed";
+        if (timeout && verb == "cancel") || (refused && verb != "schedule") {
+            continue;
+        }
+        let fixture = Fixture::new();
+        let status = if timeout { "UNKNOWN" } else { "SUCCESS" };
+        let (server, sends, sent_hash, seen) = rpc_with_seen(status, None, refused).await;
+        if failure == "AuditWriterPoisoned" {
+            let event = stellar_agent_smart_account::test_helpers::timelock_event_b64(
+                &contract(0x49),
+                topic,
+                &TimelockOperationId::from_bytes([0x46; 32]),
+            );
+            let audit = Arc::clone(&fixture.audit);
+            let reads = AtomicUsize::new(0);
+            Mock::given(wiremock::matchers::body_partial_json(
+                json!({"method":"getTransaction"}),
+            ))
+            .respond_with(move |request: &Request| {
+                // The first read settles the receipt. Poison on the event cross-check.
+                if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    rpc_helpers::poison_audit_writer(Arc::clone(&audit));
+                }
+                stellar_agent_test_support::EchoIdResponder::new(json!({
+                    "status":"SUCCESS","ledger":1001,"createdAt":"1700000000",
+                    "events":{"contractEventsXdr":[[event]]}
+                }))
+                .respond(request)
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        }
+        let TimelockScheduleError { error, operation } =
+            fixture.timelock_error(verb, &server, no_limit()).await;
+        fixture.audit.clear_poison();
+        if timeout && verb == "execute" {
+            assert_eq!(error.wire_code(), "submission.tx_timeout", "{error:?}");
+        } else {
+            assert_eq!(
+                error.wire_code(),
+                format!("sa.timelock_{verb}_failed"),
+                "{error:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(error.inner()).unwrap()["context"]["failure_reason"],
+                if timeout { "Other" } else { failure },
+                "{error:?}"
+            );
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), usize::from(!refused));
+        if refused {
+            // The error class is the one in the responder's answer.
+            assert_eq!(
+                serde_json::to_value(error.inner()).unwrap()["context"]["redacted_reason"],
+                "smart-account operation failed at phase simulate: timelock_schedule re-simulate \
+                 returned error: Error(Auth, InvalidAction)"
+            );
+            assert_eq!(
+                error.signed_request(),
+                Some(&stellar_agent_core::error::SignedRequest {
+                    ledger: Some(1100),
+                    tx_hash: None,
+                    envelope_hash: None,
+                })
+            );
+        } else if verb == "cancel" {
+            assert!(
+                !error.to_string().contains("operation_id must identify"),
+                "{failure}: the cancel landed: {error}"
+            );
+            rpc_helpers::assert_sent_request(&server, &error, Some(1100)).await;
+        } else {
+            let hash = sent_hash.lock().unwrap().clone();
+            let receipt = ReceiptStore::open(PROFILE)
+                .unwrap()
+                .find_by_tx_hash(&hash)
+                .unwrap()
+                .unwrap();
+            assert_submitted_request(&error, &receipt.envelope_hash);
+            assert_eq!(
+                receipt.status,
+                if timeout {
+                    ReceiptStatus::Pending
+                } else {
+                    ReceiptStatus::Success
+                }
+            );
+            assert!(receipt.submitted);
+            assert_eq!(fixture.rows("value_action_pending").len(), 1);
+            assert!(fixture.rows("value_action_submitted").is_empty());
+        }
+        if verb == "schedule" {
+            let seen = seen.lock().unwrap();
+            let envelopes = if refused {
+                &seen.signed_simulations
+            } else {
+                &seen.sent
+            };
+            let [envelope] = envelopes.as_slice() else {
+                panic!("{failure}: one signed envelope")
+            };
+            let (invoke, auth) = invocation_of(envelope);
+            let operation = operation.expect("a signed schedule reports its operation");
+            assert_eq!(operation.operation_id.as_bytes(), &[0x46; 32]);
+            assert_eq!(
+                invoke.args[4],
+                ScVal::Bytes(operation.salt.to_vec().try_into().unwrap()),
+                "{failure}: the salt is the one in the signed envelope"
+            );
+            if refused {
+                let [entry] = auth.as_slice() else {
+                    panic!("one authorization entry")
+                };
+                let credentials = stellar_agent_test_support::signed_auth::verified_address_v2(
+                    entry,
+                    PASSPHRASE,
+                    &[fixture.signer.inner.key_bytes()],
+                );
+                assert_eq!(
+                    invoke.args.last(),
+                    Some(&ScVal::Address(credentials.address.clone())),
+                    "the proposer authorizes"
+                );
+                assert_eq!(
+                    entry.root_invocation,
+                    SorobanAuthorizedInvocation {
+                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                        sub_invocations: VecM::default(),
+                    },
+                    "the authorized root is the schedule call"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1325,7 +1731,7 @@ async fn multicall_with_skewed_endpoints_refuses_with_the_skew_code() {
 #[tokio::test]
 #[serial]
 async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let (server, _, _) = rpc("SUCCESS").await;
     // The manager creates fixture files so the snapshot isolates the submission's effects.
     drop(pin_check_manager::pin_check_manager(
@@ -1335,6 +1741,17 @@ async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn st
         fixture._root.path(),
     ));
     let before = snapshot_tree(fixture._root.path())?;
+    let mainnet = fixture
+        .multicall_with_secondary(
+            &server.uri().replace("127.0.0.1", "pubnet.localhost"),
+            &second_loopback_host(&server.uri()),
+            fixture.bundle(),
+            fixture.engine(),
+            fixture.profile.chain_id.caip2_str(),
+        )
+        .await;
+    assert!(matches!(mainnet, Err(SaError::MainnetWriteForbidden)));
+    assert_eq!(snapshot_tree(fixture._root.path())?, before);
     let result = fixture
         .multicall_on_chain(
             &server.uri(),
@@ -1343,6 +1760,29 @@ async fn multicall_chain_mismatch_has_no_side_effects() -> Result<(), Box<dyn st
             "stellar:mainnet",
         )
         .await;
+    // A profile name can have the form of a contract address.
+    let name = contract(0x49);
+    fixture.profile = Profile::builder_testnet_named(&name, "svc", PROFILE, "nonce", PROFILE)
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+    let engine = PolicyEngineV1::new(
+        PolicyDocument {
+            version: 1,
+            scope: ScopeId::AllProfiles,
+            rules: Vec::new(),
+            signature: None,
+        },
+        name,
+    );
+    let protected = fixture
+        .multicall_with_policy(&server.uri(), fixture.bundle(), Arc::new(engine))
+        .await;
+    assert!(
+        matches!(&protected, Err(SaError::MulticallFailed { phase: "policy_gate", redacted_reason, .. })
+            if redacted_reason == "profile.protected_writes_unavailable: this route supports no protected profile"),
+        "{protected:?}"
+    );
+    assert_eq!(fixture.signer.inner.key_accesses(), 0);
     let requests = server
         .received_requests()
         .await
@@ -1502,6 +1942,39 @@ async fn allow_opaque_signing_admits_an_unvalued_call() {
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
+/// A resource fee above the limit, which both endpoints report, refuses the
+/// bundle at phase `simulate` with the code and the reason; the denied row
+/// holds the code and the phase.
+#[tokio::test]
+#[serial]
+async fn a_resource_fee_above_the_limit_names_the_code_and_the_reason() {
+    let fixture = Fixture::new();
+    let (server, sends, _) = rpc("SUCCESS").await;
+    let mut simulation =
+        rpc_helpers::build_simulate_response(&ScVal::Void.to_xdr_base64(Limits::none()).unwrap());
+    simulation["minResourceFee"] = json!("10000001");
+    Mock::given(wiremock::matchers::body_partial_json(
+        json!({"method": "simulateTransaction"}),
+    ))
+    .respond_with(stellar_agent_test_support::EchoIdResponder::new(simulation))
+    .with_priority(1)
+    .mount(&server)
+    .await;
+    let error = fixture.multicall(&server.uri()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "multicall bundle failed at phase 'simulate': submit error: sa.deployment_failed: \
+         smart-account operation failed at phase simulate: multicall_bundle simulation: the \
+         minimum resource fee exceeds the wallet's ceiling of 10000000 stroops"
+    );
+    let rows = fixture.rows("sa_multicall_bundle_denied");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["deny_wire_code"], "multicall.sa.deployment_failed");
+    assert_eq!(rows[0]["refusal_phase"], "simulate");
+    assert!(!rows[0].to_string().contains("stroops"), "{}", rows[0]);
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+}
+
 /// A simulated `exec` subtree that carries a transfer after the declared
 /// calls is refused by the declared sub-invocation check before anything is
 /// signed: the bundle reports the divergence at phase `sign` and writes the
@@ -1519,7 +1992,8 @@ async fn a_simulated_transfer_outside_the_bundle_is_refused() {
                 phase: "sign",
                 redacted_reason,
                 post_submit_kind: None,
-            } if redacted_reason == "submit error: simulation.divergence.auth_contexts"
+            } if redacted_reason
+                .starts_with("submit error: simulation.divergence.auth_contexts: simulation divergence: ")
         ),
         "{error:?}"
     );
@@ -1581,7 +2055,7 @@ async fn repeated_signed_resimulation_failure_cannot_exceed_cap() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn the_entry_guard_is_free_at_every_signer_rpc_and_writer_call() {
     use stellar_agent_core::policy::state_lock::WindowStoreLock;
@@ -1624,6 +2098,7 @@ async fn the_entry_guard_is_free_at_every_signer_rpc_and_writer_call() {
             source_only: false,
             on_signed_or_send: Some(observer(Arc::clone(&rpc_calls))),
             seen,
+            exec_return: None,
         })
         .mount(&server)
         .await;
@@ -1669,16 +2144,11 @@ async fn cap_refusal_precedes_any_signed_authorization() {
                 source_only: true,
                 on_signed_or_send: None,
                 seen: Arc::clone(&seen),
+                exec_return: None,
             })
             .mount(&server)
             .await;
-        let tool = if case == "cancel" {
-            "stellar_smart_account_timelock_cancel"
-        } else if case == "execute" {
-            "stellar_smart_account_timelock_execute"
-        } else {
-            "stellar_smart_account_timelock_schedule"
-        };
+        let tool = timelock_tool(case);
         let criterion: Box<dyn stellar_agent_core::policy::v1::criteria::Criterion> =
             Box::new(RateLimitCriterion::new(Window::parse("1m").unwrap(), 1));
         let engine = PolicyEngineV1::new(
@@ -1714,102 +2184,9 @@ async fn cap_refusal_precedes_any_signed_authorization() {
             .record_and_persist(&fixture.profile, count.entries())
             .unwrap();
         let before = std::fs::read(window.path()).ok();
-        let result = if case == "cancel" {
-            let admission = stellar_agent_network::NoValueAdmission::new(
-                fixture.profile.clone(),
-                PROFILE,
-                count,
-            )
-            .unwrap();
-            stellar_agent_smart_account::timelock::cancel(
-                stellar_agent_smart_account::timelock::TimelockCancelArgs::builder()
-                    .timelock_contract_strkey(&contract(0x49))
-                    .operation_id(
-                        &stellar_agent_smart_account::timelock::TimelockOperationId::from_bytes(
-                            [0x46; 32],
-                        ),
-                    )
-                    .signer(&fixture.signer)
-                    .primary_rpc_url(&server.uri())
-                    .secondary_rpc_url(&second_loopback_host(&server.uri()))
-                    .network_passphrase(PASSPHRASE)
-                    .audit_writer(&fixture.audit)
-                    .request_id("cap-cancel")
-                    .intent_admission(&admission)
-                    .build(),
-            )
-            .await
-            .map(|_| ())
-        } else {
-            let entries = if case == "missing_sizing" {
-                vec![]
-            } else {
-                count.entries().to_vec()
-            };
-            let recorder = WalletSubmissionRecorder::new(
-                &fixture.profile,
-                PROFILE,
-                tool,
-                Some("stellar:testnet".into()),
-                stellar_agent_core::audit_log::PolicyDecision::Allow,
-                vec![],
-                entries,
-                ReceiptStore::open(PROFILE).unwrap(),
-                window.clone(),
-                Some(Arc::clone(&fixture.audit)),
-                None,
-                "cap-schedule",
-                now,
-            );
-            let recorder = if case == "missing_sizing" {
-                recorder
-            } else {
-                recorder.with_signing_sizing(count)
-            };
-            if case == "execute" {
-                stellar_agent_smart_account::timelock::execute(
-                    stellar_agent_smart_account::timelock::TimelockExecuteArgs::builder()
-                        .timelock_contract_strkey(&contract(0x49))
-                        .target_strkey(&contract(0x47))
-                        .function("transfer")
-                        .salt([0x50; 32])
-                        .signer(&fixture.signer)
-                        .primary_rpc_url(&server.uri())
-                        .secondary_rpc_url(&second_loopback_host(&server.uri()))
-                        .network_passphrase(PASSPHRASE)
-                        .audit_writer(&fixture.audit)
-                        .request_id("cap-execute")
-                        .expected_operation_id(
-                            &stellar_agent_smart_account::timelock::TimelockOperationId::from_bytes(
-                                [0x46; 32],
-                            ),
-                        )
-                        .submission_recorder(&recorder)
-                        .build(),
-                )
-                .await
-                .map(|_| ())
-            } else {
-                stellar_agent_smart_account::timelock::schedule_upgrade(
-                    stellar_agent_smart_account::timelock::TimelockScheduleArgs::builder()
-                        .timelock_contract_strkey(&contract(0x49))
-                        .target_strkey(&contract(0x47))
-                        .function("transfer")
-                        .delay_ledgers(10)
-                        .signer(&fixture.signer)
-                        .primary_rpc_url(&server.uri())
-                        .secondary_rpc_url(&second_loopback_host(&server.uri()))
-                        .network_passphrase(PASSPHRASE)
-                        .audit_writer(&fixture.audit)
-                        .request_id("cap-schedule")
-                        .submission_recorder(&recorder)
-                        .build(),
-                )
-                .await
-                .map(|_| ())
-            }
-        };
-        let error = result.unwrap_err();
+        let TimelockScheduleError { error, operation } =
+            fixture.timelock_error(case, &server, count).await;
+        assert_eq!(operation, None, "{case}: nothing is signed");
         assert_eq!(
             error.wire_code(),
             match case {
@@ -1912,7 +2289,7 @@ async fn seed_observable_intent(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[serial(mainnet_clock)]
+#[serial(clock)]
 #[serial]
 async fn early_observation_precedes_window_gate() {
     use stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion;

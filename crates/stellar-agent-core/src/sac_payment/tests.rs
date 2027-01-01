@@ -67,12 +67,7 @@ fn verify(
     envelope: &TransactionV1Envelope,
     context: &SacPaymentContext,
 ) -> Result<VerifiedSacPayment, WalletError> {
-    verify_sac_payment(
-        &TransactionEnvelope::Tx(envelope.clone())
-            .to_xdr_base64(Limits::none())
-            .unwrap(),
-        context,
-    )
+    verify_sac_payment(&b64(envelope), context)
 }
 
 fn invalid(envelope: &TransactionV1Envelope, context: &SacPaymentContext, case: &str) {
@@ -112,7 +107,7 @@ fn bad_data(envelope: &TransactionV1Envelope, context: &SacPaymentContext, case:
 }
 
 #[test]
-fn b1_context_and_closed_errors() {
+fn context_and_closed_errors() {
     for asset in [
         IntentAsset::Native,
         issued("USD", 3),
@@ -233,7 +228,7 @@ fn b1_context_and_closed_errors() {
 }
 
 #[test]
-fn b1_transfer_shape() {
+fn transfer_shape() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     let mut oversized = good.clone();
@@ -326,7 +321,7 @@ fn b1_transfer_shape() {
 }
 
 #[test]
-fn b1_source_binding() {
+fn source_binding() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     let mut e = good.clone();
@@ -356,7 +351,7 @@ fn b1_source_binding() {
 }
 
 #[test]
-fn b1_amount_bounds() {
+fn amount_bounds() {
     let ctx = context(IntentAsset::Native);
     for amount in [1, i128::from(i64::MAX)] {
         let mut e = fixture(&ctx);
@@ -371,7 +366,7 @@ fn b1_amount_bounds() {
 }
 
 #[test]
-fn b1_asset_and_network_proof() {
+fn asset_and_network_proof() {
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
         for asset in [
             IntentAsset::Native,
@@ -408,7 +403,6 @@ fn b1_asset_and_network_proof() {
                 i.contract_address = ScAddress::Contract(ContractId(Hash([9; 32])))
             });
             invalid(&e, &ctx, "custom contract");
-            invalid(&e, &ctx, "repeat refusal");
             assert!(verify(&good, &ctx).is_ok(), "success after refusal");
         }
     }
@@ -426,7 +420,7 @@ fn b1_asset_and_network_proof() {
 }
 
 #[test]
-fn b1_exact_source_authorization() {
+fn exact_source_authorization() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
     for n in [0, 2] {
@@ -468,7 +462,7 @@ fn b1_exact_source_authorization() {
 }
 
 #[test]
-fn b1_memo_refusal() {
+fn memo_refusal() {
     let ctx = context(IntentAsset::Native);
     assert!(verify(&fixture(&ctx), &ctx).is_ok());
     for memo in [
@@ -487,7 +481,7 @@ fn b1_memo_refusal() {
         );
         assert_eq!(
             error.unwrap().message(),
-            "The network rejects a memo on a contract invocation. Use a W address to carry an id on a network at protocol 30 or later. W payments are not available in this implementation."
+            "The network rejects a memo on a contract invocation. Remove the memo."
         );
     }
 }
@@ -524,15 +518,17 @@ fn contract_keys(envelope: &mut TransactionV1Envelope) -> (LedgerKey, LedgerKey)
 }
 
 fn trustline(code: &str, issuer: u8, payer: u8) -> LedgerKey {
-    let asset = if code.len() <= 4 {
-        let mut bytes = [0; 4];
+    use crate::asset_id::{CLASSIC_ASSET_CODE_SHORT_MAX_LEN, MAX_CLASSIC_ASSET_CODE_LEN};
+
+    let asset = if code.len() <= CLASSIC_ASSET_CODE_SHORT_MAX_LEN {
+        let mut bytes = [0; CLASSIC_ASSET_CODE_SHORT_MAX_LEN];
         bytes[..code.len()].copy_from_slice(code.as_bytes());
         TrustLineAsset::CreditAlphanum4(AlphaNum4 {
             asset_code: AssetCode4(bytes),
             issuer: account(issuer),
         })
     } else {
-        let mut bytes = [0; 12];
+        let mut bytes = [0; MAX_CLASSIC_ASSET_CODE_LEN];
         bytes[..code.len()].copy_from_slice(code.as_bytes());
         TrustLineAsset::CreditAlphanum12(AlphaNum12 {
             asset_code: AssetCode12(bytes),
@@ -568,7 +564,7 @@ fn footprint(envelope: &mut TransactionV1Envelope, ro: Vec<LedgerKey>, rw: Vec<L
 }
 
 #[test]
-fn b1_forward_footprint() {
+fn forward_footprint() {
     for asset in [
         IntentAsset::Native,
         issued("USD", 3),
@@ -705,7 +701,7 @@ fn indices(envelope: &mut TransactionV1Envelope, values: &[u32]) {
 }
 
 #[test]
-fn b1_atomic_restoration_indices() {
+fn atomic_restoration_indices() {
     for asset in [IntentAsset::Native, issued("USD", 3)] {
         let ctx = context(asset);
         let mut e = fixture(&ctx);
@@ -753,7 +749,11 @@ fn b1_atomic_restoration_indices() {
         for key in [account_key(1), trustline("USD", 3, 1), account_key(9)] {
             footprint(&mut e, vec![], vec![key]);
             indices(&mut e, &[0]);
-            bad_data(&e, &ctx, "nonrestorable key index");
+            assert_eq!(
+                validate(&e, &ctx, None, u32::MAX).err().map(|e| e.code()),
+                Some("validation.contract_payment_archived_entry"),
+                "nonrestorable key index"
+            );
         }
         footprint(&mut e, vec![instance], vec![balance]);
         indices(&mut e, &[]);
@@ -765,13 +765,9 @@ fn b1_atomic_restoration_indices() {
 }
 
 #[test]
-fn b1_total_fee_and_inclusion() {
+fn total_fee_and_inclusion() {
     let ctx = context(IntentAsset::Native);
     let good = fixture(&ctx);
-    assert!(
-        validate(&good, &ctx, Some(100), 500_100).is_ok(),
-        "high resource fee inside total cap"
-    );
     assert_eq!(
         validate(&good, &ctx, Some(100), 500_100).unwrap(),
         SacTransferFee {
@@ -832,9 +828,11 @@ fn b1_total_fee_and_inclusion() {
 }
 
 fn b64(envelope: &TransactionV1Envelope) -> String {
-    TransactionEnvelope::Tx(envelope.clone())
-        .to_xdr_base64(Limits::none())
-        .unwrap()
+    xdr(&TransactionEnvelope::Tx(envelope.clone()))
+}
+
+fn xdr(envelope: &TransactionEnvelope) -> String {
+    envelope.to_xdr_base64(Limits::none()).unwrap()
 }
 
 /// A classic envelope from payer `[1; 32]` with the single operation `body`.
@@ -853,28 +851,32 @@ fn classic(body: OperationBody) -> String {
 const PAYER: &str = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
 const RECIPIENT: &str = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
 
+/// The policy facts of [`fixture`] for `asset`, as literals of the transfer.
+fn transfer_args(asset: &str) -> serde_json::Value {
+    serde_json::json!({
+        "source": PAYER,
+        "total_fee_stroops": 500_100,
+        "destination": RECIPIENT,
+        "amount_stroops": "1",
+        "asset": asset,
+        "sequence_number": 77,
+        "memo_kind": "none",
+        "memo": null,
+    })
+}
+
 #[test]
-fn b1_contextual_policy_facts() {
+fn contextual_policy_facts() {
     use crate::envelope_decode::{
-        ClassicMemo, ClassicOperation, decode_authoritative_args, decode_pay_args_with_context,
+        ClassicMemo, ClassicOperation, EnvelopeDecodeError, decode_authoritative_args,
+        decode_pay_args_with_context,
     };
     let native = context(IntentAsset::Native);
     let good = fixture(&native);
-    let args = decode_pay_args_with_context(&b64(&good), Some(&native)).unwrap();
-    assert_eq!(
-        args,
-        serde_json::json!({
-            "source": PAYER,
-            "total_fee_stroops": 500_100,
-            "destination": RECIPIENT,
-            "amount_stroops": "1",
-            "asset": "XLM",
-            "sequence_number": 77,
-            "memo_kind": "none",
-            "memo": null,
-        }),
-        "authoritative facts"
-    );
+    let args = decode_pay_args_with_context(&b64(&good), Some(&native))
+        .unwrap()
+        .unwrap();
+    assert_eq!(args, transfer_args("XLM"), "authoritative facts");
     let payment = verify(&good, &native).unwrap();
     assert_eq!(payment.policy_args(), args);
     let summary = payment.summary();
@@ -899,7 +901,9 @@ fn b1_contextual_policy_facts() {
         "summary"
     );
     let usd = context(issued("USD", 3));
-    let issued_args = decode_pay_args_with_context(&b64(&fixture(&usd)), Some(&usd)).unwrap();
+    let issued_args = decode_pay_args_with_context(&b64(&fixture(&usd)), Some(&usd))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         issued_args["asset"],
         format!(
@@ -952,27 +956,24 @@ fn b1_contextual_policy_facts() {
         amount: 5,
     });
     let classic_payment = classic(payment_op);
-    assert_eq!(
-        decode_pay_args_with_context(&classic_payment, None).unwrap(),
-        decode_authoritative_args(&classic_payment, "stellar_pay_commit").unwrap(),
-        "classic decoding without context"
-    );
-    assert_eq!(
-        decode_pay_args_with_context(&classic_payment, Some(&native))
-            .unwrap_err()
-            .code(),
-        INVALID,
-        "classic payment with context"
-    );
+    for context in [None, Some(&native)] {
+        assert_eq!(
+            decode_pay_args_with_context(&classic_payment, context)
+                .unwrap()
+                .unwrap(),
+            decode_authoritative_args(&classic_payment, "stellar_pay_commit").unwrap(),
+            "a classic payment decodes the same with and without a context"
+        );
+    }
     let create = classic(OperationBody::CreateAccount(CreateAccountOp {
         destination: account(2),
         starting_balance: 5,
     }));
-    assert_eq!(
-        decode_pay_args_with_context(&create, None)
-            .unwrap_err()
-            .code(),
-        "protocol.xdr_codec_failed",
+    assert!(
+        matches!(
+            decode_pay_args_with_context(&create, None),
+            Ok(Err(EnvelopeDecodeError::OperationKindMismatch { .. }))
+        ),
         "other operations stay classic decode failures"
     );
 }
@@ -1050,8 +1051,11 @@ fn contract_summary_wire_facts() {
 struct ObservedBalance(i64);
 
 impl crate::policy::v1::AccountReservesView for ObservedBalance {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, crate::policy::v1::AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, crate::policy::v1::AccountReserveLookupError> {
@@ -1126,7 +1130,7 @@ fn decide(criterion: &str, args: &serde_json::Value, balance: i64) -> crate::pol
 /// whole transaction fee counts against the floor.
 #[test]
 #[serial_test::serial]
-fn b1_contextual_policy_decisions() {
+fn contextual_policy_decisions() {
     use crate::policy::Decision;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -1163,13 +1167,14 @@ fn b1_contextual_policy_decisions() {
         "full fee crosses the floor"
     );
     let reserve = "{ kind = \"minimum_reserve\", margin_stroops = 0 }";
+    let exact_reserve = 2 * crate::protocol_consts::BASE_RESERVE_STROOPS + 1 + 500_100;
     assert_eq!(
-        decide(reserve, &args, exact),
+        decide(reserve, &args, exact_reserve),
         Decision::Allow,
         "reserve equality"
     );
     assert!(
-        matches!(decide(reserve, &args, exact - 1), Decision::Deny(_)),
+        matches!(decide(reserve, &args, exact_reserve - 1), Decision::Deny(_)),
         "full fee crosses reserve"
     );
 }
@@ -1177,7 +1182,7 @@ fn b1_contextual_policy_decisions() {
 /// A contract payment record shows only its verified envelope facts: any
 /// stored fact, context, digest or envelope that disagrees refuses.
 #[test]
-fn b1_contextual_reopen_refuses_tampering() {
+fn contextual_reopen_refuses_tampering() {
     use crate::approval::{ApprovalKind, attest::classic_entry_summary};
     let native = context(IntentAsset::Native);
     let entry = crate::approval::fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
@@ -1246,78 +1251,117 @@ fn b1_contextual_reopen_refuses_tampering() {
 
 #[test]
 fn payment_surfaces_refuse_contract_payments() {
-    const UNAVAILABLE: &str = "validation.contract_payment_unavailable";
     const MEMO: &str = "validation.contract_payment_memo_unsupported";
-    let destination = |text: &str, memo| refuse_contract_destination(text, memo).err();
+    assert_eq!(refuse_contract_destination(RECIPIENT, false), Ok(()), "C");
     assert_eq!(
-        destination(RECIPIENT, false),
-        Some(SacPaymentError::Unavailable),
-        "C"
-    );
-    assert_eq!(
-        destination(RECIPIENT, true),
-        Some(SacPaymentError::MemoUnsupported),
+        refuse_contract_destination(RECIPIENT, true),
+        Err(SacPaymentError::MemoUnsupported),
         "C memo"
     );
     for other in [PAYER, &RECIPIENT.to_lowercase(), "", "W"] {
         assert_eq!(
-            destination(other, true),
-            None,
+            refuse_contract_destination(other, true),
+            Ok(()),
             "{other:?} keeps its own checks"
         );
     }
-    let transfer = |envelope: &str, context: Option<&SacPaymentContext>| {
-        refuse_contract_transfer(envelope, context)
-            .err()
-            .map(|reason| reason.code())
+    let classify = |envelope: &str, context: Option<&SacPaymentContext>| {
+        verify_contract_call(envelope, context)
+            .map(|payment| payment.map(|payment| payment.policy_args()))
+            .map_err(|reason| reason.code())
     };
-    for asset in [IntentAsset::Native, issued("USD", 7)] {
+    let usd_text = format!("USD:{}", stellar_strkey::ed25519::PublicKey([7; 32]));
+    for (asset, asset_text) in [
+        (IntentAsset::Native, "XLM"),
+        (issued("USD", 7), usd_text.as_str()),
+    ] {
         let ctx = context(asset);
+        let good = fixture(&ctx);
         assert_eq!(
-            transfer(&b64(&fixture(&ctx)), Some(&ctx)),
-            Some(UNAVAILABLE),
+            classify(&b64(&good), Some(&ctx)),
+            Ok(Some(transfer_args(asset_text))),
             "verified"
         );
-        assert_eq!(
-            transfer(&b64(&fixture(&ctx)), None),
-            Some(INVALID),
-            "no context"
-        );
-        let mut memo = fixture(&ctx);
+        assert_eq!(classify(&b64(&good), None), Err(INVALID), "no context");
+        let mut memo = good;
         memo.tx.memo = Memo::Id(1);
-        assert_eq!(transfer(&b64(&memo), Some(&ctx)), Some(MEMO), "memo");
+        assert_eq!(classify(&b64(&memo), Some(&ctx)), Err(MEMO), "memo");
     }
     let native = context(IntentAsset::Native);
     let usd = context(issued("USD", 7));
-    assert_eq!(
-        transfer(&b64(&fixture(&native)), Some(&usd)),
-        Some(INVALID),
-        "wrong asset"
-    );
-    let mut custom = fixture(&native);
+    let good = fixture(&native);
+    let mut custom = good.clone();
     edit_invoke(&mut custom, |invoke| {
         invoke.contract_address = ScAddress::Contract(ContractId(Hash([9; 32])));
     });
-    assert_eq!(
-        transfer(&b64(&custom), Some(&native)),
-        Some(INVALID),
-        "custom token"
-    );
-    let payment = classic(OperationBody::Payment(PaymentOp {
-        destination: MuxedAccount::Ed25519(Uint256([2; 32])),
-        asset: Asset::Native,
-        amount: 5,
-    }));
-    assert_eq!(
-        transfer(&payment, Some(&native)),
-        None,
-        "classic payment passes"
-    );
-    assert_eq!(
-        transfer("not xdr", None),
-        None,
-        "undecodable keeps its classic error"
-    );
+    let mut function = good.clone();
+    edit_invoke(&mut function, |invoke| {
+        invoke.function_name = ScSymbol("approve".try_into().unwrap());
+    });
+    let payment = Operation {
+        source_account: None,
+        body: OperationBody::Payment(PaymentOp {
+            destination: MuxedAccount::Ed25519(Uint256([2; 32])),
+            asset: Asset::Native,
+            amount: 5,
+        }),
+    };
+    let mut extra = good.clone();
+    extra.tx.operations = vec![payment.clone(), good.tx.operations[0].clone()]
+        .try_into()
+        .unwrap();
+    let v0 = |operations| {
+        xdr(&TransactionEnvelope::TxV0(TransactionV0Envelope {
+            tx: TransactionV0 {
+                source_account_ed25519: Uint256([1; 32]),
+                fee: 100,
+                seq_num: SequenceNumber(77),
+                time_bounds: None,
+                memo: Memo::None,
+                operations,
+                ext: TransactionV0Ext::V0,
+            },
+            signatures: VecM::default(),
+        }))
+    };
+    let bump = |inner: &TransactionV1Envelope| {
+        xdr(&TransactionEnvelope::TxFeeBump(
+            FeeBumpTransactionEnvelope {
+                tx: FeeBumpTransaction {
+                    fee_source: MuxedAccount::Ed25519(Uint256([1; 32])),
+                    fee: 1_000_200,
+                    inner_tx: FeeBumpTransactionInnerTx::Tx(inner.clone()),
+                    ext: FeeBumpTransactionExt::V0,
+                },
+                signatures: VecM::default(),
+            },
+        ))
+    };
+    for (envelope, context, case) in [
+        (b64(&good), &usd, "wrong asset"),
+        (b64(&custom), &native, "custom token"),
+        (b64(&function), &native, "other function"),
+        (b64(&extra), &native, "extra operation"),
+        (v0(good.tx.operations.clone()), &native, "v0 transaction"),
+        (bump(&good), &native, "fee bump"),
+        (
+            "A".repeat(crate::envelope_decode::MAX_ENVELOPE_BASE64_LEN + 1),
+            &native,
+            "oversize",
+        ),
+    ] {
+        assert_eq!(classify(&envelope, Some(context)), Err(INVALID), "{case}");
+    }
+    let mut classic_inner = good.clone();
+    classic_inner.tx.operations = vec![payment.clone()].try_into().unwrap();
+    for (envelope, case) in [
+        (classic(payment.body.clone()), "classic payment"),
+        (v0(vec![payment].try_into().unwrap()), "classic v0"),
+        (bump(&classic_inner), "classic fee bump"),
+        ("not xdr".to_owned(), "undecodable text"),
+    ] {
+        assert_eq!(classify(&envelope, Some(&native)), Ok(None), "{case}");
+    }
 }
 
 #[test]

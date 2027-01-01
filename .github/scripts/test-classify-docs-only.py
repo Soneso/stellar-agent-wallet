@@ -15,9 +15,9 @@ SCRIPT = Path(__file__).with_name("classify-docs-only.py")
 BASE_FILES = {
     "README.md": "readme\n",
     "Cargo.toml": "[workspace]\n",
-    "docs/maintainers/building.md": "building\n",
+    "docs/guide.md": "guide\n",
     "changelog.d/README.md": "fragments\n",
-    "skills/stellar-agent-wallet/references/cli-reference.md": "reference\n",
+    "skills/stellar-agent-wallet/references/trading.md": "reference\n",
     "skills/stellar-agent-wallet.zip": "archive\n",
     "crates/core/src/lib.rs": "pub fn f() {}\n",
     ".github/workflows/ci.yml": "name: CI\n",
@@ -32,13 +32,13 @@ CASES = [
     ("unknown path", "next", {"unknown.txt": "edit\n"}, [], "false"),
     ("source deletion", "next", {"crates/core/src/lib.rs": None, "docs/new.md": "new\n"}, [], "false"),
     ("mixed docs and script", "next",
-     {"docs/maintainers/building.md": "edit\n", ".github/scripts/tool.py": "edit\n"}, [], "false"),
+     {"docs/guide.md": "edit\n", ".github/scripts/tool.py": "edit\n"}, [], "false"),
     ("script renamed into source", "next", {},
      [(".github/scripts/tool.py", "crates/core/src/guide.rs")], "false"),
     *((f"Rust input {name}", "next", {f".github/scripts/{name}": "edit\n"}, [], "false")
       for name in ("check-proof-matrix.py", "proof-matrix.toml", "rebuild-vendored-wasm.sh",
                    "classify-docs-only.py", "changed_paths.py", "docs_paths.py", "ci-result.py")),
-    ("docs only", "next", {"docs/maintainers/building.md": "edit\n", "docs/new.md": "new\n"}, [], "true"),
+    ("docs only", "next", {"docs/guide.md": "edit\n", "docs/new.md": "new\n"}, [], "true"),
     ("root README.md only", "next", {"README.md": "edit\n"}, [], "true"),
     ("PR template only", "next", {".github/PULL_REQUEST_TEMPLATE.md": "edit\n"}, [], "true"),
     ("PR template and doc", "next",
@@ -49,7 +49,7 @@ CASES = [
     ("other workflow", "next", {".github/workflows/x.yml": "name: x\n"}, [], "false"),
     ("changelog.d only", "next", {"changelog.d/topic.changed.md": "- Entry.\n"}, [], "true"),
     ("skill reference only", "next",
-     {"skills/stellar-agent-wallet/references/cli-reference.md": "edit\n"}, [], "true"),
+     {"skills/stellar-agent-wallet/references/trading.md": "edit\n"}, [], "true"),
     ("one .rs file", "next", {"docs/new.md": "new\n", "crates/core/src/lib.rs": "pub fn g() {}\n"}, [],
      "false"),
     ("workflow file", "next", {".github/workflows/ci.yml": "name: CI2\n"}, [], "false"),
@@ -60,7 +60,9 @@ CASES = [
     ("source renamed into docs", "next", {}, [("crates/core/src/lib.rs", "docs/lib.md")], "false"),
     ("docs renamed into source", "next", {}, [("README.md", "crates/core/src/guide.rs")], "false"),
     ("nested changelog.d path", "next", {"changelog.d/sub/entry.md": "- Entry.\n"}, [], "false"),
-    ("other skill", "next", {"skills/README.md": "edit\n"}, [], "false"),
+    ("skills overview", "next", {"skills/README.md": "edit\n"}, [], "true"),
+    ("maintainer skill", "next", {".agents/skills/maintaining/SKILL.md": "new\n"}, [], "true"),
+    ("other agent file", "next", {".agents/notes.md": "new\n"}, [], "false"),
 ]
 
 
@@ -68,7 +70,7 @@ def git(root, *args):
     env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                GIT_AUTHOR_EMAIL="fixture", GIT_COMMITTER_EMAIL="fixture",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True, encoding="utf-8",
                           env=env).stdout.strip()
 
 
@@ -79,7 +81,7 @@ def write(root, files):
         if body is None:
             path.unlink()
         else:
-            path.write_text(body)
+            path.write_text(body, encoding="utf-8", newline="\n")
 
 
 def classify(root, environ):
@@ -87,7 +89,8 @@ def classify(root, environ):
            if key not in ("EVENT_NAME", "BASE_REF", "BASE_SHA", "HEAD_SHA", "REF",
                           "BEFORE_SHA", "AFTER_SHA", "FORCED")}
     env.update(environ)
-    result = subprocess.run([sys.executable, str(SCRIPT.resolve())], cwd=root, capture_output=True, text=True,
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run([sys.executable, str(SCRIPT.resolve())], cwd=root, capture_output=True, text=True, encoding="utf-8",
                             env=env, check=False)
     return result.returncode, result.stdout
 
@@ -136,7 +139,9 @@ def main():
                         assert module.classify({})[:2] == (False, True), paths
                 print(f"ok   protected {name}")
             for paths, expected in (([".github/scripts/tool.py"], (False, False)),
-                                    (["docs/guide.md"], (True, False))):
+                                    (["src/guide.md"], (False, True)),
+                                    (["docs/code.rs"], (False, True)),
+                                    (["docs/../code.md"], (False, True))):
                 with patch.object(module, "collect", return_value=(paths, "fixture")):
                     assert module.classify({})[:2] == expected, paths
         if selected in (None, "unexpected exception"):

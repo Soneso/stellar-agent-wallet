@@ -1,19 +1,15 @@
-//! The exclusive and shared locks over a toolsets directory.
+//! Advisory locks on a toolsets directory and on the installation's pin key.
 //!
-//! Install and uninstall change a toolset's directory and its pin record.
-//! Each runs under one exclusive advisory lock on
-//! `<toolsets_root>/.toolsets.lock`, so processes never interleave those steps.
-//! A reader that must see one installation unchanged holds a shared lock on
-//! the same file, which excludes the exclusive lock.
-//! The CLI holds a separate installation-wide lock while reading or minting
-//! the pin key. The lock order is the toolsets-root lock first, then the
-//! installation pin-key lock.
-//! The guard unlocks before closing its handle, so a descriptor copy
-//! inherited by a spawned child cannot keep the lock held.
+//! Install and uninstall take the exclusive lock on
+//! `<toolsets_root>/.toolsets.lock`. A reader that must see one installation
+//! unchanged takes the shared lock.
 //!
-//! The lock file is a regular file, and the runtime's toolset listing skips
-//! it by name.  Nothing reads the lock file's bytes while the lock is held:
-//! on Windows a held lock blocks every other handle's reads of the file.
+//! No code reads the lock file's content: on Windows a held lock blocks reads
+//! through other handles.
+//!
+//! The guards hold a [`HeldFileLock`], which unlocks before it closes the file.
+//! Closing alone would keep the lock while a child process has a copy of the
+//! handle.
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -24,18 +20,19 @@ use stellar_agent_core::policy::state_lock::{LOCK_ATTEMPTS, LOCK_RETRY_DELAY};
 use crate::ToolsetInstallError;
 pub use stellar_agent_core::profile::schema::TOOLSET_PIN_KEY_LOCK_FILE_NAME;
 
-/// File name of the lock file inside the toolsets root.
+/// Name of the lock file inside the toolsets directory.
 pub const TOOLSETS_LOCK_FILE_NAME: &str = ".toolsets.lock";
 
-/// An exclusive advisory lock over one toolsets directory.
+/// Mode of a created lock file: only the owner can read and write it.
+#[cfg(unix)]
+const LOCK_FILE_MODE: u32 = 0o600;
+
+/// The exclusive lock of one toolsets directory, released when dropped.
 ///
-/// Acquired with [`lock_toolsets`] and released when dropped. The guard records
-/// the root it was taken on, and [`crate::install_toolset`] and
-/// [`crate::uninstall_toolset`] refuse a guard of another root.
+/// [`crate::install_toolset`] and [`crate::uninstall_toolset`] refuse a lock that
+/// was taken on another path.
 pub struct ToolsetsLock {
-    /// The guard releases the lock before closing the file handle.
     _file: HeldFileLock,
-    /// The toolsets root the lock was taken on.
     root: PathBuf,
 }
 
@@ -46,13 +43,10 @@ impl std::fmt::Debug for ToolsetsLock {
 }
 
 impl ToolsetsLock {
-    /// The toolsets root this lock was taken on.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Refuses unless this lock was taken on `toolsets_root`.
+    /// Refuses a lock that was taken on another path.
+    ///
+    /// The paths are compared by components and not resolved, so two paths to one
+    /// directory can differ.
     pub(crate) fn check_root(&self, toolsets_root: &Path) -> Result<(), ToolsetInstallError> {
         if self.root == toolsets_root {
             Ok(())
@@ -64,20 +58,18 @@ impl ToolsetsLock {
     }
 }
 
-/// Takes the exclusive lock of `toolsets_root`, creating the directory and
-/// the lock file when absent.
+/// Takes the exclusive lock of `toolsets_root`.
 ///
-/// A lock held by another process or handle is retried
-/// [`LOCK_ATTEMPTS`] times, [`LOCK_RETRY_DELAY`] apart, the bound the
-/// policy window-state lock uses; a lock still held after the last attempt
-/// refuses with [`ToolsetInstallError::Busy`].
+/// Creates the directory and the lock file when they are absent. While the lock
+/// is held elsewhere, it makes up to [`LOCK_ATTEMPTS`] attempts,
+/// [`LOCK_RETRY_DELAY`] apart.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Busy`]: the lock stays held through the last
-///   attempt.
+/// - [`ToolsetInstallError::Busy`]: another handle still holds the lock, shared
+///   or exclusive, at the last attempt.
 /// - [`ToolsetInstallError::Io`]: the directory or the lock file cannot be
-///   created or opened, or the lock call fails for another reason.
+///   created or opened, or the lock call fails.
 pub fn lock_toolsets(toolsets_root: &Path) -> Result<ToolsetsLock, ToolsetInstallError> {
     std::fs::create_dir_all(toolsets_root).map_err(ToolsetInstallError::from_io)?;
 
@@ -91,13 +83,11 @@ pub fn lock_toolsets(toolsets_root: &Path) -> Result<ToolsetsLock, ToolsetInstal
     })
 }
 
-/// A shared advisory lock over one toolsets directory, released when dropped.
+/// A shared lock of one toolsets directory, released when dropped.
 ///
-/// Shared locks coexist; while one lives, [`lock_toolsets`] cannot take the
-/// exclusive lock, so no install, forced reinstall, or uninstall changes the
-/// root. This guard cannot stand in for a [`ToolsetsLock`].
+/// While it lives, [`lock_toolsets`] fails, so no install or uninstall changes
+/// the directory. Several shared locks can exist at once.
 pub struct ToolsetsReadLock {
-    /// The guard releases the lock before closing the file handle.
     _file: HeldFileLock,
 }
 
@@ -107,10 +97,10 @@ impl std::fmt::Debug for ToolsetsReadLock {
     }
 }
 
-/// Takes the shared lock of an existing `toolsets_root` without blocking,
-/// creating the lock file when absent. The root itself is never created.
+/// Takes the shared lock of an existing `toolsets_root`, in a single attempt.
 ///
-/// Returns `Ok(None)` when `toolsets_root` does not exist.
+/// Creates the lock file when it is absent. Returns `Ok(None)` when the
+/// directory does not exist.
 ///
 /// # Errors
 ///
@@ -124,19 +114,19 @@ pub fn lock_toolsets_shared(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(LOCK_FILE_MODE);
     }
     shared_lock(toolsets_root, &options)
 }
 
-/// Takes the shared lock of `toolsets_root` without blocking, opening only
-/// an existing lock file. Creates nothing.
+/// Takes the shared lock of `toolsets_root` without creating anything.
 ///
-/// Returns `Ok(None)` when the root or its lock file does not exist.
+/// Returns `Ok(None)` when the directory or its lock file does not exist. The
+/// caller then holds no lock.
 ///
 /// # Errors
 ///
-/// As [`lock_toolsets_shared`].
+/// The errors of [`lock_toolsets_shared`].
 pub fn lock_existing_toolsets_shared(
     toolsets_root: &Path,
 ) -> Result<Option<ToolsetsReadLock>, ToolsetInstallError> {
@@ -159,21 +149,23 @@ fn shared_lock(
     }
 }
 
-/// An exclusive installation pin-key lock, held until dropped.
+/// The exclusive lock on the installation's pin key, released when dropped.
 #[derive(Debug)]
 pub struct InstallationPinKeyLock {
     _file: HeldFileLock,
 }
 
-/// Locks the installation pin-key read-or-mint at `lock_path`.
+/// Takes the lock under which an install reads or mints the pin key.
 ///
-/// The caller holds the toolsets-root lock before taking this lock.
-/// Contention uses the same retry bound as [`lock_toolsets`].
+/// All toolsets directories of an installation share one pin key. Without this
+/// lock, two installs into different directories could each mint one. Take the
+/// lock of [`lock_toolsets`] first, so that installs lock in one order.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::PinKeyBusy`] if every attempt finds the lock held.
-/// - [`ToolsetInstallError::Io`] if the lock file cannot be opened.
+/// - [`ToolsetInstallError::PinKeyBusy`]: the lock is still held at the last of
+///   [`LOCK_ATTEMPTS`] attempts.
+/// - [`ToolsetInstallError::Io`]: the lock file cannot be opened or locked.
 pub fn lock_installation_pin_key(
     lock_path: &Path,
 ) -> Result<InstallationPinKeyLock, ToolsetInstallError> {
@@ -187,7 +179,7 @@ fn lock_file(path: &Path, busy: ToolsetInstallError) -> Result<HeldFileLock, Too
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(LOCK_FILE_MODE);
     }
     let mut made = 0;
     loop {
@@ -213,6 +205,14 @@ mod tests {
     )]
 
     use super::*;
+
+    /// The created lock file is readable and writable by its owner only.
+    #[cfg(unix)]
+    fn assert_owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -244,6 +244,8 @@ mod tests {
             root.join(TOOLSETS_LOCK_FILE_NAME).is_file(),
             "the first lock must create the lock file"
         );
+        #[cfg(unix)]
+        assert_owner_only(&root.join(TOOLSETS_LOCK_FILE_NAME));
 
         let started = std::time::Instant::now();
         let err = lock_toolsets(&root).unwrap_err();
@@ -272,6 +274,10 @@ mod tests {
         let second = lock_toolsets_shared(&root).unwrap().unwrap();
         let err = lock_toolsets(&root).unwrap_err();
         assert!(matches!(err, ToolsetInstallError::Busy), "{err:?}");
+        assert!(
+            err.to_string().contains("a toolset invocation holds"),
+            "the text must name the reader as a possible holder: {err}"
+        );
         drop(first);
         let err = lock_toolsets(&root).unwrap_err();
         assert!(matches!(err, ToolsetInstallError::Busy), "{err:?}");
@@ -297,6 +303,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         drop(lock_toolsets_shared(&root).unwrap().unwrap());
         assert!(root.join(TOOLSETS_LOCK_FILE_NAME).is_file());
+        #[cfg(unix)]
+        assert_owner_only(&root.join(TOOLSETS_LOCK_FILE_NAME));
         assert!(lock_existing_toolsets_shared(&root).unwrap().is_some());
     }
 
@@ -304,7 +312,6 @@ mod tests {
     fn a_lock_on_another_root_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
         let lock = lock_toolsets(&dir.path().join("a")).unwrap();
-        assert_eq!(lock.root(), dir.path().join("a"));
         lock.check_root(&dir.path().join("a")).unwrap();
         let err = lock.check_root(&dir.path().join("b")).unwrap_err();
         assert!(

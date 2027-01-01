@@ -59,13 +59,7 @@ impl ClassicInputs {
     pub(super) fn observations(&self) -> Result<Vec<Observation>, WalletError> {
         use WitnessEntry as K;
         let mut out = Vec::new();
-        let source = match self {
-            Self::Pay(v) => &v.source,
-            Self::CreateAccount(v) => &v.source,
-            Self::Trustline(v) => &v.source,
-            Self::Claim(v) => &v.source,
-            Self::PoolInit(v) => &v.funder,
-        };
+        let source = self.source();
         out.push(Observation {
             kind: if matches!(self, Self::PoolInit(_)) {
                 K::FunderAccount
@@ -75,6 +69,9 @@ impl ClassicInputs {
             key: account_key(&source.account_id)?,
             value: Observed::Account(source.clone()),
         });
+        if let Some(trustline) = self.trustline() {
+            out.push(trustline_observation(trustline)?);
+        }
         match self {
             Self::Pay(v) => {
                 out.push(Observation {
@@ -96,20 +93,14 @@ impl ClassicInputs {
                         value: Observed::Memo(required),
                     });
                 }
-                if let Some(t) = &v.trustline {
-                    out.push(trustline_observation(t)?);
-                }
             }
-            Self::CreateAccount(_) => {}
+            Self::ContractPay(_) | Self::CreateAccount(_) => {}
             Self::Trustline(v) => out.push(Observation {
                 kind: K::IssuerAccount,
                 key: account_key(&v.issuer.account_id)?,
                 value: Observed::Issuer(v.issuer.clone()),
             }),
             Self::Claim(v) => {
-                if let Some(t) = &v.trustline {
-                    out.push(trustline_observation(t)?);
-                }
                 if let Some(b) = &v.balance {
                     out.push(Observation {
                         kind: K::ClaimableBalance,
@@ -137,6 +128,8 @@ impl ClassicInputs {
     }
 }
 
+/// The distinct keys to request. A payment to oneself observes one account
+/// twice, and [`compare_answer`] refuses a repeated entry.
 pub(super) fn keys(observations: &[Observation]) -> Vec<LedgerKey> {
     let mut keys = Vec::new();
     for observation in observations {
@@ -163,6 +156,11 @@ fn data_matches_key(key: &LedgerKey, data: &LedgerEntryData) -> bool {
     }
 }
 
+/// Compares the oracle's entries with the observations and returns its ledger.
+///
+/// An entry nobody requested, a repeated entry, and an entry whose data names
+/// another key make the answer invalid, so the oracle cannot present one
+/// account's data as another's. A missing entry counts as absent.
 pub(super) fn compare_answer(
     observations: &[Observation],
     requested: &[LedgerKey],
@@ -246,6 +244,12 @@ fn compare(
             }
             check!(NativeBalance, primary.native_balance, oracle.native_balance);
             check!(SubentryCount, primary.subentry_count, oracle.subentry_count);
+            check!(NetSponsoring, primary.net_sponsoring, oracle.net_sponsoring);
+            check!(
+                SellingLiabilities,
+                primary.selling_liabilities,
+                oracle.selling_liabilities
+            );
             check!(Flags, primary.flags, oracle.flags);
         }
         Observed::Trustline(primary) => {
@@ -310,6 +314,7 @@ fn compare(
                 None => None,
                 _ => return Err(invalid()),
             };
+            // The SEP-29 flag has its own code, `network.rpc_divergence`.
             if *primary != normalise_memo_required(&raw) {
                 return Err(NetworkError::RpcDivergence {
                     context: "SEP-29 config.memo_required".to_owned(),
@@ -339,6 +344,9 @@ mod tests {
     use std::time::Duration;
     use stellar_agent_core::{asset_id::CanonicalAsset, profile::caip2::TESTNET_PASSPHRASE};
     use stellar_agent_test_support::EchoIdResponder;
+    use stellar_agent_test_support::timing::{
+        AnswerHolds, ClockHold, HeldStep, drive_held_answers,
+    };
     use stellar_xdr::*;
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -356,6 +364,18 @@ mod tests {
             signers: vec![].try_into().unwrap(),
             ext: AccountEntryExt::V0,
         }
+    }
+    /// Gives `raw` sponsorship counts and native selling liabilities.
+    fn encumber(raw: &mut AccountEntry, num_sponsored: u32, num_sponsoring: u32, selling: i64) {
+        raw.ext = AccountEntryExt::V1(AccountEntryExtensionV1 {
+            liabilities: Liabilities { buying: 0, selling },
+            ext: AccountEntryExtensionV1Ext::V2(AccountEntryExtensionV2 {
+                num_sponsored,
+                num_sponsoring,
+                signer_sponsoring_i_ds: vec![].try_into().unwrap(),
+                ext: AccountEntryExtensionV2Ext::V0,
+            }),
+        });
     }
     fn address(n: u8) -> String {
         stellar_strkey::ed25519::PublicKey([n; 32])
@@ -438,10 +458,7 @@ mod tests {
             CrossCheckValue::Unvalued,
             inputs,
             "test_witness",
-            WitnessTiming {
-                attempt_budget: Duration::from_millis(300),
-                retry_backoff: Duration::from_millis(1),
-            },
+            timing_without_backoff(),
         )
         .await
     }
@@ -516,36 +533,45 @@ mod tests {
                         &address(8),
                         Some(&project_account_entry(&address(8), &account(8)).unwrap()),
                     ),
+                    trustline: absent_line(),
                 }
                 .into(),
                 8,
             ),
             _ => panic!("account kind"),
         };
-        let mut raw = account(n);
-        match field {
-            WitnessField::Sequence => raw.seq_num.0 += 1,
-            WitnessField::NativeBalance => raw.balance += 1,
-            WitnessField::SubentryCount => raw.num_sub_entries += 1,
-            WitnessField::Flags => raw.flags ^= 8,
-            WitnessField::HomeDomain => {
-                raw.home_domain = b"other.example".to_vec().try_into().unwrap()
+        let edits: &[fn(&mut AccountEntry)] = match field {
+            WitnessField::Sequence => &[|raw| raw.seq_num.0 += 1],
+            WitnessField::NativeBalance => &[|raw| raw.balance += 1],
+            WitnessField::SubentryCount => &[|raw| raw.num_sub_entries += 1],
+            // Each of the two counts differs alone.
+            WitnessField::NetSponsoring => {
+                &[|raw| encumber(raw, 1, 0, 0), |raw| encumber(raw, 0, 1, 0)]
             }
-            WitnessField::Existence => {}
+            WitnessField::SellingLiabilities => &[|raw| encumber(raw, 0, 0, 1)],
+            WitnessField::Flags => &[|raw| raw.flags ^= 8],
+            WitnessField::HomeDomain => {
+                &[|raw| raw.home_domain = b"other.example".to_vec().try_into().unwrap()]
+            }
+            WitnessField::Existence => &[|_| {}],
             _ => panic!("account field"),
-        }
-        let mut entries = if n == 8 {
-            vec![account_answer(7)]
-        } else {
-            vec![]
         };
-        if field != WitnessField::Existence {
-            entries.push(entry(
-                &account_key(&address(n)).unwrap(),
-                LedgerEntryData::Account(raw),
-            ));
+        for edit in edits {
+            let mut raw = account(n);
+            edit(&mut raw);
+            let mut entries = if n == 8 {
+                vec![account_answer(7)]
+            } else {
+                vec![]
+            };
+            if field != WitnessField::Existence {
+                entries.push(entry(
+                    &account_key(&address(n)).unwrap(),
+                    LedgerEntryData::Account(raw),
+                ));
+            }
+            disagrees(inputs.clone(), answer(entries), kind, field).await;
         }
-        disagrees(inputs, answer(entries), kind, field).await;
     }
 
     #[tokio::test]
@@ -559,6 +585,11 @@ mod tests {
             (WitnessEntry::SourceAccount, WitnessField::Sequence),
             (WitnessEntry::SourceAccount, WitnessField::NativeBalance),
             (WitnessEntry::SourceAccount, WitnessField::SubentryCount),
+            (WitnessEntry::SourceAccount, WitnessField::NetSponsoring),
+            (
+                WitnessEntry::SourceAccount,
+                WitnessField::SellingLiabilities,
+            ),
             (WitnessEntry::SourceAccount, WitnessField::Flags),
             (WitnessEntry::DestinationAccount, WitnessField::Existence),
             (WitnessEntry::DestinationAccount, WitnessField::HomeDomain),
@@ -568,14 +599,28 @@ mod tests {
             (WitnessEntry::FunderAccount, WitnessField::Sequence),
             (WitnessEntry::FunderAccount, WitnessField::NativeBalance),
             (WitnessEntry::FunderAccount, WitnessField::SubentryCount),
+            (WitnessEntry::FunderAccount, WitnessField::NetSponsoring),
+            (
+                WitnessEntry::FunderAccount,
+                WitnessField::SellingLiabilities,
+            ),
             (WitnessEntry::FunderAccount, WitnessField::Flags),
         ] {
             account_disagrees(kind, field).await;
         }
     }
 
+    fn usd() -> CanonicalAsset {
+        CanonicalAsset::classic("USD", &address(9)).unwrap()
+    }
+
+    /// The observation that the source holds no [`usd`] trustline.
+    fn absent_line() -> TrustlineObservation {
+        TrustlineObservation::from_entry(&address(7), usd(), None).unwrap()
+    }
+
     fn claim() -> (ClassicInputs, TrustLineEntry, ClaimableBalanceEntry) {
-        let asset = CanonicalAsset::classic("USD", &address(9)).unwrap();
+        let asset = usd();
         let trustline = TrustLineEntry {
             account_id: account_id(&address(7)).unwrap(),
             asset: ClassicAsset::parse(&asset.to_string())
@@ -719,6 +764,59 @@ mod tests {
             ]
         );
     }
+
+    /// A trustline operation asks the oracle for its source, issuer and
+    /// trustline in one request, and refuses a trustline that one side lacks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_trustline_operation_compares_the_source_trustline() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let (_, held, _) = claim();
+        let present = TrustlineObservation::from_entry(&address(7), usd(), Some(&held)).unwrap();
+        for (observed, answered) in [
+            (absent_line(), None),
+            (present.clone(), Some(held.clone())),
+            (present, None),
+            (absent_line(), Some(held)),
+        ] {
+            let agrees = observed.state.is_some() == answered.is_some();
+            let inputs: ClassicInputs = TrustlineWitnessInputs {
+                source: source(7),
+                issuer: IssuerObservation::from_view(
+                    &address(8),
+                    Some(&project_account_entry(&address(8), &account(8)).unwrap()),
+                ),
+                trustline: observed,
+            }
+            .into();
+            let body = pay_trustline_answer(&inputs, answered);
+            if !agrees {
+                disagrees(
+                    inputs,
+                    body,
+                    WitnessEntry::SourceTrustline,
+                    WitnessField::Existence,
+                )
+                .await;
+                continue;
+            }
+            let server = oracle(network()).await;
+            read_mock(&server, body).await;
+            let outcome = run(&server, inputs).await.unwrap();
+            assert_eq!(
+                outcome.witness().unwrap().kinds(),
+                [
+                    WitnessEntry::SourceAccount,
+                    WitnessEntry::SourceTrustline,
+                    WitnessEntry::IssuerAccount
+                ]
+            );
+            assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn classic_trustline_disagreement_matrix() {
@@ -1194,6 +1292,51 @@ mod tests {
         ));
         assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
     }
+    /// An answer that passes the transport's length limit while it streams is
+    /// an unusable answer, so the witness asks once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn invalid_answer_beyond_the_length_limit_is_witness_unavailable_without_retry() {
+        /// More than the ten MiB the HTTP client accepts for one answer.
+        const PADDING: usize = 11 * 1024 * 1024;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let server = oracle(network()).await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("transfer-encoding", "chunked")
+                    .set_body_string(format!("{{\"padding\":\"{}\"}}", "x".repeat(PADDING))),
+            )
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let raw = client
+            .inner
+            .get_ledger_entries(&[account_key(&address(7)).unwrap()])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{raw:?}").contains("Stream("),
+            "the premise: the limit ends a stream: {raw:?}"
+        );
+        let error = run(&server, pay()).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WalletError::Network(NetworkError::WitnessUnavailable {
+                    reason: Reason::InvalidAnswer { .. }
+                })
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            methods(&server).await,
+            ["getLedgerEntries", "getNetwork", "getLedgerEntries"]
+        );
+    }
     #[tokio::test]
     #[serial_test::serial]
     async fn classic_oracle_on_mainnet_from_testnet_profile_is_identity_mismatch() {
@@ -1243,13 +1386,22 @@ mod tests {
         }
         assert!(logs.contains("invalid_answer"), "{logs}");
     }
+    /// The source has three sponsored entries and five stroops of selling
+    /// liabilities, so an exchange of the two fields or a lost sign changes the
+    /// digest. The expected value follows from the layout in the digest module
+    /// documentation, computed outside the crate.
     #[test]
     fn witness_digest_known_answer() {
-        let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
-        let digest = digest::inputs_digest(&inputs.observations().unwrap()).unwrap();
+        let mut raw = account(7);
+        encumber(&mut raw, 3, 0, 5);
+        let view = project_account_entry(&address(7), &raw).unwrap();
+        let source = AccountObservation::from_view(&view).unwrap();
+        assert_eq!((source.net_sponsoring, source.selling_liabilities), (-3, 5));
+        let inputs: ClassicInputs = CreateAccountWitnessInputs { source }.into();
+        let digest = digest::inputs_digest(&inputs.observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
-            "4599cc6feafbb83a1786f61d603f4e2d5358f4ecf8b4fbe9d74e20de3fc17f91"
+            "1bf8327d81696290d960c156e50648fabfb165c7fc27f0abc69b9bd41d5b6b3d"
         );
     }
 
@@ -1258,10 +1410,10 @@ mod tests {
     /// module documentation, computed outside the crate.
     #[test]
     fn witness_digest_payment_known_answer() {
-        let digest = digest::inputs_digest(&pay().observations().unwrap()).unwrap();
+        let digest = digest::inputs_digest(&pay().observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
-            "208b05ecf07b830903869e9bb6d77acf0d9d241d02284a9bae131b415432d06f"
+            "489f00cf98a56176037bc683162a97c0c7ff516c92581b8350ef827221f214cd"
         );
     }
 
@@ -1269,8 +1421,8 @@ mod tests {
     fn witness_digest_changes_for_each_account_field() {
         let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
         let observations = inputs.observations().unwrap();
-        let base = digest::inputs_digest(&observations).unwrap();
-        for field in 0..9 {
+        let base = digest::inputs_digest(&observations, None).unwrap();
+        for field in 0..11 {
             let mut changed = observations.clone();
             let Observed::Account(value) = &mut changed[0].value else {
                 panic!("account")
@@ -1284,11 +1436,13 @@ mod tests {
                 5 => value.flags.as_mut().unwrap().auth_revocable = true,
                 6 => value.flags.as_mut().unwrap().auth_immutable = true,
                 7 => value.flags.as_mut().unwrap().auth_clawback_enabled = true,
+                8 => value.net_sponsoring += 1,
+                9 => value.selling_liabilities += 1,
                 _ => changed[0].key = account_key(&address(8)).unwrap(),
             }
             assert_ne!(
                 base,
-                digest::inputs_digest(&changed).unwrap(),
+                digest::inputs_digest(&changed, None).unwrap(),
                 "field {field}"
             );
         }
@@ -1300,10 +1454,7 @@ mod tests {
             CrossCheckValue::Unvalued,
             pay(),
             "test_witness",
-            WitnessTiming {
-                attempt_budget: Duration::from_millis(300),
-                retry_backoff: Duration::from_millis(1),
-            },
+            timing_without_backoff(),
         )
         .await
     }
@@ -1411,25 +1562,39 @@ mod tests {
         );
     }
 
-    async fn deadline_case(identity_delay: Duration, read_delay: Duration) {
+    /// Runs one witness whose oracle holds the identity answer for
+    /// `identity_time` and the ledger answer for `read_time` of the moved clock.
+    /// The ledger answer arrives after the attempt has ended.
+    async fn deadline_case(identity_time: Duration, read_time: Duration) {
+        let _hold = ClockHold::new();
+        let holds = AnswerHolds::default();
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method": "getNetwork"})))
-            .respond_with(move |request: &wiremock::Request| {
-                wiremock::Respond::respond(&EchoIdResponder::new(network()), request)
-                    .set_delay(identity_delay)
-            })
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-            .respond_with(move |request: &wiremock::Request| {
-                wiremock::Respond::respond(&EchoIdResponder::new(pay_answer()), request)
-                    .set_delay(read_delay)
-            })
-            .mount(&server)
-            .await;
-        let error = run(&server, pay()).await.unwrap_err();
+        for (rpc_method, body) in [
+            ("getNetwork", network()),
+            ("getLedgerEntries", pay_answer()),
+        ] {
+            let holds = holds.clone();
+            let answer = EchoIdResponder::new(body);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": rpc_method})))
+                .respond_with(move |request: &wiremock::Request| {
+                    holds.hold(rpc_method);
+                    wiremock::Respond::respond(&answer, request)
+                })
+                .mount(&server)
+                .await;
+        }
+        let error = drive_held_answers(
+            "classic witness",
+            &holds,
+            &[
+                HeldStep::new("getNetwork", identity_time),
+                HeldStep::new("getLedgerEntries", read_time),
+            ],
+            run(&server, pay()),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1442,22 +1607,26 @@ mod tests {
         assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_deadline_is_witness_unavailable() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        deadline_case(Duration::ZERO, Duration::from_millis(600)).await;
+        deadline_case(Duration::ZERO, WITNESS_ATTEMPT_BUDGET * 2).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_identity_and_reads_share_attempt_deadline() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        deadline_case(Duration::from_millis(200), Duration::from_millis(200)).await;
+        // Each answer alone fits the budget; both together exceed it.
+        let share = WITNESS_ATTEMPT_BUDGET * 2 / 3;
+        deadline_case(share, share).await;
     }
 
     #[tokio::test]
@@ -1709,9 +1878,16 @@ mod tests {
                 &address(9),
                 Some(&project_account_entry(&address(9), &account(9)).unwrap()),
             ),
+            trustline: absent_line(),
         }
         .into();
-        observations.extend(issuer_inputs.observations().unwrap().into_iter().skip(1));
+        observations.extend(
+            issuer_inputs
+                .observations()
+                .unwrap()
+                .into_iter()
+                .filter(|observation| observation.kind == WitnessEntry::IssuerAccount),
+        );
         let pool_inputs: ClassicInputs = PoolInitWitnessInputs {
             funder: source(7),
             absent_channels: vec![address(10), address(11)],
@@ -1719,7 +1895,7 @@ mod tests {
         .into();
         observations.extend(pool_inputs.observations().unwrap());
         observations.sort_by_key(|o| o.kind);
-        let base = digest::inputs_digest(&observations).unwrap();
+        let base = digest::inputs_digest(&observations, None).unwrap();
         let mut changes = Vec::new();
         for (index, observation) in observations.iter().enumerate() {
             let mut changed = observations.clone();
@@ -1813,7 +1989,7 @@ mod tests {
         for (i, changed) in changes.iter().enumerate() {
             assert_ne!(
                 base,
-                digest::inputs_digest(changed).unwrap(),
+                digest::inputs_digest(changed, None).unwrap(),
                 "mutation {i}"
             );
         }

@@ -1,241 +1,120 @@
-//! Soroswap router contract-pin data and WASM-hash verification.
+//! The pinned Soroswap router of each network, and the check of its code.
 //!
-//! # What this module does
-//!
-//! Provides the Soroswap router pins: router address + WASM hash
-//! per network, and the [`verify_soroswap_router_wasm`] ordered-trust gate.
-//!
-//! # Pin provenance (on-chain verified 2026-06-05)
-//!
-//! ## Testnet
-//!
-//! Router address: `CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD`
-//! Source: `soroswap-core/public/testnet.contracts.json:ids.router`.
-//!
-//! Router WASM hash: `4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c`
-//! On-chain verified via:
-//! `stellar contract fetch --id CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD --network testnet --out-file /tmp/router.wasm`
-//! `sha256sum /tmp/router.wasm → 4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c`
-//! (primary RPC: `https://soroban-testnet.stellar.org`).
-//!
-//! Cross-check: `soroswap-core/public/testnet.contracts.json:hashes.router`
-//! = `4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c`
-//! (matches the on-chain fetch).  Only one testnet RPC endpoint was reachable
-//! from the dev environment; the two-RPC cross-check runs at sign-time in
-//! production against both primary and secondary endpoints.
-//!
-//! Factory address: `CDP3HMUH6SMS3S7NPGNDJLULCOXXEPSHY4JKUKMBNQMATHDHWXRRJTBY`
-//! Source: `soroswap-core/public/testnet.contracts.json:ids.factory`.
-//!
-//! ABI source: `soroswap-core` (Apache-2.0 / MIT,
-//! source `LICENSE` + `package.json:license`; interface-bind only).
-//!
-//! ## Pubnet
-//!
-//! Router address: `CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH`
-//! Source: `soroswap-core/public/mainnet.contracts.json:ids.router`.
-//!
-//! Router WASM hash: `TBD` — pubnet pin verification is deferred (the on-chain
-//! acceptance test targets testnet; pubnet verification requires a separate
-//! mainnet RPC call at sign-time).
-//!
-//! # Ordered trust gate
-//!
-//! The router WASM is pin-verified FIRST (`?`-early-return), before any quote
-//! or route state is read from the router.
-//!
-//! # Behavior
-//!
-//! Pins the router address and WASM hash per network and pin-verifies the
-//! router WASM before any router state is read.
+//! The network functions accept `stellar:testnet`, `testnet`, `stellar:mainnet`,
+//! `stellar:pubnet`, `mainnet` and `pubnet`.
 
-use stellar_agent_core::observability::redact_strkey_first5_last5;
+use stellar_agent_core::{hex::decode_hex32_const, observability::redact_strkey_first5_last5};
 use stellar_agent_defi::pins::{DefiContractPin, PinVerifyError, verify_pin_for_sign};
 use stellar_agent_network::{
     FetchContractWasmHashError, StellarRpcClient, fetch_contract_wasm_hash,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WASM hash constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Soroswap router WASM hash on testnet.
+/// SHA-256 hash of the router's Wasm code on testnet.
 ///
-/// On-chain verified 2026-06-05 via
-/// `stellar contract fetch --id CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD --network testnet`
-/// and sha256sum.
-///
-/// Matches `soroswap-core/public/testnet.contracts.json:hashes.router`.
-/// ABI source: `soroswap-core` (Apache-2.0/MIT).
+/// Fetched from the ledger on 2026-06-05. It equals `hashes.router` in
+/// `public/testnet.contracts.json` of `soroswap-core`.
 pub const SOROSWAP_ROUTER_WASM_HASH_TESTNET: [u8; 32] =
-    hex_to_bytes(b"4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c");
+    decode_hex32_const(b"4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c");
 
-/// Soroswap router WASM hash on pubnet.
-///
-/// All-zeros `TBD` sentinel: `verify_soroswap_router_wasm` refuses any pubnet
-/// swap with [`DexPinError::PinNotSet`] until this is set to the on-chain
-/// verified hash.  Pubnet verification requires a mainnet RPC call; the
-/// on-chain acceptance test targets testnet.
-pub const SOROSWAP_ROUTER_WASM_HASH_PUBNET: [u8; 32] = [0u8; 32];
+/// Not known yet. Zero makes [`verify_soroswap_router_wasm`] refuse mainnet with
+/// [`DexPinError::PinNotSet`].
+const SOROSWAP_ROUTER_WASM_HASH_PUBNET: [u8; 32] = [0u8; 32];
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Router address constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Soroswap router contract address on testnet.
-///
-/// Source: `soroswap-core/public/testnet.contracts.json:ids.router`.
+/// Address of the router on testnet, from `ids.router` in
+/// `public/testnet.contracts.json` of `soroswap-core`.
 pub const SOROSWAP_ROUTER_ADDRESS_TESTNET: &str =
     "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD";
 
-/// Soroswap router contract address on pubnet.
+/// Address of the router on mainnet, from `ids.router` in
+/// `public/mainnet.contracts.json` of `soroswap-core`.
 ///
-/// Source: `soroswap-core/public/mainnet.contracts.json:ids.router`.
-/// NOTE: pubnet WASM hash verification is deferred.
+/// The code behind it is not pinned, so no swap is submitted to it.
 pub const SOROSWAP_ROUTER_ADDRESS_PUBNET: &str =
     "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DexPinError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Error returned by the Soroswap pin-verification gate.
-///
-/// All variants carry non-sensitive diagnostic information.  The `Display`
-/// impl never leaks a full contract address or hash.
-///
-/// # Sibling-variant Display audit
-///
-/// Every variant is reviewed to ensure its `Display` does not echo full
-/// `C…` addresses or hash bytes.
+/// Refusal of the router pin. No message contains an address or a hash in full.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DexPinError {
-    /// The pin-verify gate failed (WASM hash drift, absent, SAC, an
-    /// owner-managed external-reference executable, or fetch error).
-    ///
-    /// The inner [`PinVerifyError`] carries full diagnostic context but never
-    /// leaks a full address or hash in `Display`.
+    /// The router does not run the pinned code.
     #[error("Soroswap router WASM pin-verify failed for {router_redacted}: {inner}")]
     PinVerifyFailed {
-        /// Redacted router address (first-5-last-5).
+        /// Shortened router address.
         router_redacted: String,
-        /// The underlying pin-verify error.
+        /// The reason.
         inner: PinVerifyError,
     },
 
-    /// The router address is not the expected pinned address for this network.
-    #[error(
-        "router address {supplied_redacted} is not the pinned Soroswap router \
-         for this network (expected {expected_redacted})"
-    )]
-    RouterAddressMismatch {
-        /// Redacted supplied router address.
-        supplied_redacted: String,
-        /// Redacted expected router address.
-        expected_redacted: String,
-    },
-
-    /// The router WASM hash pin is all-zeros (TBD sentinel).
-    ///
-    /// This occurs when [`SOROSWAP_ROUTER_WASM_HASH_PUBNET`] has not been
-    /// filled yet.  Refuse until the pin is set.
-    #[error(
-        "Soroswap router WASM hash pin not yet set for this network \
-         (TBD sentinel — verify on-chain and update pins.rs)"
-    )]
+    /// The wallet has no code hash for this network, so it cannot check the
+    /// router.
+    #[error("no verified Soroswap router code hash is available for this network")]
     PinNotSet,
 
-    /// The network identifier is not recognised.
+    /// The network identifier is not a known one.
     #[error("unrecognised network for Soroswap pin selection: {network}")]
     UnrecognisedNetwork {
-        /// Network identifier.
+        /// The refused identifier.
         network: String,
     },
 
-    /// The two-RPC WASM-hash fetch failed (network error, invalid address,
-    /// malformed ledger entry, or divergence).
+    /// The code hash could not be read, or the two endpoints disagree.
     #[error("Soroswap router WASM-hash fetch failed for {router_redacted}: {reason}")]
     FetchFailed {
-        /// Redacted router address (first-5-last-5).
+        /// Shortened router address.
         router_redacted: String,
-        /// Non-sensitive reason (no full address, no RPC internals).
+        /// The cause.
         reason: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// verify_soroswap_router_wasm
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies the Soroswap router WASM hash against the pinned value (two-RPC).
+/// Returns the pin of the router on `network`.
 ///
-/// This is the **first step** of the ordered trust gate (pin-verify-FIRST).
-/// No quote, route, or state is read
-/// from the router until this returns `Ok(())`.
-///
-/// # Ordered trust invariant
-///
-/// ```text
-/// verify_soroswap_router_wasm(router_address, network, primary, secondary)?;
-/// // Only then: router_get_amounts_out (quote/reverify) and swap submission.
-/// ```
-///
-/// Enforced at the dispatch site by `?`-early-return sequencing.
-///
-/// # Arguments
-///
-/// - `router_address` — the router contract address to verify.  Must match the
-///   pinned address for the network; mismatches are a hard error.
-/// - `network` — `"stellar:testnet"` / `"testnet"` or `"stellar:pubnet"` /
-///   `"pubnet"` / `"mainnet"`.
-/// - `primary_rpc` — primary Stellar RPC client.
-/// - `secondary_rpc` — optional secondary RPC for two-RPC divergence detection.
-///   `None` means single-RPC trust (permitted only when the profile has no
-///   secondary endpoint configured).
+/// On mainnet the hash is zero, and [`verify_soroswap_router_wasm`] refuses it.
 ///
 /// # Errors
 ///
-/// Returns [`DexPinError`] when:
-/// - The supplied router address does not match the pinned address for the network.
-/// - The pin sentinel is all-zeros (pubnet TBD).
-/// - The WASM-hash fetch fails (network error, invalid address, malformed
-///   ledger entry, or divergence).
-/// - The on-chain WASM hash does not match the pin, or the router's
-///   executable is not an ordinary Wasm executable (SAC, owner-managed
-///   external reference, or absent).
+/// [`DexPinError::UnrecognisedNetwork`] for an unknown network.
+pub fn router_contract_pin(network: &str) -> Result<DefiContractPin, DexPinError> {
+    let (address, hash) = pinned_router_for_network(network)?;
+    Ok(DefiContractPin::new(
+        "soroswap",
+        "router-direct",
+        "default",
+        network,
+        address,
+        hash,
+        "soroswap-core",
+    ))
+}
+
+/// Checks that the router on `network` runs the pinned code.
+///
+/// A submission calls it before it uses any answer of the router. A preview and
+/// the read-only quote do not call it.
+///
+/// With a `secondary_rpc`, both endpoints must agree. Without one, the primary
+/// endpoint is trusted alone. The adapter always passes one for a submission.
+///
+/// # Errors
+///
+/// [`DexPinError`] for an unknown network, a network without a pinned hash, a
+/// failed or contradictory read, and any code other than the pinned one.
 pub async fn verify_soroswap_router_wasm(
-    router_address: &str,
     network: &str,
     primary_rpc: &StellarRpcClient,
     secondary_rpc: Option<&StellarRpcClient>,
 ) -> Result<(), DexPinError> {
-    let (expected_address, expected_hash) = pinned_router_for_network(network)?;
+    let pin = router_contract_pin(network)?;
+    let router_address = pin.contract_address.as_str();
 
-    // Guard: all-zeros hash = TBD sentinel, refuse immediately.
-    if expected_hash == [0u8; 32] {
+    if pin.wasm_hash == [0u8; 32] {
         return Err(DexPinError::PinNotSet);
     }
 
-    // Guard: supplied address must match the pinned address.
-    if router_address != expected_address {
-        return Err(DexPinError::RouterAddressMismatch {
-            supplied_redacted: redact_strkey_first5_last5(router_address),
-            expected_redacted: redact_strkey_first5_last5(expected_address),
-        });
-    }
-
-    // Two-RPC WASM-hash fetch.
     let fetch_result = fetch_contract_wasm_hash(primary_rpc, secondary_rpc, router_address).await;
 
     let wasm_fetch = match fetch_result {
         Ok(f) => f,
-        Err(FetchContractWasmHashError::InvalidAddress { reason, .. }) => {
-            return Err(DexPinError::FetchFailed {
-                router_redacted: redact_strkey_first5_last5(router_address),
-                reason: format!("invalid address: {reason}"),
-            });
-        }
         Err(FetchContractWasmHashError::Unavailable { .. }) => {
             return Err(DexPinError::FetchFailed {
                 router_redacted: redact_strkey_first5_last5(router_address),
@@ -257,7 +136,6 @@ pub async fn verify_soroswap_router_wasm(
                 ),
             });
         }
-        // #[non_exhaustive] — fail-closed on any unknown variant.
         Err(_) => {
             return Err(DexPinError::FetchFailed {
                 router_redacted: redact_strkey_first5_last5(router_address),
@@ -266,108 +144,58 @@ pub async fn verify_soroswap_router_wasm(
         }
     };
 
-    // Build a DefiContractPin from the static pinned values and verify.
-    // `DefiContractPin::new` is used because `#[non_exhaustive]` prevents
-    // struct-literal construction outside the defining crate.
-    let pin = DefiContractPin::new(
-        "soroswap",      // protocol
-        "router-direct", // version
-        "default",       // profile
-        network,         // network passphrase / identifier
-        router_address,  // contract_address (C-strkey)
-        expected_hash,   // pinned wasm_hash [u8; 32]
-        "soroswap-core", // abi_source_provenance
-    );
-
     verify_pin_for_sign(&pin, &wasm_fetch).map_err(|inner| DexPinError::PinVerifyFailed {
         router_redacted: redact_strkey_first5_last5(router_address),
         inner,
     })
 }
 
-/// Returns `(address, wasm_hash)` for the pinned Soroswap router on `network`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DexNetwork {
+    Testnet,
+    Pubnet,
+}
+
+pub(crate) fn parse_network(network: &str) -> Option<DexNetwork> {
+    match network {
+        "stellar:testnet" | "testnet" => Some(DexNetwork::Testnet),
+        "stellar:mainnet" | "stellar:pubnet" | "pubnet" | "mainnet" => Some(DexNetwork::Pubnet),
+        _ => None,
+    }
+}
+
+/// Returns the address and the code hash of the router on `network`, as in
+/// [`router_contract_pin`].
 ///
 /// # Errors
 ///
-/// Returns [`DexPinError::UnrecognisedNetwork`] when `network` is not
-/// `"stellar:testnet"`, `"testnet"`, `"stellar:pubnet"`, `"pubnet"`, or `"mainnet"`.
+/// [`DexPinError::UnrecognisedNetwork`] for an unknown network.
 pub fn pinned_router_for_network(network: &str) -> Result<(&'static str, [u8; 32]), DexPinError> {
-    match network {
-        "stellar:testnet" | "testnet" => Ok((
+    match parse_network(network) {
+        Some(DexNetwork::Testnet) => Ok((
             SOROSWAP_ROUTER_ADDRESS_TESTNET,
             SOROSWAP_ROUTER_WASM_HASH_TESTNET,
         )),
-        "stellar:pubnet" | "pubnet" | "mainnet" => Ok((
+        Some(DexNetwork::Pubnet) => Ok((
             SOROSWAP_ROUTER_ADDRESS_PUBNET,
             SOROSWAP_ROUTER_WASM_HASH_PUBNET,
         )),
-        other => Err(DexPinError::UnrecognisedNetwork {
-            network: other.to_owned(),
+        None => Err(DexPinError::UnrecognisedNetwork {
+            network: network.to_owned(),
         }),
     }
 }
 
-/// Returns the Stellar network passphrase for a CAIP-2 / shorthand network id.
-///
-/// Accepts the same identifiers as [`pinned_router_for_network`].  The passphrase
-/// values are the canonical constants from `stellar-agent-core`.
-///
-/// SAC canonicalisation derives contract ids from the network PASSPHRASE, so the
-/// preview path uses this to map its CAIP-2 chain id to the passphrase when no
-/// submit-context passphrase is supplied.
-///
-/// # Errors
-///
-/// Returns [`DexPinError::UnrecognisedNetwork`] when `network` is not
-/// `"stellar:testnet"`, `"testnet"`, `"stellar:pubnet"`, `"pubnet"`, or
-/// `"mainnet"`.
-pub fn passphrase_for_network(network: &str) -> Result<&'static str, DexPinError> {
-    match network {
-        "stellar:testnet" | "testnet" => Ok(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE),
-        "stellar:pubnet" | "pubnet" | "mainnet" => {
-            Ok(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
-        }
-        other => Err(DexPinError::UnrecognisedNetwork {
-            network: other.to_owned(),
+/// Returns the passphrase, from which the token contract addresses derive.
+pub(super) fn passphrase_for_network(network: &str) -> Result<&'static str, DexPinError> {
+    match parse_network(network) {
+        Some(DexNetwork::Testnet) => Ok(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE),
+        Some(DexNetwork::Pubnet) => Ok(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE),
+        None => Err(DexPinError::UnrecognisedNetwork {
+            network: network.to_owned(),
         }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Compile-time hex decoder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Converts a 64-byte ASCII hex literal to a `[u8; 32]` at compile time.
-///
-/// Panics at compile time on non-hex input.
-const fn hex_to_bytes(hex: &[u8]) -> [u8; 32] {
-    assert!(hex.len() == 64, "hex string must be exactly 64 bytes");
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        let hi = hex_nibble(hex[i * 2]);
-        let lo = hex_nibble(hex[i * 2 + 1]);
-        out[i] = (hi << 4) | lo;
-        i += 1;
-    }
-    out
-}
-
-#[allow(clippy::panic)]
-// SAFETY: only called with compile-time hex string literals; the panic can
-// never trigger at runtime.
-const fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => panic!("invalid hex nibble — only called with compile-time literals"),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -396,7 +224,7 @@ mod tests {
         // `stellar contract fetch --id CCJUD55... --network testnet`
         // = 4b95bbf9caec2c6e00c786f53c5f392c2fcdb8435ac0a862ab5e0645eb65824c
         //
-        // Compare bytes directly — no external hex-encode dependency.
+        // Compare bytes directly without an external hex-encode dependency.
         let expected: [u8; 32] = [
             0x4b, 0x95, 0xbb, 0xf9, 0xca, 0xec, 0x2c, 0x6e, 0x00, 0xc7, 0x86, 0xf5, 0x3c, 0x5f,
             0x39, 0x2c, 0x2f, 0xcd, 0xb8, 0x43, 0x5a, 0xc0, 0xa8, 0x62, 0xab, 0x5e, 0x06, 0x45,
@@ -432,10 +260,15 @@ mod tests {
 
     #[test]
     fn pinned_router_pubnet_returns_expected_address() {
-        let (addr, hash) = pinned_router_for_network("stellar:pubnet").unwrap();
-        assert_eq!(addr, SOROSWAP_ROUTER_ADDRESS_PUBNET);
-        // Pubnet hash is TBD sentinel.
-        assert_eq!(hash, [0u8; 32]);
+        for network in ["stellar:pubnet", "stellar:mainnet"] {
+            let (addr, hash) = pinned_router_for_network(network).unwrap();
+            assert_eq!(
+                addr, "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH65PCCFAJDDH",
+                "{network}"
+            );
+            // Pubnet hash is TBD sentinel.
+            assert_eq!(hash, [0u8; 32], "{network}");
+        }
     }
 
     #[test]
@@ -471,14 +304,13 @@ mod tests {
             passphrase_for_network("testnet").unwrap(),
             "Test SDF Network ; September 2015"
         );
-        assert_eq!(
-            passphrase_for_network("stellar:pubnet").unwrap(),
-            "Public Global Stellar Network ; September 2015"
-        );
-        assert_eq!(
-            passphrase_for_network("mainnet").unwrap(),
-            "Public Global Stellar Network ; September 2015"
-        );
+        for network in ["stellar:pubnet", "stellar:mainnet", "mainnet"] {
+            assert_eq!(
+                passphrase_for_network(network).unwrap(),
+                "Public Global Stellar Network ; September 2015",
+                "{network}"
+            );
+        }
         assert!(matches!(
             passphrase_for_network("stellar:futurenet"),
             Err(DexPinError::UnrecognisedNetwork { .. })
@@ -488,8 +320,8 @@ mod tests {
     #[test]
     fn testnet_passphrase_canonicalises_native_to_known_xlm_sac() {
         // The passphrase returned for the testnet id must canonicalise `native`
-        // to the known-answer XLM SAC — i.e. preview() must feed this, not the
-        // CAIP-2 id, into SAC canonicalisation.
+        // to the known-answer XLM SAC (preview() must feed this, not the
+        // CAIP-2 id, into SAC canonicalisation).
         let passphrase = passphrase_for_network("stellar:testnet").unwrap();
         let sac = crate::sac::canonicalise_token("native", passphrase).unwrap();
         assert_eq!(
@@ -516,33 +348,12 @@ mod tests {
         // refuses with PinNotSet BEFORE any RPC call (the dummy client is never
         // contacted).
         let dummy = StellarRpcClient::new("http://localhost:1").expect("client constructs");
-        let result = verify_soroswap_router_wasm(
-            SOROSWAP_ROUTER_ADDRESS_PUBNET,
-            "stellar:pubnet",
-            &dummy,
-            None,
-        )
-        .await;
+        let result = verify_soroswap_router_wasm("stellar:pubnet", &dummy, None).await;
         assert!(matches!(result, Err(DexPinError::PinNotSet)));
-    }
-
-    #[tokio::test]
-    async fn verify_router_wasm_testnet_address_mismatch() {
-        // A router address that differs from the pinned testnet router is refused
-        // with RouterAddressMismatch BEFORE any RPC call (the testnet hash is
-        // set, so the PinNotSet guard does not trigger).
-        let dummy = StellarRpcClient::new("http://localhost:1").expect("client constructs");
-        let result = verify_soroswap_router_wasm(
-            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
-            "stellar:testnet",
-            &dummy,
-            None,
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(DexPinError::RouterAddressMismatch { .. })
-        ));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "no verified Soroswap router code hash is available for this network"
+        );
     }
 
     // ── Router executable shapes (mocked getLedgerEntries) ─────────────────
@@ -574,13 +385,7 @@ mod tests {
         let server = responder.serve().await;
         let rpc = StellarRpcClient::new(&server.uri()).expect("client constructs");
 
-        let result = verify_soroswap_router_wasm(
-            SOROSWAP_ROUTER_ADDRESS_TESTNET,
-            "stellar:testnet",
-            &rpc,
-            None,
-        )
-        .await;
+        let result = verify_soroswap_router_wasm("stellar:testnet", &rpc, None).await;
 
         let Err(DexPinError::PinVerifyFailed { inner, .. }) = result else {
             panic!("expected PinVerifyFailed; got {result:?}");
@@ -616,13 +421,7 @@ mod tests {
             .await;
         let rpc = StellarRpcClient::new(&server.uri()).expect("client constructs");
 
-        let result = verify_soroswap_router_wasm(
-            SOROSWAP_ROUTER_ADDRESS_TESTNET,
-            "stellar:testnet",
-            &rpc,
-            None,
-        )
-        .await;
+        let result = verify_soroswap_router_wasm("stellar:testnet", &rpc, None).await;
 
         let Err(DexPinError::FetchFailed { reason, .. }) = result else {
             panic!("expected FetchFailed; got {result:?}");
@@ -630,21 +429,6 @@ mod tests {
         assert_eq!(
             reason,
             "malformed ledger entry: contract instance entry does not decode"
-        );
-    }
-
-    #[test]
-    fn error_display_no_full_address_leak() {
-        let full_addr = SOROSWAP_ROUTER_ADDRESS_TESTNET;
-        let err = DexPinError::RouterAddressMismatch {
-            supplied_redacted: redact_strkey_first5_last5(full_addr),
-            expected_redacted: redact_strkey_first5_last5(full_addr),
-        };
-        let display = err.to_string();
-        // Full 56-char address must not appear in the error message.
-        assert!(
-            !display.contains(full_addr),
-            "error display must not contain full address"
         );
     }
 

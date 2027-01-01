@@ -1,114 +1,78 @@
-//! `stellar-agent counterparty` subcommand group.
+//! `counterparty` subcommands: the cache of `stellar.toml` files that lets a
+//! signed policy allow payments by home domain.
 //!
-//! Parent module for all counterparty-resolution CLI subcommands.  Provides:
-//!
-//! - [`list`] — list cached `stellar.toml` bindings for a profile.
-//! - [`refresh`] — force-refresh the cached `stellar.toml` for a home domain.
-//! - [`evict`] — delete one cached home-domain binding.
-//! - [`warm_up`] — refresh all HOME_DOMAIN policy allowlist entries.
-//! - [`rotate_hmac_key`] — rotate the per-profile cache HMAC key.
-//!
-//! # Dispatch
-//!
-//! [`CounterpartyArgs`] is a `clap` [`Args`] struct with a nested
-//! [`CounterpartySubcommand`] enum.  The top-level [`crate::main`] function
-//! routes `Commands::Counterparty(args)` to [`run`], which delegates to the
-//! appropriate subcommand handler.
-//!
-//! # Cache directory
-//!
-//! Cache files are stored at the OS-conventional path:
-//! `~/.local/share/stellar-agent/counterparty/<profile>/` (Linux).  On macOS:
-//! `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/`.
-//! On Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\`.
-//!
-//! Provides the CLI surface for counterparty resolution and HOME_DOMAIN
-//! binding cache management, backing the counterparty allowlist policy.
+//! [`list::counterparty_cache_dir`] resolves the directory of that cache.
 
-pub(crate) mod envelope;
-pub mod evict;
-pub mod list;
-pub mod refresh;
-pub mod rotate_hmac_key;
-pub mod warm_up;
+mod envelope;
+mod evict;
+mod list;
+mod refresh;
+mod rotate_hmac_key;
+mod warm_up;
+
+use std::path::Path;
 
 use clap::{Args, Subcommand};
+use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::profile::owner_key::OwnerKeyContext;
+use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_network::StellarTomlResolver;
+use stellar_agent_network::counterparty::cache::{
+    DEFAULT_TTL, create_cache_dir, refuse_reserved_cache_key,
+};
 
-/// Arguments for the `counterparty` subcommand group.
+use crate::commands::smart_account::common::ensure_keyring_store;
+use crate::common::help;
+
+pub(in crate::commands) use envelope::to_counterparty_envelope;
+pub(in crate::commands) use list::counterparty_cache_dir;
+
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct CounterpartyArgs {
+pub(crate) struct CounterpartyArgs {
     /// The counterparty subcommand to run.
     #[command(subcommand)]
-    pub subcommand: CounterpartySubcommand,
+    subcommand: CounterpartySubcommand,
 }
 
-/// Subcommands of `stellar-agent counterparty`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
-pub enum CounterpartySubcommand {
-    /// List live cached `stellar.toml` bindings for a profile.
+enum CounterpartySubcommand {
+    /// List the domains with a valid stored `stellar.toml`.
     ///
-    /// Reads the per-profile cache directory, verifies each entry's HMAC,
-    /// skips expired entries, and prints a JSON envelope with the list of live
-    /// cached home domains and their expiry timestamps.  The command logs a
-    /// warning for an entry whose HMAC fails validation and skips it.
-    /// `stellar-agent counterparty refresh <domain>` rewrites the affected
-    /// entry.  `stellar-agent counterparty warm-up` refreshes only the
-    /// `HOME_DOMAIN` entries of the policy allowlist.
+    /// Rules can allow payments to a domain. The wallet then uses the addresses in the domain's
+    /// `stellar.toml`, which it keeps for one hour. Expired and altered files are not shown.
     List(list::ListArgs),
 
-    /// Force-refresh the cached `stellar.toml` for a home domain.
+    /// Fetch the `stellar.toml` of a domain and store it for one hour.
     ///
-    /// Fetches `https://<home-domain>/.well-known/stellar.toml`, parses it,
-    /// HMAC-protects the body with the per-profile cache key, and writes the
-    /// result to the local cache.  Existing cache entries for the domain are
-    /// replaced atomically.
-    ///
-    /// On success prints a JSON envelope with the refreshed binding.  On
-    /// failure (network error, invalid TOML, keyring unavailable) prints a
-    /// typed error envelope.
+    /// The wallet reads `https://DOMAIN/.well-known/stellar.toml`. Payments that your rules
+    /// allow by domain work only while this file is stored and valid.
     Refresh(refresh::RefreshArgs),
 
-    /// Delete a single cached `stellar.toml` binding.
+    /// Delete the stored `stellar.toml` of one domain.
     ///
-    /// Removes only the cache file for the requested home domain and leaves
-    /// other cached domains untouched.
+    /// Succeeds also when nothing is stored.
     Evict(evict::EvictArgs),
 
-    /// Refresh every HOME_DOMAIN entry currently configured in the policy
-    /// counterparty allowlist, skipping strkeys and CODE:ISSUER values.
+    /// Fetch the `stellar.toml` of every domain in your rules' recipient list.
     ///
-    /// A HOME_DOMAIN binding is evidence for one hour from its fetch; schedule
-    /// warm-up more often than hourly for policies that rely on it. Warm-up
-    /// covers only `counterparty_allowlist` criteria that contain HOME_DOMAIN.
-    /// A policy that uses `home_domain_resolved` keeps each domain it relies on
-    /// live with a scheduled `stellar-agent counterparty refresh <domain>`.
+    /// A stored file is valid for one hour, so schedule this more often than hourly. Domains
+    /// that the rules name in another place need `counterparty refresh`. When one domain fails,
+    /// the others are still stored, and the exit code is 1.
     #[command(name = "warm-up")]
     WarmUp(warm_up::WarmUpArgs),
 
-    /// Rotate the per-profile counterparty cache HMAC key.
-    ///
-    /// Existing cache files will fail HMAC verification after rotation and
-    /// must be refreshed.
-    #[command(name = "rotate-hmac-key")]
+    #[command(
+        name = "rotate-hmac-key",
+        about = help::ROTATE_COUNTERPARTY_KEY,
+        long_about = help::ROTATE_COUNTERPARTY_KEY_LONG
+    )]
     RotateHmacKey(rotate_hmac_key::RotateHmacKeyArgs),
 }
 
-/// Runs the `counterparty` subcommand group.
-///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &CounterpartyArgs) -> i32 {
+/// Runs the selected subcommand and returns its exit code, `0` or `1`.
+pub(crate) async fn run(args: &CounterpartyArgs) -> i32 {
     match &args.subcommand {
         CounterpartySubcommand::List(a) => list::run(a).await,
         CounterpartySubcommand::Refresh(a) => refresh::run(a).await,
@@ -118,15 +82,62 @@ pub async fn run(args: &CounterpartyArgs) -> i32 {
     }
 }
 
+/// Builds the resolver for `cache_dir`, which the caller has checked or
+/// created.
+///
+/// The keyring store opens first, because the resolver reads the cache key from
+/// it. Without that order, each key read fails as an unavailable keyring.
+fn build_resolver(
+    profile_name: &str,
+    profile: &Profile,
+    cache_dir: &Path,
+) -> Result<StellarTomlResolver, Envelope<()>> {
+    ensure_keyring_store().map_err(|e| Envelope::err(&e))?;
+    StellarTomlResolver::new(
+        profile_name,
+        profile.counterparty_cache_key_id.clone(),
+        OwnerKeyContext::for_profile(profile_name, profile),
+        cache_dir,
+        DEFAULT_TTL,
+    )
+    .map_err(|e| to_counterparty_envelope(&e))
+}
+
+/// Creates the cache directory of the profile and builds its resolver.
+///
+/// A reserved place of the cache key is refused before the directory is created
+/// and the keyring opens.
+///
+/// A failed creation goes to `log_create_error` and refuses. A failed mode
+/// change goes to `log_harden_error` and does not, as [`create_cache_dir`]
+/// explains. Both are functions of the caller, so that their `tracing` events
+/// carry the caller's module as target.
+fn prepare_resolver(
+    profile_name: &str,
+    profile: &Profile,
+    log_create_error: fn(&std::io::Error),
+    log_harden_error: fn(&std::io::Error),
+) -> Result<StellarTomlResolver, Envelope<()>> {
+    refuse_reserved_cache_key(&profile.counterparty_cache_key_id)
+        .map_err(|e| to_counterparty_envelope(&e))?;
+    let cache_dir = counterparty_cache_dir(profile_name).map_err(|e| Envelope::err(&e))?;
+    if let Err(e) = create_cache_dir(&cache_dir, log_harden_error) {
+        log_create_error(&e);
+        return Err(Envelope::err_raw(
+            "counterparty.io",
+            "could not create cache directory".to_owned(),
+        ));
+    }
+    build_resolver(profile_name, profile, &cache_dir)
+}
+
 impl CounterpartyArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// Returns the `--profile` value of the selected subcommand.
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"` — the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// On `None`, resolve the name through
+    /// [`resolve_profile_name`](crate::common::resolve_profile_name), as the
+    /// subcommand does. The startup advisory relies on this to scan the audit
+    /// log of the profile that the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             CounterpartySubcommand::List(a) => a.profile.as_deref(),
@@ -176,5 +187,106 @@ mod tests {
             rotate.args.subcommand,
             CounterpartySubcommand::RotateHmacKey(_)
         ));
+    }
+
+    /// A policy file that is there but cannot be read refuses with the kind of
+    /// the failure instead of reporting a warm-up without domains.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test-only")]
+    async fn warm_up_refuses_a_policy_file_it_cannot_read() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet_named("cpty-policy", "s", "a", "n", "a").build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            "cpty-policy",
+            &profile,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+        let folder = home.path().join("policies");
+        let policy = folder.join("cpty-policy.toml");
+        let args = warm_up::WarmUpArgs {
+            profile: Some("cpty-policy".to_owned()),
+        };
+        let refuses = async || {
+            let kind = std::fs::read_to_string(&policy).unwrap_err().kind();
+            crate::common::render::take_rendered_for_test();
+            assert_eq!(warm_up::run(&args).await, 1);
+            let envelope = crate::test_rpc::last_rendered();
+            assert_eq!(envelope["error"]["code"], "internal.unexpected_state");
+            assert_eq!(
+                envelope["error"]["message"],
+                format!("unexpected internal state: could not read policy file: {kind}")
+            );
+        };
+        std::fs::create_dir_all(&policy).unwrap();
+        refuses().await;
+        // Behind a folder that is none, the file does not count as existing.
+        // Windows reports that path as not found.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, b"file").unwrap();
+            assert!(!policy.exists());
+            refuses().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test-only")]
+    async fn warm_up_and_refresh_create_the_directory_and_harden_its_mode() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet_named("cpty-prep", "s", "a", "n", "a").build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            "cpty-prep",
+            &profile,
+            &home.path().join("profiles"),
+        )
+        .unwrap();
+
+        let cache_dir = home.path().join("counterparty").join("cpty-prep");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        #[cfg(unix)]
+        let open_directory = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        #[cfg(unix)]
+        let mode = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777
+        };
+
+        // `warm-up` with no policy file completes without network.
+        #[cfg(unix)]
+        open_directory();
+        let warm_up_args = warm_up::WarmUpArgs {
+            profile: Some("cpty-prep".to_owned()),
+        };
+        assert_eq!(warm_up::run(&warm_up_args).await, 0);
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o700, "warm-up hardens the cache directory");
+
+        // `refresh` hardens the directory before `validate_home_domain`
+        // rejects the domain, so it needs no network either.
+        #[cfg(unix)]
+        open_directory();
+        let refresh_args = refresh::RefreshArgs {
+            home_domain: "Not_A_Domain".into(),
+            profile: Some("cpty-prep".into()),
+        };
+        assert_eq!(refresh::run(&refresh_args).await, 1);
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o700, "refresh hardens the cache directory");
+
+        // A file blocking directory creation fails with `counterparty.io`.
+        let blocked = home.path().join("counterparty").join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        let err = prepare_resolver("blocked", &profile, |_| {}, |_| {})
+            .expect_err("file at cache_dir path must fail");
+        assert_eq!(err.error.unwrap().code, "counterparty.io");
     }
 }

@@ -1,115 +1,46 @@
 //! `stellar_friendbot` MCP tool: funds a testnet account via Friendbot.
-//!
-//! Contains the argument type and the `#[tool_router]` impl block for the
-//! `friendbot_tool_router`.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot_url};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_friendbot` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id` — CAIP-2 chain identifier (`stellar:testnet`).  Mainnet is
-///   rejected at the policy gate (destructive tool, mainnet profile →
-///   `NoopPolicyEngine` returns `Err(NotImplemented)`).
-/// - `account_id` — Stellar G-strkey (ed25519 public key, 56 chars).
-/// - `friendbot_url` — optional override URL.  When supplied it is validated
-///   against the allow-list in `stellar-agent-network::friendbot`.  When
-///   omitted the profile's default Friendbot URL for the resolved chain is used.
-///   The MCP tool exposes **no** `--friendbot-url-unchecked` escape; any
-///   supplied URL is unconditionally validated against the allow-list.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarFriendbotArgs {
-    /// CAIP-2 chain identifier.
-    ///
-    /// Only `stellar:testnet` succeeds. A mainnet profile on the Noop engine
-    /// returns `policy.engine_required`. On another engine it ends in a
-    /// Friendbot URL refusal or `network.friendbot_mainnet_forbidden`.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// Stellar account G-strkey (ed25519 public key, 56 characters).
-    ///
-    /// Example: `GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN`
+    /// G address of the account to fund; an M address is refused.
     pub account_id: String,
 
-    /// Optional override for the Friendbot endpoint URL.
-    ///
-    /// When `None`, the default URL for the resolved chain is used
-    /// (`https://friendbot.stellar.org` for testnet).
-    /// When `Some`, the URL is validated against the production allow-list
-    /// (`ALLOWED_FRIENDBOT_HOSTS`).  Non-allowlisted URLs are rejected with
-    /// `invalid_params`.
+    #[doc = "Another Friendbot of the Stellar Development Foundation; other hosts are refused. \
+        Leave out for `https://friendbot.stellar.org`."]
     pub friendbot_url: Option<String>,
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[mcp_tool_router]
 #[tool_router(router = friendbot_tool_router, vis = "pub(crate)")]
 impl WalletServer {
     /// Funds a testnet account via the Stellar Friendbot HTTP endpoint.
     ///
-    /// Returns the same JSON envelope as `stellar-agent friendbot --account <G>`.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false` — this tool creates on-chain state.
-    /// - `destructiveHint = true` — mainnet profiles are rejected at the policy
-    ///   gate (`NoopPolicyEngine` returns `Err(NotImplemented)` for destructive
-    ///   tools on mainnet).
-    ///
-    /// # URL allow-listing
-    ///
-    /// When `friendbot_url` is `None`, the default Friendbot URL for the
-    /// resolved chain is used (`https://friendbot.stellar.org` for testnet).
-    /// When `Some`, the URL is validated against the production allow-list via
-    /// [`validate_friendbot_url`].  Non-allowlisted URLs are rejected with
-    /// `invalid_params`.  The MCP tool exposes **no** unchecked escape;
-    /// every supplied URL is validated unconditionally.
-    ///
-    /// # CAIP-2 validation
-    ///
-    /// The `chain_id` argument is parsed and validated against the profile's
-    /// `chain_id` field via
-    /// [`stellar_agent_core::profile::caip2::validate_chain_id_matches_profile`].
-    /// A mismatch returns `invalid_params`.
+    /// Every supplied `friendbot_url` passes [`validate_friendbot_url`]. The
+    /// CLI's opt-out of that allow-list is not offered here, because an agent
+    /// could then make the wallet send a request to any host.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The policy engine denies the call (mainnet + destructive →
-    ///   `policy.engine_required`).
-    /// - `chain_id` does not match the profile's configured chain.
-    /// - `account_id` is not a valid G-strkey.
-    /// - `friendbot_url` is not in the allow-list (when supplied).
-    /// - The Friendbot HTTP call fails.
-    ///
-    /// # Examples
-    ///
-    /// Agent input JSON:
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "account_id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
-    /// }
-    /// ```
+    /// `invalid_params` for a chain other than the profile's, an `account_id`
+    /// that is not a G-strkey or a URL outside the allow-list. A refusal of the
+    /// profile or policy and a failed Friendbot call are tool errors.
     #[mcp_tool_item(
         name = "stellar_friendbot",
         destructive_hint = true,
@@ -118,12 +49,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_friendbot",
-        description = "Fund a testnet account via the Stellar Friendbot HTTP endpoint. \
-                       Only available on testnet profiles. Mainnet never succeeds: the Noop \
-                       engine refuses at the policy gate, and the network layer refuses the \
-                       mainnet passphrase. Returns the same JSON envelope as \
-                       `stellar-agent friendbot --account <G>`. \
-                       read_only_hint=false; destructive_hint=true.",
+        description = "Create a test account and give it test XLM, which has no value. Works \
+            only on a testnet profile without protections. It acts at once, also where a rule asks \
+            for an approval. To create an account with money of the wallet, use \
+            stellar_create_account. The answer holds tx_hash. After an error read stellar_balances \
+            before you try again: the account may already have its money.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_friendbot(
@@ -136,8 +66,6 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Runs Friendbot with the caller's funding operation; production supplies
-    /// `stellar_agent_network::fund_with_friendbot`.
     async fn friendbot_with<F>(
         &self,
         args: StellarFriendbotArgs,
@@ -151,17 +79,22 @@ impl WalletServer {
             &str,
         ) -> Result<
             stellar_agent_network::FriendbotResult,
-            stellar_agent_core::error::WalletError,
+            stellar_agent_network::FriendbotError,
         >,
     {
-        // ── dispatch gate ─────────────────────────────────────────────────────
-        // Called unconditionally on every tools/call.
-        // NoopPolicyEngine rejects mainnet + destructive with NotImplemented.
+        // A mainnet profile gets its own refusals below: the policy, the URL,
+        // then `network.friendbot_mainnet_forbidden`.
+        if !self.security_profile().chain_id.is_mainnet()
+            && let Some(refusal) =
+                self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
+        {
+            return Ok(refusal);
+        }
         let args_value = json!({
             "chain_id": &args.chain_id,
             "account_id": &args.account_id,
         });
-        // Non-signing tool: RequireApproval produces no signing material; proceed.
+        // The tool signs nothing, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_friendbot", &args_value, &args.chain_id)
             .await
@@ -169,16 +102,10 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // ── Validate G-strkey (strict G-only ed25519 public key) ────────────
-        // Friendbot creates the account, an AccountId, so an M input refuses
-        // with that reason and every other non-G input keeps the strkey error.
+        // Friendbot creates an `AccountId`, so an M-strkey refuses with its own
+        // reason.
         crate::tools::common::validate_plain_account(&args.account_id, "account_id")?;
 
-        // ── Resolve and validate Friendbot URL ───────────────────────────────
-        // When the caller supplies a URL, validate it against the allow-list.
-        // When None, use the profile's default Friendbot URL for the chain.
-        // The default is the CAIP-2-derived default; currently testnet maps
-        // to https://friendbot.stellar.org (the only allowed testnet host).
         let friendbot_url: String = args
             .friendbot_url
             .clone()
@@ -193,12 +120,13 @@ impl WalletServer {
             ));
         }
 
-        // ── Call the Friendbot funding operation ─────────────────────────────
-        // Pass the profile's network passphrase (not the chain_id string) so
-        // the mainnet-passphrase gate fires even if the policy gate were
-        // somehow bypassed.
+        // The passphrase, not `chain_id`, reaches the mainnet check of the
+        // funding operation, so it holds even if the policy gate is bypassed.
         let network_passphrase = self.context.network_passphrase();
 
+        if let Err(error) = self.admit_own_rule("stellar_friendbot") {
+            return error.into_result();
+        }
         match fund(
             &friendbot_url,
             &args.account_id,
@@ -212,17 +140,9 @@ impl WalletServer {
                 let json = envelope
                     .to_json_pretty()
                     .unwrap_or_else(|_| String::from("{}"));
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
-            Err(err) => {
-                let envelope = stellar_agent_core::envelope::Envelope::<()>::err(&err);
-                let json = envelope
-                    .to_json_pretty()
-                    .unwrap_or_else(|_| String::from("{}"));
-                let mut result = CallToolResult::success(vec![Content::text(json)]);
-                result.is_error = Some(true);
-                Ok(result)
-            }
+            Err(err) => Ok(crate::tools::common::wallet_error_result(&err.error)),
         }
     }
 }
@@ -253,11 +173,28 @@ mod tests {
 
     use super::*;
     use std::sync::Mutex;
+    use stellar_agent_core::policy::{ApprovalRequest, Decision};
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_network::FriendbotResult;
     use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
     use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::tools::message_signing_tests::assert_refusal;
+    use crate::tools::sep43_effects::tests::{Fixture, UnrecordableEngine, per_day, rate, rule};
+
+    const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+    const TX_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn friendbot_result(account: &str) -> FriendbotResult {
+        serde_json::from_value(json!({
+            "tx_hash": TX_HASH,
+            "account_id": account,
+            "friendbot_url_used": "https://friendbot.stellar.org",
+            "funding_confirmed_after_ms": 17,
+        }))
+        .expect("FriendbotResult fixture")
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
@@ -265,21 +202,14 @@ mod tests {
     async fn stellar_friendbot_forwards_arguments_and_renders_success_envelope() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let account = ACCOUNT;
         let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
             .with_noop_engine()
             .build();
         let expected_rpc = profile.rpc_url.clone();
         let server = WalletServer::new(profile).expect("server");
         let recorded: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
-        let fixture: FriendbotResult = serde_json::from_value(json!({
-            "tx_hash": expected_hash,
-            "account_id": account,
-            "friendbot_url_used": "https://friendbot.stellar.org",
-            "funding_confirmed_after_ms": 17,
-        }))
-        .expect("FriendbotResult fixture");
+        let fixture = friendbot_result(account);
 
         let result = server
             .friendbot_with(
@@ -305,7 +235,7 @@ mod tests {
         let text = &result.content[0].as_text().expect("text envelope").text;
         let envelope: serde_json::Value = serde_json::from_str(text).expect("JSON envelope");
         assert_eq!(envelope["ok"], true);
-        assert_eq!(envelope["data"]["tx_hash"], expected_hash);
+        assert_eq!(envelope["data"]["tx_hash"], TX_HASH);
         assert_eq!(envelope["data"]["account_id"], account);
         assert_eq!(
             envelope["data"]["friendbot_url_used"],
@@ -330,7 +260,7 @@ mod tests {
     async fn stellar_friendbot_reports_an_account_created_by_an_earlier_attempt() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .and(query_param("addr", account))
@@ -389,7 +319,7 @@ mod tests {
     async fn friendbot_preserves_query_and_fragment() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
             .with_noop_engine()
             .build();
@@ -480,7 +410,7 @@ mod tests {
     async fn stellar_friendbot_refuses_loopback_url_before_funding_operation() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        let account = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+        let account = ACCOUNT;
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200))
@@ -502,9 +432,12 @@ mod tests {
                 },
                 async |_, _, _, _| {
                     *calls.lock().expect("lock") += 1;
-                    Err(stellar_agent_core::error::WalletError::Network(
-                        stellar_agent_core::error::NetworkError::FriendbotMainnetForbidden,
-                    ))
+                    Err(stellar_agent_network::FriendbotError {
+                        error: stellar_agent_core::error::WalletError::Network(
+                            stellar_agent_core::error::NetworkError::FriendbotMainnetForbidden,
+                        ),
+                        request_sent: false,
+                    })
                 },
             )
             .await
@@ -517,5 +450,110 @@ mod tests {
         );
         assert_eq!(*calls.lock().expect("lock"), 0);
         mock.verify().await;
+    }
+
+    /// Calls the tool of `fx` with a funding operation that adds to `funded`.
+    async fn fund_once(fx: &Fixture, funded: &Mutex<usize>) -> CallToolResult {
+        fx.server
+            .friendbot_with(
+                StellarFriendbotArgs {
+                    chain_id: "stellar:testnet".to_owned(),
+                    account_id: ACCOUNT.to_owned(),
+                    friendbot_url: None,
+                },
+                async |_, account_id, _, _| {
+                    *funded.lock().expect("lock") += 1;
+                    Ok(friendbot_result(account_id))
+                },
+            )
+            .await
+            .expect("tool result")
+    }
+
+    /// With `max_calls = 1` one request is sent and counted, also under a rule
+    /// that requires approval; the next call refuses without a request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_rate_limit_admits_one_funding_request() {
+        let approval = Decision::RequireApproval(ApprovalRequest::new("nonce".into(), 120));
+        for decision in [Decision::Allow, approval] {
+            let mut limited = rule("stellar_friendbot", vec![rate(1)], false);
+            limited.decision = decision;
+            let fx = Fixture::new(vec![limited]).await;
+            let funded = Mutex::new(0);
+            assert_ne!(fund_once(&fx, &funded).await.is_error, Some(true));
+            assert_eq!(fx.usage("rate_limit").1, 1);
+            let second = fund_once(&fx, &funded).await;
+            assert_refusal(&second, "policy.deny.rate_limit_exceeded");
+            assert_eq!(*funded.lock().expect("lock"), 1);
+            assert_eq!(fx.usage("rate_limit").1, 1);
+        }
+    }
+
+    /// Accounting that fails after the gate allowed the call withholds the
+    /// request.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn unavailable_accounting_withholds_the_funding_request() {
+        let mut fx = Fixture::new(Vec::new()).await;
+        fx.server
+            .set_policy_engine_for_test(std::sync::Arc::new(UnrecordableEngine));
+        let funded = Mutex::new(0);
+        assert_refusal(&fund_once(&fx, &funded).await, "policy.engine_required");
+        assert_eq!(*funded.lock().expect("lock"), 0);
+    }
+
+    /// The signatures, the session and the request take no charge under a rule
+    /// without a `rate_limit`, so no window file exists after them.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_rule_without_a_rate_limit_writes_no_window_file() {
+        for tool in [
+            "stellar_sep53_sign_message",
+            "stellar_sep43_sign_message",
+            "stellar_sep24_interactive_url",
+            "stellar_friendbot",
+        ] {
+            let fx = Fixture::new(vec![rule(tool, vec![per_day(1)], false)]).await;
+            let message = json!({"chain_id": "stellar:testnet", "message": "text"});
+            let (result, refusal) = match tool {
+                "stellar_sep53_sign_message" => {
+                    let args = serde_json::from_value(message).expect("arguments");
+                    (fx.server.call_stellar_sep53_sign_message(args).await, None)
+                }
+                "stellar_sep43_sign_message" => {
+                    let args = serde_json::from_value(message).expect("arguments");
+                    (fx.server.call_stellar_sep43_sign_message(args).await, None)
+                }
+                "stellar_sep24_interactive_url" => {
+                    let args = serde_json::from_value(json!({
+                        "chain_id": "stellar:testnet",
+                        "operation": "deposit",
+                        "asset_code": "USDC",
+                        "jwt": "fixture-token",
+                    }))
+                    .expect("arguments");
+                    (
+                        fx.server
+                            .stellar_sep24_interactive_url(Parameters(args))
+                            .await,
+                        Some("anchor.invalid_domain"),
+                    )
+                }
+                _ => (Ok(fund_once(&fx, &Mutex::new(0)).await), None),
+            };
+            let result = result.expect("tool result");
+            match refusal {
+                Some(code) => assert_refusal(&result, code),
+                None => assert_ne!(result.is_error, Some(true), "{tool}"),
+            }
+            let window = stellar_agent_core::profile::schema::default_policy_window_state_path_for(
+                &fx.server.profile_name_for_approval(),
+            );
+            assert!(!window.exists(), "{tool}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! HTTP router and handlers for the approval-inbox server.
+//! Routes and handlers of the approval inbox.
 //!
 //! | Method | Path | Handler | Auth |
 //! |--------|------|---------|------|
@@ -8,17 +8,18 @@
 //! | `GET`  | `/approval/{nonce}` | [`approval_detail_get`] | session cookie |
 //! | `POST` | `/approval/{nonce}/approve` | [`approve_post`] | session + CSRF + proof |
 //! | `POST` | `/approval/{nonce}/reject` | [`reject_post`] | session + CSRF + proof |
+//! | `POST` | `/approval/{nonce}/revoke` | [`revoke_post`] | session + CSRF + proof |
 //! | `POST` | `/session/activity` | [`session_activity_post`] | session + CSRF + proof |
 //! | `GET`  | `/static/app-shared.js` | [`app_shared_js`] | session cookie |
 //! | `GET`  | `/static/app.js` | [`app_js`] | session cookie |
+//! | `GET`  | `/static/revoke.js` | [`revoke_js`] | session cookie |
+//! | `GET`  | `/static/revoke.css` | [`revoke_css`] | session cookie |
 //! | `GET`  | `/static/session-bootstrap.js` | [`session_bootstrap_js`] | none |
 //!
-//! The Host / Origin / security-header / body-limit / trace layers are applied
-//! at the router level in [`crate::start_serve`], not here. Session-cookie,
-//! CSRF and session-proof checks happen at the top of each handler (the auth
-//! boundary), never inside [`apply_decision`]. The successful bootstrap
-//! response is the only response that carries the session proof; see
-//! [`crate::auth`] for the session model and its lifetime.
+//! A protected inbox also serves the consent routes of [`crate::presence`].
+//!
+//! Each handler authorizes its request before it calls [`apply_decision`], which
+//! checks no session, CSRF value or proof. [`crate::auth`] describes the session.
 
 use axum::{
     Router,
@@ -32,25 +33,29 @@ use serde_json::json;
 
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView, approval_view_digest,
-    open_with_retry,
+    APPROVED_MESSAGE, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView,
+    approval_view_digest, open_with_retry,
 };
 use stellar_agent_core::timefmt;
+use stellar_agent_loopback_http::brand::{PageIdentity, TRUST_LINE_LOOPBACK};
 
 use crate::ServeState;
 use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_csrf};
-use crate::decision::{Decision, Outcome, RequestIdentity, apply_decision, shown_view_digest};
+use crate::decision::{
+    Decision, Outcome, RequestIdentity, RevocationControl, apply_decision, shown_view_digest,
+};
+use crate::presence::session_asset;
 use crate::templates::{
-    render_detail_page, render_inbox_page, render_not_found_page, render_session_bootstrap_page,
+    BLOCKED_MESSAGE, ConsentState, DetailSurface, pending_json_value, render_blocked_page,
+    render_busy_page, render_detail_page_with, render_inbox_page, render_not_found_page,
+    with_revocation_control,
 };
 use crate::web;
 
-/// The fixed CSRF nonce `POST /session/activity` binds to; the inbox and
-/// detail pages carry its CSRF value next to the per-approval one.
+/// The nonce that the CSRF value of `POST /session/activity` is bound to.
 pub(crate) const SESSION_ACTIVITY_NONCE: &str = "session-activity";
 
-/// Build the router (without the outer middleware stack, which is applied by
-/// [`crate::start_serve`]).
+/// The inbox routes, without the layers that [`crate::start_serve`] adds.
 pub(crate) fn build_router() -> Router<ServeState> {
     Router::new()
         .route("/bootstrap/{token}", get(bootstrap_get))
@@ -68,32 +73,33 @@ pub(crate) fn build_router() -> Router<ServeState> {
         .route("/static/session-bootstrap.js", get(session_bootstrap_js))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Query
-// ─────────────────────────────────────────────────────────────────────────────
+/// The query pair that lists expired entries; `web/app.js` sends it.
+const INCLUDE_EXPIRED: &str = "include_expired=1";
+/// The query pair that leaves expired entries out; `web/app.js` sends it.
+const EXCLUDE_EXPIRED: &str = "include_expired=0";
 
-/// Returns `true` iff the raw query string carries `include_expired=1`.
-fn include_expired_flag(raw_query: Option<&str>) -> bool {
-    let Some(q) = raw_query else {
-        return false;
-    };
-    q.split('&').any(|pair| pair == "include_expired=1")
+/// Whether the inbox page or its poll lists expired entries: the last of the
+/// two pairs in the raw query decides, else `default`.
+fn inbox_includes_expired(raw_query: Option<&str>, default: bool) -> bool {
+    raw_query
+        .into_iter()
+        .flat_map(|q| q.rsplit('&'))
+        .find_map(|pair| match pair {
+            INCLUDE_EXPIRED => Some(true),
+            EXCLUDE_EXPIRED => Some(false),
+            _ => None,
+        })
+        .unwrap_or(default)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Auth boundary helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A bare `404 Not Found` with no body — the uniform auth-boundary posture.
+/// A `404` without a body, for an absent, malformed, mismatched or expired
+/// session.
 ///
-/// Absent / malformed / mismatched session, and any non-bootstrap request that
-/// fails the session check, collapse to this so no route reveals that a session
-/// concept even exists.
+/// One answer for all four does not tell a prober that a session exists.
 fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// A `403 Forbidden` with a generic JSON body for a failed CSRF check.
 fn csrf_rejected() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -103,17 +109,43 @@ fn csrf_rejected() -> Response {
         .into_response()
 }
 
-/// A `503 Service Unavailable` `store_busy` body.
-fn store_busy() -> Response {
+/// What the `store_busy` answer tells the owner.
+///
+/// It names no store, because a busy approval store, credential store and
+/// policy-state lock share it.
+pub const STORE_BUSY_MESSAGE: &str = "The wallet is busy with another request; try again.";
+
+/// The retriable `503` `store_busy` answer of both approval listeners.
+#[must_use]
+pub fn store_busy() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::CONTENT_TYPE, "application/json")],
-        json!({"error": "store_busy", "retriable": true}).to_string(),
+        json!({"error": "store_busy", "message": STORE_BUSY_MESSAGE, "retriable": true})
+            .to_string(),
     )
         .into_response()
 }
 
-/// A `503 Service Unavailable` `store_unavailable` body.
+/// Seconds until the browser loads [`busy_page`] again: the poll interval of the
+/// lists, `POLL_INTERVAL_MS` in `web/app_shared.js`.
+const BUSY_RELOAD_SECONDS: u16 = 2;
+
+/// The `503` page of both approval listeners for a page load that meets a busy
+/// lock. Every other request gets [`store_busy`].
+///
+/// The `Refresh` header names no address, so the browser loads the same one
+/// again. `trust_line` is as for [`render_not_found_page`].
+#[must_use]
+pub fn busy_page(identity: &PageIdentity, trust_line: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::REFRESH, HeaderValue::from(BUSY_RELOAD_SECONDS))],
+        Html(render_busy_page(identity, trust_line)),
+    )
+        .into_response()
+}
+
 fn store_unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -123,12 +155,9 @@ fn store_unavailable() -> Response {
         .into_response()
 }
 
-/// Recovers the [`SessionState`] iff the request carries the cookie of a live,
-/// unexpired session.
+/// The live session whose cookie the request carries, or a `404` response.
 ///
-/// Returns the session on success (with its per-run CSRF key), or a `404`
-/// response on an absent / malformed / mismatched cookie or an expired
-/// session. Never records activity.
+/// It records no activity.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection; boxing would only add an allocation on the reject path"
@@ -145,12 +174,12 @@ pub(crate) fn require_session(
     guard.require_session(headers, now).ok_or_else(not_found)
 }
 
-/// Authorizes a state-changing request: the session cookie, then the CSRF
-/// value for `csrf_nonce`, then the session proof, then records the activity.
+/// Authorizes a state-changing request and records its activity.
 ///
-/// Each failure returns its own response: `404` for the session, `403`
-/// `csrf_rejected`, `403` `session_proof_invalid`. A session that expired
-/// between the cookie check and the activity record answers `404` as well.
+/// It checks the session cookie, then the CSRF value of `csrf_nonce`, then the
+/// session proof. The refusals are `404`, `403` `csrf_rejected` and `403`
+/// `session_proof_invalid`. A session that passes these checks but expires
+/// before its activity is recorded answers `404`.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection; boxing would only add an allocation on the reject path"
@@ -175,7 +204,6 @@ pub(crate) fn authorize_mutation(
     }
 }
 
-/// Verifies the per-nonce CSRF header against the session key.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the CSRF rejection; boxing would only add an allocation on the reject path"
@@ -192,23 +220,27 @@ fn require_csrf(session: &SessionState, headers: &HeaderMap, nonce: &str) -> Res
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Snapshot helper (concurrency model: open → read → drop)
-// ─────────────────────────────────────────────────────────────────────────────
-
 enum SnapshotResult {
     Ok {
+        /// The entries that await a decision.
         pending: Vec<PendingApprovalView>,
+        /// Every other entry; an expired one only with `include_expired`.
+        settled: Vec<PendingApprovalView>,
+        /// The expired entries of the store, whether or not `settled` holds them.
         expired_count: usize,
     },
     Busy,
     Unavailable,
 }
 
-/// Opens the store, snapshots it, filters per `include_expired`, and drops the
-/// store (releasing the file lock) before returning.
-fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> SnapshotResult {
-    let store = match open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
+/// Reads the entries of the store and closes it before returning, which releases
+/// its file lock.
+fn take_snapshot(ctx: &crate::DecisionContext, include_expired: bool) -> SnapshotResult {
+    let store = match open_with_retry(
+        &ctx.store_path,
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    ) {
         Ok(s) => s,
         Err(ApprovalError::WriterLocked) => return SnapshotResult::Busy,
         Err(e) => {
@@ -227,51 +259,26 @@ fn take_snapshot(store_path: &std::path::Path, include_expired: bool) -> Snapsho
     drop(store);
 
     let expired_count = snapshot.iter().filter(|v| v.expired).count();
-    let pending = if include_expired {
-        snapshot
-    } else {
-        snapshot.into_iter().filter(|v| !v.expired).collect()
-    };
+    let (pending, settled) = crate::decision::split_snapshot(Some(ctx), snapshot, include_expired);
     SnapshotResult::Ok {
         pending,
+        settled,
         expired_count,
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /bootstrap/{token}` — one-time exchange of the bootstrap token for a
-/// session.
-///
-/// The success response sets the session cookie and returns the bootstrap
-/// page, which carries the session proof and navigates to `/inbox` once the
-/// proof is stored. This is the only response that ever carries the proof.
+/// Exchanges the bootstrap token for a session; the answer is the page that
+/// stores the session proof.
 async fn bootstrap_get(State(state): State<ServeState>, Path(token): Path<String>) -> Response {
-    let mut guard = match state.auth.lock() {
-        Ok(g) => g,
-        Err(poison) => poison.into_inner(),
-    };
-    let now = guard.now();
-    let Some(session) = guard.exchange_bootstrap(&token, now) else {
-        return not_found();
-    };
-    let cookie = guard.set_cookie_value(&session);
-    let purpose = guard.purpose();
-    drop(guard);
-
-    let Some(page) = render_session_bootstrap_page(&session.session_proof.to_hex(), purpose) else {
-        return not_found();
-    };
-    let mut resp = Html(page).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, hv);
-    }
-    resp
+    let guard = state
+        .auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::presence::bootstrap_exchange(guard, &token, "/inbox")
 }
 
-/// `GET /inbox` — HTML shell seeded with the current snapshot.
+/// Serves the inbox page with the current entries, or with a notice when the
+/// store cannot be read.
 async fn inbox_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -283,33 +290,30 @@ async fn inbox_get(
     };
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
 
-    let include_expired = include_expired_flag(raw_query.as_deref());
-    match take_snapshot(&state.ctx.store_path, include_expired) {
-        SnapshotResult::Ok {
-            pending,
-            expired_count,
-        } => Html(render_inbox_page(
-            &pending,
-            expired_count,
-            include_expired,
-            &activity_csrf,
-            &state.identity,
-        ))
-        .into_response(),
-        // The shell still renders on a transient store failure; the client-side
-        // poll of /pending.json recovers the rows once the lock clears.
-        SnapshotResult::Busy | SnapshotResult::Unavailable => Html(render_inbox_page(
-            &[],
-            0,
-            include_expired,
-            &activity_csrf,
-            &state.identity,
-        ))
-        .into_response(),
-    }
+    let include_expired = inbox_includes_expired(raw_query.as_deref(), state.include_expired);
+    let (pending, settled, expired_count, unavailable) =
+        match take_snapshot(&state.ctx, include_expired) {
+            SnapshotResult::Ok {
+                pending,
+                settled,
+                expired_count,
+            } => (pending, settled, expired_count, false),
+            // The page says that the list cannot be read. The next poll of
+            // `/pending.json` that succeeds fills in the rows.
+            SnapshotResult::Busy | SnapshotResult::Unavailable => (Vec::new(), Vec::new(), 0, true),
+        };
+    Html(render_inbox_page(
+        &pending,
+        &settled,
+        unavailable,
+        expired_count,
+        include_expired,
+        &activity_csrf,
+        &state.identity,
+    ))
+    .into_response()
 }
 
-/// `GET /pending.json` — the current snapshot as JSON.
 async fn pending_json(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -318,15 +322,21 @@ async fn pending_json(
     if let Err(resp) = require_session(&state.auth, &headers) {
         return resp;
     }
-    let include_expired = include_expired_flag(raw_query.as_deref());
-    match take_snapshot(&state.ctx.store_path, include_expired) {
+    let include_expired = inbox_includes_expired(raw_query.as_deref(), false);
+    match take_snapshot(&state.ctx, include_expired) {
         SnapshotResult::Ok {
             pending,
+            settled,
             expired_count,
         } => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
-            json!({ "pending": crate::templates::pending_json_value(&pending), "expired_count": expired_count }).to_string(),
+            json!({
+                "pending": pending_json_value(&pending),
+                "settled": pending_json_value(&settled),
+                "expired_count": expired_count,
+            })
+            .to_string(),
         )
             .into_response(),
         SnapshotResult::Busy => store_busy(),
@@ -334,11 +344,11 @@ async fn pending_json(
     }
 }
 
-/// `GET /approval/{nonce}` — the per-approval detail page.
+/// Serves the detail page of one entry.
 ///
-/// The view and the [`approval_view_digest`] the page carries come from one
-/// store handle, so the digest an approve returns is the digest of the
-/// entry the page rendered.
+/// The view and the [`approval_view_digest`] on the page come from one store
+/// handle. The digest that an approve sends back is therefore the digest of the
+/// entry that the page shows.
 async fn approval_detail_get(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -358,7 +368,9 @@ async fn approval_detail_get(
         DEFAULT_RETRY_BACKOFF,
     ) {
         Ok(s) => s,
-        Err(ApprovalError::WriterLocked) => return store_busy(),
+        Err(ApprovalError::WriterLocked) => {
+            return busy_page(&state.identity, TRUST_LINE_LOOPBACK);
+        }
         Err(e) => {
             tracing::debug!(error = %e, "detail: store open failed");
             return store_unavailable();
@@ -375,31 +387,18 @@ async fn approval_detail_get(
         .find(|v| v.approval_nonce == nonce);
 
     let Some(view) = view else {
-        return Html(render_not_found_page(&state.identity)).into_response();
+        return Html(render_not_found_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
     };
 
-    // For an already-attested payment-style entry, surface the stored blob so a
-    // lost success response can be recovered.
-    let attestation_blob = if view.attested {
-        store
-            .get(&nonce)
-            .filter(|entry| {
-                crate::decision::check_consent_origin(
-                    &state.ctx.context,
-                    &store,
-                    entry,
-                    state.ctx.consent_recording(),
-                )
-                .is_ok()
-            })
-            .and_then(|e| e.attestation_blob_b64.clone())
-    } else {
-        None
-    };
+    // An attested entry shows its approval again, so the operator can recover a
+    // lost success response.
+    let consent = state.ctx.attested_consent_state(&store, &nonce);
     let view_digest = store
         .get(&nonce)
         .and_then(|entry| approval_view_digest(entry, &state.ctx.context.binding()).ok())
         .map(|digest| stellar_agent_core::hex::encode(&digest));
+    // The page offers a revocation only to the operating-system user that owns
+    // the entry.
     let revocation_identity = stellar_agent_core::approval::process_uid_for_attestation()
         .is_ok_and(|uid| {
             stellar_agent_core::approval::load_and_validate_entry(
@@ -414,27 +413,29 @@ async fn approval_detail_get(
 
     let csrf = crate::auth::compute_csrf(&session.csrf_key, &nonce);
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
-    let page = render_detail_page(
+    let revocation = if revocation_identity && view.awaits_decision() {
+        state.ctx.revocation_control(&nonce).0
+    } else {
+        RevocationControl::Absent
+    };
+    if revocation == RevocationControl::Revoked {
+        return Html(render_blocked_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
+    }
+    let page = render_detail_page_with(
         &view,
         &state.ctx.context,
         &csrf,
-        &activity_csrf,
-        attestation_blob.as_deref(),
+        &consent,
         view_digest.as_deref(),
         &state.identity,
+        DetailSurface::Loopback {
+            activity_csrf_hex: &activity_csrf,
+            decisions: true,
+        },
     );
-    let page = if revocation_identity
-        && !view.attested
-        && !view.expired
-        && !matches!(
-            view.summary,
-            stellar_agent_core::approval::ApprovalSummaryView::Consumed { .. }
-                | stellar_agent_core::approval::ApprovalSummaryView::Rejected { .. }
-        ) {
-        crate::templates::with_revocation_control(
-            page,
-            &state.ctx,
-            &nonce,
+    let page = if revocation == RevocationControl::Offered {
+        with_revocation_control(
+            &page,
             &json!({
                 "nonce": nonce, "csrf": csrf,
                 "storageKey": crate::auth::SessionPurpose::Inbox.proof_storage_key(),
@@ -466,7 +467,7 @@ async fn revoke_post(
 
 async fn revoke_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     session_asset(
-        &state,
+        &*state.auth,
         &headers,
         "application/javascript; charset=utf-8",
         web::REVOKE_JS,
@@ -474,27 +475,20 @@ async fn revoke_js(State(state): State<ServeState>, headers: HeaderMap) -> Respo
 }
 
 async fn revoke_css(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    session_asset(&state, &headers, "text/css; charset=utf-8", web::REVOKE_CSS)
+    session_asset(
+        &*state.auth,
+        &headers,
+        "text/css; charset=utf-8",
+        web::REVOKE_CSS,
+    )
 }
 
-/// Serves `body` with `content_type` to a request that holds a session.
-fn session_asset(
-    state: &ServeState,
-    headers: &HeaderMap,
-    content_type: &'static str,
-    body: &'static [u8],
-) -> Response {
-    if let Err(response) = require_session(&state.auth, headers) {
-        return response;
-    }
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
-}
-
-/// `POST /approval/{nonce}/approve` — attest / record consent for the approval.
+/// Attests the entry, or activates the grant of a toolset gate.
 ///
-/// The body is `{"view_digest":"<hex>"}`, the digest the detail page
-/// rendered. A missing, malformed or stale digest refuses with `409`
-/// `approval.presence_changed` and attests nothing.
+/// The body `{"view_digest":"<hex>"}` returns the digest from the detail page.
+/// For an entry that could be approved, a missing, malformed or stale digest
+/// answers `409` `approval.presence_changed` and attests nothing. A protected
+/// inbox refuses this route, because its consent needs a passkey assertion.
 async fn approve_post(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -515,7 +509,6 @@ async fn approve_post(
     outcome_to_response(outcome)
 }
 
-/// `POST /approval/{nonce}/reject` — write a rejection tombstone.
 async fn reject_post(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -535,13 +528,10 @@ async fn reject_post(
     outcome_to_response(outcome)
 }
 
-/// `POST /session/activity`: records operator activity, extending the idle
-/// limit; never the absolute one.
+/// Extends the idle limit of the session, never the absolute limit.
 ///
-/// Requires the cookie, the CSRF value for [`SESSION_ACTIVITY_NONCE`] and the
-/// session proof. Answers `204 No Content`. The browser sends it only on a
-/// trusted user interaction, throttled to once a minute; background polling
-/// never reaches it.
+/// The page sends it only after a user interaction, so background polling does
+/// not keep a session open.
 async fn session_activity_post(State(state): State<ServeState>, headers: HeaderMap) -> Response {
     match authorize_mutation(&state.auth, &headers, SESSION_ACTIVITY_NONCE) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -549,11 +539,7 @@ async fn session_activity_post(State(state): State<ServeState>, headers: HeaderM
     }
 }
 
-/// `GET /static/session-bootstrap.js`: the bootstrap page's script.
-///
-/// Served without a session: the bootstrap page loads it in the same
-/// navigation that sets the cookie, and the bytes are fixed and carry no
-/// secret.
+/// Served without a session: the bytes are fixed and carry no secret.
 async fn session_bootstrap_js() -> Response {
     (
         StatusCode::OK,
@@ -566,70 +552,94 @@ async fn session_bootstrap_js() -> Response {
         .into_response()
 }
 
-/// `GET /static/app-shared.js` — the approval rendering both approval
-/// surfaces share (see [`crate::web::APP_SHARED_JS`]).
 async fn app_shared_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers) {
-        return resp;
-    }
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+    session_asset(
+        &*state.auth,
+        &headers,
+        "application/javascript; charset=utf-8",
         web::APP_SHARED_JS,
     )
-        .into_response()
 }
 
-/// `GET /static/app.js` — the same-origin browser glue.
 async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers) {
-        return resp;
-    }
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+    session_asset(
+        &*state.auth,
+        &headers,
+        "application/javascript; charset=utf-8",
         web::APP_JS,
     )
-        .into_response()
 }
 
-/// Maps an [`Outcome`] onto the wire JSON response.
-pub(crate) fn outcome_to_response(outcome: Outcome) -> Response {
+/// What the owner reads when a decision or a block finds nothing left to decide.
+const CLOSED_MESSAGE: &str = "This request is no longer open.";
+
+/// The answer `status` with its sentence for the owner, and with the attestation
+/// of a rule proposal.
+///
+/// The page shows the attestation with its own instruction, so that sentence only
+/// confirms the approval.
+fn consent_body(status: &str, consent: ConsentState) -> serde_json::Value {
+    match consent {
+        ConsentState::NotSettled => json!({ "status": status, "message": CLOSED_MESSAGE }),
+        ConsentState::Settled => json!({ "status": status, "message": APPROVED_MESSAGE }),
+        ConsentState::SettledWithAttestation(attestation) => {
+            json!({ "status": status, "message": "Approved.", "attestation": attestation })
+        }
+    }
+}
+
+/// The JSON response of an [`Outcome`], shared by both approval listeners.
+///
+/// Every `200` answer carries a `message`, which the page shows to the owner.
+/// Status `200` does not mean that the decision took effect: an expired, absent,
+/// blocked or already resolved entry also answers it. The caller reads `status`
+/// in the body.
+pub fn outcome_to_response(outcome: Outcome) -> Response {
     let (status, body) = match outcome {
-        Outcome::Revocation(view) => (
-            StatusCode::OK,
-            json!({"status": "revocation", "view": view}),
-        ),
+        Outcome::Revocation(view) => {
+            let message = if view.is_revoked() {
+                BLOCKED_MESSAGE
+            } else {
+                CLOSED_MESSAGE
+            };
+            (
+                StatusCode::OK,
+                json!({"status": "revocation", "message": message, "view": view}),
+            )
+        }
         Outcome::RevocationRefused(error) => (
             StatusCode::CONFLICT,
             json!({"error": error.code, "message": error.message}),
         ),
         Outcome::Attested {
-            attestation: Some(blob),
+            attestation,
             expires_at_unix_ms,
-        } => (
+        } => {
+            let mut body = consent_body("attested", ConsentState::settled(attestation));
+            body["expires_at_unix_ms"] = expires_at_unix_ms.into();
+            (StatusCode::OK, body)
+        }
+        Outcome::GrantActive => (
+            StatusCode::OK,
+            consent_body("grant_active", ConsentState::Settled),
+        ),
+        Outcome::Rejected => (
             StatusCode::OK,
             json!({
-                "status": "attested",
-                "attestation": blob,
-                "expires_at_unix_ms": expires_at_unix_ms,
+                "status": "rejected",
+                "message": "Rejected. The wallet does not carry out this request.",
             }),
         ),
-        Outcome::Attested {
-            attestation: None, ..
-        } => (StatusCode::OK, json!({ "status": "grant_active" })),
-        Outcome::Rejected => (StatusCode::OK, json!({ "status": "rejected" })),
-        Outcome::AlreadyResolved { attestation } => (
+        Outcome::AlreadyResolved { consent } => {
+            (StatusCode::OK, consent_body("already_resolved", consent))
+        }
+        Outcome::Expired => (
             StatusCode::OK,
-            json!({ "status": "already_resolved", "attestation": attestation }),
+            json!({
+                "status": "expired",
+                "message": "This request has expired. Ask your agent to make it again.",
+            }),
         ),
-        Outcome::Expired => (StatusCode::OK, json!({ "status": "expired" })),
         Outcome::BindingMismatch => (
             StatusCode::OK,
             json!({"status": "binding_mismatch", "message": "this request belongs to another profile or network"}),
@@ -643,7 +653,29 @@ pub(crate) fn outcome_to_response(outcome: Outcome) -> Response {
                             wallet's MCP server process",
             }),
         ),
-        Outcome::NotFound => (StatusCode::OK, json!({ "status": "not_found" })),
+        Outcome::NotFound => (
+            StatusCode::OK,
+            consent_body("not_found", ConsentState::NotSettled),
+        ),
+        Outcome::Revoked => (
+            StatusCode::OK,
+            json!({"status": "revoked", "message": BLOCKED_MESSAGE}),
+        ),
+        Outcome::PolicyResigned => {
+            let error = stellar_agent_core::error::ValidationError::OperationPolicyResigned;
+            (
+                StatusCode::CONFLICT,
+                json!({"status": "policy_resigned", "error": error.code(), "message": error.to_string()}),
+            )
+        }
+        Outcome::EnrolledSignerMismatch => (
+            StatusCode::CONFLICT,
+            json!({
+                "status": "enrolled_signer_mismatch",
+                "error": stellar_agent_core::error::ENROLLED_SIGNER_MISMATCH_CODE,
+                "message": stellar_agent_core::error::ENROLLED_SIGNER_MISMATCH_MESSAGE,
+            }),
+        ),
         Outcome::WrongKind => (
             StatusCode::CONFLICT,
             json!({"status": "wrong_kind", "error": "approval.wrong_kind"}),
@@ -653,22 +685,17 @@ pub(crate) fn outcome_to_response(outcome: Outcome) -> Response {
             json!({
                 "status": "inconsistent",
                 "error": "approval.entry_inconsistent",
-                "message": crate::templates::INCONSISTENT_MESSAGE,
+                "message": crate::templates::INCONSISTENT_REJECT_MESSAGE,
             }),
         ),
-        // The loopback inbox decides as the local operator, which needs no
-        // remote authorization; the arm keeps the mapping total.
         Outcome::Unauthorized => (StatusCode::FORBIDDEN, json!({ "status": "unauthorized" })),
-        Outcome::Busy => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "status": "busy", "retriable": true }),
-        ),
+        Outcome::Busy => return store_busy(),
         Outcome::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "retriable": false }),
         ),
-        // A busy policy-state lock answers the retriable busy body of a busy
-        // credential store.
+        // The policy-state lock, the credential store and the pending store of
+        // a consent route share this code when they are busy.
         Outcome::PresenceRefused { code, .. }
             if code == stellar_agent_core::ApprovalFailure::PresencePolicyBusy.code() =>
         {
@@ -710,11 +737,78 @@ mod tests {
             assert_eq!(value["status"], status);
             assert_eq!(value["error"], code);
         }
-        assert_eq!(
-            super::outcome_to_response(Outcome::NotFound).status(),
-            axum::http::StatusCode::OK
-        );
     }
+
+    /// Each answer keeps its status and adds the sentence that the page shows.
+    #[tokio::test]
+    async fn every_answer_to_a_decision_carries_its_sentence() {
+        use crate::ConsentState;
+        use crate::decision::{Outcome, RevocationView};
+        const APPROVED: &str =
+            "Approved. Tell your agent to go on. If you ran a command yourself, run it again.";
+        const CLOSED: &str = "This request is no longer open.";
+        const BLOCKED: &str = "Blocked. This request can no longer be approved.";
+        let attested = |attestation: Option<&str>| Outcome::Attested {
+            attestation: attestation.map(str::to_owned),
+            expires_at_unix_ms: 7,
+        };
+        let resolved = |consent| Outcome::AlreadyResolved { consent };
+        let recorded = |state: &str| {
+            Outcome::Revocation(Box::new(RevocationView {
+                business_id: None,
+                state: state.to_owned(),
+                expired: false,
+                waiting_expires_at_ms: 7,
+                execution_expires_at_ms: None,
+                consent_at_ms: None,
+                revoked_at_ms: None,
+                closed_at_ms: None,
+                audit_row: None,
+            }))
+        };
+        for (outcome, status, message) in [
+            (attested(None), "attested", APPROVED),
+            (attested(Some("BLOB")), "attested", "Approved."),
+            (Outcome::GrantActive, "grant_active", APPROVED),
+            (
+                Outcome::Rejected,
+                "rejected",
+                "Rejected. The wallet does not carry out this request.",
+            ),
+            (
+                resolved(ConsentState::NotSettled),
+                "already_resolved",
+                CLOSED,
+            ),
+            (
+                resolved(ConsentState::Settled),
+                "already_resolved",
+                APPROVED,
+            ),
+            (
+                resolved(ConsentState::SettledWithAttestation("BLOB".to_owned())),
+                "already_resolved",
+                "Approved.",
+            ),
+            (
+                Outcome::Expired,
+                "expired",
+                "This request has expired. Ask your agent to make it again.",
+            ),
+            (Outcome::NotFound, "not_found", CLOSED),
+            (Outcome::Revoked, "revoked", BLOCKED),
+            (recorded("revoked"), "revocation", BLOCKED),
+            (recorded("expired"), "revocation", CLOSED),
+        ] {
+            let response = super::outcome_to_response(outcome);
+            assert_eq!(response.status(), StatusCode::OK, "{status}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["status"], status);
+            assert_eq!(body["message"], message, "{status}");
+        }
+    }
+
     use axum::{
         body::to_bytes,
         http::{Request, StatusCode, header},

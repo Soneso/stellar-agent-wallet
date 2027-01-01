@@ -3,7 +3,7 @@
 use crate::server::WalletServer;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Content},
+    model::{CallToolResult, ContentBlock},
     schemars, serde, tool, tool_router,
 };
 use stellar_agent_core::envelope::Envelope;
@@ -12,12 +12,15 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 /// Arguments for the active profile's retained intent view.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
-pub struct SignedIntentsArgs {}
+struct SignedIntentsArgs {}
 
 #[mcp_tool_router]
 #[tool_router(router = signed_intents_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Lists retained charges without writing wallet state.
+    /// Lists the retained charges.
+    ///
+    /// The listing writes nothing. The policy gate before it can retire a window
+    /// of an earlier build.
     #[mcp_tool_item(
         name = "stellar_signed_intents_list",
         destructive_hint = false,
@@ -57,7 +60,7 @@ impl WalletServer {
         let json = envelope.to_json_pretty().map_err(|_| {
             rmcp::ErrorData::internal_error("intent view serialization refuses", None)
         })?;
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -147,7 +150,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
@@ -185,7 +188,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
@@ -196,7 +199,7 @@ mod tests {
             .stellar_signed_intents_list(Parameters(SignedIntentsArgs {}))
             .await
             .unwrap();
-        let rmcp::model::RawContent::Text(text) = &result.content[0].raw else {
+        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
             panic!("text");
         };
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
@@ -206,7 +209,7 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn intent_views_report_horizons_without_mutation() {
         use stellar_agent_network::intent_view_test_helpers::IntentViewFixture;

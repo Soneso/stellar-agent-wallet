@@ -1,87 +1,57 @@
-//! First-invoke grant store for signing-adjacent toolset capabilities.
+//! First-invoke grants: the operator's standing consent that a toolset may use
+//! a signing capability.
 //!
-//! Persists approved (toolset, capability, destination, asset, amount_min,
-//! amount_max) tuples + HMAC attestation, per profile, to a TOML file.
+//! Approving a `ToolsetFirstInvokeGate` entry stores a grant. While a grant
+//! covers an invocation, the resolver does not ask again. A grant suppresses
+//! only that prompt. A payment routed through a toolset still needs its own
+//! approval when the stricter of the routed and outer decisions requires one.
 //!
-//! # Purpose
+//! # What a grant covers
 //!
-//! After the operator approves a `ToolsetFirstInvokeGate` approval via
-//! `stellar-agent approve --id <nonce> --profile <name>`, the gated resolver persists a
-//! `ToolsetGrant` record here.  On subsequent invocations the resolver checks
-//! this store FIRST: if a current, matching grant exists, the first-invoke
-//! gate is short-circuited (the grant suppresses only the re-prompt of the
-//! first-invoke gate; the per-action `PaymentSimulated` approval follows the
-//! composed policies).
+//! A grant covers an invocation when all of these hold:
 //!
-//! # Grant matching
+//! - The toolset, install id, package version and package shasum equal the
+//!   current pin.
+//! - The capability and the asset are equal, and the amount is inside the
+//!   grant's bounds.
+//! - The destination is covered. A G grant covers the account and its M
+//!   addresses. An M or C grant covers that one address. Other capabilities
+//!   compare the text.
+//! - Its version 3 HMAC verifies under the profile's key, profile name and
+//!   chain. An edited grant covers nothing.
+//! - It was issued no earlier than the install cutoff and not in the future,
+//!   has not expired, and lives at most 30 days.
 //!
-//! A grant matches a payment envelope iff:
-//! - `toolset_name` == toolset name from the invoke call.
-//! - Its install identity, package version and package shasum equal the current pin.
-//! - `capability` == capability token (e.g. `"sign-payment"`).
-//! - A `sign-payment` grant for a G account covers that account and every M
-//!   address of it. A grant for an M address covers only that complete M
-//!   address. A C grant covers only that C address. Other capabilities compare
-//!   the destination text exactly.
-//! - `asset` == canonical `code:issuer` or `"XLM"` of the envelope asset.
-//! - `amount_min_stroops` ≤ envelope_amount ≤ `amount_max_stroops`.
-//! - The grant is not expired (TTL check).
-//! - Its version 3 HMAC verifies under the profile's key and profile/chain binding.
-//! - Its lifetime is at most 30 days and its issue time meets the install cutoff.
-//! - Its issue time does not lie after the current time.
-//!
-//! # Durability properties
-//!
-//! - **Bounded TTL**: verified grants expire within 30 days of issuance.
-//! - **Install epoch**: grants must be issued at or after the start of the
-//!   second following the current pin's install time. A reinstall requires
-//!   fresh consent, including a forced install or an install after manual removal.
-//!   Each install mints a random identity. A grant names the install identity,
-//!   version and shasum it is approved for; a queued request for another identity
-//!   yields no grant the current installation honors.
-//! - An invalid install time honors no grant. Consent issued in the install
-//!   second re-prompts once.
-//!
-//! # Tamper framing
-//!
-//! A forged or edited grant fails attestation verification and suppresses
-//! nothing. The verified lookup binds the grant's fields, kind, lifetime,
-//! profile, and chain under the profile's attestation key.
-//!
-//! A toolset-routed payment needs a per-action `PaymentSimulated` approval
-//! when the stricter of the routed and outer policy decisions requires
-//! approval. That approval binds the executed envelope, or on mainnet the
-//! stored intent of a payment that `stellar_pay` prepared.
-//!
-//! Coverage never rewrites a grant. The attestation binds the stored
-//! destination text, so a G grant and an M grant attest different bytes.
+//! A reinstall mints a new install id, so it needs a new consent even for the
+//! same package. The attestation binds the stored destination text, so a G
+//! grant and an M grant never stand for each other.
 
 use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
+use super::durable_write::{refuse_unconfirmed, write_durably};
 use super::error::{ApprovalError, toml_error_position};
 use crate::approval::attestation::{
     ATTESTATION_VERSION, ATTESTATION_VERSION_V2, AttestationScope, AttestedLifetime,
     compute_attestation, compute_toolset_gate_digest, verify_toolset_gate_attestation,
 };
+use crate::audit_log::outbox::create_private_dir;
 use crate::file_lock::HeldFileLock;
 use crate::payment_accounts::PaymentAccount;
 
-/// The kind name a grant's version 3 attestation binds.
+/// Kind name the grant attestation binds.
 pub const TOOLSET_GRANT_KIND: &str = "ToolsetGrant";
 
-/// The capability whose destination is a canonical payment destination.
-pub(crate) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
+/// The capability that names a payment destination.
+pub(super) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
 
-/// Checks that a `sign-payment` destination is a canonical G, M, or C
-/// address. Other capabilities keep their own destination forms, such as the
-/// smart-account contract of `sign-rule-create`.
-pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
+/// Checks that a `sign-payment` destination is a canonical G, M or C address.
+/// Other capabilities have their own destination forms.
+pub(super) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
     if capability == SIGN_PAYMENT_CAPABILITY
         && PaymentAccount::parse(destination).is_err()
         && !crate::sac_payment::is_canonical_contract(destination)
@@ -93,9 +63,10 @@ pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Re
 
 /// Whether a payment grant for `granted` covers a payment to `destination`.
 ///
-/// A G grant covers its account and every M address of that account, which
-/// all credit the same balance. An M grant covers only its complete M address.
-/// A C grant covers only its complete C address. G grants never cover C.
+/// All M addresses of a G account credit that account, so its grant covers
+/// them. An M address can name one customer of a shared account, so its grant
+/// covers that address alone. A C address is another recipient and matches only
+/// itself.
 fn payment_grant_covers(granted: &str, destination: &str) -> bool {
     if crate::sac_payment::is_canonical_contract(granted) {
         return granted == destination;
@@ -112,95 +83,83 @@ fn payment_grant_covers(granted: &str, destination: &str) -> bool {
     }
 }
 
-/// The layout of a grant attestation stored before grants named theirs.
+/// A grant stored without a version has the version 2 layout.
 fn legacy_attestation_version() -> u32 {
     ATTESTATION_VERSION_V2
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TTL constant
-// ─────────────────────────────────────────────────────────────────────────────
+/// Length of an install id: 16 random bytes in lowercase hex, as the toolset
+/// pin stores it.
+pub const TOOLSET_INSTALL_ID_HEX_LEN: usize = 32;
 
-/// Default TTL for a `ToolsetGrant`: 30 days in milliseconds.
-///
-/// After expiry the grant is removed from the store on next load and the
-/// first-invoke gate fires again, prompting the operator for re-approval.
+/// Longest package version that [`verify_toolset_gate_entry_terms`] accepts, in
+/// bytes.
+const TOOLSET_PACKAGE_VERSION_MAX_BYTES: usize = 64;
+
+/// Length of a package SHA-256 in lowercase hex.
+pub const TOOLSET_PACKAGE_SHASUM_HEX_LEN: usize = 64;
+
+/// Lifetime of a new grant: 30 days in milliseconds. It is also the longest
+/// lifetime a lookup accepts.
 pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ToolsetGrant
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A persisted first-invoke grant record for a toolset's signing-adjacent capability.
+/// One stored first-invoke grant.
 ///
-/// Created by the gated resolver after the operator approves a
-/// `ToolsetFirstInvokeGate` pending approval.
-///
-/// The capability and destination are private, so a grant built or
-/// deserialized outside the store names a destination its capability admits.
-/// A stored grant loads as written, and matching checks its destination.
+/// The capability and destination are private, so a grant built or decoded
+/// elsewhere has a destination its capability admits. A grant loaded from the
+/// store is unchecked and may hold any text. Trust a grant only when
+/// [`ToolsetGrantStore::find_matching`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GrantRecord", into = "GrantRecord")]
 #[non_exhaustive]
 pub struct ToolsetGrant {
-    /// Wallet-issued grant identifier (16 bytes, URL-safe base64 no-pad).
+    /// Id of the grant, which the attestation binds: the nonce of the approved
+    /// request. Another grant with this id replaces the grant.
     pub grant_id: String,
 
-    /// Name of the toolset the grant was issued to.
+    /// Toolset that received the grant.
     pub toolset_name: String,
 
-    /// Random installation identity, 32 lowercase hex characters.
-    #[serde(default)]
+    /// Install id the grant is for, in lowercase hex.
     pub install_id: String,
-    /// Package version the grant was approved for.
-    #[serde(default)]
+    /// Package version the grant is for.
     pub package_version: String,
-    /// SHA-256 of the package the grant was approved for, 64 lowercase hex characters.
-    #[serde(default)]
+    /// Package SHA-256 the grant is for, in lowercase hex.
     pub package_shasum: String,
 
     capability: String,
 
     destination: String,
 
-    /// Asset identifier (`"XLM"` or `"<code>:<G-strkey>"`).
+    /// Asset the grant covers, `XLM` or `CODE:ISSUER`.
     pub asset: String,
 
-    /// Bucket lower bound in stroops.
+    /// Smallest covered amount in stroops.
     pub amount_min_stroops: i64,
 
-    /// Bucket upper bound in stroops.
+    /// Largest covered amount in stroops.
     pub amount_max_stroops: i64,
 
-    /// Unix epoch milliseconds when this grant was issued.
+    /// When the grant was issued, in Unix milliseconds.
     pub granted_at_unix_ms: u64,
 
-    /// Unix epoch milliseconds when this grant expires.
+    /// When the grant expires, in Unix milliseconds.
     pub expires_at_unix_ms: u64,
 
-    /// HMAC-SHA256 attestation blob (URL-safe base64 no-pad, 32 bytes).
-    ///
-    /// The verified lookup requires a valid blob under the profile's key and
-    /// binding. Version 3 binds the grant's fields, user identity, kind, and
-    /// lifetime. A missing or invalid blob suppresses no first-invoke prompt.
+    /// HMAC-SHA256 over the grant in URL-safe base64 without padding. A grant
+    /// without one covers nothing.
     pub attestation_blob_b64: Option<String>,
 
-    /// Platform-stable user identity at grant time (used to rebind HMAC).
+    /// Process user at the time of the grant, which the attestation binds.
     pub process_uid_at_grant: String,
 
-    /// The layout `attestation_blob_b64` is computed under.
-    ///
-    /// Version 3 also binds the grant's kind name ([`TOOLSET_GRANT_KIND`]),
-    /// its grant time, and its expiry, so a hand-edited lifetime fails
-    /// verification. A grant written without the field reads as version 2.
-    #[serde(default = "legacy_attestation_version")]
+    /// Layout of the attestation. Of the grant layouts only version 3 binds the
+    /// kind and the lifetime, so a lookup accepts no other.
     pub attestation_version: u32,
 }
 
-/// The stored form of a grant, before its destination is checked.
-///
-/// A [`ToolsetGrant`] serializes through this record, which keeps the
-/// layout of the derived form.
+/// The stored form of a grant. The store loads it without the destination
+/// check, so one bad record does not make the file unreadable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GrantRecord {
     grant_id: String,
@@ -234,7 +193,6 @@ impl TryFrom<GrantRecord> for ToolsetGrant {
 }
 
 impl ToolsetGrant {
-    /// A grant as the store holds it, without the destination check.
     fn stored(record: GrantRecord) -> Self {
         Self {
             grant_id: record.grant_id,
@@ -279,34 +237,28 @@ impl From<ToolsetGrant> for GrantRecord {
 }
 
 impl ToolsetGrant {
-    /// Returns the capability token, such as `"sign-payment"`.
+    /// The capability, such as `sign-payment`.
     #[must_use]
     pub fn capability(&self) -> &str {
         &self.capability
     }
 
-    /// Returns the destination from the authoritative envelope, as approved.
-    ///
-    /// A `sign-payment` grant holds a canonical G, M, or C address.
+    /// The stored destination. A grant loaded from the store can hold text its
+    /// capability does not admit; it covers nothing.
     #[must_use]
     pub fn destination(&self) -> &str {
         &self.destination
     }
 
-    /// Returns `true` if this grant has expired relative to `now_unix_ms`.
+    /// Whether the grant has expired at `now_unix_ms`.
     #[must_use]
     pub fn is_expired(&self, now_unix_ms: u64) -> bool {
         self.expires_at_unix_ms <= now_unix_ms
     }
 
-    /// Compares the installation, payment fields and clock against this grant's bucket and expiry.
-    ///
-    /// A `sign-payment` grant for a G account covers that account and its M
-    /// addresses; an M or C grant covers only that exact address. Other
-    /// capabilities compare the destination text exactly.
-    ///
-    /// This is a field and clock comparison only. Use
-    /// [`ToolsetGrantStore::find_matching`] for a verified lookup.
+    /// Compares the grant with an invocation and the clock, without verifying
+    /// the attestation. Use [`ToolsetGrantStore::find_matching`] to accept a
+    /// grant.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn matches(
@@ -335,9 +287,8 @@ impl ToolsetGrant {
             && amount_stroops <= self.amount_max_stroops
     }
 
-    /// Whether this grant covers `query` and verifies under `attestation_key`
-    /// and `binding` with the current layout, a lifetime within the default TTL,
-    /// and an issue time between the installation cutoff and the query's clock.
+    /// Whether the grant covers `query` under every rule of the module
+    /// documentation.
     fn verifies_for(
         &self,
         query: &GrantQuery<'_>,
@@ -372,15 +323,10 @@ impl ToolsetGrant {
         }
     }
 
-    /// Verifies the HMAC attestation blob against the stored grant fields.
+    /// Whether the attestation verifies over the stored fields.
     ///
-    /// Returns `true` iff the blob was produced by the wallet's attestation key
-    /// for this exact grant shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns `false` (not an error) when the blob is missing or wrong.  The
-    /// caller handles the refusal path.
+    /// It also accepts version 2, which does not bind the lifetime. Use
+    /// [`ToolsetGrantStore::find_matching`] to accept a grant.
     #[must_use]
     pub fn verify_attestation(
         &self,
@@ -420,7 +366,7 @@ impl ToolsetGrant {
         )
     }
 
-    /// The kind and lifetime a version 3 attestation of this grant covers.
+    /// The kind and lifetime the attestation of this grant binds.
     #[must_use]
     pub fn attested_lifetime(&self) -> AttestedLifetime<'static> {
         AttestedLifetime::new(
@@ -431,49 +377,43 @@ impl ToolsetGrant {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// On-disk schema
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct GrantStoreFile {
     #[serde(default)]
     grants: Vec<GrantRecord>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ToolsetGrantStore
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The invocation a grant must cover to suppress the first-invoke gate.
+/// The invocation a grant must cover. Take the values from the verified pin and
+/// the resolved action, not from the toolset.
 #[derive(Debug, Clone, Copy)]
 pub struct GrantQuery<'a> {
-    /// Installed toolset name from the invocation.
+    /// Toolset name.
     pub toolset_name: &'a str,
-    /// Random installation identity, 32 lowercase hex characters.
+    /// Install id of the current pin.
     pub install_id: &'a str,
-    /// Package version from the current verified pin.
+    /// Package version of the current pin.
     pub package_version: &'a str,
-    /// SHA-256 of the package from the current verified pin, 64 lowercase hex characters.
+    /// Package SHA-256 of the current pin, in lowercase hex.
     pub package_shasum: &'a str,
-    /// Signing-adjacent capability required by the action.
+    /// Capability the action needs.
     pub capability: &'a str,
-    /// Canonical destination from the authoritative invocation data.
+    /// Canonical destination of the action.
     pub destination: &'a str,
-    /// Canonical asset identifier from the authoritative invocation data.
+    /// Canonical asset of the action.
     pub asset: &'a str,
-    /// Amount in stroops from the authoritative invocation data.
+    /// Amount of the action in stroops.
     pub amount_stroops: i64,
-    /// Current Unix time in milliseconds for the expiry and issue-time checks.
+    /// Current time in Unix milliseconds.
     pub now_unix_ms: u64,
-    /// Grants issued before this instant belong to an earlier installation.
+    /// Earliest accepted issue time in Unix milliseconds: the start of the
+    /// second after the install time of the current pin. An older grant can
+    /// belong to an earlier installation. Pass `u64::MAX` for an install time
+    /// that does not parse, so no grant counts.
     pub not_before_unix_ms: u64,
 }
 
-/// The lock sidecar of the grant store at `path`: `<path>.lock`.
-///
-/// Persistence renames a new data file over the old one, so the data file
-/// cannot carry the lock. The sidecar is never renamed or rewritten.
+/// The lock file of the grant store at `path`. A write replaces the data file,
+/// so a lock on that file would not hold.
 fn grant_lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
@@ -487,7 +427,7 @@ fn lock_error(error: TryLockError) -> ApprovalError {
     }
 }
 
-/// Reads every stored grant at `path`; an absent file holds none.
+/// Reads every grant at `path`. An absent file holds none.
 fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
@@ -503,21 +443,18 @@ fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
     Ok(sf.grants.into_iter().map(ToolsetGrant::stored).collect())
 }
 
-/// TOML-file-backed store of first-invoke grants.
+/// The writable grant store of one profile.
 ///
-/// Stored at `<grants_dir>/<profile>.toolset_grants.toml` with mode `0o600` on
-/// Unix. A handle holds an exclusive advisory lock on the `<path>.lock`
-/// sidecar from before it loads until it drops, so writers in every process
-/// serialize and a [`ToolsetGrantReader`] excludes them.
-///
-/// Expired grants are pruned on each `open()` call.
-///
-/// A stored grant loads as written, whatever its destination. A
-/// `sign-payment` grant whose destination is not a canonical G, M, or C
-/// address is an ordinary grant that never matches an invocation.
+/// It holds the exclusive lock of the `<path>.lock` file while it lives, so no
+/// other writer and no [`ToolsetGrantReader`] can open the store. The data file
+/// has mode `0o600` on Unix. Expired grants leave the memory at open and the
+/// file at the next write.
 pub struct ToolsetGrantStore {
     path: PathBuf,
     grants: Vec<ToolsetGrant>,
+    /// Whether a sync failed after the rename of an earlier write. Such a
+    /// store answers every write with [`ApprovalError::UnconfirmedWrite`].
+    unconfirmed: bool,
     _lock: HeldFileLock,
 }
 
@@ -531,34 +468,18 @@ impl std::fmt::Debug for ToolsetGrantStore {
 }
 
 impl ToolsetGrantStore {
-    /// Opens the grant store at `path` for writing.
-    ///
-    /// Creates the parent directory and the lock sidecar if absent, and takes
-    /// the sidecar's exclusive lock without blocking. Loads grants from the
-    /// TOML file if it exists, pruning any that have already expired according
-    /// to `now_unix_ms`.
+    /// Opens the store at `path` for writing. Creates the directory and the
+    /// lock file when they are absent.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::WriterLocked`] while another handle or a reader holds the lock.
-    /// - [`ApprovalError::Io`] on I/O failure.
-    /// - [`ApprovalError::Toml`] if the file cannot be parsed.
+    /// - [`ApprovalError::WriterLocked`] at once while another store or reader
+    ///   holds the lock.
+    /// - [`ApprovalError::Io`] when a file cannot be created or read.
+    /// - [`ApprovalError::Toml`] when the file does not parse.
     pub fn open(path: PathBuf, now_unix_ms: u64) -> Result<Self, ApprovalError> {
-        // Create parent directory.
         if let Some(parent) = path.parent() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(ApprovalError::from_io)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(parent).map_err(ApprovalError::from_io)?;
-            }
+            create_private_dir(parent).map_err(ApprovalError::from_io)?;
         }
 
         let mut options = fs::OpenOptions::new();
@@ -566,7 +487,7 @@ impl ToolsetGrantStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options.mode(crate::constants::PRIVATE_FILE_MODE);
         }
         let sidecar = options
             .open(grant_lock_path(&path))
@@ -578,19 +499,13 @@ impl ToolsetGrantStore {
         Ok(Self {
             path,
             grants,
+            unconfirmed: false,
             _lock: lock,
         })
     }
 
-    /// Returns the first verified grant covering the invocation, or `None`.
-    ///
-    /// The grant must use the current attestation version, verify under the
-    /// supplied key and binding, and expire within the default TTL of issuance.
-    /// Its issue time must meet the query's installation cutoff and must not lie
-    /// after the query's current time, so a grant dated in the future never
-    /// carries over to a later installation. A `sign-payment` grant whose
-    /// stored destination is not a canonical G, M, or C address covers
-    /// no destination.
+    /// The first grant that covers `query` under the rules of the module
+    /// documentation and verifies under `attestation_key` and `binding`.
     #[must_use]
     pub fn find_matching(
         &self,
@@ -603,120 +518,110 @@ impl ToolsetGrantStore {
             .find(|g| g.verifies_for(query, attestation_key, binding))
     }
 
-    /// Inserts a new `ToolsetGrant` and persists the store.
+    /// Adds `grant` and writes the store.
     ///
-    /// Does not check for duplicate `(toolset, capability, destination, asset,
-    /// bucket)` — deduplication is the caller's responsibility.  Calling
-    /// `revoke_toolset` before `insert` prevents accumulation of redundant
-    /// grants for the same toolset.
+    /// A grant with the same `grant_id` is replaced, so a request approved twice
+    /// leaves one grant, that of the last approval. Grants with other ids stay,
+    /// even when they cover the same invocations: the caller decides about such
+    /// duplicates.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::InvalidEntry`] if a `sign-payment` grant names a
-    ///   destination other than a canonical G, M, or C address.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
+    /// - [`ApprovalError::InvalidEntry`] when a `sign-payment` destination is
+    ///   not a canonical G, M or C address. Nothing changes.
+    /// - [`ApprovalError::Io`] or [`ApprovalError::Toml`] when the file was not
+    ///   replaced. Nothing changes.
+    /// - [`ApprovalError::UnconfirmedWrite`] when the file was replaced but not
+    ///   synced, now or by an earlier write of this store. Open the store again
+    ///   before the next write.
     pub fn insert(&mut self, grant: ToolsetGrant) -> Result<(), ApprovalError> {
         check_grant_destination(&grant.capability, &grant.destination)
             .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-        self.grants.push(grant);
-        self.persist()
+        self.commit(|grants| {
+            grants.retain(|stored| stored.grant_id != grant.grant_id);
+            grants.push(grant);
+            ((), true)
+        })
     }
 
-    /// Removes all grants for the given `toolset_name`.
-    ///
-    /// Returns the number of grants removed.
+    /// Removes every grant of `toolset_name` and returns their number.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
+    /// The write errors of [`Self::insert`]. After [`ApprovalError::Io`] or
+    /// [`ApprovalError::Toml`] the grants still count.
     pub fn revoke_toolset(&mut self, toolset_name: &str) -> Result<usize, ApprovalError> {
-        let before = self.grants.len();
-        self.grants.retain(|g| g.toolset_name != toolset_name);
-        let removed = before - self.grants.len();
-        if removed > 0 {
-            self.persist()?;
-        }
-        Ok(removed)
+        self.commit(|grants| {
+            let before = grants.len();
+            grants.retain(|g| g.toolset_name != toolset_name);
+            let removed = before - grants.len();
+            (removed, removed > 0)
+        })
     }
 
-    /// Removes every toolset grant and returns the number removed.
+    /// Removes every grant and returns their number.
     ///
     /// # Errors
-    /// Returns an approval-store error if persistence fails.
+    ///
+    /// The errors of [`Self::revoke_toolset`].
     pub fn revoke_all(&mut self) -> Result<usize, ApprovalError> {
-        let removed = self.grants.len();
-        if removed > 0 {
-            self.grants.clear();
-            self.persist()?;
-        }
-        Ok(removed)
+        self.commit(|grants| {
+            let removed = grants.len();
+            grants.clear();
+            (removed, removed > 0)
+        })
     }
 
-    /// Returns the number of grants currently in the store.
+    /// Number of grants in memory.
     #[must_use]
     pub fn len(&self) -> usize {
         self.grants.len()
     }
 
-    /// Returns `true` if the store contains no grants.
+    /// Whether the store holds no grant.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.grants.is_empty()
     }
 
-    /// Persists the grant store atomically via tempfile + rename.
-    fn persist(&self) -> Result<(), ApprovalError> {
-        let file_content = toml::to_string_pretty(&GrantStoreFile {
-            grants: self.grants.iter().cloned().map(GrantRecord::from).collect(),
-        })
-        .map_err(|e| ApprovalError::Toml {
-            detail: format!("toolset_grant_store: serialize error: {e}"),
-        })?;
-
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(ApprovalError::from_io)?;
-
-        use std::io::Write as _;
-        tmp.write_all(file_content.as_bytes())
-            .map_err(ApprovalError::from_io)?;
-        tmp.flush().map_err(ApprovalError::from_io)?;
-        // Durable content before rename: `flush` only empties the userspace
-        // buffer; the rename must never publish a file whose bytes are not
-        // yet on stable storage.
-        tmp.as_file().sync_data().map_err(ApprovalError::from_io)?;
-
-        // Set file permissions to 0o600 on Unix before rename.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-                .map_err(ApprovalError::from_io)?;
+    /// Changes a copy of the grants, replaces the file, and only then makes the
+    /// copy the state of this handle. A write that fails before the replacement
+    /// therefore changes nothing. After [`ApprovalError::UnconfirmedWrite`] the
+    /// handle holds the grants the file names.
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<ToolsetGrant>) -> (T, bool),
+    ) -> Result<T, ApprovalError> {
+        refuse_unconfirmed(self.unconfirmed)?;
+        let mut grants = self.grants.clone();
+        let (value, changed) = change(&mut grants);
+        if !changed {
+            return Ok(value);
         }
-
-        tmp.persist(&self.path)
-            .map_err(|e| ApprovalError::from_io(e.error))?;
-
-        // fsync parent directory to commit the directory entry. Opening a
-        // directory path via `std::fs::File::open` requires
-        // `FILE_FLAG_BACKUP_SEMANTICS` on Windows (which the stable API does
-        // not set) and fails with `ERROR_ACCESS_DENIED`; POSIX has no such
-        // restriction. Skip on non-Unix — NTFS journals directory-entry
-        // metadata itself, and a crash losing the last grant write only means
-        // the operator re-approves the first-invoke gate once more.
-        #[cfg(unix)]
-        fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(ApprovalError::from_io)?;
-
-        Ok(())
+        let written = persist_grants(&self.path, &grants);
+        self.unconfirmed = matches!(written, Err(ApprovalError::UnconfirmedWrite { .. }));
+        if written.is_ok() || self.unconfirmed {
+            self.grants = grants;
+        }
+        written.map(|()| value)
     }
+}
+
+fn persist_grants(path: &Path, grants: &[ToolsetGrant]) -> Result<(), ApprovalError> {
+    let content = toml::to_string_pretty(&GrantStoreFile {
+        grants: grants.iter().cloned().map(GrantRecord::from).collect(),
+    })
+    .map_err(|e| ApprovalError::Toml {
+        detail: format!("toolset_grant_store: serialize error: {e}"),
+    })?;
+    write_durably(path, &content)
 }
 
 /// A read-only view of a grant store under the sidecar's shared lock.
 ///
-/// While a reader lives, no [`ToolsetGrantStore`] opens, so no grant is
-/// inserted or revoked. Readers coexist. Opening one creates no directory,
-/// sidecar, or data file, and the view prunes nothing.
+/// It holds the shared lock while it lives, so no grant is added or revoked in
+/// that time. Several readers can coexist. It creates no file and removes no
+/// expired grant.
 pub struct ToolsetGrantReader {
     grants: Vec<ToolsetGrant>,
     _lock: HeldFileLock,
@@ -731,7 +636,7 @@ impl std::fmt::Debug for ToolsetGrantReader {
 }
 
 impl ToolsetGrantReader {
-    /// Finds a current, authenticated grant using the writer's matching rules.
+    /// As [`ToolsetGrantStore::find_matching`].
     #[must_use]
     pub fn find_matching(
         &self,
@@ -744,16 +649,16 @@ impl ToolsetGrantReader {
             .find(|g| g.verifies_for(query, attestation_key, binding))
     }
 
-    /// Takes the shared lock of the existing sidecar of `path` without
-    /// blocking, then loads the grants. An absent data file holds no grant.
-    ///
-    /// Returns `Ok(None)` when the sidecar does not exist.
+    /// Opens the store at `path` for reading. Returns `None` when its lock file
+    /// does not exist. A data file without a lock file is not read, so its
+    /// grants do not count.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::WriterLocked`] while a [`ToolsetGrantStore`] holds the lock.
-    /// - [`ApprovalError::Io`] on another I/O failure.
-    /// - [`ApprovalError::Toml`] if the data file cannot be parsed.
+    /// - [`ApprovalError::WriterLocked`] at once while a [`ToolsetGrantStore`]
+    ///   holds the lock.
+    /// - [`ApprovalError::Io`] when a file cannot be read.
+    /// - [`ApprovalError::Toml`] when the file does not parse.
     pub fn open_existing(path: &Path) -> Result<Option<Self>, ApprovalError> {
         let sidecar = match fs::File::open(grant_lock_path(path)) {
             Ok(file) => file,
@@ -767,9 +672,9 @@ impl ToolsetGrantReader {
         }))
     }
 
-    /// Returns the stored grant equal to `expected` in every field when it
-    /// still verifies for `query`, as [`ToolsetGrantStore::find_matching`]
-    /// verifies. Another grant covering the same invocation is not returned.
+    /// Returns `expected` when the store still holds that grant and it covers
+    /// `query`. Another grant for the same invocation does not count, so a
+    /// revoked grant stays revoked.
     #[must_use]
     pub fn find_verified(
         &self,
@@ -784,18 +689,13 @@ impl ToolsetGrantReader {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Grant construction helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks that a first-invoke request names a complete installation and a
-/// destination its capability admits.
+/// Checks that a first-invoke request names an installation and a destination
+/// its capability admits. Entries of other kinds pass.
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` when the installation fields are absent
-/// or malformed, or when a `sign-payment` destination is not a canonical G, M,
-/// or C address. Other approval kinds pass unchanged.
+/// Returns `approval.entry_inconsistent` for a malformed install id, package
+/// version, shasum or `sign-payment` destination.
 pub fn verify_toolset_gate_entry_terms(
     kind: &super::ApprovalKind,
 ) -> Result<(), crate::error::WalletError> {
@@ -812,15 +712,9 @@ pub fn verify_toolset_gate_entry_terms(
     };
     check_grant_destination(capability, destination)
         .map_err(|reason| super::inconsistent(&reason))?;
-    let lower_hex = |value: &str, len: usize| {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    if !lower_hex(install_id, 32)
-        || !(1..=64).contains(&package_version.len())
-        || !lower_hex(package_shasum, 64)
+    if !crate::hex::is_lower_hex(install_id, TOOLSET_INSTALL_ID_HEX_LEN)
+        || !(1..=TOOLSET_PACKAGE_VERSION_MAX_BYTES).contains(&package_version.len())
+        || !crate::hex::is_lower_hex(package_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN)
     {
         return Err(super::inconsistent(
             "it names no installation; invoke the toolset again to request approval",
@@ -829,36 +723,21 @@ pub fn verify_toolset_gate_entry_terms(
     Ok(())
 }
 
-/// Constructs and HMAC-attests a new [`ToolsetGrant`] from a confirmed
-/// `ToolsetFirstInvokeGate` approval.
+/// Builds and attests the grant of an approved `ToolsetFirstInvokeGate` entry.
 ///
-/// The `attestation_key` is loaded by the caller from the platform keyring
-/// (the same key used for `PaymentSimulated` attestation).  The caller wraps
-/// it in `Zeroizing<[u8; 32]>` and passes `&*key`.
-///
-/// # Parameters
-///
-/// - `toolset_name`: package name of the toolset.
-/// - `install_id`: random identity of the approved installation.
-/// - `package_version`: approved package version.
-/// - `package_shasum`: approved package SHA-256.
-/// - `capability`: capability token (e.g. `"sign-payment"`).
-/// - `destination`: the destination as approved; a canonical G, M, or C
-///   address for `sign-payment`.
-/// - `asset`: canonical asset identifier.
-/// - `amount_min_stroops`: bucket lower bound.
-/// - `amount_max_stroops`: bucket upper bound.
-/// - `process_uid`: from `process_uid_for_attestation()`.
-/// - `now_unix_ms`: current time from the system clock.
-/// - `ttl_ms`: grant TTL (use [`TOOLSET_GRANT_DEFAULT_TTL_MS`]).
-/// - `attestation_key`: 32-byte HMAC key from the platform keyring.
+/// Pass the nonce of the approved request as `grant_id`, the terms the operator
+/// approved and the stored process user. The grant expires `ttl_ms` after
+/// `now_unix_ms`; a lifetime above
+/// [`TOOLSET_GRANT_DEFAULT_TTL_MS`] covers nothing. The caller zeroizes
+/// `attestation_key`.
 ///
 /// # Errors
 ///
-/// Returns [`ApprovalError::InvalidEntry`] when a `sign-payment` destination
-/// is not a canonical G, M, or C address.
+/// Returns [`ApprovalError::InvalidEntry`] when a `sign-payment` destination is
+/// not a canonical G, M or C address.
 #[allow(clippy::too_many_arguments)]
 pub fn build_attested_grant(
+    grant_id: String,
     toolset_name: String,
     install_id: String,
     package_version: String,
@@ -876,14 +755,8 @@ pub fn build_attested_grant(
 ) -> Result<ToolsetGrant, ApprovalError> {
     check_grant_destination(&capability, &destination)
         .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-    // Generate a random grant_id.
-    let mut raw = [0u8; 16];
-    OsRng.fill_bytes(&mut raw);
-    let grant_id = URL_SAFE_NO_PAD.encode(raw);
-
     let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
 
-    // Compute the digest for this grant shape.
     let digest = compute_toolset_gate_digest(
         &toolset_name,
         &install_id,
@@ -896,7 +769,6 @@ pub fn build_attested_grant(
         amount_max_stroops,
     );
 
-    // Compute the HMAC attestation blob over the grant's kind and lifetime.
     let attestation_blob = compute_attestation(
         attestation_key,
         binding,
@@ -926,14 +798,12 @@ pub fn build_attested_grant(
     })
 }
 
-/// Returns the default path for the toolset grant store.
-///
-/// Stored at `<grants_dir>/<profile>.toolset_grants.toml` inside the
-/// profile's approval directory.
+/// The grant store path of `profile_name`, beside its pending store.
 ///
 /// # Errors
 ///
-/// - [`ApprovalError::Io`] if the approval directory cannot be resolved.
+/// Returns [`ApprovalError::Io`] when the approval directory cannot be
+/// resolved.
 pub fn default_toolset_grants_path(profile_name: &str) -> Result<PathBuf, ApprovalError> {
     let dir = crate::profile::schema::default_approval_dir().map_err(|e| {
         ApprovalError::from_io_detail(
@@ -944,10 +814,6 @@ pub fn default_toolset_grants_path(profile_name: &str) -> Result<PathBuf, Approv
     Ok(dir.join(format!("{profile_name}.toolset_grants.toml")))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -955,12 +821,13 @@ pub fn default_toolset_grants_path(profile_name: &str) -> Result<PathBuf, Approv
     clippy::panic,
     reason = "test-only; panics acceptable in unit tests"
 )]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::approval::attestation::compute_toolset_gate_digest;
 
     /// The G account of the key `[1; 32]`.
-    const DEST_G: &str = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
+    pub(in crate::approval) const DEST_G: &str =
+        "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
     /// M addresses of [`DEST_G`] with IDs zero, seven, and `u64::MAX`.
     const DEST_M0: &str = "MAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAAAAAAAAAAAABAXI";
     const DEST_M7: &str = "MAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAAAAAAAAAAAA6TAI";
@@ -970,6 +837,39 @@ mod tests {
     const OTHER_MMAX: &str =
         "MABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAF7777777777777GNW";
     const NOW_MS: u64 = 1_750_000_000_000;
+    const KEY: [u8; 32] = [0x42; 32];
+
+    fn binding() -> crate::approval::AttestationBinding<'static> {
+        crate::approval::AttestationBinding::new("default", "stellar:testnet")
+    }
+
+    fn build_test_grant(
+        toolset: &str,
+        cap: &str,
+        destination: &str,
+        min: i64,
+        max: i64,
+        ttl: u64,
+        key: &[u8; 32],
+    ) -> Result<ToolsetGrant, ApprovalError> {
+        build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
+            toolset.to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "1.0.0".to_owned(),
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            cap.to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            min,
+            max,
+            "1000".to_owned(),
+            NOW_MS,
+            ttl,
+            key,
+            &binding(),
+        )
+    }
 
     fn make_grant(
         toolset: &str,
@@ -979,23 +879,7 @@ mod tests {
         ttl: u64,
         key: &[u8; 32],
     ) -> ToolsetGrant {
-        build_attested_grant(
-            toolset.to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            cap.to_owned(),
-            DEST_G.to_owned(),
-            "XLM".to_owned(),
-            min,
-            max,
-            "1000".to_owned(),
-            NOW_MS,
-            ttl,
-            key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
-        )
-        .unwrap()
+        build_test_grant(toolset, cap, DEST_G, min, max, ttl, key).unwrap()
     }
 
     fn test_query() -> GrantQuery<'static> {
@@ -1062,9 +946,8 @@ mod tests {
 
     #[test]
     fn find_matching_ignores_a_grant_without_a_valid_attestation() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let valid_control = valid.clone();
         let mut missing = valid.clone();
         missing.attestation_blob_b64 = None;
@@ -1074,41 +957,39 @@ mod tests {
         for grant in [missing, random, wrong_key] {
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant);
-            assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+            assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         }
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, valid_control);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_an_edited_lifetime() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let mut edited = grant.clone();
         edited.expires_at_unix_ms += 1;
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, edited);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_a_version_2_grant() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
-        let legacy = version_2_grant(&grant, &key, &binding);
-        assert!(legacy.verify_attestation(&key, &binding));
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
+        let legacy = version_2_grant(&grant, &KEY, &binding);
+        assert!(legacy.verify_attestation(&KEY, &binding));
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, legacy);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
@@ -1573,6 +1454,56 @@ mod tests {
         assert_eq!(reopened.len(), 5, "all five persisted grants must reload");
     }
 
+    /// Every writer leaves the memory equal to the file after a failed write. A
+    /// failure before the rename may be repeated; after one behind it the store
+    /// refuses every later write.
+    #[test]
+    fn memory_follows_the_disk_in_every_writer() {
+        use crate::approval::store::persist_test_seam::{PersistCall, fail_call};
+        type Write = fn(&mut ToolsetGrantStore) -> Result<(), ApprovalError>;
+        let writers: [(&str, Write); 3] = [
+            ("insert", |store| {
+                store.insert(grant_to(SIGN_PAYMENT_CAPABILITY, OTHER_G)?)
+            }),
+            ("revoke_toolset", |store| {
+                store.revoke_toolset("my-toolset").map(drop)
+            }),
+            ("revoke_all", |store| store.revoke_all().map(drop)),
+        ];
+        for (name, write) in writers {
+            for call in [PersistCall::Rename, PersistCall::OpenParentDir] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let stored = grant_to(SIGN_PAYMENT_CAPABILITY, DEST_G).unwrap();
+                let mut store = store_with_grant(&dir, stored.clone());
+                fail_call(&store.path, call, std::io::ErrorKind::PermissionDenied);
+                let error = write(&mut store).unwrap_err();
+                let memory = store.grants.clone();
+                if call == PersistCall::Rename {
+                    assert!(
+                        matches!(error, ApprovalError::Io { .. }),
+                        "{name}: {error:?}"
+                    );
+                    assert_eq!(memory, [stored], "{name}: nothing changed");
+                } else {
+                    assert_ne!(memory, [stored], "{name}: the change is in the file");
+                    for error in [error, write(&mut store).unwrap_err()] {
+                        assert!(
+                            matches!(error, ApprovalError::UnconfirmedWrite { .. }),
+                            "{name}: {error:?}"
+                        );
+                    }
+                }
+                let path = store.path.clone();
+                drop(store);
+                let mut reopened = ToolsetGrantStore::open(path, NOW_MS).unwrap();
+                assert_eq!(reopened.grants, memory, "{name}, {call:?}");
+                if call == PersistCall::Rename {
+                    write(&mut reopened).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn store_revoke_toolset_removes_grants() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1630,12 +1561,12 @@ mod tests {
                 amount_stroops: 1_000_000,
                 ..test_query()
             },
-            &[0x42; 32],
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &KEY,
+            &binding(),
         );
         assert!(
             found.is_none(),
-            "no grant exists for fresh-toolset — first invoke must hit the gate"
+            "no grant exists for fresh-toolset: first invoke must hit the gate"
         );
     }
 
@@ -1643,7 +1574,6 @@ mod tests {
 
     #[test]
     fn grant_does_not_match_amount_below_min() {
-        let key = [0x42u8; 32];
         // Grant bucket is 1_000_000 – 10_000_000 stroops.
         let grant = make_grant(
             "my-toolset",
@@ -1651,7 +1581,7 @@ mod tests {
             1_000_000,
             10_000_000,
             86_400_000,
-            &key,
+            &KEY,
         );
         // Amount below min does NOT match.
         assert!(!grant.matches(
@@ -1667,12 +1597,13 @@ mod tests {
         ));
     }
 
-    // ── build_attested_grant KAT: same key+params → deterministic attestation ─
+    // ── build_attested_grant: binding and expiry verification ───────────────
 
     #[test]
     fn build_attested_grant_attestation_is_verifiable() {
         let key = [0x99u8; 32];
         let grant = build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
             "my-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1709,7 +1640,7 @@ mod tests {
         assert!(grant.is_expired(NOW_MS + TOOLSET_GRANT_DEFAULT_TTL_MS + 1));
     }
 
-    // ── Digest KAT: compute_toolset_gate_digest in the grant path ─────────────
+    // ── build_attested_grant: field wiring to compute_toolset_gate_digest ───
 
     #[test]
     fn build_attested_grant_digest_uses_correct_fields() {
@@ -1717,6 +1648,7 @@ mod tests {
         // We can reconstruct the digest independently and verify HMAC.
         let key = [0xabu8; 32];
         let grant = build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
             "verified-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1839,29 +1771,19 @@ mod tests {
         );
     }
 
-    const KEY: [u8; 32] = [0x42; 32];
-
-    fn binding() -> crate::approval::AttestationBinding<'static> {
-        crate::approval::AttestationBinding::new("default", "stellar:testnet")
-    }
-
     /// A grant of the bucket `[2, 10]` to `destination` under [`KEY`].
-    fn grant_to(capability: &str, destination: &str) -> Result<ToolsetGrant, ApprovalError> {
-        build_attested_grant(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            capability.to_owned(),
-            destination.to_owned(),
-            "XLM".to_owned(),
+    pub(in crate::approval) fn grant_to(
+        capability: &str,
+        destination: &str,
+    ) -> Result<ToolsetGrant, ApprovalError> {
+        build_test_grant(
+            "my-toolset",
+            capability,
+            destination,
             2,
             10,
-            "1000".to_owned(),
-            NOW_MS,
             86_400_000,
             &KEY,
-            &binding(),
         )
     }
 
@@ -2218,7 +2140,7 @@ mod tests {
         }
         assert_eq!(reopened.len(), 2);
         assert!(found(&reopened, DEST_MMAX));
-        reopened.persist().unwrap();
+        persist_grants(&path, &reopened.grants).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), written);
     }
 
@@ -2294,7 +2216,7 @@ mod tests {
             id: 7,
         }
         .to_string();
-        let corrupted = format!("{}A", &DEST_G[..55]);
+        let corrupted = bad_checksum_g();
         for destination in [
             &contract.to_lowercase(),
             muxed_contract.as_str(),
@@ -2316,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_refuses_a_malformed_payment_destination() {
+    fn loaded_malformed_payment_destination_never_matches() {
         let corrupted = format!("{}A", &DEST_M7[..68]);
         let contract = stellar_strkey::Contract([1; 32]).to_string().to_string();
         for malformed in [corrupted.as_str(), &contract.to_lowercase(), "GBBBBBBBBB"] {
@@ -2501,38 +2423,6 @@ mod tests {
         assert!(store.is_empty(), "expired grants prune on load");
     }
 
-    /// A one-payment unsigned envelope to `destination`, as base64 XDR.
-    fn payment_envelope(destination: stellar_xdr::MuxedAccount) -> String {
-        use stellar_xdr::{
-            Limits, Memo, MuxedAccount, Operation, OperationBody, PaymentOp, Preconditions,
-            SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
-            TransactionV1Envelope, Uint256, WriteXdr,
-        };
-        TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx: Transaction {
-                source_account: MuxedAccount::Ed25519(Uint256([0x01; 32])),
-                fee: 100,
-                seq_num: SequenceNumber(9),
-                cond: Preconditions::None,
-                memo: Memo::None,
-                operations: vec![Operation {
-                    source_account: None,
-                    body: OperationBody::Payment(PaymentOp {
-                        destination,
-                        asset: stellar_xdr::Asset::Native,
-                        amount: 5,
-                    }),
-                }]
-                .try_into()
-                .unwrap(),
-                ext: TransactionExt::V0,
-            },
-            signatures: Vec::new().try_into().unwrap(),
-        })
-        .to_xdr_base64(Limits::none())
-        .unwrap()
-    }
-
     /// Approvals bind the full ID. A grant, an intent digest and an
     /// approval subject for M17 cover neither M18, the G base nor another
     /// key; a grant for G covers every M on its key.
@@ -2550,24 +2440,16 @@ mod tests {
                 stellar_strkey::ed25519::MuxedAccount { ed25519: key, id }
             )
         };
-        let attestation_key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
+        let binding = binding();
         let grant_for = |destination: &str| {
-            build_attested_grant(
-                "my-toolset".to_owned(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                "1.0.0".to_owned(),
-                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                "sign-payment".to_owned(),
-                destination.to_owned(),
-                "XLM".to_owned(),
+            build_test_grant(
+                "my-toolset",
+                "sign-payment",
+                destination,
                 0,
                 10,
-                "1000".to_owned(),
-                NOW_MS,
                 86_400_000,
-                &attestation_key,
-                &binding,
+                &KEY,
             )
             .unwrap()
         };
@@ -2589,9 +2471,7 @@ mod tests {
             );
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant.clone());
-            let verified = store
-                .find_matching(&query, &attestation_key, &binding)
-                .is_some();
+            let verified = store.find_matching(&query, &KEY, &binding).is_some();
             assert_eq!(matched, verified, "{destination}");
             matched
         };
@@ -2612,11 +2492,12 @@ mod tests {
             );
         }
 
+        let source = g([0x01; 32]);
         let intent = |destination: String| {
             ClassicIntent::new(
                 IntentBase::new(
                     "stellar:testnet".to_owned(),
-                    g([0x01; 32]),
+                    source.clone(),
                     [3; 32],
                     100,
                     MemoFact::None,
@@ -2631,28 +2512,23 @@ mod tests {
             .unwrap()
             .digest()
         };
-        let subject = |destination: stellar_xdr::MuxedAccount| {
-            crate::approval::subject::approval_subject_classic(&payment_envelope(destination))
-        };
-        let muxed = |key: [u8; 32], id: u64| {
-            stellar_xdr::MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                id,
-                ed25519: stellar_xdr::Uint256(key),
-            })
+        let subject = |destination: &str| {
+            let envelope = crate::approval::fixtures::payment_envelope(
+                &source,
+                destination,
+                "XLM",
+                5,
+                None,
+                100,
+                9,
+            );
+            crate::approval::subject::approval_subject_classic(&envelope)
         };
         let bound_intent = intent(m(key, 17));
-        let bound_subject = subject(muxed(key, 17));
-        for (destination, xdr) in [
-            (m(key, 18), muxed(key, 18)),
-            (m(key, 0), muxed(key, 0)),
-            (
-                g(key),
-                stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(key)),
-            ),
-            (m(other, 17), muxed(other, 17)),
-        ] {
+        let bound_subject = subject(&m(key, 17));
+        for destination in [m(key, 18), m(key, 0), g(key), m(other, 17)] {
             assert_ne!(intent(destination.clone()), bound_intent, "{destination}");
-            assert_ne!(subject(xdr), bound_subject, "{destination}");
+            assert_ne!(subject(&destination), bound_subject, "{destination}");
         }
         assert_eq!(intent(m(key, 17)), bound_intent);
     }

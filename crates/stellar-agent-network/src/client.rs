@@ -1,25 +1,26 @@
-//! Typed wrapper around `stellar-rpc-client::Client` that maps upstream errors
-//! into the `WalletError` taxonomy.
+//! The wallet's Stellar RPC client: provider credentials, endpoint identity
+//! checks, and the mapping of transport errors to the wallet's errors.
 //!
-//! `StellarRpcClient` is the single network boundary for all account queries
-//! and transaction submissions.  Horizon REST is not used; all data access
-//! routes through Stellar RPC.
+//! An endpoint chooses the text of its errors and can echo a credential or a
+//! URL in it. Every public method therefore returns that text scrubbed. A
+//! crate-internal method can return the raw error, which its caller scrubs or
+//! only classifies.
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use jsonrpsee_core::ClientError;
 use jsonrpsee_core::client::ClientT;
 use jsonrpsee_core::params::ObjectParams;
-use stellar_agent_core::error::{NetworkError, ReportedPassphrase, WalletError};
+use stellar_agent_core::error::{NetworkError, ReportedPassphrase, ValidationError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::schema::{
-    RpcCredentialDefect, RpcCredentialPlacement, check_rpc_credential_placement,
-    check_rpc_credential_value,
+    RpcCredentialDefect, RpcCredentialPlacement, check_placed_rpc_credential,
+    check_rpc_credential_placement,
 };
 use stellar_rpc_client::{
     Client, GetHealthResponse, GetLedgerEntriesResponse, GetTransactionResponseRaw,
     SimulateTransactionResponse,
 };
-use stellar_xdr::{LedgerKey, TransactionEnvelope};
+use stellar_xdr::{LedgerKey, TransactionEnvelope, TransactionResultResult};
 use tokio::time::Instant;
 use url::Url;
 use zeroize::Zeroizing;
@@ -30,18 +31,14 @@ use crate::endpoint_identity::{
 use crate::fees::FeeStatsView;
 use crate::redact::{quote_server_text, redact_url_authority};
 use crate::retry::{
-    RetryPolicy, is_retryable_identity_error, rejected_credential_status, retry_with_backoff,
+    RetryPolicy, is_retryable_identity_error, is_retryable_poll_error, rejected_credential_status,
+    retry_with_backoff,
 };
-use crate::submit::MAINNET_PASSPHRASE;
+use crate::submit::{MAINNET_PASSPHRASE, RECHECK_INTERVAL, sleep_before_next_poll};
 use crate::transaction_record::TransactionRecord;
 use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_xdr_limits::{XDR_DECODE_MAX_DEPTH, untrusted_decode_limits};
 
-/// The XDR depth limit `stellar-rpc-client` encodes a `sendTransaction`
-/// envelope and decodes a refused send's result under; the wallet's own send
-/// request and its status read use the same one.
-const SEND_XDR_DEPTH_LIMIT: u32 = 500;
-
-/// The text that replaces a credential in an error or log text.
 const REDACTED_CREDENTIAL: &str = "[redacted]";
 
 /// The shortest token after a header value's scheme prefix that the scrub
@@ -50,27 +47,18 @@ const REDACTED_CREDENTIAL: &str = "[redacted]";
 const MIN_SCRUBBED_HEADER_TOKEN_BYTES: usize = 8;
 
 /// The endpoint a client sends to: the configured URL, which never holds the
-/// keyring credential, and the forms of that credential that the client's
-/// error texts must not carry.
+/// keyring credential, and the credential forms that error texts must not carry.
 ///
-/// The credential forms are the stored value, the form-urlencoded value of a
-/// query placement, and the percent-encoded segment of a path placement. A
-/// header value with a scheme prefix adds the token after the first space
-/// when it holds at least [`MIN_SCRUBBED_HEADER_TOKEN_BYTES`] bytes. Each
-/// form lives in a [`Zeroizing`] holder.
-///
-/// Every error the client builds from transport or server text passes
-/// [`RpcEndpoint::scrub`]: each credential form is replaced first, then the
-/// text goes through [`quote_server_text`]. That step keeps only the host and
-/// port of every URL, escapes control and non-ASCII characters, cuts the text
-/// at [`crate::redact::MAX_SERVER_TEXT_CHARS`] characters, and quotes it.
+/// The forms are the stored value, the form-urlencoded value of a query
+/// placement, and the percent-encoded segment of a path placement. A header
+/// value with a scheme prefix adds the token after the first space when it holds
+/// at least [`MIN_SCRUBBED_HEADER_TOKEN_BYTES`] bytes.
 pub(crate) struct RpcEndpoint {
     url: String,
     secrets: Vec<Zeroizing<String>>,
 }
 
 impl RpcEndpoint {
-    /// An endpoint without a credential.
     pub(crate) fn plain(url: &str) -> Self {
         Self {
             url: url.to_owned(),
@@ -78,8 +66,6 @@ impl RpcEndpoint {
         }
     }
 
-    /// An endpoint whose requests carry `value` at `placement`. The value
-    /// itself is kept as one of the credential forms.
     fn credentialed(
         url: &str,
         value: Zeroizing<String>,
@@ -117,17 +103,16 @@ impl RpcEndpoint {
         }
     }
 
-    /// The configured endpoint URL, without the keyring credential.
     pub(crate) fn as_str(&self) -> &str {
         &self.url
     }
 
-    /// The configured URL redacted to scheme, host, and port.
     pub(crate) fn authority(&self) -> String {
         redact_url_authority(&self.url)
     }
 
-    /// Replaces every credential form in `text`, leaving URLs as they are.
+    /// Replaces every credential form in `text`, also inside a URL. It redacts no
+    /// other part of a URL.
     fn redact_credential(&self, text: &str) -> String {
         let mut out = Zeroizing::new(text.to_owned());
         for secret in &self.secrets {
@@ -139,16 +124,16 @@ impl RpcEndpoint {
     }
 
     /// Replaces every credential form in `text`, then renders the result
-    /// with [`quote_server_text`].
+    /// with [`quote_server_text`]. Text of the transport or the server passes this
+    /// before it enters an error.
     ///
-    /// The credential forms go first, so the bound of [`quote_server_text`]
-    /// never cuts a credential or a URL in half and leaves the other half
-    /// behind.
+    /// The credential forms go first, so the length bound cannot cut one in half
+    /// and leave the rest behind. A credential that the server splits, truncates,
+    /// or encodes in another way is not recognized.
     pub(crate) fn scrub(&self, text: &str) -> String {
         quote_server_text(&self.redact_credential(text))
     }
 
-    /// [`Self::scrub`] applied to the display of `error`.
     pub(crate) fn scrub_display(&self, error: &impl std::fmt::Display) -> String {
         self.scrub(&Zeroizing::new(error.to_string()))
     }
@@ -164,7 +149,7 @@ fn encoded_path_segment(value: &str) -> Option<Zeroizing<String>> {
         .map(|segment| Zeroizing::new(segment.to_owned()))
 }
 
-/// What the endpoint reports about one transaction.
+/// What an endpoint reports about one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionStatusView {
     /// The `getTransaction` status string: `SUCCESS`, `FAILED` or
@@ -175,42 +160,29 @@ pub struct TransactionStatusView {
     pub ledger: Option<u32>,
 }
 
-/// A typed wrapper around the `stellar-rpc-client` JSON-RPC transport.
-///
-/// Wraps `stellar_rpc_client::Client` and converts upstream errors into
-/// [`WalletError`] variants, providing a single stable error surface for all
-/// network operations in this workspace.
-///
-/// # Construction
-///
-/// Use [`StellarRpcClient::new`] with the full RPC URL (e.g.
-/// `"https://soroban-testnet.stellar.org"`), or
-/// [`StellarRpcClient::with_credential`] for an endpoint that requires a
-/// provider credential. The URL is validated at construction time.
+/// The client of one Stellar RPC endpoint.
 ///
 /// The type implements neither `Debug` nor `Clone`: the inner transport
 /// prints its target URL, which holds a query or path credential, and a
-/// credential is never copied out of the client.
+/// credential is never copied out of the client. The transport's own copies of
+/// a credential are not zeroized and live until the transport drops.
 ///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::StellarRpcClient;
-///
-/// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org")
-///     .expect("valid URL");
-/// ```
+/// For a valid endpoint, the `url` field of the errors holds only its scheme,
+/// host, and port. A malformed URL shows as `<invalid-url>`, a missing host as
+/// `<unknown-host>`.
 #[non_exhaustive]
 pub struct StellarRpcClient {
     pub(crate) inner: std::sync::Arc<Client>,
     pub(crate) url: std::sync::Arc<RpcEndpoint>,
     id: u64,
+    pub(crate) sent_envelope: Option<std::sync::Mutex<Option<String>>>,
     #[cfg(test)]
     identity_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// The next client identity; every construction takes one, so two clients
-/// of one process never share an identity.
+/// The next client identity. Every client on a new transport takes one. Only
+/// [`StellarRpcClient::share_for_witness`] reuses an identity, together with the
+/// transport it stands for.
 static NEXT_CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_client_id() -> u64 {
@@ -218,24 +190,32 @@ fn next_client_id() -> u64 {
 }
 
 impl StellarRpcClient {
-    /// Constructs a new `StellarRpcClient` connected to `url`.
+    /// Starts to record the envelope hash of each send, for a client dedicated to
+    /// one operation. The record survives a deadline that cancels the send. Another
+    /// call clears it.
+    pub fn track_submissions(&mut self) {
+        self.sent_envelope = Some(std::sync::Mutex::default());
+    }
+
+    /// The envelope hash of the latest send, recorded before its request starts.
     ///
-    /// The URL is validated by the underlying JSON-RPC transport.
+    /// `None` when no send started since the last [`Self::track_submissions`], or
+    /// when that was never called. A hash proves an attempt, not that the endpoint
+    /// took the transaction.
+    #[must_use]
+    pub fn sent_envelope(&self) -> Option<String> {
+        self.sent_envelope
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Builds a client for `url` without a credential and without a request.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletError::Network`] wrapping
-    /// [`NetworkError::RpcUnreachable`] if `url` fails to parse as a valid
-    /// HTTP/HTTPS URI.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::StellarRpcClient;
-    ///
-    /// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org");
-    /// assert!(client.is_ok());
-    /// ```
+    /// [`NetworkError::RpcUnreachable`] when `url` is not an HTTP or HTTPS URL.
     pub fn new(url: &str) -> Result<Self, WalletError> {
         #[cfg(feature = "test-hooks")]
         CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
@@ -245,16 +225,20 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
+    /// A client on the same transport with the same identity, for a witness that
+    /// owns its clients. It tracks no sends.
     pub(crate) fn share_for_witness(&self) -> Self {
         Self {
             inner: self.inner.clone(),
             url: self.url.clone(),
             id: self.id,
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: self.identity_requests.clone(),
         }
@@ -288,6 +272,7 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
@@ -297,7 +282,7 @@ impl StellarRpcClient {
     /// credential `value` at `placement`.
     ///
     /// The value and the placement are checked again here: the value with
-    /// [`check_rpc_credential_value`], the placement with
+    /// [`check_placed_rpc_credential`], the placement with
     /// [`check_rpc_credential_placement`]. The transport sends a URL password
     /// as Basic authentication, so a URL with a username or password is
     /// refused.
@@ -312,8 +297,8 @@ impl StellarRpcClient {
     ///   `https://h/KEY/` and `https://h/v2` becomes `https://h/v2/KEY`.
     ///
     /// [`Self::url`] returns `url` as given, never the URL with the
-    /// credential. Every error the client returns has the credential forms
-    /// replaced before URLs are redacted (see the type's error contract).
+    /// credential. The public methods replace the credential in the errors they
+    /// return.
     ///
     /// # Errors
     ///
@@ -330,7 +315,7 @@ impl StellarRpcClient {
         CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let unusable =
             |reason| WalletError::Network(NetworkError::RpcCredentialUnusable { reason });
-        check_rpc_credential_value(&value).map_err(unusable)?;
+        check_placed_rpc_credential(&value, placement).map_err(unusable)?;
         check_rpc_credential_placement(placement)
             .map_err(|_| unusable(RpcCredentialDefect::Placement))?;
         let invalid_url = |reason: String| {
@@ -383,12 +368,13 @@ impl StellarRpcClient {
             inner: std::sync::Arc::new(inner),
             url: std::sync::Arc::new(endpoint),
             id: next_client_id(),
+            sent_envelope: None,
             #[cfg(test)]
             identity_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
-    /// The client's process-unique identity, assigned at construction.
+    /// The client's identity, unique in this process to its transport.
     ///
     /// The [`EndpointIdentity`] this client produces carries it, so a fact
     /// established through one client is never taken for one established
@@ -398,25 +384,16 @@ impl StellarRpcClient {
         self.id
     }
 
-    /// Returns the configured RPC endpoint URL of this client.
-    ///
-    /// This is the URL passed to the constructor, never a URL with a keyring
-    /// credential interpolated into its query or path.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::StellarRpcClient;
-    ///
-    /// let client = StellarRpcClient::new("https://soroban-testnet.stellar.org").unwrap();
-    /// assert_eq!(client.url(), "https://soroban-testnet.stellar.org");
-    /// ```
+    /// The endpoint URL as passed to the constructor, never with the keyring
+    /// credential. It can hold userinfo or a key of its own, so redact it before
+    /// display.
     #[must_use]
     pub fn url(&self) -> &str {
         self.url.as_str()
     }
 
-    /// Preserves the raw error for witness-specific refusal and retry classification.
+    /// Reads ledger entries and returns the raw error, which the witness classifies
+    /// and does not render.
     #[allow(
         clippy::result_large_err,
         reason = "the witness classifies the raw transport error before mapping it"
@@ -428,17 +405,15 @@ impl StellarRpcClient {
         self.inner.get_ledger_entries(keys).await
     }
 
-    /// Fetches one or more ledger entries by key via `getLedgerEntries`.
+    /// Fetches ledger entries by key via `getLedgerEntries`.
     ///
-    /// A thin public wrapper around `stellar_rpc_client::Client::get_ledger_entries`
-    /// so callers outside `stellar-agent-network` do not need access to the
-    /// private `inner` field.
+    /// The answer is returned as received: the caller checks that each entry is one
+    /// it asked for.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcUnreachable`] when the RPC request fails.
-    /// The `url` field in the error is authority-only (scheme://host\[:port\]) to
-    /// prevent credential leakage from URLs of the form `user:token@host`.
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when the request fails otherwise.
     pub async fn get_ledger_entries(
         &self,
         keys: &[LedgerKey],
@@ -446,68 +421,50 @@ impl StellarRpcClient {
         self.inner
             .get_ledger_entries(keys)
             .await
-            .map_err(|e| rpc_unreachable(&self.url, GET_LEDGER_ENTRIES_FAILED, &e))
+            .map_err(|e| rpc_call_error(&self.url, GET_LEDGER_ENTRIES_FAILED, &e))
     }
 
-    /// Fetches Stellar RPC `getFeeStats` and maps it to [`FeeStatsView`].
+    /// Fetches `getFeeStats` and maps it to [`FeeStatsView`].
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcCredentialRejected`] when the endpoint
-    /// answers HTTP 401 or 403, [`NetworkError::RpcUnreachable`] on other
-    /// transport or RPC failures, or [`NetworkError::RpcResponseMalformed`]
-    /// when the response cannot be mapped.  The `url` field in endpoint errors
-    /// is authority-only (scheme://host\[:port\]).
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] on any other transport or RPC failure.
+    /// - [`NetworkError::RpcResponseMalformed`] when the answer cannot be mapped.
     pub async fn get_fee_stats(&self) -> Result<FeeStatsView, NetworkError> {
-        let response =
-            self.inner
-                .get_fee_stats()
-                .await
-                .map_err(|e| match rejected_credential_status(&e) {
-                    Some(status) => NetworkError::RpcCredentialRejected {
-                        url: self.redacted_url(),
-                        status,
-                    },
-                    None => rpc_unreachable(&self.url, "", &e),
-                })?;
+        let response = self
+            .inner
+            .get_fee_stats()
+            .await
+            .map_err(|e| rpc_call_error(&self.url, "", &e))?;
         FeeStatsView::from_rpc(&response)
     }
 
-    /// Fetches Stellar RPC `getHealth` and returns the raw [`GetHealthResponse`].
-    ///
-    /// The response includes `oldest_ledger` (the retention floor) and
-    /// `ledger_retention_window`. The retention-aware polling logic in
-    /// `idempotent_submit` uses `oldest_ledger` to detect when a transaction
-    /// has fallen outside the RPC retention window.
+    /// Fetches `getHealth` once and returns the answer as received.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcUnreachable`] when the RPC request fails.
-    /// The `url` field in the error is authority-only (scheme://host\[:port\]).
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when the request fails otherwise.
     pub async fn get_health(&self) -> Result<GetHealthResponse, NetworkError> {
         self.inner
             .get_health()
             .await
-            .map_err(|e| rpc_unreachable(&self.url, GET_HEALTH_FAILED, &e))
+            .map_err(|e| rpc_call_error(&self.url, GET_HEALTH_FAILED, &e))
     }
 
-    /// Fetches Stellar RPC `getHealth`, retrying transport failures until
-    /// `deadline`.
+    /// Fetches `getHealth`, retrying under `deadline` as
+    /// [`Self::endpoint_identity`] does.
     ///
-    /// The retries follow the classification of
-    /// [`Self::endpoint_identity`]: a transport failure or a JSON-RPC error
-    /// object is retried with bounded exponential backoff under `deadline`,
-    /// the caller's own deadline. An answer whose body does not deserialize,
-    /// for example one without `ledgerRetentionWindow`, is not retried, and
-    /// neither is an HTTP 401 or 403 answer. The answer is returned as
-    /// received; judging its `status` is the caller's part.
+    /// The answer is returned as received; the caller judges its `status`.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcUnreachable`] when no attempt succeeds before
-    /// `deadline` or the retries run out, or when the answer does not
-    /// deserialize. The `url` field is authority-only and the reason is
-    /// scrubbed of credential-bearing URLs.
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403, without a
+    ///   retry.
+    /// - [`NetworkError::RpcUnreachable`] when no attempt succeeds before
+    ///   `deadline` or the retries run out, and at once on a `ParseError`. A
+    ///   transport `Malformed` error is retried.
     pub async fn get_health_within(
         &self,
         deadline: Instant,
@@ -517,51 +474,57 @@ impl StellarRpcClient {
             self.inner.get_health().await
         })
         .await
-        .map_err(|e| rpc_unreachable(&self.url, GET_HEALTH_FAILED, &e))
+        .map_err(|e| rpc_call_error(&self.url, GET_HEALTH_FAILED, &e))
     }
 
-    /// Reads the endpoint's latest ledger sequence within `deadline`.
-    ///
-    /// Sends at most one `getLatestLedger` request. An already-ended `deadline`
-    /// refuses before polling, and an answer that arrives when
-    /// `Instant::now() >= deadline` refuses even when the RPC response succeeded.
+    /// Reads the endpoint's latest ledger sequence with at most one request.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::EndpointNotReady`] when `deadline` has ended
-    /// before or upon completion, or when `getLatestLedger` fails. Any echoed
-    /// endpoint credentials are scrubbed from the error reason.
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when the request fails otherwise or its
+    ///   answer does not arrive strictly before `deadline`. A passed `deadline`
+    ///   sends no request.
+    pub async fn read_latest_ledger(&self, deadline: Instant) -> Result<u32, NetworkError> {
+        crate::operational::await_before_deadline(deadline, self.witness_latest_ledger())
+            .await
+            .ok_or_else(|| NetworkError::RpcUnreachable {
+                url: self.redacted_url(),
+                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
+            })?
+            .map(|response| response.sequence)
+            .map_err(|e| rpc_call_error(&self.url, GET_LATEST_LEDGER_FAILED, &e))
+    }
+
+    /// Reads the latest ledger as [`Self::read_latest_ledger`] does, for a
+    /// caller that treats the read as part of the endpoint's readiness.
+    ///
+    /// # Errors
+    ///
+    /// [`NetworkError::EndpointNotReady`] for every failure of the read, an HTTP 401
+    /// or 403 answer included.
     pub async fn latest_ledger_within(&self, deadline: Instant) -> Result<u32, WalletError> {
-        let response =
-            crate::operational::await_before_deadline(deadline, self.inner.get_latest_ledger())
-                .await
-                .ok_or_else(|| {
-                    WalletError::Network(NetworkError::EndpointNotReady {
-                        reason: "getLatestLedger exceeded the deadline".to_owned(),
-                    })
-                })?
-                .map_err(|e| {
-                    WalletError::Network(NetworkError::EndpointNotReady {
-                        reason: format!("getLatestLedger failed: {}", self.url.scrub_display(&e)),
-                    })
-                })?;
-        Ok(response.sequence)
+        self.read_latest_ledger(deadline).await.map_err(|error| {
+            crate::operational::not_ready(crate::operational::network_failure_reason(
+                error,
+                GET_LATEST_LEDGER_FAILED,
+            ))
+        })
     }
 
-    /// Simulates `envelope` through Stellar RPC `simulateTransaction`.
+    /// Simulates `envelope` through `simulateTransaction`.
     ///
-    /// The request carries the envelope as given and no `authMode` field, so
-    /// the endpoint applies its own default mode. The answer is returned as
-    /// received, except that its `error` string holds the scrubbed form of the
-    /// endpoint's text (see [`quote_server_text`]); every check of its content
-    /// is the caller's part.
+    /// The request has no `authMode` field, so the endpoint applies its default
+    /// mode. While the endpoint reports a full simulation queue, up to
+    /// [`crate::retry::SIMULATE_BUSY_ATTEMPTS`] requests are sent within 60 seconds.
+    /// The answer is returned as received, except that its `error` text is
+    /// scrubbed. The caller checks its content, that `error` included.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcUnreachable`] when the envelope does not
-    /// encode, the request fails, or the answer does not deserialize. The
-    /// `url` field is authority-only and the reason is scrubbed of
-    /// credential-bearing URLs.
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when the envelope does not encode, the
+    ///   request fails otherwise, or the answer does not deserialize.
     pub async fn simulate_transaction_envelope(
         &self,
         envelope: &TransactionEnvelope,
@@ -570,9 +533,9 @@ impl StellarRpcClient {
             .await
             .map_err(|e| match e {
                 crate::retry::BusyRetryError::Rpc(e) => {
-                    rpc_unreachable(&self.url, SIMULATE_TRANSACTION_FAILED, &e)
+                    rpc_call_error(&self.url, SIMULATE_TRANSACTION_FAILED, &e)
                 }
-                crate::retry::BusyRetryError::Expired => rpc_unreachable(
+                crate::retry::BusyRetryError::Expired => rpc_call_error(
                     &self.url,
                     SIMULATE_TRANSACTION_FAILED,
                     &stellar_rpc_client::Error::JsonRpc(jsonrpsee_core::ClientError::Custom(
@@ -631,7 +594,7 @@ impl StellarRpcClient {
         match answer {
             None | Some(Err(crate::retry::BusyRetryError::Expired)) => Ok(None),
             Some(Ok(response)) => Ok(Some(Ok(response))),
-            Some(Err(crate::retry::BusyRetryError::Rpc(error))) => Ok(Some(Err(rpc_unreachable(
+            Some(Err(crate::retry::BusyRetryError::Rpc(error))) => Ok(Some(Err(rpc_call_error(
                 &self.url,
                 SIMULATE_TRANSACTION_FAILED,
                 &error,
@@ -639,15 +602,8 @@ impl StellarRpcClient {
         }
     }
 
-    /// Simulates `envelope` as [`Self::simulate_transaction_envelope`] does
-    /// and keeps the raw error, so the cross-check witness classifies a
-    /// credential refusal, a transport fault, and an unusable answer before
-    /// it maps them.
-    ///
-    /// The request is the same: the envelope as given and no `authMode`
-    /// field. The answer's `error` string holds the scrubbed form of the
-    /// endpoint's text.
-    /// [`Self::simulate_transaction_envelope`] supplies busy retries around this single request.
+    /// Sends the single request of [`Self::simulate_transaction_envelope`] and
+    /// returns the raw error, which the witness classifies and does not render.
     #[allow(
         clippy::result_large_err,
         reason = "the witness classifies the raw transport error before mapping it"
@@ -660,22 +616,15 @@ impl StellarRpcClient {
             .inner
             .simulate_transaction_envelope(envelope, None)
             .await?;
-        // The answer's `error` is the endpoint's own text. It reaches callers
-        // scrubbed: no credential form, each URL as host and port, control and
-        // non-ASCII characters escaped, bounded, and quoted.
+        // The answer's `error` is the endpoint's own text.
         if let Some(error) = response.error.as_mut() {
             *error = self.url.scrub(error);
         }
         Ok(response)
     }
 
-    /// Reads the endpoint's latest ledger and keeps the raw error, so the
-    /// cross-check witness classifies it as it classifies
-    /// [`Self::witness_simulate`]'s.
-    ///
-    /// The request is `getLatestLedger` with no parameters. Its `sequence`
-    /// bounds the ledger a payment's signature expiration derives from where
-    /// no oracle simulation runs.
+    /// Reads the endpoint's latest ledger and returns the raw error, which the
+    /// caller classifies or scrubs.
     #[allow(
         clippy::result_large_err,
         reason = "the witness classifies the raw transport error before mapping it"
@@ -688,27 +637,26 @@ impl StellarRpcClient {
 
     /// Asks the endpoint what became of one transaction.
     ///
-    /// Returns the `getTransaction` status string (`SUCCESS`, `FAILED`,
-    /// `NOT_FOUND`) and the ledger it confirmed in, when there is one, both
-    /// read as received through [`Self::get_transaction_raw`]. No XDR field
-    /// of the response is decoded, so the answer does not depend on the
-    /// endpoint's result or meta encoding. This is the read a reconciliation
-    /// surface makes on a transaction hash it holds.
+    /// No XDR of the answer is decoded, so the result does not depend on the
+    /// endpoint's result or meta encoding. `status` is the endpoint's own text:
+    /// compare it with the known values before a decision, and escape it with
+    /// [`crate::escape_server_text`] before display.
     ///
     /// # Errors
     ///
-    /// - [`NetworkError::RpcUnreachable`] when the request fails, or when
-    ///   `tx_hash_hex` is not 32 hex-encoded bytes. The `url` field is
-    ///   authority-only.
+    /// - [`ValidationError::ConfigInvalid`] for component `tx_hash` when
+    ///   `tx_hash_hex` is not 64 hexadecimal characters. No request is sent, and
+    ///   the text leaves the value out.
+    /// - The errors of [`Self::get_transaction_raw`].
     pub async fn get_transaction_status(
         &self,
         tx_hash_hex: &str,
-    ) -> Result<TransactionStatusView, NetworkError> {
-        let bytes = stellar_agent_core::hex::decode_hex32(tx_hash_hex).map_err(|e| {
-            NetworkError::RpcUnreachable {
-                url: self.redacted_url(),
-                reason: format!("transaction hash is not 32 hex-encoded bytes: {e}"),
-            }
+    ) -> Result<TransactionStatusView, WalletError> {
+        let bytes = stellar_agent_core::hex::decode_hex32(tx_hash_hex).map_err(|_| {
+            WalletError::Validation(ValidationError::ConfigInvalid {
+                component: "tx_hash",
+                reason: "not 64 hexadecimal characters".to_owned(),
+            })
         })?;
         let record = self.get_transaction_raw(&stellar_xdr::Hash(bytes)).await?;
         Ok(TransactionStatusView {
@@ -726,29 +674,68 @@ impl StellarRpcClient {
     ///
     /// # Errors
     ///
-    /// [`NetworkError::RpcUnreachable`] when the request fails or the response
-    /// body is not a `getTransaction` result. The `url` field is
-    /// authority-only.
+    /// - [`NetworkError::RpcCredentialRejected`] on HTTP 401 or 403.
+    /// - [`NetworkError::RpcUnreachable`] when the request fails otherwise or the
+    ///   answer is not a `getTransaction` result.
     pub async fn get_transaction_raw(
         &self,
         hash: &stellar_xdr::Hash,
     ) -> Result<TransactionRecord, NetworkError> {
         self.get_transaction_record(hash)
             .await
-            .map_err(|e| rpc_unreachable(&self.url, GET_TRANSACTION_FAILED, &e))
+            .map_err(|e| rpc_call_error(&self.url, GET_TRANSACTION_FAILED, &e))
     }
 
-    /// Issues `getTransaction` through the RPC client's JSON-RPC transport
-    /// and deserializes the raw response, decoding no XDR.
+    /// Asks for one transaction until the endpoint knows it or `deadline`
+    /// passes.
     ///
-    /// The `hash` parameter is inserted the way `stellar-rpc-client` inserts
-    /// it (64 lowercase hex). Every failure is a jsonrpsee
-    /// [`ClientError`](jsonrpsee_core::ClientError) wrapped as
-    /// [`stellar_rpc_client::Error::JsonRpc`]: a transport failure, a JSON-RPC
-    /// error object, or a body that does not deserialize (`ParseError`). The
-    /// poll loops classify errors with
-    /// [`crate::retry::is_retryable_poll_error`], which treats every
-    /// `JsonRpc` error as retryable.
+    /// An endpoint that is a ledger behind answers `NOT_FOUND` for a confirmed
+    /// transaction. After that status, and after an error the confirmation
+    /// poll retries, the next request starts [`RECHECK_INTERVAL`] later. Every
+    /// other status and error returns at once. At `deadline` the last answer
+    /// returns, so the record can still have the status `NOT_FOUND`.
+    ///
+    /// # Errors
+    ///
+    /// The error [`Self::get_transaction_raw`] returns, for the last request
+    /// that ended before `deadline`; an HTTP 401 or 403 answer is asked again
+    /// like every other failed request. When no request ended before
+    /// `deadline`, [`NetworkError::RpcUnreachable`] whose reason names the
+    /// deadline.
+    pub async fn await_transaction(
+        &self,
+        hash: &stellar_xdr::Hash,
+        deadline: Instant,
+    ) -> Result<TransactionRecord, NetworkError> {
+        let mut last = Err(NetworkError::RpcUnreachable {
+            url: self.redacted_url(),
+            reason: TRANSACTION_DEADLINE_ELAPSED.to_owned(),
+        });
+        while let Some(answer) =
+            crate::operational::await_before_deadline(deadline, self.get_transaction_record(hash))
+                .await
+        {
+            let ask_again = match &answer {
+                Ok(record) => record.status() == "NOT_FOUND",
+                Err(e) => is_retryable_poll_error(e),
+            };
+            last = answer.map_err(|e| rpc_call_error(&self.url, GET_TRANSACTION_FAILED, &e));
+            if !ask_again {
+                break;
+            }
+            sleep_before_next_poll(RECHECK_INTERVAL, deadline).await;
+        }
+        last
+    }
+
+    /// Sends one `getTransaction` request, decodes no XDR, and returns the raw error.
+    ///
+    /// The `hash` parameter is 64 lowercase hex characters, the form
+    /// `stellar-rpc-client` sends.
+    ///
+    /// Every failure is a [`stellar_rpc_client::Error::JsonRpc`], also a body that
+    /// does not deserialize. [`crate::retry::is_retryable_poll_error`] retries all
+    /// of them.
     #[allow(
         clippy::result_large_err,
         reason = "the poll loops classify this error with is_retryable_poll_error, which takes the RPC client's own error type"
@@ -770,6 +757,8 @@ impl StellarRpcClient {
         Ok(TransactionRecord::from_raw(raw))
     }
 
+    /// Sends one `getTransaction` request for outcome recovery and keeps the fields
+    /// as received, so the recovery rules can tell a missing field from a wrong one.
     pub(crate) async fn recovery_transaction(
         &self,
         hash: &stellar_xdr::Hash,
@@ -787,6 +776,9 @@ impl StellarRpcClient {
         ObservedTransaction::from_json(&answer).ok_or(RecoveryReadError::Shape)
     }
 
+    /// Sends one `getHealth` request for outcome recovery. An answer without a
+    /// plausible retention range and its close times is
+    /// [`RecoveryReadError::Shape`].
     pub(crate) async fn recovery_health(&self) -> Result<ObservedHealth, RecoveryReadError> {
         let answer: serde_json::Value = self
             .inner
@@ -795,11 +787,6 @@ impl StellarRpcClient {
             .await
             .map_err(stellar_rpc_client::Error::JsonRpc)?;
         ObservedHealth::from_json(&answer).ok_or(RecoveryReadError::Shape)
-    }
-
-    pub(crate) async fn recovery_identity(&self) -> Result<EndpointIdentity, RecoveryReadError> {
-        self.recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
-            .await
     }
 
     /// One `getNetwork` request, checked under `requirements` as
@@ -859,9 +846,9 @@ impl StellarRpcClient {
     /// status included.
     ///
     /// The request is the one `stellar_rpc_client::Client::send_transaction`
-    /// builds: the envelope as base64 XDR at the client's depth limit, under
-    /// the `transaction` parameter. A request that produced no answer is
-    /// reported the way that method reports it,
+    /// builds: the envelope as base64 XDR under the `transaction` parameter. The
+    /// client's depth limit equals [`XDR_DECODE_MAX_DEPTH`]. A request that
+    /// produced no answer is reported the way that method reports it,
     /// `TransactionSubmissionFailed` prefixed with `No status yet:`, so the
     /// submit layer's classification of a failure without an answer holds
     /// for both. The caller reads the status.
@@ -878,7 +865,7 @@ impl StellarRpcClient {
             "transaction",
             stellar_xdr::WriteXdr::to_xdr_base64(
                 envelope,
-                stellar_xdr::Limits::depth(SEND_XDR_DEPTH_LIMIT),
+                stellar_xdr::Limits::depth(XDR_DECODE_MAX_DEPTH),
             )?,
         )?;
         #[cfg(feature = "test-hooks")]
@@ -907,10 +894,10 @@ impl StellarRpcClient {
     /// are retried with bounded exponential backoff under `deadline`, the
     /// caller's own deadline, using the classification of `sendTransaction`
     /// (`is_retryable_send_error`)
-    /// with two exceptions: an answer whose body does not deserialize, for
-    /// example one without `protocolVersion`, is not retried, and neither is
-    /// an HTTP 401 or 403 answer, which no retry changes. A passphrase
-    /// mismatch is not retried either.
+    /// with two exceptions: a `ParseError`, for example for an answer without
+    /// `protocolVersion`, is not retried, and neither is an HTTP 401 or 403
+    /// answer, which no retry changes. A transport `Malformed` error is retried.
+    /// A passphrase mismatch is not retried either.
     ///
     /// The checks run in this order: an endpoint reporting the mainnet
     /// passphrase is refused whatever `expected_passphrase` is, then a
@@ -952,7 +939,8 @@ impl StellarRpcClient {
     /// Protected testnet requires a supported protocol in both builds.
     /// Mainnet requires a supported protocol and the `mainnet-write` feature.
     /// Standard testnet keeps warning-only protocol handling in both builds.
-    /// This evidence grants no signing authority and retains the caller's absolute deadline.
+    /// `deadline` is the caller's own and bounds the request with its retries. The
+    /// identity grants no signing authority.
     ///
     /// # Errors
     /// Mainnet without build support returns [`NetworkError::MainnetWriteForbidden`]
@@ -1058,11 +1046,10 @@ impl StellarRpcClient {
         })
     }
 
-    /// Returns the checked identity of the mainnet endpoint.
+    /// Probes the endpoint as [`Self::probe_endpoint`] does for a mainnet profile.
     ///
     /// # Errors
-    /// Returns the identity probe errors, or `network.mainnet_write_forbidden`
-    /// without a request when mainnet writes are disabled.
+    /// The errors of [`Self::probe_endpoint`].
     pub async fn mainnet_endpoint(
         &self,
         deadline: Instant,
@@ -1118,26 +1105,82 @@ impl StellarRpcClient {
         ))
     }
 
-    /// Returns the RPC endpoint URL redacted to authority-only form
-    /// (scheme://host\[:port\]).
-    ///
-    /// Used internally to populate `NetworkError::RpcUnreachable.url` without
-    /// leaking credentials that may be embedded in the full URL
-    /// (e.g. `https://user:token@rpc.example.com`).
     fn redacted_url(&self) -> String {
         self.url.authority()
     }
 }
 
+/// The endpoint's refusal of a sent transaction, with its decoded result.
+#[derive(Debug)]
+pub(crate) struct SendRefusal {
+    /// `TransactionSubmissionFailed` carrying the result as text.
+    pub(crate) error: stellar_rpc_client::Error,
+    /// What [`leaves_sequence_unused`] says about the result.
+    pub(crate) sequence_unused: bool,
+}
+
+/// Whether the refusal `result` shows the sequence number of the sent
+/// transaction as free, so that the sequence floor stays where it is.
+///
+/// stellar-core checks a transaction in a fixed order before it admits it
+/// (`TransactionFrame::commonValidPreSeqNum`, `commonValid` and
+/// `checkValidWithOptionallyChargedFee`), so a code tells how far the check
+/// came:
+///
+/// - `TxNotSupported`, `TxMalformed`, `TxMissingOperation` and
+///   `TxSorobanInvalid` come before the sequence check. They reject the content
+///   of the transaction, which an earlier send of the same bytes had too.
+/// - `TxBadMinSeqAgeOrGap`, `TxBadAuth`, `TxInsufficientBalance`, `TxFailed`
+///   and `TxBadAuthExtra` come after the sequence check passed.
+///
+/// Such a number can still be used later, for example once the account holds
+/// enough. The floor only keeps the wallet from trusting a node that lags
+/// behind, so this is harmless: the next send then gets `TxBadSeq`, which raises
+/// the floor.
+///
+/// Every other code says nothing about the number. `TxTooEarly`, `TxTooLate`,
+/// `TxInsufficientFee` and `TxNoAccount` also come before the sequence check,
+/// but they depend on the moment, so an earlier send of the same bytes can have
+/// used it. With `fee_bump`, only the inner result counts: a code for the fee
+/// bump's own envelope says nothing about the inner transaction, whose number an
+/// earlier send can have used. An inner result for a transaction that is no fee
+/// bump is a contradiction and shows nothing.
+pub(crate) fn leaves_sequence_unused(result: &TransactionResultResult, fee_bump: bool) -> bool {
+    use stellar_xdr::TransactionResultCode as Code;
+    let code = match (result, fee_bump) {
+        (TransactionResultResult::TxFeeBumpInnerFailed(pair), true) => {
+            pair.result.result.discriminant()
+        }
+        (_, true) => return false,
+        (own, false) => own.discriminant(),
+    };
+    matches!(
+        code,
+        Code::TxNotSupported
+            | Code::TxMalformed
+            | Code::TxMissingOperation
+            | Code::TxSorobanInvalid
+            | Code::TxBadMinSeqAgeOrGap
+            | Code::TxBadAuth
+            | Code::TxInsufficientBalance
+            | Code::TxFailed
+            | Code::TxBadAuthExtra
+    )
+}
+
 /// The transaction hash of an accepted `sendTransaction` answer, read as
 /// `stellar_rpc_client::Client::send_transaction` reads it, with
-/// `TRY_AGAIN_LATER` kept apart.
+/// `TRY_AGAIN_LATER` kept apart. The inner error is the refusal of an `ERROR`
+/// answer that carries the result of a failure; no retry applies to it.
+/// `fee_bump` says whether the sent envelope is a fee bump.
 ///
 /// # Errors
 ///
-/// - `TransactionSubmissionFailed` carrying the decoded result for an
-///   `ERROR` answer, `MissingError` when it carries no result, and
+/// - `MissingError` for an `ERROR` answer without a result, and
 ///   `InvalidResponse` when that result does not decode.
+/// - `UnexpectedTransactionStatus` for an `ERROR` answer with a success result,
+///   or with a fee bump's inner failure for an envelope that is no fee bump. The
+///   answer contradicts itself, so it decides nothing about the transaction.
 /// - `UnexpectedTransactionStatus("TRY_AGAIN_LATER")` for a
 ///   `TRY_AGAIN_LATER` answer: the endpoint did not take the transaction, and
 ///   [`is_retryable_send_error`](crate::retry::is_retryable_send_error) resends it.
@@ -1148,7 +1191,8 @@ impl StellarRpcClient {
 )]
 pub(crate) fn accepted_hash(
     answer: stellar_rpc_client::SendTransactionResponse,
-) -> Result<stellar_xdr::Hash, stellar_rpc_client::Error> {
+    fee_bump: bool,
+) -> Result<Result<stellar_xdr::Hash, SendRefusal>, stellar_rpc_client::Error> {
     use std::str::FromStr as _;
     let stellar_rpc_client::SendTransactionResponse {
         hash,
@@ -1163,22 +1207,30 @@ pub(crate) fn accepted_hash(
                 <stellar_xdr::TransactionResult as stellar_xdr::ReadXdr>::read_xdr_base64(
                     &mut stellar_xdr::Limited::new(
                         xdr.as_bytes(),
-                        stellar_xdr::Limits::depth(SEND_XDR_DEPTH_LIMIT),
+                        untrusted_decode_limits(xdr.len()),
                     ),
                 )
                 .map_err(|_| stellar_rpc_client::Error::InvalidResponse)
             })
             .map(|result| result.result)?;
-        return Err(stellar_rpc_client::Error::TransactionSubmissionFailed(
-            format!("{result:#?}"),
-        ));
+        let foreign_inner_result =
+            !fee_bump && matches!(result, TransactionResultResult::TxFeeBumpInnerFailed(_));
+        if crate::submit::is_success_result(&result) || foreign_inner_result {
+            return Err(stellar_rpc_client::Error::UnexpectedTransactionStatus(
+                format!("{status} with the result {}", result.name()),
+            ));
+        }
+        return Ok(Err(SendRefusal {
+            sequence_unused: leaves_sequence_unused(&result, fee_bump),
+            error: stellar_rpc_client::Error::TransactionSubmissionFailed(format!("{result:#?}")),
+        }));
     }
     if status == crate::retry::SEND_TRY_AGAIN_LATER {
         return Err(stellar_rpc_client::Error::UnexpectedTransactionStatus(
             status,
         ));
     }
-    Ok(stellar_xdr::Hash::from_str(&hash)?)
+    Ok(Ok(stellar_xdr::Hash::from_str(&hash)?))
 }
 
 /// An endpoint identity checked for a signing path, bound to the client it
@@ -1260,16 +1312,17 @@ impl PreparedSigningLedgerRead<'_> {
     /// the local time of the answer.
     ///
     /// The read first checks that the identity names the bound client, and
-    /// requests no height when it does not. Each call sends one
-    /// `getLatestLedger` request, so repeated calls observe the endpoint
-    /// again without checking its identity again.
+    /// requests no height when it does not. Each call sends at most one
+    /// `getLatestLedger` request, and none after the deadline. Repeated calls
+    /// observe the endpoint again without checking its identity again.
     ///
     /// # Errors
     ///
     /// [`NetworkError::RpcUnreachable`] if the identity names another client,
     /// or if the `getLatestLedger` request does not complete strictly before
-    /// the deadline, fails, or returns a body that does not deserialize. The
-    /// `url` field is authority-only.
+    /// the deadline, fails, or returns a body that does not deserialize.
+    /// [`NetworkError::RpcCredentialRejected`] if the endpoint answers HTTP 401
+    /// or 403.
     /// [`stellar_agent_core::error::WalletStateError::ClockError`] if the local
     /// arrival time cannot be read in store clock milliseconds.
     pub async fn read(&self) -> Result<SigningLedgerObservation, WalletError> {
@@ -1280,23 +1333,10 @@ impl PreparedSigningLedgerRead<'_> {
                 reason: PREPARED_READ_CLIENT_MISMATCH.to_owned(),
             }));
         }
-        let latest = crate::operational::await_before_deadline(
-            self.deadline,
-            client.witness_latest_ledger(),
-        )
-        .await
-        .ok_or_else(|| {
-            WalletError::Network(NetworkError::RpcUnreachable {
-                url: client.redacted_url(),
-                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
-            })
-        })?
-        .map_err(|e| {
-            WalletError::Network(rpc_unreachable(&client.url, GET_LATEST_LEDGER_FAILED, &e))
-        })?;
+        let latest_ledger = client.read_latest_ledger(self.deadline).await?;
         Ok(SigningLedgerObservation::checked(
             self.identity.clone(),
-            latest.sequence,
+            latest_ledger,
             Instant::now(),
             crate::clock::now_ms()?,
         ))
@@ -1380,53 +1420,51 @@ fn record_send_attempt_for_test() {
     }
 }
 
-/// Builds the error for a transport that refuses to construct for `endpoint`.
-///
-/// The `url` field carries the authority form (scheme://host\[:port\]). Credentials
-/// embedded in a URL, for example `https://user:token@rpc.example.com`, therefore
-/// reach no log or error message. The reason goes through the same scrub as
-/// every other RPC failure.
 fn construction_failure(endpoint: &RpcEndpoint, e: &stellar_rpc_client::Error) -> WalletError {
-    WalletError::Network(rpc_unreachable(endpoint, "", e))
+    WalletError::Network(rpc_call_error(endpoint, "", e))
 }
 
-/// The reason prefix of a failed `getLedgerEntries` call.
 pub(crate) const GET_LEDGER_ENTRIES_FAILED: &str = "getLedgerEntries failed: ";
 
-/// The reason prefix of a failed `getHealth` call.
-const GET_HEALTH_FAILED: &str = "getHealth failed: ";
+pub(crate) const GET_HEALTH_FAILED: &str = "getHealth failed: ";
 
-/// The reason prefix of a failed `getLatestLedger` call.
 const GET_LATEST_LEDGER_FAILED: &str = "getLatestLedger failed: ";
 
-/// The reason of a `getLatestLedger` call its deadline cut off.
 const LATEST_LEDGER_DEADLINE_ELAPSED: &str = "getLatestLedger exceeded its deadline";
 
-/// The reason of a prepared read whose identity names another client.
 const PREPARED_READ_CLIENT_MISMATCH: &str = "the prepared read is bound to another client";
 
-/// The reason prefix of a failed `getTransaction` call.
 const GET_TRANSACTION_FAILED: &str = "getTransaction failed: ";
 
-/// The reason prefix of a failed `simulateTransaction` call.
+const TRANSACTION_DEADLINE_ELAPSED: &str = "getTransaction exceeded its deadline";
+
 const SIMULATE_TRANSACTION_FAILED: &str = "simulateTransaction failed: ";
 
-/// The reason prefix of an unexpected status met while recovering a stale
-/// pending receipt.
 pub(crate) const STALE_PENDING_RECOVERY: &str = "stale-Pending recovery: ";
 
-/// Builds [`NetworkError::RpcUnreachable`] for a failed call to `endpoint`.
+/// Builds the error for a failed call to `endpoint`.
 ///
-/// The `url` field holds only the endpoint's scheme, host, and port. The
-/// reason is `prefix` followed by the display of `e`, scrubbed with
-/// [`RpcEndpoint::scrub`]. That display carries the server's JSON-RPC error
-/// `message` and raw `data`. A server or proxy can echo the credential or the
-/// credential-bearing request URL there.
-pub(crate) fn rpc_unreachable(
+/// An HTTP 401 or 403 answer is the endpoint refusing the credential, so it
+/// gives [`NetworkError::RpcCredentialRejected`] with that status. Every other
+/// failure gives [`NetworkError::RpcUnreachable`]. A failed `sendTransaction`
+/// always gives the second: the RPC client reports it as text without the
+/// status.
+///
+/// The `url` field holds only the endpoint's scheme, host, and port, because
+/// the full URL can embed credentials. The reason is `prefix` and the display of
+/// `e`, scrubbed with [`RpcEndpoint::scrub`]: that display carries the server's
+/// error `message` and raw `data`, which can echo a credential or its URL.
+pub(crate) fn rpc_call_error(
     endpoint: &RpcEndpoint,
     prefix: &str,
     e: &stellar_rpc_client::Error,
 ) -> NetworkError {
+    if let Some(status) = rejected_credential_status(e) {
+        return NetworkError::RpcCredentialRejected {
+            url: endpoint.authority(),
+            status,
+        };
+    }
     NetworkError::RpcUnreachable {
         url: endpoint.authority(),
         reason: format!("{prefix}{}", endpoint.scrub_display(e)),
@@ -1454,9 +1492,10 @@ pub(crate) fn unexpected_status(
 
 /// One endpoint's `getTransaction` answer as received, with its coverage.
 ///
-/// Built by [`StellarRpcClient::recovery_transaction`]. A field the
-/// answer omits, or holds in another JSON type, is `None`. Coverage ledgers
-/// are positive 32-bit ledger numbers or `None`.
+/// Built by [`StellarRpcClient::recovery_transaction`]. A text or ledger field
+/// that the answer omits, or holds in another JSON type, is `None`. All ledgers
+/// are positive 32-bit ledger numbers or `None`. `createdAt` keeps any non-null
+/// JSON value. The close times keep any JSON value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ObservedTransaction {
     /// The status text as received.
@@ -1498,8 +1537,8 @@ impl ObservedTransaction {
                 .get(name)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value > 0)
         };
-        let coverage = |name: &str| ledger(name).filter(|value| *value > 0);
         Some(Self {
             status: text("status"),
             ledger: ledger("ledger"),
@@ -1510,14 +1549,16 @@ impl ObservedTransaction {
             tx_hash: text("txHash"),
             envelope_xdr: text("envelopeXdr"),
             result_xdr: text("resultXdr"),
-            latest_ledger: coverage("latestLedger"),
-            oldest_ledger: coverage("oldestLedger"),
+            latest_ledger: ledger("latestLedger"),
+            oldest_ledger: ledger("oldestLedger"),
             latest_ledger_close_time: object.get("latestLedgerCloseTime").cloned(),
             oldest_ledger_close_time: object.get("oldestLedgerCloseTime").cloned(),
         })
     }
 }
 
+/// Why a recovery read gave no answer. `Rpc` holds the endpoint's text
+/// unscrubbed, so the recovery driver classifies it and never renders it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RecoveryReadError {
     #[error(transparent)]
@@ -1534,6 +1575,8 @@ impl From<stellar_rpc_client::Error> for RecoveryReadError {
     }
 }
 
+/// A `getHealth` answer with a positive retention range and ordered, positive
+/// close times.
 #[derive(Debug, Clone)]
 pub(crate) struct ObservedHealth {
     pub(crate) health: GetHealthResponse,
@@ -1572,9 +1615,98 @@ mod tests {
     )]
 
     use super::*;
+
+    /// A refused send whose result declares more operation results than the
+    /// text holds is an invalid answer.
+    #[test]
+    fn a_send_result_with_a_false_length_is_an_invalid_response() {
+        use base64::Engine as _;
+        // The fee, the code `txFAILED` and the operation result count.
+        let mut result = 100_i64.to_be_bytes().to_vec();
+        result.extend((-1_i32).to_be_bytes());
+        result.extend(u32::MAX.to_be_bytes());
+        let answer = stellar_rpc_client::SendTransactionResponse {
+            hash: String::new(),
+            status: "ERROR".to_owned(),
+            error_result_xdr: Some(base64::engine::general_purpose::STANDARD.encode(result)),
+            latest_ledger: 1000,
+            latest_ledger_close_time: 1_699_999_999,
+        };
+        assert!(matches!(
+            accepted_hash(answer, false),
+            Err(stellar_rpc_client::Error::InvalidResponse)
+        ));
+    }
+
+    /// Every result code of a refused send, with whether it shows the sequence
+    /// number as unused. It counts as the result of a plain transaction and as
+    /// the inner result of a fee bump, never as a fee bump's own result and never
+    /// as an inner result without a fee bump.
+    #[test]
+    fn a_refusal_leaves_the_sequence_unused_only_for_the_listed_codes() {
+        use stellar_xdr::{
+            Hash, InnerTransactionResult, InnerTransactionResultExt, InnerTransactionResultPair,
+            InnerTransactionResultResult as Inner, TransactionResultCode as Code,
+            TransactionResultResult as Outer,
+        };
+        let pair = |result| InnerTransactionResultPair {
+            transaction_hash: Hash([0; 32]),
+            result: InnerTransactionResult {
+                fee_charged: 0,
+                result,
+                ext: InnerTransactionResultExt::V0,
+            },
+        };
+        macro_rules! cases {
+            ($($code:ident $(($value:expr))? => $unused:literal;)*) => {
+                vec![$((
+                    Outer::$code $(($value))?,
+                    Outer::TxFeeBumpInnerFailed(pair(Inner::$code $(($value))?)),
+                    $unused,
+                )),*]
+            };
+        }
+        let cases = cases! {
+            TxSuccess(vec![].try_into().unwrap()) => false;
+            TxFailed(vec![].try_into().unwrap()) => true;
+            TxTooEarly => false;
+            TxTooLate => false;
+            TxMissingOperation => true;
+            TxBadSeq => false;
+            TxBadAuth => true;
+            TxInsufficientBalance => true;
+            TxNoAccount => false;
+            TxInsufficientFee => false;
+            TxBadAuthExtra => true;
+            TxInternalError => false;
+            TxNotSupported => true;
+            TxBadSponsorship => false;
+            TxBadMinSeqAgeOrGap => true;
+            TxMalformed => true;
+            TxSorobanInvalid => true;
+            TxFrozenKeyAccessed => false;
+        };
+        let mut covered = vec![Code::TxFeeBumpInnerSuccess, Code::TxFeeBumpInnerFailed];
+        for (own, inner, unused) in cases {
+            covered.push(own.discriminant());
+            assert_eq!(leaves_sequence_unused(&own, false), unused, "{own:?}");
+            assert_eq!(leaves_sequence_unused(&inner, true), unused, "{inner:?}");
+            assert!(!leaves_sequence_unused(&own, true), "{own:?}");
+            assert!(!leaves_sequence_unused(&inner, false), "{inner:?}");
+        }
+        assert!(!leaves_sequence_unused(
+            &Outer::TxFeeBumpInnerSuccess(pair(Inner::TxSuccess(vec![].try_into().unwrap()))),
+            true
+        ));
+        covered.sort_unstable();
+        let mut every = Code::variants().to_vec();
+        every.sort_unstable();
+        assert_eq!(covered, every, "the table names every result code once");
+    }
+
     #[test]
     fn protected_identity_verdict_binds_chain_protocol_and_digest() {
-        use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+        use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};
         let client = StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
         let other_client =
             StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
@@ -1955,8 +2087,9 @@ mod tests {
     #[tokio::test]
     async fn recovery_identity_keeps_transport_failures_distinct_from_validation() {
         let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let result = crate::MainnetOracle::verify_once(
+        let result = crate::ReadOracle::verify_once(
             &client,
+            crate::endpoint_identity::MAINNET_REQUIREMENTS,
             Instant::now() + std::time::Duration::from_secs(1),
         )
         .await;
@@ -2129,8 +2262,30 @@ mod tests {
             "latestLedger": 0,
         }))
         .unwrap();
-        assert_eq!(zero_ledger.ledger, Some(0));
+        assert_eq!(zero_ledger.ledger, None);
         assert_eq!(zero_ledger.latest_ledger, None);
+    }
+
+    #[test]
+    fn inclusion_ledgers_survive_only_as_positive_u32() {
+        for (body, expected) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"ledger": null}), None),
+            (serde_json::json!({"ledger": 0}), None),
+            (serde_json::json!({"ledger": -1}), None),
+            (serde_json::json!({"ledger": 1.5}), None),
+            (serde_json::json!({"ledger": "1"}), None),
+            (serde_json::json!({"ledger": 4_294_967_296_u64}), None),
+            (serde_json::json!({"ledger": 1}), Some(1)),
+            (serde_json::json!({"ledger": 120}), Some(120)),
+            (serde_json::json!({"ledger": u32::MAX}), Some(u32::MAX)),
+        ] {
+            assert_eq!(
+                ObservedTransaction::from_json(&body).unwrap().ledger,
+                expected,
+                "{body}"
+            );
+        }
     }
 
     fn unreachable_parts(err: NetworkError) -> (String, String) {
@@ -2143,7 +2298,7 @@ mod tests {
     /// Every prefix the client's call sites pass keeps its place, and the
     /// server text after it keeps only the echoed host and port.
     #[test]
-    fn rpc_unreachable_scrubs_the_server_text_after_each_prefix() {
+    fn rpc_call_error_scrubs_the_server_text_after_each_prefix() {
         let prefixes = [
             "",
             GET_LEDGER_ENTRIES_FAILED,
@@ -2154,7 +2309,7 @@ mod tests {
         ];
         for prefix in prefixes {
             for (case, raw) in ERROR_OBJECTS {
-                let (url, reason) = unreachable_parts(rpc_unreachable(
+                let (url, reason) = unreachable_parts(rpc_call_error(
                     &RpcEndpoint::plain(ENDPOINT),
                     prefix,
                     &call_error(raw),
@@ -2346,6 +2501,25 @@ mod tests {
                 "{err:?}"
             );
         }
+        for value in [".", ".."] {
+            let build = |placement| {
+                StellarRpcClient::with_credential(
+                    "https://rpc.example.com",
+                    &placement,
+                    Zeroizing::new(value.to_owned()),
+                )
+            };
+            assert!(
+                matches!(
+                    build(RpcCredentialPlacement::Path {}),
+                    Err(WalletError::Network(NetworkError::RpcCredentialUnusable {
+                        reason: RpcCredentialDefect::DotSegment
+                    }))
+                ),
+                "{value}"
+            );
+            assert!(build(header()).is_ok(), "{value}: a header sends dots");
+        }
         for placement in [
             RpcCredentialPlacement::Header {
                 name: "Host".to_owned(),
@@ -2417,7 +2591,7 @@ mod tests {
             let raw = serde_json::json!({"code": -32000, "message": text}).to_string();
             for prefix in ["", GET_LEDGER_ENTRIES_FAILED, SIMULATE_TRANSACTION_FAILED] {
                 let (url, reason) =
-                    unreachable_parts(rpc_unreachable(&endpoint, prefix, &call_error(&raw)));
+                    unreachable_parts(rpc_call_error(&endpoint, prefix, &call_error(&raw)));
                 assert_eq!(url, ENDPOINT_AUTHORITY);
                 assert!(
                     reason.contains("bad key [redacted] sent as [redacted] via"),
@@ -2864,6 +3038,230 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
         assert!(!err.to_string().contains("SECRET-TOKEN"), "{err}");
+    }
+
+    /// A `getTransaction` answer with `status`.
+    fn transaction_answer(status: &str) -> stellar_agent_test_support::EchoIdResponder {
+        stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"status": status}))
+    }
+
+    /// After `NOT_FOUND` and after a retryable error the wait asks again, and
+    /// the first answer that knows the transaction ends it.
+    #[tokio::test]
+    async fn await_transaction_asks_again_until_the_endpoint_knows_it() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for behind in [true, false] {
+            let server = MockServer::start().await;
+            let first = Mock::given(method("POST"));
+            let first = if behind {
+                first.respond_with(transaction_answer("NOT_FOUND"))
+            } else {
+                first.respond_with(ResponseTemplate::new(503))
+            };
+            first.with_priority(1).up_to_n_times(1).mount(&server).await;
+            Mock::given(method("POST"))
+                .respond_with(transaction_answer("FAILED"))
+                .mount(&server)
+                .await;
+            let record = StellarRpcClient::new(&server.uri())
+                .unwrap()
+                .await_transaction(
+                    &stellar_xdr::Hash([7; 32]),
+                    Instant::now() + std::time::Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.status(), "FAILED");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    /// An endpoint that never knows the transaction, or refuses every request,
+    /// is asked until the deadline, and its last answer returns then.
+    #[tokio::test(start_paused = true)]
+    async fn await_transaction_returns_the_last_answer_at_the_deadline() {
+        use crate::submit::confirmation_trace;
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let _hold = ClockHold::new();
+        for refused in [false, true] {
+            let server = MockServer::start().await;
+            let answer = Mock::given(method("POST"));
+            if refused {
+                answer.respond_with(ResponseTemplate::new(401))
+            } else {
+                answer.respond_with(transaction_answer("NOT_FOUND"))
+            }
+            .mount(&server)
+            .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(1_900);
+            confirmation_trace::reset();
+            let answer = drive_call(
+                client.await_transaction(&stellar_xdr::Hash([7; 32]), deadline),
+                |probe| async move {
+                    // The client reports no event for an HTTP 401 answer. The
+                    // pause starts in the task poll that reads the answer.
+                    for (pauses, until) in [(1, start + RECHECK_INTERVAL), (2, deadline)] {
+                        wait_until("the pause after an answer", || {
+                            probe.finished()
+                                || confirmation_trace::snapshot().sleeps.len() == pauses
+                        })
+                        .await;
+                        if !probe.finished() {
+                            wake_at(&probe, until, "the end of the pause", || {}).await;
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(Instant::now(), deadline);
+            if refused {
+                assert!(
+                    matches!(
+                        answer,
+                        Err(NetworkError::RpcCredentialRejected { status: 401, .. })
+                    ),
+                    "{answer:?}"
+                );
+            } else {
+                assert_eq!(answer.unwrap().status(), "NOT_FOUND");
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    /// A first answer that hangs is cut at the deadline, which the reason
+    /// names.
+    #[tokio::test]
+    async fn await_transaction_cuts_a_hanging_answer_at_the_deadline() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let started = Instant::now();
+        let answer = StellarRpcClient::new(&server.uri())
+            .unwrap()
+            .await_transaction(
+                &stellar_xdr::Hash([7; 32]),
+                started + std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(
+            matches!(
+                &answer,
+                Err(NetworkError::RpcUnreachable { url, reason })
+                    if *url == server.uri() && reason == TRANSACTION_DEADLINE_ELAPSED
+            ),
+            "{answer:?}"
+        );
+    }
+
+    /// Every read reports an HTTP 401 or 403 answer as a refused credential
+    /// after one request.
+    #[tokio::test]
+    async fn every_read_reports_a_refused_credential() {
+        use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        const ACCOUNT: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let signed =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::for_source_with_sequence(
+                [7; 32], 1,
+            );
+        let envelope =
+            TransactionEnvelope::from_xdr_base64(signed.envelope_xdr(), Limits::none()).unwrap();
+        for status in [401_u16, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let network = WalletError::Network;
+            let reads = [
+                client.get_ledger_entries(&[]).await.err().map(network),
+                client.get_health().await.err().map(network),
+                client
+                    .get_health_within(Instant::now() + std::time::Duration::from_secs(30))
+                    .await
+                    .err()
+                    .map(network),
+                client.get_fee_stats().await.err().map(network),
+                client
+                    .read_latest_ledger(Instant::now() + std::time::Duration::from_secs(30))
+                    .await
+                    .err()
+                    .map(network),
+                client
+                    .simulate_transaction_envelope(&envelope)
+                    .await
+                    .err()
+                    .map(network),
+                client
+                    .get_transaction_raw(&stellar_xdr::Hash([1; 32]))
+                    .await
+                    .err()
+                    .map(network),
+                client.get_transaction_status(&"ab".repeat(32)).await.err(),
+                crate::fetch_account(&client, ACCOUNT, &[]).await.err(),
+                crate::fetch_data_entry(&client, ACCOUNT, "name")
+                    .await
+                    .err(),
+            ];
+            let count = reads.len();
+            for (index, error) in reads.into_iter().enumerate() {
+                let error = error.expect("a refused request fails the read");
+                assert!(
+                    matches!(
+                        &error,
+                        WalletError::Network(NetworkError::RpcCredentialRejected { url, status: got })
+                            if *url == server.uri() && *got == status
+                    ),
+                    "read {index}: {error:?}"
+                );
+                assert_eq!(error.code(), "network.rpc_credential_refused");
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), count);
+
+            // The same ledger read as a readiness read is an endpoint that is
+            // not ready.
+            let error = client
+                .latest_ledger_within(Instant::now() + std::time::Duration::from_secs(30))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "network.endpoint_not_ready");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("getLatestLedger failed: HTTP {status}")),
+                "{error}"
+            );
+        }
+    }
+
+    /// A hash that is not 64 hexadecimal characters refuses before a request,
+    /// and the error does not repeat it.
+    #[tokio::test]
+    async fn a_malformed_transaction_hash_is_a_config_error() {
+        let server = wiremock::MockServer::start().await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        for hash in ["abc123".to_owned(), "zz".repeat(32)] {
+            let error = client.get_transaction_status(&hash).await.unwrap_err();
+            assert_eq!(error.code(), "validation.config_invalid");
+            let text = error.to_string();
+            assert!(text.contains("tx_hash"), "{text}");
+            assert!(text.contains("not 64 hexadecimal characters"), "{text}");
+            assert!(!text.contains(&hash), "{text}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

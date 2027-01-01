@@ -11,31 +11,29 @@ use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use stellar_agent_core::approval::{
     PendingApprovalStore,
-    mainnet_fixtures::{
-        MainnetConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
+    protected_fixtures::{
+        ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
     },
 };
-use stellar_agent_core::profile::schema::{mainnet_enablement_entry_ref, policy_pin_entry_ref};
+use stellar_agent_core::profile::schema::{policy_pin_entry_ref, protections_enablement_entry_ref};
 
-#[allow(
-    dead_code,
-    reason = "Process capture also serves unit tests in the CLI binary."
-)]
-#[path = "../../src/common/test_support.rs"]
-mod support;
+use crate::support;
 
 const NAME: &str = "main";
 const PROTECTION_KEY: [u8; 32] = [9; 32];
+/// Driver limit for a run that does not wait for an entry to expire.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
 
-fn fixture() -> MainnetConsentFixture {
-    let fixture = MainnetConsentFixture::new(NAME);
+fn fixture() -> ProtectedConsentFixture {
+    let fixture = ProtectedConsentFixture::new(NAME);
     let profile = fixture.profile();
     let entries = [
         profile.policy_owner_key_id.clone(),
         profile.attestation_key_id.clone(),
-        mainnet_enablement_entry_ref(&profile.policy_window_state_key_id),
+        protections_enablement_entry_ref(&profile.policy_window_state_key_id),
         policy_pin_entry_ref(&profile.policy_window_state_key_id),
     ];
     let values: Vec<_> = entries
@@ -72,7 +70,7 @@ fn fixture() -> MainnetConsentFixture {
     fixture
 }
 
-fn command(fixture: &MainnetConsentFixture) -> Command {
+fn command(fixture: &ProtectedConsentFixture) -> Command {
     let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         fixture.home(),
@@ -92,7 +90,7 @@ fn command(fixture: &MainnetConsentFixture) -> Command {
     command
 }
 
-fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
+fn tree_hash(fixture: &ProtectedConsentFixture) -> Vec<u8> {
     let mut hash = Sha256::new();
     for (path, entry) in support::tree(fixture.home()) {
         let path = path.as_os_str().as_encoded_bytes();
@@ -100,6 +98,10 @@ fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
         hash.update(path);
         match entry {
             support::TreeEntry::Directory => hash.update([0_u8]),
+            support::TreeEntry::Link(target) => {
+                hash.update([3_u8]);
+                hash.update(target.as_os_str().as_encoded_bytes());
+            }
             support::TreeEntry::File(bytes) => {
                 hash.update([1_u8]);
                 hash.update(bytes.len().to_le_bytes());
@@ -115,10 +117,10 @@ fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
 }
 
 fn stdin_command(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     verb: &str,
     extra: &[&str],
-    body: &str,
+    body: impl AsRef<[u8]>,
 ) -> (i32, serde_json::Value, String) {
     let mut child = command(fixture)
         .args(["profile", verb, "--profile", NAME])
@@ -132,7 +134,7 @@ fn stdin_command(
         .stdin
         .take()
         .unwrap()
-        .write_all(body.as_bytes())
+        .write_all(body.as_ref())
         .unwrap();
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -142,23 +144,51 @@ fn stdin_command(
 }
 
 // A terminal for stdin and stderr preserves enrollment's real TTY check.
-// Stdout stays a separate pipe. The serve process receives Ctrl-C after startup.
+// Only the key display needs stdout on the terminal. The serve process receives Ctrl-C after startup.
 const TERMINAL_DRIVER: &str = r#"
 import errno, json, os, pty, selectors, signal, subprocess, sys, time
 master, slave = pty.openpty()
-child = subprocess.Popen(sys.argv[1:], stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+terminal_output = sys.argv[2] != 'pipe'
+disconnect = sys.argv[2] == 'disconnect'
+if disconnect:
+    # Stop the background writer on its first write. Closing earlier can make
+    # is_terminal() fail, testing only the refusal of redirected output.
+    import fcntl, termios
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    attrs = termios.tcgetattr(slave)
+    attrs[3] |= termios.TOSTOP
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+child = subprocess.Popen(sys.argv[3:], stdin=slave,
+                         stderr=subprocess.PIPE if disconnect else slave,
+                         stdout=slave if terminal_output else subprocess.PIPE,
+                         preexec_fn=os.setpgrp if disconnect else None)
 os.close(slave)
 selector = selectors.DefaultSelector()
-selector.register(master, selectors.EVENT_READ, 'stderr')
-selector.register(child.stdout, selectors.EVENT_READ, 'stdout')
+selector.register(master, selectors.EVENT_READ, 'stdout' if terminal_output else 'stderr')
+if child.stdout:
+    selector.register(child.stdout, selectors.EVENT_READ, 'stdout')
+if child.stderr:
+    selector.register(child.stderr, selectors.EVENT_READ, 'stderr')
 streams = {'stderr': bytearray(), 'stdout': bytearray()}
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + float(sys.argv[1])
 signaled = False
+stopped = False
 while selector.get_map():
     if time.monotonic() > deadline:
-        child.terminate()
+        child.kill()
         child.wait()
-        raise RuntimeError('ceremony did not finish: ' + repr(streams))
+        raise RuntimeError('terminal command did not finish')
+    if disconnect and not stopped:
+        pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            stopped = os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGTTOU
+            if not stopped:
+                break
+            selector.unregister(master)
+            os.close(master)
+            child.send_signal(signal.SIGCONT)
     for key, _ in selector.select(0.05):
         try:
             chunk = os.read(key.fd, 65536)
@@ -174,15 +204,27 @@ while selector.get_map():
         time.sleep(0.1)
         child.send_signal(signal.SIGINT)
         signaled = True
-os.close(master)
-print(json.dumps({'code': child.wait(), **{k: v.decode() for k, v in streams.items()}}))
+if disconnect:
+    assert stopped, 'the child did not stop on SIGTTOU before disconnect'
+else:
+    os.close(master)
+print(json.dumps({'code': child.wait(timeout=float(sys.argv[1])), **{k: v.decode() for k, v in streams.items()}}))
 "#;
 
-fn ceremony(fixture: &MainnetConsentFixture, args: &[&str]) -> serde_json::Value {
-    let binary = command(fixture);
+fn ceremony(
+    fixture: &ProtectedConsentFixture,
+    args: &[&str],
+    limit: Duration,
+) -> serde_json::Value {
+    terminal_run(&command(fixture), args, limit, "pipe")
+}
+
+fn terminal_run(binary: &Command, args: &[&str], limit: Duration, mode: &str) -> serde_json::Value {
     let mut driver = Command::new("python3");
     driver
         .args(["-c", TERMINAL_DRIVER])
+        .arg(limit.as_secs_f64().to_string())
+        .arg(mode)
         .arg(binary.get_program())
         .args(args);
     for (key, value) in binary.get_envs() {
@@ -201,9 +243,19 @@ fn ceremony(fixture: &MainnetConsentFixture, args: &[&str]) -> serde_json::Value
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
+fn one_shot_args(id: &str) -> [&str; 6] {
+    [
+        "approve",
+        "--id",
+        id,
+        "--profile",
+        NAME,
+        "--open-by-operator",
+    ]
+}
+
+fn assert_envelope(output: &serde_json::Value, exit: i32, code: Option<&str>) {
     let stdout = output["stdout"].as_str().unwrap();
-    let stderr = output["stderr"].as_str().unwrap();
     assert_eq!(output["code"], exit, "{output}");
     let envelope: serde_json::Value = serde_json::from_str(stdout).unwrap();
     if let Some(code) = code {
@@ -211,7 +263,25 @@ fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
     } else {
         assert_eq!(envelope["ok"], true, "{output}");
     }
-    support::assert_url_output(stdout, stderr);
+}
+
+fn assert_ceremony(output: &serde_json::Value, exit: i32, code: Option<&str>) {
+    assert_envelope(output, exit, code);
+    support::assert_url_output(
+        output["stdout"].as_str().unwrap(),
+        output["stderr"].as_str().unwrap(),
+    );
+}
+
+fn assert_refusal_without_url(output: &serde_json::Value, code: &str) {
+    assert_envelope(output, 1, Some(code));
+    for stream in ["stdout", "stderr"] {
+        let text = output[stream].as_str().unwrap();
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "URL on {stream}: {output}"
+        );
+    }
 }
 
 #[test]
@@ -221,6 +291,7 @@ fn serve_operator_flag_reaches_the_listener() {
     let output = ceremony(
         &fixture,
         &["approve", "serve", "--profile", NAME, "--open-by-operator"],
+        RUN_LIMIT,
     );
     assert!(
         !output["stderr"]
@@ -248,12 +319,13 @@ fn enrollment_operator_flag_reaches_the_listener() {
             "--timeout-seconds",
             "1",
         ],
+        RUN_LIMIT,
     );
     assert!(
         !output["stderr"]
             .as_str()
             .unwrap()
-            .contains("is opening in the browser")
+            .contains("approval credential enrollment for profile")
     );
     assert!(
         !output["stderr"]
@@ -269,7 +341,15 @@ fn enrollment_operator_flag_reaches_the_listener() {
 #[serial_test::serial]
 fn one_shot_operator_flag_reaches_the_listener() {
     let fixture = fixture();
-    let entry = fixture.payment(5_000);
+    // A run that ends at the entry lookup shows how slow this machine is.
+    let started = Instant::now();
+    let output = ceremony(&fixture, &one_shot_args("pending"), RUN_LIMIT);
+    let lookup_run = started.elapsed();
+    assert_refusal_without_url(&output, "approval.not_found");
+    // Load also slows the steps after the lookup, which only a real entry reaches.
+    let lifetime = Duration::from_secs(5) + 4 * lookup_run;
+    let entry = fixture.payment(u64::try_from(lifetime.as_millis()).unwrap());
+    let expires_at = entry.expires_at_unix_ms;
     stellar_agent_network::keyring::rotate_keyring_secret_32(
         &fixture.profile().policy_window_state_key_id.service,
         &fixture.profile().policy_window_state_key_id.account,
@@ -282,16 +362,13 @@ fn one_shot_operator_flag_reaches_the_listener() {
         .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
         .unwrap();
     drop(store);
+    let until_expiry = Duration::from_millis(
+        expires_at.saturating_sub(stellar_agent_core::timefmt::now_unix_ms().unwrap()),
+    );
     let output = ceremony(
         &fixture,
-        &[
-            "approve",
-            "--id",
-            &nonce,
-            "--profile",
-            NAME,
-            "--open-by-operator",
-        ],
+        &one_shot_args(&nonce),
+        until_expiry + Duration::from_secs(25),
     );
     // The Private path refuses before any browser launch.
     assert_ceremony(&output, 1, Some("approval.presence_expired"));
@@ -364,7 +441,7 @@ fn policy_check_stdin_codes_and_tree() {
             assert_eq!(envelope["ok"], true);
             assert_eq!(
                 envelope["data"],
-                serde_json::json!({"valid": true, "signed_origin": signed,
+                serde_json::json!({"valid": true, "signed_origin": signed, "signature_checked": false,
                     "contract_transfer_fee_cap": {"configured_stroops": null,
                         "effective_stroops": null, "status": "required"}})
             );
@@ -401,6 +478,13 @@ fn apply_fragment_stdin_applies_and_refuses() {
     assert_eq!(code, 65);
     assert_eq!(envelope["error"]["code"], "profile.fragment_key_refused");
     assert_eq!(stderr, "refused: profile.fragment_key_refused\n");
+    let (code, envelope, _) = stdin_command(&fixture, "apply-fragment", &[], b"\xff");
+    assert_eq!(code, 1);
+    assert_eq!(envelope["error"]["code"], "profile.fragment_io_failed");
+    assert_eq!(
+        envelope["error"]["message"],
+        "The profile fragment cannot be read or persisted: invalid data."
+    );
     assert_eq!(
         tree_hash(&fixture),
         before,
@@ -430,24 +514,10 @@ fn signed_origin_refuses_every_operator_form_before_effects() {
                 NAME,
                 "--open-by-operator",
             ],
-            vec![
-                "approve",
-                "--id",
-                "pending",
-                "--profile",
-                NAME,
-                "--open-by-operator",
-            ],
+            one_shot_args("pending").to_vec(),
         ] {
-            let output = ceremony(&fixture, &args);
-            assert_eq!(output["code"], 1, "{output}");
-            let envelope: serde_json::Value =
-                serde_json::from_str(output["stdout"].as_str().unwrap()).unwrap();
-            assert_eq!(envelope["error"]["code"], "approval.origin_signed_remote");
-            assert!(
-                !output["stderr"].as_str().unwrap().contains("http://"),
-                "{output}"
-            );
+            let output = ceremony(&fixture, &args, RUN_LIMIT);
+            assert_refusal_without_url(&output, "approval.origin_signed_remote");
             assert!(
                 !output["stderr"]
                     .as_str()
@@ -462,4 +532,58 @@ fn signed_origin_refuses_every_operator_form_before_effects() {
             );
         }
     }
+}
+
+#[test]
+fn generate_key_shows_fresh_matching_keys_on_a_terminal() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let generate = || {
+        let binary = super::tx_receipt_clear_integration::command(home.path(), &[]);
+        let output = terminal_run(
+            &binary,
+            &["accounts", "generate-key"],
+            RUN_LIMIT,
+            "terminal",
+        );
+        assert_eq!(output["code"], 0);
+        let mut lines = output["stdout"].as_str().unwrap().lines();
+        let address = lines
+            .next()
+            .unwrap()
+            .strip_prefix("Account address: ")
+            .unwrap();
+        let secret = lines.next().unwrap().strip_prefix("Secret key: ").unwrap();
+        let seed = stellar_strkey::ed25519::PrivateKey::from_string(secret).unwrap();
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed.0).verifying_key();
+        assert_eq!(
+            stellar_strkey::ed25519::PublicKey::from_string(address)
+                .unwrap()
+                .0,
+            public.to_bytes()
+        );
+        assert_eq!(lines.next(), Some(""));
+        assert!(lines.next().unwrap().contains("password manager"));
+        assert!(lines.next().unwrap().contains("first XLM"));
+        address.to_owned()
+    };
+    assert_ne!(generate(), generate());
+}
+
+#[test]
+fn generate_key_fails_when_the_terminal_disconnects_during_output() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let binary = super::tx_receipt_clear_integration::command(home.path(), &[]);
+    let run = |mode| terminal_run(&binary, &["accounts", "generate-key"], RUN_LIMIT, mode);
+    // A terminal-required refusal also writes to stdout and would report the same
+    // write failure after disconnect. First rule it out with the terminal intact.
+    assert_eq!(run("terminal")["code"], 0);
+    let output = run("disconnect");
+    assert_eq!(output["code"], 1);
+    assert!(output["stdout"].as_str().unwrap().is_empty());
+    assert!(
+        output["stderr"]
+            .as_str()
+            .unwrap()
+            .starts_with("stellar-agent: writing the command output failed: ")
+    );
 }

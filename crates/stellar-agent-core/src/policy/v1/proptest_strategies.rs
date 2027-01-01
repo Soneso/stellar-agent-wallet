@@ -13,17 +13,17 @@
 //!
 //! # Why `per_period_cap` and `rate_limit` are excluded
 //!
-//! Both criteria depend on `SystemTime::now()` and mutate
-//! `PolicyStateStore`.  Including them in proptest
-//! would make all three properties wall-clock-sensitive and create
-//! flaky tests whose outcome depends on scheduler timing.
+//! Both criteria read persisted rolling-window counters in `PolicyStateStore`
+//! (keyed by `ctx.now_ms`) rather than evaluating purely from the rule and
+//! call arguments. Including them would require stateful store fixtures
+//! alongside the stateless rule generators.
 //!
 //! # Coverage
 //!
-//! The generators exercise criteria without external clock state.
-//! `minimum_reserve` requires an `account_view`; the
-//! property tests inject a synthetic view that always returns a fixed balance
-//! so the criterion's result is deterministic.
+//! The generators exercise criteria without persisted window state.
+//! `minimum_reserve` requires `ctx.account_view` to evaluate reserves; when
+//! omitted (`None`, as in `proptest_properties.rs`), it fails closed with
+//! `Err(PolicyError::CriterionEvaluationFailed)`.
 //!
 //! # Runtime budget (PROPTEST_CASES override)
 //!
@@ -71,9 +71,9 @@ use crate::profile::schema::Profile;
 /// or more at random.  Index 3 is reserved as a "not-on-allowlist" destination
 /// for future monotonicity / counterparty-miss tests.
 ///
-/// Cached in a [`LazyLock`] so the ed25519 public-key derivation runs once per
-/// process rather than per strategy invocation.  At 10 000 cases per property
-/// and multiple per-property strategy invocations, this matters.
+/// Cached in a [`LazyLock`] so strkey encoding (via `strkey_from_seed`) runs
+/// once per process rather than per strategy invocation. At 10 000 cases per
+/// property and multiple per-property strategy invocations, this matters.
 static TESTNET_G_STRKEYS: LazyLock<[String; 4]> = LazyLock::new(|| {
     const SEEDS: [[u8; 32]; 4] = [
         [
@@ -188,11 +188,11 @@ pub fn arb_approval_above_rule() -> impl Strategy<Value = (PolicyRule, i128, Opt
 /// Generates a [`PolicyRule`] whose single criterion is a random
 /// `counterparty_allowlist` with `G_ACCOUNT` kind.
 ///
-/// - `kinds` is always `[G_ACCOUNT]` — the only kind that can be tested
+/// - `kinds` is always `[G_ACCOUNT]`, the only kind that can be tested
 ///   without `account_view` injection.
 /// - `allowlist` contains 1–3 synthetic testnet G-strkeys.
-/// - `tool` name is `"stellar_pay"` (fixed — G-account checks read
-///   `args["destination"]` which is produced by [`arb_payment_args`]).
+/// - `tool` name is `"stellar_pay"` (fixed, because G-account checks read
+///   `args["destination"]` produced by [`arb_payment_args`]).
 /// - `chain` is `"*"`.
 /// - `decision` is `Decision::Allow`.
 ///
@@ -231,10 +231,10 @@ pub fn arb_counterparty_allowlist_rule() -> impl Strategy<Value = PolicyRule> {
 /// - `chain` is `"*"`.
 /// - `decision` is `Decision::Allow`.
 ///
-/// Note: the minimum-reserve criterion requires `ctx.account_view` to be set;
-/// property tests inject a fixed `MockAccountView` so the result is
-/// deterministic.  Without `account_view`, the criterion returns
-/// `Err(CriterionEvaluationFailed)` (fail-closed).
+/// Note: the minimum-reserve criterion requires `ctx.account_view` to evaluate
+/// reserves. Without `account_view` (as in `proptest_properties.rs`, which
+/// passes `None`), the criterion returns `Err(CriterionEvaluationFailed)`
+/// (fail-closed).
 pub fn arb_minimum_reserve_rule() -> impl Strategy<Value = PolicyRule> {
     let margin_strategy = 0_i64..=1_000_000_000_i64;
 
@@ -278,7 +278,7 @@ pub fn arb_minimum_reserve_rule() -> impl Strategy<Value = PolicyRule> {
 /// proptest constructs a fresh instance per shrink step rather than requiring
 /// `Clone`.
 pub fn arb_strict_deny_per_tx_rule() -> impl Strategy<Value = PolicyRule> {
-    // max_stroops = 1 stroop — catches any payment ≥ 2 stroops.
+    // max_stroops = 1 stroop; catches any payment >= 2 stroops.
     // Use prop_map over Just(()) to construct a non-Clone value.
     Just(()).prop_map(|()| PolicyRule {
         r#match: RuleMatch {
@@ -287,7 +287,7 @@ pub fn arb_strict_deny_per_tx_rule() -> impl Strategy<Value = PolicyRule> {
         },
         criteria: vec![Box::new(PerTxCapCriterion::new(
             "native".to_owned(),
-            1, // 1 stroop cap — denies payments > 1 stroop via criterion failure
+            1, // 1 stroop cap: denies payments > 1 stroop via criterion failure
         ))],
         decision: Decision::Allow,
         allow_opaque_signing: false,
@@ -297,6 +297,18 @@ pub fn arb_strict_deny_per_tx_rule() -> impl Strategy<Value = PolicyRule> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Strategy: arb_tool_descriptor
 // ─────────────────────────────────────────────────────────────────────────────
+
+fn build_tool_descriptor(name: &'static str, chain_id: String) -> ToolDescriptor {
+    let mut td = ToolDescriptor::from_registration(&McpToolRegistration {
+        name,
+        destructive_hint: true,
+        read_only_hint: false,
+        chain_id_required: true,
+        value_kind: crate::policy::ToolValueKind::ReadOnly,
+    });
+    td.chain_id = chain_id;
+    td
+}
 
 /// Generates a [`ToolDescriptor`] for one of the standard tools.
 ///
@@ -314,17 +326,7 @@ pub fn arb_tool_descriptor() -> impl Strategy<Value = ToolDescriptor> {
         Just("stellar:mainnet".to_owned()),
     ];
 
-    (tool_names, chain_ids).prop_map(|(name, chain_id)| {
-        let mut td = ToolDescriptor::from_registration(&McpToolRegistration {
-            name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
-        td.chain_id = chain_id;
-        td
-    })
+    (tool_names, chain_ids).prop_map(|(name, chain_id)| build_tool_descriptor(name, chain_id))
 }
 
 /// Generates a [`ToolDescriptor`] restricted to payment-like write tools.
@@ -334,22 +336,36 @@ pub fn arb_tool_descriptor() -> impl Strategy<Value = ToolDescriptor> {
 pub fn arb_tool_descriptor_for_payment_tools() -> impl Strategy<Value = ToolDescriptor> {
     let tool_names = prop_oneof![Just("stellar_pay"), Just("stellar_create_account")];
 
-    tool_names.prop_map(|name| {
-        let mut td = ToolDescriptor::from_registration(&McpToolRegistration {
-            name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        });
-        td.chain_id = "stellar:testnet".to_owned();
-        td
-    })
+    tool_names.prop_map(|name| build_tool_descriptor(name, "stellar:testnet".to_owned()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Strategy: arb_payment_args
 // ─────────────────────────────────────────────────────────────────────────────
+
+fn arb_payment_args_with_asset(
+    assets: impl Strategy<Value = String>,
+) -> impl Strategy<Value = serde_json::Value> {
+    let strkeys = testnet_g_strkeys();
+    // Amount in stroops: 2 to 9 000 XLM (always above the 1-stroop strict-deny cap).
+    let amount_stroops = 2_i64..=90_000_000_000_i64;
+    // Pick one of the first three allowed destinations.
+    let dest_idx = 0_usize..=2_usize;
+
+    (amount_stroops, dest_idx, assets).prop_map(move |(stroops, idx, asset)| {
+        // Convert stroops to 7-decimal XLM string as expected by the criteria.
+        let xlm_whole = stroops / 10_000_000;
+        let xlm_frac = stroops % 10_000_000;
+        let amount_str = format!("{xlm_whole}.{xlm_frac:07} XLM");
+        let destination = strkeys[idx].clone();
+        serde_json::json!({
+            "amount": amount_str,
+            "starting_balance": amount_str,
+            "asset": asset,
+            "destination": destination,
+        })
+    })
+}
 
 /// Generates a `serde_json::Value` representing payment arguments for
 /// `stellar_pay` or `stellar_create_account`.
@@ -370,29 +386,12 @@ pub fn arb_tool_descriptor_for_payment_tools() -> impl Strategy<Value = ToolDesc
 /// both `stellar_pay` and `stellar_create_account`.
 pub fn arb_payment_args() -> impl Strategy<Value = serde_json::Value> {
     let strkeys = testnet_g_strkeys();
-    // Amount in stroops: 2 to 9 000 XLM (always above the 1-stroop strict-deny cap).
-    let amount_stroops = 2_i64..=90_000_000_000_i64;
-    // Pick one of the first three allowed destinations.
-    let dest_idx = 0_usize..=2_usize;
     let assets = prop_oneof![
         Just("native".to_owned()),
         Just(format!("USDC:{}", strkeys[3])),
         Just(format!("EURC:{}", strkeys[2])),
     ];
-
-    (amount_stroops, dest_idx, assets).prop_map(move |(stroops, idx, asset)| {
-        // Convert stroops to 7-decimal XLM string as expected by the criteria.
-        let xlm_whole = stroops / 10_000_000;
-        let xlm_frac = stroops % 10_000_000;
-        let amount_str = format!("{xlm_whole}.{xlm_frac:07} XLM");
-        let destination = strkeys[idx].clone();
-        serde_json::json!({
-            "amount": amount_str,
-            "starting_balance": amount_str,
-            "asset": asset,
-            "destination": destination,
-        })
-    })
+    arb_payment_args_with_asset(assets)
 }
 
 /// Generates native-XLM payment arguments without rejection filtering.
@@ -401,22 +400,7 @@ pub fn arb_payment_args() -> impl Strategy<Value = serde_json::Value> {
 /// native-only. Keeping native selection in the generator avoids `prop_filter`
 /// rejection churn in high-case-count runs.
 pub fn arb_native_payment_args() -> impl Strategy<Value = serde_json::Value> {
-    let strkeys = testnet_g_strkeys();
-    let amount_stroops = 2_i64..=90_000_000_000_i64;
-    let dest_idx = 0_usize..=2_usize;
-
-    (amount_stroops, dest_idx).prop_map(move |(stroops, idx)| {
-        let xlm_whole = stroops / 10_000_000;
-        let xlm_frac = stroops % 10_000_000;
-        let amount_str = format!("{xlm_whole}.{xlm_frac:07} XLM");
-        let destination = strkeys[idx].clone();
-        serde_json::json!({
-            "amount": amount_str,
-            "starting_balance": amount_str,
-            "asset": "native",
-            "destination": destination,
-        })
-    })
+    arb_payment_args_with_asset(Just("native".to_owned()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,145 +1,53 @@
-//! `stellar-agent approve gc` — garbage-collect expired pending approvals.
+//! `approve gc`: removes pending approvals that can no longer be used.
 //!
-//! Opens the pending-approvals store for the specified (or default) profile
-//! and collects expired pending, attested and rejected payloads without evidence.
-//! Consumed tombstones require independent durable evidence, also after expiry.
-//! With `--include-consumed` it also collects proven consumption before expiry.
-//! Each payload counts once.
-//!
-//! Receipts, protected spent records and payment authorization state retain
-//! replay protection independently of the pending file. On standard testnet,
-//! the protected time floor at or past the expiry of a consumed x402 payment,
-//! rule, payment or trustline approval is evidence only when authenticated
-//! inspection finds no retained protected origin or entry evidence.
-//! Consumed tombstones without such evidence remain.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "evicted_count": 3
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Exit codes
-//!
-//! - `0` on success (zero or more entries evicted).
-//! - `1` when the store cannot be opened (I/O error, locked, no approval dir).
-//!
-//! Part of the wallet-owned approval spine — `approve gc` subcommand.
+//! An expired entry goes without further proof when nobody used it. A consumed entry goes only when
+//! something outside the pending file proves its use, also after its expiry. Otherwise a restored
+//! copy of the file could spend the approval again. See [`add_protected_evidence`] for the accepted
+//! proof.
 
 use clap::Args;
 use serde::Serialize;
 
-use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
-};
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
-use stellar_agent_core::timefmt;
+use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
-use crate::common::{render, resolve_profile_name, validate_path_component_ascii_safe};
+use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use crate::common::help;
+use crate::common::render;
 
-/// Arguments for `stellar-agent approve gc`.
-///
-/// # Examples
-///
-/// ```text
-/// stellar-agent approve gc
-/// stellar-agent approve gc --profile myprofile
-/// stellar-agent approve gc --profile myprofile --include-consumed
-/// ```
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub struct GcArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
-    pub profile: Option<String>,
+pub(super) struct GcArgs {
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 
-    /// Also collect consumed payloads with durable evidence before their TTL elapses.
+    /// Also delete approvals that were used, when their use is on record.
     #[arg(long = "include-consumed")]
     pub include_consumed: bool,
 }
 
-/// Success payload for the `approve gc` JSON envelope.
 #[derive(Debug, Serialize)]
 struct GcData {
-    /// Saved profile for which GC was performed; absent when the name
-    /// resolves to no saved profile.
+    /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// Number of collected payloads; consumed tombstones require evidence:
-    /// expired ones, and with `--include-consumed` also consumed ones, each once.
     evicted_count: usize,
 }
 
-/// Runs `stellar-agent approve gc`.
-///
-/// Collects expired pending, attested and rejected payloads without evidence, and
-/// consumed payloads with that evidence when `include_consumed` is set.
-/// Returns `0` on success, `1` if the store cannot be opened.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code and JSON
-/// envelope.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: GcArgs) -> i32 {
-    // ── 1. Resolve profile name ───────────────────────────────────────────────
-    let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-
-    // The name becomes a path component below without passing through the
-    // loader, so it is validated here: these two commands build the approval
-    // path directly and would otherwise write outside the data root.
-    if let Err(reason) = validate_path_component_ascii_safe(&profile_name) {
-        let err = WalletError::Validation(ValidationError::ConfigInvalid {
-            component: "profile",
-            reason: format!("the profile name is not a valid profile name: {reason}"),
-        });
-        render::render_json(&Envelope::<()>::err(&err));
-        return 1;
-    }
-
-    // ── 2. Resolve store path ─────────────────────────────────────────────────
-    let store_path = match super::common::approval_store_dir() {
-        Ok(dir) => dir.join(format!("{profile_name}.toml")),
+pub(super) async fn run(args: GcArgs) -> i32 {
+    let opened = store_profile_name(args.profile.as_deref()).and_then(|profile_name| {
+        let store = open_profile_store(&profile_name)?;
+        Ok((profile_name, store, approval_now_unix_ms()?))
+    });
+    let (profile_name, mut store, now_ms) = match opened {
+        Ok(opened) => opened,
         Err(err) => {
             render::render_json(&Envelope::<()>::err(&err));
             return 1;
         }
     };
 
-    // ── 3. Open the store ─────────────────────────────────────────────────────
-    let mut store =
-        match open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = super::common::approval_store_open_error(&e);
-                render::render_json(&Envelope::<()>::err(&err));
-                return 1;
-            }
-        };
-
-    // ── 4. Compute current time ───────────────────────────────────────────────
-    let now_ms = match approval_gc_now_unix_ms() {
-        Ok(n) => n,
-        Err(e) => {
-            render::render_json(&Envelope::<()>::err(&e));
-            return 1;
-        }
-    };
-
-    // ── 5. GC expired (and, when asked, consumed) entries ────────────────────
+    // Before the collection, which keeps every consumed entry that has no evidence.
     add_protected_evidence(&mut store, &profile_name);
     let collected = if args.include_consumed {
         store.gc_expired_and_consumed(now_ms)
@@ -157,7 +65,6 @@ pub async fn run(args: GcArgs) -> i32 {
         }
     };
 
-    // ── 6. Emit success envelope ──────────────────────────────────────────────
     tracing::debug!(evicted = evicted_count, "approval gc completed");
     render::render_json(&Envelope::ok(GcData {
         profile: super::common::saved_profile_name(profile_name),
@@ -166,7 +73,13 @@ pub async fn run(args: GcArgs) -> i32 {
     0
 }
 
-/// Reads independent evidence. Unavailable evidence retains its payloads.
+/// Tells `store` which consumed entries may go.
+///
+/// Accepted are the protected spent record, a consumed durable approval, and an authorized MPP
+/// payment. On standard testnet the protected time floor counts too, see [`floor_refuses_replay`],
+/// but only when the durable records can be read and nothing shows a protected origin.
+///
+/// Evidence that cannot be read keeps its entries. No error is reported.
 fn add_protected_evidence(
     store: &mut stellar_agent_core::approval::PendingApprovalStore,
     name: &str,
@@ -174,24 +87,18 @@ fn add_protected_evidence(
     use stellar_agent_core::approval::{
         RuleApprovalSpentStore, SpentSet, approval_nonce_spent_marker,
     };
-    use stellar_agent_network::keyring::{
-        KeyringRuleApprovalSpentStore, init_platform_keyring_store,
-    };
-    use stellar_agent_network::policy_state::{PersistedWindowStore, approvals::ApprovalStatus};
+    use stellar_agent_network::keyring::KeyringRuleApprovalSpentStore;
 
-    let Ok(profile) =
-        crate::common::profile_access::load_profile_reconciled(&resolve_profile_name(Some(name)))
+    let Ok(super::common::ApprovalStates { profile, states }) =
+        super::common::approval_states(name, None)
     else {
         return;
     };
-    if init_platform_keyring_store().is_err() {
-        return;
-    }
+    let durable = states.ok();
     let spent = KeyringRuleApprovalSpentStore::new(&profile.attestation_key_id)
         .load()
         .and_then(|value| SpentSet::parse(value.as_deref()))
         .ok();
-    let windows = PersistedWindowStore::for_profile(name);
     let mpp = stellar_agent_mpp::MppAuthorizationStore::open_for_read(
         name,
         &profile,
@@ -199,9 +106,6 @@ fn add_protected_evidence(
     )
     .ok()
     .flatten();
-    let durable = ApprovalStatus::new(&windows, &profile)
-        .states_by_nonce()
-        .ok();
     let origins: std::collections::BTreeMap<_, _> = store
         .snapshot(0)
         .into_iter()
@@ -234,10 +138,10 @@ fn add_protected_evidence(
     allow_completed_authorizations(store, &durable.unwrap_or_default(), &mpp_nonces);
 }
 
-/// Whether `entry` is a consumed tombstone whose payload every standard-testnet
-/// consumer refuses: its kind is one whose consumers refuse an expiry at or
-/// below the protected time floor, and its expiry lies there. The floor never
-/// moves back, so a restored copy of the payload stays refused.
+/// Whether the protected time floor alone refuses a second use of the consumed `entry`.
+///
+/// The consumers of these kinds refuse an expiry at or below the floor. The floor never moves back,
+/// so a restored copy of the entry stays refused.
 fn floor_refuses_replay(
     entry: &stellar_agent_core::approval::PendingApproval,
     spent: &stellar_agent_core::approval::SpentSet,
@@ -255,6 +159,9 @@ fn floor_refuses_replay(
     ) && spent.lapsed(entry.expires_at_unix_ms)
 }
 
+/// Lets the store collect an entry whose own record shows the approval as used:
+/// the protected approval state, or the MPP charge that no commit can claim
+/// again.
 fn allow_completed_authorizations(
     store: &mut stellar_agent_core::approval::PendingApprovalStore,
     protected: &std::collections::BTreeMap<
@@ -263,38 +170,14 @@ fn allow_completed_authorizations(
     >,
     mpp: &std::collections::BTreeMap<String, stellar_agent_mpp::AuthorizationStatus>,
 ) {
-    use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
     store.allow_collection_with(|entry| {
         protected.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
-            || matches!(
-                mpp.get(&entry.approval_nonce),
-                Some(
-                    AuthorizationStatus::Authorized
-                        | AuthorizationStatus::AuthorizedWithheld
-                        | AuthorizationStatus::ReceiptObserved
-                        | AuthorizationStatus::Settled
-                )
-            )
+            || mpp
+                .get(&entry.approval_nonce)
+                .is_some_and(|status| status.allows_approval_collection())
     });
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns current Unix time in milliseconds for approval GC.
-fn approval_gc_now_unix_ms() -> Result<u64, WalletError> {
-    timefmt::now_unix_ms().map_err(|e| {
-        WalletError::Approval(ApprovalFailure::ClockError {
-            detail: format!("system clock error: {e}"),
-        })
-    })
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -316,20 +199,20 @@ mod tests {
     use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
 
-    async fn mainnet_join_case(state: ApprovalState, collect: bool) {
+    async fn protected_join_case(state: ApprovalState, used: bool) {
         use stellar_agent_core::profile::caip2::Caip2;
         for (chain, disabled) in [
             (Caip2::Mainnet, false),
             (Caip2::Testnet, false),
             (Caip2::Testnet, true),
         ] {
-            durable_join_case(state, collect, chain, disabled).await;
+            durable_join_case(state, used, chain, disabled).await;
         }
     }
 
     async fn durable_join_case(
         state: ApprovalState,
-        collect: bool,
+        used: bool,
         chain: stellar_agent_core::profile::caip2::Caip2,
         disabled: bool,
     ) {
@@ -344,26 +227,23 @@ mod tests {
             }
         }
         let mut fixture = super::super::revoke::tests::Fixture::from_core_of(
-            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::on_chain(
                 "gc-durable-origin",
                 chain,
             ),
             stellar_agent_core::approval::witness::ApprovedKind::Payment,
         );
         fixture.consent();
-        match state {
-            ApprovalState::Pending => {}
-            ApprovalState::Consumed => {
-                fixture
-                    .store
-                    .mint_authorization(fixture.core.profile(), &fixture.mint())
-                    .unwrap();
-            }
-            ApprovalState::Revoked => {
-                ApprovalRecorder::new(&fixture.store, fixture.core.profile(), &mut Rows, "gc")
-                    .revoke(fixture.view().record.id)
-                    .unwrap();
-            }
+        if used {
+            fixture
+                .store
+                .mint_authorization(fixture.core.profile(), &fixture.mint())
+                .unwrap();
+        }
+        if state == ApprovalState::Revoked {
+            ApprovalRecorder::new(&fixture.store, fixture.core.profile(), &mut Rows, "gc")
+                .revoke(fixture.view().record.id)
+                .unwrap();
         }
         assert_eq!(fixture.view().record.state, state);
         if disabled {
@@ -401,23 +281,24 @@ mod tests {
                 .unwrap()
                 .get(nonce)
                 .is_none(),
-            collect
+            used
         );
     }
 
-    macro_rules! mainnet_join {
-        ($name:ident, $state:ident, $collect:expr) => {
+    macro_rules! protected_join {
+        ($name:ident, $state:ident, $used:expr) => {
             #[tokio::test]
-            #[serial_test::serial(mainnet_clock)]
+            #[serial_test::serial(clock)]
             #[serial]
             async fn $name() {
-                mainnet_join_case(ApprovalState::$state, $collect).await;
+                protected_join_case(ApprovalState::$state, $used).await;
             }
         };
     }
-    mainnet_join!(join_mainnet_pending, Pending, false);
-    mainnet_join!(join_mainnet_consumed, Consumed, true);
-    mainnet_join!(join_mainnet_revoked, Revoked, false);
+    protected_join!(join_protected_pending, Pending, false);
+    protected_join!(join_protected_consumed, Consumed, true);
+    protected_join!(join_protected_revoked, Revoked, false);
+    protected_join!(join_protected_used_then_revoked, Revoked, true);
 
     async fn mpp_join_case(status: AuthorizationStatus, collect: bool) {
         let entry = make_entry(DEFAULT_TTL_MS);
@@ -427,7 +308,7 @@ mod tests {
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store
-                .insert(entry, approval_gc_now_unix_ms().unwrap())
+                .insert(entry, approval_now_unix_ms().unwrap())
                 .unwrap();
             store
                 .consume(
@@ -472,10 +353,10 @@ mod tests {
     mpp_join!(join_mpp_withheld, AuthorizedWithheld, true);
     mpp_join!(join_mpp_receipt, ReceiptObserved, true);
     mpp_join!(join_mpp_settled, Settled, true);
-    mpp_join!(join_mpp_failed, Failed, false);
-    mpp_join!(join_mpp_refused, Refused, false);
-    mpp_join!(join_mpp_expired, ExpiredUnresolved, false);
-    mpp_join!(join_mpp_indeterminate, Indeterminate, false);
+    mpp_join!(join_mpp_failed, Failed, true);
+    mpp_join!(join_mpp_refused, Refused, true);
+    mpp_join!(join_mpp_expired, ExpiredUnresolved, true);
+    mpp_join!(join_mpp_indeterminate, Indeterminate, true);
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -499,8 +380,6 @@ mod tests {
         PendingApprovalStore::open(path.to_path_buf()).unwrap()
     }
 
-    // `approval_store_open_error` now lives in `common.rs` and is tested there.
-
     // ── gc_evicts_expired_only (store-layer test) ─────────────────────────────
 
     #[test]
@@ -515,7 +394,7 @@ mod tests {
         // Insert one long-lived entry and one immediately-expiring entry.
         let live = make_entry(DEFAULT_TTL_MS);
         let live_nonce = live.approval_nonce.clone();
-        let now_ms = approval_gc_now_unix_ms().unwrap();
+        let now_ms = approval_now_unix_ms().unwrap();
         store.insert(live, now_ms).unwrap();
 
         let dead = make_entry(1); // TTL=1ms
@@ -525,18 +404,18 @@ mod tests {
         // Wait for the TTL-1ms entry to expire.
         std::thread::sleep(std::time::Duration::from_millis(5));
 
-        let now = approval_gc_now_unix_ms().unwrap();
+        let now = approval_now_unix_ms().unwrap();
         let removed = store.gc_expired(now).unwrap();
         assert_eq!(removed, 1, "only the expired entry should be evicted");
         assert!(store.get(&live_nonce).is_some(), "live entry must survive");
         assert!(store.get(&dead_nonce).is_none(), "dead entry must be gone");
     }
 
-    // ── gc run: non-existent profile creates empty store ─────────────────────
+    // ── gc run: implicit profile without a store ─────────────────────
 
     #[tokio::test]
     #[serial]
-    async fn gc_nonexistent_profile_creates_store_and_exits_0() {
+    async fn gc_without_a_store_exits_0() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             home.path()
@@ -545,18 +424,31 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home_guard = StellarAgentHomeGuard::new(home.path());
+        let _env_guard = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         assert_eq!(
             default_approval_dir().unwrap(),
             home.path().join("approvals")
         );
-        // When the profile store does not exist yet, open() creates it (empty).
-        // GC on an empty store evicts 0 entries and returns exit 0.
+        // Opening a missing store leaves it empty in memory without creating a store file.
         let args = GcArgs {
-            profile: Some("__stellar_agent_approve_test_gc_empty".to_owned()),
+            profile: None,
             include_consumed: false,
         };
         let code = run(args).await;
         assert_eq!(code, 0, "gc on an empty store must succeed");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn gc_refuses_an_unknown_profile() {
+        super::super::common::assert_unknown_profile_refused(async |profile| {
+            run(GcArgs {
+                profile,
+                include_consumed: false,
+            })
+            .await
+        })
+        .await;
     }
 
     // ── Full gc run against a real temp dir (via custom approval dir) ─────────
@@ -583,7 +475,7 @@ mod tests {
 
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-            let now_ms = approval_gc_now_unix_ms().unwrap();
+            let now_ms = approval_now_unix_ms().unwrap();
             store.insert(make_entry(1), now_ms).unwrap(); // will expire
             store.insert(make_entry(DEFAULT_TTL_MS), now_ms).unwrap(); // stays
         } // lock released
@@ -623,7 +515,7 @@ mod tests {
         let path = default_approval_dir().unwrap().join(format!("{name}.toml"));
         let entry = make_entry(DEFAULT_TTL_MS);
         let nonce = entry.approval_nonce.clone();
-        let now = approval_gc_now_unix_ms().unwrap();
+        let now = approval_now_unix_ms().unwrap();
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store.insert(entry, now).unwrap();
@@ -781,7 +673,7 @@ mod tests {
         // Creation, insertion and collection share a local clock so scheduler
         // delays cannot expire the short-lived payload before insertion.
         let time = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-            approval_gc_now_unix_ms().unwrap(),
+            approval_now_unix_ms().unwrap(),
         ));
         let observed = time.clone();
         let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
@@ -806,7 +698,7 @@ mod tests {
         let nonces = [&past, &lapsed, &live].map(|entry| entry.approval_nonce.clone());
         let blob = {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-            let now = approval_gc_now_unix_ms().unwrap();
+            let now = approval_now_unix_ms().unwrap();
             for entry in [past, lapsed.clone(), live] {
                 store.insert(entry, now).unwrap();
             }
@@ -1022,14 +914,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn retained_entry_evidence_excludes_floor_collection_without_durable_record() {
         use stellar_agent_core::approval::{
-            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+            RuleApprovalSpentStore, SpentSet, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
-        let core = MainnetConsentFixture::on_chain("gc-entry-evidence", Caip2::Testnet);
+        let core = ProtectedConsentFixture::on_chain("gc-entry-evidence", Caip2::Testnet);
         let entry = core.payment(DEFAULT_TTL_MS);
         let (mut store, _) = core.consent(&entry);
         store
@@ -1082,17 +974,17 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn protected_testnet_floor_retains_tombstones_after_setting_change() {
         use stellar_agent_core::approval::witness::ApprovedKind;
         use stellar_agent_core::approval::{
-            RuleApprovalSpentStore, SpentSet, mainnet_fixtures::MainnetConsentFixture,
+            RuleApprovalSpentStore, SpentSet, protected_fixtures::ProtectedConsentFixture,
         };
         use stellar_agent_core::profile::caip2::Caip2;
         for disabled in [false, true] {
             let mut f = super::super::revoke::tests::Fixture::from_core_of(
-                MainnetConsentFixture::on_chain("gc-retained-testnet", Caip2::Testnet),
+                ProtectedConsentFixture::on_chain("gc-retained-testnet", Caip2::Testnet),
                 ApprovedKind::Payment,
             );
             f.consent();
@@ -1165,7 +1057,7 @@ mod tests {
     /// A mainnet tombstone at the floor stays; a testnet one in the same home goes.
     #[tokio::test]
     #[serial_test::serial(keyring)]
-    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_lapsed_mainnet_tombstone_stays() {
         use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSet};
@@ -1237,7 +1129,7 @@ mod tests {
         {
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             store
-                .insert(entry, approval_gc_now_unix_ms().unwrap())
+                .insert(entry, approval_now_unix_ms().unwrap())
                 .unwrap();
             assert!(
                 store

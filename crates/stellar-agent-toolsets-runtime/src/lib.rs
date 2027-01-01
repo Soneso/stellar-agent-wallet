@@ -1,74 +1,27 @@
-//! Capability→tool matrix, gated resolver, and four-part enforcement for
-//! installed toolsets.
+//! Enforcement of what an installed toolset may call.
 //!
-//! This crate is the toolset isolation boundary for the Stellar agent wallet. It
-//! provides:
+//! [`resolve_toolset_and_check`] resolves actions that neither sign nor submit.
+//! [`resolve_toolset_gated`] resolves signing actions, which also need a
+//! first-invoke grant from the operator. The tables in [`matrix`] keep the two
+//! kinds apart, so declaring capabilities is never enough to reach a signing
+//! tool.
 //!
-//! - [`matrix::grants_for_capability`] — the static `Capability → &[&'static str]`
-//!   UNGATED allowlist of trusted tool names a capability grants.
-//! - [`GATED_MATRIX_ENTRIES`] — the SEPARATE gated tier for
-//!   signing-adjacent capabilities.
-//! - [`SIGNING_DENYLIST`] — the explicit by-name denylist of signing/key/policy
-//!   tools that are NEVER grantable regardless of declared capabilities.
-//! - [`ToolsetRuntimeError`] — closed-set typed refusal variants.
-//! - [`check_toolset_action`] — the four-part enforcement function (ungated).
-//! - [`resolve_toolset_sign_payment_gated`] — the GATED resolver entry point;
-//!   a distinct entry point from [`resolve_toolset_and_check`], NOT a
-//!   `route_to_matrix_tool` arm.
-//! - [`list_pinned_toolsets`] — enumerate installed toolsets + their declared actions.
-//! - [`resolve_toolsets_root`]: the toolsets root every surface reads.
+//! Both resolvers trust only the installed pin record, whose tag must verify
+//! under the installation's [`PinKey`]. They also refuse a toolset whose
+//! `TOOLSET.md` has changed since the install.
 //!
-//! ## What a toolset bounds
+//! # What a toolset bounds
 //!
-//! A toolset narrows what the dispatcher (`stellar_toolset_invoke`) routes: an
-//! action reaches a wallet tool only when the toolset's declared capabilities
-//! grant it. A toolset does not narrow the native tools the same MCP server
-//! registers; an agent connected to the server can call those directly. The
-//! `toolset` argument of an invocation is chosen by the caller, and the server
-//! binds no session to a toolset. The operator policy and the approvals bound
-//! native and routed calls alike.
+//! A toolset bounds only calls that go through a resolver. The MCP server also
+//! offers its native tools, which an agent can call directly. The caller chooses
+//! the toolset name of each call, and no session is bound to a toolset.
+//! The operator policy and the approvals are what bound an agent.
 //!
-//! ## Security guarantees
+//! # What a grant means
 //!
-//! **Signing isolation of the dispatcher is STRUCTURAL**: the ungated
-//! capability→tool matrix ([`matrix::grants_for_capability`]) contains no
-//! signing/key/policy tool regardless of any capability declaration, and
-//! [`SIGNING_DENYLIST`] holds every destructive registry tool. Even a toolset
-//! declaring every capability cannot reach a signing tool through the ungated
-//! route.
-//!
-//! **Gated signing path**: `stellar_pay_commit` is reachable through the
-//! dispatcher ONLY via `resolve_toolset_sign_payment_gated`, which requires BOTH:
-//! 1. The four-part check (toolset declared `sign-payment`; the gated action
-//!    resolves; tool ∈ `allowed_tools`).
-//! 2. A current, matching first-invoke grant in the [`ToolsetGrantStore`].
-//!
-//! The caller composes the routed and outer payment policies. A grant adds
-//! restrictions; payment approval is required when either policy requires it.
-//!
-//! **Authenticated install record**: both resolvers and the list read the
-//! capabilities from the install record, whose HMAC tag is verified under the
-//! installation's [`PinKey`] (a secret in the platform keyring). A record that
-//! does not verify refuses with [`ToolsetRuntimeError::PinUnverifiable`]. The
-//! record carries the `TOOLSET.md` digest, and both resolvers compare it with
-//! the file on disk before any routing.
-//!
-//! ## Primary consumers
-//!
-//! The MCP server crate consumes `stellar_toolset_list`, `stellar_toolset_invoke`,
-//! and the gated `stellar_toolset_invoke` path routing to `stellar_pay_commit`.
-//! The CLI crate consumes `toolsets list` and `toolsets run <name> <action>`.
-//!
-//! ## What this crate does NOT do
-//!
-//! - Payment policy, payment consent, nonce handling, and submission. The
-//!   consumer composes those around the grant this crate checks. This crate
-//!   builds HMAC-attested grants via [`record_first_invoke_grant`], verifies
-//!   them in [`resolve_toolset_sign_payment_gated`], and reverifies them,
-//!   under the same profile, chain, and protection requirements, in
-//!   [`acquire_toolset_grant_lease`].
-//! - Dynamic tool registration — explicitly out of scope.
-//! - Restricting the native tools of a server; the operator policy does that.
+//! A first-invoke grant answers only the question of whether a toolset may use a
+//! signing action. The caller still applies the policies and the approvals of
+//! the action itself.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -77,10 +30,7 @@ pub mod error;
 pub mod matrix;
 
 pub use error::ToolsetRuntimeError;
-pub use matrix::{
-    GATED_MATRIX_ENTRIES, SIGN_PAYMENT_GATED_TOOLS, SIGNING_DENYLIST, gated_grants_for_capability,
-    resolve_action,
-};
+pub use matrix::{GATED_MATRIX_ENTRIES, SIGNING_DENYLIST, resolve_action};
 
 use std::path::{Path, PathBuf};
 
@@ -93,36 +43,23 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::schema::{StateDirError, default_toolsets_dir};
+use stellar_agent_toolsets::parse::read_toolset_md;
 use stellar_agent_toolsets::{Capability, CapabilitySet, sanitise_display};
 pub use stellar_agent_toolsets_install::PinKey;
 use stellar_agent_toolsets_install::{
-    TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, ToolsetPinRecord, ToolsetsReadLock,
-    lock_existing_toolsets_shared, lock_toolsets_shared,
+    PIN_RECORD_REMEDY, TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, ToolsetPinRecord,
+    ToolsetsReadLock, lock_existing_toolsets_shared, lock_toolsets_shared,
 };
 use tracing::debug;
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// The toolsets root a surface reads: `override_root` as supplied, otherwise
-/// the OS-conventional default.
+/// Returns the toolsets directory: `override_root` if given, else the default.
 ///
-/// Resolves a path only. It neither canonicalizes nor creates the directory,
-/// and it reads no file and no key.
+/// The directory may not exist, and the path is returned as given.
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when `override_root` is `None` and the default
-/// data root cannot be determined.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::Path;
-/// use stellar_agent_toolsets_runtime::resolve_toolsets_root;
-///
-/// let root = resolve_toolsets_root(Some(Path::new("/tmp/toolsets"))).unwrap();
-/// assert_eq!(root, Path::new("/tmp/toolsets"));
-/// ```
+/// Returns [`StateDirError`] when the default data directory cannot be
+/// determined.
 pub fn resolve_toolsets_root(override_root: Option<&Path>) -> Result<PathBuf, StateDirError> {
     match override_root {
         Some(root) => Ok(root.to_path_buf()),
@@ -130,66 +67,52 @@ pub fn resolve_toolsets_root(override_root: Option<&Path>) -> Result<PathBuf, St
     }
 }
 
-/// A single installed-toolset entry as returned by [`list_pinned_toolsets`].
+/// An installed toolset, as shown to a user or an agent.
 ///
-/// All string fields are run through [`sanitise_display`] before being stored
-/// in this struct. The filesystem path of the installation is NEVER included.
+/// The texts of the record are sanitized, and no file path is included.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolsetListEntry {
-    /// Sanitised toolset package name.
+    /// Toolset name.
     pub name: String,
-    /// Always empty; reserved for a future human-readable summary.
-    ///
-    /// `ToolsetPinRecord` carries only the fields needed for enforcement and does
-    /// not store a description, so this is populated as an empty string.
+    /// Always empty, because the pin record stores no description.
     pub description: String,
-    /// Declared capabilities (display tokens, sorted).
+    /// Declared capabilities as manifest tokens.
     pub capabilities: Vec<String>,
-    /// Intersective `allowed_tools` from the pin record (sanitised).
-    ///
-    /// An empty list means the toolset did not declare `allowed_tools`, so the
-    /// full capability grant applies. A non-empty list further restricts which
-    /// tools within a capability grant the toolset may reach.
+    /// The toolset's own limit on its tools; an empty list sets no limit.
     pub allowed_tools: Vec<String>,
     /// Installed version.
     pub version: String,
-    /// Tool names reachable through the UNGATED matrix for this toolset's capabilities.
+    /// Ungated tools that the toolset can call.
     ///
-    /// Enumerates only tools from the ungated capability→tool matrix
-    /// ([`matrix::grants_for_capability`]), optionally filtered by `allowed_tools`.
-    /// Gated tools (e.g. `stellar_pay_commit` for `sign-payment`) are reachable
-    /// solely through the first-invoke gated path and are intentionally NOT listed
-    /// here — the declared capability itself is visible in the `capabilities` field.
+    /// Gated tools are not listed, because they also need a grant. Their
+    /// capability appears in [`Self::capabilities`].
     pub actions: Vec<String>,
 }
 
-/// Reads all pinned toolset installs from `toolsets_root` and returns their
-/// [`ToolsetListEntry`] records.
+/// Lists the installed toolsets, sorted by name.
 ///
-/// Walks `toolsets_root` for subdirectories, attempts to read the pin record
-/// from each under `pin_key`, and skips entries whose pin files are absent
-/// (logged at debug), malformed or do not verify (logged at warn). This is
-/// intentionally resilient so a single corrupted install does not block
-/// listing all others. With `pin_key` `None` no record verifies, so the list
-/// is empty. The toolsets lock file is skipped by name and never opened.
+/// A toolset whose record is unusable or does not verify is left out with a
+/// warning in the log, so that one bad installation does not hide the others.
+/// Without a `pin_key` no record verifies, and the list is empty.
 ///
-/// The returned list is sorted by toolset name for deterministic output.
+/// The list is also empty when `toolsets_root` does not exist. The function takes
+/// no lock, so a toolset can be missing while it is being replaced.
+///
+/// `TOOLSET.md` is not checked here. A listed action can still be refused with
+/// [`ToolsetRuntimeError::ContentDigestMismatch`].
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::Io`] if `toolsets_root` itself cannot be read.
+/// - [`ToolsetRuntimeError::Io`]: `toolsets_root` exists and cannot be listed.
 pub fn list_pinned_toolsets(
     toolsets_root: &Path,
     pin_key: Option<&PinKey>,
 ) -> Result<Vec<ToolsetListEntry>, ToolsetRuntimeError> {
-    // If the toolsets_root does not exist yet, return an empty list rather than
-    // an error — it's valid to have no toolsets installed.
-    if !toolsets_root.exists() {
-        return Ok(Vec::new());
-    }
-
-    let read_dir = std::fs::read_dir(toolsets_root)
-        .map_err(|e| ToolsetRuntimeError::Io(e.kind().to_string()))?;
+    let read_dir = match std::fs::read_dir(toolsets_root) {
+        Ok(read_dir) => read_dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(ToolsetRuntimeError::Io(e.kind().to_string())),
+    };
 
     let mut entries: Vec<ToolsetListEntry> = Vec::new();
 
@@ -225,7 +148,7 @@ pub fn list_pinned_toolsets(
             Err(ToolsetInstallError::PinRecordUnverifiable { .. }) => {
                 tracing::warn!(
                     package = %pkg_name,
-                    "pin record does not verify; skipping (uninstall and install the toolset again)"
+                    "pin record does not verify; skipping ({PIN_RECORD_REMEDY})"
                 );
                 continue;
             }
@@ -246,116 +169,74 @@ pub fn list_pinned_toolsets(
     Ok(entries)
 }
 
-/// Four-part enforcement check for a toolset action.
+/// Checks an ungated action against a toolset's capabilities and tool list.
 ///
-/// Returns the `&'static str` registry tool name `T` that the action resolves
-/// to when ALL four parts pass. The caller MUST route through the returned
-/// constant — NOT through any toolset-supplied string.
-///
-/// ## Four-part logic
-///
-/// (a) The `action` name resolves — via a CLOSED lookup against the matrix —
-///     to a registry tool-name constant `T` (`&'static str`).
-///
-/// (b) `T` is in the grant set of some capability `C`.
-///
-/// (c) `C` is in the toolset's declared [`CapabilitySet`] (from the pin).
-///
-/// (d) `T` is in the toolset's `allowed_tools` (intersective narrowing — can
-///     only SUBTRACT from the capability grant, never add). When
-///     `allowed_tools` is empty the narrowing is vacuously satisfied.
-///
-/// SIGNING IS STRUCTURALLY EXCLUDED: the matrix contains no signing/key/policy
-/// tool, so even a toolset with all capabilities declared can never reach a
-/// signer via the ungated path.
-///
-/// The dispatch gate of the routed tool (`dispatch_gate`) runs AFTER this
-/// check — the toolset gate is ADDITIVE, never substitutive.
+/// Pass the values of a verified [`ToolsetPinRecord`]. Route the call by the
+/// returned constant and not by the caller's text. The routed tool still applies
+/// its own policy checks.
 ///
 /// # Errors
 ///
-/// Returns a distinct [`ToolsetRuntimeError`] variant for each failure mode:
-///
-/// - [`ToolsetRuntimeError::UnknownToolsetAction`] — part (a) failed.
-/// - [`ToolsetRuntimeError::CapabilityNotDeclared`] — part (c) failed
-///   (the tool exists in the matrix but no granting capability is declared
-///   by this toolset).
-/// - [`ToolsetRuntimeError::ToolNotAllowed`] — part (d) failed (`allowed_tools`
-///   narrowing excluded the tool).
+/// - [`ToolsetRuntimeError::UnknownToolsetAction`]: the action is not in the
+///   ungated table.
+/// - [`ToolsetRuntimeError::CapabilityNotDeclared`]: the toolset lacks the
+///   capability that grants the tool.
+/// - [`ToolsetRuntimeError::ToolNotAllowed`]: `allowed_tools` is not empty and
+///   does not contain the tool.
 pub fn check_toolset_action(
     action: &str,
     capabilities: &CapabilitySet,
     allowed_tools: &[String],
 ) -> Result<&'static str, ToolsetRuntimeError> {
-    // Part (a): resolve action → registry constant T via the CLOSED matrix.
     let (tool_name, granting_capability) = resolve_action(action)?;
 
-    // Part (b) is already satisfied by resolve_action returning a constant
-    // from the matrix — T ∈ grant set of granting_capability by definition.
-
-    // Part (c): granting_capability ∈ toolset's declared CapabilitySet.
     if !capabilities.contains(granting_capability) {
         return Err(ToolsetRuntimeError::CapabilityNotDeclared {
-            action: sanitise_display(action, 128),
+            action: sanitise_display(action, MAX_ACTION_DISPLAY_LEN),
             capability: granting_capability.to_string(),
         });
     }
 
-    // Part (d): T ∈ allowed_tools (intersective narrowing).
-    // An empty allowed_tools list is vacuously satisfied (no narrowing).
-    if !allowed_tools.is_empty() && !allowed_tools.iter().any(|t| t == tool_name) {
+    if !allowed_by_narrowing(allowed_tools, tool_name) {
         return Err(ToolsetRuntimeError::ToolNotAllowed {
-            tool: sanitise_display(tool_name, 128),
-            action: sanitise_display(action, 128),
+            tool: sanitise_display(tool_name, MAX_ACTION_DISPLAY_LEN),
+            action: sanitise_display(action, MAX_ACTION_DISPLAY_LEN),
         });
     }
 
     Ok(tool_name)
 }
 
-/// Resolves and validates a toolset from its pin record, then runs the four-part
-/// enforcement check.
+/// Resolves an ungated action of an installed toolset.
 ///
-/// Validates `toolset_name` against the `[a-z0-9-]` charset BEFORE any filesystem
-/// access (path-traversal defence): names containing `/`, `\`, `.`, `..`, or
-/// any character outside `[a-z0-9-]` are rejected immediately with
-/// [`ToolsetRuntimeError::ToolsetNotInstalled`] and produce NO filesystem read.
+/// Returns the tool to route to and the record that the check used. The record
+/// is read once, so the capabilities and the tool list come from one
+/// installation.
 ///
-/// Reads the pin ONCE from `toolsets_root` (TOCTOU avoidance), verifies its
-/// tag under `pin_key`, and uses the snapshot for the entire check. Returns
-/// `(tool_name, pin)` on success so the caller can use the pin record for
-/// further context.
-///
-/// ## Dispatch-time content re-verification
-///
-/// Re-reads the on-disk `TOOLSET.md` and compares its SHA-256 against the
-/// digest in the authenticated pin. A mismatch
-/// or an unreadable file returns [`ToolsetRuntimeError::ContentDigestMismatch`]
-/// and refuses dispatch.
+/// The function takes no lock, and it reads `TOOLSET.md` after the record. If the
+/// toolset is replaced in between, the call passes only when both versions have
+/// the same `TOOLSET.md`. It can also refuse a toolset that is available again a
+/// moment later.
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::ToolsetNotInstalled`]: `toolset_name` fails charset
-///   validation (`[a-z0-9-]`), or no pin record exists for the name.
-/// - [`ToolsetRuntimeError::PinUnverifiable`]: a pin record exists but
-///   `pin_key` is `None` or the record does not verify under it.
-/// - [`ToolsetRuntimeError::Io`]: I/O error reading the pin, or a malformed pin.
-/// - [`ToolsetRuntimeError::ContentDigestMismatch`]: on-disk `TOOLSET.md` hash
-///   differs from the install-time digest stored in the pin.
-/// - Any [`check_toolset_action`] error.
+/// - [`ToolsetRuntimeError::ToolsetNotInstalled`]: the name is invalid or has no
+///   pin record. An invalid name never becomes part of a path.
+/// - [`ToolsetRuntimeError::PinUnverifiable`]: `pin_key` is `None`, or the
+///   record does not verify under it.
+/// - [`ToolsetRuntimeError::Io`]: the record cannot be read or is malformed.
+/// - [`ToolsetRuntimeError::ContentDigestMismatch`]: `TOOLSET.md` is unreadable
+///   or has changed since the install.
+/// - The errors of [`check_toolset_action`].
 pub fn resolve_toolset_and_check(
     toolset_name: &str,
     action: &str,
     toolsets_root: &Path,
     pin_key: Option<&PinKey>,
 ) -> Result<(&'static str, ToolsetPinRecord), ToolsetRuntimeError> {
-    // Validate toolset_name against [a-z0-9-] BEFORE any filesystem access.
-    // Rejects `/`, `\`, `.`, `..`, and all other chars outside the charset.
-    // Uses the same validator as the install path.
     stellar_agent_toolsets_install::validate_package_name(toolset_name)
         .map_err(|_| ToolsetRuntimeError::ToolsetNotInstalled)?;
 
-    // Read the pin ONCE — snapshot for the entire check (TOCTOU avoidance).
     let pin = read_verified_pin(toolset_name, toolsets_root, pin_key)?;
     verify_manifest_digest(toolset_name, toolsets_root, &pin)?;
 
@@ -367,26 +248,14 @@ pub fn resolve_toolset_and_check(
     Ok((tool_name, pin))
 }
 
-/// Compares the on-disk `TOOLSET.md` of `toolset_name` with the digest the
-/// authenticated pin recorded at install time.
-///
-/// Both digests are non-secret hex strings; plain string comparison is
-/// correct. A file that cannot be read refuses (fail-closed): the toolset is
-/// installed but its manifest is gone or unreadable.
-///
-/// # Errors
-///
-/// - [`ToolsetRuntimeError::ContentDigestMismatch`]: the file cannot be read
-///   or its SHA-256 differs from `pin.toolset_md_shasum`.
 fn verify_manifest_digest(
     toolset_name: &str,
     toolsets_root: &Path,
     pin: &ToolsetPinRecord,
 ) -> Result<(), ToolsetRuntimeError> {
-    let toolset_md_path = toolsets_root.join(toolset_name).join("TOOLSET.md");
-    let toolset_md_bytes = std::fs::read(&toolset_md_path).map_err(|_| {
+    let toolset_md_bytes = read_toolset_md(&toolsets_root.join(toolset_name)).map_err(|_| {
         ToolsetRuntimeError::ContentDigestMismatch {
-            name: sanitise_display(toolset_name, 64),
+            name: sanitise_display(toolset_name, MAX_NAME_DISPLAY_LEN),
         }
     })?;
     let actual_digest = stellar_agent_toolsets_install::sha256_hex_of(&toolset_md_bytes);
@@ -396,22 +265,17 @@ fn verify_manifest_digest(
             "dispatch-time TOOLSET.md content digest mismatch; refusing dispatch"
         );
         return Err(ToolsetRuntimeError::ContentDigestMismatch {
-            name: sanitise_display(toolset_name, 64),
+            name: sanitise_display(toolset_name, MAX_NAME_DISPLAY_LEN),
         });
     }
     debug!(toolset = %toolset_name, "dispatch-time TOOLSET.md content digest verified");
     Ok(())
 }
 
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Reads and verifies the pin of an already name-validated `toolset_name`.
+/// Reads the verified record of a toolset.
 ///
-/// An absent record is [`ToolsetRuntimeError::ToolsetNotInstalled`]; a record
-/// that does not verify under `pin_key` (or any record when `pin_key` is
-/// `None`) is [`ToolsetRuntimeError::PinUnverifiable`]. Other read errors map
-/// to a kind-level [`ToolsetRuntimeError::Io`] so the toolsets path does not
-/// leak through the error.
+/// Errors keep only their kind, so that no path of the toolsets directory
+/// reaches the caller.
 fn read_verified_pin(
     toolset_name: &str,
     toolsets_root: &Path,
@@ -422,48 +286,43 @@ fn read_verified_pin(
         Ok(None) => Err(ToolsetRuntimeError::ToolsetNotInstalled),
         Err(ToolsetInstallError::PinRecordUnverifiable { .. }) => {
             Err(ToolsetRuntimeError::PinUnverifiable {
-                name: sanitise_display(toolset_name, 64),
+                name: sanitise_display(toolset_name, MAX_NAME_DISPLAY_LEN),
             })
         }
         Err(e) => Err(ToolsetRuntimeError::Io(install_error_kind_str(&e))),
     }
 }
 
-/// Intersective `allowed_tools` narrowing: an empty `allowed_tools` grants every
-/// matrix tool; a non-empty one restricts to its listed members.
-///
-/// Shared by the enforcement path ([`check_toolset_action`] part (d)) and the
-/// listing path ([`pin_to_list_entry`]) so both apply one definition of the
-/// narrowing rule and cannot diverge.
+/// Maximum number of characters of an action or tool name in errors and lists.
+const MAX_ACTION_DISPLAY_LEN: usize = 128;
+
+/// Maximum number of characters of a toolset name, version or capability in
+/// errors and lists. The installer allows names and versions of the same length.
+const MAX_NAME_DISPLAY_LEN: usize = 64;
+
+/// Applies a toolset's `allowed_tools`, where an empty list sets no limit.
 fn allowed_by_narrowing(allowed_tools: &[String], tool: &str) -> bool {
     allowed_tools.is_empty() || allowed_tools.iter().any(|t| t == tool)
 }
 
-/// Converts a [`ToolsetPinRecord`] into a [`ToolsetListEntry`].
-///
-/// All author-controlled string fields are sanitised before populating the
-/// entry. The installed filesystem path is NEVER included.
 fn pin_to_list_entry(pin: &ToolsetPinRecord) -> ToolsetListEntry {
-    let name = sanitise_display(&pin.package, 64);
-    let version = sanitise_display(&pin.version, 64);
+    let name = sanitise_display(&pin.package, MAX_NAME_DISPLAY_LEN);
+    let version = sanitise_display(&pin.version, MAX_NAME_DISPLAY_LEN);
 
     let capabilities: Vec<String> = pin.capabilities.iter().map(|c| c.to_string()).collect();
 
     let allowed_tools: Vec<String> = pin
         .allowed_tools
         .iter()
-        .map(|t| sanitise_display(t, 128))
+        .map(|t| sanitise_display(t, MAX_ACTION_DISPLAY_LEN))
         .collect();
 
-    // Compute the actions this toolset can invoke: for each declared capability,
-    // look up the grant set in the matrix, optionally filter by allowed_tools.
     let mut actions: Vec<String> = Vec::new();
     for cap in pin.capabilities.iter() {
         let grants = matrix::grants_for_capability(cap);
         for &tool in grants {
-            // If allowed_tools is non-empty, only include tools present in it.
             if allowed_by_narrowing(&pin.allowed_tools, tool) {
-                let sanitised = sanitise_display(tool, 128);
+                let sanitised = sanitise_display(tool, MAX_ACTION_DISPLAY_LEN);
                 if !actions.contains(&sanitised) {
                     actions.push(sanitised);
                 }
@@ -472,9 +331,6 @@ fn pin_to_list_entry(pin: &ToolsetPinRecord) -> ToolsetListEntry {
     }
     actions.sort();
 
-    // description: always empty. ToolsetPinRecord carries only enforcement fields,
-    // not a description. Reading the on-disk TOOLSET.md here would (a) embed a
-    // filesystem path and (b) re-introduce TOCTOU, so the field remains empty.
     let description = String::new();
 
     ToolsetListEntry {
@@ -487,44 +343,54 @@ fn pin_to_list_entry(pin: &ToolsetPinRecord) -> ToolsetListEntry {
     }
 }
 
-// ── Gated resolver ────────────────────────────────────────────────────────────
-
-/// Parameters for the gated toolset resolve + first-invoke gate check.
+/// The input of [`resolve_toolset_gated`].
 ///
-/// Carries all fields needed by [`resolve_toolset_sign_payment_gated`] in a
-/// single struct to avoid an excessively long argument list.
+/// The three `authoritative_*` values must describe what will be signed. For a
+/// payment they come from the decoded transaction. For a rule creation the smart
+/// account comes from the stored proposal, and the other two are fixed constants.
+/// Values from the toolset's arguments could name another payment or account.
 pub struct GatedInvokeParams<'a> {
-    /// Package name of the toolset to invoke.
+    /// Toolset name.
     pub toolset_name: &'a str,
-    /// Action name to invoke (must map to a gated tool via the gated matrix).
+    /// Action to run, as given by the caller.
     pub action: &'a str,
-    /// Root directory of installed toolsets.
+    /// Directory of the installed toolsets.
     pub toolsets_root: &'a Path,
-    /// Profile name (used to locate the approval store + grant store).
+    /// Profile whose grant store and pending-approval store are used.
+    ///
+    /// Pass a validated profile name, because it becomes part of both file paths.
+    /// The check against the binding does not make it safe.
     pub profile_name: &'a str,
-    /// The profile's attestation key.
+    /// The profile's attestation key, which verifies grants.
     pub attestation_key: &'a [u8; 32],
-    /// The binding under which the profile's grants are attested. Its profile
-    /// must be `profile_name` and its chain the chain of `requirements`.
+    /// Scope of the profile's grants. It must name `profile_name` and the chain
+    /// of `requirements`.
     pub attestation_binding: &'a stellar_agent_core::approval::AttestationBinding<'a>,
-    /// The profile's effective protection requirements, from its loaded
-    /// identity. A resolved grant carries them into its lease.
+    /// The profile's current protection requirements, which a later lease
+    /// compares.
     pub requirements: ProtectionRequirements,
-    /// Canonical G-strkey or M-strkey destination from the AUTHORITATIVE
-    /// envelope decode (never from toolset-supplied args). An M-strkey keeps
-    /// its mux ID, and grants match it exactly.
+    /// Destination of the payment, as a G, M or C address.
+    ///
+    /// A rule creation passes the smart account. Which grants cover an address
+    /// is defined by [`ToolsetGrant::matches`].
     pub authoritative_destination: &'a str,
-    /// Full `"code:issuer"` or `"XLM"` asset from the AUTHORITATIVE envelope.
+    /// Asset as `XLM` or `code:issuer`.
+    ///
+    /// A rule creation passes [`matrix::SIGN_RULE_CREATE_ASSET_SENTINEL`].
     pub authoritative_asset: &'a str,
-    /// Payment amount in stroops from the AUTHORITATIVE envelope.
+    /// Amount in stroops.
+    ///
+    /// A rule creation passes [`matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL`].
     pub authoritative_amount_stroops: i64,
-    /// Current time in Unix milliseconds (for TTL checks).
+    /// Current time in Unix milliseconds, against which grants expire.
     pub now_unix_ms: u64,
-    /// Platform-stable user identity (from `process_uid_for_attestation()`).
+    /// Identity of the operating-system user, stored in the approval request.
+    ///
+    /// Take it from [`stellar_agent_core::approval::process_uid_for_attestation`]
+    /// and refuse the call when that fails. A substitute value could match another
+    /// user.
     pub process_uid: &'a str,
-    /// The installation's pin key, or `None` when none is available; with
-    /// `None` an installed toolset refuses with
-    /// [`ToolsetRuntimeError::PinUnverifiable`].
+    /// The installation's pin key; without it no installed toolset verifies.
     pub pin_key: Option<&'a PinKey>,
     /// Optional override for the approval store directory (test-only).
     #[cfg(feature = "test-helpers")]
@@ -546,36 +412,39 @@ impl std::fmt::Debug for GatedInvokeParams<'_> {
     }
 }
 
-/// Result of the gated toolset resolver.
-///
-/// Returned by [`resolve_toolset_sign_payment_gated`].
+/// What [`resolve_toolset_gated`] decided.
 #[derive(Debug)]
 pub enum GatedResolveOutcome {
-    /// The gated tool name (`"stellar_pay_commit"`) was resolved and a current
-    /// grant was found. The caller composes the payment policies and retains
-    /// a rechecked grant lease through nonce verification and submission.
+    /// A grant covers the call.
+    ///
+    /// This does not approve the action. The caller still applies the policies
+    /// and approvals of the action.
     Resolved {
-        /// The static tool name constant (`"stellar_pay_commit"`).
+        /// The gated tool to route to.
         tool_name: &'static str,
-        /// The grant that matched, with the installation and invocation it
-        /// was verified for.
+        /// The grant, which a payment caller turns into a lease with
+        /// [`acquire_toolset_grant_lease`].
         grant: Box<VerifiedToolsetGrant>,
     },
-    /// The first-invoke gate fired: no current grant exists or the parameters
-    /// are novel. A `ToolsetFirstInvokeGate` pending approval was queued;
-    /// `approval_nonce` is the nonce the caller returns to the agent.
+    /// No grant covers the call on a standard profile, and an approval request was
+    /// queued.
+    ///
+    /// The caller must refuse the call and return the nonce.
     FirstInvokeApprovalRequired {
-        /// Nonce of the queued `ToolsetFirstInvokeGate` pending approval.
+        /// Nonce of the queued approval request.
         approval_nonce: String,
-        /// Sanitised toolset name for the error/response payload.
+        /// Toolset name, sanitized.
         toolset_name: String,
-        /// Capability token (e.g. `"sign-payment"`).
+        /// Manifest token of the capability.
         capability: String,
     },
+    /// No grant covers the call on a protected profile, and nothing was queued.
+    ///
+    /// An approval there takes a passkey, and a `ToolsetFirstInvokeGate` request has
+    /// no passkey path. The caller must refuse the call.
+    FirstInvokeUnavailable,
 }
 
-/// The invocation a grant was verified for. The resolved tool and capability
-/// follow from `action` through the closed gated matrix.
 #[derive(PartialEq, Eq)]
 struct GrantInvocation {
     profile_name: String,
@@ -589,13 +458,11 @@ struct GrantInvocation {
     grant_store_path: PathBuf,
 }
 
-/// A grant the gated resolver verified, with the authenticated installation
-/// and the exact invocation it was verified for.
+/// A grant that [`resolve_toolset_gated`] verified for one call.
 ///
-/// Only the resolver constructs one. It is a snapshot: it grants no signing
-/// authority and holds no lock. [`acquire_toolset_grant_lease`] checks it
-/// against the current records and locks them. It also holds the protection
-/// requirements it was resolved under, and a lease requires the same ones.
+/// It is a snapshot without a lock, so the grant can be revoked or the toolset
+/// removed at any time. [`acquire_toolset_grant_lease`] checks it again and
+/// holds it in place.
 pub struct VerifiedToolsetGrant {
     pin: ToolsetPinRecord,
     grant: ToolsetGrant,
@@ -613,51 +480,38 @@ impl std::fmt::Debug for VerifiedToolsetGrant {
 }
 
 impl VerifiedToolsetGrant {
-    /// The stored identifier of the verified grant.
-    #[must_use]
-    pub fn grant_id(&self) -> &str {
-        &self.grant.grant_id
-    }
-
-    /// The grant's stored expiry in Unix milliseconds. No check renews it.
+    /// Expiry of the grant in Unix milliseconds.
     #[must_use]
     pub fn expires_at_unix_ms(&self) -> u64 {
         self.grant.expires_at_unix_ms
     }
-
-    /// The authenticated install record the grant was verified against.
-    #[must_use]
-    pub fn pin(&self) -> &ToolsetPinRecord {
-        &self.pin
-    }
 }
 
-/// The current invocation a [`VerifiedToolsetGrant`] is rechecked for.
+/// The input of [`acquire_toolset_grant_lease`].
 ///
-/// Every field must equal the invocation the grant was verified for, and
-/// `requirements` must equal the requirements it was resolved under.
+/// The call and its requirements must be the ones that the grant was resolved
+/// for. The `authoritative_*` values follow the rule of [`GatedInvokeParams`].
 pub struct GrantRecheckParams<'a> {
-    /// Package name of the toolset.
+    /// Toolset name.
     pub toolset_name: &'a str,
-    /// Action name, exactly as invoked.
+    /// Action, exactly as resolved.
     pub action: &'a str,
-    /// Root directory of installed toolsets.
+    /// Directory of the installed toolsets.
     pub toolsets_root: &'a Path,
-    /// Profile name that locates the grant store.
+    /// Profile whose grant store is used.
     pub profile_name: &'a str,
-    /// The profile's attestation key.
+    /// The profile's attestation key, which verifies grants.
     pub attestation_key: &'a [u8; 32],
-    /// The binding under which the profile's grants are attested. Its profile
-    /// must be `profile_name` and its chain the chain of `requirements`.
+    /// Scope of the profile's grants. It must name `profile_name` and the chain
+    /// of `requirements`.
     pub attestation_binding: &'a stellar_agent_core::approval::AttestationBinding<'a>,
-    /// The profile's effective protection requirements, from its loaded
-    /// identity.
+    /// The profile's current protection requirements.
     pub requirements: ProtectionRequirements,
-    /// Destination from the authoritative envelope decode.
+    /// Destination of the payment.
     pub authoritative_destination: &'a str,
-    /// Asset from the authoritative envelope decode.
+    /// Asset of the payment.
     pub authoritative_asset: &'a str,
-    /// Payment amount in stroops from the authoritative envelope decode.
+    /// Amount in stroops.
     pub authoritative_amount_stroops: i64,
     /// The installation's pin key.
     pub pin_key: Option<&'a PinKey>,
@@ -666,13 +520,14 @@ pub struct GrantRecheckParams<'a> {
     pub grant_store_path_override: Option<PathBuf>,
 }
 
-/// Shared locks on the toolsets root and the profile's grant store, held
-/// with the grant they protect, in that order.
+/// A rechecked grant that cannot be revoked or lose its installation while the
+/// lease lives.
 ///
-/// While a lease lives, no install, forced reinstall, or uninstall in the
-/// root and no grant insertion or revocation of the profile proceeds. The
-/// lease does not stop the clock: a consumer checks
-/// [`VerifiedToolsetGrant::expires_at_unix_ms`] at the moment it relies on it.
+/// The lease holds the shared locks of the toolsets directory and of the
+/// profile's grant store. They stop installs, uninstalls and grant writes.
+///
+/// Time still passes. Compare [`VerifiedToolsetGrant::expires_at_unix_ms`] with
+/// the clock at the moment you rely on the grant.
 #[derive(Debug)]
 pub struct ToolsetGrantLease {
     grant: VerifiedToolsetGrant,
@@ -680,27 +535,19 @@ pub struct ToolsetGrantLease {
     _root: ToolsetsReadLock,
 }
 
-impl ToolsetGrantLease {
-    /// The grant as checked when the lease was acquired.
-    #[must_use]
-    pub fn grant(&self) -> &VerifiedToolsetGrant {
-        &self.grant
-    }
-}
-
-/// The facts come from the invocation acquisition checked and the token it
-/// reverified, so the destination is the invocation's exact address even
-/// when the stored grant names its base account. The requirements are the
-/// ones the token was resolved under, which acquisition required unchanged.
-impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for ToolsetGrantLease {
-    fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
+/// Reports the call that the lease was acquired for.
+///
+/// The destination is the address of the call, also when the stored grant names
+/// the G account behind an M address.
+impl stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence for ToolsetGrantLease {
+    fn facts(&self) -> stellar_agent_core::protected::toolset_grant::ToolsetGrantFacts<'_> {
         let VerifiedToolsetGrant {
             pin,
             grant,
             invocation,
             requirements: _,
         } = &self.grant;
-        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts {
+        stellar_agent_core::protected::toolset_grant::ToolsetGrantFacts {
             grant_id: &grant.grant_id,
             expires_at_unix_ms: grant.expires_at_unix_ms,
             install_id: &pin.install_id,
@@ -721,11 +568,10 @@ impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for Toolse
     }
 }
 
-/// Refuses a binding that names another profile than `profile_name`, or
-/// another chain than `requirements`, by exact canonical CAIP-2 text.
+/// Refuses a binding for another profile or chain.
 ///
-/// Both the gated resolver and lease acquisition run this first, before any
-/// root, pin, grant store, clock, or approval access.
+/// Both entry points call it before they open a lock, a store or a record, so a
+/// mixed-up profile has no effect.
 fn check_invocation_binding(
     profile_name: &str,
     binding: &stellar_agent_core::approval::AttestationBinding<'_>,
@@ -738,27 +584,29 @@ fn check_invocation_binding(
     Ok(())
 }
 
-/// Locks and rechecks `expected` for the current invocation in `params`.
+/// Checks a resolved grant again and locks it for the time of use.
 ///
-/// The binding must agree with the call's profile and requirements, and the
-/// requirements must equal the ones `expected` was resolved under, before
-/// any store path or lock is touched. A protection change in either
-/// direction therefore needs a new resolution.
+/// Acquire the lease before you consume a payment nonce or sign, and hold it
+/// until the submission ends. Otherwise the grant could be revoked in between.
 ///
-/// Takes the shared root lock, then the shared grant lock, from existing
-/// lock files only. The reread install record must equal the snapshot, and
-/// the grant itself, not another of equal coverage, must still verify. The
-/// clock is read after both locks and again before returning; the stored
-/// expiry is never renewed.
+/// The recheck requires the same call, the same protection requirements, the
+/// same pin record and the same grant. Another grant that would cover the call
+/// does not count. The recheck creates no file, does not wait for a lock and
+/// does not extend the grant.
 ///
 /// # Errors
 ///
-/// [`ToolsetRuntimeError::BindingMismatch`] when the binding names another
-/// profile or chain, [`ToolsetRuntimeError::GrantInvocationMismatch`] when
-/// the requirements or any invocation field differ, `CoordinationUnavailable`, `CoordinationBusy`, `GrantChanged`,
-/// `GrantExpired`, [`ToolsetRuntimeError::Clock`] for an unavailable clock, and
-/// the binding, install, manifest, capability, amount, and store errors of
-/// [`resolve_toolset_sign_payment_gated`].
+/// - [`ToolsetRuntimeError::BindingMismatch`]: the binding names another profile
+///   or chain.
+/// - [`ToolsetRuntimeError::GrantInvocationMismatch`]: the call or the
+///   protection requirements differ from the resolved ones.
+/// - [`ToolsetRuntimeError::CoordinationUnavailable`]: a lock file is absent.
+/// - [`ToolsetRuntimeError::CoordinationBusy`]: a lock is held.
+/// - [`ToolsetRuntimeError::GrantChanged`]: the pin record or the grant changed.
+/// - [`ToolsetRuntimeError::GrantExpired`]: the grant has expired.
+/// - [`ToolsetRuntimeError::Clock`]: the clock cannot be read.
+/// - The errors of [`resolve_toolset_gated`] for the pin record, `TOOLSET.md`,
+///   the capability, the tool list and the grant store.
 pub fn acquire_toolset_grant_lease(
     expected: &VerifiedToolsetGrant,
     params: &GrantRecheckParams<'_>,
@@ -766,19 +614,6 @@ pub fn acquire_toolset_grant_lease(
     acquire_lease_with_clock(expected, params, &mut || {
         stellar_agent_core::timefmt::now_unix_ms().map_err(ToolsetRuntimeError::Clock)
     })
-}
-
-/// Rechecks `expected` as [`acquire_toolset_grant_lease`] does and releases
-/// the locks at once.
-///
-/// # Errors
-///
-/// As [`acquire_toolset_grant_lease`].
-pub fn recheck_toolset_grant(
-    expected: &VerifiedToolsetGrant,
-    params: &GrantRecheckParams<'_>,
-) -> Result<(), ToolsetRuntimeError> {
-    acquire_toolset_grant_lease(expected, params).map(drop)
 }
 
 fn acquire_lease_with_clock(
@@ -830,6 +665,8 @@ fn acquire_lease_with_clock(
         .map_err(grant_store_open_error)?
         .ok_or(ToolsetRuntimeError::CoordinationUnavailable)?;
 
+    // The clock is read after both locks are held and again before the return.
+    // Otherwise the grant could expire unnoticed during the checks.
     let now_unix_ms = clock()?;
     if expected.grant.is_expired(now_unix_ms) {
         return Err(ToolsetRuntimeError::GrantExpired);
@@ -862,16 +699,13 @@ fn acquire_lease_with_clock(
     })
 }
 
-/// The install record and gated route both resolution and recheck verify.
 struct GatedInstall {
     pin: ToolsetPinRecord,
     tool_name: &'static str,
     capability: Capability,
 }
 
-/// Verifies the pin, the manifest, the gated action, the declared
-/// capability, the `allowed_tools` narrowing, and a positive amount, in
-/// that order, for an already name-validated `toolset_name`.
+/// The caller must have validated `toolset_name`, which becomes part of a path.
 fn verify_gated_install(
     toolset_name: &str,
     action: &str,
@@ -882,29 +716,24 @@ fn verify_gated_install(
     let pin = read_verified_pin(toolset_name, toolsets_root, pin_key)?;
     verify_manifest_digest(toolset_name, toolsets_root, &pin)?;
 
-    // Part (a): the action resolves in the GATED matrix, not the ungated one;
-    // part (b) follows from the matrix itself.
     let (tool_name, capability) = resolve_gated_action(action)?;
 
-    // Part (c): the granting capability is declared.
     if !pin.capabilities.contains(capability) {
         return Err(ToolsetRuntimeError::CapabilityNotDeclared {
-            action: sanitise_display(action, 128),
+            action: sanitise_display(action, MAX_ACTION_DISPLAY_LEN),
             capability: capability.to_string(),
         });
     }
 
-    // Part (d): the tool survives the allowed_tools narrowing.
     if !allowed_by_narrowing(&pin.allowed_tools, tool_name) {
         return Err(ToolsetRuntimeError::ToolNotAllowed {
-            tool: sanitise_display(tool_name, 128),
-            action: sanitise_display(action, 128),
+            tool: sanitise_display(tool_name, MAX_ACTION_DISPLAY_LEN),
+            action: sanitise_display(action, MAX_ACTION_DISPLAY_LEN),
         });
     }
 
-    // A zero or negative amount is structurally invalid for a payment, and a
-    // grant of the bucket [0, N] would otherwise cover it. The caller's
-    // envelope decode is not trusted to have enforced positivity.
+    // A grant covers the range from 0, so it would also cover a zero amount.
+    // The caller is not trusted to have excluded that.
     if amount_stroops <= 0 {
         return Err(ToolsetRuntimeError::InvalidAuthoritativeAmount);
     }
@@ -915,9 +744,10 @@ fn verify_gated_install(
     })
 }
 
-/// Grants issued before this instant belong to an earlier installation: the
-/// start of the second after the authenticated install time. An install time
-/// that does not parse honors no grant.
+/// Returns the earliest issue time of a grant that the installation honors.
+///
+/// The install time has whole seconds, so grants from that second are ignored
+/// too. An install time that does not parse honors no grant.
 fn install_cutoff_ms(pin: &ToolsetPinRecord) -> u64 {
     stellar_agent_core::timefmt::parse_rfc3339_utc(&pin.installed_at).map_or_else(
         || {
@@ -951,7 +781,6 @@ fn grant_query<'a>(
     }
 }
 
-/// The grant store path of `profile_name`, or `override_path` when given.
 fn grant_store_path(
     profile_name: &str,
     override_path: Option<PathBuf>,
@@ -982,66 +811,50 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
     }
 }
 
-/// The GATED resolver for toolset-routed `sign-payment` invocations.
+/// Resolves a gated action of an installed toolset and checks its grant.
 ///
-/// This is a **DISTINCT entry point** from [`resolve_toolset_and_check`] — it is
-/// NOT a `route_to_matrix_tool` arm. It implements the full enforcement ordering:
+/// If no grant covers the call, the caller must refuse it. On a standard profile
+/// the function queues an approval request for the operator and returns
+/// [`GatedResolveOutcome::FirstInvokeApprovalRequired`]. On a protected profile it
+/// queues nothing and returns [`GatedResolveOutcome::FirstInvokeUnavailable`].
 ///
-/// 1. **Four-part check** (via the gated matrix): toolset declared a gated signing capability;
-///    the action maps to a gated constant; the tool is in `allowed_tools`.
-/// 2. **First-invoke gate**: check the grant store for a verified, current grant
-///    from the current installation.
-///    If none → queue `ToolsetFirstInvokeGate` approval, return
-///    [`GatedResolveOutcome::FirstInvokeApprovalRequired`], REFUSE.
-/// 3. On grant match → return [`GatedResolveOutcome::Resolved`] with the
-///    [`VerifiedToolsetGrant`]. Payment callers compose policy and acquire a
-///    matching lease before consuming the nonce or signing. Rule callers require
-///    the dedicated proposal approval before installation.
+/// A grant counts only when [`ToolsetGrantStore::find_matching`] accepts it. The
+/// grant must have a valid version 3 attestation and belong to the current install.
+/// It must be issued after the installation second and not in the future, and end
+/// within the default lifetime.
 ///
-/// # Locks
+/// The grant clears only the first-invoke gate:
 ///
-/// Steps 1 and 2 hold the shared root lock, creating it when absent.
-/// Rule-creation lookup takes an existing grant lock shared; an absent lock
-/// means no grant. Other actions create and take the grant lock exclusively.
-/// Acquisition never waits. Both locks release before queuing first-invoke approval.
+/// - A payment caller must apply both the policy of the payment and the policy of
+///   the toolset call. A refusal or a required approval of either one stands. The
+///   caller then takes a lease with [`acquire_toolset_grant_lease`].
+/// - A rule caller still requires the approval of the stored proposal.
 ///
-/// # Security
-///
-/// - All matching is computed from the AUTHORITATIVE envelope params in
-///   `params` — NEVER from toolset-supplied args.
-/// - The caller composes the routed payment and outer invocation policies.
-///   A matching grant clears only first-invoke consent; it cannot override a
-///   denial or an approval requirement from those policies.
-/// - Only a verified version 3 grant for the current install identity, version
-///   and shasum, within the default TTL and issued after the current
-///   installation suppresses the first-invoke prompt. A forged or edited grant
-///   suppresses nothing. Payment consent follows the composed policies.
+/// The function does not wait for the toolsets lock or the grant lock.
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::ToolsetNotInstalled`]: toolset not installed or
-///   name fails charset validation.
-/// - [`ToolsetRuntimeError::BindingMismatch`]: the binding names another
-///   profile, or another chain than `params.requirements`.
-/// - [`ToolsetRuntimeError::PinUnverifiable`]: the pin record does not verify
-///   under `params.pin_key`, or no key is available.
-/// - [`ToolsetRuntimeError::ContentDigestMismatch`]: the on-disk `TOOLSET.md`
-///   differs from the digest in the pin, or cannot be read.
-/// - [`ToolsetRuntimeError::UnknownToolsetAction`]: action not in the gated matrix.
-/// - [`ToolsetRuntimeError::CapabilityNotDeclared`]: `sign-payment` not declared.
-/// - [`ToolsetRuntimeError::ToolNotAllowed`]: tool excluded by `allowed_tools`.
-/// - [`ToolsetRuntimeError::CoordinationBusy`]: an install, uninstall, or grant
-///   writer holds the root or grant lock, or a grant lease holds the grant lock.
-/// - [`ToolsetRuntimeError::GrantStoreError`]: I/O error accessing the grant store.
-/// - [`ToolsetRuntimeError::Io`]: I/O error accessing the pending-approval store.
-///
-/// # Returns
-///
-/// Returns `Ok(GatedResolveOutcome::FirstInvokeApprovalRequired { .. })` when
-/// the gate fires (NOT an `Err`), so the caller can cleanly distinguish
-/// "gate fired, queue approval" from "hard error".
+/// - [`ToolsetRuntimeError::BindingMismatch`]: the binding names another profile
+///   or chain.
+/// - [`ToolsetRuntimeError::ToolsetNotInstalled`]: the name is invalid or has no
+///   pin record.
+/// - [`ToolsetRuntimeError::PinUnverifiable`]: the record does not verify, or no
+///   pin key is given.
+/// - [`ToolsetRuntimeError::ContentDigestMismatch`]: `TOOLSET.md` is unreadable
+///   or has changed since the install.
+/// - [`ToolsetRuntimeError::UnknownToolsetAction`]: the action is not gated.
+/// - [`ToolsetRuntimeError::CapabilityNotDeclared`]: the toolset lacks the
+///   capability of the action.
+/// - [`ToolsetRuntimeError::ToolNotAllowed`]: `allowed_tools` excludes the tool.
+/// - [`ToolsetRuntimeError::InvalidAuthoritativeAmount`]: the amount is not
+///   positive.
+/// - [`ToolsetRuntimeError::CoordinationBusy`]: another handle holds the toolsets
+///   lock or the grant lock.
+/// - [`ToolsetRuntimeError::GrantStoreError`]: the grant store cannot be used.
+/// - [`ToolsetRuntimeError::Io`]: the pin record is unreadable or malformed, the
+///   toolsets lock cannot be opened, or the approval request cannot be stored.
 #[allow(clippy::too_many_lines)]
-pub fn resolve_toolset_sign_payment_gated(
+pub fn resolve_toolset_gated(
     params: &GatedInvokeParams<'_>,
 ) -> Result<GatedResolveOutcome, ToolsetRuntimeError> {
     check_invocation_binding(
@@ -1052,12 +865,9 @@ pub fn resolve_toolset_sign_payment_gated(
     let toolset_name = params.toolset_name;
     let action = params.action;
 
-    // ── Step 0: Validate toolset_name charset ───────────────────────────────────
     stellar_agent_toolsets_install::validate_package_name(toolset_name)
         .map_err(|_| ToolsetRuntimeError::ToolsetNotInstalled)?;
 
-    // ── Step 1: Under the shared root lock, read and verify the pin ONCE and
-    // run the gated four-part check ────────────────────────────────────────────
     let root_lock = lock_toolsets_shared(params.toolsets_root)
         .map_err(root_lock_error)?
         .ok_or(ToolsetRuntimeError::ToolsetNotInstalled)?;
@@ -1074,11 +884,6 @@ pub fn resolve_toolset_sign_payment_gated(
     )?;
     let amount = params.authoritative_amount_stroops;
 
-    // ── Step 2: First-invoke gate check ──────────────────────────────────────
-    //
-    // Rule commits look up grants under a shared lock. Other actions open
-    // exclusively and prune expired grants in memory when looking up a current grant.
-    // All matching is computed from the AUTHORITATIVE envelope params.
     #[cfg(feature = "test-helpers")]
     let override_path = params.grant_store_path_override.clone();
     #[cfg(not(feature = "test-helpers"))]
@@ -1096,6 +901,10 @@ pub fn resolve_toolset_sign_payment_gated(
     };
     let capability_str = granting_capability.to_string();
     let query = grant_query(&invocation, &pin, &capability_str, params.now_unix_ms);
+    // A payment caller takes a lease next, which needs an existing lock file. This
+    // lookup therefore creates the file and takes the exclusive lock. A rule caller
+    // takes no lease, so its lookup creates nothing and shares the lock with other
+    // readers. Without a lock file it finds no grant.
     let matching = if granting_capability == Capability::SignRuleCreate {
         ToolsetGrantReader::open_existing(&invocation.grant_store_path)
             .map_err(grant_store_open_error)?
@@ -1111,8 +920,6 @@ pub fn resolve_toolset_sign_payment_gated(
             .cloned()
     };
     if let Some(grant) = matching {
-        // A matching grant clears first-invoke consent. The caller retains
-        // the action's policy and approval checks.
         tracing::debug!(
             toolset = %toolset_name,
             capability = %capability_str,
@@ -1127,33 +934,31 @@ pub fn resolve_toolset_sign_payment_gated(
         return Ok(GatedResolveOutcome::Resolved { tool_name, grant });
     }
 
-    // ── No current grant: queue the first-invoke gate approval ───────────────
-    // Both locks release first, so a grant writer is never held up behind
-    // the pending-approval store.
+    // Both locks are released before the request is queued, because the
+    // pending-approval store can make this call wait.
     drop(root_lock);
+    // An approval on a protected profile takes a passkey, and this kind of
+    // request has no passkey path. A queued one could never be approved.
+    if params.requirements.is_protected() {
+        tracing::debug!(
+            toolset = %toolset_name,
+            capability = %capability_str,
+            "first-invoke gate: no current grant on a protected profile; refusing"
+        );
+        return Ok(GatedResolveOutcome::FirstInvokeUnavailable);
+    }
     #[cfg(test)]
     tests::before_first_invoke_queue();
 
-    // Compute the bucket bounds from the authoritative amount. Conservative:
-    // the bucket is the range [0, amount] — any future invoke with amount >
-    // amount_max_stroops re-prompts. A one-time grant for X stroops does NOT
-    // authorise payments exceeding X.
-    //
-    // amount_min_stroops = 0: the lower bound is 0 (any non-negative amount
-    // ≤ amount_max is within the bucket).
-    // amount_max_stroops = amount: positive (checked above).
+    // The request covers amounts up to this one. A larger amount needs another
+    // grant.
     let amount_min_stroops = 0_i64;
     let amount_max_stroops = amount;
     let destination = params.authoritative_destination;
     let asset = params.authoritative_asset;
 
-    // Use the caller-supplied process_uid directly. The caller is responsible
-    // for providing the platform-stable user identity; honoring it here keeps
-    // the field meaningful and consistent with record_first_invoke_grant, which
-    // also trusts its caller-supplied process_uid.
     let uid = params.process_uid.to_owned();
 
-    // Queue the ToolsetFirstInvokeGate pending approval.
     let pending = PendingApproval::new_toolset_first_invoke_gate_pending(
         toolset_name.to_owned(),
         pin.install_id.clone(),
@@ -1171,7 +976,6 @@ pub fn resolve_toolset_sign_payment_gated(
 
     let approval_nonce = pending.approval_nonce.clone();
 
-    // Persist to the pending-approval store.
     let approval_store_path = {
         #[cfg(feature = "test-helpers")]
         {
@@ -1211,36 +1015,41 @@ pub fn resolve_toolset_sign_payment_gated(
 
     Ok(GatedResolveOutcome::FirstInvokeApprovalRequired {
         approval_nonce,
-        toolset_name: sanitise_display(toolset_name, 64),
-        capability: sanitise_display(&capability_str, 64),
+        toolset_name: sanitise_display(toolset_name, MAX_NAME_DISPLAY_LEN),
+        capability: sanitise_display(&capability_str, MAX_NAME_DISPLAY_LEN),
     })
 }
 
-/// Optional override for the grant store path passed to [`record_first_invoke_grant`].
-///
-/// Pass `None` in production — the path is resolved via `default_toolset_grants_path`.
-/// Pass `Some(path)` in integration tests to write to a `TempDir`.
-pub type GrantStorePathOverride = Option<std::path::PathBuf>;
+type GrantStorePathOverride = Option<std::path::PathBuf>;
 
-/// Records a confirmed first-invoke grant after the operator approves a
-/// `ToolsetFirstInvokeGate` pending approval.
+/// Stores a first-invoke grant that the operator has approved.
 ///
-/// Called by the CLI `approve` handler after verifying the attestation.
-/// The grant is persisted to the grant store with the supplied attestation key.
+/// The grant is authority: until it expires, matching calls pass the
+/// first-invoke gate. The function does not check that an approval exists. Call
+/// it only after the operator approved the queued request, with the values of
+/// that request.
 ///
-/// Pass `None` for `grant_store_path_override` in production. Integration tests
-/// pass `Some(path)` pointing to a `tempfile::TempDir` to avoid writing to the
-/// real grant store.
+/// `grant_id` is the nonce of that request. A repeated call with the same ID
+/// replaces the grant and starts its lifetime again. A grant with another ID is
+/// added, also when it covers the same calls.
+///
+/// Pass a validated `profile_name`, because it becomes part of the path of the
+/// grant store. The check against `binding` does not make it safe.
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::BindingMismatch`] when the binding names another profile.
-/// - [`ToolsetRuntimeError::CoordinationBusy`] while another grant writer or a
-///   grant lease holds the grant lock.
-/// - [`ToolsetRuntimeError::GrantStoreError`] on grant store I/O failure.
+/// - [`ToolsetRuntimeError::BindingMismatch`]: `binding` names another profile.
+///   Its chain is not checked.
+/// - [`ToolsetRuntimeError::CoordinationBusy`]: another handle holds the grant
+///   lock.
+/// - [`ToolsetRuntimeError::GrantStoreError`]: the values form no valid grant, or
+///   the grant store cannot be read or written. The grant can be stored despite
+///   this error, when a sync failed after the file was replaced. Repeat the call
+///   with the same `grant_id` and `now_unix_ms`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_first_invoke_grant(
     profile_name: &str,
+    grant_id: &str,
     toolset_name: &str,
     install_id: &str,
     package_version: &str,
@@ -1254,14 +1063,14 @@ pub fn record_first_invoke_grant(
     now_unix_ms: u64,
     attestation_key: &[u8; 32],
     binding: &stellar_agent_core::approval::AttestationBinding<'_>,
-    // Optional override for the grant store path.
-    // Pass `None` in production; `Some(path)` in integration tests.
+    // Production callers pass `None`; tests pass a path in a temporary directory.
     grant_store_path_override: GrantStorePathOverride,
 ) -> Result<ToolsetGrant, ToolsetRuntimeError> {
     if binding.profile_name != profile_name {
         return Err(ToolsetRuntimeError::BindingMismatch);
     }
     let grant = build_attested_grant(
+        grant_id.to_owned(),
         toolset_name.to_owned(),
         install_id.to_owned(),
         package_version.to_owned(),
@@ -1295,19 +1104,15 @@ pub fn record_first_invoke_grant(
     Ok(grant_clone)
 }
 
-/// Resolves a gated action string to a `(&'static str, Capability)` pair
-/// via the CLOSED gated matrix lookup.
+/// Looks up an action in the gated table.
 ///
-/// Returns `Ok((tool_name, granting_capability))` if the action is in the
-/// gated matrix, or `Err(ToolsetRuntimeError::UnknownToolsetAction)` otherwise.
-///
-/// This ensures the gated tool name is a compile-time constant — a
-/// toolset-supplied `String` cannot become a `&'static str`.
+/// Returns the tool and the capability that grants it. This is only a lookup.
+/// Running the tool needs [`resolve_toolset_gated`].
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::UnknownToolsetAction`] — the action is not in the
-///   gated matrix.
+/// - [`ToolsetRuntimeError::UnknownToolsetAction`]: the action is not in the
+///   gated table.
 pub fn resolve_gated_action(
     action: &str,
 ) -> Result<(&'static str, Capability), ToolsetRuntimeError> {
@@ -1321,38 +1126,14 @@ pub fn resolve_gated_action(
     Err(ToolsetRuntimeError::UnknownToolsetAction)
 }
 
-/// Helper: build the pending-approval store path from profile name.
-///
-/// Returns `None` if the approval dir cannot be resolved; the caller converts
-/// to a `ToolsetRuntimeError::Io`.
 fn build_approval_store_path(profile_name: &str) -> Option<std::path::PathBuf> {
     let dir = stellar_agent_core::profile::schema::default_approval_dir().ok()?;
     Some(dir.join(format!("{profile_name}.toml")))
 }
 
-// ── Re-exports for consumers ─────────────────────────────────────────────────
-
-/// Re-export [`stellar_agent_toolsets_install::read_pin`] as a crate-level
-/// convenience so MCP/CLI consumers can read pins without adding a direct dep
-/// on `stellar-agent-toolsets-install`.
-pub use stellar_agent_toolsets_install::read_pin;
-
-/// Re-export [`stellar_agent_toolsets_install::validate_package_name`] so callers
-/// can pre-validate toolset names before calling [`resolve_toolset_and_check`].
-pub use stellar_agent_toolsets_install::validate_package_name;
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Maps a [`ToolsetInstallError`] to a kind-level
-/// I/O message string for use in [`ToolsetRuntimeError::Io`].
-///
-/// Uses `io::ErrorKind` level granularity to avoid leaking `toolsets_root`
-/// through this conversion (a future path-annotating I/O error cannot reach
-/// `ToolsetRuntimeError::Io` via this function).
+/// Reduces an install error to a fixed word, so that no path or file content
+/// reaches the caller.
 fn install_error_kind_str(e: &ToolsetInstallError) -> String {
-    // ToolsetInstallError already sanitises its Io variant internally, but we
-    // want a fixed-class message not the full Display (which may embed detail).
-    // For non-Io variants (PinRecordMalformed etc.) we use the variant name only.
     match e {
         ToolsetInstallError::Io { .. } => "io_error".to_owned(),
         ToolsetInstallError::PinRecordMalformed { .. } => "pin_record_malformed".to_owned(),
@@ -1394,6 +1175,7 @@ mod tests {
 
     /// Requirements derived from a stored chain and setting, as the loader
     /// derives them for a profile.
+    #[cfg(feature = "test-helpers")]
     fn requirements_for(
         chain: stellar_agent_core::profile::caip2::Caip2,
         setting: Option<stellar_agent_core::profile::ProtectionSetting>,
@@ -1402,6 +1184,7 @@ mod tests {
     }
 
     /// The requirements of a standard testnet profile, the fixtures' profile.
+    #[cfg(feature = "test-helpers")]
     fn testnet_requirements() -> ProtectionRequirements {
         requirements_for(stellar_agent_core::profile::caip2::Caip2::Testnet, None)
     }
@@ -1414,7 +1197,7 @@ mod tests {
         .unwrap()
     }
 
-    // ── check_toolset_action: part (a) — unknown action ────────────────────────
+    // ── check_toolset_action: part (a), unknown action ─────────────────────────
 
     #[test]
     fn unknown_action_returns_error() {
@@ -1426,7 +1209,7 @@ mod tests {
         );
     }
 
-    // ── check_toolset_action: part (c) — capability not declared ───────────────
+    // ── check_toolset_action: part (c), capability not declared ────────────────
 
     #[test]
     fn capability_not_declared_returns_error() {
@@ -1452,7 +1235,7 @@ mod tests {
         }
     }
 
-    // ── check_toolset_action: part (d) — allowed_tools narrowing ───────────────
+    // ── check_toolset_action: part (d), allowed_tools narrowing ────────────────
 
     #[test]
     fn allowed_tools_narrowing_excludes_tool() {
@@ -1546,9 +1329,9 @@ mod tests {
 
     /// A toolset granting ONLY `read-rules` resolves exactly the two
     /// rules-observability tools through the runtime grant path
-    /// (`check_toolset_action` → `resolve_action` → `grants_for_capability`)
-    /// — the offline guard against the `grants_for_capability` `_ => &[]`
-    /// wildcard silently swallowing the new capability.
+    /// (`check_toolset_action` → `resolve_action` → `grants_for_capability`),
+    /// the offline guard against a capability without an ungated grant row
+    /// silently granting nothing.
     #[test]
     fn read_rules_grants_exactly_stellar_rules_list_and_get() {
         let caps = stellar_agent_toolsets::parse_capability_value_pub("read-rules").unwrap();
@@ -1560,7 +1343,7 @@ mod tests {
         assert_eq!(get_tool, "stellar_rules_get");
 
         // Negative: read-rules must NOT grant any other matrix tool.
-        for other in matrix::ALL_MATRIX_TOOL_NAMES {
+        for (other, _) in matrix::ALL_MATRIX_ENTRIES {
             if *other == "stellar_rules_list" || *other == "stellar_rules_get" {
                 continue;
             }
@@ -1832,7 +1615,7 @@ mod tests {
         );
         write_pin(toolsets_root, &pin);
 
-        // Dispatch must succeed — TOOLSET.md is unmodified.
+        // Dispatch must succeed: TOOLSET.md is unmodified.
         let result =
             resolve_toolset_and_check(pkg, "stellar_balances", toolsets_root, Some(test_pin_key()));
         assert!(
@@ -1935,6 +1718,72 @@ mod tests {
         );
     }
 
+    // ── TOOLSET.md that no install accepts → ContentDigestMismatch ──────────────
+
+    /// The record holds the digest of the oversized file, so only the size
+    /// refuses it.
+    #[test]
+    fn an_oversized_manifest_refuses_dispatch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut pin = write_toolset_fixture(
+            dir.path(),
+            "my-toolset",
+            "read-balance",
+            vec![],
+            "2026-06-12T00:00:00Z",
+        );
+        let content = minimal_toolset_md("my-toolset")
+            + &"x".repeat(stellar_agent_toolsets::parse::MAX_FILE_BYTES as usize);
+        write_toolset_md(dir.path(), "my-toolset", &content);
+        pin.toolset_md_shasum = stellar_agent_toolsets_install::sha256_hex_of(content.as_bytes());
+        write_pin(dir.path(), &pin);
+
+        let result = resolve_toolset_and_check(
+            "my-toolset",
+            "stellar_balances",
+            dir.path(),
+            Some(test_pin_key()),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(ToolsetRuntimeError::ContentDigestMismatch { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_manifest_refuses_dispatch_without_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        write_toolset_fixture(
+            &root,
+            "my-toolset",
+            "read-balance",
+            vec![],
+            "2026-06-12T00:00:00Z",
+        );
+        let manifest = root.join("my-toolset").join("TOOLSET.md");
+        std::fs::remove_file(&manifest).unwrap();
+        let result = stellar_agent_test_support::fifo::read_planted_fifo(&manifest, move || {
+            resolve_toolset_and_check(
+                "my-toolset",
+                "stellar_balances",
+                &root,
+                Some(test_pin_key()),
+            )
+        });
+        assert!(
+            matches!(
+                result,
+                Err(ToolsetRuntimeError::ContentDigestMismatch { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
     // ── Authenticated pin: ungated resolver ───────────────────────────────────
 
     #[test]
@@ -2006,13 +1855,13 @@ mod tests {
 
         let mut params = fixture.params();
         params.pin_key = None;
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::PinUnverifiable { .. }),
             "{err:?}"
         );
         params.toolset_name = "absent-toolset";
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::ToolsetNotInstalled),
             "{err:?}"
@@ -2034,9 +1883,25 @@ mod tests {
         }
         add_stored_capability(toolsets_root, "beta-toolset", "propose-transaction");
 
+        let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(Some(
+            "stellar_agent_toolsets_runtime",
+        ));
         let list = list_pinned_toolsets(toolsets_root, Some(test_pin_key())).unwrap();
         let names: Vec<&str> = list.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, vec!["alpha-toolset"]);
+        assert_eq!(
+            capture.seen(),
+            [[
+                ("package".to_owned(), "beta-toolset".to_owned()),
+                (
+                    "message".to_owned(),
+                    "pin record does not verify; skipping (uninstall the toolset and install it \
+                     again, or install it with --force --allow-downgrade)"
+                        .to_owned()
+                ),
+            ]
+            .into()]
+        );
         assert!(
             list_pinned_toolsets(toolsets_root, None)
                 .unwrap()
@@ -2124,6 +1989,37 @@ mod tests {
         assert!(!logs.contains("package="), "{logs}");
     }
 
+    /// Only a missing toolsets directory is an empty one.
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the skip notice tells the runner why the permission test asserted nothing"
+    )]
+    fn list_refuses_a_toolsets_directory_it_cannot_examine() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(list_pinned_toolsets(&missing, None).unwrap().is_empty());
+
+        let locked = dir.path().join("locked");
+        let root = locked.join("toolsets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
+        let searchable = std::fs::metadata(&root).is_ok();
+        let result = list_pinned_toolsets(&root, None);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if searchable {
+            eprintln!("skipped: the test runs with permission to search a mode 000 directory");
+            return;
+        }
+        assert!(
+            matches!(result, Err(ToolsetRuntimeError::Io(_))),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn list_pinned_toolsets_skips_entry_without_pin() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2186,6 +2082,23 @@ mod tests {
         // are not in allowed_tools so they must be filtered out).
         assert_eq!(list[0].actions, vec!["stellar_balances"]);
         assert_eq!(list[0].allowed_tools, vec!["stellar_balances"]);
+        // Pin fields are capped by Unicode scalar count at the display boundary.
+        let mut displayed = pin;
+        displayed.package = "é".repeat(MAX_NAME_DISPLAY_LEN + 1);
+        displayed.version = "v".repeat(MAX_NAME_DISPLAY_LEN + 1);
+        displayed.allowed_tools = vec!["t".repeat(MAX_ACTION_DISPLAY_LEN + 1)];
+        let entry = pin_to_list_entry(&displayed);
+        assert_eq!(MAX_NAME_DISPLAY_LEN, 64);
+        assert_eq!(MAX_ACTION_DISPLAY_LEN, 128);
+        assert_eq!(entry.name, format!("{}…", "é".repeat(MAX_NAME_DISPLAY_LEN)));
+        assert_eq!(
+            entry.version,
+            format!("{}…", "v".repeat(MAX_NAME_DISPLAY_LEN))
+        );
+        assert_eq!(
+            entry.allowed_tools,
+            vec![format!("{}…", "t".repeat(MAX_ACTION_DISPLAY_LEN))]
+        );
     }
 
     // ── check_toolset_action: allowed_tools narrowing passes ────────────────────
@@ -2343,6 +2256,7 @@ mod tests {
             );
             record_first_invoke_grant(
                 "test",
+                &stellar_agent_core::approval::fixtures::approval_nonce(),
                 "pay-toolset",
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "1.0.0",
@@ -2362,7 +2276,7 @@ mod tests {
 
         /// Resolves the fixture invocation, which must find a grant.
         fn resolve(&self) -> VerifiedToolsetGrant {
-            match resolve_toolset_sign_payment_gated(&self.params()).unwrap() {
+            match resolve_toolset_gated(&self.params()).unwrap() {
                 GatedResolveOutcome::Resolved {
                     tool_name: "stellar_pay_commit",
                     grant,
@@ -2429,7 +2343,7 @@ mod tests {
         }
 
         fn assert_first_invoke(&self) {
-            let outcome = resolve_toolset_sign_payment_gated(&self.params()).unwrap();
+            let outcome = resolve_toolset_gated(&self.params()).unwrap();
             assert!(
                 matches!(
                     outcome,
@@ -2454,7 +2368,7 @@ mod tests {
             "---\nname: pay-toolset\ndescription: edited\n---\n",
         )
         .unwrap();
-        let err = resolve_toolset_sign_payment_gated(&fixture.params()).unwrap_err();
+        let err = resolve_toolset_gated(&fixture.params()).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::ContentDigestMismatch { .. }),
             "{err:?}"
@@ -2471,7 +2385,7 @@ mod tests {
         let fixture = GatedGrantFixture::new();
         fixture.record_grant();
         add_stored_capability(fixture.dir.path(), "pay-toolset", "read-balance");
-        let err = resolve_toolset_sign_payment_gated(&fixture.params()).unwrap_err();
+        let err = resolve_toolset_gated(&fixture.params()).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::PinUnverifiable { .. }),
             "{err:?}"
@@ -2495,7 +2409,7 @@ mod tests {
         edit_stored_pin(fixture.dir.path(), "pay-toolset", |value| {
             value["installed_at"] = serde_json::json!("1970-01-01T00:00:00Z");
         });
-        let err = resolve_toolset_sign_payment_gated(&fixture.params()).unwrap_err();
+        let err = resolve_toolset_gated(&fixture.params()).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::PinUnverifiable { .. }),
             "{err:?}"
@@ -2544,7 +2458,7 @@ attestation_version = 3
         fixture.assert_first_invoke();
         fixture.set_install_time("2026-04-30T11:34:56Z");
         assert!(matches!(
-            resolve_toolset_sign_payment_gated(&fixture.params()).unwrap(),
+            resolve_toolset_gated(&fixture.params()).unwrap(),
             GatedResolveOutcome::Resolved { .. }
         ));
         fixture.set_install_time("2026-04-30T12:34:56Z");
@@ -2574,7 +2488,7 @@ attestation_version = 3
         let fixture = GatedGrantFixture::new();
         let recorded = fixture.record_grant();
         let grant = fixture.resolve();
-        assert_eq!(grant.grant_id(), recorded.grant_id);
+        assert_eq!(grant.grant.grant_id, recorded.grant_id);
         assert_eq!(grant.expires_at_unix_ms(), recorded.expires_at_unix_ms);
     }
 
@@ -2588,7 +2502,7 @@ attestation_version = 3
             format!("[[grants]]\ngrant_id = \"test\"\nattestation_blob_b64 = \"{blob}"),
         )
         .unwrap();
-        let err = resolve_toolset_sign_payment_gated(&fixture.params()).unwrap_err();
+        let err = resolve_toolset_gated(&fixture.params()).unwrap_err();
         let ToolsetRuntimeError::GrantStoreError { detail } = err else {
             panic!("expected GrantStoreError: {err:?}");
         };
@@ -2638,7 +2552,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::ToolsetNotInstalled),
             "expected ToolsetNotInstalled, got: {err:?}"
@@ -2675,7 +2589,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::ToolsetNotInstalled),
             "expected ToolsetNotInstalled, got: {err:?}"
@@ -2695,7 +2609,7 @@ attestation_version = 3
 
         let params = GatedInvokeParams {
             toolset_name: "pay-toolset",
-            // stellar_pay is an ungated action — must not resolve via the gated matrix.
+            // stellar_pay is an ungated action; it must not resolve via the gated matrix.
             action: "stellar_pay",
             toolsets_root: toolsets_dir.path(),
             profile_name: "test",
@@ -2715,7 +2629,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::UnknownToolsetAction),
             "ungated action must not resolve via gated matrix, got: {err:?}"
@@ -2731,7 +2645,7 @@ attestation_version = 3
         let approval_dir = tempfile::TempDir::new().unwrap();
         let grant_dir = tempfile::TempDir::new().unwrap();
 
-        // Pin with read-balance only — no sign-payment.
+        // Pin with read-balance only, no sign-payment.
         write_toolset_fixture(
             toolsets_dir.path(),
             "read-toolset",
@@ -2761,7 +2675,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::CapabilityNotDeclared { .. }),
             "expected CapabilityNotDeclared, got: {err:?}"
@@ -2807,62 +2721,47 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::ToolNotAllowed { .. }),
             "expected ToolNotAllowed, got: {err:?}"
         );
     }
 
-    // ── Gated resolver: no grant → FirstInvokeApprovalRequired ───────────────
+    // ── Gated resolver: no grant → queued approval or refusal ────────────────
 
+    /// Without a grant a standard profile queues one approval. A protected
+    /// profile refuses and leaves the approval store unopened.
     #[test]
     #[cfg(feature = "test-helpers")]
     fn gated_resolver_no_grant_queues_first_invoke_gate() {
-        let toolsets_dir = tempfile::TempDir::new().unwrap();
-        let approval_dir = tempfile::TempDir::new().unwrap();
-        let grant_dir = tempfile::TempDir::new().unwrap();
-
-        write_sign_payment_pin(toolsets_dir.path(), "pay-toolset");
-
-        let params = GatedInvokeParams {
-            toolset_name: "pay-toolset",
-            action: "stellar_pay_commit",
-            toolsets_root: toolsets_dir.path(),
-            profile_name: "test",
-            attestation_key: &[0u8; 32],
-            attestation_binding: &stellar_agent_core::approval::AttestationBinding::new(
-                "test",
-                "stellar:testnet",
-            ),
-            requirements: testnet_requirements(),
-            authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
-            authoritative_asset: "XLM",
-            authoritative_amount_stroops: 10_000_000,
-            now_unix_ms: 1_000_000,
-            process_uid: "uid-test",
-            pin_key: Some(test_pin_key()),
-            approval_dir_override: Some(approval_dir.path().to_path_buf()),
-            grant_store_path_override: Some(grant_dir.path().join("grants.json")),
-        };
-
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
-        match outcome {
-            GatedResolveOutcome::FirstInvokeApprovalRequired {
-                approval_nonce,
-                toolset_name,
-                capability,
-            } => {
+        for (chain, setting, requirements) in scopes() {
+            let fixture = GatedGrantFixture::for_scope(chain, setting);
+            let outcome = resolve_toolset_gated(&fixture.params()).unwrap();
+            if requirements.is_protected() {
                 assert!(
-                    !approval_nonce.is_empty(),
-                    "approval_nonce must be non-empty"
+                    matches!(outcome, GatedResolveOutcome::FirstInvokeUnavailable),
+                    "{chain:?} {setting:?}: {outcome:?}"
                 );
-                assert_eq!(toolset_name, "pay-toolset");
-                assert_eq!(capability, "sign-payment");
+                assert!(!fixture.dir.path().join("approvals").exists());
+                continue;
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
+            match outcome {
+                GatedResolveOutcome::FirstInvokeApprovalRequired {
+                    approval_nonce,
+                    toolset_name,
+                    capability,
+                } => {
+                    assert!(
+                        !approval_nonce.is_empty(),
+                        "approval_nonce must be non-empty"
+                    );
+                    assert_eq!(toolset_name, "pay-toolset");
+                    assert_eq!(capability, "sign-payment");
+                }
+                other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
             }
+            assert_eq!(fixture.approval_count(), 1);
         }
     }
 
@@ -2890,6 +2789,7 @@ attestation_version = 3
         // Write a matching grant to the grant store before calling the resolver.
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -2928,29 +2828,26 @@ attestation_version = 3
             grant_store_path_override: Some(grant_path),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
+        let outcome = resolve_toolset_gated(&params).unwrap();
         match outcome {
             GatedResolveOutcome::Resolved { tool_name, grant } => {
                 assert_eq!(tool_name, "stellar_pay_commit");
-                assert_eq!(grant.grant_id(), recorded.grant_id);
+                assert_eq!(grant.grant.grant_id, recorded.grant_id);
                 assert_eq!(
                     grant.expires_at_unix_ms(),
                     now_unix_ms + TOOLSET_GRANT_DEFAULT_TTL_MS
                 );
-                assert_eq!(grant.pin().install_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                assert_eq!(grant.pin.install_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
             }
-            GatedResolveOutcome::FirstInvokeApprovalRequired { .. } => {
-                panic!("expected Resolved, got FirstInvokeApprovalRequired");
-            }
+            other => panic!("expected Resolved: {other:?}"),
         }
     }
 
     // ── SignRuleCreate gated resolver (Package D, GH issue #8) ────────────────
     //
-    // `resolve_toolset_sign_payment_gated` is reused as-is for `sign-rule-create`
-    // (it is generic over the GATED matrix / Capability, despite its name): the
+    // `resolve_toolset_gated` serves `sign-rule-create` as well: the
     // "destination/asset/amount" triple is repurposed as the bucket-matching
-    // dimension for rule-create grants — `authoritative_destination` carries the
+    // dimension for rule-create grants: `authoritative_destination` carries the
     // smart-account C-strkey (the correct re-prompt dimension: a DIFFERENT
     // smart account should re-trigger first-invoke consent, exactly like a
     // different payment destination does), `authoritative_asset` is a fixed
@@ -2959,11 +2856,13 @@ attestation_version = 3
     // amount dimension carries no independent meaning here. The per-proposal
     // `RuleProposalSimulated` attestation (verified inside
     // `stellar_rule_create_commit`) remains the REAL, unconditional per-action
-    // security boundary — this first-invoke gate is only the one-time
+    // security boundary; this first-invoke gate is only the one-time
     // "this toolset may attempt rule-create for this smart account" consent.
 
+    #[cfg(feature = "test-helpers")]
     use crate::matrix::{SIGN_RULE_CREATE_AMOUNT_SENTINEL, SIGN_RULE_CREATE_ASSET_SENTINEL};
 
+    #[cfg(feature = "test-helpers")]
     fn write_sign_rule_create_pin(toolsets_root: &std::path::Path, pkg: &str) {
         write_toolset_fixture(
             toolsets_root,
@@ -3004,7 +2903,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params);
+        let outcome = resolve_toolset_gated(&params);
         assert!(
             outcome.is_ok(),
             "an absent grant queues consent: {outcome:?}"
@@ -3022,9 +2921,7 @@ attestation_version = 3
                 assert_eq!(toolset_name, "rule-toolset");
                 assert_eq!(capability, "sign-rule-create");
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
-            }
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         }
     }
 
@@ -3047,6 +2944,7 @@ attestation_version = 3
 
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "rule-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3085,18 +2983,16 @@ attestation_version = 3
             grant_store_path_override: Some(grant_path),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
+        let outcome = resolve_toolset_gated(&params).unwrap();
         match outcome {
             GatedResolveOutcome::Resolved { tool_name, grant } => {
                 assert_eq!(tool_name, "stellar_rule_create_commit");
-                assert_eq!(grant.grant_id(), recorded.grant_id);
+                assert_eq!(grant.grant.grant_id, recorded.grant_id);
                 assert_eq!(grant.expires_at_unix_ms(), recorded.expires_at_unix_ms);
                 assert_eq!(grant.grant.destination(), smart_account);
                 assert_eq!(grant.grant.asset, SIGN_RULE_CREATE_ASSET_SENTINEL);
             }
-            GatedResolveOutcome::FirstInvokeApprovalRequired { .. } => {
-                panic!("expected Resolved, got FirstInvokeApprovalRequired");
-            }
+            other => panic!("expected Resolved: {other:?}"),
         }
     }
 
@@ -3142,6 +3038,7 @@ attestation_version = 3
         // the positivity check ran after the grant lookup.
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3180,7 +3077,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_path),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::InvalidAuthoritativeAmount),
             "a zero amount must be rejected even when a [0, N] grant exists; got: {err:?}"
@@ -3219,7 +3116,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::InvalidAuthoritativeAmount),
             "expected InvalidAuthoritativeAmount(0), got: {err:?}"
@@ -3256,7 +3153,7 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let err = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let err = resolve_toolset_gated(&params).unwrap_err();
         assert!(
             matches!(err, ToolsetRuntimeError::InvalidAuthoritativeAmount),
             "expected InvalidAuthoritativeAmount(-1), got: {err:?}"
@@ -3274,7 +3171,7 @@ attestation_version = 3
     // process_uid. This test reads the pending-approval store after queuing and
     // asserts the stored process_uid equals the supplied value. The invariant is
     // that the resolver HONORS the caller-supplied value and does not recompute
-    // it internally — the caller controls the identity for attestation purposes.
+    // it internally; the caller controls the identity for attestation purposes.
 
     #[test]
     #[cfg(feature = "test-helpers")]
@@ -3310,14 +3207,12 @@ attestation_version = 3
             grant_store_path_override: Some(grant_dir.path().join("grants.json")),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
+        let outcome = resolve_toolset_gated(&params).unwrap();
         let approval_nonce = match outcome {
             GatedResolveOutcome::FirstInvokeApprovalRequired { approval_nonce, .. } => {
                 approval_nonce
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
-            }
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         };
 
         // Read the persisted pending from the approval store and verify its
@@ -3340,7 +3235,7 @@ attestation_version = 3
     // ── Gated resolver: over-max amount re-prompts ───────────────────────────
     //
     // A grant with a bounded amount_max is stored. An invoke with
-    // authoritative_amount_stroops ABOVE that max must NOT return Resolved —
+    // authoritative_amount_stroops ABOVE that max must NOT return Resolved:
     // the grant does not match, so the resolver re-prompts (queues a new
     // ToolsetFirstInvokeGate pending and returns FirstInvokeApprovalRequired).
 
@@ -3366,6 +3261,7 @@ attestation_version = 3
         // Store a grant covering [0, 10_000_000].
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3383,7 +3279,7 @@ attestation_version = 3
         )
         .unwrap();
 
-        // Invoke with an amount ABOVE the grant's max — should NOT match.
+        // Invoke with an amount ABOVE the grant's max: should NOT match.
         let over_max_stroops: i64 = grant_max_stroops + 1;
 
         let params = GatedInvokeParams {
@@ -3407,9 +3303,9 @@ attestation_version = 3
             grant_store_path_override: Some(grant_path),
         };
 
-        let outcome = resolve_toolset_sign_payment_gated(&params).unwrap();
+        let outcome = resolve_toolset_gated(&params).unwrap();
 
-        // Must NOT return Resolved — the grant's amount_max is exceeded.
+        // Must NOT return Resolved: the grant's amount_max is exceeded.
         assert!(
             matches!(
                 outcome,
@@ -3427,7 +3323,7 @@ attestation_version = 3
                     "re-prompt must carry a non-empty approval_nonce"
                 );
             }
-            GatedResolveOutcome::Resolved { .. } => unreachable!(),
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         }
     }
 
@@ -3447,6 +3343,7 @@ attestation_version = 3
 
         let grant = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "my-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3511,60 +3408,38 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     struct SignedInstall {
         root: PathBuf,
-        package: Vec<u8>,
-        shasum: String,
-        signature: [u8; 64],
-        publisher: [u8; 32],
+        signed: stellar_agent_toolsets_install::pack::SignedPackage,
     }
 
     #[cfg(feature = "test-helpers")]
     impl SignedInstall {
         /// Builds the package and writes its trust files in `root`.
         fn new(root: &Path) -> Self {
-            let signed = Self::package(root);
+            let install = Self::package(root);
             std::fs::write(
                 root.join("trust.txt"),
-                stellar_strkey::ed25519::PublicKey(signed.publisher).to_string(),
+                stellar_strkey::ed25519::PublicKey(install.signed.publisher).to_string(),
             )
             .unwrap();
             std::fs::write(root.join("auditor-trust.txt"), "").unwrap();
-            signed
+            install
         }
 
         /// Builds the package for a root whose trust files exist.
         fn package(root: &Path) -> Self {
-            use ed25519_dalek::{Signer as _, SigningKey};
-            use std::io::Write as _;
-
-            let manifest = b"---\nname: pay-toolset\ndescription: test payment toolset\nmetadata:\n  stellar-agent-capabilities: sign-payment\n---\nBody.\n";
-            let mut archive = tar::Builder::new(Vec::new());
-            let mut header = tar::Header::new_gnu();
-            header.set_size(u64::try_from(manifest.len()).unwrap());
-            header.set_mode(0o644);
-            header.set_cksum();
-            archive
-                .append_data(&mut header, "pay-toolset/TOOLSET.md", &manifest[..])
-                .unwrap();
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(&archive.into_inner().unwrap()).unwrap();
-            let package = encoder.finish().unwrap();
-            let shasum = stellar_agent_toolsets_install::sha256_hex_of(&package);
-            let signer = SigningKey::from_bytes(&[17; 32]);
-            let publisher = signer.verifying_key().to_bytes();
-            let signature = signer
-                .sign(&stellar_agent_toolsets_install::signature::build_preimage(
-                    "pay-toolset",
-                    "1.0.0",
-                    &shasum,
-                ))
-                .to_bytes();
+            let manifest =
+                stellar_agent_toolsets_install::manifest_for_test("pay-toolset", &["sign-payment"]);
+            let signed = stellar_agent_toolsets_install::pack::CheckedPackage::new(
+                "pay-toolset",
+                "1.0.0",
+                manifest.as_bytes(),
+            )
+            .unwrap()
+            .sign(&ed25519_dalek::SigningKey::from_bytes(&[17; 32]))
+            .unwrap();
             Self {
                 root: root.to_path_buf(),
-                package,
-                shasum,
-                signature,
-                publisher,
+                signed,
             }
         }
 
@@ -3574,10 +3449,10 @@ attestation_version = 3
             stellar_agent_toolsets_install::install_toolset(
                 "pay-toolset",
                 "1.0.0",
-                &self.package,
-                &self.shasum,
-                &self.signature,
-                &self.publisher,
+                &self.signed.archive,
+                &self.signed.shasum,
+                &self.signed.signature,
+                &self.signed.publisher,
                 &self.root,
                 &self.root.join("trust.txt"),
                 None,
@@ -3621,7 +3496,7 @@ attestation_version = 3
         };
         let pin_a = install();
         let GatedResolveOutcome::FirstInvokeApprovalRequired { approval_nonce, .. } =
-            resolve_toolset_sign_payment_gated(&fixture.params()).unwrap()
+            resolve_toolset_gated(&fixture.params()).unwrap()
         else {
             panic!("installation A needs consent")
         };
@@ -3649,6 +3524,7 @@ attestation_version = 3
         assert_eq!(install_id, pin_a.install_id);
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             &toolset_name,
             &install_id,
             &package_version,
@@ -3668,7 +3544,7 @@ attestation_version = 3
         let GatedResolveOutcome::FirstInvokeApprovalRequired {
             approval_nonce: fresh_nonce,
             ..
-        } = resolve_toolset_sign_payment_gated(&fixture.params()).unwrap()
+        } = resolve_toolset_gated(&fixture.params()).unwrap()
         else {
             panic!("installation B must request fresh consent")
         };
@@ -3692,6 +3568,7 @@ attestation_version = 3
         // uninstall, and every grant writer; each leaves the pin unchanged.
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &pin_b.install_id,
             &pin_b.version,
@@ -3709,7 +3586,7 @@ attestation_version = 3
         )
         .unwrap();
         let token = fixture.resolve();
-        assert_eq!(token.pin(), &pin_b);
+        assert_eq!(token.pin, pin_b);
         let lease = fixture.lease(&token).unwrap();
         let uninstall = || signed.uninstall();
         assert!(matches!(try_install(), Err(ToolsetInstallError::Busy)));
@@ -3755,9 +3632,10 @@ attestation_version = 3
         params.attestation_binding = &binding;
         params.grant_store_path_override = Some(untouched.join("grants.toml"));
         params.approval_dir_override = Some(untouched.join("approvals"));
-        let error = resolve_toolset_sign_payment_gated(&params).unwrap_err();
+        let error = resolve_toolset_gated(&params).unwrap_err();
         let grant_error = record_first_invoke_grant(
             "store-marker",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -3862,6 +3740,7 @@ attestation_version = 3
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset".to_owned(),
             "a".repeat(32),
             "1.0.0".to_owned(),
@@ -3885,18 +3764,22 @@ attestation_version = 3
         let mut params = fixture.params();
         params.now_unix_ms = GatedGrantFixture::NOW_MS + 1_000;
         let GatedResolveOutcome::Resolved { grant: token, .. } =
-            resolve_toolset_sign_payment_gated(&params).unwrap()
+            resolve_toolset_gated(&params).unwrap()
         else {
             panic!("the stored grant covers the invocation")
         };
-        assert_eq!(token.grant_id(), grant.grant_id);
+        assert_eq!(token.grant.grant_id, grant.grant_id);
         assert_eq!(
             token.expires_at_unix_ms(),
             GatedGrantFixture::NOW_MS + 60_000
         );
         assert_eq!(token.grant, grant);
-        let pin = read_pin("pay-toolset", fixture.dir.path(), Some(test_pin_key()));
-        assert_eq!(token.pin(), &pin.unwrap().unwrap());
+        let pin = stellar_agent_toolsets_install::read_pin(
+            "pay-toolset",
+            fixture.dir.path(),
+            Some(test_pin_key()),
+        );
+        assert_eq!(token.pin, pin.unwrap().unwrap());
         let rendered = format!("{token:?}");
         assert!(rendered.contains(&grant.grant_id), "{rendered}");
         for hidden in [
@@ -3970,6 +3853,7 @@ attestation_version = 3
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -3989,15 +3873,13 @@ attestation_version = 3
         let mut params = fixture.params();
         params.now_unix_ms = now;
         let GatedResolveOutcome::Resolved { grant: current, .. } =
-            resolve_toolset_sign_payment_gated(&params).unwrap()
+            resolve_toolset_gated(&params).unwrap()
         else {
             panic!("the current grant covers the invocation")
         };
-        assert_eq!(current.grant_id(), recorded.grant_id);
+        assert_eq!(current.grant.grant_id, recorded.grant_id);
         let lease = acquire_toolset_grant_lease(&current, &fixture.recheck_params()).unwrap();
-        assert_eq!(lease.grant().grant_id(), recorded.grant_id);
-        drop(lease);
-        recheck_toolset_grant(&current, &fixture.recheck_params()).unwrap();
+        assert_eq!(lease.grant.grant.grant_id, recorded.grant_id);
     }
 
     #[test]
@@ -4019,12 +3901,9 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     fn lease_holds_off_every_writer(fixture: &GatedGrantFixture, token: &VerifiedToolsetGrant) {
         let lease = fixture.lease(token).unwrap();
-        assert_eq!(lease.grant().requirements, token.requirements);
-        assert_eq!(lease.grant().grant_id(), token.grant_id());
-        assert_eq!(
-            lease.grant().expires_at_unix_ms(),
-            token.expires_at_unix_ms()
-        );
+        assert_eq!(lease.grant.requirements, token.requirements);
+        assert_eq!(lease.grant.grant.grant_id, token.grant.grant_id);
+        assert_eq!(lease.grant.expires_at_unix_ms(), token.expires_at_unix_ms());
         let second = fixture.lease(token);
         assert!(second.is_ok(), "two leases coexist: {second:?}");
         let grants = std::fs::read(fixture.grants_path()).unwrap();
@@ -4038,7 +3917,7 @@ attestation_version = 3
             Err(ApprovalError::WriterLocked)
         ));
         assert!(matches!(
-            resolve_toolset_sign_payment_gated(&fixture.params()),
+            resolve_toolset_gated(&fixture.params()),
             Err(ToolsetRuntimeError::CoordinationBusy)
         ));
         assert!(matches!(
@@ -4099,7 +3978,9 @@ attestation_version = 3
         chain: stellar_agent_core::profile::caip2::Caip2,
         expected: ProtectionRequirements,
     ) {
-        use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
+        use stellar_agent_core::protected::toolset_grant::{
+            ToolsetGrantEvidence, ToolsetGrantFacts,
+        };
         let recorded = fixture.record_grant();
         let key = stellar_strkey::ed25519::PublicKey::from_string(GatedGrantFixture::DESTINATION)
             .unwrap()
@@ -4112,7 +3993,7 @@ attestation_version = 3
                 authoritative_destination: &muxed,
                 ..fixture.params()
             };
-            let token = match resolve_toolset_sign_payment_gated(&params).unwrap() {
+            let token = match resolve_toolset_gated(&params).unwrap() {
                 GatedResolveOutcome::Resolved { grant, .. } => *grant,
                 other => panic!("expected Resolved: {other:?}"),
             };
@@ -4123,7 +4004,7 @@ attestation_version = 3
             let lease =
                 acquire_lease_with_clock(&token, &recheck, &mut || Ok(GatedGrantFixture::NOW_MS))
                     .unwrap();
-            let pin = lease.grant().pin().clone();
+            let pin = lease.grant.pin.clone();
             let evidence: Box<dyn ToolsetGrantEvidence> = Box::new(lease);
             assert_eq!(
                 evidence.facts(),
@@ -4234,7 +4115,7 @@ attestation_version = 3
         let mut invoke = fixture.params();
         invoke.authoritative_amount_stroops = 5;
         let GatedResolveOutcome::Resolved { grant: rebound, .. } =
-            resolve_toolset_sign_payment_gated(&invoke).unwrap()
+            resolve_toolset_gated(&invoke).unwrap()
         else {
             panic!("a new resolution binds the new amount")
         };
@@ -4268,6 +4149,7 @@ attestation_version = 3
             stellar_agent_core::approval::ApprovalContext::from_profile("test", &fixture.profile());
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -4297,7 +4179,7 @@ attestation_version = 3
         let mut params = fixture.params();
         params.now_unix_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         params.requirements = requirements;
-        match resolve_toolset_sign_payment_gated(&params).unwrap() {
+        match resolve_toolset_gated(&params).unwrap() {
             GatedResolveOutcome::Resolved { grant, .. } => *grant,
             other => panic!("expected Resolved: {other:?}"),
         }
@@ -4352,8 +4234,8 @@ attestation_version = 3
                 absent_recheck.toolsets_root = &absent;
                 absent_recheck.grant_store_path_override = Some(absent.join("grants.toml"));
                 let errors = [
-                    resolve_toolset_sign_payment_gated(&invoke).unwrap_err(),
-                    resolve_toolset_sign_payment_gated(&absent_invoke).unwrap_err(),
+                    resolve_toolset_gated(&invoke).unwrap_err(),
+                    resolve_toolset_gated(&absent_invoke).unwrap_err(),
                     acquire_toolset_grant_lease(&token, &recheck).unwrap_err(),
                     acquire_toolset_grant_lease(&token, &absent_recheck).unwrap_err(),
                 ];
@@ -4398,7 +4280,7 @@ attestation_version = 3
 
             let lease = acquire_toolset_grant_lease(&token, &fixture.recheck_params()).unwrap();
             assert_eq!(
-                stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(
+                stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence::requirements(
                     &lease
                 ),
                 requirements
@@ -4413,9 +4295,9 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn a_lease_refuses_a_changed_protection_scope() {
-        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
         use stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent;
         use stellar_agent_core::profile::caip2::Caip2::Testnet;
+        use stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence;
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let standard = requirements_for(Testnet, None);
@@ -4440,11 +4322,11 @@ attestation_version = 3
 
             let grants = std::fs::read(fixture.grants_path()).unwrap();
             let rebound = resolve_current(&fixture, to);
-            assert_eq!(rebound.grant_id(), token.grant_id());
+            assert_eq!(rebound.grant.grant_id, token.grant.grant_id);
             assert_eq!(rebound.expires_at_unix_ms(), token.expires_at_unix_ms());
             let lease = acquire_toolset_grant_lease(&rebound, &recheck).unwrap();
             assert_eq!(lease.requirements(), to);
-            assert_eq!(lease.grant().grant_id(), token.grant_id());
+            assert_eq!(lease.grant.grant.grant_id, token.grant.grant_id);
             drop(lease);
             assert_eq!(std::fs::read(fixture.grants_path()).unwrap(), grants);
             assert_eq!(fixture.approval_count(), 0);
@@ -4456,23 +4338,24 @@ attestation_version = 3
     #[cfg(feature = "test-helpers")]
     #[serial_test::serial]
     fn contract_grant_first_invoke_reopen_and_lease() {
-        use stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence;
+        use stellar_agent_core::protected::toolset_grant::ToolsetGrantEvidence;
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let contract = "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ";
         let mut params = fixture.params();
         params.authoritative_destination = contract;
         assert!(matches!(
-            resolve_toolset_sign_payment_gated(&params).unwrap(),
+            resolve_toolset_gated(&params).unwrap(),
             GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
         ));
         fixture.record_grant();
         assert!(matches!(
-            resolve_toolset_sign_payment_gated(&params).unwrap(),
+            resolve_toolset_gated(&params).unwrap(),
             GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
         ));
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -4505,12 +4388,11 @@ attestation_version = 3
                 _ => changed.authoritative_amount_stroops = 11,
             }
             assert!(matches!(
-                resolve_toolset_sign_payment_gated(&changed).unwrap(),
+                resolve_toolset_gated(&changed).unwrap(),
                 GatedResolveOutcome::FirstInvokeApprovalRequired { .. }
             ));
         }
-        let GatedResolveOutcome::Resolved { grant, .. } =
-            resolve_toolset_sign_payment_gated(&params).unwrap()
+        let GatedResolveOutcome::Resolved { grant, .. } = resolve_toolset_gated(&params).unwrap()
         else {
             panic!("C grant resolves");
         };
@@ -4587,7 +4469,7 @@ attestation_version = 3
             matches!(error, ToolsetRuntimeError::GrantChanged),
             "{error:?}"
         );
-        assert_eq!(fixture.resolve().grant_id(), replacement.grant_id);
+        assert_eq!(fixture.resolve().grant.grant_id, replacement.grant_id);
 
         // Revoked.
         let mut store = ToolsetGrantStore::open(fixture.grants_path(), 0).unwrap();
@@ -4737,7 +4619,7 @@ attestation_version = 3
         std::fs::remove_file(&sidecar).unwrap();
         std::fs::remove_file(&root_lock).unwrap();
         let again = fixture.resolve();
-        assert_eq!(again.grant_id(), token.grant_id());
+        assert_eq!(again.grant.grant_id, token.grant.grant_id);
         assert!(sidecar.is_file() && root_lock.is_file());
         assert_eq!(std::fs::read(&grants).unwrap(), stored);
         fixture.recheck(&token).unwrap();
@@ -4768,7 +4650,7 @@ attestation_version = 3
             })
         };
         let lease = acquire(&[expiry - 1, expiry - 1]).unwrap();
-        assert_eq!(lease.grant().expires_at_unix_ms(), expiry);
+        assert_eq!(lease.grant.expires_at_unix_ms(), expiry);
         drop(lease);
         for (samples, case) in [
             (&[expiry][..], "at expiry"),
@@ -4814,7 +4696,7 @@ attestation_version = 3
             );
             seen.set(true);
         })));
-        let outcome = resolve_toolset_sign_payment_gated(&fixture.params());
+        let outcome = resolve_toolset_gated(&fixture.params());
         BEFORE_FIRST_INVOKE_QUEUE.set(None);
         assert!(matches!(
             outcome.unwrap(),
@@ -4841,6 +4723,7 @@ attestation_version = 3
     ) -> Result<ToolsetGrant, ToolsetRuntimeError> {
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &pin.install_id,
             &pin.version,
@@ -5150,7 +5033,7 @@ attestation_version = 3
             peer.release();
             *record.borrow_mut() = Some((held, grant_writer, root_writer, peer.finish()));
         })));
-        let outcome = resolve_toolset_sign_payment_gated(&fixture.params());
+        let outcome = resolve_toolset_gated(&fixture.params());
         BEFORE_FIRST_INVOKE_QUEUE.set(None);
         let (held, grant_writer, root_writer, (status, report)) =
             seen.take().expect("the resolver reaches the queue hook");

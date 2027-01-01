@@ -105,7 +105,10 @@ async fn failed_result_error_for_case(
     )
     .await
     {
-        Err(err) => err,
+        Err(err) => {
+            super::assert_sent(&err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
+            err
+        }
         Ok(ok) => {
             panic!("case {case}: expected submit_transaction_and_wait error, got Ok({ok:?})")
         }
@@ -273,7 +276,10 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
         let err = failed_result_error_for_case(case.name, &envelope, xdr_b64).await;
 
         assert!(
-            matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
+            matches!(
+                err.inner(),
+                WalletError::Ledger(LedgerError::OpFailed { .. })
+            ),
             "case {}: must map to OpFailed; got: {err:?}",
             case.name
         );
@@ -289,7 +295,7 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
             ForbiddenOuterMapping::SequenceNumberStale => {
                 assert!(
                     !matches!(
-                        err,
+                        err.inner(),
                         WalletError::Submission(SubmissionError::SequenceNumberStale)
                     ),
                     "case {}: must NOT map to SequenceNumberStale; got: {err:?}",
@@ -299,7 +305,7 @@ async fn get_failed_outer_unit_variants_map_to_op_failed() {
             ForbiddenOuterMapping::TxMalformed => {
                 assert!(
                     !matches!(
-                        err,
+                        err.inner(),
                         WalletError::Submission(SubmissionError::TxMalformed { .. })
                     ),
                     "case {}: must NOT produce SubmissionError::TxMalformed; got: {err:?}",
@@ -386,11 +392,12 @@ async fn inner_code_for(
     .await
     .unwrap_err();
 
-    match err {
+    super::assert_sent(&err, envelope.envelope_xdr(), Some(envelope.tx_hash_hex()));
+    match err.inner() {
         WalletError::Submission(SubmissionError::FeeBumpInnerRejected {
             inner_result_code,
             ..
-        }) => inner_result_code,
+        }) => inner_result_code.clone(),
         other => panic!("expected FeeBumpInnerRejected; got: {other:?}"),
     }
 }
@@ -673,7 +680,7 @@ async fn success_with_none_signer_kind_forwarded() {
 /// Payment(SrcNotAuthorized) and Payment(NotAuthorized) and Payment(LineFull)
 /// and Payment(NoIssuer) fall into the `other` arm of map_operation_result,
 /// mapping to LedgerError::OpFailed with op="Payment".
-/// Payment(Success) is similarly unexpected in a FAILED response.
+/// Payment(Success) alone in a FAILED response reaches the all-success fallback.
 #[tokio::test]
 async fn get_failed_payment_line_full_maps_to_op_failed_payment() {
     use stellar_xdr::{
@@ -700,7 +707,7 @@ async fn get_failed_payment_line_full_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(LineFull) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -735,7 +742,7 @@ async fn get_failed_payment_no_issuer_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(NoIssuer) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -770,7 +777,7 @@ async fn get_failed_payment_src_not_authorized_maps_to_op_failed_payment() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "Payment"
         ),
         "Payment(SrcNotAuthorized) must map to OpFailed(op='Payment'); got: {err:?}"
@@ -778,11 +785,9 @@ async fn get_failed_payment_src_not_authorized_maps_to_op_failed_payment() {
     assert_eq!(err.code(), "ledger.op_failed");
 }
 
-/// A TxFailed result whose first op is a non-Payment operation result (the
-/// catch-all `other` arm in map_operation_result) maps to
-/// LedgerError::OpFailed with op="unknown".
+/// No operation failed, so there is no operation to name.
 #[tokio::test]
-async fn get_failed_non_payment_op_inner_maps_to_op_failed_unknown() {
+async fn get_failed_with_only_successful_operations_names_no_operation() {
     use stellar_xdr::{
         ChangeTrustResult, Limits, OperationResult, OperationResultTr, TransactionResult,
         TransactionResultExt, TransactionResultResult, VecM, WriteXdr,
@@ -790,8 +795,6 @@ async fn get_failed_non_payment_op_inner_maps_to_op_failed_unknown() {
 
     let envelope = build_signed_envelope(6004);
 
-    // ChangeTrust is a non-Payment OpInner variant; falls into the catch-all
-    // `other` arm of map_operation_result.
     let ops: VecM<OperationResult> = vec![OperationResult::OpInner(
         OperationResultTr::ChangeTrust(ChangeTrustResult::Success),
     )]
@@ -809,10 +812,76 @@ async fn get_failed_non_payment_op_inner_maps_to_op_failed_unknown() {
 
     assert!(
         matches!(
-            &err,
+            err.inner(),
             WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "unknown"
         ),
-        "non-Payment OpInner must map to OpFailed(op='unknown'); got: {err:?}"
+        "a successful operation cannot name the failure; got: {err:?}"
     );
     assert_eq!(err.code(), "ledger.op_failed");
+}
+
+/// A failed ChangeTrust reaches the catch-all arm of map_operation_result.
+#[tokio::test]
+async fn get_failed_change_trust_malformed_names_change_trust() {
+    use stellar_xdr::{
+        ChangeTrustResult, Limits, OperationResult, OperationResultTr, TransactionResult,
+        TransactionResultExt, TransactionResultResult, VecM, WriteXdr,
+    };
+
+    let envelope = build_signed_envelope(6006);
+
+    let ops: VecM<OperationResult> = vec![OperationResult::OpInner(
+        OperationResultTr::ChangeTrust(ChangeTrustResult::Malformed),
+    )]
+    .try_into()
+    .unwrap();
+    let xdr_b64 = TransactionResult {
+        fee_charged: 100,
+        result: TransactionResultResult::TxFailed(ops),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+
+    let err = failed_result_error(&envelope, xdr_b64).await;
+
+    assert!(
+        matches!(
+            err.inner(),
+            WalletError::Ledger(LedgerError::OpFailed { op, result_code })
+                if op == "ChangeTrust" && result_code == "OpInner(ChangeTrust(Malformed))"
+        ),
+        "ChangeTrust(Malformed) must map to OpFailed with its result code; got: {err:?}"
+    );
+    assert_eq!(err.code(), "ledger.op_failed");
+}
+
+/// A failed transaction whose first payment succeeded and second was
+/// underfunded reports the underfunded payment, not the first result.
+#[tokio::test]
+async fn get_failed_after_successful_payment_maps_to_insufficient_balance() {
+    use stellar_xdr::{
+        Limits, OperationResult, OperationResultTr, PaymentResult, TransactionResult,
+        TransactionResultExt, TransactionResultResult, VecM, WriteXdr,
+    };
+
+    let envelope = build_signed_envelope(6005);
+
+    let ops: VecM<OperationResult> = vec![
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Success)),
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded)),
+    ]
+    .try_into()
+    .unwrap();
+    let xdr_b64 = TransactionResult {
+        fee_charged: 100,
+        result: TransactionResultResult::TxFailed(ops),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+
+    let err = failed_result_error(&envelope, xdr_b64).await;
+
+    assert_eq!(err.code(), "ledger.insufficient_balance", "{err:?}");
 }

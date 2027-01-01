@@ -1,11 +1,10 @@
-//! The opening protection of one submission exposure: the hold or receipt
-//! that a status lookup, a reconciliation pass or an operator clear selects.
+//! The opening protection of one submission exposure: the hold or receipt that a
+//! status lookup, a reconciliation pass or an operator clear selects.
 //!
-//! A hold stores its chain scope, an optional witness anchor and its
-//! submission identity, and no protection setting; a receipt is display data.
-//! The classification therefore reads only authenticated facts of one window
-//! image and the profile's stored protection, and it is fail-closed: an
-//! unlinked testnet exposure is ordinary only when nothing shows protection.
+//! A hold stores no protection setting, and a receipt is display data. The
+//! classification therefore reads only authenticated facts of one window image
+//! and the profile's stored protection. It fails closed: an unlinked testnet
+//! exposure is ordinary only when nothing shows protection.
 
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::schema::Profile;
@@ -14,21 +13,32 @@ use super::WindowStoreError;
 use super::operations::{linked_provenance, retains_protected_provenance};
 use super::store::{ChainScope, PersistedWindowStore, WireFile, collect_pending};
 
-/// What authenticated storage establishes about the protection an exposure
-/// opened under. It grants no signing, submission or release authority.
+/// What authenticated storage establishes about the protection an exposure opened
+/// under. It grants no signing, submission or release authority.
+///
+/// The rule, in order:
+///
+/// 1. The provenance of the operation whose attempt exposed the transaction and
+///    names the envelope. Provenance that is invalid or names another chain is
+///    ambiguous.
+/// 2. Without such an operation, a mainnet exposure is protected.
+/// 3. A testnet exposure is standard when nothing shows protection.
+/// 4. Any other exposure is ambiguous.
+///
+/// Each of these shows protection:
+///
+/// - protected current requirements;
+/// - a stored profile file that is protected or unreadable;
+/// - a retained record of protected or invalid provenance;
+/// - an authorization without an operation link;
+/// - a recovery subject of the same transaction;
+/// - a witness anchor on the exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposureOrigin {
-    /// Linked operation provenance establishes the opening requirements
-    /// when its exposed attempt names the envelope and matches the chain.
-    /// Unlinked mainnet exposure is protected. Unlinked testnet exposure is
-    /// standard only without protection evidence.
+    /// The requirements the exposure opened under.
     Established(ProtectionRequirements),
-    /// An unlinked testnet exposure whose profile, stored profile file,
-    /// window or witness anchor shows protection.
-    /// Invalid linked provenance or a different chain also leaves the opening
-    /// setting unknown, preventing legacy settlement and new operator clears.
-    /// With `--acknowledge`, receipt clear can finish a clear already recorded
-    /// for the envelope in authenticated audit history, subject to untimed-exposure acknowledgements.
+    /// The opening setting is unknown. Legacy settlement and a new operator
+    /// clear refuse, since either could release a protected exposure.
     Ambiguous,
 }
 
@@ -41,11 +51,8 @@ impl ExposureOrigin {
 }
 
 impl PersistedWindowStore {
-    /// Classifies the exposure of `tx_hash` under the envelope
-    /// `envelope_hash`, from one authenticated read of the window.
-    ///
-    /// A hold whose reservation the window still holds contributes its
-    /// witness anchor. See [`ExposureOrigin`] for the rule.
+    /// Classifies the exposure of `tx_hash` under the envelope `envelope_hash`, from
+    /// one authenticated read of the window.
     ///
     /// # Errors
     ///
@@ -68,20 +75,8 @@ impl PersistedWindowStore {
         Ok(self.classify_exposure(wire.as_ref(), profile, tx_hash, envelope_hash, anchored))
     }
 
-    /// The one classification of an exposure's opening protection, over the
-    /// verified image `wire` of the profile's window.
-    ///
-    /// 1. An operation attempt that exposed `tx_hash` and names
-    ///    `envelope_hash` gives its stored provenance; one outside the
-    ///    window's chain or invalid is ambiguous.
-    /// 2. Otherwise a mainnet exposure is protected.
-    /// 3. Otherwise testnet exposure requires the absence of protection evidence
-    ///    to be ordinary. Current requirements must be standard, and stored
-    ///    profile evidence must show no protection; an unreadable file is conservative.
-    ///    No retained operation, tombstone or approval may have protected or
-    ///    invalid provenance. No authorization may lack an operation link. The exposure must
-    ///    also carry no witness anchor (`anchored`).
-    /// 4. Every other exposure is ambiguous.
+    /// [`Self::exposure_origin`] over the verified image `wire`. `anchored` says
+    /// whether the exposure carries a witness anchor.
     pub(super) fn classify_exposure(
         &self,
         wire: Option<&WireFile>,
@@ -90,9 +85,32 @@ impl PersistedWindowStore {
         envelope_hash: &str,
         anchored: bool,
     ) -> ExposureOrigin {
+        ExposureOrigin::classify(
+            wire,
+            profile,
+            self.stored_protection_evidence(profile),
+            tx_hash,
+            envelope_hash,
+            anchored,
+        )
+    }
+}
+
+impl ExposureOrigin {
+    /// [`PersistedWindowStore::classify_exposure`] for a caller that already read the
+    /// stored-profile evidence.
+    pub(super) fn classify(
+        wire: Option<&WireFile>,
+        profile: &Profile,
+        stored_protection: bool,
+        tx_hash: &str,
+        envelope_hash: &str,
+        anchored: bool,
+    ) -> Self {
         let chain = profile.chain_id;
+        let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
         let linked = wire
-            .zip(stellar_agent_core::hex::decode_hex32(tx_hash).ok())
+            .zip(hash)
             .and_then(|(wire, hash)| linked_provenance(wire, &hash, envelope_hash));
         if let Some(stored) = linked {
             return match stored.requirements() {
@@ -106,13 +124,17 @@ impl PersistedWindowStore {
             return ExposureOrigin::Established(profile.protection_requirements());
         }
         let evidence = profile.protection_requirements().is_protected()
-            || self.stored_protection_evidence(profile)
+            || stored_protection
             || wire.is_some_and(|wire| {
                 retains_protected_provenance(wire)
                     || wire
                         .authorizations
                         .iter()
                         .any(|authorization| authorization.operation.is_none())
+                    || wire
+                        .detached_recovery
+                        .iter()
+                        .any(|subject| Some(subject.tx_hash) == hash)
             })
             || anchored;
         if evidence {

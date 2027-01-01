@@ -1,84 +1,47 @@
-//! Typed value descriptor consumed by the value-policy criteria.
+//! Typed value descriptor that the value criteria read.
 //!
-//! [`ValueClass`] describes what a tool call does to on-chain value. It is
-//! DERIVED at the dispatch gate from the same authoritative source the tool
-//! signs from — never from raw agent args that are not also signed (see the
-//! design's derivation-point invariant). Value criteria read the typed
-//! [`ValueLeg`]s out of [`crate::policy::v1::EvalContext::value`] rather than
-//! pattern-matching hard-coded tool names against `args`.
-//!
-//! # Type reuse
-//!
-//! The `asset` and `destination` fields of [`ValueLeg`] are `String`, reusing
-//! the representation the criteria already use: an asset is the canonical
-//! policy asset id (`"native"` for XLM, or `"CODE:GISSUER"` for a classic
-//! asset / a SAC C-strkey), and a destination is the raw G-/C-strkey (or a
-//! home-domain string) the counterparty criteria already compare. No parallel
-//! asset/counterparty value types are introduced; the canonical asset id is
-//! produced by [`crate::policy::v1::value::asset_normalise`], which is the single normalisation both the
-//! derivation site and the criteria share so their comparisons cannot drift.
+//! [`ValueClass`] describes what a tool call does to on-chain value, so the
+//! criteria share one classification of its movements. A commit call
+//! derives it from the arguments bound to the signed envelope. A simulate call
+//! derives it from the caller's arguments and signs nothing.
 
 use serde_json::Value;
 
 use crate::envelope_decode::ClassicMemo;
 use crate::policy::v1::EvalContext;
+use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::InnerOpDescriptor;
-use crate::policy::v1::criteria::amount_extract::resolve_pay_or_create_account_stroops;
+use crate::policy::v1::criteria::amount_extract::{
+    AmountTool, resolve_pay_or_create_account_stroops,
+};
 use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
 use crate::policy::{DenyReason, ToolValueKind};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ValueClass
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What a tool call does to on-chain value.
-///
-/// Populated at the dispatch gate from the same bytes the tool signs. Value
-/// criteria consult this instead of reading value fields out of `args` by
-/// string key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueClass {
-    /// Moves no on-chain value (reads, quotes, status, message-sign/verify,
-    /// `get_*`). Value criteria are not-applicable by construction and return
-    /// `Ok(None)`.
+    /// No value effect was derived. Value criteria do not apply to a read-only
+    /// tool. For a single call of a tool that moves value, [`classify_value`]
+    /// turns this into a denial.
     ReadOnly,
-    /// Moves value; the dispatch site resolved the concrete effect(s).
+    /// Moves value with these resolved effects.
     Value(ValueEffects),
-    /// Signs caller-supplied / opaque material whose value effect the dispatch
-    /// site cannot resolve (sign arbitrary transaction / auth-entry XDR). Value
-    /// criteria cannot size it.
+    /// Signs material whose value effect the dispatch site cannot resolve, so
+    /// no criterion can size it.
     Opaque(OpaqueReason),
 }
 
 impl ValueClass {
-    /// Constructs a [`ValueClass::Value`] from a single [`ValueLeg`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::value::{ActionKind, ValueClass, ValueLeg};
-    ///
-    /// let vc = ValueClass::single(ValueLeg {
-    ///     kind: ActionKind::Payment,
-    ///     amount: Some(1_000_000),
-    ///     asset: Some("native".into()),
-    ///     destination: Some("GAAA".into()),
-    /// });
-    /// assert!(matches!(vc, ValueClass::Value(_)));
-    /// ```
+    /// Constructs a [`ValueClass::Value`] from one [`ValueLeg`].
     #[must_use]
     pub fn single(leg: ValueLeg) -> Self {
         Self::Value(ValueEffects::single(leg))
     }
 
-    /// Returns the sole value leg when this is a [`ValueClass::Value`] carrying
-    /// exactly one leg; `None` otherwise (`ReadOnly`, `Opaque`, or a
-    /// multi-leg effect).
+    /// Returns the leg of a [`ValueClass::Value`] with exactly one leg.
     ///
-    /// Single-shot classic tools (`stellar_pay` / `stellar_create_account`)
-    /// carry exactly one leg; their value criteria read it through this
-    /// accessor. Multi-leg effects (vault deposits, batched requests) are aggregated per-asset by
-    /// the criteria that consume them and do not use this accessor.
+    /// A path payment has a second, informational leg, so it returns `None`. A
+    /// caller must not read `None` as "moves no value".
     #[must_use]
     pub fn sole_value_leg(&self) -> Option<&ValueLeg> {
         match self {
@@ -88,47 +51,26 @@ impl ValueClass {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ValueEffects
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The concrete value effect(s) of a single tool call.
+/// The value effects of one tool call, as one leg per movement.
 ///
-/// One tool call may move value on several legs (a lending request batch
-/// carries several entries; a vault deposit carries `Vec<amounts_desired>` per
-/// asset). Value criteria aggregate per-asset across legs.
-///
-/// # Invariant
-///
-/// `legs` is non-empty whenever a [`ValueEffects`] is wrapped in
-/// [`ValueClass::Value`]. A value-moving call always has at least one leg; an
-/// empty [`ValueEffects`] is a construction bug. Use [`ValueEffects::single`]
-/// or [`ValueEffects::new`], which document and (in debug builds) assert the
-/// invariant.
-///
-/// # Carried facts
-///
-/// [`Self::memo`] is the memo the signed transaction carries, set by the
-/// dispatch site from the same source as the legs. [`Self::recipient_class`]
-/// is the class the evaluation assigned to the recipients; the engine attaches
-/// it to the effects of a permitted decision, so accounting reads the class
-/// the gate decided with and never classifies again.
+/// A call can move value on several legs; the criteria sum them per asset. The
+/// legs must not be empty, because a call without legs passes every criterion
+/// that iterates over them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueEffects {
-    /// The per-leg effects. Non-empty for a [`ValueClass::Value`].
+    /// The per-leg effects. Code that sets them must keep them non-empty.
     pub legs: Vec<ValueLeg>,
     memo: Option<ClassicMemo>,
     recipient_class: Option<RecipientClass>,
 }
 
 impl ValueEffects {
-    /// Constructs a [`ValueEffects`] from a non-empty leg vector.
+    /// Constructs the effects from a non-empty leg vector.
     ///
     /// # Panics
     ///
-    /// Debug-asserts that `legs` is non-empty. In release builds an empty
-    /// vector is accepted structurally, but the non-empty invariant is part of
-    /// the type's contract and callers must uphold it.
+    /// Panics in a debug build when `legs` is empty. A release build accepts
+    /// the empty vector, so the caller must uphold the invariant.
     #[must_use]
     pub fn new(legs: Vec<ValueLeg>) -> Self {
         debug_assert!(
@@ -156,24 +98,9 @@ impl ValueEffects {
 
     /// Returns the effects with the transaction's memo set.
     ///
-    /// `None` means the dispatch site supplied no memo fact; the
-    /// `memo_binding` criterion refuses a bound payment without one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope_decode::ClassicMemo;
-    /// use stellar_agent_core::policy::v1::value::{ActionKind, ValueEffects, ValueLeg};
-    ///
-    /// let effects = ValueEffects::single(ValueLeg {
-    ///     kind: ActionKind::Payment,
-    ///     amount: Some(1),
-    ///     asset: Some("native".into()),
-    ///     destination: None,
-    /// })
-    /// .with_memo(Some(ClassicMemo::Id(7)));
-    /// assert_eq!(effects.memo(), Some(&ClassicMemo::Id(7)));
-    /// ```
+    /// The memo must come from the same source as the legs. `None` means that
+    /// the dispatch site knows no memo, and `memo_binding` then refuses a
+    /// payment to a bound destination.
     #[must_use]
     pub fn with_memo(mut self, memo: Option<ClassicMemo>) -> Self {
         self.memo = memo;
@@ -188,6 +115,10 @@ impl ValueEffects {
     }
 
     /// Returns the effects with the evaluated recipient class set.
+    ///
+    /// The engine sets the class of a permitted decision, so the accounting of
+    /// a single call uses the class that the decision used. The accounting of a
+    /// bundle classifies each inner again.
     #[must_use]
     pub fn with_recipient_class(mut self, class: Option<RecipientClass>) -> Self {
         self.recipient_class = class;
@@ -203,38 +134,26 @@ impl ValueEffects {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ValueLeg
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// One value-moving leg of a tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueLeg {
     /// The kind of on-chain action this leg performs.
     pub kind: ActionKind,
-    /// The debit amount in stroops / raw SAC units.
+    /// The amount in stroops, or in the smallest unit of a contract token.
     ///
-    /// `None` only for kinds that move no debit (e.g. an inbound `Claim`), or
-    /// when the dispatch site could not resolve the amount. Held as `i128`
-    /// internally; the decimal-string wire encoding is used only at the wire
-    /// boundary.
+    /// `None` when the leg moves no known amount, such as a claim, or when the
+    /// dispatch site could not resolve it. A criterion that sizes a debit leg
+    /// refuses it without an amount.
     pub amount: Option<i128>,
-    /// The canonical policy asset id: `"native"` for XLM, or `"CODE:GISSUER"`
-    /// / a SAC C-strkey for a non-native asset. Produced by [`crate::policy::v1::value::asset_normalise`].
+    /// The asset as [`asset_normalise`] returns it: `"native"`,
+    /// `"CODE:GISSUER"`, or a contract address. `None` for a claim, for a pool
+    /// share trustline, and for an unresolved asset.
     pub asset: Option<String>,
-    /// The counterparty this leg moves value to: a raw G-/C-strkey, or a
-    /// home-domain string, matching what the counterparty criteria compare.
+    /// The recipient as a G, M, C, or W strkey.
     pub destination: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ActionKind
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The kind of on-chain action a [`ValueLeg`] performs.
-///
-/// `#[non_exhaustive]`: new kinds are added as tools are migrated onto the
-/// descriptor. Consumers match with a wildcard arm.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
@@ -242,39 +161,23 @@ pub enum ActionKind {
     Payment,
     /// A create-account operation (`stellar_create_account`).
     AccountCreation,
-    /// Claiming a claimable balance (inbound; typically no debit leg).
+    /// Claiming a claimable balance, which brings funds in.
     Claim,
     /// A change-trust (trustline) operation.
     Trustline,
-    /// A DEX path-payment / manage-offer trade. The debit leg carries the
-    /// send asset (the value leaving the wallet).
+    /// A DEX trade. The debit leg carries the asset that leaves the wallet.
     DexTrade,
-    /// A lending-pool supply / repay — value leaving the wallet into a pool
-    /// (a lending protocol's `Supply`, `SupplyCollateral`, `Repay`).
+    /// A supply or repayment to a lending pool.
     Lend,
-    /// A Blend withdrawal or borrow — inbound funds returning to (or advanced
-    /// to) the wallet (Blend `Withdraw`, `WithdrawCollateral`, `Borrow`).
+    /// A withdrawal or a loan from a lending pool, which brings funds in.
     ///
-    /// Not a spendable-balance debit ([`ActionKind::carries_debit`] is `false`),
-    /// so value caps and `minimum_reserve` do not size it. The leg is still
-    /// emitted so the descriptor faithfully records every leg of the call.
-    ///
-    /// # The `Borrow` decision (deliberate)
-    ///
-    /// Value caps bound spendable-balance OUTFLOWS. Borrow proceeds are an
-    /// inflow: they raise the wallet's balance, and they become cap-constrained
-    /// at the moment they are SPENT (that spend is a `Payment`/`DexTrade`/`Lend`
-    /// outflow leg the caps size then). The debt / leverage exposure a borrow
-    /// creates — a liability rather than a balance movement — is a distinct
-    /// criterion class that value caps do not model; the rule-level budget
-    /// (on-chain spending-limit policy) is where that exposure is bounded. The
-    /// invariant is therefore: a borrow is never summed into a value cap at the
-    /// point of borrowing, only when the borrowed value later leaves the wallet.
+    /// A loan is not summed into a value cap when it is taken. The caps count
+    /// the borrowed funds when they leave the wallet. No value criterion bounds
+    /// the debt itself.
     LendWithdraw,
-    /// A vault deposit — value leaving the wallet into the vault.
+    /// A deposit into a vault.
     VaultDeposit,
-    /// A vault withdrawal — inbound funds returning to the wallet. Not a
-    /// spendable-balance debit (see [`ActionKind::LendWithdraw`]).
+    /// A withdrawal from a vault, which brings funds in.
     VaultWithdraw,
     /// An x402 payment.
     X402Payment,
@@ -282,27 +185,20 @@ pub enum ActionKind {
     MppCharge,
     /// A generic Soroban contract invocation that moves value.
     ContractInvoke,
-    /// The destination-side leg of a path payment (`stellar_pay` /
-    /// `stellar_pay_commit` over `PathPaymentStrictReceive` /
-    /// `PathPaymentStrictSend`): informational only, carrying the asset and
-    /// amount the recipient receives (or receives at minimum). Not a
-    /// spendable-balance debit — the wallet's debit is the paired
-    /// [`ActionKind::Payment`] leg sized from the send side. See
-    /// [`carries_debit`](Self::carries_debit).
+    /// What the recipient of a path payment receives, or for a strict send the
+    /// least amount.
+    ///
+    /// The wallet's debit is the paired [`ActionKind::Payment`] leg, which
+    /// carries the send side. Caps skip this leg, but `asset_allowlist` checks
+    /// its asset.
     PathPaymentReceive,
 }
 
 impl ActionKind {
-    /// Whether a leg of this kind reduces the wallet's spendable balance — an
-    /// outflow that value caps and `minimum_reserve` should size.
+    /// Whether a leg of this kind takes funds out of the wallet.
     ///
-    /// `false` for inbound / no-value kinds: [`ActionKind::Claim`] (inbound
-    /// claimable balance), [`ActionKind::Trustline`] (a trust-line change moves
-    /// no value), [`ActionKind::LendWithdraw`] (Blend withdrawal/borrow returns
-    /// funds), and [`ActionKind::VaultWithdraw`] (vault redemption returns
-    /// funds). A debit-carrying leg with a `None` amount is unresolvable and a
-    /// value criterion refuses it; a non-debit leg with a `None` amount is
-    /// legitimately skipped.
+    /// Caps and budgets skip every other leg. `minimum_reserve` adds no amount
+    /// for one, but it counts the reserve of a trustline leg.
     #[must_use]
     pub fn carries_debit(self) -> bool {
         match self {
@@ -324,28 +220,21 @@ impl ActionKind {
 }
 
 impl ValueLeg {
-    /// Whether this leg is a native-XLM debit — a debit-carrying leg
-    /// ([`ActionKind::carries_debit`]) whose asset is the canonical `"native"`.
+    /// Whether this leg takes native XLM out of the wallet.
     ///
-    /// This network-free predicate recognizes native aliases. Account balance
-    /// criteria also recognize the native asset contract on their network.
+    /// The asset contract of XLM on the network of `network_passphrase` counts
+    /// as native.
     #[must_use]
-    pub fn is_native_debit(&self) -> bool {
+    pub fn is_native_debit(&self, network_passphrase: &str) -> bool {
         self.kind.carries_debit()
             && self
                 .asset
                 .as_deref()
-                .is_some_and(|a| asset_normalise(a) == "native")
+                .is_some_and(|asset| assets_equivalent(asset, "native", network_passphrase))
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// OpaqueReason
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Why a tool call's value effect cannot be resolved by the dispatch site.
-///
-/// `#[non_exhaustive]`: new opaque-signing shapes may be added.
+/// Why the dispatch site cannot resolve the value effect of a call.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpaqueReason {
@@ -353,24 +242,15 @@ pub enum OpaqueReason {
     UnvaluedContractCall,
     /// A wallet-authorized multicall call whose value effect cannot be sized.
     UnvaluedBundleCall,
-    /// The tool signs a caller-supplied transaction envelope whose value
-    /// effect the wallet does not decode (`sep43_sign_transaction`,
-    /// `sep43_sign_and_submit_transaction`; also the CLI `pay`/`claim`
-    /// staged `--sign-only` / `--submit-only` gate when the supplied
-    /// envelope does not decode into a sized shape via
-    /// [`crate::envelope_decode::decode_authoritative_args`]).
+    /// The tool signs a caller-supplied transaction envelope that the wallet
+    /// does not decode into sized effects.
     RawTransactionSignature,
-    /// The tool signs a caller-supplied Soroban authorization entry
-    /// (`sep43_sign_auth_entry`).
+    /// The tool signs a caller-supplied Soroban authorization entry.
     RawAuthEntrySignature,
 }
 
 impl OpaqueReason {
-    /// Stable snake_case wire label, for audit rows and telemetry.
-    ///
-    /// Matches the `#[serde(rename_all = "snake_case")]` convention of the
-    /// audit-log event schema. The match is exhaustive within the defining
-    /// crate so a new variant forces a label here rather than defaulting.
+    /// Stable snake_case label for audit rows and telemetry.
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -382,18 +262,11 @@ impl OpaqueReason {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// asset_normalise
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Normalises an asset identifier to the canonical policy asset id.
+/// Maps the native aliases `"native"` and `"XLM"`, in any ASCII case, to
+/// `"native"` and leaves every other asset unchanged.
 ///
-/// Maps `"native"` / `"XLM"` (case-insensitively) to `"native"`; leaves a
-/// non-native `"CODE:GISSUER"` (or a SAC C-strkey) verbatim so allowlist and
-/// cap matching compares byte-for-byte. This is the single normalisation
-/// shared by the descriptor derivation and the value criteria; keeping one
-/// implementation is what makes the derived asset comparable to the
-/// criterion-configured asset.
+/// The result does not equate a classic asset with its asset contract;
+/// [`crate::policy::v1::asset_equivalence::assets_equivalent`] does.
 #[must_use]
 pub fn asset_normalise(asset: &str) -> String {
     if asset.eq_ignore_ascii_case("native") || asset.eq_ignore_ascii_case("xlm") {
@@ -403,42 +276,28 @@ pub fn asset_normalise(asset: &str) -> String {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// derive_value_class
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Derives a [`ValueClass`] for a tool call from `(tool_name, args)`.
+/// Derives the value class of a tool call from its arguments.
 ///
-/// This is the single derivation point for the classic tools whose value is
-/// fully described by their args: `stellar_pay` / `stellar_create_account`
-/// (debit legs), `stellar_claim` / `stellar_trustline` (non-debit legs), and
-/// their two-phase `_commit` twins. The pay/create amount is resolved from the
-/// SAME resolved-key logic the value criteria use
-/// (`resolve_pay_or_create_account_stroops`); on the commit path `args` is
-/// the HMAC-bound `authoritative_args`, so the derived leg is transitively bound
-/// to the signed envelope.
+/// This covers the classic tools, whose arguments describe the whole effect,
+/// and the SEP-43 signing tools, which are opaque. At commit time `args` must
+/// be the HMAC-bound arguments, so the legs describe the envelope that is
+/// signed.
 ///
-/// A present-but-unparseable pay/create amount is resolved to `None` here
-/// (rather than a hard error) so the derivation stays infallible and does not
-/// fire an error for rules that carry no value criterion. The value criteria
-/// treat a pay/create leg with `amount == None` as unresolvable and deny/error
-/// exactly as the args-read path does.
+/// An amount that does not parse becomes `None` instead of an error, so a rule
+/// without a value criterion is unaffected. A criterion that sizes the leg
+/// refuses it.
 ///
-/// The OpaqueSign tools (`stellar_sep43_*`) derive [`ValueClass::Opaque`] so a
-/// broad value rule denies them fail-closed. Single-shot Soroban tools (DeFi,
-/// x402, MPP charge) cannot be derived from pre-decode args; they resolve their
-/// effects in the handler and gate via
-/// [`PolicyEngine::evaluate_with_value`](crate::policy::PolicyEngine::evaluate_with_value)
-/// instead of this function. Every remaining tool is genuinely read-only and
-/// derives [`ValueClass::ReadOnly`].
+/// Any other tool derives [`ValueClass::ReadOnly`], also a single-shot contract
+/// tool that moves value. Such a tool resolves its effects in its handler and
+/// must use
+/// [`PolicyEngine::evaluate_with_value`](crate::policy::PolicyEngine::evaluate_with_value);
+/// without that, [`classify_value`] denies it.
 #[must_use]
 pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
     let value = match tool_name {
         "stellar_pay" | "stellar_pay_commit" => {
-            let amount = resolve_pay_or_create_account_stroops(tool_name, args, "derive")
-                .ok()
-                .flatten()
-                .map(i128::from);
+            let amount =
+                resolve_pay_or_create_account_stroops(AmountTool::Pay, args).map(i128::from);
             let asset = args
                 .get("asset")
                 .and_then(Value::as_str)
@@ -454,13 +313,10 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
                 destination: destination.clone(),
             };
 
-            // A path-payment envelope carries `dest_asset` /
-            // `dest_amount_stroops` alongside the send-side `asset` /
-            // `amount_stroops` (see `envelope_decode::decode_pay_args`). When
-            // present, surface the destination side as a second, non-debit
-            // informational leg so the descriptor records what the recipient
-            // receives without letting it size a value cap. A plain `Payment`
-            // carries neither field, so it stays single-leg.
+            // Only a path payment carries the destination fields. The receive
+            // leg is not a debit, so a cap sizes the send side alone. The
+            // envelope decoder writes the amount as a string. Other JSON types
+            // supply no amount.
             let dest_amount = args
                 .get("dest_amount_stroops")
                 .and_then(Value::as_str)
@@ -484,9 +340,7 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
             }
         }
         "stellar_create_account" | "stellar_create_account_commit" => {
-            let amount = resolve_pay_or_create_account_stroops(tool_name, args, "derive")
-                .ok()
-                .flatten()
+            let amount = resolve_pay_or_create_account_stroops(AmountTool::CreateAccount, args)
                 .map(i128::from);
             let destination = args
                 .get("destination")
@@ -499,12 +353,8 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
                 destination,
             })
         }
-        // Two-phase classic tools whose leg carries no spendable-balance debit.
-        // `stellar_claim` receives an inbound claimable balance; `stellar_trustline`
-        // changes a trust line. Both are `MovesValue`, so the descriptor must be a
-        // populated `Value` (non-empty) to satisfy the population guard, but the leg
-        // is non-debit (`carries_debit` false), so caps and counterparty checks skip
-        // it. On the commit path `args` is the HMAC-bound authoritative_args.
+        // These tools move value, so they need a leg: without one
+        // [`classify_value`] would deny them. Neither leg is a debit.
         "stellar_claim" | "stellar_claim_commit" => ValueClass::single(ValueLeg {
             kind: ActionKind::Claim,
             amount: None,
@@ -528,10 +378,7 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
                 destination: None,
             })
         }
-        // OpaqueSign tools: the wallet signs caller-supplied material whose value
-        // effect it does not decode. Deriving Opaque here (rather than ReadOnly)
-        // makes a broad value rule deny them fail-closed unless the rule opts in
-        // via allow_opaque_signing.
+        // The wallet does not decode what these tools sign.
         "stellar_sep43_sign_transaction" | "stellar_sep43_sign_and_submit_transaction" => {
             ValueClass::Opaque(OpaqueReason::RawTransactionSignature)
         }
@@ -546,28 +393,23 @@ pub fn derive_value_class(tool_name: &str, args: &Value) -> ValueClass {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// classify_value — the fail-closed gate shared by every value criterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The value-axis verdict a value criterion should act on for a call.
-///
-/// Produced by [`classify_value`], which centralises the fail-closed default so
-/// every value criterion (`per_tx_cap`, `per_period_cap`, `minimum_reserve`,
-/// `counterparty_allowlist`) shares one implementation of the ReadOnly /
-/// Value / Opaque decision.
+/// What a value criterion must do with a call.
 pub enum ValueGate<'a> {
     /// The value criterion does not apply (a genuinely read-only call).
     NotApplicable,
     /// Size the call against these resolved effects.
     Effects(&'a ValueEffects),
-    /// Deny fail-closed: the effect cannot be sized.
+    /// Deny: the effect cannot be sized.
     Deny(DenyReason),
 }
 
-/// Classifies the value axis for a matched value criterion.
-/// Opaque calls refuse in single-call and bundle evaluation. Read-only calls
-/// are not applicable unless a single-call value tool lacks its effects.
+/// Returns the value effects a criterion must check, or the reason there are
+/// none.
+///
+/// An opaque call is denied. So is a single call of a tool that moves value but
+/// has no resolved effects, because a dispatch site that forgot them must not
+/// bypass the criterion. A rule with `allow_opaque_signing` replaces the opaque
+/// class before this check.
 #[must_use]
 pub fn classify_value<'a>(ctx: &'a EvalContext<'_>) -> ValueGate<'a> {
     match &ctx.value {
@@ -603,14 +445,10 @@ pub fn classify_value<'a>(ctx: &'a EvalContext<'_>) -> ValueGate<'a> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// value_class_for_inner
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maps a typed wallet transfer to one value leg.
-/// Generic calls are unsizable. A matched per-call value criterion denies
-/// them unless the rule sets `allow_opaque_signing`. Bundle caps retain
-/// their own rejection of generic calls.
+/// Maps one inner call of a bundle to its value class.
+///
+/// A call other than a recognized token transfer is opaque, so a per-inner
+/// value criterion denies it unless the rule sets `allow_opaque_signing`.
 #[must_use]
 pub fn value_class_for_inner(inner: &InnerOpDescriptor) -> ValueClass {
     match inner {
@@ -626,10 +464,6 @@ pub fn value_class_for_inner(inner: &InnerOpDescriptor) -> ValueClass {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -642,6 +476,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::profile::caip2::TESTNET_PASSPHRASE;
 
     #[test]
     fn read_only_and_value_and_opaque_construct_and_compare() {
@@ -926,15 +761,13 @@ mod tests {
     use crate::profile::schema::Profile;
 
     fn tool_with_kind(name: &'static str, kind: ToolValueKind) -> crate::policy::ToolDescriptor {
-        let mut d = crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
+        crate::policy::ToolDescriptor::from_registration(&McpToolRegistration {
             name,
             destructive_hint: true,
             read_only_hint: false,
             chain_id_required: true,
             value_kind: kind,
-        });
-        d.value_kind = kind;
-        d
+        })
     }
 
     #[test]
@@ -1054,7 +887,10 @@ mod tests {
             asset: Some("XLM".into()),
             destination: None,
         };
-        assert!(native.is_native_debit(), "XLM normalises to native debit");
+        assert!(
+            native.is_native_debit(TESTNET_PASSPHRASE),
+            "XLM normalises to native debit"
+        );
 
         let token = ValueLeg {
             kind: ActionKind::Payment,
@@ -1063,7 +899,7 @@ mod tests {
             destination: None,
         };
         assert!(
-            !token.is_native_debit(),
+            !token.is_native_debit(TESTNET_PASSPHRASE),
             "a token move is not a native debit"
         );
 
@@ -1073,7 +909,10 @@ mod tests {
             asset: Some("native".into()),
             destination: None,
         };
-        assert!(!claim.is_native_debit(), "an inbound claim is not a debit");
+        assert!(
+            !claim.is_native_debit(TESTNET_PASSPHRASE),
+            "an inbound claim is not a debit"
+        );
     }
 
     #[test]

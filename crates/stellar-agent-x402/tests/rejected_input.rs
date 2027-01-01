@@ -16,8 +16,29 @@ fn rejected_input_transfer_addresses() {
             .to_string();
         for (sac, from, to, code, message) in [
             (
+                account.as_str(),
                 "CREDMARKER7",
                 account.as_str(),
+                "x402.invalid_payer_address",
+                "invalid payer address: payer must be a G-strkey",
+            ),
+            (
+                account.as_str(),
+                account.as_str(),
+                "CREDMARKER7",
+                "x402.invalid_recipient_address",
+                "invalid recipient address: pay_to must be a G-, C-, M-, or W-strkey",
+            ),
+            (
+                "CREDMARKER7",
+                account.as_str(),
+                account.as_str(),
+                "x402.invalid_asset_address",
+                "invalid SAC asset address: sac_contract must be a C-strkey",
+            ),
+            (
+                "CREDMARKER7",
+                "CREDMARKER7",
                 account.as_str(),
                 "x402.invalid_asset_address",
                 "invalid SAC asset address: sac_contract must be a C-strkey",

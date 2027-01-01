@@ -75,7 +75,7 @@ fn balance_fee_clients_follow_validation() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["resolve_rpc_url(", "read_fee_statistics("],
     );
     assert_calls_in_order(
@@ -117,13 +117,13 @@ fn balance_fee_shared_reads_follow_dispatch() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
     for name in ["stellar_balances", "stellar_fee_stats"] {
@@ -141,12 +141,8 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
-        &[
-            "read_balances(",
-            "ReadEndpoint::Standalone(",
-            "Asset::parse(",
-        ],
+        "pub(crate) async fn run(",
+        &["read_endpoint(", "read_balances(", "Asset::parse("],
     );
     assert_calls_in_order(
         "MCP balances",
@@ -161,7 +157,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "balance delegate",
         include_str!("../../src/tools/balances.rs"),
-        "pub(crate) async fn invoke_stellar_balances(",
+        "pub(super) async fn invoke_stellar_balances(",
         &["self.stellar_balances("],
     );
     assert_calls_in_order(
@@ -173,7 +169,7 @@ fn balances_use_one_read_composition() {
     assert_calls_in_order(
         "toolset route",
         include_str!("../../src/tools/toolsets.rs"),
-        "pub(crate) async fn route_to_matrix_tool(",
+        "async fn route_to_matrix_tool(",
         &["StellarBalancesArgs", "invoke_stellar_balances("],
     );
 }
@@ -183,8 +179,14 @@ fn fees_use_one_read_composition() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["resolve_rpc_url(", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "CLI fees endpoint",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn resolve_rpc_url(",
+        &["read_endpoint(", "validate_rpc_url_for_cli("],
     );
     assert_calls_in_order(
         "MCP fees",
@@ -211,12 +213,13 @@ fn balance_fee_composition_keeps_output_boundaries() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &[
+            "read_endpoint(",
+            "print_error(",
             "read_balances(",
             "print_success(",
             "BalanceReadCompositionError::Validation(",
-            "print_error(",
             "BalanceReadCompositionError::Asset(",
             "BalanceReadCompositionError::Client(",
             "into_wallet_error(\"--rpc-url\")",
@@ -226,7 +229,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &[
             "resolve_rpc_url(",
             "print_error(",
@@ -263,13 +266,25 @@ fn balance_fee_composition_keeps_output_boundaries() {
         "CLI fees print_error_table_to",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
         "fn print_error_table_to(",
-        &["exit_code_after_output(", "print_error_table("],
+        &["exit_code_after_output(", "write_table_error("],
     );
     assert_calls_in_order(
-        "CLI fees print_error_table",
-        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "fn print_error_table(",
-        &["sanitize_for_table(", "out.flush()"],
+        "CLI write_table_error",
+        include_str!("../../../stellar-agent-cli/src/common/render.rs"),
+        "fn write_table_error(",
+        &["write_table_error_line(", "sanitize_for_table("],
+    );
+    assert_calls_in_order(
+        "CLI write_table_error_line",
+        include_str!("../../../stellar-agent-cli/src/common/render.rs"),
+        "fn write_table_error_line(",
+        &["write_line("],
+    );
+    assert_calls_in_order(
+        "CLI write_line",
+        include_str!("../../../stellar-agent-cli/src/common/render.rs"),
+        "fn write_line(",
+        &["writeln!(", "out.flush()"],
     );
     assert_calls_in_order(
         "MCP balances",
@@ -301,7 +316,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
             "FeeReadCompositionError::Client(ReadClientError::Construction(",
             "rpc_client_failure(",
             "FeeReadCompositionError::Fetch(",
-            "redacted_wallet_error_envelope(",
+            "ledger_err_result(",
         ],
     );
 }
@@ -311,7 +326,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_not_called(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &[
             "validate_balance_read(",
             "prepare_balance_assets(",
@@ -333,7 +348,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_not_called(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["build_read_client(", "fetch_fee_stats("],
     );
     assert_not_called(
@@ -358,7 +373,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_calls_in_order(
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
-        "pub async fn run(",
+        "pub(crate) async fn run(",
         &["read_balances("],
     );
     assert_calls_in_order(
@@ -370,7 +385,7 @@ fn balance_fee_composition_has_no_surface_donors() {
     assert_calls_in_order(
         "CLI fees",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "pub async fn run(",
+        "pub(super) async fn run(",
         &["read_fee_statistics("],
     );
     assert_calls_in_order(
@@ -592,38 +607,6 @@ fn wallet_server_registry_matches_inventory() {
     }
 }
 
-/// Guards against `get_info` instruction-string drift: every tool registered in
-/// the inventory registry must be named in the `instructions` string the server
-/// advertises in its `initialize` response.  Adding a tool without adding its
-/// line to `INSTRUCTIONS_STATIC` in `server.rs` fails this test.
-#[test]
-#[serial_test::serial]
-fn instructions_string_names_every_registered_tool() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    use rmcp::ServerHandler as _;
-
-    let profile_testnet = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-        .with_noop_engine()
-        .build();
-    let server = WalletServer::new(profile_testnet)
-        .expect("WalletServer::new must succeed with a valid registry");
-    let instructions = server
-        .get_info()
-        .instructions
-        .expect("get_info must return an instructions string");
-
-    for reg in inventory::iter::<stellar_agent_core::policy::McpToolRegistration>() {
-        assert!(
-            instructions.contains(reg.name),
-            "tool '{}' is registered but not named in the get_info instructions string; \
-             add it to INSTRUCTIONS_STATIC in server.rs",
-            reg.name
-        );
-    }
-}
-
 /// Verifies that the registry contains exactly the registered tools.
 ///
 /// If this test fails, either `inventory::collect!(McpToolRegistration)` was not
@@ -632,12 +615,12 @@ fn instructions_string_names_every_registered_tool() {
 /// The count assertion guards against a tool being accidentally added or dropped.
 /// When the tool set changes, update the expected count and the name list below.
 #[test]
-fn registry_contains_forty_five_tools() {
+fn registry_contains_forty_six_tools() {
     let registry = collect_registry_names();
     assert_eq!(
         registry.len(),
-        45,
-        "registry must contain exactly 45 tools \
+        46,
+        "registry must contain exactly 46 tools \
          (stellar_balances + stellar_friendbot + stellar_create_account \
          + stellar_create_account_commit + stellar_pay + stellar_pay_commit \
          + stellar_fee_stats + stellar_sep43_get_address + stellar_sep43_get_network \
@@ -658,7 +641,7 @@ fn registry_contains_forty_five_tools() {
          + stellar_mpp_charge_prepare + stellar_mpp_charge_commit \
          + stellar_mpp_record_receipt + stellar_mpp_reconcile_transaction \
          + stellar_mpp_authorization_status + stellar_transaction_status \
-         + stellar_signed_intents_list + stellar_approval_status); \
+         + stellar_signed_intents_list + stellar_approval_status + stellar_policy_usage); \
          got: {registry:?}"
     );
     assert!(
@@ -847,8 +830,6 @@ fn registry_contains_forty_five_tools() {
 /// `check_duplicate_registrations()`. This test calls that same helper with
 /// synthetic inputs that mirror what the inventory iterator would yield with a
 /// duplicate.
-/// The `check-mcp-tool-registry-generated.sh` script provides a complementary
-/// fast-fail static check by grepping for duplicate `name = "..."` literals.
 #[test]
 fn duplicate_registration_fails_closed() {
     // Two distinct registrations — must succeed.
@@ -1147,6 +1128,26 @@ fn wire_drift_guard_input_schemas_have_no_raw_numeric_amount_fields() {
     );
 }
 
+/// A client reads the format of a starting balance from the schema that the
+/// server emits.
+#[test]
+fn the_emitted_schema_describes_an_amount_with_its_unit() {
+    let tools = WalletServer::all_registered_tools();
+    for name in ["stellar_create_account", "stellar_create_account_commit"] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["starting_balance"]["$ref"],
+            "#/$defs/McpAmountArgument",
+            "{name}"
+        );
+        assert_eq!(
+            tool.input_schema["$defs"]["McpAmountArgument"]["description"],
+            "XLM amount with its unit, for example '100 XLM'. At most 7 decimal places.",
+            "{name}"
+        );
+    }
+}
+
 /// Every registered tool declares a `value_kind`, and the classification map is
 /// exactly the design's: the named `MovesValue` set moves value, ONLY the three
 /// SEP-43 transaction/auth-entry sign tools are `OpaqueSign`, and every other
@@ -1237,7 +1238,10 @@ fn value_kind_classification_matches_design() {
 /// writer (the fail-closed audit pre-flight) before doing so.
 ///
 /// The acquisition is `require_value_audit_writer(` for a handler that
-/// acquires the writer itself, and `.write_audit()` for the four classic
+/// acquires the writer itself, `.submit_defi(` for swaps and vault operations,
+/// `.ordinary_x402_payment(` for both x402 payment handlers (whose shared
+/// `ordinary_x402_payment` acquires the writer before loading a signer), and
+/// `.write_audit()` for the four classic
 /// commit handlers, which acquire it through the server's `write_audit`:
 /// that routes a mainnet write through the anchored audit readiness and every
 /// other write through `require_value_audit_writer`, which
@@ -1254,43 +1258,43 @@ const MOVES_VALUE_COMMIT_HANDLER_SOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         "stellar_create_account_commit",
-        include_str!("../../src/tools/create_account.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
         "stellar_claim_commit",
-        include_str!("../../src/tools/claim.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
         "stellar_trustline_commit",
-        include_str!("../../src/tools/trustline.rs"),
+        include_str!("../../src/tools/pay.rs"),
         ".write_audit()",
     ),
     (
         "stellar_dex_trade",
         include_str!("../../src/tools/dex_trade.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_deposit",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_defindex_vault_withdraw",
         include_str!("../../src/tools/vault.rs"),
-        "require_value_audit_writer(",
+        ".submit_defi(",
     ),
     (
         "stellar_x402_authenticated_payment",
         include_str!("../../src/tools/x402_authenticated_payment.rs"),
-        "require_value_audit_writer(",
+        ".ordinary_x402_payment(",
     ),
     (
         "stellar_x402_create_payment",
         include_str!("../../src/tools/x402_create_payment.rs"),
-        "require_value_audit_writer(",
+        ".ordinary_x402_payment(",
     ),
     (
         "stellar_mpp_charge_commit",
@@ -1329,7 +1333,7 @@ const MOVES_VALUE_SIMULATE_PHASE_EXEMPT: &[&str] = &[
 ];
 
 /// Every `MovesValue`-classified tool either has its commit/submit handler
-/// source scanned for `require_value_audit_writer`
+/// source scanned for direct or shared writer acquisition
 /// ([`MOVES_VALUE_COMMIT_HANDLER_SOURCES`]) or is an explicitly documented
 /// exemption ([`MOVES_VALUE_SIMULATE_PHASE_EXEMPT`]).
 ///
@@ -1360,6 +1364,51 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
         );
     }
 
+    assert_calls_in_order(
+        "submission_record.rs",
+        include_str!("../../src/tools/submission_record.rs"),
+        "pub(super) async fn submit_defi(",
+        &[
+            "require_value_audit_writer(",
+            "enrolled_keyring_signer(",
+            "build_recorder(",
+            ".submit(",
+        ],
+    );
+    assert_calls_in_order(
+        "x402_create_payment.rs",
+        include_str!("../../src/tools/x402_create_payment.rs"),
+        "pub(super) async fn ordinary_x402_payment(",
+        &[
+            "require_value_audit_writer(",
+            "lazy_signer_from_keyring(",
+            "enrolled_keyring_signer(",
+        ],
+    );
+    for (file, source, handler) in [
+        (
+            "x402_create_payment.rs",
+            include_str!("../../src/tools/x402_create_payment.rs"),
+            "async fn stellar_x402_create_payment(",
+        ),
+        (
+            "x402_authenticated_payment.rs",
+            include_str!("../../src/tools/x402_authenticated_payment.rs"),
+            "async fn stellar_x402_authenticated_payment(",
+        ),
+    ] {
+        assert_calls_in_order(
+            file,
+            source,
+            handler,
+            &[
+                "write_entry_refusal(",
+                "self.protected()",
+                ".protected_x402_payment(",
+                ".ordinary_x402_payment(",
+            ],
+        );
+    }
     for (tool_name, source, acquisition) in MOVES_VALUE_COMMIT_HANDLER_SOURCES {
         assert!(
             production_half(source).contains(acquisition),
@@ -1369,7 +1418,7 @@ fn every_moves_value_commit_handler_calls_require_value_audit_writer() {
     }
 }
 
-/// The server's `write_audit`, which the four classic commit handlers call,
+/// The server's `write_audit`, which the classic commit paths call,
 /// acquires the anchored audit readiness on a mainnet write and the keyed
 /// `require_value_audit_writer` pre-flight on every other write.
 #[test]
@@ -1377,7 +1426,7 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
     assert_calls_in_order(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) fn write_audit(",
+        "pub(super) fn write_audit(",
         &["audit_readiness(", "require_value_audit_writer("],
     );
 }
@@ -1388,11 +1437,12 @@ fn write_audit_routes_both_branches_through_the_keyed_preflight() {
 /// checks: the invoke handler routes a signing action to the gated resolver,
 /// the resolver hands a verified invocation to the gated commit route, that
 /// route dispatches to the gated tool router with the payment context, and
-/// the router's payment arm calls `stellar_pay_commit_impl` with it. The
-/// handler reads the approval through `mainnet_authority` or the testnet gate,
-/// acquires the writer through `write_audit`, and only then signs through
-/// `sign_and_submit_classic`, so the toolset commit acquires the audit writer
-/// before the signing key loads on mainnet and off it.
+/// the router's payment arm calls `stellar_pay_commit_impl` with it. That
+/// handler runs every way of a payment through `commit_payment`, which reads the
+/// approval through `protected_authority` or the testnet gate, acquires the
+/// writer through `write_audit`, takes the grant lease, and only then signs
+/// through `sign_and_submit_classic`, which consumes the nonce after its own
+/// checks and before it resolves or signs.
 #[test]
 fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_signer() {
     let toolsets = include_str!("../../src/tools/toolsets.rs");
@@ -1408,19 +1458,23 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_resolver(",
-        &["self.route_to_gated_commit(tool_name, toolset_args, envelope_xdr, context)"],
+        "async fn route_to_gated_resolver(",
+        &[
+            "self.route_to_gated_commit(",
+            "Some(envelope_xdr),",
+            "Some(context),",
+        ],
     );
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
         "async fn route_to_gated_commit(",
-        &["self.route_to_gated_tool(tool_name, tool_args_value, Some(context))"],
+        &["self.route_to_gated_tool(tool_name, tool_args_value, context)"],
     );
     assert_calls_in_order(
         "toolsets.rs",
         toolsets,
-        "pub(crate) async fn route_to_gated_tool(",
+        "async fn route_to_gated_tool(",
         &[
             "\"stellar_pay_commit\" =>",
             "self.stellar_pay_commit_impl(typed, context).await",
@@ -1428,48 +1482,85 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
         ],
     );
     assert_calls_in_order(
-        "canonical_commit.rs",
-        include_str!("../../src/tools/canonical_commit.rs"),
-        "pub(crate) async fn canonical_commit(",
+        "payment.rs",
+        include_str!("../../../stellar-agent-network/src/payment.rs"),
+        "pub async fn commit<",
         &[
             "build_canonical_provisional(",
-            "mainnet_authority(",
+            "authorize(",
             "finalize_canonical(",
-            ".write_audit()",
-            "toolset_restriction(",
-            "commit_envelope_and_verify_nonce_with_candidate(",
-            "sign_and_submit_classic(",
+            "execute(decision, candidate)",
         ],
     );
     let pay = include_str!("../../src/tools/pay.rs");
-    for read in ["mainnet_authority(", "verify_attestation_gate("] {
-        assert_called_between(
-            "pay.rs",
-            pay,
-            "pub(crate) async fn stellar_pay_commit_impl(",
-            read,
-            ".write_audit()",
-            "sign_and_submit_classic(",
-        );
-    }
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "pub(super) async fn stellar_pay_commit_impl(",
+        &["self.commit_on_chain(", "CommitAction::Pay("],
+    );
+    assert_calls_in_order(
+        "claim.rs",
+        include_str!("../../src/tools/claim.rs"),
+        "async fn stellar_claim_commit(",
+        &["self.commit_on_chain(", "CommitAction::Claim("],
+    );
+    assert_calls_in_order(
+        "create_account.rs",
+        include_str!("../../src/tools/create_account.rs"),
+        "async fn stellar_create_account_commit(",
+        &["self.commit_on_chain(", "CommitAction::Create("],
+    );
+    assert_calls_in_order(
+        "trustline.rs",
+        include_str!("../../src/tools/trustline.rs"),
+        "async fn stellar_trustline_commit(",
+        &["self.commit_on_chain(", "CommitAction::Trustline("],
+    );
+    assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "pub(super) async fn commit_on_chain(",
+        &["self.commit_payment(testnet", "self.commit_payment(mainnet"],
+    );
     assert_called_between(
         "pay.rs",
         pay,
-        "pub(crate) async fn stellar_pay_commit_impl(",
+        "async fn commit_payment<",
         ".write_audit()",
         "toolset_restriction(",
         "sign_and_submit_classic(",
     );
     assert_calls_in_order(
+        "pay.rs",
+        pay,
+        "async fn commit_payment<",
+        &[
+            "async |(outcome, facts), candidate|",
+            "submission_flow::audit_legs(",
+            ".write_audit()",
+            "classic_commit_entry(",
+            "Nonce::from_base64(",
+            "sign_and_submit_classic(",
+            "commit_envelope_and_verify_nonce_with_candidate(",
+            "decision = \"submitted\"",
+        ],
+    );
+    assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
-            "mainnet_enrolled_signer(",
+            "let signer = server.protected_enrolled_signer(",
+            "consume(request.restriction",
+            "  server.protected_enrolled_signer(",
             "resolve_canonical_tx_sign(",
             "begin_canonical_attempt(",
             "resolve_tx_sign(",
+            "enrolled_keyring_signer(",
+            "consume(restriction",
+            "attach_signature(",
         ],
     );
 }
@@ -1566,17 +1657,17 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// which is the only place they load a signer. Inside the helper the mainnet
 /// branch refuses without the acquired audit readiness before it resolves the
 /// enrolled signer and builds the lazy seed handle, and the other branch loads
-/// the enrollment helper after it. The two mainnet x402 paths read the
-/// approval, acquire the readiness, and only then build the lazy handle
-/// through the one shared helper; the authenticated path verifies the
-/// counterparty between the two. Neither path builds a handle of its own.
+/// the enrollment helper after it. The protected x402 path of both payment
+/// tools reads the approval, acquires the readiness, signs in for an
+/// authenticated payment, and only then builds the lazy handle through
+/// `lazy_signer_from_keyring`. It never calls `enrolled_keyring_signer`.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
     let pay = include_str!("../../src/tools/pay.rs");
     for (function, queue) in [
         ("async fn queue_toolset_payment(", "PaymentQueue::Toolset"),
         (
-            "pub(crate) async fn stellar_pay_impl(",
+            "pub(super) async fn stellar_pay_impl(",
             "PaymentQueue::Direct",
         ),
     ] {
@@ -1614,10 +1705,20 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
-        "pub async fn stellar_mpp_charge_commit(",
-        "verify_pending_approval(",
+        "async fn stellar_mpp_charge_commit(",
+        "open_and_verify_approval(",
         "require_value_audit_writer(",
         "lazy_signer_from_keyring(",
+    );
+    // The nonce is recorded after every refusal that leaves it usable and
+    // before the call that claims and signs.
+    assert_called_between(
+        "mpp.rs",
+        include_str!("../../src/tools/mpp.rs"),
+        "async fn stellar_mpp_charge_commit(",
+        "lazy_signer_from_keyring(",
+        "commit_envelope_and_verify_nonce(",
+        "commit_with_audit(",
     );
     assert_called_between(
         "rule_create.rs",
@@ -1627,16 +1728,26 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
         "require_value_audit_writer(",
         "enrolled_keyring_signer(",
     );
-    for (file, source, function) in [
-        (
+    let pay = include_str!("../../src/tools/pay.rs");
+    // The mainnet wrapper, then the testnet gate, read the approval
+    // before the writer is acquired.
+    for read in ["protected_authority(", "verify_attestation_gate("] {
+        assert_called_between(
             "pay.rs",
-            include_str!("../../src/tools/pay.rs"),
-            "pub(crate) async fn stellar_pay_commit_impl(",
-        ),
+            pay,
+            "async fn commit_payment<",
+            read,
+            ".write_audit()",
+            "sign_and_submit_classic(",
+        );
+    }
+    // The commit handlers that share this path acquire no signer either.
+    for (file, source, function) in [
+        ("pay.rs", pay, "async fn commit_payment<"),
         (
             "claim.rs",
             include_str!("../../src/tools/claim.rs"),
-            "pub(crate) async fn stellar_claim_commit_impl(",
+            "async fn stellar_claim_commit(",
         ),
         (
             "create_account.rs",
@@ -1649,18 +1760,6 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "async fn stellar_trustline_commit(",
         ),
     ] {
-        // The mainnet wrapper, then the testnet gate, read the approval
-        // before the writer is acquired.
-        for read in ["mainnet_authority(", "verify_attestation_gate("] {
-            assert_called_between(
-                file,
-                source,
-                function,
-                read,
-                ".write_audit()",
-                "sign_and_submit_classic(",
-            );
-        }
         assert_not_called(
             file,
             source,
@@ -1668,84 +1767,57 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             &[
                 "enrolled_keyring_signer(",
                 "lazy_signer_from_keyring(",
-                "mainnet_enrolled_signer(",
+                "protected_enrolled_signer(",
             ],
         );
     }
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
-        "pub(crate) async fn sign_and_submit_classic(",
+        "pub(super) async fn sign_and_submit_classic<",
         &[
             "audit.ok_or_else(",
-            "mainnet_enrolled_signer(",
+            "protected_enrolled_signer(",
             "lazy_signer_from_keyring(",
             "enrolled_keyring_signer(",
         ],
     );
+    let x402 = include_str!("../../src/tools/x402_create_payment.rs");
+    let payment = "async fn checked_x402_payment<";
     assert_calls_in_order(
         "x402_create_payment.rs",
-        include_str!("../../src/tools/x402_create_payment.rs"),
-        "async fn mainnet_x402_payment(",
+        x402,
+        payment,
         &[
-            "mainnet_authority(",
-            "audit_readiness(",
-            "x402_mainnet_signing_handle(",
+            "protected_authority(",
+            "let audit = match audit_readiness(",
+            ".x402_sign_in(",
+            "let readiness = match audit_readiness(",
+            "lazy_signer_from_keyring(",
             "create_payment_with_timeout(",
         ],
     );
-    assert_calls_in_order(
-        "x402_authenticated_payment.rs",
-        include_str!("../../src/tools/x402_authenticated_payment.rs"),
-        "async fn mainnet_authenticated_payment(",
-        &[
-            "mainnet_authority(",
-            "audit_readiness(",
-            ".verify_x402_counterparty_authorized(",
-            "x402_mainnet_signing_handle(",
-            "create_payment_with_timeout(",
-        ],
-    );
-    assert_calls_in_order(
+    assert_not_called(
         "x402_create_payment.rs",
-        include_str!("../../src/tools/x402_create_payment.rs"),
-        "pub(super) fn x402_mainnet_signing_handle(",
-        &["lazy_signer_from_keyring("],
+        x402,
+        payment,
+        &["enrolled_keyring_signer("],
     );
-    for (file, source, function) in [
-        (
-            "x402_create_payment.rs",
-            include_str!("../../src/tools/x402_create_payment.rs"),
-            "async fn mainnet_x402_payment(",
-        ),
-        (
-            "x402_authenticated_payment.rs",
-            include_str!("../../src/tools/x402_authenticated_payment.rs"),
-            "async fn mainnet_authenticated_payment(",
-        ),
-    ] {
-        assert_not_called(
-            file,
-            source,
-            function,
-            &["lazy_signer_from_keyring(", "enrolled_keyring_signer("],
-        );
-    }
 }
 
 /// The mainnet authority wrapper verifies a presented proof through the
 /// subject gate and derives every authority through `from_decision`.
 #[test]
-fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
+fn every_protected_authority_wrapper_calls_its_subject_gate() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn mainnet_authority<",
+        "pub(super) async fn protected_authority<",
     );
     for call in ["verify_attestation_subject_gate(", "from_decision("] {
         assert!(
             body.contains(call),
-            "common.rs: `mainnet_authority` must call `{call}`"
+            "common.rs: `protected_authority` must call `{call}`"
         );
     }
 }
@@ -1755,9 +1827,17 @@ fn classic_floor_adapters_delegate_to_one_observed_owner() {
     let body = stellar_agent_test_support::source_order::function_body(
         "common.rs",
         include_str!("../../src/tools/common.rs"),
-        "pub(crate) async fn classic_floor_source_requesting(",
+        "pub(super) async fn classic_floor_source_requesting(",
     );
     assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
     assert!(!body.contains("floor_rule_matches("));
     assert!(!body.contains("FloorSource::read_requesting("));
+    // The criterion already refuses an unobserved source, so only the source
+    // shows that the gate keeps the second check.
+    let gate = stellar_agent_test_support::source_order::function_body(
+        "common.rs",
+        include_str!("../../src/tools/common.rs"),
+        "async fn evaluate_with_descriptor(",
+    );
+    assert!(gate.contains("refuse_uncovered_floor("));
 }

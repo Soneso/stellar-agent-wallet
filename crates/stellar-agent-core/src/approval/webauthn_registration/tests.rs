@@ -22,10 +22,10 @@ const OPERATOR_ENROLLMENT_DOMAIN: &[u8] = b"stellar-agent-operator-enrollment-co
 fn head(out: &mut Vec<u8>, major: u8, value: usize) {
     let major = major << 5;
     match u8::try_from(value) {
-        Ok(small) if small < 24 => out.push(major | small),
-        Ok(byte) => out.extend_from_slice(&[major | 24, byte]),
+        Ok(small) if small <= cbor::INFO_DIRECT_MAX => out.push(major | small),
+        Ok(byte) => out.extend_from_slice(&[major | cbor::INFO_ONE_BYTE, byte]),
         Err(_) => {
-            out.push(major | 25);
+            out.push(major | cbor::INFO_TWO_BYTES);
             out.extend_from_slice(&u16::try_from(value).unwrap().to_be_bytes());
         }
     }

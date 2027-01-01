@@ -1,19 +1,8 @@
 # stellar-agent-webauthn-bridge
 
-Localhost WebAuthn browser-handoff bridge for the stellar-agent-wallet.
+Runs the local web page on which the operator of a Stellar wallet registers or uses a passkey. It verifies the browser's answer and passes it to the wallet; it signs nothing.
 
-This crate runs a loopback HTTP listener that ferries WebAuthn ceremony bytes from the operator's browser into the wallet-owned approval spine. It refuses a non-loopback bind address and binds `127.0.0.1` and `[::1]` on the caller's port; port `0` selects an OS-assigned port. It exposes two entry points: one for registration-only sessions and one for signing sessions. For signing, the caller injects a pubkey lookup so an assertion route can resolve the registered credential before verifying it. Both return a handle for querying the bound port and requesting graceful shutdown. The registration route verifies the browser's response against the challenge it served on the page.
+This crate is a part of the [Stellar agent wallet](https://github.com/Soneso/stellar-agent-wallet) and is not meant for use on its own. The `stellar-agent` command starts it. It is an alpha release: maintained and tested, but its API can change before version 1.0.
 
-The listener applies the shared `stellar-agent-loopback-http` defense stack (Host allowlist for DNS-rebinding defense, hardened response headers with CSP, and an Origin allowlist on state-changing methods), the same layers used by the approval UI.
-
-It is part of the stellar-agent-wallet workspace and is launched by the wallet's approval flows rather than used directly.
-
-## Status
-
-Pre-release alpha. APIs may change between alpha releases without notice.
-
-## License
-
-Apache-2.0. See the repository LICENSE file.
-
-https://github.com/Soneso/stellar-agent-wallet
+- [Documentation on docs.rs](https://docs.rs/stellar-agent-webauthn-bridge)
+- [Repository](https://github.com/Soneso/stellar-agent-wallet)

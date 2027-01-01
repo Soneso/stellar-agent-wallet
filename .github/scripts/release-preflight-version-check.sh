@@ -12,9 +12,8 @@ FLAGS=${RELEASE_PREFLIGHT_CARGO_FLAGS:---offline --frozen}
 read -r -a CARGO_FLAGS <<< "$FLAGS"
 METADATA=$(cargo metadata --format-version 1 --no-deps "${CARGO_FLAGS[@]}")
 
-# Every workspace member is checked, not a single designated oracle, so a
-# version bump that misses one crate is caught regardless of whether that
-# crate ships in a release archive.
+# Every workspace member is checked, so a version bump that misses one crate
+# fails even when that crate ships in no release archive.
 MEMBER_VERSIONS=$(jq -er '
   .workspace_members as $workspace_members
   | .packages[]
@@ -35,7 +34,7 @@ if [ -n "$MISMATCH" ]; then
     echo "  - $line"
   done <<< "$MISMATCH"
   echo ""
-  echo "All workspace member versions as resolved from Cargo.lock:"
+  echo "All workspace member versions:"
   while IFS= read -r line; do
     echo "  - $line"
   done <<< "$MEMBER_VERSIONS"

@@ -1,0 +1,20 @@
+name: Third-party licenses
+description: Generate notices for all release targets and share them with the archive jobs
+runs:
+  using: composite
+  steps:
+    - name: Fetch the locked graph
+      shell: bash
+      run: cargo fetch --locked
+    - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      with:
+        tool: cargo-about@0.9.3
+    - name: Generate notices
+      shell: bash
+      run: python3 .github/scripts/release/licenses.py "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: third-party-licenses
+        path: ${{ runner.temp }}/THIRD-PARTY-LICENSES
+        retention-days: 7
+        if-no-files-found: error

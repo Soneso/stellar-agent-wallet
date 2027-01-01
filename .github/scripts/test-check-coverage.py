@@ -16,6 +16,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -28,15 +29,16 @@ EXEMPT = "stellar-agent-smart-account-acceptance"
 
 def workspace(root, members, sources=None):
     (root / "Cargo.toml").write_text('[workspace]\nmembers = ' +
-                                    json.dumps([f"crates/{name}" for name in members]) + '\n')
+                                    json.dumps([f"crates/{name}" for name in members]) + '\n',
+                                    encoding="utf-8", newline="\n")
     for name in members:
         (root / "crates" / name / "src").mkdir(parents=True, exist_ok=True)
         (root / "crates" / name / "Cargo.toml").write_text(
-            f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
     for relative, text in (sources or {}).items():
         path = root / "crates" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def entry(filename, covered, count):
@@ -137,12 +139,13 @@ def run_floor_case(script, case):
     label, files, want_rc, fragments = case
     with tempfile.TemporaryDirectory() as tmp:
         cov_path = pathlib.Path(tmp) / "cov.json"
-        cov_path.write_text(json.dumps({"data": [{"files": files}]}))
+        cov_path.write_text(json.dumps({"data": [{"files": files}]}), encoding="utf-8", newline="\n")
         members = {file["filename"].split("/crates/")[-1].split("/")[0] for file in files}
         workspace(pathlib.Path(tmp), members)
         result = subprocess.run(
             [sys.executable, str(script), str(cov_path), "--configuration", "feature-off", "--root", tmp],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False,
         )
         output = result.stdout + result.stderr
         missing = [fragment for fragment in fragments if fragment not in output]
@@ -161,13 +164,15 @@ def run_glob_case(script, case):
         workspace(root, members)
         (root / "crates" / "notes").mkdir(parents=True)
         (root / "Cargo.toml").write_text('[workspace]\nmembers = ' + json.dumps(patterns) +
-                                        '\nexclude = ' + json.dumps(excluded) + '\n')
+                                        '\nexclude = ' + json.dumps(excluded) + '\n',
+                                        encoding="utf-8", newline="\n")
         cov = root / "cov.json"
         files = [] if expected == 1 and "no members" in fragment else [
             entry(f"{ROOT}/crates/alpha/src/lib.rs", 100, 100)]
-        cov.write_text(json.dumps({"data": [{"files": files}]}))
+        cov.write_text(json.dumps({"data": [{"files": files}]}), encoding="utf-8", newline="\n")
         result = subprocess.run([sys.executable, str(script), str(cov), "--configuration", "feature-off",
-                                 "--root", tmp], capture_output=True, text=True)
+                                 "--root", tmp], capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         output = result.stdout + result.stderr
         if result.returncode != expected or fragment not in output:
             return result.returncode, f"{label}: expected exit {expected} and {fragment!r}: {output}"
@@ -180,9 +185,10 @@ def run_member_case(script, case):
         root = pathlib.Path(tmp)
         workspace(root, members, sources)
         cov = root / "cov.json"
-        cov.write_text(json.dumps({"data": [{"files": files}]}))
+        cov.write_text(json.dumps({"data": [{"files": files}]}), encoding="utf-8", newline="\n")
         result = subprocess.run([sys.executable, str(script), str(cov), "--configuration", "feature-off",
-                                 "--root", tmp], capture_output=True, text=True)
+                                 "--root", tmp], capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         output = result.stdout + result.stderr
         if result.returncode != expected or fragment not in output:
             return result.returncode, f"{label}: expected exit {expected} and {fragment!r}: {output}"
@@ -224,7 +230,7 @@ def run_control(name, scratch):
         return False, f"FAIL  control {name}: pinning case fails on the original checker: {failure}"
     try:
         mutant = pathlib.Path(scratch) / f"check-coverage-{name}.py"
-        mutant.write_text(mutant_source(name), encoding="utf-8")
+        mutant.write_text(mutant_source(name), encoding="utf-8", newline="\n")
         rc, failure = runner(mutant, case)
     except (OSError, ValueError) as error:
         return False, f"FAIL  control {name}: {error}"
@@ -289,7 +295,7 @@ def main():
                      "feature-on": {"stellar-agent-core": 60}}
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp) / "cov.json"
-        path.write_text(json.dumps({"data": [{"files": [entry(f"{ROOT}/crates/stellar-agent-core/src/lib.rs", 50, 100)]}]}))
+        path.write_text(json.dumps({"data": [{"files": [entry(f"{ROOT}/crates/stellar-agent-core/src/lib.rs", 50, 100)]}]}), encoding="utf-8", newline="\n")
         workspace(pathlib.Path(tmp), ["stellar-agent-core"])
         for configuration, expected in (("feature-off", 0), ("feature-on", 1)):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -344,9 +350,10 @@ def summary_only_equivalent():
             results = {}
             for form, document in documents.items():
                 path = root / f"{form}.json"
-                path.write_text(json.dumps(document))
+                path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
                 result = subprocess.run([sys.executable, str(SCRIPT), str(path), "--configuration", configuration,
-                                         "--root", tmp], capture_output=True, text=True)
+                                         "--root", tmp], capture_output=True, text=True, encoding="utf-8",
+                                        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                 results[form] = (result.returncode, result.stdout, result.stderr)
             if results["detailed"] != results["summary"]:
                 return f"summary-only-equivalent {configuration}: {results!r}"

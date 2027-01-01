@@ -1,146 +1,80 @@
-//! Hash-chained audit log substrate.
+//! Hash-chained audit log, one per profile.
 //!
-//! Implements the per-profile structured audit log for this Stellar agent wallet.
+//! The log is a JSONL file with one [`AuditEntry`] per line. Its default path is
+//! `audit/<profile>.jsonl` under
+//! [`canonical_data_root`](crate::profile::schema::canonical_data_root).
 //!
-//! # Architecture
+//! # Parts
 //!
-//! ```text
-//! ┌──────────────────────┐
-//! │   AuditWriter        │  per-profile singleton (Arc<Mutex<AuditWriter>>)
-//! │   (writer.rs)        │  O_APPEND + sidecar File::lock() + per-line fsync
-//! └────────┬─────────────┘
-//!          │ appends (data file itself is never locked)
-//!          ▼
-//! ┌──────────────────────────────────────────────────────────┐
-//! │   <canonical_data_root>/audit/<profile>.jsonl             │
-//! │   (one JSON line per entry; 10 MiB rotation;             │
-//! │    10 retained rotated files)                            │
-//! │   sidecar lock: <profile>.jsonl.lock (lock.rs)           │
-//! └──────────────────────────────────────────────────────────┘
-//!          │ hash chain
-//!          ▼
-//! ┌──────────────────────┐
-//! │   chain.rs           │  SHA-256 + HMAC-SHA256 chain-root signing
-//! └──────────────────────┘
-//!          │ verify
-//!          ▼
-//! ┌──────────────────────┐
-//! │   verify.rs          │  chain-walk; consumed by `audit verify` CLI
-//! └──────────────────────┘
-//! ```
+//! - [`chain`](crate::audit_log::chain): every entry holds the hash of its
+//!   predecessor. A keyed writer also tags every entry, because anyone can
+//!   recompute an unkeyed hash.
+//! - [`tip_anchor`](crate::audit_log::tip_anchor): the keyring holds the position
+//!   of the last entry, which exposes a truncated file or a restored older copy.
+//! - [`binding`](crate::audit_log::binding): the keyring holds which log and which
+//!   audit key a profile uses.
+//! - [`writer`](crate::audit_log::writer): one writer holds a log at a time.
+//! - [`rotation`](crate::audit_log::rotation): archives, their retention, and the
+//!   re-signing of roots.
+//! - [`verify`](crate::audit_log::verify): the walk over all retained files.
+//! - [`reader`](crate::audit_log::reader): lookups that other checks base a
+//!   decision on.
+//! - [`outbox`](crate::audit_log::outbox): operator rows queued while another
+//!   process holds the writer, and the evidence that a consent row was delivered.
+//! - [`health`](crate::audit_log::health): the flag that a row was dropped in this
+//!   process.
 //!
-//! # Hash chain mechanism
+//! # Files beside the log
 //!
-//! ```text
-//! current_entry_hash = SHA-256(canonical_json(entry \ previous_entry_hash
-//!                                                   \ entry_tag)
-//!                              || previous_entry_hash)
-//! ```
+//! | Name | Content |
+//! |---|---|
+//! | `<log>.<timestamp>`, with an optional `-<digits>` | rotated archive |
+//! | `<log>.root_hmac`, `<archive>.root_hmac` | tag of the file's first entry |
+//! | `<log>.pruned` | chain seed of the oldest retained archives |
+//! | `<log>.lock`, `<log>.drain.lock`, `<log>.outbox.lock` | the three carriers, files held only for their lock |
+//! | `<log>.outbox` | queued operator rows |
+//! | `<log>.outbox.evidence.0`, `<log>.outbox.evidence.1` | consent evidence |
+//! | `<log>.outbox.g<N>`, `<log>.outbox.retired-g<N>` | staged and retired outbox of a carrier binding |
 //!
-//! A keyed writer also stores `entry_tag`, an HMAC-SHA256 over the entry's
-//! chain hash under a key derived from the profile's audit key (see
-//! [`chain::derive_entry_tag_key`](crate::audit_log::chain::derive_entry_tag_key)).
-//! The tag sits outside the hashed body, so entry hashes are the same with
-//! and without it. Once a log holds its `audit_entry_tags_started` row, keyed
-//! writers and `audit verify --profile` require a valid tag on every later
-//! entry.
-//!
-//! # Canonical-form contract
-//!
-//! The `previous_entry_hash` field is set to `""` (empty string — NOT JSON
-//! `null`) when computing the hash-input body.  Fields appear in
-//! struct-declaration order.  Strings are passed through as-is (no Unicode
-//! normalisation enforced; operators MUST NOT use mixed-form Unicode in
-//! tool/chain_id/decision_reason).  Numbers are JSON integers only.
+//! No lock is ever placed on the log or an archive, so an append never blocks a
+//! reader in another process. A reader that finds the active file missing beside
+//! archives waits briefly while a writer holds the lock.
 //!
 //! # First-entry-per-file rule
 //!
-//! - The **very first file's** first entry uses
-//!   `previous_entry_hash = SHA-256([0u8; 32])` (the
-//!   [`crate::audit_log::chain::ZERO_BLOCK_HASH`]).
-//! - **Subsequent files'** first entries chain via the rotation handoff
-//!   entry's hash — NOT the zero-block hash.  The zero-block hash is only
-//!   used for the very first file in the chain.
-//!
-//! # Per-rotation hash-chain bridge
-//!
-//! When rotation occurs, the outgoing file's last entry is an
-//! `AuditRotationHandoff` entry whose `next_file_name` field contains the
-//! **archive basename** that the outgoing file was renamed to (e.g.
-//! `audit.jsonl.20260429T123456789`).  The new file's first entry chains off
-//! the handoff entry's hash.  [`verify_log`] follows rotation
-//! boundaries by scanning the log directory for sibling files matching the
-//! strict `<stem>.<YYYYMMDDTHHMMSS[ms]>` pattern, then validates each handoff
-//! entry's `next_file_name` against the actual basename of the file being
-//! verified to detect substitution attacks.
-//!
-//! # Per-file HMAC sidecar
-//!
-//! Each log file gets its own `<file>.root_hmac` sidecar, written on the first
-//! entry of that file.  On rotation the sidecar is renamed alongside the log
-//! file: `audit.jsonl.root_hmac` to `audit.jsonl.<ts>.root_hmac`. The sidecar
-//! covers that first entry only; the entry tags cover every later entry.
-//! Retention writes `<log>.pruned` before deleting an archive. It holds the
-//! oldest retained file's seed, the outgoing file's seed, a file count, and an
-//! HMAC tag when the writer has a key.
-//!
-//! # Single-writer invariant
-//!
-//! [`AuditWriter::open`] acquires an exclusive advisory lock via
-//! `std::fs::File::try_lock()` (stable Rust 1.89; exclusive by default) on a
-//! **sidecar** lock file (`<profile>.jsonl.lock`), never on the log file
-//! itself — see `audit_log::lock` and the "Single-writer invariant" section of
-//! `writer.rs` for why. A second process attempting to open the same profile
-//! receives [`crate::audit_log::WriterError::FileLocked`]. Because the log
-//! file itself carries no OS lock, readers ([`crate::audit_log::reader::AuditReader`],
-//! [`crate::audit_log::verify::verify_log`]) can scan it freely while a writer is alive, on
-//! every platform.
-//!
-//! # Audit outbox
-//!
-//! A consent row that cannot take the writer because a draining writer in
-//! another process holds it is queued in `<audit_log_path>.outbox` instead
-//! ([`outbox`](crate::audit_log::outbox)). A draining writer is one opened with
-//! a tip-anchor store in `Check` mode, or for an outbox-loss acknowledgement.
-//! It holds `<audit_log_path>.drain.lock` for its life and drains the outbox
-//! at open, on every registry cache hit, and before each of its own rows; the
-//! acknowledgement writer defers the drain at open until it has recorded the
-//! loss. The repair writer has a tip-anchor store and does not drain at open.
-//! Delivery is at least once. Until they are drained, queued rows are
-//! committed in the same store as the tip anchor: their count and a chain
-//! head over them, which every append and every drain checks.
-//!
-//! # Redaction discipline
-//!
-//! Argument VALUES are never logged; only key names in `arg_keys`.
-//! Public/account-like strkeys in `decision_reason` are first-5-last-5
-//! redacted.
-//! Tx-hashes in `decision_reason` are first-8-last-8 redacted.
-//! `envelope_hash` is unredacted (SHA-256 digest; no user data).
-//!
-//! # File path
-//!
-//! `~/.local/share/stellar-agent/audit/<profile>.jsonl` (Linux).
-//! `~/Library/Application Support/Soneso.stellar-agent/audit/<profile>.jsonl` (macOS).
-//! `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` (Windows).
-//!
-//! # Reserved event kinds
-//!
-//! `PluginInvoked` is declared in [`EventKind`] but not currently emitted by
-//! this crate; it is recognised by `audit verify` so future additions require
-//! no retroactive schema change. `AuditRotationHandoff` is emitted at every
-//! rotation; see the "Per-rotation hash-chain bridge" section above.
-//! `WalletMlockFailed` is emitted by the CLI's secret-env signer ceremony
-//! (`stellar-agent-cli::common::signer_ceremony`) when `Wallet::unlock`
-//! degrades under `MlockRequired::Warn`.
+//! The first entry of a log's very first file chains from
+//! [`ZERO_BLOCK_HASH`](crate::audit_log::chain::ZERO_BLOCK_HASH). The first entry of every later
+//! file chains from the last entry of the file before it, a rotation handoff.
+//! The handoff names the archive its own file was renamed to, so a file put in
+//! the place of another fails verification.
 
-//! Consent evidence uses a locked successor transaction with checked generation
-//! advancement. Key rotation fences the queue until the owner and both evidence
-//! copies are durable under the stored key. Records and the time floor survive.
-//! Admission reserves one of 4,096 slots for each authenticated approval lifetime.
-//! Appenders bind Queued references; anchored writers alone transition Queued records to Delivered.
-//! Pin adoption replaces one migration pin with Delivered evidence of a caller-verified reference.
-//! Bindings carry the authenticated source image; verification authenticates it and repairs nothing.
+/// Log sub-code for contention, which shares its wire code with other writer refusals.
+pub const AUDIT_WRITER_LOCKED: &str = "audit.writer_locked";
+
+/// Where the refusals of the audit log send the operator: the page of the
+/// repository and its section, from which every repair of the log starts.
+pub const AUDIT_RECOVERY_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/when-something-goes-wrong.md#the-log-does-not-verify"
+);
+
+/// Practice rules for a new testnet policy. Installed wallets use the released docs on main.
+pub const TESTNET_PRACTICE_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/rules.md#practice-on-testnet"
+);
+
+/// How an owner changes signed rules, from the released docs on main.
+pub const CHANGE_LIMIT_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/rules.md#change-a-limit"
+);
+
+/// Setup steps for a protected profile, from the released docs on main.
+pub const MAINNET_WRITES_GUIDE: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/main/docs/getting-started.md#set-up-mainnet-writes"
+);
 
 pub mod binding;
 mod carriers;
@@ -155,8 +89,6 @@ pub(crate) mod redact;
 pub mod rotation;
 pub mod schema;
 pub mod signer_set;
-#[cfg(all(test, unix))]
-mod test_fifo;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
 pub mod tip_anchor;
@@ -188,15 +120,15 @@ pub use reader::{
 pub use rotation::{SidecarResignError, resign_chain_root_sidecars};
 pub use schema::{
     CrossCheckRecord, EVENT_KIND_VARIANT_COUNT, EntryTagsRekeyCause, EventKind, ExecutableRefPin,
-    ExecutableRefPinFirst8, KeyPurpose, MainnetPresenceAudit, PinsUpdateReason, PolicyDecision,
+    ExecutableRefPinFirst8, KeyPurpose, PinsUpdateReason, PolicyDecision, PresenceAudit,
     TipAnchorReason, ValueActionKind, ValueLegRecord, WasmHashPin, WasmHashPinParseError,
     executable_refs_or_empty,
 };
 pub use signer_set::{
     BaselineReason, DOMAIN_SA_ACCOUNT_ID_V1, DOMAIN_SA_SIGNER_SET_V1, DOMAIN_SA_SIGNER_SET_V2,
-    ObservedSignerSet, SignerEntryV2, SignerIdentityV2, SignerPubkey, SignerSetSnapshotV2,
-    SignerSetStatePayload, SignerSetView, SignerSetViewPayload, ThresholdObservation,
-    account_digest, compute_signer_set_digest, compute_signer_set_digest_v2,
+    ObservedSignerSet, RuleAccount, SignerEntryV2, SignerIdentityV2, SignerPubkey,
+    SignerSetSnapshotV2, SignerSetStatePayload, SignerSetView, SignerSetViewPayload,
+    ThresholdObservation, account_digest, compute_signer_set_digest, compute_signer_set_digest_v2,
     format_digest_first8_last8, signer_pubkey_canonical_body,
 };
 pub use tip_anchor::{
@@ -211,7 +143,38 @@ pub use verify::{
     stored_anchor_disagrees_with_walk, verify_entry_tags, verify_log,
 };
 pub use writer::{
-    AuditWriter, AuditWriterRegistry, OutboxLossReport, ReanchorAcknowledgement, ReanchorReport,
-    RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError, audit_log_unusable_detail,
-    audit_writer_refusal,
+    AuditWriter, AuditWriterRegistry, CurrentTip, OutboxLossReport, ReanchorAcknowledgement,
+    ReanchorReport, RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError,
+    audit_log_unusable_detail, audit_writer_refusal, current_tip,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_guides_link_to_existing_headings() -> Result<(), String> {
+        const GUIDES: &[&str] = &[
+            AUDIT_RECOVERY_GUIDE,
+            TESTNET_PRACTICE_GUIDE,
+            CHANGE_LIMIT_GUIDE,
+            MAINNET_WRITES_GUIDE,
+        ];
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        for guide in GUIDES {
+            let (page, anchor) = guide
+                .strip_prefix(concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/"))
+                .and_then(|target| target.split_once('#'))
+                .ok_or_else(|| format!("invalid guide link: {guide}"))?;
+            let text = std::fs::read_to_string(docs.join(page))
+                .map_err(|error| format!("{guide}: {error}"))?;
+            assert!(
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("## "))
+                    .any(|heading| heading.to_ascii_lowercase().replace(' ', "-") == anchor),
+                "missing heading: {guide}"
+            );
+        }
+        Ok(())
+    }
+}

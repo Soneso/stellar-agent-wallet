@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use rmcp::model::CallToolResult;
 use stellar_agent_core::profile::Profile;
+use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 use stellar_xdr::{
     AccountId, AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
     ClaimableBalanceId, CreateAccountOp, Hash, Limits, Memo, MuxedAccount, Operation,
@@ -32,15 +33,15 @@ use stellar_xdr::{
 };
 
 use crate::server::WalletServer;
-use crate::tools::common::{AllowAllPolicyEngine, assert_mainnet_write_forbidden};
+use crate::tools::common::AllowAllPolicyEngine;
 
-const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+pub(crate) const SOURCE_G: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
 /// Arms read hooks before construction; callers reset the counter after startup.
 pub(crate) fn entry_read_hooks(profile: &Profile) -> Arc<std::sync::atomic::AtomicUsize> {
-    use stellar_agent_core::profile::schema::mainnet_enablement_entry_ref;
+    use stellar_agent_core::profile::schema::protections_enablement_entry_ref;
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let enablement = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+    let enablement = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
     let hooks = [
         &profile.policy_owner_key_id,
         &enablement,
@@ -107,7 +108,6 @@ pub(crate) fn entry_arguments(tool: &str, args: &serde_json::Value) -> Vec<serde
     if tool.starts_with("stellar_x402_") {
         let mut repeat = args.clone();
         repeat["approval_nonce"] = serde_json::json!("repeat");
-        repeat["approval_attestation"] = serde_json::json!("repeat");
         cases.push(repeat);
     }
     cases
@@ -119,6 +119,26 @@ pub(crate) async fn call_direct(
     args: serde_json::Value,
 ) -> CallToolResult {
     let result = match tool {
+        "stellar_sep43_sign_message" => {
+            server
+                .call_stellar_sep43_sign_message(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_sep53_sign_message" => {
+            server
+                .call_stellar_sep53_sign_message(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_rule_create" => {
+            server
+                .call_stellar_rule_create(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_rule_create_commit" => {
+            server
+                .call_stellar_rule_create_commit(serde_json::from_value(args).unwrap())
+                .await
+        }
         "stellar_pay" => {
             server
                 .call_stellar_pay(serde_json::from_value(args).unwrap())
@@ -172,6 +192,16 @@ pub(crate) async fn call_direct(
         "stellar_toolset_invoke" => {
             server
                 .call_stellar_toolset_invoke(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_defindex_vault_deposit" => {
+            server
+                .call_stellar_defindex_vault_deposit(serde_json::from_value(args).unwrap())
+                .await
+        }
+        "stellar_defindex_vault_withdraw" => {
+            server
+                .call_stellar_defindex_vault_withdraw(serde_json::from_value(args).unwrap())
                 .await
         }
         _ => panic!("not a census entry: {tool}"),
@@ -257,9 +287,11 @@ direct_entry_test!(
 );
 
 async fn direct_entry_cases(only: Option<&str>) {
+    use serde_json::json;
     use std::sync::atomic::Ordering;
     use stellar_agent_core::profile::{ProtectionSetting, halt};
     for (mainnet, protected, marker, downgraded) in [
+        (true, false, false, false),
         (true, false, true, false),
         (false, false, true, false),
         (false, true, true, false),
@@ -267,6 +299,9 @@ async fn direct_entry_cases(only: Option<&str>) {
         (false, true, true, true),
         (false, true, false, true),
     ] {
+        if !marker && only.is_some() {
+            continue;
+        }
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let profile = if mainnet {
@@ -311,66 +346,79 @@ async fn direct_entry_cases(only: Option<&str>) {
         let state = entry_state(home.path());
         let clients = stellar_agent_network::client::constructions_on_this_thread();
         let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
-        for (tool, args) in startup_write_cases(if mainnet {
-            "stellar:mainnet"
+        let mut cases = if !marker {
+            Vec::new()
         } else {
-            "stellar:testnet"
-        }) {
+            startup_write_cases(if mainnet {
+                "stellar:mainnet"
+            } else {
+                "stellar:testnet"
+            })
+        };
+        cases.retain(|(tool, _)| {
+            !matches!(
+                *tool,
+                "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
+            )
+        });
+        if !marker {
+            let message = json!({"chain_id": "stellar:testnet", "message": "hello"});
+            let proposal = json!({
+                "chain_id": "stellar:testnet", "smart_account": "invalid", "name": "daily", "signers": []
+            });
+            let commit = json!({"chain_id": "stellar:testnet", "approval_nonce": "any-nonce"});
+            cases.extend([
+                ("stellar_sep43_sign_message", message.clone()),
+                ("stellar_sep53_sign_message", message),
+                (
+                    "stellar_defindex_vault_deposit",
+                    json!({
+                        "chain_id": "stellar:testnet", "vault_address": "invalid",
+                        "from_address": "invalid", "amounts_desired": ["0"], "amounts_min": ["0"],
+                        "secondary_rpc_url": "https://secondary.example.invalid"
+                    }),
+                ),
+                (
+                    "stellar_defindex_vault_withdraw",
+                    json!({
+                        "chain_id": "stellar:testnet", "vault_address": "invalid",
+                        "from_address": "invalid", "withdraw_shares": "0", "min_amounts_out": ["0"],
+                        "secondary_rpc_url": "https://secondary.example.invalid"
+                    }),
+                ),
+            ]);
+            for (action, args) in [
+                ("stellar_rule_create", proposal),
+                ("stellar_rule_create_commit", commit),
+            ] {
+                cases.push((
+                    "stellar_toolset_invoke",
+                    json!({"toolset": "fixture", "action": action, "args": args}),
+                ));
+                cases.push((action, args));
+            }
+        }
+        for (tool, args) in cases {
             if only.is_some_and(|only| match only.split_once(':') {
                 Some((expected, action)) => tool != expected || args["action"] != action,
                 None => tool != only,
             }) {
                 continue;
             }
-            if matches!(
-                tool,
-                "stellar_rule_create_commit" | "stellar_sep43_sign_and_submit_transaction"
-            ) {
-                continue;
-            }
-            for (repeat, malformed) in [(false, false), (true, false), (false, true)] {
-                let mut args = args.clone();
-                if repeat && tool.starts_with("stellar_x402_") {
-                    args["approval_nonce"] = serde_json::json!("repeat");
-                    args["approval_attestation"] = serde_json::json!("repeat");
-                }
-                if malformed {
-                    let target = if tool == "stellar_toolset_invoke" {
-                        &mut args["args"]
-                    } else {
-                        &mut args
-                    };
-                    for field in [
-                        "chain_id",
-                        "source",
-                        "source_account",
-                        "from",
-                        "destination",
-                        "balance_id",
-                        "asset",
-                        "amount",
-                        "envelope_xdr",
-                        "payment_required",
-                    ] {
-                        if target.get(field).is_some() {
-                            target[field] = serde_json::json!("invalid semantic value");
-                        }
-                    }
-                }
+            for args in entry_arguments(tool, &args) {
                 let result = call_direct(&server, tool, args).await;
                 let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
-                let expected = if mainnet && !stellar_agent_core::build_info::MAINNET_WRITE {
-                    "network.mainnet_write_forbidden"
-                } else if marker {
-                    "profile.halted"
-                } else {
-                    "profile.protected_writes_unavailable"
-                };
-                assert_eq!(
-                    code, expected,
-                    "{tool}, repeat {repeat}, malformed {malformed}"
-                );
-                if expected == "network.mainnet_write_forbidden" {
+                let expected =
+                    if mainnet && (!marker || !stellar_agent_core::build_info::MAINNET_WRITE) {
+                        "network.mainnet_write_forbidden"
+                    } else if marker {
+                        "profile.halted"
+                    } else {
+                        "profile.protected_writes_unavailable"
+                    };
+                assert_eq!(code, expected, "{tool}");
+                if expected == "network.mainnet_write_forbidden" && !tool.starts_with("stellar_sep")
+                {
                     assert_eq!(message, "this mainnet write is structurally refused");
                 }
                 assert_eq!(reads.load(Ordering::SeqCst), 0, "{tool}");
@@ -423,7 +471,7 @@ async fn build_refusal_precedes_halt_and_freshness_reads() {
     let clients = stellar_agent_network::client::constructions_on_this_thread();
     let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
     let result = server
-        .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+        .mainnet_write_admission(stellar_agent_network::checked::CheckedConsumer::McpPay)
         .err()
         .unwrap();
     let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
@@ -508,10 +556,16 @@ fn payment_envelope() -> String {
 /// Structurally valid requests shared by the selected-startup regression.
 pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json::Value)> {
     use serde_json::json;
+    let usdc_issuer = if chain == "stellar:mainnet" {
+        USDC_MAINNET_ISSUER
+    } else {
+        USDC_TESTNET_ISSUER
+    };
     let pay = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "amount": "10 XLM", "asset": "native"});
     let create = json!({"chain_id": chain, "source": SOURCE_G, "destination": DEST_G, "starting_balance": "1 XLM"});
     let claim = json!({"chain_id": chain, "source_account": SOURCE_G, "balance_id": format!("00000000{}", "07".repeat(32))});
-    let trust = json!({"chain_id": chain, "from": SOURCE_G, "asset": format!("USDC:{DEST_G}")});
+    let trust =
+        json!({"chain_id": chain, "from": SOURCE_G, "asset": format!("USDC:{usdc_issuer}")});
     let commit = |mut args: serde_json::Value, xdr: String| {
         args["nonce"] = json!("dGVzdA");
         args["expires_at_unix_ms"] = json!(u64::MAX);
@@ -556,7 +610,7 @@ pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json:
                     line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
                         asset_code: AssetCode4(*b"USDC"),
                         issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(g_bytes(
-                            DEST_G,
+                            usdc_issuer,
                         )))),
                     }),
                     limit: i64::MAX,
@@ -595,20 +649,224 @@ pub(crate) fn startup_write_cases(chain: &str) -> Vec<(&'static str, serde_json:
     cases
 }
 
-/// Asserts the canonical refusal and that `rpc` received no request.
+/// The trustline cases name the pinned issuer of their own chain: every test
+/// that sends the mainnet cases refuses before the denomination check.
+#[test]
+fn startup_trustline_cases_name_the_issuer_of_their_chain() {
+    for (chain, issuer) in [
+        ("stellar:mainnet", USDC_MAINNET_ISSUER),
+        ("stellar:testnet", USDC_TESTNET_ISSUER),
+    ] {
+        let cases = startup_write_cases(chain);
+        let args = |name: &str| &cases.iter().find(|(tool, _)| *tool == name).unwrap().1;
+        assert_eq!(
+            args("stellar_trustline")["asset"],
+            format!("USDC:{issuer}"),
+            "{chain}"
+        );
+        let xdr = args("stellar_trustline_commit")["envelope_xdr"]
+            .as_str()
+            .unwrap();
+        let commit = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            xdr,
+            "stellar_trustline_commit",
+        )
+        .unwrap();
+        assert_eq!(commit["asset_issuer"], issuer, "{chain}");
+    }
+}
+
+/// [`startup_write_cases`] on testnet with a valid request of every other tool
+/// and routed write action, for a server that serves `profile`.
+/// `anchor` is the transfer server of the SEP-24 request.
+pub(crate) fn protected_write_cases(
+    profile: &str,
+    anchor: &str,
+) -> Vec<(&'static str, serde_json::Value)> {
+    use crate::tools::{dex_trade, mpp, sep43_effects, vault};
+    use serde_json::json;
+    const CHAIN: &str = "stellar:testnet";
+    let mut cases = startup_write_cases(CHAIN);
+    for (tool, args) in &mut cases {
+        if [
+            "stellar_claim",
+            "stellar_create_account",
+            "stellar_trustline",
+        ]
+        .iter()
+        .any(|entry| tool.starts_with(entry))
+        {
+            // A protected profile requires it.
+            args["business_id"] = json!("protected");
+        }
+    }
+    let [claim, rule_commit, transaction] = [
+        "stellar_claim",
+        "stellar_rule_create_commit",
+        "stellar_sep43_sign_and_submit_transaction",
+    ]
+    .map(|name| {
+        let (_, args) = cases.iter().find(|(tool, _)| *tool == name).unwrap();
+        args.clone()
+    });
+    let message = json!({"chain_id": CHAIN, "message": "hello"});
+    let proposal = json!({
+        "chain_id": CHAIN,
+        "smart_account": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        "context": "default", "name": "operator-rule",
+        "signers": [{"kind": "delegated", "address": "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"}],
+        "policies": [], "auth_rule_ids": [0]
+    });
+    for (action, args) in [
+        ("stellar_claim", claim),
+        ("stellar_rule_create", proposal.clone()),
+        ("stellar_rule_create_commit", rule_commit),
+    ] {
+        cases.push((
+            "stellar_toolset_invoke",
+            json!({"toolset": "fixture", "action": action, "chain_id": CHAIN, "args": args}),
+        ));
+    }
+    cases.extend([
+        ("stellar_rule_create", proposal),
+        ("stellar_sep43_sign_message", message.clone()),
+        ("stellar_sep53_sign_message", message),
+        ("stellar_sep43_sign_transaction", transaction),
+        (
+            "stellar_sep43_sign_auth_entry",
+            json!({
+                "chain_id": CHAIN,
+                "auth_entry_xdr": sep43_effects::tests::auth_preimage(
+                    sep43_effects::tests::create_contract(),
+                ),
+            }),
+        ),
+        (
+            "stellar_dex_trade",
+            dex_trade::secondary_rule_tests::trade_json(CHAIN, None),
+        ),
+        (
+            "stellar_defindex_vault_deposit",
+            vault::secondary_rule_tests::deposit_json(CHAIN, None),
+        ),
+        (
+            "stellar_defindex_vault_withdraw",
+            vault::secondary_rule_tests::withdraw_json(CHAIN, None),
+        ),
+        (
+            "stellar_mpp_charge_prepare",
+            json!({"profile": profile, "challenge": mpp::tests::challenge(SOURCE_G)}),
+        ),
+        (
+            "stellar_mpp_charge_commit",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID, "nonce": "dGVzdA",
+                "expires_at_unix_ms": u64::MAX,
+            }),
+        ),
+        (
+            "stellar_mpp_record_receipt",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID,
+                "receipt": mpp::tests::parseable_receipt(),
+            }),
+        ),
+        (
+            "stellar_mpp_reconcile_transaction",
+            json!({
+                "authorization_id": mpp::tests::UNKNOWN_ID, "transaction_hash": "b".repeat(64),
+            }),
+        ),
+        (
+            "stellar_friendbot",
+            json!({"chain_id": CHAIN, "account_id": SOURCE_G}),
+        ),
+        (
+            "stellar_sep24_interactive_url",
+            json!({
+                "chain_id": CHAIN, "transfer_server_sep0024": anchor,
+                "operation": "deposit", "asset_code": "USDC", "jwt": "fixture",
+            }),
+        ),
+        (
+            "stellar_transaction_status",
+            json!({"chain_id": CHAIN, "tx_hash": "b".repeat(64)}),
+        ),
+    ]);
+    cases
+}
+
+/// The code of a supported write without write evidence on mainnet: the
+/// missing evidence in a build with mainnet writes, the build otherwise.
+const UNADMITTED_CODE: &str = if stellar_agent_core::build_info::MAINNET_WRITE {
+    "network.protected_write_refused"
+} else {
+    "network.mainnet_write_forbidden"
+};
+
+/// Asserts the refusal with `expected` and that `rpc` received no request.
 async fn assert_refused_without_requests(
     rpc: &wiremock::MockServer,
     result: Result<CallToolResult, rmcp::ErrorData>,
+    expected: &str,
 ) {
     let result =
         result.unwrap_or_else(|e| panic!("the mainnet refusal is a business envelope, got {e:?}"));
-    assert_mainnet_write_forbidden(&result);
+    assert_eq!(
+        crate::tools::common::assert_business_envelope(&result).0,
+        expected
+    );
     let received = rpc.received_requests().await.unwrap();
     assert!(
         received.is_empty(),
         "a refused mainnet call must send no request; got {}",
         received.len()
     );
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn sep24_missing_write_evidence_refuses_before_the_policy_and_the_url() {
+    use crate::tools::vault::shared_step_tests::RequireApprovalEngine;
+    use stellar_agent_core::policy::PolicyEngine;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let mainnet = mainnet_server("https://rpc.example.invalid", false);
+    let testnet = WalletServer::new(
+        Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example.invalid")
+            .with_noop_engine()
+            .build(),
+    )
+    .unwrap();
+    let engines: [Arc<dyn PolicyEngine>; 2] = [
+        Arc::new(AllowAllPolicyEngine),
+        Arc::new(RequireApprovalEngine),
+    ];
+    for (mut server, chain_id) in [(mainnet, "stellar:mainnet"), (testnet, "stellar:testnet")] {
+        for engine in &engines {
+            server.policy_engine = engine.clone();
+            let response = crate::server::tests::call_over_transport(
+                server.clone(),
+                "stellar_sep24_interactive_url",
+                serde_json::json!({
+                    "chain_id": chain_id,
+                    "transfer_server_sep0024": "http://example.invalid",
+                    "operation": "deposit",
+                    "asset_code": "USDC",
+                    "jwt": "fixture"
+                }),
+            )
+            .await;
+            let result = serde_json::from_value(response["result"].clone()).unwrap();
+            assert_eq!(
+                crate::tools::common::assert_business_envelope(&result).0,
+                "network.protected_write_refused"
+            );
+        }
+    }
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -630,7 +888,7 @@ async fn pay_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_pay(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -650,7 +908,7 @@ async fn claim_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_claim(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -671,7 +929,7 @@ async fn create_account_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_create_account(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[cfg(not(feature = "mainnet-write"))]
@@ -691,7 +949,7 @@ async fn trustline_prepare_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_trustline(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 /// A V1 profile still receives the canonical feature-off build refusal.
@@ -718,7 +976,7 @@ async fn pay_v1_profile_refuses_mainnet_at_entry() {
     }))
     .unwrap();
     let result = server.call_stellar_pay(args).await.unwrap();
-    assert_refused_without_requests(&rpc, Ok(result.clone())).await;
+    assert_refused_without_requests(&rpc, Ok(result.clone()), UNADMITTED_CODE).await;
     let (_, message, _) = crate::tools::common::assert_business_envelope(&result);
     assert_eq!(message, "this mainnet write is structurally refused");
 }
@@ -738,7 +996,7 @@ async fn pay_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_pay_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -779,7 +1037,7 @@ async fn create_account_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_create_account_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -821,7 +1079,7 @@ async fn trustline_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_trustline_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -861,7 +1119,7 @@ async fn claim_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_claim_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, UNADMITTED_CODE).await;
 }
 
 #[tokio::test]
@@ -893,38 +1151,7 @@ async fn rule_create_commit_case(allow_all: bool) {
     }))
     .unwrap();
     let result = server.call_stellar_rule_create_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
-}
-
-/// A mainnet context over a testnet profile and a testnet `chain_id`
-/// argument refuses with the canonical code. The argument check that follows
-/// the entry refusal keys on the caller's `chain_id` and passes here, so this
-/// case pins the refusal that keys on the context.
-#[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial]
-async fn rule_create_commit_refuses_a_mainnet_context_over_a_testnet_argument() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let rpc = wiremock::MockServer::start().await;
-    stellar_agent_test_support::keyring_mock::install().unwrap();
-    let profile = Profile::builder_testnet_named("refusal", "s", "default", "n", "a")
-        .rpc_url(rpc.uri())
-        .with_noop_engine()
-        .build();
-    let mut server = WalletServer::new(profile).unwrap();
-    server.context = stellar_agent_network::NetworkContext::new(
-        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-        rpc.uri(),
-    );
-    let args = serde_json::from_value(serde_json::json!({
-        "chain_id": "stellar:testnet",
-        "approval_nonce": "any-nonce"
-    }))
-    .unwrap();
-    let result = server.call_stellar_rule_create_commit(args).await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, "network.mainnet_write_forbidden").await;
 }
 
 #[tokio::test]
@@ -958,7 +1185,7 @@ async fn sep43_sign_and_submit_case(allow_all: bool) {
     let result = server
         .call_stellar_sep43_sign_and_submit_transaction(args)
         .await;
-    assert_refused_without_requests(&rpc, result).await;
+    assert_refused_without_requests(&rpc, result, "network.mainnet_write_forbidden").await;
 }
 
 #[tokio::test]

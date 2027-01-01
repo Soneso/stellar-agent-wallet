@@ -82,8 +82,9 @@ stellar-agent-core = { workspace = true, optional = true, features = ["test-help
 stellar-agent-network = { workspace = true, optional = true }
 # WebAuthn ceremony (rules_webauthn and the ergonomics passkey test): the
 # bridge listener, the CDP virtual-authenticator client, StreamExt for its
-# event handler, and structural parsing of the page URL.
-stellar-agent-webauthn-bridge = { workspace = true, optional = true }
+# event handler, and structural parsing of the page URL. Its test-helpers expose
+# `PasskeysRegistryPubkeyLookup`, the lookup the signing ceremony injects.
+stellar-agent-webauthn-bridge = { workspace = true, optional = true, features = ["test-helpers"] }
 chromiumoxide = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

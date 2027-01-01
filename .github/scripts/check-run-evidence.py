@@ -18,15 +18,17 @@ own ref. A run in a WAITING status is waited for, polling every
 selected run is fetched again by ID; a newer attempt is evaluated again, and
 a run whose latest attempt is not a success fails the check.
 
-Prints the accepted run ID and attempt per workflow and exits 0. Exits 1 on
-every failure with a message that names the workflow, and the run ID and
-attempt where one exists. Uses the standard library only.
+Prints the accepted run ID and attempt per workflow and exits 0. Exits 1 when
+the evidence fails or an argument value is invalid. A failure names the
+workflow, and the run ID and attempt where one exists. Exits 2 when the
+arguments do not parse. Uses the standard library only.
 
-With --mode release, require exactly one release.yml push run on the tag
-and commit. Its latest attempt and every vendored-wasm and verify-provenance
-job must succeed. Require the tree check, both stellar-cli builds, rebuild,
-macOS portability, and gate by name. Each job belongs to this run and an attempt no later than
-the latest. Write run_id and run_attempt to GITHUB_OUTPUT.
+With --mode release, requires exactly one release.yml push run on the tag and
+commit, and does not wait for it. Its latest attempt and every vendored-wasm
+and verify-provenance job must succeed. The tree check, both stellar-cli
+builds, the rebuild, macOS portability, and the gate are required by name. Each
+job belongs to this run and to an attempt no later than the latest. This mode
+writes run_id and run_attempt to GITHUB_OUTPUT.
 """
 
 import argparse
@@ -155,8 +157,8 @@ class Evidence:
         time.sleep(min(self.args.poll_seconds, remaining))
 
     def poll(self, workflow, event):
-        """Returns (run, attempt) of an accepted run or None, the waiting
-        runs, and the reasons each other matching run was refused."""
+        """Returns (run, attempt) of the first accepted run or None, and of the
+        runs before it the waiting ones and the refusal reasons."""
         query = {"event": event, "head_sha": self.args.sha}
         if event == "push":
             query["branch"] = BRANCH
@@ -326,7 +328,7 @@ def main(argv=None):
             if not output_path:
                 raise Failure("GITHUB_OUTPUT is unset or empty in release mode")
             run_id, attempt = evidence.release()
-            with open(output_path, "a", encoding="utf-8") as output:
+            with open(output_path, "a", encoding="utf-8", newline="\n") as output:
                 output.write(f"run_id={run_id}\nrun_attempt={attempt}\n")
             print(f"check-run-evidence: release.yml: accepted run {run_id} attempt {attempt} (push)")
             return 0

@@ -1,21 +1,5 @@
-//! Verification of the WebAuthn registration response the enrollment page
-//! posts, against the challenge this server issued.
-//!
-//! The page asks `POST /enroll/challenge` for a fresh 32-byte challenge, runs
-//! `navigator.credentials.create()` over it, and posts the credential ID, the
-//! uncompressed SEC1 public key, the label, and the authenticator's
-//! `clientDataJSON` and `attestationObject`. [`verify_operator_registration`]
-//! accepts the response only when the challenge has not expired and the
-//! label passes [`normalized_label`]. The response must also verify under
-//! [`verify_registration_response`] with the issued challenge, the page
-//! origin and the relying-party ID of the server's state. A loopback server
-//! expects `http://localhost:<bound port>` and [`REGISTRATION_RP_ID`]; a
-//! signed-origin server expects the origin and host of its unsigned policy
-//! body. The verifier's module documentation lists every rule it applies.
-//! It also states what a verified `none` registration does and does not
-//! establish. The operator's terminal confirmation (see
-//! [`super::PendingOperatorEnrollment::confirm`]) binds the credential to
-//! the operator.
+//! The registration challenge and the verification of the response that the
+//! enrollment page posts.
 
 use std::time::{Duration, Instant};
 
@@ -30,60 +14,50 @@ use stellar_agent_core::approval::webauthn_registration::{
     decode_b64url_capped, verify_registration_response,
 };
 
-/// The relying-party ID every credential a loopback server registers is
-/// bound to.
-pub(crate) const REGISTRATION_RP_ID: &str = "localhost";
+/// The RP ID of every credential that a loopback server registers.
+pub(super) const REGISTRATION_RP_ID: &str = "localhost";
 
-/// How long an issued challenge stays acceptable, on the session clock.
+/// How long a challenge is accepted, on the session clock.
 pub(crate) const REGISTRATION_CHALLENGE_TTL: Duration = Duration::from_secs(300);
 
-/// Maximum accepted trimmed label length in bytes, matching the page's
-/// `maxlength="64"` input attribute.
-pub(crate) const MAX_LABEL_BYTES: usize = 64;
+/// Longest trimmed label, in bytes; also the `maxlength` of the label field.
+pub(super) const MAX_LABEL_BYTES: usize = 64;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Challenge
-// ─────────────────────────────────────────────────────────────────────────────
+/// Challenge length in bytes. WebAuthn Level 2 §13.4.3 asks for at least 16.
+pub(super) const CHALLENGE_BYTES: usize = 32;
 
-/// A single-use registration challenge this server issued.
-///
-/// The bytes come from the OS CSPRNG and never repeat across ceremonies.
-/// `expires_at` is on the session clock of the server's `AuthState`.
-pub(crate) struct RegistrationChallenge {
-    bytes: [u8; 32],
+/// A single-use registration challenge of random bytes; `expires_at` is on the
+/// session clock.
+pub(super) struct RegistrationChallenge {
+    bytes: [u8; CHALLENGE_BYTES],
     expires_at: Instant,
 }
 
 impl RegistrationChallenge {
-    /// A fresh challenge acceptable until `now + REGISTRATION_CHALLENGE_TTL`.
-    pub(crate) fn generate(now: Instant) -> Self {
-        let mut bytes = [0u8; 32];
+    pub(super) fn generate(now: Instant) -> Self {
+        let mut bytes = [0u8; CHALLENGE_BYTES];
         OsRng.fill_bytes(&mut bytes);
         Self::from_parts(bytes, now + REGISTRATION_CHALLENGE_TTL)
     }
 
-    /// A challenge with the given bytes and expiry.
-    pub(crate) fn from_parts(bytes: [u8; 32], expires_at: Instant) -> Self {
+    pub(super) fn from_parts(bytes: [u8; CHALLENGE_BYTES], expires_at: Instant) -> Self {
         Self { bytes, expires_at }
     }
 
-    /// The challenge bytes.
-    pub(crate) fn bytes(&self) -> &[u8; 32] {
+    pub(super) fn bytes(&self) -> &[u8; CHALLENGE_BYTES] {
         &self.bytes
     }
 
-    /// The challenge in the unpadded base64url form `clientDataJSON` carries.
-    pub(crate) fn to_b64url(&self) -> String {
+    /// The unpadded base64url form that `clientDataJSON` carries.
+    pub(super) fn to_b64url(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.bytes)
     }
 
-    /// Whether the challenge has expired at `now`.
-    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+    pub(super) fn is_expired(&self, now: Instant) -> bool {
         now >= self.expires_at
     }
 
-    /// The time left before the challenge expires, zero once it has.
-    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+    pub(super) fn remaining(&self, now: Instant) -> Duration {
         self.expires_at.saturating_duration_since(now)
     }
 }
@@ -95,37 +69,30 @@ impl std::fmt::Debug for RegistrationChallenge {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Request and verified registration
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wire payload for `POST /enroll/credential`.
+/// The body of `POST /enroll/credential`.
 ///
-/// Unknown fields refuse, so a client cannot supply a value the server
-/// derives itself, such as the signature counter. `Debug` is deliberately
-/// not derived: the payload carries a credential ID and a public key, and
-/// this crate's tracing layer must never be able to echo either.
+/// An unknown field is refused, so a client cannot supply a value that the server
+/// derives, such as the signature counter. The type has no `Debug`, so no log
+/// line can carry the credential ID or public key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollCredentialRequest {
-    /// Base64url (no padding) WebAuthn credential ID.
-    pub(crate) credential_id_b64url: String,
-    /// Base64url (no padding) uncompressed SEC1 P-256 public key.
-    pub(crate) public_key_sec1_b64: String,
-    /// Operator-chosen label, read from the page's label input.
-    pub(crate) label: String,
-    /// Base64url (no padding) `clientDataJSON` the authenticator signed over.
+    /// Unpadded base64url.
+    pub(super) credential_id_b64url: String,
+    /// Unpadded base64url of the uncompressed SEC1 P-256 key.
+    pub(super) public_key_sec1_b64: String,
+    pub(super) label: String,
+    /// Unpadded base64url.
     pub(crate) client_data_json: String,
-    /// Base64url (no padding) CBOR `attestationObject`.
+    /// Unpadded base64url of the CBOR object.
     pub(crate) attestation_object: String,
 }
 
-/// A registration response that passed [`verify_operator_registration`].
+/// A registration that passed [`verify_operator_registration`], which alone
+/// creates one.
 ///
-/// Holds the canonical credential ID, the SEC1 key, the trimmed label, and
-/// the signature counter from the authenticator data. Only the verifier
-/// constructs one; `Debug` redacts every field.
-pub(crate) struct VerifiedOperatorRegistration {
+/// `Debug` shows none of its fields.
+pub(super) struct VerifiedOperatorRegistration {
     credential_id_b64url: String,
     credential_id: Vec<u8>,
     public_key_sec1: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN],
@@ -134,28 +101,26 @@ pub(crate) struct VerifiedOperatorRegistration {
 }
 
 impl VerifiedOperatorRegistration {
-    /// The canonical base64url credential ID.
-    pub(crate) fn credential_id_b64url(&self) -> &str {
+    /// The canonical unpadded base64url form.
+    pub(super) fn credential_id_b64url(&self) -> &str {
         &self.credential_id_b64url
     }
 
-    /// The raw credential ID bytes.
-    pub(crate) fn credential_id(&self) -> &[u8] {
+    pub(super) fn credential_id(&self) -> &[u8] {
         &self.credential_id
     }
 
-    /// The uncompressed SEC1 public key.
-    pub(crate) fn public_key_sec1(&self) -> &[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] {
+    pub(super) fn public_key_sec1(&self) -> &[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] {
         &self.public_key_sec1
     }
 
-    /// The operator label as [`normalized_label`] returns it.
-    pub(crate) fn label(&self) -> &str {
+    pub(super) fn label(&self) -> &str {
         &self.label
     }
 
-    /// The signature counter the authenticator data carried.
-    pub(crate) fn sign_count(&self) -> u32 {
+    /// The counter from the authenticator data, never a value that the client
+    /// named.
+    pub(super) fn sign_count(&self) -> u32 {
         self.sign_count
     }
 }
@@ -167,31 +132,28 @@ impl std::fmt::Debug for VerifiedOperatorRegistration {
     }
 }
 
-/// Why a registration response was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OperatorRegistrationError {
-    /// The response does not satisfy the verification rules.
+pub(super) enum OperatorRegistrationError {
+    /// The response breaks a verification rule.
     Invalid,
-    /// The challenge it answers expired.
     Expired,
-    /// The ceremony already accepted a registration.
+    /// The ceremony accepted a registration before.
     AlreadyCompleted,
 }
 
-/// Verifies `request` as the response to `challenge`, produced at
-/// `expected_origin` for `rp_id`, at `now` on the session clock.
+/// Verifies `request` as the response to `challenge`, made at `expected_origin`
+/// for `rp_id`.
 ///
-/// `request.label` must pass [`normalized_label`], which also trims it; the route
-/// checks it first so that it can answer `label_invalid`.
+/// The caller passes the origin and RP ID of its own state, never values from the
+/// request.
 ///
 /// # Errors
 ///
-/// - [`OperatorRegistrationError::Expired`] when `challenge` expired at
-///   `now`.
-/// - [`OperatorRegistrationError::Invalid`] for any rule of
-///   [`verify_registration_response`] that the response breaks, or a field
-///   that is not canonical unpadded base64url within its cap.
-pub(crate) fn verify_operator_registration(
+/// - [`OperatorRegistrationError::Expired`]: `challenge` has expired at `now`.
+/// - [`OperatorRegistrationError::Invalid`]: the response breaks a rule of
+///   [`verify_registration_response`], or a field is not canonical unpadded
+///   base64url within its limit, or the label is not acceptable.
+pub(super) fn verify_operator_registration(
     request: &EnrollCredentialRequest,
     challenge: &RegistrationChallenge,
     expected_origin: &str,
@@ -243,18 +205,14 @@ pub(crate) fn verify_operator_registration(
     })
 }
 
-/// The operator label `raw` stands for, or `None` when it is not acceptable.
+/// The trimmed label, or `None` when `raw` is not acceptable.
 ///
-/// `raw` is refused when it holds a control character anywhere, its ends
-/// included. Only then is it trimmed, and the trimmed label must be 1 to
-/// [`MAX_LABEL_BYTES`] bytes. Trimming therefore removes surrounding
-/// whitespace that is not a control and never hides a control.
-///
-/// The label comes from the browser and the CLI shows it at the terminal
-/// before the operator types the confirmation code, so C0 controls, DEL and
-/// C1 controls ([`char::is_control`]) refuse: none of them can carry a
-/// terminal escape sequence into that prompt.
-pub(crate) fn normalized_label(raw: &str) -> Option<&str> {
+/// The CLI prints the label at the terminal before the operator types the code.
+/// A control character could start a terminal escape sequence there, so one
+/// anywhere in `raw` refuses. The check runs before the trim, which could
+/// otherwise hide one at an end. Format characters pass, so the CLI also
+/// escapes the label.
+pub(super) fn normalized_label(raw: &str) -> Option<&str> {
     if raw.chars().any(char::is_control) {
         return None;
     }

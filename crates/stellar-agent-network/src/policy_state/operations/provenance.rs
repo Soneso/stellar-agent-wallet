@@ -1,4 +1,7 @@
-//! Versioned operation protection provenance and profile-scope checks.
+//! The chain and protection setting an operation opened under.
+//!
+//! A record keeps this provenance, so no reader derives it from the profile, whose
+//! setting can change after the operation opened.
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::profile::caip2::Caip2;
@@ -11,13 +14,16 @@ use crate::policy_state::WindowStoreError;
 use crate::policy_state::store::{ChainScope, WireFile};
 
 const VERSION_EXPLICIT: u32 = 1;
+/// The provenance of a record written before records stored one. [`resolve`]
+/// accepts its absence only under an authenticated mainnet scope.
 const LEGACY_MAINNET: OperationProvenance = OperationProvenance {
     version: 0,
     chain: Caip2::Mainnet,
     protections: ProtectionSetting::MainnetEquivalent,
 };
 
-/// Descriptive chain and protection provenance of one operation; never grants signing authority.
+/// The chain and protection setting one operation opened under. It describes the
+/// operation and grants no signing authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationProvenance {
@@ -27,7 +33,7 @@ pub struct OperationProvenance {
 }
 
 impl OperationProvenance {
-    /// Builds version-1 provenance from derived profile requirements.
+    /// The provenance of an operation that opens under `req`.
     #[must_use]
     pub const fn for_requirements(req: ProtectionRequirements) -> Self {
         Self {
@@ -37,33 +43,45 @@ impl OperationProvenance {
         }
     }
 
-    /// Actual Stellar chain under which the operation opened.
+    /// The chain the operation opened on.
     #[must_use]
     pub(crate) const fn chain(self) -> Caip2 {
         self.chain
     }
 
-    /// Effective protection setting under which the operation opened.
+    /// The protection setting the operation opened under.
     #[must_use]
     pub(crate) const fn setting(self) -> ProtectionSetting {
         self.protections
     }
 
-    /// Derives [`ProtectionRequirements`] via [`ProtectionRequirements::derive`].
+    /// The protection requirements the operation opened under.
     ///
     /// # Errors
-    /// Returns [`WindowStoreError::Invalid`] when chain and setting are invalid.
+    ///
+    /// Returns [`WindowStoreError::Invalid`] when the chain does not allow the
+    /// setting.
     pub(crate) fn requirements(self) -> Result<ProtectionRequirements, WindowStoreError> {
         ProtectionRequirements::derive(self.chain, Some(self.protections))
             .map_err(|_| invalid("invalid operation provenance"))
     }
 }
 
+/// The provenance of a record that [`resolve`] has already accepted.
 pub(super) fn normalized(explicit: Option<OperationProvenance>) -> OperationProvenance {
     explicit.unwrap_or(LEGACY_MAINNET)
 }
 
-pub(super) fn for_id(wire: Option<&WireFile>, id: OperationId) -> Option<OperationProvenance> {
+pub(super) fn is_protected(explicit: Option<OperationProvenance>) -> bool {
+    normalized(explicit)
+        .requirements()
+        .is_ok_and(|requirements| requirements.is_protected())
+}
+
+pub(in crate::policy_state) fn for_id(
+    wire: Option<&WireFile>,
+    id: OperationId,
+) -> Option<OperationProvenance> {
     let w = wire?;
     records(w)
         .iter()
@@ -78,6 +96,13 @@ pub(super) fn for_id(wire: Option<&WireFile>, id: OperationId) -> Option<Operati
         .map(normalized)
 }
 
+/// Validates a record's stored provenance against its chain and the window's
+/// authenticated scope.
+///
+/// # Errors
+///
+/// Refuses an unsupported version, a setting the chain does not allow, a chain
+/// other than the scope's, and absent provenance outside mainnet.
 pub(in crate::policy_state) fn resolve(
     explicit: Option<OperationProvenance>,
     chain: Option<Caip2>,
@@ -132,6 +157,14 @@ pub(in crate::policy_state) fn check_records_profile(
     Ok(())
 }
 
+/// Checks that an attempt step still runs under the chain and protection setting
+/// its operation opened with.
+///
+/// # Errors
+///
+/// [`WindowStoreError::ChainMismatch`] for another chain, and
+/// [`WindowStoreError::BusinessIdConflict`] for a changed setting or a handle that
+/// does not match its record.
 pub(super) fn check_attempt(
     handle: &OperationHandle,
     wire: Option<&WireFile>,

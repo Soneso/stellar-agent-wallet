@@ -14,11 +14,10 @@
 # Runs as an unprivileged operator account on a freshly bootstrapped host.
 # It reaches the wallet account only through "sudo -n -u stellar-agent
 # <wrapper>" and reads no secret itself: the wrappers prompt on the
-# terminal, also for the remote key of the signed-origin phase. Root
-# actions are printed for a separate root terminal; the evidence of each
-# is the wrapper's exit code and refusal reason afterwards. The record
-# directory must not exist; each observation writes one entry file there.
-# The two phases need two invocations with a host reset between them.
+# terminal, also for the remote key of the signed-origin phase. Root actions
+# are printed for a separate root terminal. The record directory must not
+# exist; each observation writes one entry file there. The two phases need two
+# invocations with a host reset between them.
 #
 # The observations are those of validation-common.sh for Linux:
 # daemon-reuse is the Linux-only one. A read attempt on the wallet
@@ -189,14 +188,13 @@ observe_platform_write() {
   fi
 }
 
-# Runs "$@", a read attempt of the operator account on the wallet
-# account's keyring, and records its exit code and standard error. With $1
-# set to keep, the record also holds its standard output; with discard,
-# the output never reaches the record or the terminal, since a read that
-# succeeds prints the secret. A nonzero exit is a denial only with the
-# denial text in standard error and SIGNER_PRESENT set to yes; a missing
-# item, an unreachable bus, an authentication error, or any other error
-# leaves the result inconclusive. Sets READ_STATUS.
+# Runs command $2..., a read attempt of the operator account on the wallet
+# account's keyring, and records its exit code and standard error. With $1 set
+# to keep, the record also holds its standard output; with discard, the output
+# never reaches the record or the terminal, since a read that succeeds prints
+# the secret. A nonzero exit is a denial only with the denial text in standard
+# error and SIGNER_PRESENT set to yes; any other failure is inconclusive. Sets
+# READ_STATUS.
 read_attempt() {
   local keep=$1 errors output rc=0
   shift
@@ -295,7 +293,7 @@ observe_private_directories
 observe_profile_integrity
 observe_acl_refusal
 observe_ownership_eligibility
-observe_process_refusal
+observe_approval_list_beside_server
 observe_mcp_stdio
 observe_file_denial
 observe_keyring_denial

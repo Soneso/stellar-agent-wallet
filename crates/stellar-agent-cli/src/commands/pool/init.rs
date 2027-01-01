@@ -1,15 +1,19 @@
-//! Sponsored channel creation with a durable seed and public recovery checkpoints.
+//! `pool init`: creates the channel accounts of a pool in one sponsored transaction.
 //!
-//! The profile records channel identities before the keyring seed is written.
-//! The seed is durable before the submission can leave. A pending lifecycle
-//! excludes replacement; `pool init --resume` completes it using the same keys.
-//! A sent attempt is retried only after an operator acknowledges it through
-//! `tx receipt clear --acknowledge`, whose clear row the verified audit
-//! history holds. An endpoint failure report is not that acknowledgement.
-//! An unsent attempt, proved by the durable send barrier, is retired with one
-//! `submission.not_transmitted` row when its pending row is still open.
-//! Only the pool keys in the stored profile are patched, so runtime environment
-//! overlays remain transient. The profile contains no signing material.
+//! A crash must neither lose the seed of accounts that exist nor create them twice. So the profile
+//! first records the public keys of the channels, then the keyring stores the seed, and only then
+//! can the transaction leave. Once the checkpoint marks the seed as stored, nothing replaces it,
+//! and `pool init --resume` continues with the same keys. Before that mark nothing was sent, so a
+//! resume may create a new seed.
+//!
+//! An attempt that may have been sent is repeated only after the operator ran
+//! `tx receipt clear --acknowledge`. The row of that clear in the verified audit log counts. A
+//! failure that the endpoint reports is not enough, because nothing authenticates it. An attempt
+//! that was never sent is repeated without that command. If its audit row is still open, the resume
+//! closes it first.
+//!
+//! The command writes only the pool fields of the stored profile, so overrides from the environment
+//! are never saved. The profile holds no secret.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Args;
@@ -22,9 +26,9 @@ use stellar_agent_core::audit_log::{
 };
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::FeeSource;
 use stellar_agent_core::error::{
-    AuthError, InternalError, NetworkError, SubmissionError, WalletError,
+    AuthError, InternalError, IoSource, NetworkError, PROFILE_BUSY_REASON, SignedRequest,
+    SubmissionError, ValidationError, WalletError,
 };
 use stellar_agent_core::file_lock::HeldFileLock;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -33,13 +37,17 @@ use stellar_agent_core::profile::schema::{
 };
 use stellar_agent_core::profile::{
     loader,
+    name::shell_word,
     receipt::{ReceiptStatus, ReceiptStore},
 };
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::cross_check::{
     AccountObservation, CrossCheckView, PoolInitWitnessInputs, obtain_classic_witness,
 };
-use stellar_agent_network::fees::check_classic_fee_cap;
+use stellar_agent_network::fees::{
+    PROFILE_FEE_FIELD, check_classic_fee_cap, default_classic_fee, require_minimum_fee,
+};
+use stellar_agent_network::submit::checked_timeout_deadline;
 use stellar_agent_network::{
     SoftwareSigningKey, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, fetch_account,
@@ -53,68 +61,68 @@ use stellar_agent_pool::{
 use stellar_agent_sep5::Sep5Wallet;
 use zeroize::Zeroizing;
 
+use super::{pool_err_to_wallet_err, print_error};
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
-use crate::common::network::{check_endpoint_identity, mainnet_write_refusal};
-use crate::common::profile_access::load_profile_reconciled;
-use crate::common::{render::render_json, resolve_profile_name};
+use crate::common::help;
+use crate::common::network::{TIMEOUT_FLAG, check_endpoint_identity};
+use crate::common::profile_access::{ensure_cli_write_supported, load_profile_reconciled};
+use crate::common::render::{print_success, render_field_lines};
+use crate::common::resolve_profile_name;
 
-/// Default deadline for the endpoint check and for confirming the creation
-/// transaction, in seconds.
+/// In seconds. It applies to the endpoint check and again to the confirmation.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Arguments for sponsored pool creation and recovery.
+/// The length of a BIP-39 master seed in bytes.
+const BIP39_SEED_LEN: usize = 64;
+
 #[derive(Debug, Args)]
-pub struct PoolInitArgs {
-    /// Number of channels to create (1..=19).
+pub(super) struct PoolInitArgs {
+    /// Number of accounts, 1 to 19. Required, except with `--resume`.
     #[arg(
         long,
         value_name = "N",
         required_unless_present = "resume",
         conflicts_with = "resume"
     )]
-    pub size: Option<usize>,
-    /// Profile whose funder and pool seed are used.
-    #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
-    /// Replace a completed pool; its funded channels lose their signing seed.
-    /// A pending initialization must be resumed before replacement.
+    size: Option<usize>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
+    /// Replace a finished pool. The old accounts lose their key, and the reserve paid for them
+    /// stays locked.
     #[arg(long, conflicts_with = "resume")]
-    pub force: bool,
-    /// Complete an interrupted initialization using its persisted seed.
+    force: bool,
+    /// Finish an interrupted creation.
     #[arg(long)]
-    pub resume: bool,
-    /// Deadline in seconds for the endpoint check and, separately, for
-    /// confirming the creation transaction.
+    resume: bool,
+    /// Seconds to wait for the endpoint check, and again for the confirmation.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
-    /// Output format.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub output: OutputFormat,
+    timeout_seconds: u64,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 }
 
-/// Completed sponsored pool creation. Secret material is never returned.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct PoolInitResult {
-    /// Profile containing the completed pool.
-    pub profile: String,
-    /// Number of channels in the pool.
-    pub channel_count: usize,
-    /// Recorded transaction hash, redacted for display when available.
-    pub tx_hash_redacted: Option<String>,
-    /// Ledger establishing that the channels exist.
-    pub ledger: u32,
-    /// Public channel identities and derivation indices.
-    pub channels: Vec<PoolChannelRecord>,
-    /// Redacted sponsor identity.
-    pub funder_redacted: String,
-    /// Keyring service containing the pool seed.
-    pub pool_master_keyring_service: String,
-    /// Keyring account containing the pool seed.
-    pub pool_master_keyring_account: String,
-    /// Witness outcome when this invocation sends the initialization transaction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheckView>,
+/// The creation transaction gives each channel a balance of zero, and a channel pays the fee of
+/// what it sends.
+const CHANNEL_FEE_NOTE: &str = "each channel starts without XLM and cannot pay a transaction fee \
+     until someone sends XLM to it";
+
+/// The payload of a finished creation. It holds no secret, only where the keyring keeps the seed.
+#[derive(Debug, serde::Serialize)]
+struct PoolInitResult {
+    profile: String,
+    channel_count: usize,
+    /// Absent when the channels exist but no attempt was recorded.
+    tx_hash_redacted: Option<String>,
+    /// A ledger at which the channels exist.
+    ledger: u32,
+    channels: Vec<PoolChannelRecord>,
+    funder_redacted: String,
+    pool_master_keyring_service: String,
+    pool_master_keyring_account: String,
+    /// Present only when this run sent the transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_check: Option<CrossCheckView>,
+    note: &'static str,
 }
 
 fn unavailable(detail: impl Into<String>) -> WalletError {
@@ -145,11 +153,9 @@ async fn probe_pool_channels(
     Ok((client, present, absent_channels))
 }
 
-fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
-    WalletError::Internal(InternalError::UnexpectedState {
-        detail: error.to_string(),
-    })
-}
+/// Without advice to resume: [`init_error_envelope`] adds it when the profile holds a pending
+/// creation.
+const SAVE_OPERATION: &str = "pool state could not be saved";
 
 fn persist(
     name: &str,
@@ -158,16 +164,15 @@ fn persist(
 ) -> Result<(), WalletError> {
     loader::set_pool_initialization(name, master, Some(pending))
         .map(|_| ())
-        .map_err(|error| unavailable(format!("pool recovery state could not be saved: {error}")))
+        .map_err(|error| error.to_wallet_error(SAVE_OPERATION))
 }
 
-/// Serializes seed replacement, recovery and completion across processes.
+/// Keeps a second process from replacing the seed or resuming at the same time.
 fn lifecycle_lock(name: &str) -> Result<HeldFileLock, WalletError> {
     let dir = loader::default_profile_dir().map_err(|error| unavailable(error.to_string()))?;
     lifecycle_lock_in_dir(name, &dir)
 }
 
-/// Takes the `<name>.pool-init.lock` file lock in `dir` for [`lifecycle_lock`] and the tests.
 fn lifecycle_lock_in_dir(name: &str, dir: &Path) -> Result<HeldFileLock, WalletError> {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(false);
@@ -182,20 +187,20 @@ fn lifecycle_lock_in_dir(name: &str, dir: &Path) -> Result<HeldFileLock, WalletE
     HeldFileLock::try_lock(file).map_err(|_| unavailable("another pool initialization is running"))
 }
 
-fn fresh_seed() -> Zeroizing<[u8; 64]> {
-    let mut seed = Zeroizing::new([0u8; 64]);
+fn fresh_seed() -> Zeroizing<[u8; BIP39_SEED_LEN]> {
+    let mut seed = Zeroizing::new([0u8; BIP39_SEED_LEN]);
     OsRng.fill_bytes(seed.as_mut());
     seed
 }
 
-fn channels(
-    seed: &Zeroizing<[u8; 64]>,
+pub(super) fn channels(
+    seed: &Zeroizing<[u8; BIP39_SEED_LEN]>,
     size: usize,
 ) -> Result<Vec<PoolChannelRecord>, WalletError> {
     if !(1..=stellar_agent_pool::ChannelPool::MAX_SIZE).contains(&size) {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
-    let mut seed_copy = Zeroizing::new([0u8; 64]);
+    let mut seed_copy = Zeroizing::new([0u8; BIP39_SEED_LEN]);
     seed_copy.copy_from_slice(seed.as_ref());
     let wallet = Sep5Wallet::from_bip39_seed_zeroizing(seed_copy);
     (1..=size as u32)
@@ -208,14 +213,17 @@ fn channels(
         .collect()
 }
 
-/// An incomplete seed write can be retried only while the checkpoint proves
-/// that no submission has started. A ready seed must match every stored key.
+/// Loads the seed of the checkpoint, or creates and stores it.
+///
+/// A new seed is allowed only while no attempt is recorded. The new public keys go into the profile
+/// before the keyring write, so a crash between them leaves a checkpoint that can be repeated. A
+/// seed that is marked ready must derive every recorded channel.
 fn prepare_seed(
     name: &str,
     master: &KeyringEntryRef,
     pending: &mut PoolInitialization,
-    generated: Option<Zeroizing<[u8; 64]>>,
-) -> Result<Zeroizing<[u8; 64]>, WalletError> {
+    generated: Option<Zeroizing<[u8; BIP39_SEED_LEN]>>,
+) -> Result<Zeroizing<[u8; BIP39_SEED_LEN]>, WalletError> {
     if pending.seed_ready {
         let seed = load_pool_master_seed_from_keyring(&master.service, &master.account)
             .map_err(|error| pool_err_to_wallet_err(&error))?;
@@ -245,7 +253,12 @@ fn prepare_seed(
             }
             KeyringProbe::Absent => fresh_seed(),
             KeyringProbe::BackendError(error, operation) => {
-                return Err(classify_probe_backend_error(&error, operation, master));
+                return Err(classify_pool_keyring_error(
+                    &error,
+                    operation,
+                    master,
+                    PROBE_ERROR_SUFFIX,
+                ));
             }
         },
     };
@@ -258,8 +271,10 @@ fn prepare_seed(
     Ok(seed)
 }
 
-/// The send barrier is written only after the normal wallet recorder succeeds.
-/// A false barrier on restart proves that an interrupted attempt was unsent.
+/// Records in the profile whether the transaction can have left.
+///
+/// `send_started` is stored as `false` before the wallet writes its own records and as `true` after
+/// them, right before the send. A `false` after a restart thus proves that nothing was sent.
 struct InitRecorder<'a> {
     inner: WalletSubmissionRecorder<'a>,
     name: &'a str,
@@ -275,17 +290,17 @@ impl SubmissionRecorder for InitRecorder<'_> {
             .lock()
             .map_err(|_| unavailable("pool checkpoint mutex is poisoned"))?
             .clone();
-        state.submission = Some(PoolInitSubmission {
+        let mut submission = PoolInitSubmission {
             envelope_hash: intent.envelope_hash.clone(),
             tx_hash: intent.tx_hash.clone(),
             sequence: intent.sequence,
             send_started: false,
-        });
+        };
+        state.submission = Some(submission.clone());
         persist(self.name, self.master, &state)?;
         self.inner.pre_send(intent).await?;
-        if let Some(submission) = &mut state.submission {
-            submission.send_started = true;
-        }
+        submission.send_started = true;
+        state.submission = Some(submission);
         persist(self.name, self.master, &state)?;
         *self
             .pending
@@ -299,17 +314,24 @@ impl SubmissionRecorder for InitRecorder<'_> {
     }
 }
 
+pub(super) fn resume_command(name: &str) -> String {
+    format!(
+        "stellar-agent pool init --resume --profile {}",
+        shell_word(name)
+    )
+}
+
 fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     serde_json::json!({
         "initialised": false, "pending": true,
         "tx_hash": pending.submission.as_ref().map(|submission| &submission.tx_hash),
-        "resume_with": format!("stellar-agent pool init --resume --profile {name}")
+        "resume_with": resume_command(name)
     })
 }
 
-/// Runs pool initialization or recovery. Errors leave the durable checkpoint
-/// available to the completion command. Returns zero when the request succeeds.
-pub async fn run(args: &PoolInitArgs) -> i32 {
+/// Runs `pool init` and returns the exit code. An error keeps the checkpoint for `--resume`. The
+/// code is also 0 for a run that ends with the creation still pending.
+pub(super) async fn run(args: &PoolInitArgs) -> i32 {
     run_with_dependencies(
         args,
         stellar_agent_network::keyring::init_platform_keyring_store,
@@ -317,40 +339,63 @@ pub async fn run(args: &PoolInitArgs) -> i32 {
     .await
 }
 
-/// Testable core of [`run`] with the platform-keyring initialiser injected.
-///
-/// Production callers use [`run`], which supplies
-/// [`stellar_agent_network::keyring::init_platform_keyring_store`]. Tests
-/// substitute an initialiser that panics, so a refusal ahead of it is shown to
-/// leave the keyring untouched.
-async fn run_with_dependencies<InitKeyring>(args: &PoolInitArgs, init_keyring: InitKeyring) -> i32
+/// [`run`] with the keyring start injected. A test passes one that panics, to show that a refusal
+/// leaves the keyring alone.
+pub(super) async fn run_with_dependencies<InitKeyring>(
+    args: &PoolInitArgs,
+    init_keyring: InitKeyring,
+) -> i32
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     match execute(args, init_keyring).await {
-        Ok(value) => {
-            render_json(&Envelope::ok(value));
-            0
-        }
-        Err(error) => {
-            let resolved = resolve_profile_name(args.profile.as_deref());
-            let envelope = match load_profile_reconciled(&resolved) {
-                Ok(profile) if profile.pool_initialization.is_some() => {
-                    Envelope::<()>::err_with_details(
-                        &error,
-                        serde_json::json!({
-                            "resume_with": format!(
-                                "stellar-agent pool init --resume --profile {}", resolved.name,
-                            ),
-                        }),
-                    )
-                }
-                _ => Envelope::<()>::err(&error),
-            };
-            render_json(&envelope);
-            1
+        Ok(value) => print_success(
+            &mut std::io::stdout(),
+            value,
+            args.output,
+            render_field_lines,
+        ),
+        Err(error) => print_error(
+            &mut std::io::stdout(),
+            &init_error_envelope(args, &error),
+            args.output,
+        ),
+    }
+}
+
+/// The error envelope of a failed run. Its details name [`resume_command`] while the stored profile
+/// holds a pending creation. The message names it too after a signed request left the wallet. During
+/// a pending creation it also does when another command holds the profile file or the file cannot be
+/// saved.
+fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
+    let resolved = resolve_profile_name(args.profile.as_deref());
+    let resume = resume_command(&resolved.name);
+    let pending = load_profile_reconciled(&resolved)
+        .is_ok_and(|profile| profile.pool_initialization.is_some());
+    let mut envelope = if pending {
+        Envelope::<()>::err_with_details(error, serde_json::json!({ "resume_with": resume }))
+    } else {
+        Envelope::<()>::err(error)
+    };
+    if let Some(detail) = &mut envelope.error {
+        match error {
+            WalletError::AfterSignedRequest(..) => {
+                detail.message.push_str(&format!(" Run `{resume}`."));
+            }
+            // The same command without `--resume` refuses a pending creation.
+            WalletError::Validation(ValidationError::ProfileBusy) if pending => {
+                detail.message = format!("{PROFILE_BUSY_REASON}; run `{resume}`");
+            }
+            WalletError::Io {
+                source_kind: IoSource::ProfileSave,
+                ..
+            } if pending => {
+                detail.message.push_str(&format!("; run `{resume}`"));
+            }
+            _ => {}
         }
     }
+    envelope
 }
 
 async fn execute<InitKeyring>(
@@ -365,32 +410,79 @@ where
     {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
+    // Refused before the lock, the checkpoint and the seed. The endpoint check computes its deadline
+    // again when its time starts.
+    checked_timeout_deadline(Duration::from_secs(args.timeout_seconds), TIMEOUT_FLAG)?;
     let resolved = resolve_profile_name(args.profile.as_deref());
-    // Validate the name and existing profile before constructing the sidecar path.
-    load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
-    let _lock = lifecycle_lock(&resolved.name)?;
-    let profile = load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
-    // Halt check: ahead of the fresh and the resume branch, the keyring store,
-    // the seed, the signer and any RPC request.
-    stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)?;
-    let context = NetworkContext::from_profile(&profile);
-    // Structural mainnet refusal: ahead of the pending-initialization branch,
-    // the keyring store, the seed, the signer, and any RPC request, on both the
-    // fresh and the resume path.
-    if let Some(error) = mainnet_write_refusal(context.chain_id) {
-        return Err(error);
+    let mut sent = None;
+    let result = async {
+        let mut load_supported = || -> Result<Profile, WalletError> {
+            let profile =
+                load_profile_reconciled(&resolved).map_err(|error| error.to_wallet_error())?;
+            if args.resume
+                && let Some(submission) = profile
+                    .pool_initialization
+                    .as_ref()
+                    .and_then(|state| state.submission.as_ref())
+                    .filter(|submission| submission.send_started)
+            {
+                sent = Some(sent_request(submission));
+            }
+            ensure_cli_write_supported(&profile, &resolved.name)?;
+            Ok(profile)
+        };
+        // Before the lock file is created, and again under the lock in case the profile changed.
+        load_supported()?;
+        let _lock = lifecycle_lock(&resolved.name)?;
+        let profile = load_supported()?;
+        let context = NetworkContext::from_profile(&profile);
+        initialize(
+            args,
+            init_keyring,
+            profile,
+            context,
+            &resolved.name,
+            &mut sent,
+        )
+        .await
     }
-    let name = &resolved.name;
+    .await;
+    result.map_err(|error| match sent {
+        Some(request) => WalletError::AfterSignedRequest(Box::new(error), request),
+        _ => error,
+    })
+}
+
+fn sent_request(submission: &PoolInitSubmission) -> SignedRequest {
+    SignedRequest {
+        ledger: None,
+        tx_hash: None,
+        envelope_hash: Some(submission.envelope_hash.clone()),
+    }
+}
+
+async fn initialize(
+    args: &PoolInitArgs,
+    init_keyring: impl Fn() -> Result<(), WalletError>,
+    profile: Profile,
+    context: NetworkContext,
+    name: &str,
+    sent: &mut Option<SignedRequest>,
+) -> Result<serde_json::Value, WalletError> {
     if profile.pool_initialization.is_some() && !args.resume {
         return Err(unavailable(format!(
-            "pool initialization is pending; run 'stellar-agent pool init --resume --profile {name}'; --force cannot replace its seed"
+            "pool initialization is pending; run `{}`; --force cannot replace its seed",
+            resume_command(name)
         )));
     }
     if args.resume && profile.pool_initialization.is_none() {
         return match profile.pool_config {
-            Some(config) => Ok(
-                serde_json::json!({"initialised":true,"channel_count":config.pool_size,"channels":config.channels}),
-            ),
+            Some(config) => Ok(serde_json::json!({
+                "initialised": true,
+                "channel_count": config.pool_size,
+                "channels": config.channels,
+                "note": CHANNEL_FEE_NOTE,
+            })),
             None => Err(unavailable("there is no pool initialization to resume")),
         };
     }
@@ -398,19 +490,13 @@ where
         .pool_master_key_id
         .clone()
         .unwrap_or_else(|| KeyringEntryRef::default_pool_master_key(name));
-    stellar_agent_core::profile::owner_key::refuse_policy_pin_coordinate(
-        &master,
-        "pool_master_key_id",
-    )?;
-    stellar_agent_core::profile::owner_key::refuse_installation_key_coordinate(
+    stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate(
         &master,
         "pool_master_key_id",
     )?;
     init_keyring()?;
     let audit = crate::commands::value_audit::require_value_audit_writer(&profile, name)?;
-    let fee_per_op = profile
-        .classic_fee_per_op_stroops
-        .unwrap_or(stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS);
+    let (fee_per_op, _) = default_classic_fee(&profile);
     let (mut pending, generated) = match profile.pool_initialization.clone() {
         Some(pending) => (pending, None),
         None => {
@@ -419,14 +505,19 @@ where
                     return Err(pool_err_to_wallet_err(&PoolError::AlreadyInitialised));
                 }
                 KeyringProbe::BackendError(error, operation) => {
-                    return Err(classify_probe_backend_error(&error, operation, &master));
+                    return Err(classify_pool_keyring_error(
+                        &error,
+                        operation,
+                        &master,
+                        PROBE_ERROR_SUFFIX,
+                    ));
                 }
                 _ => {}
             }
             let size = args
                 .size
                 .ok_or_else(|| unavailable("pool size is required"))?;
-            precheck_init_fee(fee_per_op, size, &profile, name)?;
+            precheck_init_fee(size, &profile, name)?;
             let signer =
                 enrolled_keyring_signer(name, &profile, &profile.mcp_signer_default.account, None)
                     .await?;
@@ -451,11 +542,10 @@ where
         ));
     }
     let seed = prepare_seed(name, &master, &mut pending, generated)?;
-    if pending.completion_ledger.is_some() {
-        return complete(&profile, name, &master, &pending, &audit, None);
+    if let Some(ledger) = pending.completion_ledger {
+        return complete(&profile, name, &master, &pending, ledger, &audit, None);
     }
-    // The endpoint check precedes the channel observations and runs on the
-    // client that later sends, under its own budget of `--timeout-seconds`.
+    // Before the channels are read, and on the client that later sends.
     let (client, present, absent_channels) = probe_pool_channels(
         &context,
         &profile,
@@ -469,31 +559,28 @@ where
         if ledger == 0 {
             return Err(unavailable("the channel observation has no ledger"));
         }
-        // The endpoint's answer is recorded on the receipt for display;
-        // account existence finishes configuration, also when the transaction
-        // is outside RPC retention. Neither writes a transaction outcome row.
+        // The existing accounts prove the creation, even when the endpoint no longer keeps the
+        // transaction. The answer only updates the receipt for display.
         if let Some(submission) = &pending.submission {
             settle_record(&client, &receipts, submission).await?;
         }
         pending.completion_ledger = Some(ledger);
         persist(name, &master, &pending)?;
-        return complete(&profile, name, &master, &pending, &audit, None);
+        return complete(&profile, name, &master, &pending, ledger, &audit, None);
     }
     if present != 0 {
         return Ok(pending_data(name, &pending));
     }
     if let Some(submission) = &pending.submission {
         if submission.send_started {
-            // No channel account exists, so a fresh envelope cannot create one
-            // twice. Retry requires the operator's verified clear row. The
-            // endpoint must not report success. An endpoint failure report, an
-            // unknown outcome and a receipt status each hold the checkpoint.
+            // The old transaction can still land, and nothing here can rule that out. The operator's
+            // clear row records that the operator accepts this.
             settle_record(&client, &receipts, submission).await?;
             if !operator_clear_recorded(name, &audit, submission)? {
                 return Ok(pending_data(name, &pending));
             }
         } else {
-            // The durable barrier proves that no bytes left for this attempt.
+            // Nothing was sent, so a receipt that reports success contradicts the checkpoint.
             if let Some(receipt) = receipts
                 .get(&submission.envelope_hash)
                 .map_err(|error| unavailable(error.to_string()))?
@@ -502,7 +589,7 @@ where
                 return Err(unavailable("an unsent checkpoint has a successful receipt"));
             }
             write_not_transmitted_row(name, &audit, submission)?;
-            // The receipt is display data; it follows the audit decision.
+            // Only for display, so it follows the audit row.
             if receipts
                 .get(&submission.envelope_hash)
                 .map_err(|error| unavailable(error.to_string()))?
@@ -521,7 +608,7 @@ where
         }
     }
     if args.resume {
-        precheck_init_fee(fee_per_op, pending.channels.len(), &profile, name)?;
+        precheck_init_fee(pending.channels.len(), &profile, name)?;
     }
     if pending.submission.is_some() {
         pending.attempt = pending
@@ -554,14 +641,16 @@ where
         unvalued: None,
         policy_decision: stellar_agent_core::audit_log::PolicyDecision::Allow,
         profile: &profile,
-        profile_name: name.clone(),
+        profile_name: name.to_owned(),
         verb: "pool init",
         tool: "pool init",
         chain_id: context.chain_id.caip2_str(),
         effects: None,
         audit: Some(audit.clone()),
+        request_id: uuid::Uuid::new_v4().to_string(),
         now_ms: stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|error| unavailable(error.to_string()))?,
+        sac_payment: None,
     })?
     .with_witness(cross_check.witness());
     let recorder = InitRecorder {
@@ -574,7 +663,7 @@ where
         .channels
         .iter()
         .map(|channel| {
-            let mut seed_copy = Zeroizing::new([0u8; 64]);
+            let mut seed_copy = Zeroizing::new([0u8; BIP39_SEED_LEN]);
             seed_copy.copy_from_slice(seed.as_ref());
             derive_channel_signer(seed_copy, channel.index)
                 .map_err(|error| pool_err_to_wallet_err(&error))
@@ -605,11 +694,30 @@ where
         },
     )
     .await
-    .map_err(|error| map_init_error(error, name))?;
+    .map_err(|error| {
+        let error = match error {
+            PoolError::Wallet(wallet) => {
+                if let WalletError::AfterSignedRequest(_, request) = &wallet {
+                    *sent = Some(request.clone());
+                }
+                let reason = if sent.is_some() {
+                    wallet.signed_request_message()
+                } else {
+                    wallet.to_string()
+                };
+                PoolError::InitFailed {
+                    detail: format!("sandwich submission failed: {reason}"),
+                }
+            }
+            other => other,
+        };
+        map_init_error(error, sent.is_none().then_some(name))
+    })?;
     pending = recorder
         .pending
         .into_inner()
         .map_err(|_| unavailable("pool checkpoint mutex is poisoned"))?;
+    *sent = pending.submission.as_ref().map(sent_request);
     pending.completion_ledger = Some(result.ledger);
     persist(name, &master, &pending)?;
     complete(
@@ -617,58 +725,57 @@ where
         name,
         &master,
         &pending,
+        result.ledger,
         &audit,
         Some(cross_check.view()),
     )
 }
 
-fn precheck_init_fee(
-    per_op: u32,
-    count: usize,
-    profile: &Profile,
-    name: &str,
-) -> Result<(), WalletError> {
-    check_classic_fee_cap(per_op, FeeSource::ProfileDefault, profile)?;
-    total_init_fee(per_op, count).map_err(|error| map_init_error(error, name))?;
+fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), WalletError> {
+    let (per_op, source) = default_classic_fee(profile);
+    require_minimum_fee(per_op, PROFILE_FEE_FIELD)?;
+    check_classic_fee_cap(per_op, source, profile)?;
+    total_init_fee(per_op, count).map_err(|error| map_init_error(error, Some(name)))?;
     Ok(())
 }
 
-fn map_init_error(error: PoolError, name: &str) -> WalletError {
+/// When `resume` holds a profile name, every message except the one of a fee overflow names
+/// [`resume_command`].
+fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     match error {
-        // Nothing was built, signed, or sent: the operator lowers the fee.
-        PoolError::FeeOverflow { op_count } => WalletError::Validation(
-            stellar_agent_core::error::ValidationError::FeeTotalOverflow { op_count },
-        ),
+        // Nothing was sent. The operator can lower the fee.
+        PoolError::FeeOverflow { op_count } => {
+            WalletError::Validation(ValidationError::FeeTotalOverflow { op_count })
+        }
         other => WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!("{other}; run 'stellar-agent pool init --resume --profile {name}'"),
+            detail: match resume {
+                Some(name) => {
+                    format!("{other}; run `{}`", resume_command(name))
+                }
+                None => other.to_string(),
+            },
         }),
     }
 }
 
-/// The failure code of an attempt the send barrier proves was never sent.
 const NOT_TRANSMITTED_CODE: &str = "submission.not_transmitted";
 
-/// The audit tool name of the pool initialization's pending row.
+/// Also the tool name in the pending row, which [`write_not_transmitted_row`] compares.
 const POOL_INIT_TOOL: &str = "pool init";
 
-/// Records the endpoint's answer for a sent attempt on its receipt, for
-/// display, and returns the receipt's status.
+/// Updates the receipt of a sent attempt with the answer of the endpoint, for display only.
 ///
-/// `SUCCESS` records success. `FAILED` moves only a `Pending` receipt, to
-/// `Ambiguous` without evidence: an endpoint failure report is
-/// unauthenticated and authorizes neither a failure row nor a retry. A receipt
-/// already `Ambiguous`, `Failed` or `ClearedByOperator` keeps its status. The
-/// checkpoint stays in every case.
+/// A reported failure turns a pending receipt into an ambiguous one, because nothing authenticates
+/// the report. It allows no new attempt. Other receipt states stay.
 ///
 /// # Errors
 ///
-/// `submission.record_unavailable` for a missing or unreadable receipt, and
-/// the endpoint's error for an answer it could not give.
+/// Refuses when the receipt is missing or unreadable, or when the endpoint gives no answer.
 async fn settle_record(
     client: &StellarRpcClient,
     receipts: &ReceiptStore,
     submission: &PoolInitSubmission,
-) -> Result<Option<ReceiptStatus>, WalletError> {
+) -> Result<(), WalletError> {
     let Some(recorded) = receipts
         .get(&submission.envelope_hash)
         .map_err(|error| unavailable(error.to_string()))?
@@ -691,13 +798,10 @@ async fn settle_record(
             .map_err(|error| unavailable(error.to_string()))?,
         _ => {}
     }
-    Ok(receipts
-        .get(&submission.envelope_hash)
-        .map_err(|error| unavailable(error.to_string()))?
-        .map(|receipt| receipt.status))
+    Ok(())
 }
 
-/// Takes the writer guard and verifies its tip anchor and retained history.
+/// Locks the audit writer and verifies the tip anchor and the retained history.
 fn verified_guard<'a>(
     profile_name: &str,
     audit: &'a stellar_agent_network::submission_record::AuditWriterHandle,
@@ -711,16 +815,8 @@ fn verified_guard<'a>(
     Ok(guard)
 }
 
-/// Whether the verified audit history holds an operator's
-/// `submission_receipt_cleared` row for the attempt.
-///
-/// The row is read under the writer guard, up to the writer's verified tip.
-/// The receipt's own `cleared_by_operator` status authorizes nothing.
-///
-/// # Errors
-///
-/// The writer's refusal of its tip anchor or retained history, and
-/// `audit.chain_key_unavailable` for a history the lookup cannot read.
+/// Whether the verified audit log holds the operator's clear row for this attempt. The status of
+/// the receipt does not count, because the receipt file is not authenticated.
 fn operator_clear_recorded(
     profile_name: &str,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
@@ -734,32 +830,16 @@ fn operator_clear_recorded(
     .map_err(|error| audit_history_refusal(profile_name, &error))
 }
 
-/// Settles the audit record of an attempt the durable send barrier proves
-/// was never sent, before the attempt is retired.
+/// Closes the audit record of an attempt that was never sent. Call it only when the stored
+/// checkpoint says `send_started == false`, and before the attempt is dropped.
 ///
-/// `submission` is the durable checkpoint's attempt; it must record
-/// `send_started == false`.
-///
-/// The writer guard spans the verification, the lookup and the append. The
-/// lookup reads the verified history for the checkpoint's envelope hash:
-///
-/// - an open pending row written by `pool init` takes one
-///   `value_action_failed` row with the fixed code
-///   `submission.not_transmitted`, carrying that pending row's legs, nonce,
-///   policy decision and approval nonce;
-/// - a latest `value_action_failed` row, or no row at all, means no pending
-///   row is open, and nothing is appended;
-/// - an open pending row of another tool, or a latest
-///   `value_action_submitted` row, refuses with
-///   `submission.record_unavailable` and keeps the checkpoint.
-///
-/// No receipt status or receipt code takes part.
+/// An open pending row of `pool init` gets one `value_action_failed` row with its own values. If no
+/// row is open, nothing is written. The writer stays locked from the check to the append.
 ///
 /// # Errors
 ///
-/// The refusals above, the writer's refusal of its tip anchor, retained
-/// history or append, and `audit.chain_key_unavailable` for a history the
-/// lookup cannot read.
+/// Refuses, and the checkpoint stays, when the open row belongs to another tool or the log says
+/// that the attempt was submitted.
 fn write_not_transmitted_row(
     profile_name: &str,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
@@ -770,11 +850,6 @@ fn write_not_transmitted_row(
         try_value_action_settlement,
     };
 
-    if submission.send_started {
-        return Err(unavailable(
-            "a sent pool attempt cannot be recorded as not transmitted",
-        ));
-    }
     let mut guard = verified_guard(profile_name, audit)?;
     let settlement = try_value_action_settlement(&guard, &submission.envelope_hash)
         .map_err(|error| audit_history_refusal(profile_name, &error))?;
@@ -809,30 +884,29 @@ fn write_not_transmitted_row(
         open.approval_nonce,
         uuid::Uuid::new_v4().to_string(),
     );
-    crate::commands::value_audit::append_value_audit_row_strict(&mut guard, profile_name, entry)
+    stellar_agent_network::audit_acquisition::append_strict(&mut guard, profile_name, entry)
 }
 
+/// Stores the finished pool, appends its audit row and removes the checkpoint, in this order.
+///
+/// The checkpoint stays until the row is in the log. After a crash or a failed append, `--resume`
+/// therefore comes back here. The row carries the ID of the creation, so a repeated run finds it
+/// and does not append a second one.
 fn complete(
     profile: &Profile,
     name: &str,
     master: &KeyringEntryRef,
     pending: &PoolInitialization,
+    ledger: u32,
     audit: &stellar_agent_network::submission_record::AuditWriterHandle,
     cross_check: Option<CrossCheckView>,
 ) -> Result<serde_json::Value, WalletError> {
-    let ledger = pending
-        .completion_ledger
-        .ok_or_else(|| unavailable("pool completion has no ledger observation"))?;
     loader::set_pool_state(
         name,
         master,
         &PoolConfig::new(pending.channels.len(), pending.channels.clone()),
     )
-    .map_err(|error| {
-        unavailable(format!(
-            "pool config could not be saved; resume initialization: {error}"
-        ))
-    })?;
+    .map_err(|error| error.to_wallet_error(SAVE_OPERATION))?;
     let key = crate::commands::profile::audit_emit::load_audit_hmac_key(profile, name)?;
     let reader = AuditReader::new(audit.clone(), Some(*key));
     let tx_hash_redacted = pending
@@ -861,7 +935,7 @@ fn complete(
             })?;
     }
     loader::set_pool_initialization(name, master, None)
-        .map_err(|error| unavailable(error.to_string()))?;
+        .map_err(|error| error.to_wallet_error(SAVE_OPERATION))?;
     serde_json::to_value(PoolInitResult {
         profile: name.to_owned(),
         channel_count: pending.channels.len(),
@@ -872,30 +946,21 @@ fn complete(
         pool_master_keyring_service: master.service.clone(),
         pool_master_keyring_account: master.account.clone(),
         cross_check,
+        note: CHANNEL_FEE_NOTE,
     })
     .map_err(|error| unavailable(error.to_string()))
 }
-// ── Keyring existence probe ───────────────────────────────────────────────────
 
-/// The result of probing whether a keyring entry exists.
-///
-/// Distinguishes "definitely absent" (NoEntry) from "backend error"
-/// (ambiguous; cannot determine whether a key exists).
+/// Whether the keyring holds an entry. A failure must not count as absent, or a new seed could
+/// replace one that exists.
 enum KeyringProbe {
-    /// The entry exists and its password is readable.
     Present,
-    /// The entry does not exist (`keyring_core::Error::NoEntry`).
+    /// The read returned `NoEntry`.
     Absent,
-    /// Construction or a read failed, so existence is unknown. Construction
-    /// failures include `NoEntry`; only a missing read proves absence.
+    /// It is unknown whether the entry exists. `NoEntry` from the construction counts here too.
     BackendError(keyring_core::Error, KeyringOperation),
 }
 
-/// Probes whether a keyring entry exists, distinguishing `NoEntry` from backend
-/// errors.
-///
-/// Only a read returning `keyring_core::Error::NoEntry` proves absence.
-/// Construction failures and other read errors retain their operation.
 fn probe_keyring_entry(service: &str, account: &str) -> KeyringProbe {
     let entry = match KeyringEntry::new(service, account) {
         Ok(e) => e,
@@ -913,11 +978,15 @@ fn probe_keyring_entry(service: &str, account: &str) -> KeyringProbe {
     }
 }
 
-/// Classifies a failed probe and explains why existence is unknown.
-fn classify_probe_backend_error(
+const PROBE_ERROR_SUFFIX: &str = "cannot determine existence";
+const SEED_WRITE_ERROR_SUFFIX: &str = "seed persistence pending; re-run with --resume";
+
+/// Maps a keyring failure and appends `platform_suffix` to the detail of a platform error.
+fn classify_pool_keyring_error(
     e: &keyring_core::Error,
     operation: KeyringOperation,
     pool_master_ref: &KeyringEntryRef,
+    platform_suffix: &str,
 ) -> WalletError {
     match stellar_agent_network::keyring::map_keyring_operation_error(
         e,
@@ -926,42 +995,31 @@ fn classify_probe_backend_error(
     ) {
         WalletError::Auth(AuthError::KeyringPlatformError { detail }) => {
             WalletError::Auth(AuthError::KeyringPlatformError {
-                detail: format!("{detail}; cannot determine existence"),
+                detail: format!("{detail}; {platform_suffix}"),
             })
         }
         classified => classified,
     }
 }
 
-/// Writes the seed with the operation that failed and the resume instruction.
 fn write_pool_seed(master: &KeyringEntryRef, encoded: &str) -> Result<(), WalletError> {
     let entry = KeyringEntry::new(&master.service, &master.account).map_err(|error| {
-        classify_pool_seed_write_failure(&error, KeyringOperation::Construct, master)
+        classify_pool_keyring_error(
+            &error,
+            KeyringOperation::Construct,
+            master,
+            SEED_WRITE_ERROR_SUFFIX,
+        )
     })?;
     entry.set_password(encoded).map_err(|error| {
-        classify_pool_seed_write_failure(&error, KeyringOperation::Write, master)
+        classify_pool_keyring_error(
+            &error,
+            KeyringOperation::Write,
+            master,
+            SEED_WRITE_ERROR_SUFFIX,
+        )
     })?;
     Ok(())
-}
-
-/// Preserves the error classification and names the completion command.
-fn classify_pool_seed_write_failure(
-    e: &keyring_core::Error,
-    operation: KeyringOperation,
-    pool_master_ref: &KeyringEntryRef,
-) -> WalletError {
-    match stellar_agent_network::keyring::map_keyring_operation_error(
-        e,
-        operation,
-        &pool_master_ref.service,
-    ) {
-        WalletError::Auth(AuthError::KeyringPlatformError { detail }) => {
-            WalletError::Auth(AuthError::KeyringPlatformError {
-                detail: format!("{detail}; seed persistence pending; re-run with --resume"),
-            })
-        }
-        classified => classified,
-    }
 }
 
 #[cfg(test)]
@@ -976,6 +1034,255 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use stellar_agent_core::profile::schema::Profile;
+
+    /// Every message about a pending pool, its status included, writes the
+    /// profile name as one shell argument.
+    #[tokio::test]
+    #[serial]
+    async fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_core::profile::{receipt::ReceiptStatus, schema::PoolInitSubmission};
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut profile = Profile::builder_testnet_named(NAME_TO_QUOTE, "s", "a", "n", "a").build();
+        let envelope_hash = "e".repeat(64);
+        let tx_hash = "a".repeat(64);
+        let receipts = ReceiptStore::open(NAME_TO_QUOTE).unwrap();
+        receipts
+            .try_begin(&envelope_hash, &tx_hash, "source", 1, 0, 1)
+            .unwrap();
+        receipts
+            .finalize(
+                &envelope_hash,
+                ReceiptStatus::Failed {
+                    code: "submission.failed".to_owned(),
+                },
+                None,
+            )
+            .unwrap();
+        let pending = super::super::output_tests::pending(Some(PoolInitSubmission {
+            envelope_hash,
+            tx_hash,
+            sequence: 1,
+            send_started: true,
+        }));
+        let mut texts = vec![pending_data(NAME_TO_QUOTE, &pending)["resume_with"].clone()];
+        profile.pool_initialization = Some(pending);
+        loader::save_new_to_dir(
+            NAME_TO_QUOTE,
+            &profile,
+            &fixture.sandbox.path().join("profiles"),
+        )
+        .unwrap();
+
+        let mut args = pool_init_args(Some(1), false);
+        args.profile = Some(NAME_TO_QUOTE.to_owned());
+        assert_eq!(run_with_dependencies(&args, || Ok(())).await, 1);
+        let refusal = &crate::common::render::take_rendered_for_test()[0]["error"];
+        texts.push(refusal["message"].clone());
+        texts.push(refusal["details"]["resume_with"].clone());
+
+        let busy = ValidationError::ProfileBusy.into();
+        texts.push(
+            init_error_envelope(&args, &busy)
+                .error
+                .unwrap()
+                .message
+                .into(),
+        );
+        let failure = || PoolError::InitFailed {
+            detail: "refused".to_owned(),
+        };
+        let after_send = WalletError::AfterSignedRequest(
+            Box::new(map_init_error(failure(), None)),
+            stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                tx_hash: None,
+                envelope_hash: None,
+            },
+        );
+        texts.push(
+            init_error_envelope(&args, &after_send)
+                .error
+                .unwrap()
+                .message
+                .into(),
+        );
+        texts.push(
+            map_init_error(failure(), Some(NAME_TO_QUOTE))
+                .to_string()
+                .into(),
+        );
+
+        let mut out = Vec::new();
+        let status = super::super::status::PoolStatusArgs {
+            profile: Some(NAME_TO_QUOTE.to_owned()),
+            output: OutputFormat::Json,
+        };
+        assert_eq!(super::super::status::run_to(&status, &mut out).await, 0);
+        let status = &crate::common::render::single_json_document(&out)["data"]["pending"];
+        texts.push(status["resume_with"].clone());
+        texts.push(status["clear_with"].clone());
+        for text in &texts {
+            assert_commands_quote_the_name(text.as_str().unwrap());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn pending_deletion_during_pool_persist_keeps_its_code() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dir = home.path().join("profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pending.delete.json"), "{}").unwrap();
+        let before = crate::common::test_support::tree(home.path());
+        let pending = super::super::output_tests::pending(None);
+        let error = persist(
+            "pending",
+            &KeyringEntryRef::default_pool_master_key("pending"),
+            &pending,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile.deletion_pending");
+        assert_eq!(crate::common::test_support::tree(home.path()), before);
+    }
+
+    #[test]
+    #[serial]
+    fn a_held_profile_lock_during_pool_persist_reports_busy_and_the_next_command() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dir = home.path().join("profiles");
+        let profile = Profile::builder_testnet_named("pending", "s", "a", "n", "a").build();
+        loader::save_to_dir("pending", &profile, &dir).unwrap();
+        let master = KeyringEntryRef::default_pool_master_key("pending");
+        let pending = super::super::output_tests::pending(None);
+        let args = PoolInitArgs {
+            size: Some(1),
+            profile: Some("pending".to_owned()),
+            force: false,
+            resume: false,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            output: OutputFormat::DEFAULT,
+        };
+        // The first checkpoint finds the lock held, then a later one.
+        for (checkpoint_stored, next) in [
+            (false, "run the command again"),
+            (
+                true,
+                "run `stellar-agent pool init --resume --profile pending`",
+            ),
+        ] {
+            if checkpoint_stored {
+                persist("pending", &master, &pending).unwrap();
+            }
+            let _held = loader::lock_profile_for_deletion("pending", &dir).unwrap();
+            let error = persist("pending", &master, &pending).unwrap_err();
+            assert_eq!(error.code(), "profile.busy");
+            let detail = init_error_envelope(&args, &error).error.unwrap();
+            assert_eq!(detail.code, "profile.busy");
+            assert_eq!(
+                detail.message,
+                format!("another command is changing this profile; {next}")
+            );
+        }
+    }
+
+    /// A save that fails before a signed request names the resume command only when a pending
+    /// creation is stored: without one there is nothing to resume.
+    #[test]
+    #[serial]
+    fn a_failed_pool_save_names_the_resume_only_for_a_stored_checkpoint() {
+        use crate::common::test_support::{obstruct_profile_write, save_profile};
+        let master = KeyringEntryRef::default_pool_master_key("pending");
+        let pending = super::super::output_tests::pending(None);
+        let mut args = pool_init_args(Some(1), false);
+        args.profile = Some("pending".to_owned());
+        for (checkpoint_stored, advice, details) in [
+            (false, "", None),
+            (
+                true,
+                "; run `stellar-agent pool init --resume --profile pending`",
+                Some(serde_json::json!({
+                    "resume_with": "stellar-agent pool init --resume --profile pending"
+                })),
+            ),
+        ] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            save_profile(home.path(), "pending", false, false);
+            if checkpoint_stored {
+                persist("pending", &master, &pending).unwrap();
+            }
+            obstruct_profile_write(&home.path().join("profiles"), "pending");
+            let error = persist("pending", &master, &pending).unwrap_err();
+            let detail = init_error_envelope(&args, &error).error.unwrap();
+            assert_eq!(detail.code, "io.profile_save");
+            assert_eq!(
+                detail.message,
+                format!(
+                    "io (profile save): pool state could not be saved: the lock file \
+                     `<name>.profile.lock` of the profile cannot be used: invalid input \
+                     parameter{advice}"
+                )
+            );
+            assert_eq!(detail.details, details);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn pending_deletion_during_pool_completion_keeps_its_code() {
+        use base64::Engine as _;
+        use std::sync::{Arc, Mutex};
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+        for during_completion in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let dir = home.path().join("profiles");
+            let profile = Profile::builder_testnet_named("pending", "s", "a", "n", "a").build();
+            loader::save_to_dir("pending", &profile, &dir).unwrap();
+            let pending = super::super::output_tests::pending(None);
+            let master = KeyringEntryRef::default_pool_master_key("pending");
+            persist("pending", &master, &pending).unwrap();
+            let record = dir.join("pending.delete.json");
+            let key = &profile.audit_log_hash_chain_key_id;
+            if during_completion {
+                keyring_mock::install_with_read_hooks(vec![ReadHook::new(
+                    &key.service,
+                    &key.account,
+                    Arc::new(move || {
+                        std::fs::write(&record, "{}").unwrap();
+                    }),
+                )])
+                .unwrap();
+            } else {
+                keyring_mock::install().unwrap();
+                std::fs::write(record, "{}").unwrap();
+            }
+            keyring_core::Entry::new(&key.service, &key.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]))
+                .unwrap();
+            let audit = Arc::new(Mutex::new(
+                stellar_agent_core::audit_log::AuditWriter::open(
+                    home.path().join("audit.jsonl"),
+                    None,
+                )
+                .unwrap(),
+            ));
+            let error =
+                complete(&profile, "pending", &master, &pending, 42, &audit, None).unwrap_err();
+            assert_eq!(error.code(), "profile.deletion_pending");
+            let stored: toml::Value =
+                toml::from_str(&std::fs::read_to_string(dir.join("pending.toml")).unwrap())
+                    .unwrap();
+            assert!(stored.get("pool_initialization").is_some());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1083,11 +1390,13 @@ mod tests {
             WINDOWS_NO_LOGON_SESSION_TEXT,
         )));
         assert_eq!(
-            classify_probe_backend_error(&e, KeyringOperation::Construct, &r).code(),
+            classify_pool_keyring_error(&e, KeyringOperation::Construct, &r, PROBE_ERROR_SUFFIX)
+                .code(),
             "auth.keyring_interactive_session_required"
         );
         assert_eq!(
-            classify_pool_seed_write_failure(&e, KeyringOperation::Write, &r).code(),
+            classify_pool_keyring_error(&e, KeyringOperation::Write, &r, SEED_WRITE_ERROR_SUFFIX)
+                .code(),
             "auth.keyring_interactive_session_required"
         );
     }
@@ -1125,7 +1434,7 @@ mod tests {
             panic!("construction failure must refuse the probe");
         };
         assert_eq!(operation, KeyringOperation::Construct);
-        let probe = classify_probe_backend_error(&error, operation, &r);
+        let probe = classify_pool_keyring_error(&error, operation, &r, PROBE_ERROR_SUFFIX);
         assert_eq!(probe.code(), "auth.keyring_platform_error");
         assert_eq!(
             probe.message(),
@@ -1205,12 +1514,17 @@ mod tests {
     #[serial]
     async fn fresh_pool_init_refuses_mainnet_before_keyring_and_any_connection() {
         let counter = stellar_agent_test_support::ConnectionCounter::start().unwrap();
-        let _fixture = mainnet_pool_fixture(&counter.https_uri(), None);
+        let (dir, _home, _env) = mainnet_pool_fixture(&counter.https_uri(), None);
         let code = run_with_dependencies(&pool_init_args(Some(1), false), || {
             panic!("a mainnet pool init must not initialise the keyring")
         })
         .await;
         assert_eq!(code, 1, "a mainnet pool init must exit with code 1");
+        assert!(
+            !dir.path()
+                .join("profiles/pool-mainnet.pool-init.lock")
+                .exists()
+        );
         assert_eq!(
             counter.accepted().unwrap(),
             0,
@@ -1252,7 +1566,9 @@ mod tests {
     /// A fresh `pool init` builds one client: the endpoint check is its first
     /// request, the channel and funder reads follow, and the creation is sent
     /// through it, whose submit layer checks it again. A `--resume` once the
-    /// pool is complete answers from the profile and builds no client.
+    /// pool is complete answers from the profile and builds no client. A
+    /// timeout that no deadline can represent refuses first and leaves no lock,
+    /// no checkpoint and no seed.
     #[tokio::test]
     #[serial]
     async fn a_fresh_init_sends_through_one_checked_client_and_a_completed_resume_makes_no_request()
@@ -1306,12 +1622,30 @@ mod tests {
             profile: Some(NAME.to_owned()),
             force: false,
             resume: false,
-            timeout_seconds: 5,
+            timeout_seconds: u64::MAX,
             output: OutputFormat::Json,
         };
 
+        let refused = execute(&args, || Ok(())).await.unwrap_err();
+        assert_eq!(refused.code(), "validation.config_invalid");
+        assert!(refused.message().contains(TIMEOUT_FLAG), "{refused}");
+        assert!(crate::test_rpc::methods(&server).await.is_empty());
+        let profiles = dir.path().join("profiles");
+        assert!(!profiles.join(format!("{NAME}.pool-init.lock")).exists());
+        let stored = loader::load_from_path(NAME, &profiles.join(format!("{NAME}.toml")), None);
+        assert_eq!(stored.unwrap().pool_initialization, None);
+        let master = KeyringEntryRef::default_pool_master_key(NAME);
+        assert!(matches!(
+            probe_keyring_entry(&master.service, &master.account),
+            KeyringProbe::Absent
+        ));
+        args.timeout_seconds = 5;
+
         let (created, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
-        created.expect("the fresh initialization completes");
+        let created = created.expect("the fresh initialization completes");
+        let note = "each channel starts without XLM and cannot pay a transaction fee until \
+                    someone sends XLM to it";
+        assert_eq!(created["note"], note, "{created}");
         let methods = crate::test_rpc::methods(&server).await;
         assert_eq!(built, 1, "one client reads and sends: {methods:?}");
         assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
@@ -1326,6 +1660,7 @@ mod tests {
         let (resumed, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
         let resumed = resumed.expect("a completed pool resumes from the profile");
         assert_eq!(resumed["initialised"], true, "{resumed}");
+        assert_eq!(resumed["note"], note, "{resumed}");
         assert_eq!(built, 0, "a completed resume builds no client");
         assert_eq!(
             crate::test_rpc::methods(&server).await.len(),
@@ -1359,6 +1694,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pool_init_rechecks_and_uses_the_profile_under_lock() {
+        stellar_agent_test_support::source_order::assert_calls_in_order(
+            "init.rs",
+            include_str!("init.rs"),
+            "async fn execute<",
+            &[
+                "load_supported()?",
+                "lifecycle_lock(",
+                "let profile = load_supported()?",
+                "NetworkContext::from_profile(&profile)",
+            ],
+        );
+    }
+
     /// A fee per operation that overflows the transaction fee is refused
     /// with the fixed text, on the pool error and on the wallet error it maps
     /// to, and stays out of the events of the check.
@@ -1376,11 +1726,12 @@ mod tests {
         let produced = total_init_fee(u32::MAX, 1).unwrap_err();
         assert_no_marker(&produced, OVERFLOWING_FEE);
         let profile = Profile::builder_testnet_named("pool-fee-test", "s", "a", "n", "a")
+            .classic_fee_per_op_stroops(Some(u32::MAX))
             .with_noop_engine()
             .build();
         let mut mapped = None;
         let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
-            mapped = precheck_init_fee(u32::MAX, 1, &profile, "pool-fee-test").err();
+            mapped = precheck_init_fee(1, &profile, "pool-fee-test").err();
         });
         let mapped = mapped.expect("the fee overflows");
         assert_eq!(mapped.code(), "validation.fee_total_overflow");
@@ -1395,7 +1746,10 @@ mod tests {
 
     #[test]
     fn fee_overflow_maps_to_validation() {
-        let error = map_init_error(PoolError::FeeOverflow { op_count: 3 }, "pool-fee-test");
+        let error = map_init_error(
+            PoolError::FeeOverflow { op_count: 3 },
+            Some("pool-fee-test"),
+        );
         assert_eq!(error.code(), "validation.fee_total_overflow");
         assert_eq!(
             error.to_string(),
@@ -1404,14 +1758,19 @@ mod tests {
         );
     }
     #[test]
-    fn pool_result_omits_an_absent_witness_and_reads_legacy_json() {
-        let legacy = serde_json::json!({
-            "profile": "pool-json", "channel_count": 0, "tx_hash_redacted": null,
-            "ledger": 1001, "channels": [], "funder_redacted": "funder",
-            "pool_master_keyring_service": "pool-json", "pool_master_keyring_account": "master"
-        });
-        let result: PoolInitResult = serde_json::from_value(legacy).unwrap();
-        assert!(result.cross_check.is_none());
+    fn pool_result_omits_an_absent_witness() {
+        let result = PoolInitResult {
+            profile: "pool-json".to_owned(),
+            channel_count: 0,
+            tx_hash_redacted: None,
+            ledger: 1001,
+            channels: Vec::new(),
+            funder_redacted: "funder".to_owned(),
+            pool_master_keyring_service: "pool-json".to_owned(),
+            pool_master_keyring_account: "master".to_owned(),
+            cross_check: None,
+            note: CHANNEL_FEE_NOTE,
+        };
         assert!(
             serde_json::to_value(result)
                 .unwrap()
@@ -1428,17 +1787,27 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut profile = Profile::builder_testnet("fee", "default", "nonce", "default")
             .with_noop_engine()
+            .classic_fee_per_op_stroops(Some(u32::MAX))
             .build();
         profile.classic_max_fee_per_op_stroops = Some(100);
-        let error = precheck_init_fee(u32::MAX, 2, &profile, "fee").unwrap_err();
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
         assert_eq!(error.code(), "fees.percentile_exceeds_cap");
         assert!(
             error
                 .to_string()
                 .contains("classic_fee_per_op_stroops must not exceed")
         );
+        profile.classic_fee_per_op_stroops = None;
+        profile.classic_max_fee_per_op_stroops = Some(99);
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the default per-operation fee 100 stroops exceeds")
+        );
+        profile.classic_fee_per_op_stroops = Some(u32::MAX);
         profile.classic_max_fee_per_op_stroops = None;
-        let error = precheck_init_fee(u32::MAX, 2, &profile, "fee").unwrap_err();
+        let error = precheck_init_fee(2, &profile, "fee").unwrap_err();
         assert_eq!(error.code(), "validation.fee_total_overflow");
     }
 
@@ -1494,6 +1863,7 @@ mod tests {
         #[derive(Debug)]
         enum Case {
             Pass,
+            LostCheckpoint,
             FreshDivergence,
             RetryDivergence,
             Channel,
@@ -1502,6 +1872,7 @@ mod tests {
             Skipped,
             Cap,
             Overflow,
+            Minimum,
             RetryCap,
             IncompleteSeed,
             Complete,
@@ -1586,6 +1957,9 @@ mod tests {
             if matches!(case, Case::Overflow | Case::Complete | Case::Present) {
                 profile.classic_fee_per_op_stroops = Some(u32::MAX);
             }
+            if matches!(case, Case::Minimum) {
+                profile.classic_fee_per_op_stroops = Some(99);
+            }
             let resumed = matches!(
                 case,
                 Case::RetryDivergence
@@ -1647,6 +2021,7 @@ mod tests {
                 case,
                 Case::Cap
                     | Case::Overflow
+                    | Case::Minimum
                     | Case::RetryCap
                     | Case::RetryDivergence
                     | Case::Channel
@@ -1698,6 +2073,44 @@ mod tests {
                     .mount(&oracle)
                     .await;
             }
+            if matches!(case, Case::LostCheckpoint) {
+                use wiremock::{Mock, Request, Respond, matchers::body_partial_json};
+                let path = profile_path.clone();
+                Mock::given(body_partial_json(
+                    serde_json::json!({"method":"getTransaction"}),
+                ))
+                .respond_with(move |request: &Request| {
+                    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+                    primary_rpc.respond(request)
+                })
+                .with_priority(1)
+                .mount(&primary)
+                .await;
+                let error = execute(&args, || Ok(())).await.unwrap_err();
+                assert!(sent(&primary).await);
+                let check = |args: &PoolInitArgs, error: WalletError, code: &str| {
+                    let reply = init_error_envelope(args, &error).error.unwrap();
+                    assert_eq!(reply.code, code);
+                    assert!(
+                        reply.message.contains("A signed object left the wallet"),
+                        "{reply:?}"
+                    );
+                    assert!(reply.message.contains("pool init --resume"));
+                    assert!(reply.details.unwrap()["envelope_hash"].is_string());
+                };
+                check(&args, error, "validation.profile_not_found");
+                std::fs::rename(profile_path.with_extension("saved"), &profile_path).unwrap();
+                args.resume = true;
+                args.size = None;
+                check(
+                    &args,
+                    execute(&args, || Err(unavailable("resume probe")))
+                        .await
+                        .unwrap_err(),
+                    "submission.record_unavailable",
+                );
+                return;
+            }
             let rc = run_with_dependencies(&args, || Ok(())).await;
             let value = crate::test_rpc::last_rendered();
             if incomplete {
@@ -1717,6 +2130,7 @@ mod tests {
                 Case::Unavailable | Case::Invalid => Some("network.witness_unavailable"),
                 Case::Cap | Case::RetryCap => Some("fees.percentile_exceeds_cap"),
                 Case::Overflow => Some("validation.fee_total_overflow"),
+                Case::Minimum => Some("validation.amount_malformed"),
                 _ => None,
             };
             if let Some(code) = refusal {
@@ -1744,7 +2158,14 @@ mod tests {
                     Case::FreshDivergence | Case::Unavailable | Case::Invalid
                 ));
                 assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
-                if matches!(case, Case::Cap | Case::Overflow) {
+                if matches!(case, Case::Minimum) {
+                    assert_eq!(
+                        message,
+                        "classic_fee_per_op_stroops is below the minimum of 100 stroops"
+                    );
+                    assert!(methods(&primary).await.is_empty());
+                }
+                if matches!(case, Case::Cap | Case::Overflow | Case::Minimum) {
                     assert!(saved.pool_initialization.is_none());
                     assert!(methods(&oracle).await.is_empty());
                 } else {
@@ -1794,6 +2215,9 @@ mod tests {
                 assert_eq!(rc, 0, "{value}");
                 assert!(saved.pool_initialization.is_none());
                 if matches!(case, Case::Complete | Case::Present) {
+                    if matches!(case, Case::Complete) {
+                        assert_eq!(value["data"]["ledger"], 1001, "{value}");
+                    }
                     assert!(value["data"].get("cross_check").is_none());
                     assert!(methods(&oracle).await.is_empty());
                     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -1822,6 +2246,7 @@ mod tests {
         #[serial_test::serial]
         async fn pool_send_records_witness_and_rows() {
             exercise(Case::Pass).await;
+            exercise(Case::LostCheckpoint).await;
         }
         #[tokio::test]
         #[serial_test::serial]
@@ -1865,6 +2290,11 @@ mod tests {
         }
         #[tokio::test]
         #[serial_test::serial]
+        async fn a_profile_fee_below_the_minimum_refuses_before_any_request() {
+            exercise(Case::Minimum).await;
+        }
+        #[tokio::test]
+        #[serial_test::serial]
         async fn retry_cap_preserves_attempt() {
             exercise(Case::RetryCap).await;
         }
@@ -1887,7 +2317,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn policy_pin_coordinate_refuses_without_writing() {
+    async fn policy_pin_or_owner_coordinate_refuses_without_writing() {
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             dir.path()
@@ -1898,8 +2328,22 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let _env = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let name = "pin-refusal";
-        let coordinate = KeyringEntryRef::new("custom", "default-PoLiCy-PiN");
-        for initial in [None, Some("untouched")] {
+        const PIN: &str = "validation.policy_pin_coordinate";
+        const OWNER: &str = "validation.key_matches_owner_public_key";
+        for (service, account, code, initial) in [
+            ("custom", "default-PoLiCy-PiN", PIN, None),
+            ("custom", "default-PoLiCy-PiN", PIN, Some("untouched")),
+            ("Stellar-Agent-Owner-x", "default", OWNER, None),
+            ("Stellar-Agent-Owner-x", "default", OWNER, Some("untouched")),
+            ("v1", "default.stellar-agent-owner-prod", OWNER, None),
+            (
+                "v1",
+                "default.stellar-agent-owner-prod",
+                OWNER,
+                Some("untouched"),
+            ),
+        ] {
+            let coordinate = KeyringEntryRef::new(service, account);
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let entry = KeyringEntry::new(&coordinate.service, &coordinate.account).unwrap();
             if let Some(value) = initial {
@@ -1923,7 +2367,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-            assert_eq!(error.code(), "validation.policy_pin_coordinate");
+            assert_eq!(error.code(), code);
+            assert!(error.to_string().contains("pool_master_key_id"), "{error}");
             assert_eq!(calls.get(), 0);
             assert_eq!(entry.get_password().ok().as_deref(), initial);
         }

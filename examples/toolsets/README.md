@@ -29,57 +29,64 @@ anything: the package name and version, the package SHA-256 against `--shasum`,
 and the publisher's ed25519 signature against a trust set. A key-touching toolset
 (`sign-payment`, as `payment-sender` declares) additionally requires an auditor
 attestation from a **separate** auditor trust set. See
-[docs/toolsets.md](../../docs/toolsets.md) for the ordered checks and the
-parse-safety guarantees.
+[docs/toolsets.md](../../docs/toolsets.md) for what the owner prepares, and the
+documentation of the `stellar-agent-toolsets-install` crate for the checks and their limits.
 
-This alpha ships no packaging or signing subcommand. The preimage layouts are
-available as library functions so publisher-side tooling can reproduce the bytes
-the wallet verifies: `signature::build_preimage` for the publisher signature and
-`attestation::build_attestation_preimage` (which also binds the capability set)
-for the auditor attestation, both in the `stellar-agent-toolsets-install` crate.
+## Author
 
-## Packaging and installing a toolset
+Make a separate publisher key with `stellar-agent accounts generate-key`.
+Never use the payment key or the owner key. Keep the secret outside the source
+folder. Give that folder the name in the manifest and put only a regular
+`TOOLSET.md` in it. Use the real folder and file, without symbolic links.
 
-1. Package the directory as a gzipped tar whose single top-level entry is the
-   toolset directory (its name must equal the `name` in the frontmatter):
+From `examples/toolsets`, run either command in a terminal.
 
-   ```bash
-   tar -czf balance-reporter-1.0.0.tar.gz balance-reporter
-   ```
+```bash
+stellar-agent toolsets pack ./balance-reporter 1.0.0
+stellar-agent toolsets pack ./payment-sender 1.0.0
+```
 
-2. Compute the package shasum: exactly the 64 lowercase hex characters, with no
-   trailing filename, that `--shasum` expects:
+Find the BEGIN and END lines that carry the SHA-256 checksum in the
+summary on stderr. Cancel if you cannot see that BEGIN line. Read all
+of `TOOLSET.md` between those lines. Your signature covers exactly that
+text. The terminal doubles backslashes and shows control and invisible
+formatting characters as escapes. Check the name, version, capabilities,
+and checksum before entering your publisher secret key at the hidden
+prompt.
 
-   ```bash
-   shasum -a 256 balance-reporter-1.0.0.tar.gz | cut -d' ' -f1
-   ```
+The command writes `NAME-VERSION.tar.gz` in the current folder and refuses
+to overwrite a file. Share the archive and the `data` fields of the JSON
+answer. They include the package name, version, file name, checksum
+(`shasum`), signature, publisher address, and `attestation_required`.
 
-3. Sign the publisher preimage with your ed25519 publisher key, using
-   `stellar_agent_toolsets_install::signature::build_preimage(package, version, shasum_hex)`
-   to reconstruct the exact bytes the wallet checks, and encode the 64-byte
-   signature as 128 hex characters.
+## Auditor
 
-4. Install, naming your publisher key as a Stellar G-strkey and pointing
-   `--trust-set` at a file that lists it:
+When `attestation_required` is true, as for `payment-sender`, an auditor
+reviews and signs the finished package next. Check the archive against the
+publisher's checksum and read the manifest, including its capabilities.
+No wallet command makes this attestation. Use
+`stellar_agent_toolsets_install::attestation::build_attestation_preimage(package, version, shasum, &capabilities)`
+from the installer crate. Sign those bytes with the auditor key and give
+the person installing the package the resulting `ToolsetAttestation` JSON.
 
-   ```bash
-   stellar-agent toolsets install balance-reporter@1.0.0 \
-     --file ./balance-reporter-1.0.0.tar.gz \
-     --shasum <64-hex-sha256> \
-     --signature <128-hex-ed25519-sig> \
-     --publisher <G-STRKEY> \
-     --trust-set ./trust.txt
-   ```
+## Person installing the toolset
 
-For `payment-sender`, also produce a `ToolsetAttestation` JSON signed by an auditor
-key (over `attestation::build_attestation_preimage(package, version, shasum_hex, &capabilities)`),
-list that key in an auditor trust-set file, and add
-`--attestation-file ./attestation.json` and
-`--auditor-trust-set ./auditor-trust.txt`. Without an auditor attestation the
-install of a key-touching toolset fails closed. The only sanctioned bypass is
-`--override-attestation`, which logs a warning. The `sign-payment` capability
-stays gated: the runtime first-invoke gate and the payment and outer toolset
-policies still apply at signing time.
+Confirm the publisher address through a separate channel and list it in
+`trust.txt`. Use the author's `package@version`, `file`, `shasum`,
+`signature`, and `publisher` values.
+
+```bash
+stellar-agent toolsets install balance-reporter@1.0.0 \
+  --file ./balance-reporter-1.0.0.tar.gz \
+  --shasum "$SHASUM" --signature "$SIGNATURE" \
+  --publisher "$PUBLISHER" --trust-set ./trust.txt
+```
+
+For `payment-sender`, also confirm the auditor's address and list it in
+`auditor-trust.txt`. Add `--attestation-file ./attestation.json` and
+`--auditor-trust-set ./auditor-trust.txt`. The installer refuses a missing
+attestation unless you use `--override-attestation`. That option logs a
+warning. First-use approval and payment rules still apply.
 
 ## After install
 
@@ -92,4 +99,4 @@ stellar-agent toolsets uninstall balance-reporter
 `toolsets run` only runs the capability-enforcement check and reports the tool the
 action routes to; it does not execute the tool. Execution happens through the MCP
 surface (`stellar_toolset_invoke`). See
-[docs/agents.md](../../docs/agents.md) for how an agent drives an installed toolset.
+[docs/toolsets.md](../../docs/toolsets.md#use-it) for how the owner uses an installed toolset.

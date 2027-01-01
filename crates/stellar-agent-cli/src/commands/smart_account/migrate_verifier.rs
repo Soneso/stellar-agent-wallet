@@ -27,13 +27,10 @@
 //! | `--secondary-rpc-url` | no | Secondary RPC for two-RPC consultation. |
 //! | `--timeout-seconds` | no | Submission timeout (default 60). |
 //!
-//! # Mainnet refusal
+//! # Profile refusal
 //!
-//! Dry-run mode allows mainnet (read-only).  On-chain submit structurally
-//! refuses mainnet before any signing, key access, or RPC call, with the same
-//! wire code as every other write surface:
-//! `WalletError::Network(NetworkError::MainnetWriteForbidden)`
-//! (`network.mainnet_write_forbidden`).
+//! Dry runs load no signer and remain available on halted and protected profiles.
+//! Submission refuses protected profiles before network flags or key access.
 //!
 //! # Pre-flight gates (fail-CLOSED)
 //!
@@ -49,19 +46,23 @@
 //! - `sa.contract_instance_unsupported`: `SaError::ContractInstanceUnsupported`
 //! - `sa.threshold_read_failed`: `SaError::ThresholdReadFailed`
 //! - `sa.deployment_failed`: `SaError::DeploymentFailed`
-//! - `network.mainnet_write_forbidden` — structural mainnet-submit refusal
-//! - `sa.verifier_migration_failed` — [`SaError::VerifierMigrationFailed`]
-//! - `sa.verifier_wasm_revoked` — [`SaError::VerifierWasmRevoked`]
-//! - `sa.verifier_wasm_retired` — [`SaError::VerifierWasmRetired`]
-//! - `network.rpc_divergence` — [`SaError::NetworkRpcDivergence`]
+//! - `network.mainnet_write_forbidden` on mainnet submit
+//! - `profile.protected_writes_unavailable` on protected testnet submit
+//! - `sa.verifier_migration_failed`: [`SaError::VerifierMigrationFailed`]
+//! - `sa.verifier_wasm_revoked`: [`SaError::VerifierWasmRevoked`]
+//! - `sa.verifier_wasm_retired`: [`SaError::VerifierWasmRetired`]
+//! - `network.rpc_divergence`: [`SaError::NetworkRpcDivergence`]
 //! - `sa.signer_set_missing_baseline`: [`SaError::SignerSetMissingBaseline`]
 //! - `sa.signer_set_baseline_legacy`: [`SaError::SignerSetBaselineLegacy`]
 //! - `sa.signer_set_diverged`: [`SaError::SignerSetDiverged`]
 //! - `sa.baseline_write_failed`: [`SaError::BaselineWriteFailed`]
+//! - `sa.pin_record_write_failed`: [`SaError::PinRecordWriteFailed`], after a confirmed
+//!   removal whose pin row the audit log refused
 //! - `submission.tx_timeout`, `submission.tx_already_submitted`,
 //!   `submission.hash_mismatch`: [`SaError::SubmissionUnresolved`], by kind
 //! - `sa.policy_hash_drift`: [`SaError::PolicyHashDrift`], passed through by a step
 //! - `sa.pinned_policy_absent`: [`SaError::PinnedPolicyAbsent`], passed through by a step
+//! - `sa.policy_pin_missing`: [`SaError::PolicyPinMissing`], passed through by a step
 //! - `sa.wasm_pin_incomplete`: [`SaError::WasmPinIncomplete`], before a pair's removal is
 //!   sent, when the rule's pin record holds eight-byte hash prefixes
 //! - `sa.pin_check_unavailable`: [`SaError::PinCheckUnavailable`], passed through by a step
@@ -76,40 +77,32 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use stellar_agent_core::audit_log::WasmHashPin;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_network::NetworkContext;
-use stellar_agent_smart_account::error::SaError;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
+use stellar_agent_smart_account::error::{SaError, signer_refresh_review};
 use stellar_agent_smart_account::managers::migration::{
-    MigrationPlan, MigrationPlanner, MigrationSubmitResult, PendingAddStep, SignerMigrationStep,
+    MigrationPlan, MigrationPlanner, MigrationSubmitResult, PendingAddStep,
 };
-use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
-use stellar_agent_smart_account::managers::signers::{
-    DecodedOnChainSigner, SignersManager, decode_signer_scval_full,
-};
+use stellar_agent_smart_account::managers::signers::SignersManager;
 use stellar_agent_smart_account::verifier_allowlist::VerifierAuditStatus;
-use stellar_xdr::HostFunction;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
     CommonHandlerContext, SignerSourceFlags, construct_signers_manager_from_fields,
-    impl_common_args_view, load_command_profile, map_access_error, open_audit_writer_read_only,
-    wrap_sa_error,
+    impl_common_args_view, map_access_error, open_audit_writer_read_only, parse_contract_flag,
+    smart_account_error, wrap_sa_error,
 };
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
+use crate::common::profile_access::{
+    ensure_cli_write_supported, load_profile_or_synthesize_testnet,
+};
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI Args
@@ -128,8 +121,7 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
         [ { --signer-secret-env <VAR> | --sign-with-ledger } ]",
     after_help = "SUBMIT PATH: Without --dry-run, provide exactly one of --signer-secret-env \
         or --sign-with-ledger. \
-        Mainnet submit is structurally refused (network.mainnet_write_forbidden); \
-        mainnet --dry-run is allowed (read-only). \
+        Mainnet and protected testnet allow only the read-only --dry-run. \
         Without --dry-run, transactions are submitted in pairs (remove_signer + add_signer \
         per affected External signer per context rule). \
 \n\
@@ -141,67 +133,66 @@ total_transaction_count > 2. A failure between a pair's two transactions leaves 
 pending add: the result names the signers add command that completes it, and a re-run \
 of migrate-verifier migrates the remaining signers."
 )]
-pub struct MigrateVerifierArgs {
+pub(super) struct MigrateVerifierArgs {
     /// Smart-account contract C-strkey to migrate.
     #[arg(long, value_name = "C_STRKEY", required = true)]
-    pub account: String,
+    account: String,
 
     /// 64-char hex SHA-256 of the source verifier WASM to migrate away from.
     ///
     /// Only `External` signers whose verifier contract's on-chain WASM hash
     /// matches this value are included in the plan.
     #[arg(long, value_name = "HASH_HEX", required = true)]
-    pub from: String,
+    from: String,
 
     /// Destination verifier contract C-strkey to migrate to.
     ///
     /// The planner queries the WASM hash from chain and validates it against
     /// [`stellar_agent_smart_account::VERIFIER_ALLOWLIST`].
     #[arg(long = "to", value_name = "C_STRKEY", required = true)]
-    pub to_verifier: String,
+    to_verifier: String,
 
     /// Optional profile name for audit-log path resolution.
     #[arg(long, value_name = "NAME")]
-    pub profile: Option<String>,
+    pub(super) profile: Option<String>,
 
     /// Signer-source flags (mutually exclusive).
     ///
     /// Required for on-chain submit. Dry-run mode is read-only and does not
     /// require a signer-source flag.
     #[command(flatten)]
-    pub signer_source: SignerSourceFlags,
+    signer_source: SignerSourceFlags,
 
     /// The network comes from the profile when absent.
     /// When supplied, this flag must equal the profile's chain.
     #[arg(long, value_name = "NETWORK")]
-    pub network: Option<TargetNetwork>,
+    network: Option<TargetNetwork>,
 
     /// The RPC endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub rpc_url: Option<String>,
+    rpc_url: Option<String>,
 
     /// The secondary endpoint comes from the profile when absent.
     /// On testnet, this flag overrides the profile endpoint.
     /// On mainnet, this flag is refused, including equal values.
     /// URL credentials are refused.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
-    pub secondary_rpc_url: Option<String>,
+    secondary_rpc_url: Option<String>,
 
     /// Submission timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
-    pub timeout_seconds: u64,
+    timeout_seconds: u64,
 
     /// Construct the migration plan without submitting any transactions.
     ///
     /// When set, the command performs all pre-flight checks (hash lookup,
     /// audit status, mutability) and returns the plan JSON envelope without
-    /// signing or submitting any transactions.  Mainnet is allowed in dry-run
-    /// mode (read-only RPC calls only).
+    /// signing or submitting any transactions.
     #[arg(long)]
-    pub dry_run: bool,
+    dry_run: bool,
 }
 
 impl_common_args_view!(MigrateVerifierArgs);
@@ -212,72 +203,71 @@ impl_common_args_view!(MigrateVerifierArgs);
 
 /// Per-step summary in the dry-run or submit result envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateStepResult {
+struct MigrateStepResult {
     /// On-chain signer ID.
-    pub signer_id: u32,
+    signer_id: u32,
     /// The full wasm hash of the old verifier.
-    pub current_hash: WasmHashPin,
+    current_hash: WasmHashPin,
     /// The key data the step's add restores on the destination verifier, as
-    /// lower-case hex, taken from the plan's add argument. With
+    /// lower-case hex, taken from the plan step. With
     /// `--signer-external <to_verifier_address>` it rebuilds the step's
-    /// `signers add` from the plan alone. Empty only for an add argument that
-    /// is not an `External` signer, which the planner never builds.
-    pub key_data_hex: String,
+    /// `signers add` from the plan alone.
+    key_data_hex: String,
     /// Confirmed 64-character `remove_signer` tx hash.
     ///
     /// `null` in dry-run mode; populated on submit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub remove_tx_hash: Option<String>,
+    remove_tx_hash: Option<String>,
     /// Confirmed 64-character `add_signer` tx hash.
     ///
     /// `null` in dry-run mode; populated on submit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_tx_hash: Option<String>,
+    add_tx_hash: Option<String>,
     /// The id the chain assigned to the restored signer; set for a
     /// completed pair.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub new_signer_id: Option<u32>,
+    new_signer_id: Option<u32>,
 }
 
 /// The add that completes a pair whose removal was sent, in the result
 /// envelope of a migration that stopped after the send.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigratePendingAdd {
+struct MigratePendingAdd {
     /// The rule the pair migrates.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The id of the removed signer.
-    pub signer_id: u32,
+    signer_id: u32,
     /// The destination verifier C-strkey the add names.
-    pub to_verifier_address: String,
+    to_verifier_address: String,
     /// The removed signer's key data, as lower-case hex.
-    pub key_data_hex: String,
+    key_data_hex: String,
     /// The removal's 64-character transaction hash.
-    pub remove_tx_hash: String,
+    remove_tx_hash: String,
     /// Whether the removal confirmed; `false` only when its outcome is
     /// unknown.
-    pub remove_confirmed: bool,
+    remove_confirmed: bool,
     /// The add's 64-character transaction hash, set only when the add was
     /// sent and its outcome is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_tx_hash: Option<String>,
+    add_tx_hash: Option<String>,
     /// The `signers add` command that completes the pair, with the
     /// signer-source, `--profile`, `--network` and `--timeout-seconds` flags
     /// of the invocation. The endpoint flags are not echoed, since a URL can
     /// carry a credential; the operator adds those of the invocation.
-    pub recovery_command: String,
+    recovery_command: String,
 }
 
 /// Per-rule summary in the result envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateRuleResult {
+struct MigrateRuleResult {
     /// Context-rule identifier.
-    pub rule_id: u32,
+    rule_id: u32,
     /// The full wasm hash of the current verifier for this rule.
-    pub current_hash: WasmHashPin,
+    current_hash: WasmHashPin,
     /// Number of on-chain transactions required for this rule (`2 * signer_steps`).
-    pub transaction_count: usize,
+    transaction_count: usize,
     /// Per-signer steps within this rule.
-    pub signer_steps: Vec<MigrateStepResult>,
+    signer_steps: Vec<MigrateStepResult>,
 }
 
 /// Result envelope for `smart-account migrate-verifier`.
@@ -289,61 +279,61 @@ pub struct MigrateRuleResult {
 /// reflects the number of successfully completed signer-step pairs before the
 /// failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateVerifierResult {
+struct MigrateVerifierResult {
     /// Smart-account C-strkey.
-    pub smart_account: String,
+    smart_account: String,
     /// The full source verifier WASM hash.
-    pub from_hash: WasmHashPin,
+    from_hash: WasmHashPin,
     /// The full destination verifier WASM hash (queried from chain).
-    pub to_hash: WasmHashPin,
+    to_hash: WasmHashPin,
     /// Destination verifier C-strkey (caller-supplied `--to`).
-    pub to_verifier_address: String,
+    to_verifier_address: String,
     /// Destination verifier audit status label.
     ///
     /// Format: `"audited:<YYYY-MM-DD>"`, `"provisional:<YYYY-MM-DD>"`, `"unaudited"`.
     /// Pre-flight refuses `revoked` and `retired`.
-    pub destination_audit_status: String,
+    destination_audit_status: String,
     /// Total number of on-chain transactions required (or that would be required
     /// in dry-run mode).
-    pub total_transaction_count: usize,
+    total_transaction_count: usize,
     /// Per-rule migration entries.
-    pub affected_rules: Vec<MigrateRuleResult>,
+    affected_rules: Vec<MigrateRuleResult>,
     /// Number of signer-step pairs successfully submitted.
     ///
     /// `0` in dry-run mode.
-    pub submitted_steps_count: usize,
+    submitted_steps_count: usize,
     /// Zero-based index of the first step that failed.
     ///
     /// `null` on complete success or in dry-run mode.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failed_step_index: Option<usize>,
+    failed_step_index: Option<usize>,
     /// The confirmed remove tx hash of the failed pair, when its removal
     /// confirmed and its add did not. A removal whose outcome is unknown
     /// carries its hash in `pending_add` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failed_step_remove_tx_hash: Option<String>,
+    failed_step_remove_tx_hash: Option<String>,
     /// The add that completes the failed pair, when its removal was sent and
     /// its add did not confirm.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_add: Option<MigratePendingAdd>,
+    pending_add: Option<MigratePendingAdd>,
     /// Whether this is a dry-run (no transactions submitted).
-    pub dry_run: bool,
+    dry_run: bool,
     /// Per-request correlation UUID.
-    pub request_id: String,
+    request_id: String,
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
     ///
-    /// Mirrors the `chain_id` field on `VerifyPinsResult`.
-    pub chain_id: String,
+    /// Matches the `chain_id` in the `smart-account rules verify-pins` response.
+    chain_id: String,
     /// Operator advisories.
     ///
     /// Non-empty when `total_transaction_count > 2`.  Contains the
     /// inter-transaction failure-mode advisory.
-    pub warnings: Vec<String>,
+    warnings: Vec<String>,
     /// Number of rule IDs the enumeration skipped during the `plan_build`
     /// phase: IDs whose `get_rule` simulation failed, plus deleted or
     /// unallocated IDs below the scan bound. A rule the wallet cannot read in
     /// full refuses the plan and is never counted here.
-    pub rules_skipped_count: usize,
+    rules_skipped_count: usize,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -390,25 +380,23 @@ fn dry_run_signers_manager(
 ///
 /// # Errors
 ///
-/// Never returns `Err` — all errors are captured into the envelope and exit code.
+/// Never returns `Err`; all errors are captured into the envelope and exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
-pub async fn run(args: &MigrateVerifierArgs) -> i32 {
+pub(super) async fn run(args: &MigrateVerifierArgs) -> i32 {
     let request_id = Uuid::new_v4().to_string();
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
             return emit_error(&e, &request_id);
         }
     };
-    // Halt check: before the signer and any submit. A dry run reads chain state
-    // only and builds no signer, so it stays available while halted.
     if !args.dry_run
-        && let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name)
+        && let Err(e) = ensure_cli_write_supported(&profile, &resolved_profile.name)
     {
         return emit_error(&e, &request_id);
     }
@@ -427,13 +415,6 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
         }
     };
 
-    // The context has passed the flag rules. Submit refuses mainnet before
-    // signer access or RPC. Dry-run on mainnet stays allowed
-    // (read-only).
-    if let Some(err) = mainnet_submit_refusal(context.chain_id, args.dry_run) {
-        return emit_error(&err, &request_id);
-    }
-
     // Parse the `--from` hex hash.
     let from_hash = match parse_from_hash(&args.from) {
         Ok(h) => h,
@@ -441,24 +422,14 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
     };
 
     // Parse the `--to` destination verifier C-strkey.
-    let to_verifier_addr = match parse_c_strkey_to_smart_account(&args.to_verifier) {
+    let to_verifier_addr = match parse_contract_flag("--to", &args.to_verifier) {
         Ok(a) => a,
-        Err(e) => {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!("--to: {e}"))),
-                &request_id,
-            );
-        }
+        Err(e) => return emit_error(&e, &request_id),
     };
 
-    let smart_account_addr = match parse_c_strkey_to_smart_account(&args.account) {
+    let smart_account_addr = match parse_contract_flag("--account", &args.account) {
         Ok(a) => a,
-        Err(e) => {
-            return emit_error(
-                &WalletError::Validation(ValidationError::address_check(format!("--account: {e}"))),
-                &request_id,
-            );
-        }
+        Err(e) => return emit_error(&e, &request_id),
     };
 
     if args.dry_run {
@@ -496,37 +467,33 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
             "smart-account migrate-verifier: plan constructed"
         );
 
-        let result =
-            migration_plan_to_result_dry_run(&plan, &args.account, &args.to_verifier, &chain_id);
+        let result = plan_result(
+            &plan,
+            &args.account,
+            &args.to_verifier,
+            &chain_id,
+            |_, _| None,
+        );
         return emit_success(&result, &request_id);
     }
 
-    // Build handler context: resolves signer, opens audit writer, constructs RPC handles.
-    let ctx = match async {
-        let admission = crate::commands::smart_account::common::submission_admission(
-            &profile,
-            origin,
-            &resolved_profile.name,
-            "stellar_smart_account_migrate_verifier",
-            &context,
-        )?;
-        CommonHandlerContext::new(
-            args,
-            resolved_profile,
-            profile,
-            origin,
-            &context,
-            Some(admission),
-        )
-        .await
-    }
+    // Build handler context: admits the submission, opens the audit writer,
+    // checks the witness endpoints, and resolves the signer.
+    let ctx = match CommonHandlerContext::new_admitted(
+        args,
+        resolved_profile,
+        profile,
+        origin,
+        &context,
+        "stellar_smart_account_migrate_verifier",
+    )
     .await
     {
         Ok(ctx) => ctx,
         Err(e) => return emit_error(&e, &request_id),
     };
 
-    // Build the SignersManager — needed by MigrationPlanner for RPC access.
+    // Build the SignersManager the MigrationPlanner reads the chain through.
     let manager = match ctx.signers_manager() {
         Ok(m) => m,
         Err(e) => return emit_error(&e, &request_id),
@@ -567,17 +534,18 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
 
     // Submit path.
     if plan.affected_rules.is_empty() {
-        // No affected rules — return early with empty success.
+        // No affected rules: return early with empty success.
         warn!(
             account = %redact_strkey_first5_last5(&args.account),
             request_id = %request_id,
             "smart-account migrate-verifier: no affected rules found; nothing to submit"
         );
-        let result = migration_plan_to_result_dry_run(
+        let result = plan_result(
             &plan,
             &args.account,
             &args.to_verifier,
             ctx.context.chain_id.caip2_str(),
+            |_, _| None,
         );
         // Return as a submit result with 0 submitted steps.
         let mut submit_result = result;
@@ -597,7 +565,6 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
         .await;
 
     let result = migration_plan_to_result_submitted(
-        &context,
         &plan,
         &submit_result,
         args,
@@ -611,19 +578,16 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
     // A pair that stopped after its removal was sent prints the command that
     // completes it first.
     if let Some(ref err) = submit_result.failed_step_error {
-        if let Some(line) = partial_failure_recovery_line(&context, args, &result, err) {
+        if let Some(instruction) = recovery_instruction(args, &result, err) {
             #[allow(
                 clippy::print_stderr,
                 reason = "the operator's recovery instruction, beside the JSON envelope on stdout"
             )]
             {
-                eprintln!("{line}");
+                eprintln!("{instruction}");
             }
         }
-        let wrapped = WalletError::SmartAccount {
-            wire_code: err.wire_code(),
-            message: err.to_string(),
-        };
+        let wrapped = smart_account_error(err);
         let partial = Envelope::partial_failure_with_request_id(result, &wrapped, request_id);
         render_json(&partial);
         return 1;
@@ -635,18 +599,6 @@ pub async fn run(args: &MigrateVerifierArgs) -> i32 {
 // ─────────────────────────────────────────────────────────────────────────────
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Structural mainnet-submit refusal, evaluated first in [`run`].
-///
-/// Dry-run on mainnet is allowed (read-only).  On-chain submit refuses mainnet
-/// before any signing, key access, or RPC call: the network submit layer
-/// forbids mainnet writes unconditionally in this alpha, so the command
-/// surface refuses up front with the same wire code as every other write
-/// surface (`network.mainnet_write_forbidden`).
-fn mainnet_submit_refusal(network: Caip2, dry_run: bool) -> Option<WalletError> {
-    (network.is_mainnet() && !dry_run)
-        .then_some(WalletError::Network(NetworkError::MainnetWriteForbidden))
-}
 
 /// The refusal of a `--from` value that is not a 64-hex-character hash. It
 /// names the argument and the expected form, never the value; the detail of
@@ -696,12 +648,15 @@ fn hex_nibble(c: u8) -> Option<u8> {
     }
 }
 
-/// Converts a [`MigrationPlan`] into a dry-run [`MigrateVerifierResult`].
-fn migration_plan_to_result_dry_run(
+/// Converts a [`MigrationPlan`] into a dry-run [`MigrateVerifierResult`],
+/// taking each step's submission fields from `submitted` by rule and signer
+/// id.
+fn plan_result(
     plan: &MigrationPlan,
     account_strkey: &str,
     to_verifier_strkey: &str,
     chain_id: &str,
+    mut submitted: impl FnMut(u32, u32) -> Option<SubmittedStep>,
 ) -> MigrateVerifierResult {
     let affected_rules = plan
         .affected_rules
@@ -713,13 +668,16 @@ fn migration_plan_to_result_dry_run(
             signer_steps: r
                 .signer_steps
                 .iter()
-                .map(|s| MigrateStepResult {
-                    signer_id: s.signer_id,
-                    current_hash: s.current_hash,
-                    key_data_hex: add_step_key_data_hex(s),
-                    remove_tx_hash: None,
-                    add_tx_hash: None,
-                    new_signer_id: None,
+                .map(|s| {
+                    let step = submitted(r.rule_id, s.signer_id).unwrap_or_default();
+                    MigrateStepResult {
+                        signer_id: s.signer_id,
+                        current_hash: s.current_hash,
+                        key_data_hex: hex::encode(&s.key_data),
+                        remove_tx_hash: step.remove_tx_hash,
+                        add_tx_hash: step.add_tx_hash,
+                        new_signer_id: step.new_signer_id,
+                    }
                 })
                 .collect(),
         })
@@ -748,7 +706,6 @@ fn migration_plan_to_result_dry_run(
 /// Converts a [`MigrationPlan`] + [`MigrationSubmitResult`] into a
 /// submitted [`MigrateVerifierResult`].
 fn migration_plan_to_result_submitted(
-    context: &NetworkContext,
     plan: &MigrationPlan,
     submit_result: &MigrationSubmitResult,
     args: &MigrateVerifierArgs,
@@ -785,33 +742,6 @@ fn migration_plan_to_result_submitted(
         );
     }
 
-    let affected_rules = plan
-        .affected_rules
-        .iter()
-        .map(|r| MigrateRuleResult {
-            rule_id: r.rule_id,
-            current_hash: r.current_hash,
-            transaction_count: r.transaction_count(),
-            signer_steps: r
-                .signer_steps
-                .iter()
-                .map(|s| {
-                    let submitted = step_lookup.remove(&(r.rule_id, s.signer_id));
-                    MigrateStepResult {
-                        signer_id: s.signer_id,
-                        current_hash: s.current_hash,
-                        key_data_hex: add_step_key_data_hex(s),
-                        remove_tx_hash: submitted
-                            .as_ref()
-                            .and_then(|step| step.remove_tx_hash.clone()),
-                        add_tx_hash: submitted.as_ref().and_then(|step| step.add_tx_hash.clone()),
-                        new_signer_id: submitted.and_then(|step| step.new_signer_id),
-                    }
-                })
-                .collect(),
-        })
-        .collect();
-
     let pending_add = submit_result
         .pending_add
         .as_ref()
@@ -823,47 +753,31 @@ fn migration_plan_to_result_submitted(
             remove_tx_hash: pending.remove_tx_hash.clone(),
             remove_confirmed: pending.remove_confirmed,
             add_tx_hash: pending.add_tx_hash.clone(),
-            recovery_command: recovery_command(context, args, pending),
+            recovery_command: recovery_command(args, pending),
         });
 
     MigrateVerifierResult {
-        smart_account: args.account.clone(),
-        from_hash: WasmHashPin::new(plan.from_hash),
-        to_hash: WasmHashPin::new(plan.to_hash),
-        to_verifier_address: args.to_verifier.clone(),
-        destination_audit_status: audit_status_label(&plan.destination_audit_status),
-        total_transaction_count: plan.total_transaction_count(),
-        affected_rules,
         submitted_steps_count: submit_result.successful_steps.len(),
         failed_step_index: submit_result.failed_step_index,
         failed_step_remove_tx_hash: submit_result.failed_step_remove_tx_hash.clone(),
         pending_add,
         dry_run: false,
-        request_id: plan.request_id.clone(),
-        chain_id: chain_id.to_owned(),
-        warnings: plan.warnings.clone(),
-        rules_skipped_count: plan.rules_skipped_count,
+        ..plan_result(
+            plan,
+            &args.account,
+            &args.to_verifier,
+            chain_id,
+            |rule_id, signer_id| step_lookup.remove(&(rule_id, signer_id)),
+        )
     }
 }
 
 /// What a submission recorded for one plan step.
+#[derive(Default)]
 struct SubmittedStep {
     remove_tx_hash: Option<String>,
     add_tx_hash: Option<String>,
     new_signer_id: Option<u32>,
-}
-
-/// The key data the add step of `step` restores, as lower-case hex: the
-/// `Bytes` item of the `Signer::External` value the planner built. Empty
-/// when the add argument is not an `External` signer.
-fn add_step_key_data_hex(step: &SignerMigrationStep) -> String {
-    let HostFunction::InvokeContract(invoke) = &step.add_host_function else {
-        return String::new();
-    };
-    match invoke.args.get(1).map(decode_signer_scval_full) {
-        Some(Ok(DecodedOnChainSigner::External { key_data, .. })) => hex::encode(key_data),
-        _ => String::new(),
-    }
 }
 
 /// `value` as one POSIX shell word: unchanged when it holds only characters
@@ -880,61 +794,61 @@ fn shell_word(value: &str) -> String {
     }
 }
 
-/// The signer-source, `--profile`, `--network` and `--timeout-seconds`
-/// flags of the invocation, each preceded by a space. The endpoint flags
-/// are omitted: a URL can carry a credential.
-fn invocation_flags(context: &NetworkContext, args: &MigrateVerifierArgs) -> String {
+/// The signer-source flags of the invocation, each preceded by a space.
+fn signer_source_flags(args: &MigrateVerifierArgs) -> String {
     let mut flags = String::new();
     if let Some(var) = &args.signer_source.signer_secret_env {
         flags.push_str(&format!(" --signer-secret-env {}", shell_word(var)));
     } else if args.signer_source.sign_with_ledger {
         flags.push_str(&format!(
             " --sign-with-ledger --account-index {}",
-            args.signer_source.account_index.unwrap_or(0)
+            args.signer_source.account_index_or_default()
         ));
     }
+    flags
+}
+
+/// The `--profile`, `--network` and `--timeout-seconds` flags of the
+/// invocation, each preceded by a space. The endpoint flags are omitted: a
+/// URL can carry a credential, so [`recovery_instruction`] names the flags
+/// alone. Only a testnet submission reaches a recovery, so the network is
+/// always `testnet`.
+fn invocation_flags(args: &MigrateVerifierArgs) -> String {
+    let mut flags = String::new();
     if let Some(profile) = &args.profile {
         flags.push_str(&format!(" --profile {}", shell_word(profile)));
     }
     flags.push_str(&format!(
-        " --network {} --timeout-seconds {}",
-        if context.chain_id.is_mainnet() {
-            "mainnet"
-        } else {
-            "testnet"
-        },
+        " --network testnet --timeout-seconds {}",
         args.timeout_seconds
     ));
     flags
 }
 
 /// The `signers add` command that completes the pair of `pending`, with the
-/// invocation's flags ([`invocation_flags`]). The destination is the `--to`
-/// verifier the plan's destination was parsed from.
-fn recovery_command(
-    context: &NetworkContext,
-    args: &MigrateVerifierArgs,
-    pending: &PendingAddStep,
-) -> String {
+/// invocation's [`signer_source_flags`] and [`invocation_flags`]. The
+/// destination is the `--to` verifier the plan's destination was parsed from.
+fn recovery_command(args: &MigrateVerifierArgs, pending: &PendingAddStep) -> String {
     format!(
         "stellar-agent smart-account signers add --account {} --rule-id {} \
-         --signer-external {} --signer-key-data {}{}",
+         --signer-external {} --signer-key-data {}{}{}",
         shell_word(&args.account),
         pending.rule_id,
         shell_word(&args.to_verifier),
         hex::encode(&pending.key_data),
-        invocation_flags(context, args),
+        signer_source_flags(args),
+        invocation_flags(args),
     )
 }
 
-/// The `signers refresh --accept-divergence` command that records the chain
-/// state of rule `rule_id`, with the invocation's flags.
-fn refresh_command(context: &NetworkContext, args: &MigrateVerifierArgs, rule_id: u32) -> String {
+/// The `signers refresh` command that records the chain state of rule
+/// `rule_id`, with the [`invocation_flags`]. `signers refresh` signs nothing
+/// and knows no signer-source flag.
+fn refresh_command(args: &MigrateVerifierArgs, rule_id: u32) -> String {
     format!(
-        "stellar-agent smart-account signers refresh --account {} --rule-id {rule_id} \
-         --accept-divergence{}",
+        "stellar-agent smart-account signers refresh --account {} --rule-id {rule_id}{}",
         shell_word(&args.account),
-        invocation_flags(context, args),
+        invocation_flags(args),
     )
 }
 
@@ -967,21 +881,52 @@ fn render_steps(steps: &[RecoveryStep]) -> String {
     rendered.join(", ")
 }
 
+/// The stderr text of a migration that stopped on a pending add: the
+/// [`partial_failure_recovery_line`], and a second line naming the endpoint
+/// flags of the invocation, which the printed commands omit.
+fn recovery_instruction(
+    args: &MigrateVerifierArgs,
+    result: &MigrateVerifierResult,
+    error: &SaError,
+) -> Option<String> {
+    let line = partial_failure_recovery_line(args, result, error)?;
+    let given: Vec<&str> = [
+        ("--rpc-url", &args.rpc_url),
+        ("--secondary-rpc-url", &args.secondary_rpc_url),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| value.is_some().then_some(flag))
+    .collect();
+    if given.is_empty() {
+        return Some(line);
+    }
+    Some(format!(
+        "{line}\nAdd {} of the first call to each command.",
+        given.join(" and ")
+    ))
+}
+
 /// The stderr line that tells the operator how to complete the pair a
 /// migration stopped on. `None` when it stopped before a removal was sent
 /// (`result.pending_add` is `None`), and the error alone is printed.
 ///
 /// The case is decided on the variant of `error`, the pair's error:
 ///
-/// - [`SaError::BaselineWriteFailed`] and [`SaError::SignerSetDiverged`]:
-///   the rule's newest state row is not the chain's state, so the refresh
-///   comes first, then the `signers add`;
+/// - [`SaError::BaselineWriteFailed`], [`SaError::PinRecordWriteFailed`] and
+///   [`SaError::SignerSetDiverged`]: the refresh, then the `signers add`. The
+///   refresh drops the one verifier pin of a rule without an `External`
+///   signer, and the add pins the destination. A record with more than one
+///   verifier pin keeps them, and the rule needs a reinstall;
 /// - [`SaError::SubmissionUnresolved`] of the removal: wait for the removal,
 ///   then the refresh and the `signers add`, or re-run the migration when the
 ///   removal is not found;
 /// - [`SaError::SubmissionUnresolved`] of the add: wait for the add, then the
 ///   refresh, or the `signers add` when the add is not found;
 /// - every other error: the `signers add`.
+///
+/// Every case prints the same refresh, without `--accept-divergence`: a failed
+/// write can leave its complete row, so no error proves that the log misses
+/// the removal. [`signer_refresh_review`] ends each line that names it.
 ///
 /// When the plan holds a later step on the same rule that was not submitted,
 /// the re-run for the remaining signers comes after the repair step and
@@ -990,14 +935,13 @@ fn render_steps(steps: &[RecoveryStep]) -> String {
 /// while a source signer is still on the rule. The re-run compares the rule
 /// with its newest state row, so it follows the refresh.
 fn partial_failure_recovery_line(
-    context: &NetworkContext,
     args: &MigrateVerifierArgs,
     result: &MigrateVerifierResult,
     error: &SaError,
 ) -> Option<String> {
     let pending = result.pending_add.as_ref()?;
     let add = || RecoveryStep::Run(pending.recovery_command.clone());
-    let refresh = || RecoveryStep::Run(refresh_command(context, args, pending.rule_id));
+    let refresh = || RecoveryStep::Run(refresh_command(args, pending.rule_id));
     let remaining = has_later_step_on_rule(result, pending.rule_id).then_some(pending.rule_id);
     let steps = |repair: Option<RecoveryStep>, then_add: bool| -> String {
         let mut steps: Vec<RecoveryStep> = repair.into_iter().collect();
@@ -1009,25 +953,28 @@ fn partial_failure_recovery_line(
         }
         render_steps(&steps)
     };
-    let line = match (error, pending.add_tx_hash.as_deref()) {
-        (SaError::BaselineWriteFailed { .. } | SaError::SignerSetDiverged { .. }, _) => {
-            steps(Some(refresh()), true)
-        }
+    let line = match (error.inner(), pending.add_tx_hash.as_deref()) {
+        (
+            SaError::BaselineWriteFailed { .. }
+            | SaError::PinRecordWriteFailed { .. }
+            | SaError::SignerSetDiverged { .. },
+            _,
+        ) => steps(Some(refresh()), true),
         (SaError::SubmissionUnresolved { .. }, _) if !pending.remove_confirmed => format!(
             "the remove transaction {} has an unknown outcome. Once it is confirmed, {}. If it \
-             is not found, re-run migrate-verifier.",
+             is not found, re-run migrate-verifier",
             pending.remove_tx_hash,
             steps(Some(refresh()), true)
         ),
         (SaError::SubmissionUnresolved { .. }, Some(add_tx_hash)) => format!(
             "the add transaction {add_tx_hash} has an unknown outcome. Once it is confirmed, \
-             {}. If it is not found, {}.",
+             {}. If it is not found, {}",
             steps(Some(refresh()), false),
             steps(None, true)
         ),
-        _ => steps(None, true),
+        _ => return Some(steps(None, true)),
     };
-    Some(line)
+    Some(format!("{line}. {}.", signer_refresh_review()))
 }
 
 /// Whether the plan `result` renders holds a step on rule `rule_id` after
@@ -1045,16 +992,14 @@ fn has_later_step_on_rule(result: &MigrateVerifierResult, rule_id: u32) -> bool 
 }
 
 fn flattened_step_key(plan: &MigrationPlan, target_index: usize) -> Option<(u32, u32)> {
-    let mut index = 0usize;
-    for rule in &plan.affected_rules {
-        for step in &rule.signer_steps {
-            if index == target_index {
-                return Some((rule.rule_id, step.signer_id));
-            }
-            index = index.saturating_add(1);
-        }
-    }
-    None
+    plan.affected_rules
+        .iter()
+        .flat_map(|rule| {
+            rule.signer_steps
+                .iter()
+                .map(move |step| (rule.rule_id, step.signer_id))
+        })
+        .nth(target_index)
 }
 
 /// Returns a human-readable label for a [`VerifierAuditStatus`].
@@ -1101,10 +1046,12 @@ fn emit_error_sa(err: &SaError, request_id: &str) -> i32 {
 mod tests {
     #![allow(clippy::expect_used, reason = "test fixture assertions")]
     use super::*;
+    use clap::Parser as _;
     use stellar_agent_smart_account::managers::migration::{
-        RuleMigration, SignerStepSubmitOutcome,
+        RuleMigration, SignerMigrationStep, SignerStepSubmitOutcome,
     };
-    use stellar_xdr::ScVal;
+    use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
+    use stellar_xdr::{HostFunction, ScVal};
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1231,16 +1178,6 @@ mod tests {
         args
     }
 
-    /// The context a testnet profile yields for the endpoint flags of `args`.
-    fn flag_context(args: &MigrateVerifierArgs) -> NetworkContext {
-        NetworkContext::new(
-            args.network.unwrap_or(TargetNetwork::Testnet).caip2(),
-            args.rpc_url
-                .clone()
-                .unwrap_or_else(|| crate::common::network::TESTNET_RPC_URL.to_owned()),
-        )
-    }
-
     /// The pending add of signer 7 of rule 1 on [`DESTINATION`].
     #[allow(clippy::unwrap_used, reason = "test-only; the fixture strkey parses")]
     fn pending_step(remove_confirmed: bool, add_tx_hash: Option<String>) -> PendingAddStep {
@@ -1323,8 +1260,7 @@ mod tests {
             VerifierAuditStatus::Unaudited,
             "req-full",
         );
-        let result =
-            migration_plan_to_result_dry_run(&plan, ACCOUNT, DESTINATION, "stellar:testnet");
+        let result = plan_result(&plan, ACCOUNT, DESTINATION, "stellar:testnet", |_, _| None);
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["from_hash"], hex::encode(from));
         assert_eq!(json["to_hash"], hex::encode(to));
@@ -1364,7 +1300,6 @@ mod tests {
             1,
         );
         migration_plan_to_result_submitted(
-            &flag_context(args),
             &plan_with(later_steps),
             &submitted,
             args,
@@ -1379,10 +1314,8 @@ mod tests {
         reason = "test-only; unwrap on expected-Ok is the assertion"
     )]
     fn partial_envelope(result: MigrateVerifierResult, error: &SaError) -> serde_json::Value {
-        let wrapped = WalletError::SmartAccount {
-            wire_code: error.wire_code(),
-            message: error.to_string(),
-        };
+        let has_pending_add = result.pending_add.is_some();
+        let wrapped = smart_account_error(error);
         let envelope =
             Envelope::partial_failure_with_request_id(result, &wrapped, "req-partial".to_owned());
         let json = serde_json::to_string(&envelope).unwrap();
@@ -1394,6 +1327,13 @@ mod tests {
         assert_eq!(value["ok"], false, "ok must be false for partial failure");
         assert!(value.get("error").is_some(), "error must be present");
         assert_eq!(value["request_id"], "req-partial");
+        if has_pending_add {
+            assert_eq!(value["error"]["details"]["envelope_hash"], "c".repeat(64));
+            assert_eq!(
+                value["error"]["details"]["signature_expiration_ledger"],
+                456
+            );
+        }
         value
     }
 
@@ -1401,15 +1341,15 @@ mod tests {
         stellar_agent_core::observability::RedactedStrkey::from_already_redacted("CAAAA...AD2KM")
     }
 
-    fn baseline_write_failed() -> SaError {
-        SaError::BaselineWriteFailed {
-            rule_id: 1,
-            smart_account_redacted: redacted(),
-            tx_hash: Some("a".repeat(64)),
-            stage: "write",
-            reason: "the audit writer is poisoned".to_owned(),
-            request_id: "req-partial".to_owned(),
-        }
+    fn sent(error: SaError) -> SaError {
+        SaError::AfterSignedRequest(
+            Box::new(error),
+            stellar_agent_core::error::SignedRequest {
+                ledger: Some(456),
+                tx_hash: None,
+                envelope_hash: Some("c".repeat(64)),
+            },
+        )
     }
 
     /// A `SignerSetDiverged` of rule 1 carrying `tx_hash`: the removal's hash
@@ -1434,42 +1374,264 @@ mod tests {
     }
 
     fn unresolved(tx_hash: String) -> SaError {
-        SaError::SubmissionUnresolved {
+        sent(SaError::SubmissionUnresolved {
             kind: stellar_agent_smart_account::SubmissionUnresolvedKind::Timeout,
             message: "the transaction was not confirmed in time".to_owned(),
             tx_hash: Some(tx_hash),
             envelope_hash: Some("c".repeat(64)),
             timeout_seconds: Some(90),
+        })
+    }
+
+    fn pin_record_write_failed() -> SaError {
+        SaError::PinRecordWriteFailed {
+            rule_id: 1,
+            smart_account_redacted: redacted(),
+            tx_hash: Some("a".repeat(64)),
+            reason: "the audit-log writer lock is poisoned".to_owned(),
+            request_id: "req-partial".to_owned(),
         }
+    }
+
+    fn baseline_write_failed() -> SaError {
+        SaError::BaselineWriteFailed {
+            rule_id: 1,
+            smart_account_redacted: redacted(),
+            tx_hash: Some("a".repeat(64)),
+            stage: "write",
+            reason: "the audit writer is poisoned".to_owned(),
+            request_id: "req-partial".to_owned(),
+        }
+    }
+
+    /// `text` split into the words a POSIX shell passes, for the quoting
+    /// [`shell_word`] writes.
+    fn shell_split(text: &str) -> Vec<String> {
+        let mut words = vec![];
+        let mut word: Option<String> = None;
+        let mut quoted = false;
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    quoted = !quoted;
+                    word.get_or_insert_default();
+                }
+                '\\' if !quoted => word.get_or_insert_default().extend(chars.next()),
+                ' ' if !quoted => words.extend(word.take()),
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        assert!(!quoted, "unbalanced quote in {text}");
+        words.extend(word);
+        words
+    }
+
+    /// The command lines of a printed instruction.
+    fn printed_commands(instruction: &str) -> Vec<String> {
+        instruction
+            .split("run: ")
+            .flat_map(|part| part.split("then: "))
+            .filter_map(|part| part.find("stellar-agent ").map(|at| &part[at..]))
+            .map(|part| {
+                let end = [", ", ". ", "\n"]
+                    .iter()
+                    .filter_map(|stop| part.find(stop))
+                    .min()
+                    .unwrap_or(part.len());
+                part[..end].trim_end_matches('.').to_owned()
+            })
+            .collect()
+    }
+
+    /// Every command a stopped migration prints parses with the CLI argument
+    /// parser, for each signer source and each case of the pair's error, and
+    /// so does the check that a pin-record error names. Every case that needs
+    /// a refresh prints the same one, without `--accept-divergence`, and the
+    /// comparison that a refusal of it needs. The expected texts are literals.
+    #[test]
+    fn every_printed_recovery_command_parses() {
+        let env_source = recovery_args();
+        let mut ledger = recovery_args();
+        ledger.signer_source.signer_secret_env = None;
+        ledger.signer_source.sign_with_ledger = true;
+        ledger.signer_source.account_index = Some(3);
+        ledger.profile = Some("ops team's".to_owned());
+        let remove = "a".repeat(64);
+        let add = "b".repeat(64);
+        let cases = [
+            (baseline_write_failed(), pending_step(true, None), 2),
+            (pin_record_write_failed(), pending_step(true, None), 2),
+            (diverged(None), pending_step(true, None), 2),
+            (diverged(Some(remove.clone())), pending_step(true, None), 2),
+            (unresolved(remove), pending_step(false, None), 2),
+            (unresolved(add.clone()), pending_step(true, Some(add)), 2),
+            (
+                SaError::VerifierMigrationFailed {
+                    phase: "submit_simulate",
+                    smart_account_redacted: redacted(),
+                    detail: "add_signer migration step failed".to_owned(),
+                    request_id: "req-partial".to_owned(),
+                },
+                pending_step(true, None),
+                1,
+            ),
+        ];
+        let review = "If signers refresh refuses with `sa.signer_set_diverged`, compare the \
+                      signers, the threshold and the policies of the rule on the chain with the \
+                      intended state. Only if they match, repeat it with `--accept-divergence`.";
+        let sources = [
+            (
+                &env_source,
+                "stellar-agent smart-account signers refresh \
+                 --account CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM --rule-id 1 \
+                 --profile ops --network testnet --timeout-seconds 90",
+                "stellar-agent smart-account signers add \
+                 --account CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM --rule-id 1 \
+                 --signer-external CCVTVW2CVA7JLH4ROQGP3CU4T3EXVCK66AZGSM4MUQPXAI4QHCZPOATS \
+                 --signer-key-data abababab --signer-secret-env MIGRATE_SEED \
+                 --profile ops --network testnet --timeout-seconds 90",
+            ),
+            (
+                &ledger,
+                "stellar-agent smart-account signers refresh \
+                 --account CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM --rule-id 1 \
+                 --profile 'ops team'\\''s' --network testnet --timeout-seconds 90",
+                "stellar-agent smart-account signers add \
+                 --account CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM --rule-id 1 \
+                 --signer-external CCVTVW2CVA7JLH4ROQGP3CU4T3EXVCK66AZGSM4MUQPXAI4QHCZPOATS \
+                 --signer-key-data abababab --sign-with-ledger --account-index 3 \
+                 --profile 'ops team'\\''s' --network testnet --timeout-seconds 90",
+            ),
+        ];
+        for (args, refresh, add) in sources {
+            for (error, pending, expected) in &cases {
+                let result = partial_result(args, Some(pending.clone()), None, 0);
+                let instruction = recovery_instruction(args, &result, error)
+                    .expect("the pair stopped with a pending add");
+                let mut commands = printed_commands(&instruction);
+                let printed: &[&str] = if *expected == 2 {
+                    &[refresh, add]
+                } else {
+                    &[add]
+                };
+                assert_eq!(commands, printed, "{error:?}");
+                assert_eq!(
+                    instruction.contains(review),
+                    *expected == 2,
+                    "{instruction}"
+                );
+                assert_eq!(
+                    instruction.matches("--accept-divergence").count(),
+                    expected - 1,
+                    "{instruction}"
+                );
+                commands.push(
+                    result
+                        .pending_add
+                        .expect("the pending add")
+                        .recovery_command,
+                );
+                for command in commands {
+                    let parsed = crate::Cli::try_parse_from(shell_split(&command));
+                    assert!(parsed.is_ok(), "{command}: {:?}", parsed.err());
+                }
+            }
+        }
+
+        let check = stellar_agent_smart_account::error::PIN_RECORD_REPAIR
+            .split('`')
+            .nth(1)
+            .expect("the repair quotes its command")
+            .replace("<C_STRKEY>", ACCOUNT)
+            .replace("<ID>", "1");
+        assert!(check.contains("verify-pins"), "{check}");
+        let parsed = crate::Cli::try_parse_from(shell_split(&check));
+        assert!(parsed.is_ok(), "{check}: {:?}", parsed.err());
+    }
+
+    /// The instruction names the endpoint flags the invocation carried and
+    /// never their URLs. Without an endpoint flag it is the recovery line.
+    #[test]
+    fn the_recovery_instruction_names_the_endpoint_flags_without_their_urls() {
+        let error = pin_record_write_failed();
+        let mut args = recovery_args();
+        let render = |args: &MigrateVerifierArgs| {
+            let result = partial_result(args, Some(pending_step(true, None)), None, 0);
+            let line = partial_failure_recovery_line(args, &result, &error)
+                .expect("a pending add has a recovery line");
+            let instruction = recovery_instruction(args, &result, &error)
+                .expect("a pending add has an instruction");
+            assert!(!instruction.contains("https://"), "{instruction}");
+            assert!(!instruction.contains("secret@"), "{instruction}");
+            instruction
+                .strip_prefix(&line)
+                .expect("the instruction starts with the recovery line")
+                .to_owned()
+        };
+        assert_eq!(
+            render(&args),
+            "\nAdd --rpc-url and --secondary-rpc-url of the first call to each command."
+        );
+        args.rpc_url = None;
+        assert_eq!(
+            render(&args),
+            "\nAdd --secondary-rpc-url of the first call to each command."
+        );
+        args.secondary_rpc_url = None;
+        assert_eq!(render(&args), "");
     }
 
     /// The partial-failure envelope is one JSON root carrying the converted
     /// result, its pending add and the error. The stderr line printed before
-    /// it matches the case the pair's error decides, with the re-run for
-    /// remaining signers after the repair step and before the add.
+    /// it matches the case the pair's error decides, and both outputs offer
+    /// `--accept-divergence` only after the comparison. The line places the
+    /// re-run for remaining signers after the repair step and before the add.
     #[test]
     fn partial_failure_envelope_serializes_as_single_json_root() {
         let args = recovery_args();
         let refresh = format!(
             "stellar-agent smart-account signers refresh --account {ACCOUNT} --rule-id 1 \
-             --accept-divergence --signer-secret-env MIGRATE_SEED --profile ops \
-             --network testnet --timeout-seconds 90"
+             --profile ops --network testnet --timeout-seconds 90"
         );
+        let review = " If signers refresh refuses with `sa.signer_set_diverged`, compare the \
+                      signers, the threshold and the policies of the rule on the chain with the \
+                      intended state. Only if they match, repeat it with `--accept-divergence`.";
+        // The advice of the JSON envelope for a diverged rule.
+        let json_advice = "; inspect with 'smart-account signers list --rule-id 1' and compare \
+                           the signers, the threshold and the policies of the rule on the chain \
+                           with the intended state. Only if they match, run \
+                           'smart-account signers refresh --rule-id 1 --accept-divergence'";
+        let assert_json_advice = |value: &serde_json::Value, advice: &str| {
+            let message = value["error"]["message"]
+                .as_str()
+                .expect("the error has a message");
+            assert!(message.contains(advice), "{message}");
+            assert_eq!(
+                message.matches("--accept-divergence").count(),
+                1,
+                "the flag stands only behind the comparison: {message}"
+            );
+        };
         let remaining = "re-run migrate-verifier for the remaining signers of rule 1";
         let confirmed_hash = Some("a".repeat(64));
 
         // (a) The removal confirmed and was recorded; the add failed.
         let pending = pending_step(true, None);
-        let command = recovery_command(&flag_context(&args), &args, &pending);
-        let error = SaError::VerifierMigrationFailed {
+        let command = "stellar-agent smart-account signers add \
+             --account CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM --rule-id 1 \
+             --signer-external CCVTVW2CVA7JLH4ROQGP3CU4T3EXVCK66AZGSM4MUQPXAI4QHCZPOATS \
+             --signer-key-data abababab --signer-secret-env MIGRATE_SEED \
+             --profile ops --network testnet --timeout-seconds 90";
+        let error = sent(SaError::VerifierMigrationFailed {
             phase: "submit_simulate",
             smart_account_redacted: redacted(),
             detail: "add_signer migration step failed".to_owned(),
             request_id: "req-partial".to_owned(),
-        };
+        });
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
             Some(format!("run: {command}").as_str())
         );
         let value = partial_envelope(result, &error);
@@ -1482,7 +1644,7 @@ mod tests {
         assert_eq!(data["pending_add"]["remove_tx_hash"], "a".repeat(64));
         assert_eq!(data["pending_add"]["remove_confirmed"], true);
         assert!(data["pending_add"].get("add_tx_hash").is_none());
-        assert_eq!(data["pending_add"]["recovery_command"], command.as_str());
+        assert_eq!(data["pending_add"]["recovery_command"], command);
         let failed_row = &data["affected_rules"][0]["signer_steps"][0];
         assert_eq!(failed_row["key_data_hex"], "abababab");
         assert_eq!(failed_row["remove_tx_hash"], "a".repeat(64));
@@ -1493,52 +1655,60 @@ mod tests {
         // A later step on the rule: the re-run precedes the add.
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 1);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
             Some(format!("{remaining}, then: {command}").as_str())
         );
 
         // (b) The removal's state row was not written: the refresh first.
-        let error = baseline_write_failed();
+        let error = sent(baseline_write_failed());
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
-            Some(format!("run: {refresh}, then: {command}").as_str())
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
+            Some(format!("run: {refresh}, then: {command}.{review}").as_str())
         );
         let value = partial_envelope(result, &error);
         assert_eq!(value["error"]["code"], "sa.baseline_write_failed");
+        assert_json_advice(&value, review.trim());
 
         // (b) with a later step on the rule: refresh, the re-run, the add.
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 1);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
-            Some(format!("run: {refresh}, then {remaining}, then: {command}").as_str())
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
+            Some(format!("run: {refresh}, then {remaining}, then: {command}.{review}").as_str())
         );
 
+        // (b) The removal's pin row was not written: the refresh first.
+        let error = sent(pin_record_write_failed());
+        let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
+        assert_eq!(
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
+            Some(format!("run: {refresh}, then: {command}.{review}").as_str())
+        );
+        let value = partial_envelope(result, &error);
+        assert_eq!(value["error"]["code"], "sa.pin_record_write_failed");
+
         // (b) The confirmed removal left another state (the removal's hash),
-        // and the chain changed between the steps (no hash): the newest
-        // state row is not the chain's in both, so the refresh comes first.
+        // or the chain changed between the steps (no hash).
         for tx_hash in [Some("a".repeat(64)), None] {
-            let error = diverged(tx_hash.clone());
+            let error = sent(diverged(tx_hash.clone()));
             let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
             assert_eq!(
-                partial_failure_recovery_line(&flag_context(&args), &args, &result, &error)
-                    .as_deref(),
-                Some(format!("run: {refresh}, then: {command}").as_str()),
+                partial_failure_recovery_line(&args, &result, &error).as_deref(),
+                Some(format!("run: {refresh}, then: {command}.{review}").as_str()),
                 "{tx_hash:?}"
             );
             let value = partial_envelope(result, &error);
             assert_eq!(value["error"]["code"], "sa.signer_set_diverged");
+            assert_json_advice(&value, json_advice);
         }
 
         // A pair that stopped before its removal was sent prints no line:
         // the error's own Display names the refresh.
-        let error = baseline_write_failed();
+        let error = diverged(None);
         let result = partial_result(&args, None, None, 0);
-        assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error),
-            None
-        );
+        assert_eq!(partial_failure_recovery_line(&args, &result, &error), None);
         let value = partial_envelope(result, &error);
+        assert_json_advice(&value, json_advice);
         assert!(value["data"].get("pending_add").is_none());
         assert!(value["data"].get("failed_step_remove_tx_hash").is_none());
 
@@ -1548,12 +1718,12 @@ mod tests {
         let error = unresolved("a".repeat(64));
         let result = partial_result(&args, Some(pending.clone()), None, 1);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
             Some(
                 format!(
                     "the remove transaction {} has an unknown outcome. Once it is confirmed, \
                      run: {refresh}, then {remaining}, then: {command}. If it is not found, \
-                     re-run migrate-verifier.",
+                     re-run migrate-verifier.{review}",
                     "a".repeat(64)
                 )
                 .as_str()
@@ -1578,11 +1748,11 @@ mod tests {
         let error = unresolved("b".repeat(64));
         let result = partial_result(&args, Some(pending.clone()), confirmed_hash.clone(), 0);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
             Some(
                 format!(
                     "the add transaction {} has an unknown outcome. Once it is confirmed, \
-                     run: {refresh}. If it is not found, run: {command}.",
+                     run: {refresh}. If it is not found, run: {command}.{review}",
                     "b".repeat(64)
                 )
                 .as_str()
@@ -1594,12 +1764,12 @@ mod tests {
         // (c) The add's outcome is unknown with a later step on the rule.
         let result = partial_result(&args, Some(pending), confirmed_hash, 1);
         assert_eq!(
-            partial_failure_recovery_line(&flag_context(&args), &args, &result, &error).as_deref(),
+            partial_failure_recovery_line(&args, &result, &error).as_deref(),
             Some(
                 format!(
                     "the add transaction {} has an unknown outcome. Once it is confirmed, \
                      run: {refresh}, then {remaining}. If it is not found, {remaining}, \
-                     then: {command}.",
+                     then: {command}.{review}",
                     "b".repeat(64)
                 )
                 .as_str()
@@ -1627,13 +1797,8 @@ mod tests {
             None,
             2,
         );
-        let result = migration_plan_to_result_submitted(
-            &flag_context(&args),
-            &plan_with(1),
-            &submitted,
-            &args,
-            "stellar:testnet",
-        );
+        let result =
+            migration_plan_to_result_submitted(&plan_with(1), &submitted, &args, "stellar:testnet");
         assert_eq!(result.submitted_steps_count, 1);
         assert_eq!(result.failed_step_index, Some(1));
         assert!(result.pending_add.is_none());
@@ -1663,7 +1828,7 @@ mod tests {
     #[test]
     fn recovery_command_renders_the_signers_add_of_the_pending_step() {
         let args = recovery_args();
-        let command = recovery_command(&flag_context(&args), &args, &pending_step(true, None));
+        let command = recovery_command(&args, &pending_step(true, None));
         assert_eq!(
             command,
             format!(
@@ -1681,7 +1846,7 @@ mod tests {
         ledger.signer_source.sign_with_ledger = true;
         ledger.signer_source.account_index = Some(3);
         ledger.profile = Some("ops team's".to_owned());
-        let command = recovery_command(&flag_context(&args), &ledger, &pending_step(true, None));
+        let command = recovery_command(&ledger, &pending_step(true, None));
         assert!(
             command.ends_with(
                 " --sign-with-ledger --account-index 3 --profile 'ops team'\\''s' \
@@ -1714,31 +1879,6 @@ mod tests {
         }
     }
 
-    /// Mainnet submit is the FIRST structural refusal, with its exact wire code.
-    #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "test-only; expect on expected-Some is the assertion"
-    )]
-    fn mainnet_submit_refused_with_mainnet_write_forbidden() {
-        let err = mainnet_submit_refusal(TargetNetwork::Mainnet.caip2(), false)
-            .expect("mainnet submit must refuse");
-        assert_eq!(err.code(), "network.mainnet_write_forbidden");
-    }
-
-    /// Mainnet dry-run and testnet submit are not structurally refused.
-    #[test]
-    fn mainnet_dry_run_and_testnet_submit_pass_the_structural_gate() {
-        assert!(
-            mainnet_submit_refusal(TargetNetwork::Mainnet.caip2(), true).is_none(),
-            "mainnet dry-run must stay available (read-only)"
-        );
-        assert!(
-            mainnet_submit_refusal(TargetNetwork::Testnet.caip2(), false).is_none(),
-            "testnet submit must pass the structural gate"
-        );
-    }
-
     /// Test-only env guard; mirrors `policy_engine`'s `TestEnvVarGuard`.
     struct TestEnvVarGuard {
         var: &'static str,
@@ -1749,7 +1889,7 @@ mod tests {
                 unsafe_code,
                 reason = "test-only env mutation; serialised by #[serial]"
             )]
-            // SAFETY: serialised by the caller's `#[serial]`; restored on Drop.
+            // SAFETY: serialised by the caller's `#[serial]`; removed on Drop.
             unsafe {
                 std::env::set_var(var, value);
             }

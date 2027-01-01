@@ -9,7 +9,7 @@
 //! then the write path writes its `SaRawInvocation(PreSubmissionRefused)` row
 //! through the shared writer, both with the call's original `request_id`.
 //!
-//! The submit path reads the rule from the primary for its pin check first
+//! The submit path reads the rule from each endpoint for its pin check first
 //! (the rule has no pin record, so the check reads nothing else), then
 //! reads the rule and the threshold from each endpoint for the comparison.
 //! The canned simulations follow that order.
@@ -132,7 +132,7 @@ async fn build_fixture() -> DivergenceFixture {
             &signer_g,
             &policy,
             KNOWN_WASM_HASH,
-            SequencedSimulate::new(vec![sim_cr, sim_th]),
+            SequencedSimulate::new(vec![sim_cr.clone(), sim_cr, sim_th]),
         ))
         .mount(&secondary_server)
         .await;

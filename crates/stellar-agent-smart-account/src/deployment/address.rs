@@ -75,11 +75,6 @@ pub enum AddressError {
     InvalidDeployer,
 
     /// XDR encoding of the `HashIdPreimage` failed.
-    ///
-    /// Structurally impossible for well-formed inputs (the XDR types used by
-    /// `derive_smart_account_address` have no variable-length bounds that could
-    /// fail at 32-byte salt + 32-byte pubkey size). Surfaced for forward-compat
-    /// with potential future stellar-xdr validation changes.
     #[error("XDR encoding failed: {reason}")]
     XdrEncode {
         /// Human-readable XDR encoding failure reason.
@@ -87,9 +82,6 @@ pub enum AddressError {
     },
 
     /// StrKey encoding of the derived contract ID failed.
-    ///
-    /// Structurally impossible for a well-formed 32-byte input to `stellar_strkey::Contract`.
-    /// Surfaced for forward-compat.
     #[error("StrKey encoding failed: {reason}")]
     StrKeyEncode {
         /// Human-readable StrKey encoding failure reason.
@@ -148,14 +140,11 @@ pub fn derive_smart_account_address(
     salt: &[u8; 32],
     network_passphrase: &str,
 ) -> Result<String, AddressError> {
-    // Step 2: create deployer SCAddress from public key (parse + validate).
     let pk = stellar_strkey::ed25519::PublicKey::from_string(deployer_pubkey)
         .map_err(|_| AddressError::InvalidDeployer)?;
 
-    // Step 3: compute network ID (SHA-256 of network passphrase as UTF-8).
     let network_id: [u8; 32] = Sha256::digest(network_passphrase.as_bytes()).into();
 
-    // Build the XDR types for the contract-id preimage (Steps 4-5).
     let deployer_address =
         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0))));
 
@@ -169,19 +158,15 @@ pub fn derive_smart_account_address(
         contract_id_preimage,
     });
 
-    // XDR-encode the preimage (Step 6).
     let encoded = hash_id_preimage
         .to_xdr(Limits::none())
         .map_err(|e| AddressError::XdrEncode {
             reason: e.to_string(),
         })?;
 
-    // SHA-256 hash the encoded preimage to get the 32-byte contract ID (Step 7).
     let contract_id_bytes: [u8; 32] = Sha256::digest(&encoded).into();
 
-    // Encode as C-strkey via stellar_strkey (Step 8).
-    //
-    // stellar-strkey 0.0.16 uses `heapless::String<N>` as the return type of the
+    // stellar-strkey 1.0.0 uses `heapless::String<N>` as the return type of the
     // inherent `to_string()` method. The `Display` impl on `Contract` produces a
     // `std::string::String` via `format!` or the trait's `to_string()` method.
     let c_strkey = format!("{}", stellar_strkey::Contract(contract_id_bytes));
@@ -232,13 +217,10 @@ pub fn derive_interop_deployer_seed() -> Zeroizing<[u8; 32]> {
 #[must_use]
 pub fn interop_deployer_pubkey() -> String {
     let seed = derive_interop_deployer_seed();
-    // `Zeroizing<[u8; 32]>` implements `Deref<Target = [u8; 32]>` so `&seed` auto-derefs to
-    // `&[u8; 32]`, which is the type that `ed25519_dalek::SigningKey::from_bytes` requires.
-    // `seed.as_ref()` returns `&[u8]` (AsRef<[u8]>) which would be rejected.
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     // Use the `Display` impl (std::string::String) rather than the inherent `to_string()`
-    // which returns `heapless::String<56>` in stellar-strkey 0.0.16.
+    // which returns `heapless::String<56>` in stellar-strkey 1.0.0.
     format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())

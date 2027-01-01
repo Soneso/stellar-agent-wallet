@@ -1,8 +1,5 @@
-//! `stellar-agent counterparty evict <home-domain> [--profile <name>]` —
-//! delete one cached `stellar.toml` binding.
-//!
-//! This is a targeted incident-response command: it removes the single cache
-//! file for a domain without deleting the rest of the per-profile cache.
+//! `counterparty evict`: deletes the cached `stellar.toml` of one domain, so
+//! that rules which rely on it stop matching without the loss of other entries.
 
 use clap::Args;
 use serde::Serialize;
@@ -12,23 +9,18 @@ use stellar_agent_network::counterparty::fetch::validate_home_domain;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
 use crate::commands::counterparty::list::counterparty_cache_dir;
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty evict`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
-pub(crate) struct EvictArgs {
-    /// The home domain whose cache file should be removed.
-    #[arg(value_name = "HOME_DOMAIN")]
-    pub(crate) home_domain: String,
+pub(super) struct EvictArgs {
+    #[arg(value_name = "HOME_DOMAIN", help = help::HOME_DOMAIN)]
+    home_domain: String,
 
-    /// Profile name whose counterparty cache should be updated.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A mainnet profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
+    pub(super) profile: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,17 +38,15 @@ fn evict_envelope(profile: &str, home_domain: &str, evicted: bool) -> Envelope<E
     })
 }
 
-/// Runs `stellar-agent counterparty evict <home-domain> [--profile <name>]`.
+/// Runs the subcommand. A file that is already absent is a success with
+/// `evicted: false`.
 ///
-/// Returns `0` on success, including when the target cache file was already
-/// absent; returns `1` for profile, domain, or filesystem errors.
-pub async fn run(args: &EvictArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
+/// No cache lock is taken, so a refresh that runs at the same time can store the
+/// file again.
+pub(super) async fn run(args: &EvictArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let _profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -114,6 +104,43 @@ mod tests {
         let parsed = EvictArgsHarness::parse_from(["test", "circle.com", "--profile", "alice"]);
         assert_eq!(parsed.args.home_domain, "circle.com");
         assert_eq!(parsed.args.profile.as_deref(), Some("alice"));
+    }
+
+    /// Evicting one of two similar domains removes only its own cache file.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn evict_preserves_a_similar_domains_entry() {
+        use stellar_agent_core::profile::{loader::save_to_dir, schema::Profile};
+
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let name = "evict-similar";
+        let profile =
+            Profile::builder_testnet_named(name, "signer", "account", "nonce", "account").build();
+        save_to_dir(name, &profile, &fixture.sandbox.path().join("profiles")).unwrap();
+        let cache_dir = counterparty_cache_dir(name).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        for (evicted, kept) in [
+            ("my-bank.com", "my.bank.com"),
+            ("my.bank.com", "my-bank.com"),
+        ] {
+            for domain in [evicted, kept] {
+                std::fs::write(cache_file_path(&cache_dir, domain), domain).unwrap();
+            }
+
+            let code = run(&EvictArgs {
+                home_domain: evicted.to_owned(),
+                profile: Some(name.to_owned()),
+            })
+            .await;
+
+            assert_eq!(code, 0);
+            assert!(!cache_file_path(&cache_dir, evicted).exists());
+            assert_eq!(
+                std::fs::read_to_string(cache_file_path(&cache_dir, kept)).unwrap(),
+                kept
+            );
+        }
     }
 
     #[test]

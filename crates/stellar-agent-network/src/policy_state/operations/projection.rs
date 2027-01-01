@@ -1,43 +1,50 @@
 //! The status selection and projection of one retained operation.
 //!
-//! Both read one authenticated window image and no network. The projection
-//! carries stored facts only: no amount, no recovery outcome and no next
+//! Each reads one authenticated window image and no network. The projection
+//! carries stored facts, and neither an amount, a recovery outcome nor a next
 //! action.
 
 use serde::Serialize;
+use stellar_agent_core::approval::inspection::InspectionReason;
 use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::profile::Profile;
 
 use super::{
     BusinessId, ExposureIdentity, OperationId, OperationProvenance, OperationResult,
-    OperationState, OperationStatus, WireAttempt, WireOperation, now_ms, provenance, records,
-    tombstones,
+    OperationState, OperationStatus, WireAttempt, WireOperation, WireTombstone, now_ms, provenance,
+    records, tombstones,
 };
 use crate::policy_state::WindowStoreError;
-use crate::policy_state::approvals::ApprovalState;
+use crate::policy_state::approvals::{ApprovalState, status::InvalidationCheck};
 use crate::policy_state::ledger::opt_hex32;
 use crate::policy_state::store::WireFile;
 
 /// The selectors of one status call, checked for shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSelectors {
-    /// The transaction hash; the caller has checked it is 64 lowercase hex
-    /// characters.
+    /// The transaction hash in lowercase hexadecimal.
     pub(crate) tx_hash: Option<String>,
-    /// The business id.
+    /// The business id of the operation.
     pub business_id: Option<BusinessId>,
 }
 
 impl StatusSelectors {
-    /// Checks that at least one selector is present and parses the business id.
+    /// Checks the transaction hash before parsing the business id.
     ///
     /// # Errors
     ///
-    /// `validation.usage_error` without either selector, and the
+    /// `validation.usage_error` without either selector or for a malformed hash, and the
     /// [`BusinessId::parse`] codes for a malformed business id.
     pub fn parse(tx_hash: Option<&str>, business_id: Option<&str>) -> Result<Self, WalletError> {
         if tx_hash.is_none() && business_id.is_none() {
             return Err(ValidationError::StatusSelectors {
                 detail: "name a transaction hash, a business_id, or both",
+            }
+            .into());
+        }
+        if tx_hash.is_some_and(|hash| !crate::submission_flow::is_tx_hash(hash)) {
+            return Err(ValidationError::StatusSelectors {
+                detail: stellar_agent_core::hex::TRANSACTION_HASH_INVALID,
             }
             .into());
         }
@@ -51,13 +58,16 @@ impl StatusSelectors {
 /// The operation a status call names and the hash its status targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusTarget {
-    /// The named operation; `None` for a hash that no retained operation exposed.
+    /// The named operation. `None` for a hash that no retained operation exposed; the
+    /// status then still targets the hash.
     pub(crate) operation_id: Option<OperationId>,
-    /// The classic transaction hash that recovery and the chain read target;
-    /// `None` when the operation retains no exposed classic attempt.
+    /// The supplied hash or the classic hash selected by business id. An open
+    /// attempt targets only its own exposure. Without an open attempt, the latest
+    /// classic exposure is used. A business id alone targets no hash for a
+    /// tombstone or a record without a matching exposure.
     pub tx_hash: Option<String>,
-    /// Normalized stored provenance of the selected operation; `None` only when
-    /// no retained operation was selected.
+    /// The stored provenance of the selected operation. `None` when no operation was
+    /// selected.
     pub(crate) provenance: Option<OperationProvenance>,
 }
 
@@ -106,8 +116,22 @@ pub struct HoldProjection {
 pub struct ApprovalLink {
     /// The public approval id, which is the approval nonce.
     pub(super) id: String,
-    /// `pending`, `expired`, `consumed` or `revoked`.
-    pub(super) state: &'static str,
+    /// The durable disposition or the reason the approval is no longer live.
+    pub(super) state: ApprovalLinkState,
+    /// What prevents sending a request that still has time left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<InspectionReason>,
+}
+
+/// Wire states of the approval linked to an operation awaiting consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ApprovalLinkState {
+    Pending,
+    Expired,
+    Consumed,
+    Revoked,
+    Invalidated,
 }
 
 /// The stored status of one operation, from one authenticated image.
@@ -115,11 +139,11 @@ pub struct ApprovalLink {
 pub struct OperationProjection {
     /// The business id, or `None` for an ephemeral operation.
     pub(super) business_id: Option<BusinessId>,
-    /// Normalized stored provenance under which the operation opened. It is
-    /// for in-process callers and is not part of the serialized status.
+    /// The provenance under which the operation opened. The serialized status omits
+    /// it.
     #[serde(skip)]
     pub(super) provenance: OperationProvenance,
-    /// The operation's state.
+    /// The operation's current state.
     pub state: OperationState,
     /// Whether the record was compacted to a tombstone.
     pub(crate) compacted: bool,
@@ -184,30 +208,42 @@ fn last_transition(record: &WireOperation) -> Option<TransitionProjection> {
     })
 }
 
-fn approval(wire: &WireFile, record: &WireOperation, now: u64) -> Option<ApprovalLink> {
+fn approval(
+    wire: &WireFile,
+    record: &WireOperation,
+    now: u64,
+    profile: &Profile,
+) -> Option<ApprovalLink> {
     if record.state != OperationState::AwaitingApproval {
         return None;
     }
-    let id = record.approval_record_id?;
     let stored = wire
         .approvals
         .as_ref()?
         .records
         .iter()
-        .find(|approval| approval.id == id && approval.operation_id == record.id)?;
+        .find(|approval| approval.linked_to(record))?;
+    let reason = InvalidationCheck::new(profile).reason(stored, record, now);
     let state = match stored.state {
-        ApprovalState::Pending if stored.view(now).expired => "expired",
-        ApprovalState::Pending => "pending",
-        ApprovalState::Consumed => "consumed",
-        ApprovalState::Revoked => "revoked",
+        ApprovalState::Pending if now >= stored.expiry() => ApprovalLinkState::Expired,
+        ApprovalState::Pending if reason.is_some() => ApprovalLinkState::Invalidated,
+        ApprovalState::Pending => ApprovalLinkState::Pending,
+        ApprovalState::Consumed => ApprovalLinkState::Consumed,
+        ApprovalState::Revoked => ApprovalLinkState::Revoked,
     };
     Some(ApprovalLink {
+        reason,
         id: stored.nonce.clone(),
         state,
     })
 }
 
-fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjection {
+fn project(
+    wire: &WireFile,
+    record: &WireOperation,
+    now: u64,
+    profile: &Profile,
+) -> OperationProjection {
     OperationProjection {
         business_id: record.business_id.clone(),
         provenance: provenance::normalized(record.provenance),
@@ -222,18 +258,20 @@ fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjec
                 })
             }),
         }),
-        approval: approval(wire, record, now),
+        approval: approval(wire, record, now, profile),
         result: record.result.clone(),
     }
 }
 
 impl OperationStatus<'_> {
     /// Resolves `selectors` to one operation from one authenticated read.
-    /// A business id selects its record, then its tombstone; a hash selects
-    /// the record that exposed it, including an earlier attempt, or the
-    /// tombstone whose result names it. With both, the hash must belong to
-    /// the business id's operation. A business id alone targets the latest
-    /// exposed classic attempt, and nothing when no attempt exposed one.
+    ///
+    /// A business id selects its record, then its tombstone. A hash selects the record
+    /// that exposed it in any attempt, or the tombstone whose result names it. With
+    /// both, the hash must belong to the business id's operation. A business id alone
+    /// targets only the open attempt's classic hash, if exposed. With no open
+    /// attempt it targets the latest exposed classic hash. A tombstone or a
+    /// record without a classic exposure gives no hash for a business id alone.
     ///
     /// # Errors
     ///
@@ -252,70 +290,72 @@ impl OperationStatus<'_> {
         let wire = self.read()?;
         let records = wire.as_ref().map_or(&[][..], records);
         let tombstones = wire.as_ref().map_or(&[][..], tombstones);
-        let (operation_id, exposed) = match &selectors.business_id {
-            Some(business_id) => {
-                if let Some(record) = records
-                    .iter()
-                    .find(|r| r.business_id.as_ref() == Some(business_id))
-                {
-                    let hashes: Vec<_> = record.attempts.iter().filter_map(classic_hash).collect();
-                    (record.id, hashes)
-                } else if let Some(tombstone) = tombstones
-                    .iter()
-                    .find(|t| t.business_id.as_ref() == Some(business_id))
-                {
-                    let hash = tombstone.result.as_ref().and_then(|result| result.tx_hash);
-                    (tombstone.id, hash.into_iter().collect())
-                } else {
-                    return Ok(Err(ValidationError::OperationUnknown.into()));
-                }
-            }
-            None => {
-                let operation_id = records
-                    .iter()
-                    .find(|r| {
-                        r.attempts
-                            .iter()
-                            .any(|a| hash.is_some() && classic_hash(a) == hash)
-                    })
-                    .map(|record| record.id)
-                    .or_else(|| {
-                        tombstones
-                            .iter()
-                            .find(|t| {
-                                hash.is_some() && t.result.as_ref().and_then(|r| r.tx_hash) == hash
-                            })
-                            .map(|tombstone| tombstone.id)
-                    });
-                return Ok(Ok(StatusTarget {
-                    operation_id,
-                    tx_hash: selectors.tx_hash.clone(),
-                    provenance: operation_id.and_then(|id| provenance::for_id(wire.as_ref(), id)),
-                }));
-            }
+        let exposes = |record: &WireOperation| {
+            hash.is_some() && record.attempts.iter().any(|a| classic_hash(a) == hash)
         };
-        let tx_hash = match (&selectors.tx_hash, hash) {
-            (Some(text), Some(hash)) if exposed.contains(&hash) => Some(text.clone()),
-            (Some(_), _) => {
-                return Ok(Err(ValidationError::StatusSelectors {
-                    detail: "tx_hash and business_id name different operations",
-                }
-                .into()));
-            }
-            (None, _) if records.iter().any(|r| r.id == operation_id) => exposed
-                .last()
-                .map(|hash| stellar_agent_core::hex::encode(hash)),
-            (None, _) => None,
+        let names = |tombstone: &WireTombstone| {
+            hash.is_some() && tombstone.result.as_ref().and_then(|r| r.tx_hash) == hash
         };
+        let Some(business_id) = &selectors.business_id else {
+            let found = records
+                .iter()
+                .find(|r| exposes(r))
+                .map(|r| (r.id, r.provenance))
+                .or_else(|| {
+                    tombstones
+                        .iter()
+                        .find(|t| names(t))
+                        .map(|t| (t.id, t.provenance))
+                });
+            return Ok(Ok(StatusTarget {
+                operation_id: found.map(|(id, _)| id),
+                tx_hash: selectors.tx_hash.clone(),
+                provenance: found.map(|(_, origin)| provenance::normalized(origin)),
+            }));
+        };
+        let (id, origin, target) = if let Some(record) = records
+            .iter()
+            .find(|r| r.business_id.as_ref() == Some(business_id))
+        {
+            let target = if selectors.tx_hash.is_some() {
+                hash.filter(|_| exposes(record))
+            } else {
+                match record.current_attempt() {
+                    Some(last) if record.state.has_open_attempt() || last.exposure.is_some() => {
+                        classic_hash(last)
+                    }
+                    Some(_) => record.attempts.iter().rev().find_map(classic_hash),
+                    None => None,
+                }
+            };
+            (record.id, record.provenance, target)
+        } else if let Some(tombstone) = tombstones
+            .iter()
+            .find(|t| t.business_id.as_ref() == Some(business_id))
+        {
+            (
+                tombstone.id,
+                tombstone.provenance,
+                hash.filter(|_| names(tombstone)),
+            )
+        } else {
+            return Ok(Err(ValidationError::OperationUnknown.into()));
+        };
+        if selectors.tx_hash.is_some() && target.is_none() {
+            return Ok(Err(ValidationError::StatusSelectors {
+                detail: "tx_hash and business_id name different operations",
+            }
+            .into()));
+        }
         Ok(Ok(StatusTarget {
-            operation_id: Some(operation_id),
-            tx_hash,
-            provenance: provenance::for_id(wire.as_ref(), operation_id),
+            operation_id: Some(id),
+            tx_hash: target.map(|hash| stellar_agent_core::hex::encode(&hash)),
+            provenance: Some(provenance::normalized(origin)),
         }))
     }
 
-    /// Projects the operation `id` names from one authenticated read, after
-    /// the status call's reconciliation and repair.
+    /// The stored status of operation `id` from one authenticated read. `None` when the
+    /// window retains no such operation.
     ///
     /// # Errors
     ///
@@ -329,7 +369,7 @@ impl OperationStatus<'_> {
         };
         let now = now_ms()?;
         if let Some(record) = records(&wire).iter().find(|record| &record.id == id) {
-            return Ok(Some(project(&wire, record, now)));
+            return Ok(Some(project(&wire, record, now, self.profile)));
         }
         Ok(tombstones(&wire)
             .iter()

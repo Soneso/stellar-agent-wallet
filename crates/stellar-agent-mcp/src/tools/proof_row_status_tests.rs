@@ -98,7 +98,7 @@ fn status_rules(mut raw: String) -> String {
 enum Prepared {
     Classic(Box<ClassicRun>),
     X402(Box<X402Run>),
-    Authenticated(Box<AuthenticatedRun>, (String, String)),
+    Authenticated(Box<AuthenticatedRun>, String),
 }
 
 impl Prepared {
@@ -145,7 +145,7 @@ impl Prepared {
         match self {
             Self::Classic(run) => run.entry.approval_nonce.clone(),
             Self::X402(run) => run.nonce.clone(),
-            Self::Authenticated(_, approval) => approval.0.clone(),
+            Self::Authenticated(_, approval) => approval.clone(),
         }
     }
 
@@ -162,10 +162,7 @@ impl Prepared {
     async fn consume(&self) -> Value {
         match self {
             Self::Classic(run) => run.commit().await,
-            Self::X402(run) => {
-                run.pay_with(x402_args(&run.f, Some((&run.nonce, &run.attestation))))
-                    .await
-            }
+            Self::X402(run) => run.pay_with(x402_args(&run.f, Some(&run.nonce))).await,
             Self::Authenticated(run, approval) => run.pay(HOME, approval).await,
         }
     }
@@ -256,7 +253,7 @@ fn without_request_id(mut view: Value) -> Value {
 /// reports it `consumed` and no longer valid.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_mcp_row_reports_its_approval_without_consuming_it() {
     let mut checks = Checks::default();
@@ -335,7 +332,7 @@ async fn every_mcp_row_reports_its_approval_without_consuming_it() {
 /// `TargetedStatus`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_classic_mcp_row_reports_its_operation_and_next_step() {
     let mut checks = Checks::default();
@@ -472,7 +469,7 @@ fn delivered(prepared: &Prepared, row: Row, marker: &str) -> bool {
 /// consuming call, the next draining writer, delivers it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_mcp_row_drains_or_keeps_its_queued_approval_row_at_shutdown() {
     let mut checks = Checks::default();
@@ -569,7 +566,7 @@ fn value_rows(prepared: &Prepared) -> Vec<String> {
 /// none.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_mcp_row_writes_one_value_row_on_mainnet() {
     let mut failures = Vec::new();
@@ -953,7 +950,7 @@ impl Accounting {
 /// call, and the refusal adds none.
 #[tokio::test]
 #[serial_test::serial(keyring)]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn every_mcp_row_sizes_its_second_call_from_persisted_accounting() {
     let mut checks = Checks::default();

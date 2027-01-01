@@ -1,51 +1,18 @@
-//! Server-rendered HTML for the remote-approval pages.
+//! HTML of the remote-approval pages.
 //!
-//! Four pages are rendered server-side: the login page (`GET /`), the
-//! enrollment helper page (`GET /enroll`), the inbox shell (`GET /inbox`),
-//! and the per-approval detail page (`GET /approval/{nonce}`). Mirrors the
-//! loopback approval-inbox server's
-//! `stellar-agent-approval-ui::templates` convention: dynamic values are
-//! embedded only through a `<script type="application/json">` data island,
-//! never inline JS — the browser does not execute `application/json`
-//! content, so the embedded values cannot escalate to script execution. All
-//! executable logic lives in the same-origin `/static/login.js` or
-//! `/static/app.js`, keeping the CSP at `script-src 'self'` with no
-//! `'unsafe-inline'`.
+//! No page has inline JavaScript, so the content security policy stays at `script-src 'self'`.
+//! A script gets its values from an `application/json` data island, which browsers do not execute.
+//! Each variable value passes [`json_data_island`] in an island and an HTML escape in the page body.
 //!
-//! Summary rows render challenge-bound entry data from `PendingApprovalView`.
-//! Header rows come from the serving profile. The profile and network rows
-//! are inputs of the view digest the challenge covers; the endpoint authority
-//! and enrolled signer rows are display context.
-//!
-//! Every summary value that reaches the HTML body (asset codes, memos,
-//! addresses) passes through `stellar_agent_approval_ui::escape_value`:
-//! control and direction-override characters become visible escapes, then the
-//! text is HTML-escaped. The data-island JSON is escaped via
-//! [`json_data_island`].
-//!
-//! # Presentation
-//!
-//! The shared identity from [`stellar_agent_loopback_http::brand`] — inline
-//! stylesheet, inline mark, no fetched asset — so this surface looks like the
-//! loopback one rather than like a third-party site. The trust line differs:
-//! this listener is reachable over a private network, so it states
-//! self-hosting rather than loopback.
+//! The trust line claims self-hosting, because a page served over a network cannot
+//! claim to stay on this machine.
 
-use stellar_agent_core::approval::{ApprovalSummaryView, PendingApprovalView};
-// The approval rendering is `stellar-agent-approval-ui`'s: one definition of
-// the decision card, the kind pill, the button label, and the escaping, so the
-// two approval surfaces cannot present the same entry differently.
-use stellar_agent_approval_ui::{
-    DETAIL_STYLE, INBOX_STYLE, INCONSISTENT_NOTICE, approve_button_label, html_escape, kind_pill,
-    render_expiry_html, render_rule_proposal_definition_html, render_summary_html,
-};
+use stellar_agent_approval_ui::html_escape;
+use stellar_agent_core::approval::PendingApprovalView;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_SELF_HOSTED};
+use stellar_agent_loopback_http::escape::json_data_island;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Page-local styling and shared fragments
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Card-only rules: the pre-authentication pages' single wide action button.
 const CARD_STYLE: &str = r"
 .card-btn {
   width: 100%;
@@ -65,44 +32,13 @@ const CARD_STYLE: &str = r"
 .outputs textarea { width: 100%; }
 ";
 
-/// Serialise `value` to JSON safe to embed inside a
-/// `<script type="application/json">` element.
-///
-/// `serde_json` performs JSON-string escaping; `<`, `>`, and `&` are then
-/// replaced with their `\uXXXX` forms so the text can never contain a literal
-/// `</script>` sequence, while remaining valid JSON for `JSON.parse`.
-fn json_data_island(value: &serde_json::Value) -> String {
-    value
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-}
-
-/// Returns `true` when a kind can be approved (attested / consented) from
-/// this UI. Passkey kinds and rejected tombstones are informational here.
-#[must_use]
-fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
-    matches!(
-        summary,
-        ApprovalSummaryView::Payment { .. }
-            | ApprovalSummaryView::Claim { .. }
-            | ApprovalSummaryView::Trustline { .. }
-            | ApprovalSummaryView::ToolsetFirstInvokeGate { .. }
-            | ApprovalSummaryView::TrustlineClawbackOptIn { .. }
-            | ApprovalSummaryView::RuleProposal { .. }
-            | ApprovalSummaryView::MppCharge { .. }
-    )
-}
-
-/// Selects the login script and its validated continuation.
+/// The login script. `destination`, where it continues, is a path on this listener that the caller validated.
 #[derive(Clone, Copy)]
 pub(crate) enum LoginMode<'a> {
     Testnet,
     Signed { destination: &'a str },
 }
 
-/// Renders the public login page with the script for its listener mode.
 #[must_use]
 pub(crate) fn render_login_page(
     rp_id: &str,
@@ -159,29 +95,27 @@ pub(crate) fn render_login_page(
     )
 }
 
-/// Renders the passkey-enrollment helper page (`GET /enroll`). No session
-/// required — enrollment must happen BEFORE any session exists, so this is
-/// pre-authentication by necessity, like the login page.
+/// A browser binds a credential to its `rp.id` at creation. It accepts only the page host or
+/// a registrable suffix of it (WebAuthn Level 2 §5.1.3).
+/// This listener is stricter: it answers only at its configured host and port, and that host is `rp_id`.
+/// A page at `127.0.0.1` cannot create this credential.
 ///
-/// A WebAuthn credential is bound to its `rp.id` at creation time: the
-/// caller origin's effective domain must be a registrable-suffix match for
-/// `rp.id` (WebAuthn Level 2 §5.1.3), and a `file://` page has no effective
-/// domain at all. Only a page served from `https://<rp_id>` can create a
-/// credential later usable against this listener — the reason this page has
-/// to be served here rather than run from a local file.
-///
-/// The rendered page never persists anything: `/static/enroll.js` runs
-/// `navigator.credentials.create()` client-side and displays the resulting
-/// credential id and public key for the operator to copy into the
-/// loopback-only `approve operator enroll` CLI command (see the crate-level
-/// "Enrollment stays loopback-only" note). There is no corresponding write
-/// endpoint on this surface.
+/// The data island carries `profile_name` as a shell word, for the command that the script shows.
+/// Every visitor of the page can read it. It grants nothing. Without `--profile` the command
+/// takes the profile in `STELLAR_AGENT_PROFILE`, else `default`, and the passkey would go there.
 #[must_use]
-pub(crate) fn render_enroll_page(rp_id: &str, identity: &PageIdentity) -> String {
+pub(crate) fn render_enroll_page(
+    rp_id: &str,
+    profile_name: &str,
+    identity: &PageIdentity,
+) -> String {
     let rp_id_escaped = html_escape(rp_id);
     let title = identity.page_title("Enroll a passkey");
     let card_header = identity.card_header_html();
-    let data_island = json_data_island(&serde_json::json!({ "rp_id": rp_id }));
+    let data_island = json_data_island(&serde_json::json!({
+        "rp_id": rp_id,
+        "profile_word": shell_word(profile_name),
+    }));
 
     format!(
         r#"<!DOCTYPE html>
@@ -216,10 +150,6 @@ pub(crate) fn render_enroll_page(rp_id: &str, identity: &PageIdentity) -> String
     )
 }
 
-/// Renders a minimal, uniform message page for a pre-auth refusal (e.g. the
-/// enrollment page's rate limiter) — the same styling and no-inline-script
-/// discipline as every other server-rendered page in this crate, so a
-/// refusal never looks different from a normal page to the operator.
 #[must_use]
 pub(crate) fn render_message_page(title: &str, message: &str, identity: &PageIdentity) -> String {
     let title_escaped = html_escape(title);
@@ -249,251 +179,52 @@ pub(crate) fn render_message_page(title: &str, message: &str, identity: &PageIde
     )
 }
 
-/// Renders the inbox shell page (`GET /inbox`, session-gated).
-///
-/// Seeds the current snapshot into `#pending-data`; `/static/app.js`
-/// re-fetches `/pending.json` every two seconds and updates the rows and the
-/// title badge.
-///
-/// The empty state is always present in the markup, because `/static/app.js`
-/// composes rows through `createElement` and cannot introduce the brand mark
-/// itself. It carries the `hidden` attribute when the seeded snapshot has
-/// entries; the script toggles that attribute on every refresh.
 #[must_use]
 pub(crate) fn render_inbox_page(
     pending: &[PendingApprovalView],
+    settled: &[PendingApprovalView],
+    unavailable: bool,
     identity: &PageIdentity,
 ) -> String {
-    let data_island = json_data_island(
-        &serde_json::json!({ "pending": stellar_agent_approval_ui::pending_json_value(pending) }),
-    );
-    let title = identity.page_title("Approvals");
-    let topbar = identity.topbar_html("Approvals");
-    let empty_mark = identity.empty_state_mark_html();
-    let empty_hidden = if pending.is_empty() { "" } else { " hidden" };
-
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title}</title>
-  <style>{BRAND_STYLE}{INBOX_STYLE}</style>
-</head>
-<body>
-{topbar}
-  <main class="content">
-    <h1>Pending approvals</h1>
-    <p class="sub" id="status">Loading&hellip;</p>
-    <div id="inbox"></div>
-    <div class="empty" id="empty-state"{empty_hidden}>
-      {empty_mark}
-      <p>All caught up &mdash; no approvals waiting.</p>
-    </div>
-  </main>
-  <script type="application/json" id="pending-data">{data_island}</script>
-  <script src="/static/app-shared.js"></script>
-  <script src="/static/app.js"></script>
-</body>
-</html>"#
+    stellar_agent_approval_ui::render_inbox_shell(
+        pending,
+        settled,
+        unavailable,
+        serde_json::Map::new(),
+        identity,
     )
 }
 
-/// Renders a clean "not found in queue" page (HTTP 200, authenticated UX
-/// case).
-///
-/// The page holds no form of the requested nonce: the lookup refused it.
 #[must_use]
 pub(crate) fn render_not_found_page(identity: &PageIdentity) -> String {
-    let title = identity.page_title("Approval not found");
-    let card_header = identity.card_header_html();
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title}</title>
-  <style>{BRAND_STYLE}</style>
-</head>
-<body>
-  <main class="page">
-    <div class="card">
-{card_header}
-      <h1>Approval not found</h1>
-      <p class="lead">Approval nonce must identify a pending approval; return to the inbox and
-         select an available request.</p>
-      <p class="help"><a class="back" href="/inbox">&larr; Back to inbox</a></p>
-{TRUST_LINE_SELF_HOSTED}
-    </div>
-  </main>
-</body>
-</html>"#
-    )
+    stellar_agent_approval_ui::render_not_found_page(identity, TRUST_LINE_SELF_HOSTED)
 }
 
-/// Renders the per-approval detail page (`GET /approval/{{nonce}}`,
-/// session-gated).
+/// `view_digest_hex` must be the [`approval_view_digest`] of the entry that `view` was made from.
+/// An approve sends it back, so its assertion commits to the terms this page showed.
+/// The page carries it only when it offers Approve.
 ///
-/// Every field of the entry's redacted view is rendered server-side. The
-/// CSRF value and the nonce ride in the `#approval-data` island so
-/// `/static/app.js` can drive the full ceremony (mint the action challenge,
-/// run `navigator.credentials.get`, POST the decision); the response JSON
-/// (including any surfaced attestation blob) is rendered into the result
-/// container by the JS.
-///
-/// `view_digest_hex` is the hex [`approval_view_digest`] of the entry `view`
-/// was rendered from, read from the same store handle. The island carries it
-/// as `view_digest` when the page offers Approve and `null` otherwise. An
-/// approve sends it to the challenge route, which mints a challenge only for
-/// the digest of the current entry and binds the challenge to it, so the
-/// passkey assertion commits to the terms this page rendered.
+/// The digest covers the profile and network rows of the page header.
+/// The endpoint and signer rows are display only.
 ///
 /// [`approval_view_digest`]: stellar_agent_core::approval::approval_view_digest
-///
-/// The two absolute unix-millisecond timestamps are rendered as text AND as
-/// `data-created-ms` / `data-expires-ms` attributes. With `data-expiry-form`,
-/// `/static/app-shared.js` reads them to format timestamps and the remaining
-/// approval duration. The raw values survive if the script does not run.
 #[must_use]
 pub(crate) fn render_detail_page(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     csrf_hex: &str,
-    attestation_blob: Option<&str>,
+    consent: &stellar_agent_approval_ui::ConsentState,
     view_digest_hex: Option<&str>,
     identity: &PageIdentity,
 ) -> String {
-    let approvable = kind_is_approvable(&view.summary) && !view.expired && !view.attested;
-    let summary_html = render_summary_html(view);
-    let context_html = stellar_agent_approval_ui::render_context_header_html(context);
-    // The full rule definition (context callout, signer table, policy
-    // table, override warnings) is not dt/dd-shaped, so it renders as its
-    // own block AFTER the `<dl>` closes rather than inside `summary_html`.
-    let rule_proposal_extra_html = match &view.summary {
-        ApprovalSummaryView::RuleProposal { definition, .. } => format!(
-            "<div class=\"ruledef\">\n{}</div>",
-            render_rule_proposal_definition_html(definition)
-        ),
-        _ => String::new(),
-    };
-
-    let (kind_label, kind_is_passkey) = kind_pill(view);
-    let kind_class = if kind_is_passkey { "kind warn" } else { "kind" };
-
-    // The neutral (pending) state carries no notice: the expiry line already
-    // states where the request stands. A notice appears only when the entry
-    // can no longer be approved, so it never competes with the decision.
-    let status_notice = if view.attested {
-        r#"<div class="notice">Already resolved &mdash; consent for this request is recorded.</div>"#
-    } else if matches!(view.summary, ApprovalSummaryView::Rejected { .. }) {
-        r#"<div class="notice">This request was rejected. Nothing was signed.</div>"#
-    } else if matches!(view.summary, ApprovalSummaryView::Consumed { .. }) {
-        r#"<div class="notice">This approval was already spent on a submission. There is nothing left to decide; ask the wallet what became of that transaction.</div>"#
-    } else if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
-        INCONSISTENT_NOTICE
-    } else if view.expired {
-        r#"<div class="notice warn">This request has expired. It can only be rejected now.</div>"#
-    } else {
-        ""
-    };
-
-    let attested_block = match (view.attested, attestation_blob) {
-        (true, Some(blob)) => format!(
-            "<div class=\"attested\">\n\
-             <h2>Recorded attestation</h2>\n\
-             <p>This approval was already recorded. Present this attestation to \
-             the matching commit tool:</p>\n\
-             <textarea class=\"output\" readonly rows=\"3\">{}</textarea>\n\
-             </div>",
-            html_escape(blob)
-        ),
-        _ => String::new(),
-    };
-
-    let actions = if approvable {
-        format!(
-            r#"<div class="actions" id="actions">
-        <button class="btn approve" id="approve-btn" type="button">{}</button>
-        <button class="btn reject" id="reject-btn" type="button">Reject</button>
-      </div>
-      <p class="caution">Approve only if you expected this request. Nothing is signed until you decide.</p>"#,
-            html_escape(approve_button_label(&view.summary))
-        )
-    } else if view.attested
-        || matches!(
-            view.summary,
-            ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
-        )
-    {
-        // A spent approval is settled. Offering a reject would present an
-        // action that changes nothing, on an entry whose outcome the chain
-        // already owns.
-        String::new()
-    } else {
-        // Expired-not-yet-resolved and informational (e.g. passkey) kinds:
-        // still allow a reject to tombstone the entry, matching the loopback
-        // approval-inbox server's identical posture.
-        r#"<div class="actions" id="actions">
-        <button class="btn reject" id="reject-btn" type="button">Reject</button>
-      </div>"#
-            .to_owned()
-    };
-
-    let expiry_line = render_expiry_html(view, false);
-
-    let data_island = json_data_island(&serde_json::json!({
-        "nonce": view.approval_nonce,
-        "csrf": csrf_hex,
-        "approvable": approvable,
-        "view_digest": if approvable { view_digest_hex } else { None },
-    }));
-    let title = identity.page_title("Approval detail");
-    let topbar = identity.topbar_html("Approvals");
-
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title}</title>
-  <style>{BRAND_STYLE}{DETAIL_STYLE}</style>
-</head>
-<body>
-{topbar}
-  <main class="content">
-    <a class="back" href="/inbox">&larr; Back to inbox</a>
-    <div class="decision">
-      <div class="d-kind">
-        <span class="{kind_class}">{kind_label}</span>
-        <span class="d-origin">requested by your wallet agent</span>
-      </div>
-      {status_notice}
-{context_html}
-{summary_html}
-      {rule_proposal_extra_html}
-      {expiry_line}
-      {actions}
-      {attested_block}
-      <div class="result" id="result"></div>
-    </div>
-  </main>
-  <script type="application/json" id="approval-data">{data_island}</script>
-  <script src="/static/app-shared.js"></script>
-  <script src="/static/app.js"></script>
-</body>
-</html>"#,
-        kind_class = kind_class,
-        kind_label = html_escape(&kind_label),
-        status_notice = status_notice,
-        expiry_line = expiry_line,
-        summary_html = summary_html,
-        rule_proposal_extra_html = rule_proposal_extra_html,
-        attested_block = attested_block,
-        actions = actions,
-        data_island = data_island,
+    stellar_agent_approval_ui::render_detail_page_with(
+        view,
+        context,
+        csrf_hex,
+        consent,
+        view_digest_hex,
+        identity,
+        stellar_agent_approval_ui::DetailSurface::Remote,
     )
 }
 
@@ -511,9 +242,12 @@ mod tests {
     const USDC_ISSUER_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
     use super::*;
+    use stellar_agent_approval_ui::{
+        ConsentState, INCONSISTENT_NOTICE, kind_is_approvable, kind_pill,
+    };
     use stellar_agent_core::approval::{
-        ApprovalKind, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, fixtures,
-        process_uid_for_attestation,
+        APPROVED_MESSAGE, ApprovalKind, ApprovalSummaryView, DEFAULT_TTL_MS, PendingApproval,
+        PendingApprovalStore, fixtures, process_uid_for_attestation,
     };
     use tempfile::TempDir;
 
@@ -575,14 +309,6 @@ mod tests {
         store.snapshot(snapshot_at).into_iter().next().unwrap()
     }
 
-    #[test]
-    fn json_data_island_neutralises_script_breakout() {
-        let out = json_data_island(&serde_json::json!({ "k": "a</script><b>&c" }));
-        assert!(!out.contains("</script>"));
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["k"], "a</script><b>&c");
-    }
-
     /// A bidirectional override inside a rendered value is neutralised.
     ///
     /// U+202E reverses the rendering of everything after it: a memo or asset
@@ -634,7 +360,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -670,7 +396,7 @@ mod tests {
 
     #[test]
     fn enroll_page_has_rp_id_and_enroll_js() {
-        let html = render_enroll_page("wallet.internal", &neutral());
+        let html = render_enroll_page("wallet.internal", "default", &neutral());
         assert!(html.contains("wallet.internal"));
         assert!(html.contains(r#""rp_id":"wallet.internal""#));
         assert!(html.contains(r#"src="/static/enroll.js""#));
@@ -680,7 +406,7 @@ mod tests {
 
     #[test]
     fn enroll_page_escapes_rp_id_in_html_and_neutralises_it_in_json_island() {
-        let html = render_enroll_page("<script>x</script>", &neutral());
+        let html = render_enroll_page("<script>x</script>", "default", &neutral());
         // The visible <code>{rp_id}</code> text must be HTML-escaped.
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         // The JSON data island independently neutralises `<` and `>` via
@@ -701,7 +427,7 @@ mod tests {
     #[test]
     fn inbox_page_has_data_island_and_app_js() {
         let dir = TempDir::new().unwrap();
-        let html = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &neutral());
+        let html = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &[], false, &neutral());
         assert!(html.contains(r#"id="pending-data""#));
         assert!(html.contains(r#"src="/static/app.js""#));
     }
@@ -718,7 +444,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -728,6 +454,8 @@ mod tests {
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains(r#"id="approval-data""#));
+        // The remote island carries no session activity CSRF value.
+        assert!(!html.contains("activity_csrf"));
     }
 
     #[test]
@@ -743,7 +471,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -754,7 +482,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn detail_page_attested_shows_blob() {
+    fn detail_page_attested_names_the_next_step() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -765,12 +493,15 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
-        assert!(html.contains("BLOB123"));
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
         assert!(!html.contains("id=\"approve-btn\""));
+        assert!(html.contains(
+            r#"<div class="notice">Already resolved &mdash; consent for this request is recorded.</div>"#
+        ));
     }
 
     fn sign_with_passkey_view(dir: &TempDir) -> PendingApprovalView {
@@ -793,8 +524,7 @@ mod tests {
     // ── Fixture builders ─────────────────────────────────────────────────
     //
     // One entry per approval kind, so the pins below cover every variant the
-    // hoisted renderer handles rather than the three this surface happened to
-    // exercise first.
+    // shared renderer handles.
 
     fn claim_view(dir: &TempDir) -> PendingApprovalView {
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
@@ -964,7 +694,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -985,7 +715,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -997,7 +727,7 @@ mod tests {
     fn render_not_found_page_states_the_check_and_links_inbox() {
         let html = render_not_found_page(&neutral());
         assert!(html.contains(
-            "Approval nonce must identify a pending approval; return to the inbox and\n         \
+            "Approval ID must identify a pending approval; return to the inbox and\n         \
              select an available request."
         ));
         assert!(html.contains(r#"href="/inbox""#));
@@ -1039,23 +769,26 @@ mod tests {
                 "login",
                 render_login_page("wallet.internal", identity, LoginMode::Testnet),
             ),
-            ("enroll", render_enroll_page("wallet.internal", identity)),
+            (
+                "enroll",
+                render_enroll_page("wallet.internal", "default", identity),
+            ),
             (
                 "message",
                 render_message_page("Too many requests", "Wait and retry.", identity),
             ),
             (
                 "inbox",
-                render_inbox_page(std::slice::from_ref(&view), identity),
+                render_inbox_page(std::slice::from_ref(&view), &[], false, identity),
             ),
-            ("empty inbox", render_inbox_page(&[], identity)),
+            ("empty inbox", render_inbox_page(&[], &[], false, identity)),
             (
                 "detail",
                 render_detail_page(
                     &view,
                     &test_context(),
                     &"c".repeat(64),
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ),
@@ -1180,7 +913,7 @@ mod tests {
                     &view,
                     &test_context(),
                     &csrf,
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ))
@@ -1250,7 +983,7 @@ mod tests {
     fn card_pages_claim_self_hosting_and_never_loopback() {
         for html in [
             render_login_page("wallet.internal", &neutral(), LoginMode::Testnet),
-            render_enroll_page("wallet.internal", &neutral()),
+            render_enroll_page("wallet.internal", "default", &neutral()),
             render_message_page("Too many requests", "Wait and retry.", &neutral()),
             render_not_found_page(&neutral()),
         ] {
@@ -1284,7 +1017,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1310,7 +1043,7 @@ mod tests {
             &payment_view(&dir, false, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1335,7 +1068,7 @@ mod tests {
             &payment_view(&dir, false, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1351,7 +1084,7 @@ mod tests {
             &payment_view(&dir, false, u64::MAX),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1369,7 +1102,7 @@ mod tests {
             &payment_view(&dir, true, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
@@ -1387,7 +1120,7 @@ mod tests {
             &rejected_view(&dir),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1416,7 +1149,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -1444,13 +1177,13 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
         assert!(
             html.contains(&format!(
-                "<dt>Nonce</dt><dd>{}</dd>",
+                "<dt>Approval ID</dt><dd>{}</dd>",
                 html_escape(&view.approval_nonce)
             )),
             "{html}"
@@ -1471,7 +1204,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1484,12 +1217,8 @@ mod tests {
         );
     }
 
-    /// The kind pill is total over every summary variant, and the two
-    /// passkey kinds take the amber variant.
-    ///
-    /// The pill itself is `stellar-agent-approval-ui`'s, pinned there too;
-    /// what this copy guards is that THIS surface routes every kind through
-    /// it rather than growing a local fallback.
+    /// This page shows the shared pill of each stored kind. Of the stored kinds,
+    /// only the two passkey kinds are amber.
     #[test]
     #[serial_test::serial]
     fn detail_page_kind_pill_covers_every_kind() {
@@ -1499,7 +1228,20 @@ mod tests {
         // A store file holds one entry per fixture, so each fixture gets its
         // own directory rather than reading back the first entry written.
         type Fixture = fn(&TempDir) -> PendingApprovalView;
-        let fixtures: [(Fixture, &str, bool); 10] = [
+        let fixtures: [(Fixture, &str, bool); 12] = [
+            (|dir| payment_view(dir, false, NOW_MS), "PAYMENT", false),
+            (
+                |_| {
+                    view_of(fixtures::x402_pending_on_chain(
+                        stellar_agent_core::profile::caip2::Caip2::Testnet,
+                        fixtures::sc_contract(4),
+                        fixtures::sc_contract(5),
+                        DEFAULT_TTL_MS,
+                    ))
+                },
+                "X402 PAYMENT",
+                false,
+            ),
             (trustline_view, "TRUSTLINE", false),
             (claim_view, "CLAIM", false),
             (mpp_charge_view, "CHARGE", false),
@@ -1514,16 +1256,14 @@ mod tests {
         for (build, expected, warn) in fixtures {
             let dir = TempDir::new().unwrap();
             let view = build(&dir);
-            assert_context_header(&view);
+            let html = assert_context_header(&view);
             let (label, is_warn) = kind_pill(&view);
             assert_eq!(label, expected, "kind pill for {}", view.kind_name);
             assert_eq!(is_warn, warn, "warn variant for {}", view.kind_name);
+            let class = if warn { "kind warn" } else { "kind" };
+            let pill = format!(r#"<span class="{class}">{expected}</span>"#);
+            assert!(html.contains(&pill), "missing {pill}: {html}");
         }
-
-        let dir = TempDir::new().unwrap();
-        let payment = payment_view(&dir, false, NOW_MS);
-        assert_context_header(&payment);
-        assert_eq!(kind_pill(&payment), ("PAYMENT".to_owned(), false));
     }
 
     // ── Wiring pins ──────────────────────────────────────────────────────
@@ -1534,7 +1274,7 @@ mod tests {
     // presenting it some other way. They fail if this crate ever grows a local
     // rendering path.
 
-    /// The conversion is `StellarAmount`'s, so the seven-decimal quantisation
+    /// The conversion is `StellarAmount`'s, so the seven-decimal quantization
     /// holds at a magnitude a float would already have rounded.
     #[test]
     #[serial_test::serial]
@@ -1562,7 +1302,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1599,7 +1339,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1625,7 +1365,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1661,7 +1401,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1677,27 +1417,37 @@ mod tests {
     fn inbox_empty_state_is_visible_only_when_the_island_is_empty() {
         let dir = TempDir::new().unwrap();
 
-        let empty = render_inbox_page(&[], &neutral());
+        let empty = render_inbox_page(&[], &[], false, &neutral());
         assert!(
             empty.contains(r#"<div class="empty" id="empty-state">"#),
             "{empty}"
         );
         assert!(empty.contains("All caught up &mdash; no approvals waiting."));
 
-        let seeded = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &neutral());
+        let seeded =
+            render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &[], false, &neutral());
         assert!(
             seeded.contains(r#"<div class="empty" id="empty-state" hidden>"#),
             "{seeded}"
         );
     }
 
-    fn assert_context_header(view: &PendingApprovalView) {
+    /// Checks the header of the page with an enrolled signer and without one.
+    /// Returns the page with the signer.
+    fn assert_context_header(view: &PendingApprovalView) -> String {
         let mut context = test_context();
         context.profile_name = "treasury <&\"".to_owned();
         context.chain_id = "stellar:mainnet".to_owned();
         context.endpoint_host = "https://context-rpc.example".to_owned();
         context.signer_account = Some("GSIGNER".to_owned());
-        let html = render_detail_page(view, &context, &"c".repeat(64), None, None, &neutral());
+        let html = render_detail_page(
+            view,
+            &context,
+            &"c".repeat(64),
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         for row in [
             "<dt>Profile</dt><dd>treasury &lt;&amp;&quot;</dd>",
             "<dt>Network</dt><dd>stellar:mainnet</dd>",
@@ -1711,8 +1461,16 @@ mod tests {
             );
         }
         context.signer_account = None;
-        let html = render_detail_page(view, &context, "csrf", None, None, &neutral());
-        assert!(html.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
+        let without_signer = render_detail_page(
+            view,
+            &context,
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
+        assert!(without_signer.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
+        html
     }
 
     /// A claim page shows the envelope's source and no stored summary field.
@@ -1724,7 +1482,14 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = TempDir::new().unwrap();
         let view = claim_view(&dir);
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(
             html.contains(&format!("<dt>Source</dt><dd>{SOURCE_G}</dd>")),
             "{html}"
@@ -1732,7 +1497,14 @@ mod tests {
         assert!(!html.contains("stored summary"), "{html}");
         let dir = TempDir::new().unwrap();
         let view = payment_view(&dir, false, NOW_MS);
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(
             html.contains(&format!("<dt>Source</dt><dd>{SOURCE_G}</dd>")),
             "{html}"
@@ -1776,7 +1548,14 @@ mod tests {
             entry.created_at_unix_ms,
         )
         .unwrap();
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         for fact in [
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
             "<dt>Simulated fee (stroops)</dt><dd>500100</dd>",
@@ -1837,7 +1616,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -1861,7 +1640,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1872,7 +1651,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1921,7 +1700,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1933,7 +1712,7 @@ mod tests {
         );
         assert!(!html.contains(OTHER_G), "{html}");
         assert!(!html.contains("10000 stroops"), "{html}");
-        let inbox = render_inbox_page(std::slice::from_ref(&view), &neutral());
+        let inbox = render_inbox_page(std::slice::from_ref(&view), &[], false, &neutral());
         assert!(
             inbox.contains(r#""amount_stroops":"75000000000""#),
             "{inbox}"
@@ -1973,7 +1752,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2005,7 +1784,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2093,7 +1872,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -2117,7 +1896,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         )
@@ -2223,7 +2002,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );

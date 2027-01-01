@@ -11,25 +11,25 @@ use stellar_agent_network::policy_state::{
 
 #[cfg(test)]
 pub(crate) fn staged(
-    fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    fixture: &ProtectedConsentFixture,
+    context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
     limit: i64,
-) -> (ClassicIntent, MainnetWriteSummary, OperationHandle) {
+) -> (ClassicIntent, ProtectedWriteSummary, OperationHandle) {
     staged_as(fixture, context, kind, memo, limit, "canonical-consent", 37)
 }
 
 /// [`staged`] under `business_id`, paying `amount` for a payment.
-fn staged_as(
-    fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+pub(crate) fn staged_as(
+    fixture: &ProtectedConsentFixture,
+    context: &stellar_agent_network::MainnetWriteContext,
     kind: usize,
     memo: MemoFact,
     limit: i64,
     business_id: &str,
     amount: i64,
-) -> (ClassicIntent, MainnetWriteSummary, OperationHandle) {
+) -> (ClassicIntent, ProtectedWriteSummary, OperationHandle) {
     let source = context.profile().mcp_signer_default.account.clone();
     let destination = stellar_strkey::ed25519::PublicKey([6; 32])
         .to_string()
@@ -45,7 +45,7 @@ fn staged_as(
                 asset: issued,
                 amount_stroops: amount,
             },
-            MainnetConsumer::CliPay,
+            ClassicCliConsumer::Pay,
             OperationTool::CliPay,
             OperationKind::Pay,
         ),
@@ -54,7 +54,7 @@ fn staged_as(
                 destination,
                 starting_balance_stroops: 53,
             },
-            MainnetConsumer::CliCreateAccount,
+            ClassicCliConsumer::CreateAccount,
             OperationTool::CliAccountsCreate,
             OperationKind::CreateAccount,
         ),
@@ -64,7 +64,7 @@ fn staged_as(
                 code: "UsD".into(),
                 limit_stroops: limit,
             },
-            MainnetConsumer::CliTrustline,
+            ClassicCliConsumer::Trustline,
             OperationTool::CliTrustline,
             OperationKind::Trustline,
         ),
@@ -75,7 +75,7 @@ fn staged_as(
                 asset: issued,
                 amount_stroops: 71,
             },
-            MainnetConsumer::CliClaim,
+            ClassicCliConsumer::Claim,
             OperationTool::CliClaim,
             OperationKind::Claim,
         ),
@@ -99,7 +99,7 @@ fn staged_as(
         clock_now().unwrap() / 1000 + 600,
     )
     .unwrap();
-    let summary = MainnetWriteSummary::from_envelope(&envelope, consumer, 500).unwrap();
+    let summary = ProtectedWriteSummary::from_envelope(&envelope, consumer, 500, None).unwrap();
     let store = PersistedWindowStore::for_profile(context.profile_name());
     let OpenedEntry::Resume(handle) = Preparation::Canonical {
         intent: Box::new(intent.clone()),
@@ -121,29 +121,42 @@ fn staged_as(
 
 #[cfg(test)]
 async fn confirm_staged(
-    fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
-    summary: &MainnetWriteSummary,
+    fixture: &ProtectedConsentFixture,
+    context: &stellar_agent_network::MainnetWriteContext,
+    summary: &ProtectedWriteSummary,
     handle: &OperationHandle,
 ) -> Result<ApprovalWitness, WalletError> {
-    confirm_mainnet_write(
+    confirm_protected_write(
         summary,
-        ConfirmDecision::RequireApproval { ttl_ms: 120_000 },
+        120_000,
         context,
         &fixture.current_policy(),
         &fixture.store_path(),
-        Some(handle),
+        handle,
         PolicyDecision::RequireApproval,
         &governing(context, &fixture.current_policy(), 120_000),
     )
     .await
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn protected_write_shows_the_operation_reference() {
+    let (fixture, context, _) = confirmation_fixture("confirm-reference");
+    let (_, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let _browser = crate::common::presence::listener_driver::install_for_reference(
+        handle.business_id().unwrap().as_str(),
+    );
+    confirm_staged(&fixture, &context, &summary, &handle)
+        .await
+        .unwrap();
+}
+
 pub(crate) fn park_staged(
-    fixture: &MainnetConsentFixture,
-    context: &MainnetWriteContext,
+    fixture: &ProtectedConsentFixture,
+    context: &stellar_agent_network::MainnetWriteContext,
     intent: &ClassicIntent,
-    summary: &MainnetWriteSummary,
+    summary: &ProtectedWriteSummary,
     handle: &OperationHandle,
 ) -> PendingApproval {
     let mut entry = summary
@@ -211,13 +224,13 @@ async fn canonical_recovery_keeps_signed_clocks() {
             let presence = fixture.intent_presence(&entry, &policy, &intent);
             let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
             let OperatorRowSink::Writer(writer) =
-                acquire_operator_row_sink(fixture.profile(), fixture.name()).unwrap()
+                acquire_operator_row_sink(fixture.profile(), fixture.name(), WriterHold::Process).unwrap()
             else {
                 panic!("fixture writer")
             };
             // A listed kind is attested as its integrated producer attests,
             // with the publication handoff its recovery requires.
-            let auth = stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+            let auth = stellar_agent_core::approval::ConsentAuthorization::Presence {
                 presence,
                 policy: &policy,
             };
@@ -227,7 +240,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
                 stellar_agent_core::approval::attest::attest_and_persist_with_row(
                     &mut store,
                     &entry,
-                    &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                    &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                     &fixture.binding(),
                     stellar_agent_core::approval::Surface::Cli,
                     ConsentAudit::Writer(&mut writer.lock().unwrap()),
@@ -239,7 +252,7 @@ async fn canonical_recovery_keeps_signed_clocks() {
                 stellar_agent_core::approval::attest_and_persist(
                     &mut store,
                     &entry,
-                    &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+                    &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
                     &fixture.binding(),
                     stellar_agent_core::approval::Surface::Cli,
                     ConsentAudit::Writer(&mut writer.lock().unwrap()),
@@ -425,7 +438,7 @@ async fn integrated_intent_entry_of_another_envelope_refuses() {
         clock_now().unwrap() / 1000 + 600,
     )
     .unwrap();
-    let mut swapped = MainnetWriteSummary::from_envelope(&other, MainnetConsumer::CliPay, 500)
+    let mut swapped = ProtectedWriteSummary::from_envelope(&other, ClassicCliConsumer::Pay, 500, None)
         .unwrap()
         .pending(parked.process_uid.clone(), 120_000)
         .unwrap();
@@ -525,7 +538,7 @@ async fn canonical_consent_summary_and_completion() {
     let (fixture, context, _) = confirmation_fixture("canonical-wide-memo");
     let (wide, _, _) = staged(&fixture, &context, 0, MemoFact::Id(u64::MAX), 0);
     let mut rendered = Vec::new();
-    crate::common::intent_summary::write(&wide, &mut rendered).unwrap();
+    crate::common::intent_summary::write(&wide, None, &mut rendered).unwrap();
     assert!(
         String::from_utf8(rendered)
             .unwrap()
@@ -577,11 +590,11 @@ async fn canonical_consent_summary_and_completion() {
                 );
             }
             let expected = match kind {
-                0 => "Amount: 37 stroops",
-                1 => "Starting balance: 53 stroops",
+                0 => "Amount: 0.0000037 UsD (37 stroops)",
+                1 => "Starting balance: 0.0000053 XLM (53 stroops)",
                 2 if limit == 0 => "Limit: 0 stroops (removes the trustline)",
                 2 => "Limit: unlimited",
-                _ => "Amount (ledger entry): 71 stroops",
+                _ => "Amount (ledger entry): 0.0000071 UsD (71 stroops)",
             };
             assert!(
                 rendered.contains(expected),
@@ -643,12 +656,16 @@ async fn canonical_consent_summary_and_completion() {
         .await;
         let output = crate::common::render::take_rendered_for_test();
         assert_eq!(code, 0, "approve canonical stored subject: {output:?}");
-        let rendered = shown_summaries().pop().expect("approve shows the intent");
+        let shown = shown_summaries();
+        let [rendered, consent_line] = shown.as_slice() else {
+            panic!("approve shows the intent, then its consent line: {shown:?}")
+        };
+        assert_eq!(consent_line.trim_end(), CONSENT_LINE);
         let lasting = match kind {
-            0 => "Amount: 37 stroops",
-            1 => "Starting balance: 53 stroops",
+            0 => "Amount: 0.0000037 UsD (37 stroops)",
+            1 => "Starting balance: 0.0000053 XLM (53 stroops)",
             2 => "Limit: 0 stroops (removes the trustline)",
-            _ => "Amount (ledger entry): 71 stroops",
+            _ => "Amount (ledger entry): 0.0000071 UsD (71 stroops)",
         };
         for expected in ["Fee at most: 500 stroops", "Memo: id 17", lasting] {
             assert!(
@@ -721,6 +738,22 @@ async fn canonical_consent_summary_and_completion() {
     );
     assert!(driver::ceremonies().is_empty(), "no presence for a swap");
     assert!(durable_record(&context, &handle).unwrap().consent.is_none());
+}
+
+/// `approve --id` starts no ceremony when the summary of a canonical intent or
+/// the consent line after it cannot be shown.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unshown_intent_summary_starts_no_ceremony() {
+    let (fixture, context, _) = confirmation_fixture("unshown-intent");
+    let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+    for shown in [0, 1] {
+        crate::commands::approve::run::tests::assert_unshown_summary_refuses(
+            &fixture, &entry, shown,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -870,7 +903,7 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     let presence = fixture.intent_presence(&entry, &policy, &intent);
     let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(fixture.profile(), fixture.name()).unwrap()
+        acquire_operator_row_sink(fixture.profile(), fixture.name(), WriterHold::Process).unwrap()
     else {
         panic!("fixture writer")
     };
@@ -879,11 +912,11 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     stellar_agent_core::approval::attest_and_persist(
         &mut store,
         &entry,
-        &stellar_agent_core::approval::mainnet_fixtures::ATTESTATION_KEY,
+        &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
         &fixture.binding(),
         stellar_agent_core::approval::Surface::Cli,
         ConsentAudit::Writer(&mut writer.lock().unwrap()),
-        stellar_agent_core::approval::ConsentAuthorization::Mainnet {
+        stellar_agent_core::approval::ConsentAuthorization::Presence {
             presence,
             policy: &policy,
         },
@@ -899,12 +932,11 @@ async fn revoke_after_waiting_expiry_stops_the_recovered_consent() {
     time.store(revoked_at, Ordering::SeqCst);
     crate::common::render::take_rendered_for_test();
     let code =
-        crate::commands::approve::revoke::run(crate::commands::approve::revoke::RevokeArgs {
+        crate::commands::approve::revoke::run(&crate::commands::approve::revoke::RevokeArgs {
             id: entry.approval_nonce.clone(),
             profile: Some(fixture.name().into()),
             output: stellar_agent_core::envelope::OutputFormat::Json,
-        })
-        .await;
+        });
     let output = crate::common::render::take_rendered_for_test();
     assert_eq!(code, 0, "the revocation reports success: {output:?}");
     let view = &output.last().unwrap()["data"];
@@ -942,7 +974,7 @@ fn both_cli_starts_respect_shared_producer() {
     for integrated in [false, true] {
         let (fixture, context, envelope) = confirmation_fixture("producer-lock");
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let handle = prepared_operation(&context, "producer-lock", &envelope);
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
@@ -998,7 +1030,7 @@ fn integrated_cli_releases_writer_before_inbox_and_guard_before_return() {
     use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
     let (fixture, context, envelope) = confirmation_fixture("producer-order");
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let handle = prepared_operation(&context, "producer-order", &envelope);
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
@@ -1009,7 +1041,7 @@ fn integrated_cli_releases_writer_before_inbox_and_guard_before_return() {
         300_000,
     );
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else {
         panic!("writer");
     };
@@ -1100,7 +1132,7 @@ fn consent_inbox_holder_can_acquire_writer_before_cli_presentation() {
     let (fixture, context, envelope) = confirmation_fixture("producer-opposing-order");
     let handle = prepared_operation(&context, "opposing-order", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1110,7 +1142,7 @@ fn consent_inbox_holder_can_acquire_writer_before_cli_presentation() {
         300_000,
     );
     let OperatorRowSink::Writer(writer) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else {
         panic!("writer")
     };
@@ -1154,7 +1186,7 @@ fn assert_cli_winner_refusal(missing: bool) {
             confirmation_fixture(&format!("winner-refusal-{missing}-{integrated}"));
         let handle = prepared_operation(&context, "winner-clocks", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
             &entry,
@@ -1206,10 +1238,9 @@ fn assert_cli_winner_refusal(missing: bool) {
                 panic!("a restart cannot reconstruct a missing winner")
             };
             assert_eq!(error.code(), "approval.not_found");
-            assert!(
-                error
-                    .to_string()
-                    .contains("prepare the operation again under a new --business-id")
+            assert_eq!(
+                error.to_string(),
+                stellar_agent_core::ApprovalFailure::entry_gone().to_string()
             );
             assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
             continue;
@@ -1236,7 +1267,7 @@ fn cli_and_mcp_producers_converge_under_one_guard() {
     let (fixture, context, envelope) = confirmation_fixture("producer-cross-surface");
     let handle = prepared_operation(&context, "cross-surface", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1308,13 +1339,20 @@ fn cli_and_mcp_producers_converge_under_one_guard() {
 fn ordinary_cli_conflicting_open_reuses_committed_winner() {
     let (fixture, context, envelope) = confirmation_fixture("cli-open-conflict");
     let handle = prepared_operation(&context, "cli-conflict", &envelope);
-    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let summary =
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let winner = summary.pending("1000".into(), 300_000).unwrap();
     let mut candidate = summary.pending("2000".into(), 300_000).unwrap();
     candidate.attestation_blob_b64 = Some("retained-loser".into());
-    let facts = |entry| pending_approval_facts(
-        entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000,
-    );
+    let facts = |entry| {
+        pending_approval_facts(
+            entry,
+            &handle,
+            summary.kind,
+            approval_subject_classic(&envelope),
+            300_000,
+        )
+    };
     let win_facts = facts(&winner);
     let candidate_facts = facts(&candidate);
     let profile = context.profile().clone();
@@ -1322,20 +1360,37 @@ fn ordinary_cli_conflicting_open_reuses_committed_winner() {
     let path = fixture.store_path();
     let target = path.clone();
     let win_entry = winner.clone();
-    PRODUCER_STAGE.with_borrow_mut(|hook| *hook = Some(Box::new(move |stage| {
-        assert_eq!(stage, "parked");
-        open_store(&target).unwrap().insert(win_entry.clone(), win_entry.created_at_unix_ms).unwrap();
-        let window = PersistedWindowStore::for_profile("cli-open-conflict");
-        ApprovalRecorder::new(&window, &profile, &mut NoRows, "competing")
-            .open_pending(operation, &win_facts, PolicyDecision::RequireApproval).unwrap();
-    })));
-    let result = start_durable(&context, &path, &handle, candidate.clone(), &candidate_facts, PolicyDecision::RequireApproval);
+    PRODUCER_STAGE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |stage| {
+            assert_eq!(stage, "parked");
+            open_store(&target)
+                .unwrap()
+                .insert(win_entry.clone(), win_entry.created_at_unix_ms)
+                .unwrap();
+            let window = PersistedWindowStore::for_profile("cli-open-conflict");
+            ApprovalRecorder::new(&window, &profile, &mut NoRows, "competing")
+                .open_pending(operation, &win_facts, PolicyDecision::RequireApproval)
+                .unwrap();
+        }));
+    });
+    let result = start_durable(
+        &context,
+        &path,
+        &handle,
+        candidate.clone(),
+        &candidate_facts,
+        PolicyDecision::RequireApproval,
+    );
     PRODUCER_STAGE.with_borrow_mut(|hook| *hook = None);
-    let Ok(DurableStart::Ceremony(selected)) = result else { panic!("ordinary CLI must return the authenticated competing winner") };
+    let Ok(DurableStart::Ceremony(selected)) = result else {
+        panic!("ordinary CLI must return the authenticated competing winner")
+    };
     assert_eq!(selected.approval_nonce, winner.approval_nonce);
     let inbox = open_store(&path).unwrap();
-    assert_eq!(serde_json::to_value(inbox.get(&candidate.approval_nonce)).unwrap(),
-               serde_json::to_value(Some(candidate)).unwrap());
+    assert_eq!(
+        serde_json::to_value(inbox.get(&candidate.approval_nonce)).unwrap(),
+        serde_json::to_value(Some(candidate)).unwrap()
+    );
 }
 
 #[test]
@@ -1346,7 +1401,7 @@ fn both_cli_fresh_winners_validate_the_persisted_payload() {
             confirmation_fixture(&format!("fresh-winner-{integrated}"));
         let handle = prepared_operation(&context, "fresh-winner", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let mut entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
             &entry,
@@ -1391,19 +1446,20 @@ fn cli_outbox_refuses_revoked_before_reacquisition() {
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn cli_outbox_refuses_expired_before_reacquisition() {
     assert_outbox_refuses_before_reacquisition(true);
 }
 
 #[test]
-#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 fn integrated_admission_preserves_expiry_without_payload() {
     let (fixture, context, envelope) = confirmation_fixture("expired-admission");
     let handle = prepared_operation(&context, "expired", &envelope);
-    let summary = MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+    let summary =
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(&entry, &handle, summary.kind, approval_subject_classic(&envelope), 300_000);
     let window = PersistedWindowStore::for_profile(context.profile_name());
@@ -1423,7 +1479,7 @@ fn assert_outbox_refuses_before_reacquisition(expired: bool) {
     let (fixture, context, envelope) = confirmation_fixture("producer-outbox");
     let handle = prepared_operation(&context, "outbox", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &entry,
@@ -1453,7 +1509,7 @@ fn assert_outbox_refuses_before_reacquisition(expired: bool) {
         .insert(entry.clone(), entry.created_at_unix_ms)
         .unwrap();
     assert!(matches!(
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap(),
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap(),
         OperatorRowSink::Outbox(_)
     ));
     if !expired {
@@ -1490,7 +1546,7 @@ fn both_cli_starts_preserve_recovery_bound_work() {
         let (fixture, context, envelope) =
             confirmation_fixture(&format!("producer-bound-{integrated}"));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let handle = prepared_operation(&context, "producer-bound", &envelope);
         let bound = summary.pending("1000".into(), 300_000).unwrap();
         let orphan = summary.pending("1000".into(), 300_000).unwrap();
@@ -1564,7 +1620,7 @@ fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
             let (fixture, context, envelope) =
                 confirmation_fixture(&format!("insert-failure-{integrated}-{written}"));
             let summary =
-                MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500)
+                ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
                     .unwrap();
             let handle = prepared_operation(&context, "insert-failure", &envelope);
             let entry = summary.pending("1000".into(), 300_000).unwrap();
@@ -1627,7 +1683,7 @@ fn both_cli_starts_fail_before_selection_when_inbox_unreadable() {
         let (fixture, context, envelope) =
             confirmation_fixture(&format!("unreadable-start-{integrated}"));
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let handle = prepared_operation(&context, "unreadable-start", &envelope);
         let entry = summary.pending("1000".into(), 300_000).unwrap();
         let facts = pending_approval_facts(
@@ -1725,7 +1781,7 @@ fn orphan_cleanup_clock_failure_releases_store() {
     use stellar_agent_network::operation_entry::{ApprovalProducer, ProducerWait};
     let (fixture, context, envelope) = confirmation_fixture("cleanup-clock");
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
     let handle = prepared_operation(&context, "cleanup-clock", &envelope);
     let entry = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
@@ -1909,7 +1965,7 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
         let (fixture, context, envelope) = confirmation_fixture("failed-open-cleanup");
         let handle = prepared_operation(&context, "failed-open", &envelope);
         let summary =
-            MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliPay, 500).unwrap();
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None).unwrap();
         let make = || summary.pending("1000".into(), 300_000).unwrap();
         let orphan = make();
         let bystander = make();
@@ -1979,7 +2035,7 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
             }
         });
         let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
-        let result = crate::common::mainnet_confirm::start_durable(
+        let result = crate::common::protected_confirm::start_durable(
             &context,
             &fixture.store_path(),
             &handle,
@@ -2034,7 +2090,7 @@ fn cleanup_forwards_trustline_kind() {
     let envelope = trustline_envelope(&envelope, *b"USD\0", b"");
     let handle = prepared_operation(&context, "cleanup-kind", &envelope);
     let summary =
-        MainnetWriteSummary::from_envelope(&envelope, MainnetConsumer::CliTrustline, 500).unwrap();
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Trustline, 500, None).unwrap();
     let orphan = summary.pending("1000".into(), 300_000).unwrap();
     let facts = pending_approval_facts(
         &orphan,
@@ -2052,7 +2108,7 @@ fn cleanup_forwards_trustline_kind() {
         stellar_agent_network::operation_entry::approval_producer_lock(&fixture.store_path())
             .unwrap();
     let window = PersistedWindowStore::for_profile(context.profile_name());
-    let inbox = crate::common::mainnet_confirm::remove_orphans(
+    let inbox = crate::common::protected_confirm::remove_orphans(
         &producer,
         pending_store(&fixture),
         &ApprovalStatus::new(&window, context.profile()),
@@ -2073,8 +2129,9 @@ fn cleanup_forwards_trustline_kind() {
 fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     let (fixture, context, envelope) = confirmation_fixture("producer-live-outbox");
     let handle = prepared_operation(&context, "live-outbox", &envelope);
-    let summary = MainnetWriteSummary::from_envelope(
-        &envelope, MainnetConsumer::CliPay, 500,
+    let summary = ProtectedWriteSummary::from_envelope(
+        &envelope, ClassicCliConsumer::Pay, 500,
+        None,
     ).unwrap();
     let winner = summary.pending("1000".into(), 300_000).unwrap();
     let candidate = summary.pending("1000".into(), 300_000).unwrap();
@@ -2099,7 +2156,7 @@ fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     open_store(&fixture.store_path()).unwrap()
         .insert(winner.clone(), winner.created_at_unix_ms).unwrap();
     let OperatorRowSink::Outbox(outbox) =
-        acquire_operator_row_sink(context.profile(), context.profile_name()).unwrap()
+        acquire_operator_row_sink(context.profile(), context.profile_name(), WriterHold::Process).unwrap()
     else { panic!("the held writer selects the outbox") };
     let before = std::fs::read(fixture.store_path()).unwrap();
     let result = with_consent_inbox(
@@ -2119,4 +2176,108 @@ fn cli_outbox_live_winner_reaches_presentation_after_consent_progress() {
     assert_eq!(selected.approval_nonce, winner.approval_nonce);
     assert_eq!(selected.created_at_unix_ms, winner.created_at_unix_ms);
     assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_resigned_policy_explains_a_waiting_approval_on_both_surfaces() {
+    use crate::commands::approve::{run, status::tests::surfaces};
+    use serde_json::json;
+    use std::sync::Arc;
+    use stellar_agent_mcp::server::WalletServer;
+
+    for kind in 0..4 {
+        let name = &format!("canonical-status-{kind}");
+        let (mut fixture, context, _) = confirmation_fixture(name);
+        let (intent, summary, handle) = staged(&fixture, &context, kind, MemoFact::None, 0);
+        let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+        fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+        let mut server = WalletServer::new(fixture.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        let (rc, pending) = surfaces(name, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{pending}");
+        assert_eq!(pending["data"]["state"], "pending");
+        assert_eq!(
+            pending["data"]["verification"],
+            json!({"supported":true,"valid":false,"reason":"policy_resigned"})
+        );
+        let rc = run::run(run::RunArgs {
+            id: Some(entry.approval_nonce),
+            profile: Some(name.into()),
+            yes: false,
+            open_by_operator: false,
+        })
+        .await;
+        let output = crate::common::render::take_rendered_for_test()
+            .pop()
+            .unwrap();
+        assert_eq!(rc, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"], "operation.policy_resigned",
+            "{output}"
+        );
+        assert_eq!(
+            output["error"]["message"],
+            "the rules were signed again after this action was prepared, so it can no longer be sent; prepare it again with another business_id"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
+    use crate::commands::approve::status::tests::surfaces;
+    use stellar_agent_mcp::server::WalletServer;
+    for approved in [false, true] {
+        let name = &format!("canonical-former-signer-{approved}");
+        let (mut fixture, context, _) = confirmation_fixture(name);
+        let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+        let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+        if approved {
+            let _driver = driver::install(driver::fixture_credential());
+            confirm_staged(&fixture, &context, &summary, &handle)
+                .await
+                .unwrap();
+        }
+        fixture.set_signer_account([9; 32]);
+        let profile = fixture.profile().clone();
+        let refusal = stellar_agent_network::operation_entry::consent_intent(
+            &PersistedWindowStore::for_profile(name),
+            &profile,
+            &entry,
+            &fixture.current_policy(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code(), "auth.enrolled_signer_mismatch");
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            stellar_agent_core::policy::NoopPolicyEngine,
+        ));
+        let (rc, status) = surfaces(name, &server, &entry.approval_nonce).await;
+        assert_eq!(rc, 0, "{status}");
+        assert_eq!(
+            status["data"]["state"],
+            if approved { "attested" } else { "pending" }
+        );
+        assert_eq!(
+            status["data"]["verification"],
+            serde_json::json!({
+                "supported":true,"valid":false,"reason":"enrolled_signer_mismatch"
+            }),
+            "{status}"
+        );
+        if approved {
+            fixture.sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+            let (rc, list) = crate::commands::approve::status::tests::dispatch(
+                name,
+                &["approve", "list", "--output", "json"],
+            )
+            .await;
+            assert_eq!(rc, 0, "{list}");
+            let approved = &list["data"]["resolved"][0];
+            assert_eq!(approved["approval_nonce"], entry.approval_nonce, "{list}");
+            assert_eq!(approved["invalidated_reason"], "policy_resigned");
+        }
+    }
 }

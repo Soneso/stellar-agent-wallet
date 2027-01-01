@@ -1,62 +1,25 @@
-//! SEP-43 `signAuthEntry` method dispatch.
-//!
-//! Signs the base64 XDR `HashIdPreimage` of an authorization entry with the
-//! active profile's signing key and returns the base64 raw signature plus the
-//! signer's address. The preimage is envelope type 9 (`SorobanAuthorization`)
-//! or type 10 (`SorobanAuthorizationWithAddress`, CAP-71); every other
-//! preimage case is refused. The preimage does not carry the credential arm: a
-//! type 10 preimage is signed only when it is bound to the signing key's
-//! `ScAddress::Account`, whichever credential type the entry uses, and a
-//! preimage bound to any other address is refused with `InvalidAddress`.
-//!
-//! Reference: SEP-43 v1.2.1 `signAuthEntry`. Wallets-Kit canonical response
-//! shape `{ signedAuthEntry: string; signerAddress?: string }`, where
-//! `signedAuthEntry` is the base64-encoded 64-byte ed25519 signature over
-//! `SHA256(preimage)` of the received bytes. The requester assembles the
-//! signature into the final `SorobanAuthorizationEntry`.
+//! The SEP-43 `signAuthEntry` method.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::signing::Signer;
 
-use crate::address::validate_strkey;
+use super::{refuse_protected, resolve_and_check_signer};
 use crate::error::Sep43Error;
 use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 
-/// Dispatches the SEP-43 `signAuthEntry` method.
+/// Signs the base64 `HashIdPreimage` of an authorization entry for `profile`.
 ///
-/// Signs the `preimage_xdr` (the base64 `HashIdPreimage` of the entry,
-/// envelope type 9 or 10) with the active profile signer and returns
-/// `{ "signedAuthEntry": "<base64 signature>", "signerAddress": "G..." }`.
-///
-/// # Argument validation
-///
-/// - A mainnet profile is refused at entry, before the signer is asked for
-///   its key → [`Sep43Error::MainnetSigningForbidden`].
-/// - If `network_passphrase` is `Some`, it must equal
-///   `profile.network_passphrase`; mismatch → [`Sep43Error::InvalidNetworkPassphrase`].
-/// - If `address` is `Some`, it must be a valid strkey AND must equal the
-///   signing key's G-strkey; mismatch → [`Sep43Error::InvalidAddress`].
+/// Returns `{ "signedAuthEntry": "<base64 signature>", "signerAddress": "G..." }`.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
-///   mainnet.
-/// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase mismatch, or the
-///   preimage's `network_id` does not match the active network.
-/// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
-///   or does not match the signing key, or a type 10 preimage is bound to an
-///   address other than the signing key's account.
-/// - [`Sep43Error::InvalidXdr`]: `preimage_xdr` is not valid base64 or not a
-///   well-formed `HashIdPreimage`.
-/// - [`Sep43Error::MalformedAuthEntry`]: the preimage is neither envelope
-///   type 9 (`SorobanAuthorization`) nor type 10
-///   (`SorobanAuthorizationWithAddress`).
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep43Error::MainnetSigningForbidden`] and
+///   [`Sep43Error::ProtectedSigningForbidden`]: the profile is for mainnet or has
+///   mainnet-equivalent protections. Both are checked before the signer is called.
+/// - [`Sep43Error::InvalidAddress`]: `address` is malformed or does not name the
+///   signing key.
+/// - The errors of [`sign_soroban_auth_entry`]. Those of the signer can also come
+///   from reading its key.
 pub async fn dispatch(
     profile: &Profile,
     signer: &(dyn Signer + Send + Sync),
@@ -65,31 +28,9 @@ pub async fn dispatch(
     address: Option<&str>,
 ) -> Result<serde_json::Value, Sep43Error> {
     refuse_mainnet(&profile.network_passphrase)?;
+    refuse_protected(profile)?;
 
-    // Validate the optional address argument shape first (no signer I/O).
-    if let Some(addr) = address {
-        validate_strkey(addr)?;
-    }
-
-    // The signing key is always an ed25519 G-key; resolve its G-strkey once for
-    // both the optional-address guard and the response.
-    let signer_pubkey = signer
-        .public_key()
-        .await
-        .map_err(|e| Sep43Error::SignerUnavailable {
-            detail: format!("public_key fetch failed: {e}"),
-        })?;
-    let signer_address = stellar_strkey::ed25519::PublicKey(signer_pubkey.0)
-        .to_string()
-        .to_string();
-
-    // The optional address must name the key that will actually sign. This
-    // refuses C/M addresses on this G-only path (they cannot equal a G-strkey).
-    if let Some(addr) = address
-        && addr != signer_address
-    {
-        return Err(Sep43Error::signing_key_mismatch(&signer_address));
-    }
+    let (signer_pubkey, signer_address) = resolve_and_check_signer(signer, address).await?;
 
     let signature_b64 = sign_soroban_auth_entry(
         preimage_xdr,
@@ -429,39 +370,35 @@ mod tests {
         assert_eq!(err.sep43_code(), -3);
     }
 
-    /// A mainnet profile is refused before the signer is asked for its key.
+    /// A mainnet profile and a protected testnet profile are refused before
+    /// the signer is asked for its key.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dispatch_refuses_a_mainnet_profile_before_any_key_access() {
+    async fn dispatch_refuses_a_protected_profile_before_any_key_access() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = Profile::builder_mainnet(
-            "https://rpc.example",
-            "svc",
-            "acct",
-            "nonce-svc",
-            "nonce-acct",
-        )
-        .build();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
-        let err = dispatch(
-            &profile,
-            &signer,
-            &minimal_soroban_auth_preimage_xdr(
-                stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-            ),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Sep43Error::MainnetSigningForbidden { .. }),
-            "got: {err:?}"
-        );
-        assert_eq!(signer.public_key_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
+        for (profile, expected, code) in crate::module::tests::refused_profiles() {
+            let signer =
+                stellar_agent_network::signing::test_doubles::CountingSigner::new([1u8; 32]);
+            let err = dispatch(
+                &profile,
+                &signer,
+                &minimal_soroban_auth_preimage_xdr(&profile.network_passphrase),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&expected),
+                "got: {err:?}"
+            );
+            assert_eq!(err.wire_code(), code);
+            assert_eq!(signer.public_key_calls(), 0);
+            assert_eq!(signer.key_accesses(), 0);
+        }
     }
 
     /// The same call on testnet reads the signer's key, so the refusal above

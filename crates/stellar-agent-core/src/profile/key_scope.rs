@@ -1,4 +1,8 @@
-//! Host-local ownership of profile keyring coordinates.
+//! Checks that no two profiles of this host share a keyring entry.
+//!
+//! A shared entry would let one profile sign with, replace or delete the key of
+//! another. The checks read profile files only, never the keyring or an
+//! endpoint.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,21 +16,22 @@ use crate::error::ValidationError;
 use crate::observability::redact_path_in_message;
 
 use super::caip2::Caip2;
-use super::loader::{guard_name_for_load, list_profiles_in_dir};
+use super::loader::{PROFILE_FILE_EXTENSION, guard_name_for_load, list_profiles_in_dir, stands_at};
 use super::protections::ProtectionSetting;
 use super::schema::{
     KeyringEntryRef, Profile, ProviderRole, TOOLSET_PIN_KEY_SERVICE, WALLET_KEY_REFERENCE_FIELDS,
-    default_audit_log_path_for, default_profile_dir, generation_account, generation_intent_account,
-    keyring_entry_alias, mainnet_enablement_entry_ref, policy_pin_entry_ref,
-    rule_approval_spent_entry_ref, signer_identity_entry_ref,
+    default_audit_log_path_for, default_profile_dir, generation_account, keyring_entry_alias,
+    policy_pin_entry_ref, protections_enablement_entry_ref, rule_approval_spent_entry_ref,
+    signer_identity_entry_ref,
 };
 
-/// A bounded, path-redacted keyring coordinate carried by a finding.
+/// A keyring coordinate for a message, shortened and redacted under the conditions
+/// of [`redact_path_in_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coordinate {
-    /// Rendered service part.
+    /// The service, for display.
     pub service: String,
-    /// Rendered account part.
+    /// The account, for display.
     pub account: String,
 }
 
@@ -45,81 +50,87 @@ impl fmt::Display for Coordinate {
     }
 }
 
-/// Recovery chosen by canonical ownership of the shared coordinate.
+/// Which profile file the operator must correct for a shared entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedRecovery {
-    /// The selected profile overrides into another profile's space.
+    /// The selected profile names an entry that is not its own default.
     GiveThisProfileItsOwnEntry,
-    /// The sibling claims the selected profile's own entry.
+    /// The entry is the default of the selected profile, so the sibling is wrong.
     CorrectTheSiblingFile,
 }
 
-/// One failure of profile keyring ownership.
+/// A way in which a profile breaks the ownership of keyring entries.
 ///
-/// A finding names the fields, the sibling profile and the derived default it
-/// compares against, and never a coordinate read from a profile file: the
-/// coordinate is the configuration the finding refuses.
+/// A finding never shows a coordinate read from a profile file, because that
+/// value is the refused input. It names fields, profiles and default entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyScopeKind {
-    /// An overlay derives a service outside the selected profile's scope.
+    /// An overlay, not the profile file, sets a reference to a service that is
+    /// not the default of the profile.
     OutOfScope {
-        /// Profile reference field.
+        /// The reference field.
         field: &'static str,
-        /// Rendered canonical service.
+        /// The default service.
         expected_service: String,
     },
-    /// The owner reader always uses the canonical account.
+    /// The owner reference names an account other than `default`. A reader of
+    /// the default owner entry would then see another key.
     OwnerAccountOverride,
-    /// The window-state key of a profile with mainnet protections is not the
-    /// profile's default entry. The policy pin and the enablement nonce derive
-    /// from this coordinate, so another entry selects another pin and nonce.
+    /// A profile with mainnet protections names another window-state key than
+    /// its default entry.
+    ///
+    /// The policy pin and the enablement nonce lie beside that key. Another entry
+    /// would replace both and so drop the pinned policy.
     WindowStateKeyOverride {
-        /// Rendered default entry for the profile name.
+        /// The default entry of the profile.
         expected: Coordinate,
     },
-    /// A profile role names an installation-wide entry: a coordinate under
-    /// the toolset pin key's service. A key operation on that role (a
-    /// `rotate-*-key`, a reset) would replace the installation's pin key.
+    /// A profile field names an entry under the service of the toolset pin key.
+    ///
+    /// A rotation or reset of that field would replace the pin key of the
+    /// installation.
     InstallationEntry {
-        /// Profile role.
+        /// The entry of the profile.
         field: &'static str,
     },
-    /// Two roles within the profile share an entry.
+    /// Two fields of the profile name one entry.
     SelfCollision {
-        /// First role in enumeration order.
+        /// The first field.
         field: &'static str,
-        /// Second role in enumeration order.
+        /// The second field.
         other_field: &'static str,
     },
-    /// A sibling names a coordinate the selected profile uses.
+    /// A sibling names an entry that the selected profile uses.
     SharedWithSibling {
-        /// Selected profile role.
+        /// The entry of the selected profile.
         field: &'static str,
-        /// Bounded sibling name.
+        /// The sibling, shortened for display.
         sibling: String,
-        /// Rendered sibling role.
+        /// The entry of the sibling.
         sibling_field: String,
-        /// Which file needs correction.
+        /// Which file the operator must correct.
         recovery: SharedRecovery,
     },
-    /// The signer is also enrolled in a sibling profile with mainnet protections.
+    /// A sibling on mainnet or with mainnet-equivalent protections names the same
+    /// signer address. Only the message-signing checks report it.
     MainnetSignerIdentity {
-        /// Bounded sibling name.
+        /// The sibling, shortened for display.
         sibling: String,
     },
-    /// A sibling cannot be compared.
+    /// A sibling file cannot be read, so it is not compared.
     SiblingUnreadable {
-        /// Bounded sibling name; absent for a directory entry that is not a file.
+        /// The sibling, shortened for display. Absent when the name does not lead
+        /// to a file.
         sibling: Option<String>,
     },
-    /// The selected document exists but cannot be read again.
+    /// The file of the selected profile cannot be read, or its name is invalid.
     SelectedDocumentUnreadable,
-    /// The profiles directory cannot be listed.
+    /// The profiles directory, or one of its entries, cannot be read.
     ProfilesDirUnreadable,
 }
 
 impl KeyScopeKind {
-    /// Stable snake-case diagnostic kind.
+    /// Returns the stable value for logs and for [`KeyScopeConflict::kind`].
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -137,16 +148,31 @@ impl KeyScopeKind {
     }
 }
 
-/// One key-scope finding of the selected profile.
+/// A finding about the selected profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyScopeFinding {
-    /// Ownership failure, carrying the rendered parts its text names.
+    /// What is wrong, with the parts that [`Self::message`] shows.
     pub kind: KeyScopeKind,
     resolved_profile: bool,
 }
 
 impl KeyScopeFinding {
-    /// Renders the finding with the selected profile's name.
+    fn into_conflict(self, name: &str) -> KeyScopeConflict {
+        KeyScopeConflict {
+            profile: if self.resolved_profile {
+                name.to_owned()
+            } else {
+                String::new()
+            },
+            kind: self.kind.as_str(),
+            detail: self.message(name),
+        }
+    }
+
+    /// Returns the text for the operator.
+    ///
+    /// It shows `name` only when a profile file has it. Otherwise the name is
+    /// unchecked input.
     #[must_use]
     pub fn message(&self, name: &str) -> String {
         let name = if self.resolved_profile {
@@ -222,12 +248,17 @@ impl KeyScopeFinding {
     }
 }
 
-pub(crate) fn render_part(s: &str) -> String {
+const MAX_RENDERED_PART_CHARS: usize = 128;
+
+fn render_part(s: &str) -> String {
     let rendered = redact_path_in_message(s);
-    if rendered.chars().count() <= 128 {
+    if rendered.chars().count() <= MAX_RENDERED_PART_CHARS {
         rendered
     } else {
-        let mut bounded: String = rendered.chars().take(125).collect();
+        let mut bounded: String = rendered
+            .chars()
+            .take(MAX_RENDERED_PART_CHARS - "...".len())
+            .collect();
         bounded.push_str("...");
         bounded
     }
@@ -242,11 +273,11 @@ enum ProtectionDeclaration {
 }
 
 #[derive(Default)]
-struct ExplicitFields {
+pub(super) struct ExplicitFields {
     chain_id: Option<Caip2>,
     protections: ProtectionDeclaration,
     wallet: BTreeMap<String, KeyringEntryRef>,
-    audit_log_path: Option<PathBuf>,
+    pub(super) audit_log_path: Option<PathBuf>,
     credentials: Vec<(&'static str, KeyringEntryRef)>,
 }
 
@@ -258,27 +289,26 @@ impl ExplicitFields {
     }
 }
 
-const ROLES: [(ProviderRole, &str); 3] = [
-    (ProviderRole::Primary, "providers.primary.credential"),
-    (ProviderRole::Secondary, "providers.secondary.credential"),
-    (ProviderRole::Oracle, "providers.oracle.credential"),
+const ROLES: [ProviderRole; 3] = [
+    ProviderRole::Primary,
+    ProviderRole::Secondary,
+    ProviderRole::Oracle,
 ];
 
-// Positions in `WALLET_KEY_REFERENCE_FIELDS`, which orders the first eight
-// enumeration entries; a test pins each name.
-const SIGNER_FIELD: usize = 0;
-const AUDIT_FIELD: usize = 2;
-const OWNER_FIELD: usize = 3;
+// Positions in `WALLET_KEY_REFERENCE_FIELDS`. `effective_coordinates` returns
+// these eight entries first and in the same order.
+pub(super) const SIGNER_FIELD: usize = 0;
+pub(super) const AUDIT_FIELD: usize = 2;
+pub(super) const OWNER_FIELD: usize = 3;
 const ATTESTATION_FIELD: usize = 4;
 const POOL_FIELD: usize = 6;
-const WINDOW_FIELD: usize = 7;
+pub(super) const WINDOW_FIELD: usize = 7;
 
-// Labels of the entries the enumeration adds to the eight reference fields.
 const POOL_DEFAULT: &str = "pool_master_key_id (default)";
 const OWNER_CANONICAL: &str = "policy_owner_key_id (canonical)";
 const WINDOW_GENERATION: &str = "policy_window_state_key_id (generation)";
 const WINDOW_POLICY_PIN: &str = "policy_window_state_key_id (policy pin)";
-const WINDOW_ENABLEMENT: &str = "policy_window_state_key_id (mainnet enablement)";
+const WINDOW_ENABLEMENT: &str = "policy_window_state_key_id (enablement)";
 const RULE_APPROVALS_SPENT: &str = "attestation_key_id (spent rule approvals)";
 const SIGNER_IDENTITY: &str = "mcp_signer_default (enrolled identity)";
 const AUDIT_BINDING: &str = "audit binding (derived)";
@@ -286,17 +316,22 @@ const MPP_STATE: &str = "mpp state (derived)";
 const MPP_GENERATION: &str = "mpp state (generation)";
 const MPP_GENERATION_INTENT: &str = "mpp state (generation intent)";
 
+/// Reads the key references of the profile file at `path`; `None` when no file
+/// is there. A dangling link is a file that cannot be read.
 fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
+    if !stands_at(path).map_err(|_| ())? {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|_| ())?;
     let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
     let fields: toml::Table = toml::from_str(text).map_err(|_| ())?;
-    // An unparsed `chain_id` or invalid `protections` leaves coordinates
-    // comparable under ordinary scope; message signing treats invalid
-    // protections as unreadable.
+    parse_document(&fields).map(Some)
+}
+
+pub(super) fn parse_document(fields: &toml::Table) -> Result<ExplicitFields, ()> {
+    // A wrong `chain_id` or `protections` does not refuse here, because the
+    // coordinates can still be compared. Message signing refuses such a
+    // `protections` value itself.
     let protections = match fields.get("protections") {
         None => ProtectionDeclaration::Absent,
         Some(value) => match value.clone().try_into::<ProtectionSetting>() {
@@ -322,17 +357,17 @@ fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
     }
     if let Some(providers) = fields.get("providers") {
         let providers = providers.as_table().ok_or(())?;
-        for (role, label) in ROLES {
+        for role in ROLES {
             if let Some(record) = providers.get(role.as_str()) {
                 let record = record.as_table().ok_or(())?;
                 if let Some(value) = record.get("credential") {
                     let entry = value.clone().try_into().map_err(|_| ())?;
-                    document.credentials.push((label, entry));
+                    document.credentials.push((role.credential_field(), entry));
                 }
             }
         }
     }
-    Ok(Some(document))
+    Ok(document)
 }
 
 fn defaults(name: &str) -> [KeyringEntryRef; 8] {
@@ -348,7 +383,7 @@ fn defaults(name: &str) -> [KeyringEntryRef; 8] {
     ]
 }
 
-fn effective_coordinates(
+pub(super) fn effective_coordinates(
     name: &str,
     document: Option<&ExplicitFields>,
     merged: Option<&Profile>,
@@ -370,14 +405,14 @@ fn effective_coordinates(
     }
     entries.push((OWNER_CANONICAL, KeyringEntryRef::default_owner_key(name)));
     if let Some(profile) = merged {
-        for (role, label) in ROLES {
+        for role in ROLES {
             if let Some(entry) = profile
                 .providers
                 .as_ref()
                 .and_then(|p| p.record_for(role))
                 .and_then(|r| r.credential)
             {
-                entries.push((label, entry.clone()));
+                entries.push((role.credential_field(), entry.clone()));
             }
         }
     } else if let Some(document) = document {
@@ -389,7 +424,7 @@ fn effective_coordinates(
         account: generation_account(&window.account),
     };
     let window_pin = policy_pin_entry_ref(window);
-    let window_enablement = mainnet_enablement_entry_ref(window);
+    let window_enablement = protections_enablement_entry_ref(window);
     let signer_identity = signer_identity_entry_ref(&entries[SIGNER_FIELD].1);
     entries.push((WINDOW_GENERATION, window_generation));
     entries.push((WINDOW_POLICY_PIN, window_pin));
@@ -410,28 +445,21 @@ fn effective_coordinates(
     );
     entries.push((AUDIT_BINDING, KeyringEntryRef::default_audit_binding(name)));
     let mpp = KeyringEntryRef::default_mpp_state_key(name);
-    entries.push((MPP_STATE, mpp.clone()));
-    entries.push((
-        MPP_GENERATION,
-        KeyringEntryRef {
-            service: mpp.service.clone(),
-            account: generation_account(&mpp.account),
-        },
-    ));
+    let generation = super::ownership::mpp_generation_entry(&mpp);
+    entries.push((MPP_STATE, mpp));
+    entries.push((MPP_GENERATION, generation.clone()));
     entries.push((
         MPP_GENERATION_INTENT,
-        KeyringEntryRef::new(mpp.service, generation_intent_account(&mpp.account)),
+        super::ownership::mpp_intent_entry(&generation),
     ));
     entries
 }
 
-/// Whether two coordinates name one keyring entry.
+/// Some stores join account and service with a dot and ignore case, so two
+/// different coordinates can name one entry.
 ///
-/// Besides equality and the joined, case-folded alias of the two coordinates,
-/// a generation commitment `<outbox account>-g<G>` belongs to its outbox
-/// entry: a candidate whose joined alias starts with the outbox account and
-/// `-g` and ends with the outbox service is the same entry, in either
-/// argument order and however the candidate splits account and service.
+/// An outbox account also owns each `<account>-g<G>` entry of its generations.
+/// The generation is not known here, so each such alias counts as the outbox.
 fn same_entry(a: &KeyringEntryRef, b: &KeyringEntryRef) -> bool {
     let generation_alias = |base: &KeyringEntryRef, candidate: &KeyringEntryRef| {
         let account = base.account.to_ascii_lowercase();
@@ -450,6 +478,8 @@ fn same_entry(a: &KeyringEntryRef, b: &KeyringEntryRef) -> bool {
         || generation_alias(b, a)
 }
 
+/// Two provider roles, also of different profiles, may share a credential. A
+/// provider role and a wallet key may not.
 fn provider(label: &str) -> bool {
     label.starts_with("providers.")
 }
@@ -459,10 +489,11 @@ fn owns_entry(profile: &Profile, name: &str, field: &str, entry: &KeyringEntryRe
         audit_log_path: Some(profile.audit_log_path.clone()),
         ..ExplicitFields::default()
     };
-    for (role, label) in ROLES {
-        canonical_doc
-            .credentials
-            .push((label, KeyringEntryRef::default_rpc_credential(name, role)));
+    for role in ROLES {
+        canonical_doc.credentials.push((
+            role.credential_field(),
+            KeyringEntryRef::default_rpc_credential(name, role),
+        ));
     }
     effective_coordinates(name, Some(&canonical_doc), None)
         .iter()
@@ -473,8 +504,8 @@ fn owns_entry(profile: &Profile, name: &str, field: &str, entry: &KeyringEntryRe
         })
 }
 
-/// Whether two G-strkeys name one ed25519 key, ignoring surrounding whitespace
-/// and letter case; an account that does not parse names no key.
+/// Ignores case and outer whitespace, so that a changed spelling of the same
+/// address does not hide the shared key.
 fn same_ed25519_account(a: &str, b: &str) -> bool {
     let parse = |account: &str| {
         stellar_strkey::ed25519::PublicKey::from_string(&account.trim().to_ascii_uppercase())
@@ -489,7 +520,14 @@ fn finding(kind: KeyScopeKind) -> KeyScopeFinding {
     }
 }
 
-/// Computes key-scope findings without reading the keyring or contacting endpoints.
+/// Compares the entries of `profile` with each profile file in `dir`.
+///
+/// It also reports references that the profile must not have, shared or not. An
+/// unreadable file is a finding as well, because it could name any entry.
+///
+/// `profile` must be the one loaded under `name`, and its owner reference must
+/// hold `name`. The function reads the file of `name` itself and does not notice
+/// another profile.
 #[must_use]
 pub fn key_scope_findings_in_dir(
     profile: &Profile,
@@ -509,7 +547,7 @@ fn scope_findings_in_dir(
     if guard_name_for_load(name).is_err() {
         return vec![finding(KeyScopeKind::SelectedDocumentUnreadable)];
     }
-    let path = dir.join(format!("{name}.toml"));
+    let path = dir.join(format!("{name}.{PROFILE_FILE_EXTENSION}"));
     let names = match list_profiles_in_dir(dir) {
         Ok(names) => names,
         Err(_) => {
@@ -527,8 +565,8 @@ fn scope_findings_in_dir(
     if profile.policy_owner_key_id.account != "default" {
         findings.push(finding(KeyScopeKind::OwnerAccountOverride));
     }
-    // An explicit reference in the file does not exempt this field: the pin
-    // and the enablement nonce of a profile with mainnet protections stay at its default entry.
+    // A reference in the profile file does not permit the override here, unlike
+    // for the other fields below.
     let window_default = KeyringEntryRef::default_policy_window_state_key(name);
     if profile.protection_requirements().is_protected()
         && profile.policy_window_state_key_id != window_default
@@ -555,8 +593,8 @@ fn scope_findings_in_dir(
         }
     }
     let selected = effective_coordinates(name, document.as_ref(), Some(profile));
-    // Every keyring store compares services without regard to case, and the
-    // joined `account.service` alias of the pin key splits only one way.
+    // Keyring stores can ignore the case of a service, so an exact comparison
+    // would miss another spelling.
     for (field, entry) in &selected {
         if entry.service.eq_ignore_ascii_case(TOOLSET_PIN_KEY_SERVICE) {
             findings.push(finding(KeyScopeKind::InstallationEntry { field }));
@@ -574,16 +612,8 @@ fn scope_findings_in_dir(
             }
         }
     }
-    // Preserve unreadable directory entries that the profile-name listing skips.
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries {
-            if entry.is_err() {
-                findings.push(finding(KeyScopeKind::SiblingUnreadable { sibling: None }));
-            }
-        }
-    }
     for sibling in names {
-        let sibling_path = dir.join(format!("{sibling}.toml"));
+        let sibling_path = dir.join(format!("{sibling}.{PROFILE_FILE_EXTENSION}"));
         if sibling == name
             || guard_name_for_load(&sibling).is_err()
             || same_file::is_same_file(&path, &sibling_path).unwrap_or(false)
@@ -617,8 +647,9 @@ fn scope_findings_in_dir(
             }));
         }
         let others = effective_coordinates(&sibling, Some(&sibling_doc), None);
-        // One finding per coordinate and sibling: an explicit owner reference
-        // equal to the canonical owner entry is one entry, listed twice.
+        // The default owner entry is listed beside the reference, because a
+        // loader that knows only the profile name reads the default one. Both
+        // are often one entry, which must give one finding.
         let mut reported: Vec<&KeyringEntryRef> = Vec::new();
         for (field, entry) in &selected {
             for (sibling_field, other) in &others {
@@ -657,7 +688,7 @@ fn scope_findings_in_dir(
     findings
 }
 
-/// Computes findings in the current data root's profiles directory.
+/// Runs [`key_scope_findings_in_dir`] on the default profile directory.
 #[must_use]
 pub fn key_scope_findings(profile: &Profile, name: &str) -> Vec<KeyScopeFinding> {
     match default_profile_dir() {
@@ -667,11 +698,11 @@ pub fn key_scope_findings(profile: &Profile, name: &str) -> Vec<KeyScopeFinding>
 }
 
 impl KeyScopeFinding {
-    /// Whether this finding leaves the owner scope of the selected profile's
-    /// consent evidence unproven: a sibling names one of its four audit scope
-    /// coordinates, or a profile file or the profiles directory cannot be read.
-    /// A sibling sharing only the audit key under another log path has its own
-    /// scope and does not count.
+    /// Returns `true` when consent evidence could belong to another profile.
+    ///
+    /// That holds when a sibling names one of the four audit companion entries,
+    /// or when a file or the directory cannot be read. A sibling that shares only
+    /// the audit key has another log path and so its own companions.
     #[must_use]
     pub fn blocks_evidence_scope(&self) -> bool {
         match &self.kind {
@@ -686,15 +717,15 @@ impl KeyScopeFinding {
     }
 }
 
-/// A refusal caused by conflicting or unverifiable host-local key scope.
+/// The finding that refuses a profile, ready for an error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{detail}")]
 pub struct KeyScopeConflict {
-    /// Resolved profile name, or empty when the requested name has no file.
+    /// The profile name, or empty when no profile file has it.
     pub profile: String,
-    /// Snake-case kind of the refusing finding.
+    /// The [`KeyScopeKind::as_str`] of the finding.
     pub kind: &'static str,
-    /// Bounded, path-redacted finding text.
+    /// The [`KeyScopeFinding::message`] of the finding.
     pub detail: String,
 }
 
@@ -708,54 +739,49 @@ impl From<KeyScopeConflict> for ValidationError {
     }
 }
 
-/// Refuses conflicts on profiles with mainnet protections and warns on standard testnet.
+/// Refuses a protected profile that breaks the ownership of keyring entries.
 ///
-/// Unreadable siblings warn and are skipped. On a profile with mainnet
-/// protections any other finding refuses: the first is returned, and each later
-/// one is logged at `warn` on target `profile.key_scope`, so one run shows
-/// every conflict.
+/// A standard testnet profile only gets a warning in the log. An unreadable
+/// sibling also only warns, so one damaged file does not stop every profile.
+/// Findings after the first are logged, so one run shows each conflict.
 ///
 /// # Errors
 ///
-/// Returns the first finding other than an unreadable sibling for a profile
-/// with mainnet protections; it converts into
-/// [`ValidationError::ProfileKeyScopeConflict`].
+/// Returns the first finding other than an unreadable sibling, for a profile
+/// with mainnet protections.
 pub fn enforce_key_scope(profile: &Profile, name: &str) -> Result<(), KeyScopeConflict> {
     let findings = key_scope_findings(profile, name);
     let mut refusal = None;
     for finding in findings {
-        let detail = finding.message(name);
         let skipped = matches!(finding.kind, KeyScopeKind::SiblingUnreadable { .. });
         let refuses = profile.protection_requirements().is_protected() && !skipped;
         if refuses && refusal.is_none() {
-            refusal = Some(KeyScopeConflict {
-                profile: if finding.resolved_profile {
-                    name.to_owned()
-                } else {
-                    String::new()
-                },
-                kind: finding.kind.as_str(),
-                detail,
-            });
+            refusal = Some(finding.into_conflict(name));
         } else if skipped {
+            let detail = finding.message(name);
             tracing::warn!(target: "profile.key_scope", "{detail} and is skipped");
         } else {
+            let detail = finding.message(name);
             tracing::warn!(target: "profile.key_scope", "{detail}");
         }
     }
     refusal.map_or(Ok(()), Err)
 }
 
-/// Refuses unsafe message-signing identities on every chain before key access.
+/// Refuses message signing with a key that another profile owns.
 ///
-/// The comparison covers sibling documents in the selected data root. Key loading
-/// verifies that the derived public key equals `mcp_signer_default.account`, so
-/// comparing those accounts identifies the key that message signing uses.
+/// A message signature names no chain. A testnet profile could otherwise sign
+/// for the mainnet account that uses the same key. The check therefore holds
+/// for each profile, and an unreadable sibling refuses too.
+///
+/// Call it before the key is read. It compares the addresses in the profile
+/// files, so the signer load must check that the derived key equals
+/// `mcp_signer_default.account`.
 ///
 /// # Errors
 ///
-/// Returns a signer-scope conflict, a protected sibling identity, or an unreadable
-/// profile or directory as [`ValidationError::ProfileKeyScopeConflict`].
+/// Returns the first finding about the signer entry or its identity record, a
+/// protected sibling with the same signer, or an unreadable file or directory.
 pub fn enforce_message_signing_scope(
     profile: &Profile,
     name: &str,
@@ -768,13 +794,11 @@ pub fn enforce_message_signing_scope(
     enforce_message_signing_scope_in_dir(&dir, profile, name)
 }
 
-/// Checks message-signing scope against an explicit profiles directory.
-///
-/// See [`enforce_message_signing_scope`] for the key-loading identity guarantee.
+/// Runs [`enforce_message_signing_scope`] on an explicit profile directory.
 ///
 /// # Errors
 ///
-/// Returns a signer conflict or an unreadable profile or directory on every chain.
+/// As for [`enforce_message_signing_scope`].
 pub fn enforce_message_signing_scope_in_dir(
     profiles_dir: &Path,
     profile: &Profile,
@@ -800,15 +824,7 @@ pub fn enforce_message_signing_scope_in_dir(
             }
         };
         if refuses {
-            return Err(KeyScopeConflict {
-                profile: if finding.resolved_profile {
-                    name.to_owned()
-                } else {
-                    String::new()
-                },
-                kind: finding.kind.as_str(),
-                detail: finding.message(name),
-            });
+            return Err(finding.into_conflict(name));
         }
     }
     Ok(())
@@ -1114,83 +1130,6 @@ mod tests {
         shared(&f.findings("alice", &a), OWNER_CANONICAL);
     }
 
-    /// A mainnet window-state key other than the profile's default entry
-    /// refuses even when the profile file names it explicitly, for another
-    /// account under the default service and for another service.
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_window_state_key_override_refuses_an_explicit_reference() {
-        let f = Fixture::new();
-        let default = KeyringEntryRef::default_policy_window_state_key("alice");
-        for moved in [
-            KeyringEntryRef::new(&default.service, "moved"),
-            KeyringEntryRef::new("stellar-agent-policy-window-elsewhere", "default"),
-        ] {
-            let mut a = profile("alice");
-            a.policy_window_state_key_id = moved.clone();
-            f.save("alice", &a);
-            let loaded = load_from_dir("alice", &f.dir, None).unwrap();
-            assert_eq!(loaded.policy_window_state_key_id, moved);
-            let refusal = enforce_key_scope(&loaded, "alice").unwrap_err();
-            assert_eq!(refusal.kind, "window_state_key_override");
-            assert_eq!(
-                ValidationError::from(refusal.clone()).code(),
-                "profile.key_scope_conflict"
-            );
-            assert!(
-                refusal
-                    .detail
-                    .contains("names a keyring entry other than its default entry"),
-                "{refusal}"
-            );
-            if moved.service == default.service {
-                assert!(!refusal.detail.contains("/moved"), "{refusal}");
-            } else {
-                assert!(!refusal.detail.contains(&moved.service), "{refusal}");
-            }
-            assert!(
-                refusal
-                    .detail
-                    .contains("default entry 'stellar-agent-policy-window-alice/default'"),
-                "{refusal}"
-            );
-        }
-        let a = profile("alice");
-        f.save("alice", &a);
-        assert!(enforce_key_scope(&a, "alice").is_ok());
-    }
-
-    /// A testnet profile keeps loading with a window-state key of its own
-    /// choice: the finding applies to mainnet only.
-    #[test]
-    #[serial_test::serial]
-    fn testnet_window_state_key_override_still_loads() {
-        let f = Fixture::new();
-        let signer = KeyringEntryRef::default_signer("alice");
-        let nonce = KeyringEntryRef::default_nonce("alice");
-        let mut a = Profile::builder_testnet_named(
-            "alice",
-            &signer.service,
-            &signer.account,
-            &nonce.service,
-            &nonce.account,
-        )
-        .build();
-        a.policy_window_state_key_id =
-            KeyringEntryRef::new("stellar-agent-policy-window-alice", "moved");
-        f.save("alice", &a);
-        let loaded = load_from_dir("alice", &f.dir, None).unwrap();
-        assert_eq!(loaded.chain_id, Caip2::Testnet);
-        assert!(
-            f.findings("alice", &loaded).is_empty(),
-            "{:?}",
-            f.findings("alice", &loaded)
-        );
-        let (result, output) = capture_enforce(&loaded, "alice");
-        result.unwrap();
-        assert!(!output.contains("policy_window_state_key_id"), "{output}");
-    }
-
     #[test]
     #[serial_test::serial]
     fn unset_pool_default_collides_from_both_sides() {
@@ -1268,9 +1207,10 @@ mod tests {
             }
             MPP_STATE => mpp,
             MPP_GENERATION => KeyringEntryRef::new(&mpp.service, generation_account(&mpp.account)),
-            MPP_GENERATION_INTENT => {
-                KeyringEntryRef::new(&mpp.service, generation_intent_account(&mpp.account))
-            }
+            MPP_GENERATION_INTENT => KeyringEntryRef::new(
+                &mpp.service,
+                crate::profile::schema::generation_intent_account(&mpp.account),
+            ),
             other => panic!("no derived fixture for {other}"),
         }
     }
@@ -1341,7 +1281,7 @@ mod tests {
         derived_collision(MPP_GENERATION_INTENT);
     }
 
-    /// The policy pin, the mainnet enablement nonce, and the signer identity
+    /// The policy pin, the enablement nonce, and the signer identity
     /// record are enumerated, so a sibling naming one is found from both
     /// sides.
     #[test]
@@ -1380,38 +1320,9 @@ mod tests {
         );
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_refuses_the_first_finding_and_warns_the_rest() {
-        let f = Fixture::new();
-        let mut a = profile("alice");
-        a.policy_owner_key_id.account = "override".to_owned();
-        a.attestation_key_id = a.mcp_nonce_key_alias.clone();
-        f.save("alice", &a);
-        let (result, output) = capture_enforce(&a, "alice");
-        let refusal = result.unwrap_err();
-        assert_eq!(refusal.kind, "owner_account_override");
-        assert!(
-            refusal
-                .detail
-                .contains("policy_owner_key_id names an account other than 'default'"),
-            "{refusal}"
-        );
-        assert!(!refusal.detail.contains("override"), "{refusal}");
-        assert!(output.contains("profile.key_scope"), "{output}");
-        assert!(
-            output.contains(
-                "profile 'alice': mcp_nonce_key_alias and attestation_key_id name the same \
-                 keyring entry"
-            ),
-            "{output}"
-        );
-        assert!(!output.contains("override"), "{output}");
-    }
-
     /// Every finding a coordinate in a profile file or an environment overlay
     /// can raise names the fields, the sibling and the derived default, and
-    /// neither the mainnet refusal nor the warnings that follow it carry the
+    /// neither the protected refusal nor the warnings that follow it carry the
     /// coordinate.
     #[test]
     #[serial_test::serial]
@@ -1521,26 +1432,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn unreadable_sibling_warns_on_both_chains() {
-        let f = Fixture::new();
-        let mut a = profile("alice");
-        f.save("alice", &a);
-        std::fs::create_dir(f.dir.join("bob.toml")).unwrap();
-        assert_eq!(
-            f.findings("alice", &a),
-            vec![KeyScopeFinding {
-                kind: KeyScopeKind::SiblingUnreadable { sibling: None },
-                resolved_profile: true,
-            }]
-        );
-        assert!(warn_output(&a, "alice").contains("could not be read"));
-        assert!(warn_output(&a, "alice").contains("is skipped"));
-        a.chain_id = Caip2::Testnet;
-        assert!(warn_output(&a, "alice").contains("is skipped"));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn malformed_sibling_reference_is_unreadable_not_a_default() {
         let f = Fixture::new();
         let a = profile("alice");
@@ -1562,45 +1453,6 @@ mod tests {
         assert!(f.findings("alice", &a).is_empty());
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn selected_file_alias_is_not_a_sibling() {
-        let f = Fixture::new();
-        let a = profile("alice");
-        f.save("alice", &a);
-        // Hard links exercise file identity on case-sensitive filesystems too.
-        let alias = f.dir.join("ALICE.toml");
-        if !alias.exists() {
-            std::fs::hard_link(f.dir.join("alice.toml"), &alias).unwrap();
-        }
-        assert!(f.findings("alice", &a).is_empty());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn selected_document_reread_failure_refuses() {
-        let f = Fixture::new();
-        let a = profile("alice");
-        std::fs::write(f.dir.join("alice.toml"), "invalid text").unwrap();
-        assert_eq!(
-            enforce_key_scope(&a, "alice").unwrap_err().kind,
-            "selected_document_unreadable"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn unlistable_profiles_directory_refuses() {
-        let f = Fixture::new();
-        let a = profile("alice");
-        std::fs::remove_dir(&f.dir).unwrap();
-        std::fs::write(&f.dir, "obstruction").unwrap();
-        assert_eq!(
-            enforce_key_scope(&a, "alice").unwrap_err().kind,
-            "profiles_dir_unreadable"
-        );
-    }
-
     fn set_credentials(profile: &mut Profile, entry: &KeyringEntryRef) {
         use super::super::schema::{PrimaryProviderRecord, ProviderRecord, Providers};
         let primary = PrimaryProviderRecord {
@@ -1616,20 +1468,6 @@ mod tests {
             secondary: Some(other.clone()),
             oracle: Some(other),
         });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn provider_credentials_may_share_with_providers() {
-        let f = Fixture::new();
-        let mut a = profile("alice");
-        let mut b = profile("bob");
-        let entry = KeyringEntryRef::new("subscription", "credential");
-        set_credentials(&mut a, &entry);
-        set_credentials(&mut b, &entry);
-        f.save("alice", &a);
-        f.save("bob", &b);
-        assert!(f.findings("alice", &a).is_empty());
     }
 
     #[test]
@@ -1722,6 +1560,13 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn rendered_findings_omit_the_coordinate_at_envelopes_and_warns() {
+        assert_eq!(MAX_RENDERED_PART_CHARS, 128);
+        let boundary = "x".repeat(MAX_RENDERED_PART_CHARS);
+        assert_eq!(render_part(&boundary), boundary);
+        assert_eq!(
+            render_part(&"x".repeat(MAX_RENDERED_PART_CHARS + 1)),
+            format!("{}...", "x".repeat(MAX_RENDERED_PART_CHARS - 3))
+        );
         let f = Fixture::new();
         if std::env::var("KEY_SCOPE_RENDER_CHILD").as_deref() != Ok("1") {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1774,7 +1619,10 @@ mod tests {
                 assert!(!rendered.contains("<HOME>"), "{rendered}");
                 assert!(!rendered.contains("synthetic-home"), "{rendered}");
                 assert!(!rendered.contains("HIDDEN_MARKER"), "{rendered}");
-                assert!(!rendered.contains(&"x".repeat(128)), "{rendered}");
+                assert!(
+                    !rendered.contains(&"x".repeat(MAX_RENDERED_PART_CHARS)),
+                    "{rendered}"
+                );
             }
         }
     }
@@ -1812,39 +1660,6 @@ mod tests {
             .to_string()
             .to_string();
         p
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn message_scope_refuses_mainnet_sibling_identity() {
-        let f = Fixture::new();
-        let selected = message_profile("message");
-        let mut sibling = profile("main");
-        for account in [
-            selected.mcp_signer_default.account.clone(),
-            format!(
-                " {} ",
-                selected.mcp_signer_default.account.to_ascii_lowercase()
-            ),
-        ] {
-            sibling.mcp_signer_default.account = account;
-            f.save("main", &sibling);
-            let error =
-                enforce_message_signing_scope_in_dir(&f.dir, &selected, "message").unwrap_err();
-            assert_eq!(error.kind, "mainnet_signer_identity");
-            assert_eq!(
-                ValidationError::from(error).code(),
-                "profile.key_scope_conflict"
-            );
-            assert!(
-                !f.findings("message", &selected)
-                    .iter()
-                    .any(|finding| matches!(
-                        finding.kind,
-                        KeyScopeKind::MainnetSignerIdentity { .. }
-                    ))
-            );
-        }
     }
 
     #[test]
@@ -2062,21 +1877,22 @@ mod tests {
     #[serial_test::serial]
     fn protected_key_scope_refuses_before_backend() {
         use super::super::protections::ProtectionSetting;
-        use super::super::schema::PrimaryProviderRecord;
 
         // Window-state override refuses on both mainnet and protected testnet with protected wording,
         // including explicit account-only and service overrides, while standard testnet allows it.
         {
             let f = Fixture::new();
             let default_window = KeyringEntryRef::default_policy_window_state_key("alice");
-            for mut selected in [profile("alice"), protected_testnet_profile("alice")] {
+            for base in [profile("alice"), protected_testnet_profile("alice")] {
                 for moved in [
                     KeyringEntryRef::new(&default_window.service, "moved"),
                     KeyringEntryRef::new("stellar-agent-policy-window-other", "default"),
                 ] {
-                    selected.policy_window_state_key_id = moved;
+                    let mut selected = base.clone();
+                    selected.policy_window_state_key_id = moved.clone();
                     f.save("alice", &selected);
                     let loaded = load_from_dir("alice", &f.dir, None).unwrap();
+                    assert_eq!(loaded.policy_window_state_key_id, moved);
                     let refusal = enforce_key_scope(&loaded, "alice").unwrap_err();
                     assert_eq!(refusal.kind, "window_state_key_override");
                     assert_eq!(
@@ -2084,62 +1900,133 @@ mod tests {
                         "profile.key_scope_conflict"
                     );
                     assert!(
+                        refusal
+                            .detail
+                            .contains("names a keyring entry other than its default entry"),
+                        "{refusal}"
+                    );
+                    assert!(
                         refusal.detail.contains(
                             "a profile with mainnet protections keeps its policy pin and enablement nonce beside that entry"
                         ),
                         "{refusal}"
                     );
+                    if moved.service == default_window.service {
+                        assert!(!refusal.detail.contains("/moved"), "{refusal}");
+                    } else {
+                        assert!(!refusal.detail.contains(&moved.service), "{refusal}");
+                    }
+                    assert!(
+                        refusal
+                            .detail
+                            .contains("default entry 'stellar-agent-policy-window-alice/default'"),
+                        "{refusal}"
+                    );
                 }
+                f.save("alice", &base);
+                assert!(enforce_key_scope(&base, "alice").is_ok());
             }
-            let mut standard = protected_testnet_profile("alice");
-            standard.protections = Some(ProtectionSetting::Standard);
-            standard.version = 2;
-            standard.policy_window_state_key_id =
+
+            let signer = KeyringEntryRef::default_signer("alice");
+            let nonce = KeyringEntryRef::default_nonce("alice");
+            let mut plain_standard = Profile::builder_testnet_named(
+                "alice",
+                &signer.service,
+                &signer.account,
+                &nonce.service,
+                &nonce.account,
+            )
+            .build();
+            plain_standard.policy_window_state_key_id =
                 KeyringEntryRef::new(&default_window.service, "moved");
-            f.save("alice", &standard);
-            let loaded = load_from_dir("alice", &f.dir, None).unwrap();
-            assert!(f.findings("alice", &loaded).is_empty());
-            assert!(enforce_key_scope(&loaded, "alice").is_ok());
+
+            let mut explicit_standard = protected_testnet_profile("alice");
+            explicit_standard.protections = Some(ProtectionSetting::Standard);
+            explicit_standard.version = 2;
+            explicit_standard.policy_window_state_key_id =
+                KeyringEntryRef::new(&default_window.service, "moved");
+
+            for standard in [plain_standard, explicit_standard] {
+                f.save("alice", &standard);
+                let loaded = load_from_dir("alice", &f.dir, None).unwrap();
+                assert_eq!(loaded.chain_id, Caip2::Testnet);
+                assert!(
+                    f.findings("alice", &loaded).is_empty(),
+                    "{:?}",
+                    f.findings("alice", &loaded)
+                );
+                let (result, output) = capture_enforce(&loaded, "alice");
+                result.unwrap();
+                assert!(!output.contains("policy_window_state_key_id"), "{output}");
+            }
         }
 
-        // Every finding class refuses on protected testnet while standard testnet warns.
+        // Mainnet and protected testnet refuse the first finding and warn the rest.
+        for (label, use_protected_testnet, include_extra_findings) in
+            [("mainnet", false, false), ("protected_testnet", true, true)]
         {
             let f = Fixture::new();
-            let mut a = protected_testnet_profile("alice");
+            let mut a = if use_protected_testnet {
+                protected_testnet_profile("alice")
+            } else {
+                profile("alice")
+            };
             a.policy_owner_key_id.account = "override".to_owned();
             a.attestation_key_id = a.mcp_nonce_key_alias.clone();
-            a.counterparty_cache_key_id = KeyringEntryRef::new(TOOLSET_PIN_KEY_SERVICE, "other");
+            if include_extra_findings {
+                a.counterparty_cache_key_id =
+                    KeyringEntryRef::new(TOOLSET_PIN_KEY_SERVICE, "other");
+            }
             f.save("alice", &a);
-            a.mcp_signer_default.service = "overlay-service".to_owned();
-            let mut b = protected_testnet_profile("bob");
-            b.counterparty_cache_key_id = KeyringEntryRef::default_owner_key("alice");
-            f.save("bob", &b);
+            if include_extra_findings {
+                a.mcp_signer_default.service = "overlay-service".to_owned();
+                let mut b = protected_testnet_profile("bob");
+                b.counterparty_cache_key_id = KeyringEntryRef::default_owner_key("alice");
+                f.save("bob", &b);
+            }
             let (result, output) = capture_enforce(&a, "alice");
             let refusal = result.unwrap_err();
-            assert_eq!(refusal.kind, "owner_account_override");
-            assert!(output.contains("profile.key_scope"), "{output}");
-            assert!(!output.contains("overlay-service"), "{output}");
+            assert_eq!(refusal.profile, "alice", "{label}");
+            assert_eq!(refusal.kind, "owner_account_override", "{label}");
             assert!(
-                output.contains("mcp_nonce_key_alias and attestation_key_id"),
-                "{output}"
+                refusal
+                    .detail
+                    .contains("policy_owner_key_id names an account other than 'default'"),
+                "{label}: {refusal}"
             );
+            assert!(!refusal.detail.contains("override"), "{label}: {refusal}");
+            assert!(output.contains("profile.key_scope"), "{label}: {output}");
             assert!(
-                output.contains("installation's toolset pin key"),
-                "{output}"
+                output.contains(
+                    "profile 'alice': mcp_nonce_key_alias and attestation_key_id name the same \
+                     keyring entry"
+                ),
+                "{label}: {output}"
             );
-            assert!(
-                output.contains("policy_owner_key_id (canonical)"),
-                "{output}"
-            );
+            assert!(!output.contains("override"), "{label}: {output}");
 
-            let mut standard = a.clone();
-            standard.protections = None;
-            standard.version = 2;
-            let warn = warn_output(&standard, "alice");
-            assert!(warn.contains("profile.key_scope"), "{warn}");
-            assert!(
-                warn.contains("owner_account_override") || warn.contains("policy_owner_key_id")
-            );
+            if include_extra_findings {
+                assert!(!output.contains("overlay-service"), "{label}: {output}");
+                assert!(
+                    output.contains("installation's toolset pin key"),
+                    "{label}: {output}"
+                );
+                assert!(
+                    output.contains("policy_owner_key_id (canonical)"),
+                    "{label}: {output}"
+                );
+
+                let mut standard = a.clone();
+                standard.chain_id = Caip2::Testnet;
+                standard.network_passphrase = Caip2::Testnet.network_passphrase().to_owned();
+                standard.protections = None;
+                standard.version = 2;
+                let warn = warn_output(&standard, "alice");
+                assert!(warn.contains("profile.key_scope"), "{warn}");
+                assert!(
+                    warn.contains("owner_account_override") || warn.contains("policy_owner_key_id")
+                );
+            }
         }
 
         // Every enumerated coordinate family collides and refuses on protected testnet.
@@ -2147,7 +2034,7 @@ mod tests {
             let f = Fixture::new();
             let mut a = protected_testnet_profile("alice");
             a.audit_log_path = f.home.path().join("alice-audit.jsonl");
-            let mut provider_cred = KeyringEntryRef::new("subscription", "cred-a");
+            let provider_cred = KeyringEntryRef::new("subscription", "cred-a");
             set_credentials(&mut a, &provider_cred);
             f.save("alice", &a);
             let coords = effective_coordinates("alice", None, Some(&a));
@@ -2182,8 +2069,8 @@ mod tests {
             let actual_labels: Vec<&str> = coords.iter().map(|(label, _)| *label).collect();
             assert_eq!(actual_labels, expected_labels);
 
-            // Check a sibling colliding with each derived/explicit entry, plus outbox generation alias
-            // and joined case-folded alias.
+            // Check one sibling per enumerated entry, using a generation alias
+            // instead of the base outbox entry.
             for (label, entry) in &coords {
                 if *label == OWNER_CANONICAL {
                     continue;
@@ -2207,14 +2094,37 @@ mod tests {
                     "{label}: {refusal}"
                 );
             }
-            // Provider-provider sharing remains allowed on protected testnet.
-            let mut b = protected_testnet_profile("bob");
-            b.audit_log_path = f.home.path().join("bob-audit.jsonl");
-            provider_cred.account = "cred-a".to_owned();
-            set_credentials(&mut b, &provider_cred);
+        }
+
+        // Provider-provider sharing remains allowed on mainnet and protected testnet.
+        for (label, use_protected_testnet, entry) in [
+            (
+                "mainnet",
+                false,
+                KeyringEntryRef::new("subscription", "credential"),
+            ),
+            (
+                "protected_testnet",
+                true,
+                KeyringEntryRef::new("subscription", "cred-a"),
+            ),
+        ] {
+            let f = Fixture::new();
+            let (mut a, mut b) = if use_protected_testnet {
+                let mut a = protected_testnet_profile("alice");
+                let mut b = protected_testnet_profile("bob");
+                a.audit_log_path = f.home.path().join("alice-audit.jsonl");
+                b.audit_log_path = f.home.path().join("bob-audit.jsonl");
+                (a, b)
+            } else {
+                (profile("alice"), profile("bob"))
+            };
+            set_credentials(&mut a, &entry);
+            set_credentials(&mut b, &entry);
+            f.save("alice", &a);
             f.save("bob", &b);
-            assert!(enforce_key_scope(&a, "alice").is_ok());
-            assert!(f.findings("alice", &a).is_empty());
+            assert!(enforce_key_scope(&a, "alice").is_ok(), "{label}");
+            assert!(f.findings("alice", &a).is_empty(), "{label}");
         }
 
         // Malformed sibling protections remain coordinate-comparable under
@@ -2228,14 +2138,7 @@ mod tests {
                 "protections = 42",
                 "protections = true",
             ] {
-                let mut noncolliding = protected_testnet_profile("bob");
-                noncolliding.providers = Some(super::super::schema::Providers {
-                    primary: Some(PrimaryProviderRecord::new(
-                        "primary-op",
-                        "rpc.example.invalid",
-                    )),
-                    ..Default::default()
-                });
+                let noncolliding = protected_testnet_profile("bob");
                 f.save("bob", &noncolliding);
                 let raw = std::fs::read_to_string(f.dir.join("bob.toml")).unwrap();
                 let mangled = raw.replace("protections = \"mainnet-equivalent\"", bad_protections);
@@ -2262,38 +2165,116 @@ mod tests {
             }
         }
 
-        // Unreadable sibling still warns and is skipped; unreadable selected doc or dir refuses.
-        {
-            let f = Fixture::new();
-            let a = protected_testnet_profile("alice");
-            f.save("alice", &a);
-            std::fs::write(f.dir.join("corrupt.toml"), "invalid = [").unwrap();
-            let warn = warn_output(&a, "alice");
-            assert!(warn.contains("is skipped"), "{warn}");
-            assert!(
-                f.findings("alice", &a)
-                    .iter()
-                    .all(|finding| finding.blocks_evidence_scope())
-            );
-            std::fs::remove_file(f.dir.join("corrupt.toml")).unwrap();
+        // Unreadable sibling warns and is skipped on every posture for directory and malformed siblings.
+        for label in ["mainnet", "standard_testnet", "protected_testnet"] {
+            for is_dir in [true, false] {
+                let f = Fixture::new();
+                let posture = match label {
+                    "mainnet" => profile("alice"),
+                    "standard_testnet" => {
+                        let mut p = profile("alice");
+                        p.chain_id = Caip2::Testnet;
+                        p
+                    }
+                    _ => protected_testnet_profile("alice"),
+                };
+                f.save("alice", &posture);
+                if is_dir {
+                    std::fs::create_dir(f.dir.join("bob.toml")).unwrap();
+                } else {
+                    std::fs::write(f.dir.join("corrupt.toml"), "invalid = [").unwrap();
+                }
+                let findings = f.findings("alice", &posture);
+                if is_dir {
+                    assert_eq!(
+                        findings,
+                        vec![KeyScopeFinding {
+                            kind: KeyScopeKind::SiblingUnreadable { sibling: None },
+                            resolved_profile: true,
+                        }],
+                        "{label}"
+                    );
+                } else {
+                    assert!(!findings.is_empty(), "{label}");
+                }
+                assert!(
+                    findings
+                        .iter()
+                        .all(|finding| finding.blocks_evidence_scope()),
+                    "{label} is_dir={is_dir}"
+                );
+                let warn = warn_output(&posture, "alice");
+                assert!(
+                    warn.contains("could not be read"),
+                    "{label} is_dir={is_dir}: {warn}"
+                );
+                assert!(
+                    warn.contains("is skipped"),
+                    "{label} is_dir={is_dir}: {warn}"
+                );
+            }
+        }
 
-            // Hard link of selected file is excluded.
+        // Hard link of selected file is excluded on both protected postures.
+        for (label, use_protected_testnet) in [("mainnet", false), ("protected_testnet", true)] {
+            let f = Fixture::new();
+            let a = if use_protected_testnet {
+                protected_testnet_profile("alice")
+            } else {
+                profile("alice")
+            };
+            f.save("alice", &a);
             let alias = f.dir.join("ALICE.toml");
             if !alias.exists() {
                 std::fs::hard_link(f.dir.join("alice.toml"), &alias).unwrap();
             }
-            assert!(enforce_key_scope(&a, "alice").is_ok());
+            assert!(f.findings("alice", &a).is_empty(), "{label}");
+            assert!(enforce_key_scope(&a, "alice").is_ok(), "{label}");
+        }
 
-            std::fs::write(f.dir.join("alice.toml"), "invalid = [").unwrap();
+        // Unreadable selected document refuses on both protected postures.
+        for (label, use_protected_testnet, pre_persist_with_alias, bad_text) in [
+            ("mainnet", false, false, "invalid text"),
+            ("protected_testnet", true, true, "invalid = ["),
+        ] {
+            let f = Fixture::new();
+            let a = if use_protected_testnet {
+                protected_testnet_profile("alice")
+            } else {
+                profile("alice")
+            };
+            if pre_persist_with_alias {
+                f.save("alice", &a);
+                let alias = f.dir.join("ALICE.toml");
+                if !alias.exists() {
+                    std::fs::hard_link(f.dir.join("alice.toml"), &alias).unwrap();
+                }
+            }
+            std::fs::write(f.dir.join("alice.toml"), bad_text).unwrap();
             assert_eq!(
                 enforce_key_scope(&a, "alice").unwrap_err().kind,
-                "selected_document_unreadable"
+                "selected_document_unreadable",
+                "{label}"
             );
+        }
+
+        // Unlistable profiles directory obstruction refuses on both protected postures.
+        for (label, use_protected_testnet, content) in [
+            ("mainnet", false, "obstruction"),
+            ("protected_testnet", true, "not a dir"),
+        ] {
+            let f = Fixture::new();
+            let a = if use_protected_testnet {
+                protected_testnet_profile("alice")
+            } else {
+                profile("alice")
+            };
             std::fs::remove_dir_all(&f.dir).unwrap();
-            std::fs::write(&f.dir, "not a dir").unwrap();
+            std::fs::write(&f.dir, content).unwrap();
             assert_eq!(
                 enforce_key_scope(&a, "alice").unwrap_err().kind,
-                "profiles_dir_unreadable"
+                "profiles_dir_unreadable",
+                "{label}"
             );
         }
     }
@@ -2303,62 +2284,65 @@ mod tests {
     fn message_scope_refuses_protected_testnet_sibling() {
         use super::super::protections::ProtectionSetting;
 
+        // Protected testnet and mainnet siblings with the same G key in a distinct
+        // service refuse in both guards, for exact and normalized accounts and
+        // whether or not the selected document exists on disk.
+        for save_selected in [false, true] {
+            for (peer_name, use_protected_testnet) in [("protected-peer", true), ("main", false)] {
+                let f = Fixture::new();
+                let selected = message_profile("message");
+                if save_selected {
+                    f.save("message", &selected);
+                }
+                let mut sibling = if use_protected_testnet {
+                    protected_testnet_profile(peer_name)
+                } else {
+                    profile(peer_name)
+                };
+                for account in [
+                    selected.mcp_signer_default.account.clone(),
+                    format!(
+                        " {} ",
+                        selected.mcp_signer_default.account.to_ascii_lowercase()
+                    ),
+                ] {
+                    sibling.mcp_signer_default.account = account;
+                    f.save(peer_name, &sibling);
+                    for error in [
+                        enforce_message_signing_scope_in_dir(&f.dir, &selected, "message")
+                            .unwrap_err(),
+                        enforce_message_signing_scope(&selected, "message").unwrap_err(),
+                    ] {
+                        assert_eq!(error.kind, "mainnet_signer_identity");
+                        assert_eq!(
+                            ValidationError::from(error.clone()).code(),
+                            "profile.key_scope_conflict"
+                        );
+                        assert!(
+                            error.detail.contains("profile with mainnet protections"),
+                            "{error}"
+                        );
+                        assert!(error.detail.contains(peer_name), "{error}");
+                    }
+                    assert!(
+                        !f.findings("message", &selected)
+                            .iter()
+                            .any(|finding| matches!(
+                                finding.kind,
+                                KeyScopeKind::MainnetSignerIdentity { .. }
+                            ))
+                    );
+                }
+            }
+        }
+
         let f = Fixture::new();
         let selected = message_profile("message");
         f.save("message", &selected);
 
-        // Protected testnet sibling with same G key in distinct service refuses in both guards,
-        // including lowercase and whitespace normalization.
-        let mut sibling = protected_testnet_profile("protected-peer");
-        for account in [
-            selected.mcp_signer_default.account.clone(),
-            format!(
-                " {} ",
-                selected.mcp_signer_default.account.to_ascii_lowercase()
-            ),
-        ] {
-            sibling.mcp_signer_default.account = account;
-            f.save("protected-peer", &sibling);
-            for error in [
-                enforce_message_signing_scope_in_dir(&f.dir, &selected, "message").unwrap_err(),
-                enforce_message_signing_scope(&selected, "message").unwrap_err(),
-            ] {
-                assert_eq!(error.kind, "mainnet_signer_identity");
-                assert_eq!(
-                    ValidationError::from(error.clone()).code(),
-                    "profile.key_scope_conflict"
-                );
-                assert!(
-                    error.detail.contains("profile with mainnet protections"),
-                    "{error}"
-                );
-                assert!(error.detail.contains("protected-peer"), "{error}");
-            }
-            assert!(
-                !f.findings("message", &selected)
-                    .iter()
-                    .any(|finding| matches!(
-                        finding.kind,
-                        KeyScopeKind::MainnetSignerIdentity { .. }
-                    ))
-            );
-        }
-
-        // Mainnet sibling uses the same protected wording.
-        std::fs::remove_file(f.dir.join("protected-peer.toml")).unwrap();
-        let mut mainnet = profile("main-peer");
-        mainnet.mcp_signer_default.account = selected.mcp_signer_default.account.clone();
-        f.save("main-peer", &mainnet);
-        let err = enforce_message_signing_scope_in_dir(&f.dir, &selected, "message").unwrap_err();
-        assert_eq!(err.kind, "mainnet_signer_identity");
-        assert!(
-            err.detail.contains("profile with mainnet protections"),
-            "{err}"
-        );
-        std::fs::remove_file(f.dir.join("main-peer.toml")).unwrap();
-
         // Explicit protected declaration with unknown chain or missing/wrong version cannot
         // neutralize protected sibling classification.
+        let mut sibling = protected_testnet_profile("protected-peer");
         sibling.mcp_signer_default.account = selected.mcp_signer_default.account.clone();
         f.save("protected-peer", &sibling);
         let base_toml = std::fs::read_to_string(f.dir.join("protected-peer.toml")).unwrap();

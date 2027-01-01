@@ -1,39 +1,12 @@
-//! Static browser-side JS assets baked into the binary.
+//! Browser scripts compiled into the binary.
 //!
-//! Three same-origin, no-build-step vanilla JS files owned by this crate,
-//! plus a fourth this crate serves but does not own — see [`APP_JS`]. Split by
-//! authentication state: [`LOGIN_JS`] runs the passkey login ceremony and is
-//! served ungated at `GET /static/login.js` — the login ceremony itself IS
-//! the authentication step, so no session exists yet for it to run behind.
-//! [`ENROLL_JS`] runs the passkey-creation ceremony and is served ungated at
-//! `GET /static/enroll.js`, for the same reason: enrollment must happen
-//! before any session exists. [`APP_JS`] covers the inbox listing, the
-//! per-approval detail rendering, and the per-action WebAuthn ceremony, and
-//! is served behind the session cookie at `GET /static/app.js`, mirroring
-//! the defence-in-depth posture of the loopback approval-inbox server's own
-//! `/static/app.js` (also session-gated there, because that flow's
-//! bootstrap step needs no client-side script to run before a session
-//! exists).
+//! [`crate::routes`] states which of them need a session.
 
-/// Pre-authentication login-page browser glue served ungated at
-/// `GET /static/login.js`. Source-of-truth: `src/web/login.js`.
+/// The login ceremony, for both the standard-testnet and the signed-origin login page.
 pub(crate) const LOGIN_JS: &[u8] = include_bytes!("login.js");
 
-/// Login navigation for a server-validated signed-origin destination.
-pub(crate) const SIGNED_LOGIN_JS: &[u8] = include_bytes!("signed-login.js");
-
-/// Pre-authentication enrollment-page browser glue served ungated at
-/// `GET /static/enroll.js`. Source-of-truth: `src/web/enroll.js`.
 pub(crate) const ENROLL_JS: &[u8] = include_bytes!("enroll.js");
 
-/// Post-authentication inbox / detail / per-action-ceremony browser glue,
-/// served behind the session cookie at `GET /static/app.js`.
-/// Source-of-truth: `src/web/app.js`.
-///
-/// Loaded after `/static/app-shared.js`, whose `stellarAgentApproval`
-/// namespace it consumes. That file is NOT in this crate: it is
-/// `stellar_agent_approval_ui::APP_SHARED_JS`, served verbatim by
-/// [`crate::routes`], so an approval renders identically on both surfaces.
 pub(crate) const APP_JS: &[u8] = include_bytes!("app.js");
 
 #[cfg(test)]
@@ -125,8 +98,8 @@ mod tests {
 
     /// Every helper this crate's glue calls has to exist on the namespace the
     /// shared file returns. A missing one is a runtime `TypeError` that only
-    /// the browser sees, and the inbox poll's `catch` would swallow it: the
-    /// operator would sit on a page that never lists an approval.
+    /// the browser sees: the operator would sit on a page that never lists an
+    /// approval.
     #[test]
     fn every_shared_helper_the_page_calls_is_exported() {
         let app = std::str::from_utf8(APP_JS).unwrap();

@@ -1,112 +1,45 @@
-//! Profile-local submission receipt store.
+//! Profile-local record of transaction submissions.
 //!
-//! Records `{ envelope_hash → SubmissionReceipt }` for every transaction the
-//! wallet has attempted to submit. The store is backed by a profile-local JSON
-//! file (`<profile_dir>/receipts/<profile_name>.json`) and an in-memory
-//! `Arc<Mutex<HashMap>>` cache for concurrent access.
+//! A submission path writes a [`SubmissionReceipt`] and flushes it to disk before it
+//! sends the transaction. After a crash or a timeout, the wallet then knows that the
+//! payment may be on the network and does not build a second one.
 //!
-//! `SubmissionReceipt` carries `recorded_at_ledger` and `max_time` consumed by
-//! the retention-aware polling and re-org reconciliation path
-//! (`reconcile_receipt` in `stellar-agent-network::idempotent_submit`).
+//! The receipts of a profile are one JSON file, `<profile_name>.json`, in
+//! [`default_receipts_dir`]. It holds public identifiers only, never a signed envelope
+//! or key material.
 //!
-//! # Idempotency key (`envelope_hash` field semantics)
+//! # Trust
 //!
-//! The `envelope_hash` field holds the submission's idempotency key: `SHA-256`
-//! over the bytes of the base64 envelope string the submission was given
-//! (`stellar_agent_network::submit::envelope_hash_hex`), 64 lowercase hex
-//! characters, for every envelope type. Resubmitting the same string maps to
-//! the same receipt; a re-signed copy of the same transaction, or the same
-//! envelope with different surrounding whitespace, maps to another key. The
-//! store treats the key as opaque.
+//! The file is not authenticated, and a missing file reads as an empty store. Code that
+//! releases spending capacity or settles a payment must take its evidence from the
+//! authenticated window store (`stellar_agent_network::policy_state`), not from a
+//! receipt. If the file is lost, the network still refuses a reused source sequence.
 //!
-//! The idempotent submit helper
-//! (`stellar_agent_network::submit_transaction_idempotent`) accepts only V1
-//! envelopes. A fee-bump envelope is recorded and sent by the submit workflow
-//! (`stellar_agent_network::submit::submit_transaction_and_wait` and
-//! `submit_transaction_and_wait_sent_by`) through its submission recorder,
-//! keyed the same way.
+//! # Keys
 //!
-//! `envelope_hash` is distinct from `tx_hash`, the canonical transaction hash
-//! `getTransaction` is polled by. The two fields serve different purposes and
-//! MUST NOT be confused.
+//! - `envelope_hash` is the key of a receipt: `SHA-256` over the bytes of the base64
+//!   envelope string, as 64 lowercase hex characters. The same string always finds the
+//!   same receipt. A re-signed copy or other whitespace gives another key.
+//! - `tx_hash` is the network's transaction hash. `getTransaction` takes it, and an
+//!   agent holds it after a timeout. Do not log it in full; use
+//!   `stellar_agent_network::redact_tx_hash`.
+//! - `(source, sequence)` is what the network lets apply at most once.
+//!   [`ReceiptStore::begin_submission_to`] refuses a second submission for a held pair,
+//!   whatever its fee or bytes; see [`PairExclusionPolicy`].
 //!
-//! # Concurrency model
+//! # Concurrency
 //!
-//! Two layers protect the store, one per contention domain.
+//! A mutex covers each operation inside the process. Between processes, a write also
+//! holds an exclusive lock on the sidecar file `<profile_name>.json.lock`. Both end with
+//! the operation, so neither is held across a network send.
 //!
-//! In-process, the state is protected by a `std::sync::Mutex`.  `parking_lot`
-//! is not a workspace dependency; adding it solely for this module would be
-//! disproportionate.  `std::sync::Mutex` is sufficient here because the lock
-//! is held for the duration of one store operation (file read, in-memory map
-//! update, file write), never across an `.await`.  If `parking_lot` is adopted
-//! workspace-wide, this module should migrate at the same time.
+//! Each operation that returns or changes receipts reads the file again first, so it sees
+//! what another process wrote. A read takes no file lock: the file is only replaced by a
+//! rename, so a reader gets one whole version.
 //!
-//! Cross-process, every mutating operation acquires an exclusive advisory lock
-//! on a sidecar file next to the store file (`<store>.json.lock`), mirroring
-//! `crate::audit_log::lock::AuditWriterLock` and
-//! `stellar_agent_network::policy_state::lock::WindowStoreLock`.  Contention
-//! is absorbed by a bounded retry ([`RECEIPT_LOCK_ATTEMPTS`] attempts,
-//! [`RECEIPT_LOCK_BACKOFF`] apart, the same settings the pending-approval
-//! store uses); an exhausted retry surfaces as
-//! [`ReceiptStoreError::WriterLocked`].  The lock is taken per operation and
-//! released when that operation returns, so it is never held across a network
-//! send.
-//!
-//! Every operation re-reads the file before acting on it, so a receipt another
-//! process wrote is visible immediately.  Mutating operations do this under
-//! the sidecar lock, which makes the read-modify-write sequence atomic against
-//! other processes.  Read-only lookups skip the sidecar lock: the file is only
-//! ever replaced by an atomic rename, so a concurrent reader observes either
-//! the old file or the new one, never a torn one.
-//!
-//! Under the pool's concurrent submissions, the first task to call `try_begin`
-//! for a given envelope hash becomes the **winner** and proceeds to submit. Any
-//! subsequent task that calls `try_begin` for the same hash is the **loser**
-//! and receives `BeginOutcome::AlreadyPresent`.  The loser must not submit; it
-//! should poll the store (or `getTransaction`) until the winner records a
-//! terminal status.
-//!
-//! # Lookup indexes
-//!
-//! The map is keyed on `envelope_hash`, but two other identities have to be
-//! resolved to a receipt:
-//!
-//! - `tx_hash`, so `stellar_transaction_status` and `tx status` can find the
-//!   record for a hash an agent holds.
-//! - `(source account, sequence)`, so a second submission for a sequence a
-//!   pending submission already consumed is refused whatever its fee or bytes.
-//!
-//! Both are in-memory maps from the secondary identity to the `envelope_hash`,
-//! rebuilt from the map whenever it is read from disk or mutated.  Every
-//! lookup resolves through the map, so a receipt's status always comes from
-//! the map rather than from anything cached in an index.
-//!
-//! # Re-org reconciliation
-//!
-//! A `ReceiptStatus::Success` receipt may later be demoted to
-//! `ReceiptStatus::Reorged` when a `getTransaction` reconciliation pass finds
-//! the transaction is no longer present at its recorded ledger. The demotion is
-//! recorded via [`ReceiptStore::finalize_reorged`], which also preserves the
-//! prior `Success` ledger in `prior_ledger` so callers can detect "it was
-//! confirmed, then rewound".
-//!
-//! Reconciliation is **lazy** — it runs when a previously-`Success` receipt is
-//! re-queried, not via a background poller.
-//!
-//! # Secret-material discipline
-//!
-//! The store holds **only** envelope hashes, tx hashes, status, ledger, and
-//! `max_time`. No signed envelope XDR is stored. No key material is stored.
-//! Tx hashes are not logged (but appear in the persisted file as non-secret
-//! public identifiers).
-//!
-//! # Atomicity
-//!
-//! Persistence uses the temp-file-then-rename pattern (same as
-//! `profile::loader::save`): the JSON is written to a temp file in the same
-//! directory, then atomically renamed over the destination. On POSIX
-//! single-filesystem mounts, `rename(2)` is atomic; on Windows, `persist()`
-//! from `tempfile` uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
+//! A caller that also needs the audit writer or the window store must lock those first,
+//! in that order, and use this store last. Another order can make two commands refuse
+//! each other.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -119,130 +52,63 @@ use serde::{Deserialize, Serialize};
 
 use crate::file_lock::HeldFileLock;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sidecar lock settings
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Number of sidecar-lock acquisition attempts per store operation.
+/// How often a write tries to take the sidecar lock.
 ///
-/// Matches `stellar_agent_core::approval::retry::DEFAULT_RETRY_ATTEMPTS`: the
-/// two stores contend for the same reason (short operations by two processes
-/// serving one profile) and resolve it with the same bounded wait.
+/// The same value as [`crate::approval::retry::DEFAULT_RETRY_ATTEMPTS`], because both
+/// stores see the same short contention.
 pub const RECEIPT_LOCK_ATTEMPTS: u32 = 5;
 
-/// Wait between sidecar-lock acquisition attempts.
-///
-/// Matches `stellar_agent_core::approval::retry::DEFAULT_RETRY_BACKOFF`, so a
-/// fully contended operation blocks for at most four backoffs before
-/// surfacing [`ReceiptStoreError::WriterLocked`].
+/// Wait between two tries. A contended write blocks for at most four waits before
+/// [`ReceiptStoreError::WriterLocked`].
 pub const RECEIPT_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ReceiptStatus
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The current state of a submitted transaction.
+/// State of a recorded submission.
 ///
-/// `#[non_exhaustive]` because `Ambiguous` and `Reorged` may be joined by
-/// additional states; downstream matchers must include a wildcard arm.
-///
-/// The `Failed { code }` string is a `WalletError::code()`-style stable wire
-/// string (e.g. `"ledger.op_failed"`, `"submission.feebump_inner_rejected"`)
-/// so the receipt store and the live error path cannot drift.
-///
-/// # Variant lifecycle
-///
-/// The wallet's submission recorder produces `Pending`, and on standard
-/// testnet also `Success` after a reported send success; on mainnet a
-/// primary-only success report keeps `Pending` without a final ledger until
-/// checked recovery projects the decision through [`ReceiptStore::replace_checked`],
-/// which writes `Success`, `Failed` or `Ambiguous`.
-/// Legacy reconciliation against the chain sets `Success` and `Ambiguous`; a
-/// reported failure records nothing. `pool init` sets `Failed` for a checkpoint
-/// whose bytes never left the wallet. The idempotent submit helper sets `Failed`,
-/// and its retention-aware polling sets `Ambiguous` and `Reorged`.
-/// `tx receipt clear --acknowledge` sets `ClearedByOperator`.
+/// On a protected profile, an endpoint's success report on a payment leaves the receipt
+/// `Pending`. A checked recovery decision replaces it through
+/// [`ReceiptStore::replace_checked`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum ReceiptStatus {
-    /// Submission has been attempted but no terminal response received yet.
-    ///
-    /// A `Pending` entry written before submission enables crash-recovery:
-    /// if the process dies after `sendTransaction` but before the terminal
-    /// write, the next call sees the stale `Pending` and can poll
-    /// `getTransaction` to recover the true status.
+    /// Recorded, with no outcome yet. The transaction may or may not have been sent; see
+    /// [`SubmissionReceipt::submitted`].
     Pending,
 
-    /// Transaction confirmed on-chain (on standard testnet, primary
-    /// `getTransaction` returned SUCCESS; on mainnet, projected only from a
-    /// checked recovery decision).
+    /// The transaction is reported as applied. One endpoint's answer is enough on standard
+    /// testnet and for `pool init`. Otherwise it takes a checked recovery decision.
     Success,
 
-    /// The attempt is recorded as failed.
-    ///
-    /// Three producers write it: a `FAILED` answer of `getTransaction`, a
-    /// checked recovery decision, and `pool init` for an attempt whose bytes
-    /// never left the wallet (`code` `submission.not_transmitted`). The status
-    /// alone does not establish that the envelope was transmitted.
-    ///
-    /// `code` is the stable wire code from the error path (e.g.
-    /// `"ledger.insufficient_balance"`, `"ledger.trustline_missing"`).
+    /// The attempt is recorded as failed. This does not prove that it was sent:
+    /// `pool init` also records an attempt that never left the wallet.
     Failed {
-        /// Stable wire error code from `WalletError::code()`.
+        /// Stable wire code, such as `ledger.op_failed` or `submission.not_transmitted`.
         code: String,
     },
 
-    /// No `TransactionResult` exists for the transaction, and the wallet
-    /// records its outcome as unknown.
+    /// The outcome is unknown, and the transaction may have applied.
     ///
-    /// Set by:
-    /// - Accounting expiry, projected from the committed window decision. The
-    ///   receipt then carries `submission.accounting_expired` in
-    ///   [`SubmissionReceipt::release_code`], and the outcome stays unknown.
-    /// - Window-store reconciliation when the endpoint's retention window no
-    ///   longer covers the submission ledger, so `NOT_FOUND` proves nothing.
-    ///   No evidence is recorded and the reservation stands.
-    /// - Orphan recovery ([`ReceiptStore::recover_from_reservation`]).
-    /// - The idempotent submit helper's stale-Pending and retention-aware
-    ///   polling paths.
+    /// Reasons are an expired accounting period, a submission older than the endpoint's
+    /// history, or a receipt restored from its reservation. After a checked decision it
+    /// means that the transaction never applied; [`SubmissionReceipt::release_code`] tells
+    /// these cases apart.
     Ambiguous,
 
-    /// A previously-confirmed transaction was evicted by a ledger re-org.
-    ///
-    /// Set by the re-org reconciliation path; not set by the initial submit path.
-    /// Distinct from `Failed` so the caller can detect "it was rewound"
-    /// separately from "it was rejected".
+    /// The endpoint reported the confirmed transaction missing at two different ledgers. A
+    /// reorganization is likely, but not proven.
     Reorged,
 
-    /// An operator acknowledges a submission and clears its receipt.
+    /// An operator closed the receipt with `tx receipt clear`. This proves no outcome.
     ///
-    /// Written by `tx receipt clear --acknowledge` after the command has
-    /// reconciled the submission against the chain: for an `Ambiguous`
-    /// receipt with an accounting disposition, an `Ambiguous` receipt without
-    /// one, a `Pending` receipt with no time bound, a `Pending` receipt that
-    /// was never sent, and an orphan recovered from its reservation. A
-    /// receipt in any other state whose authenticated hold has no execution
-    /// bound is cleared too, with `--acknowledge-unbounded`. A sent `Pending`
-    /// receipt whose time bound is still open is refused.
-    ///
-    /// The receipt is marked, not removed, so the envelope keeps its
-    /// idempotency anchor: a byte-identical resubmission still gets
-    /// [`BeginOutcome::AlreadyPresent`] from [`ReceiptStore::try_begin`].
+    /// The receipt stays, so the same envelope is still refused.
     ClearedByOperator,
 }
 
 impl ReceiptStatus {
-    /// Returns `true` if the status is terminal for display and legacy polling
-    /// (no further state transition expected from the standard testnet
-    /// submission path).
+    /// Whether the ordinary submission path expects no further change.
     ///
-    /// `Pending` is non-terminal. `Ambiguous`, `Reorged` and
-    /// `ClearedByOperator` are terminal for display and ordinary idempotency
-    /// checking (they will not transition to Success/Failed via the standard
-    /// poll path). Under [`PairExclusionPolicy::Checked`], this flag never
-    /// releases a `(source, sequence)` pair: release requires checked evidence
-    /// through [`SequenceReleases`].
+    /// It never means that a `(source, sequence)` pair is free under
+    /// [`PairExclusionPolicy::Checked`]; that takes evidence through [`SequenceReleases`].
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         matches!(
@@ -255,69 +121,43 @@ impl ReceiptStatus {
         )
     }
 
-    /// Returns `true` when the status records a settled outcome: `Success` or
-    /// `Failed`.
-    ///
-    /// These are the two statuses [`ReceiptStore::finalize`] accepts for a
-    /// receipt whose outcome is otherwise recorded as unknown. `Failed` alone
-    /// does not establish that the envelope was transmitted: it records a
-    /// `FAILED` answer of `getTransaction`, a checked recovery decision, or an
-    /// attempt that was never sent (`submission.not_transmitted`).
+    /// Whether the status is `Success` or `Failed`, the only two that may replace an unknown
+    /// outcome in [`ReceiptStore::finalize`].
     #[must_use]
     pub fn is_definitive_outcome(&self) -> bool {
         matches!(self, Self::Success | Self::Failed { .. })
     }
 
-    /// Returns `true` when an operator may clear a receipt in this status.
+    /// Whether an operator may clear a receipt whose spending reservation has a time bound.
     ///
-    /// The local half of the rule: a `Pending` receipt and an `Ambiguous` one.
-    /// A receipt that records an outcome (`Success`, `Failed`, `Reorged`) is
-    /// refused, because it needs no acknowledgement, and so is one already
-    /// cleared.
-    ///
-    /// The chain-side half of the rule is the caller's: clearing records the
-    /// operator's decision and establishes no chain outcome.
-    /// `stellar-agent tx receipt clear` evaluates this predicate before
-    /// reconciliation, after the audit-history lookup, so a clear it refuses
-    /// here releases nothing and writes no row of its own; it then asks the
-    /// endpoint, reconciles, and refuses a sent transaction whose time bound
-    /// is still open.
+    /// A recorded outcome needs no acknowledgement and is refused. The status is only the
+    /// local half of the rule: the caller must also ask the endpoint and refuse while the
+    /// time bound is open.
     #[must_use]
     pub fn is_operator_clearable(&self) -> bool {
         matches!(self, Self::Pending | Self::Ambiguous)
     }
 
-    /// Returns `true` when an operator may clear a receipt in this status
-    /// whose submission holds no authenticated window reservation.
+    /// Whether an operator may clear a receipt that holds no spending reservation.
     ///
-    /// The states [`Self::is_operator_clearable`] names and `Failed`. A
-    /// `Failed` status settles nothing on its own: it can record an
-    /// unauthenticated endpoint report or an attempt that was never sent. A
-    /// receipt without a hold carries no counted exposure for the clear to
-    /// release.
+    /// `Failed` is accepted too, because it can rest on one endpoint's report or on an
+    /// attempt that was never sent. No counted spending depends on such a receipt.
     #[must_use]
     pub fn is_operator_clearable_without_hold(&self) -> bool {
         matches!(self, Self::Pending | Self::Ambiguous | Self::Failed { .. })
     }
 
-    /// Returns `true` when an operator may clear a receipt in this status
-    /// whose submission holds an authenticated window reservation with no
-    /// execution bound.
+    /// Whether an operator may clear a receipt whose reservation has no time bound.
     ///
-    /// Every status but `ClearedByOperator` qualifies, a recorded `Success`
-    /// or `Failed` included. Untimed bytes can apply for as long as their
-    /// sequence stays unconsumed, so no endpoint report settles their
-    /// exposure, and the receipt is unauthenticated and cannot narrow the
-    /// operator's acknowledged decision.
+    /// Every status but `ClearedByOperator` is accepted. A transaction without a time bound
+    /// can apply until its sequence is used, so neither an endpoint report nor this
+    /// unauthenticated receipt may overrule the operator's decision.
     #[must_use]
     pub fn is_clearable_with_unbounded_hold(&self) -> bool {
         !matches!(self, Self::ClearedByOperator)
     }
 
-    /// Returns the stable wire tag for this status.
-    ///
-    /// The same string the serde tag writes, so a diagnostic naming a status
-    /// and the persisted file cannot drift.
+    /// The wire tag of the status, the same string that the file holds.
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
@@ -331,51 +171,43 @@ impl ReceiptStatus {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ReleaseEvidence
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Wire code of [`ReleaseEvidence::SequenceConsumed`].
 pub const SEQUENCE_CONSUMED_CODE: &str = "submission.sequence_consumed";
 
 /// Wire code of [`ReleaseEvidence::TimeBoundPassed`].
 pub const TIME_BOUND_PASSED_CODE: &str = "submission.time_bound_passed";
 
-/// The conservative accounting horizon elapsed with the chain outcome unknown.
+/// Wire code of [`ReleaseEvidence::AccountingExpired`].
 pub const ACCOUNTING_EXPIRED_CODE: &str = "submission.accounting_expired";
 
-/// Committed two-endpoint evidence proves that the transaction never applies.
+/// Wire code of [`ReleaseEvidence::ReleasedOnEvidence`].
 pub const RELEASED_ON_EVIDENCE_CODE: &str = "accounting.released_on_evidence";
 
-/// Observations and accounting dispositions attached to an ambiguous receipt.
+/// What is known about a receipt with an unknown outcome.
 ///
-/// Sequence and time claims do not prove failure or authorize capacity release.
-/// Accounting expiry means that the signed deadline and affected windows elapsed.
-/// None of these values creates a definitive failed audit fact.
+/// It is display data and releases nothing.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReleaseEvidence {
-    /// The endpoint reports a source sequence at or beyond the transaction's.
-    /// This observation does not identify which transaction consumes it.
+    /// The endpoint reports that the source sequence is used. It can be this transaction
+    /// that used it.
     #[serde(rename = "submission.sequence_consumed")]
     SequenceConsumed,
-    /// The endpoint reports a ledger close time past the signed `maxTime`.
-    /// This observation does not establish whether value moves before that bound.
+    /// The endpoint reports a ledger past the time bound. The transaction can have applied
+    /// before it.
     #[serde(rename = "submission.time_bound_passed")]
     TimeBoundPassed,
-    /// All affected accounting windows end after the signed execution deadline.
+    /// The time bound and every affected spending window have ended. The outcome stays
+    /// unknown.
     #[serde(rename = "submission.accounting_expired")]
     AccountingExpired,
-    /// Committed two-endpoint non-inclusion evidence released the hold.
-    /// The transaction never executes, so nothing it reserved is spent.
+    /// Two endpoints agree that the transaction never applied, and the decision is committed.
     #[serde(rename = "accounting.released_on_evidence")]
     ReleasedOnEvidence,
 }
 
 impl ReleaseEvidence {
-    /// Returns the stable wire code for this evidence:
-    /// [`SEQUENCE_CONSUMED_CODE`], [`TIME_BOUND_PASSED_CODE`],
-    /// [`ACCOUNTING_EXPIRED_CODE`], or [`RELEASED_ON_EVIDENCE_CODE`].
+    /// The wire code, the same string that the file holds.
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
@@ -387,65 +219,59 @@ impl ReleaseEvidence {
     }
 }
 
-/// The identity and decision an authenticated accounting expiry projects
-/// onto its receipt, read by the caller from authenticated window state.
+/// An accounting expiry to write onto a receipt with
+/// [`ReceiptStore::project_accounting_expiry`].
 ///
-/// See [`ReceiptStore::project_accounting_expiry`].
+/// The caller must read every field from the authenticated window store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountingExpiryProjection<'a> {
-    /// The envelope hash naming the receipt.
+    /// Key of the receipt.
     pub envelope_hash: &'a str,
-    /// The transaction hash, in full.
+    /// Full transaction hash.
     pub tx_hash: &'a str,
-    /// The account whose sequence the transaction consumes.
+    /// Account whose sequence the transaction uses.
     pub source: &'a str,
-    /// The sequence number the transaction consumes.
+    /// Sequence number the transaction uses.
     pub sequence: i64,
-    /// `TimeBounds.maxTime` in absolute unix seconds; `0` means no time bound.
+    /// Time bound in unix seconds; `0` means none.
     pub max_time: u64,
-    /// The ledger observed when the reservation was taken.
+    /// Ledger seen when the reservation was made.
     pub recorded_at_ledger: u32,
-    /// The identifier of the committed accounting decision.
+    /// Identifier of the committed decision.
     pub decision_id: &'a str,
-    /// Payment provenance from the authenticated reservation.
+    /// Payment destinations from the reservation.
     pub destinations: PaymentDestinations,
 }
 
-/// The receipt of one checked recovery decision, built by the caller from
-/// authenticated window state.
+/// The receipt of a checked recovery decision, for [`ReceiptStore::replace_checked`].
 ///
-/// [`ReceiptStore::replace_checked`] writes it. The receipt is display data,
-/// and its decision identifier names the committed decision without
-/// supplying settlement authority.
+/// The caller must build it from the authenticated window store. It is display data and
+/// settles nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedReceiptProjection {
-    /// The receipt the projection writes, keyed by its `envelope_hash`.
+    /// The receipt to write.
     pub receipt: SubmissionReceipt,
-    /// The committed decision's identifier, in lowercase hex.
+    /// Identifier of the committed decision, in lowercase hex.
     pub decision_id: String,
 }
 
 impl CheckedReceiptProjection {
-    /// Attaches envelope identities verified by the checked decision's authenticated subject.
+    /// Adds the envelope digests that the decision verified.
     #[must_use]
     pub fn with_envelope_identity(mut self, unsigned: Option<[u8; 32]>, signed: [u8; 32]) -> Self {
         self.receipt.unsigned_envelope_sha256 = unsigned.map(|hash| crate::hex::encode(&hash));
         self.receipt.signed_envelope_sha256 = Some(crate::hex::encode(&signed));
         self
     }
-    /// Attaches payment provenance from authenticated state.
+    /// Adds the payment destinations from authenticated state.
     #[must_use]
     pub fn with_destinations(mut self, destinations: PaymentDestinations) -> Self {
         self.receipt.destinations = destinations;
         self
     }
 
-    /// Builds the receipt of one checked decision.
-    ///
-    /// The receipt is submitted, not recovered from a reservation, and carries
-    /// no approval consumption and no reorg bookkeeping. An `Ambiguous` status
-    /// carries [`ReleaseEvidence::ReleasedOnEvidence`]. The decision
-    /// identifier is stored in [`SubmissionReceipt::settlement_decision_id`].
+    /// Builds the receipt. It counts as submitted, and an `Ambiguous` status carries
+    /// [`ReleaseEvidence::ReleasedOnEvidence`].
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -493,40 +319,40 @@ impl CheckedReceiptProjection {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionReceipt
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// One payment operation's complete destination.
+/// Destination of one payment operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationDestination {
-    /// Zero-based index in the transaction's operation list.
+    /// Zero-based index in the transaction's operations.
     pub operation: u32,
-    /// Canonical G or M destination, including the complete muxed identifier.
+    /// Canonical G or M address, with the complete muxed identifier.
     pub destination: String,
 }
 
-/// Display provenance of a transaction's payment destinations.
+/// Payment destinations that are kept for display.
+///
+/// The receipt keeps no envelope, so a muxed identifier or a contract destination would
+/// otherwise be lost.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PaymentDestinations {
-    /// No destination provenance.
+    /// No destination is recorded, as for a transaction that pays G accounts only.
     #[default]
     None,
-    /// Every payment operation names this canonical M destination, or the
-    /// verified single SAC payment names this canonical C destination.
+    /// The M address that every payment names, or the C address of a verified token
+    /// payment.
     Single(String),
-    /// Payment destinations differ, and at least one is muxed.
+    /// Payments to different destinations, at least one of them muxed.
     PerOperation(Vec<OperationDestination>),
 }
 
 impl PaymentDestinations {
-    /// Projects the full C destination from a verified single SAC payment.
+    /// The C address of a verified token payment.
     #[must_use]
     pub fn from_sac_payment(payment: &crate::sac_payment::VerifiedSacPayment) -> Self {
         Self::Single(payment.destination())
     }
 
-    /// Checks canonical addresses, operation order, and protocol bounds.
+    /// Whether the addresses are canonical and the operations are ordered and within the
+    /// protocol limit.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         use crate::payment_accounts::PaymentAccount;
@@ -534,16 +360,15 @@ impl PaymentDestinations {
             Self::None => true,
             Self::Single(value) => {
                 crate::sac_payment::is_canonical_contract(value)
-                    || PaymentAccount::parse(value).is_ok_and(|account| {
-                        account.muxed_id().is_some() && account.canonical() == value
-                    })
+                    || PaymentAccount::parse(value)
+                        .is_ok_and(|account| account.muxed_id().is_some())
             }
             Self::PerOperation(entries) => {
-                (2..=100).contains(&entries.len())
+                (2..=crate::protocol_consts::MAX_TRANSACTION_OPERATIONS as usize)
+                    .contains(&entries.len())
                     && entries.iter().all(|entry| {
-                        entry.operation < 100
-                            && PaymentAccount::parse(&entry.destination)
-                                .is_ok_and(|account| account.canonical() == entry.destination)
+                        entry.operation < crate::protocol_consts::MAX_TRANSACTION_OPERATIONS
+                            && PaymentAccount::parse(&entry.destination).is_ok()
                     })
                     && entries
                         .windows(2)
@@ -568,14 +393,15 @@ impl PaymentDestinations {
         }
     }
 
-    /// Reads stored provenance without refusing malformed or unusable display data.
+    /// Reads a stored value. Unusable data becomes `None`, because display data must not make
+    /// a receipt unreadable.
     #[must_use]
     pub fn from_stored(value: &serde_json::Value) -> Self {
         let value = Self::from_shape(value);
         if value.is_valid() { value } else { Self::None }
     }
 
-    /// Returns the stored string or operation list, or absence for no provenance.
+    /// The JSON value to store, or `None` when no destination is recorded.
     #[must_use]
     pub fn to_stored(&self) -> Option<serde_json::Value> {
         match self {
@@ -586,9 +412,10 @@ impl PaymentDestinations {
     }
 }
 
-/// The mutually exclusive `destination` and `destinations` JSON members.
+/// The JSON members `destination` and `destinations`, of which at most one is present.
 ///
-/// Reads check shape only. Receipt reads also validate canonical payment provenance.
+/// Reading checks the shape only. Use [`PaymentDestinations::is_valid`] for the
+/// addresses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DestinationFields(pub PaymentDestinations);
 
@@ -643,251 +470,142 @@ impl ReceiptDestinations {
     }
 }
 
-/// A persisted record of a transaction submission attempt.
-///
-/// Keyed by `envelope_hash` inside [`ReceiptStore`]. All fields are public
-/// identifiers — no secret material.
-///
-/// # Field semantics
-///
-/// `envelope_hash` = idempotency key, `SHA-256` over the bytes of the
-/// submitted base64 envelope string (see the module-level doc).
-/// `tx_hash` = canonical transaction hash, `SHA-256(network_id ‖ tagged
-/// transaction)` hex: tagged `ENVELOPE_TYPE_TX` for a V1 envelope and
-/// `ENVELOPE_TYPE_TX_FEE_BUMP` for the OUTER transaction of a fee-bump (the
-/// `getTransaction` poll handle; stellar-rpc indexes a fee-bump by both outer
-/// and inner hash, `stellar-rpc db/transaction.go:102-107`).
-/// `max_time` = absolute unix seconds from `TimeBounds.maxTime`
-/// (`TimeBounds` in `Stellar-transaction.x`); `0` means unbounded.
-/// For a fee-bump this is the INNER tx's `maxTime` (a fee-bump has no
-/// `cond` of its own per CAP-15).
-///
-/// # Re-org tracking
-///
-/// When a `Success` receipt is demoted to `Reorged` by
-/// [`ReceiptStore::finalize_reorged`], the `prior_ledger` field retains the
-/// ledger sequence at which the transaction was originally confirmed.  This
-/// allows callers to detect "it WAS confirmed in ledger N, then the chain
-/// re-orged it away" — distinguishable from a never-confirmed failure.
+fn deserialize_ledger<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<u32>::deserialize(deserializer)?.filter(|ledger| *ledger > 0))
+}
+
+/// A recorded submission. Every field is public data.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionReceipt {
-    /// Canonical unsigned envelope digest, when authenticated admission supplied it.
+    /// Digest of the envelope without signatures, in hex. Present only when the
+    /// authenticated window store supplied it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned_envelope_sha256: Option<String>,
-    /// Signed envelope digest, lowercase hex. A receipt begun with a 64-hex-character
-    /// key carries that key, lowercased, through later status changes; a checked
-    /// projection carries the digest its decision verified, when it attaches one.
-    /// Receipts recovered from a reservation or accounting expiry, finalized
-    /// without a begin, or legacy have none.
+    /// Digest of the signed envelope, in lowercase hex.
+    ///
+    /// Absent on old receipts, on a key that is not 64 hex characters, and on a receipt that
+    /// was restored or finalized without a claim. A checked receipt has it when its decision
+    /// supplied it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_envelope_sha256: Option<String>,
-    /// Idempotency key: `SHA-256` over the bytes of the submitted base64
-    /// envelope string, 64 lowercase hex characters, for every envelope type.
+    /// Key of the receipt; see the [module documentation](self).
     ///
-    /// The same string always maps to the same key; a re-signed envelope or
-    /// a different encoding of the same envelope maps to another one. The
-    /// store does not interpret the key.
-    ///
-    /// Always distinct from `tx_hash` (the `getTransaction` poll handle).
+    /// Any string is stored. A key that is not 64 hex characters can never be matched to a
+    /// release by its attempt.
     pub envelope_hash: String,
 
-    /// Canonical transaction hash (64-character lowercase hex).
+    /// Transaction hash for `getTransaction`, in lowercase hex. For a fee bump it is the hash
+    /// of the outer transaction.
     ///
-    /// Derived as `SHA-256(network_id ‖ tagged transaction)`: the transaction
-    /// tagged `ENVELOPE_TYPE_TX` for a V1 envelope, and the outer fee-bump
-    /// transaction tagged `ENVELOPE_TYPE_TX_FEE_BUMP` for a fee-bump envelope.
-    /// Used for `getTransaction` polling during stale-Pending recovery.
+    /// Empty on a receipt that [`ReceiptStore::finalize`] had to create.
     pub tx_hash: String,
 
-    /// The account whose sequence number this transaction consumes, as a
-    /// `G...` strkey. For a fee-bump this is the INNER transaction's source.
+    /// Account whose sequence the transaction uses, as a G address. For a fee bump it is the
+    /// source of the inner transaction.
     ///
-    /// Together with [`Self::sequence`] this is the replay identity the
-    /// network enforces: at most one transaction per `(source, sequence)` can
-    /// ever apply. A second submission for a pair a pending receipt already
-    /// holds is refused whatever its fee or bytes.
-    ///
-    /// Empty on a receipt written before the pair was recorded; such a receipt
-    /// is not indexed by the pair and never produces a duplicate refusal.
+    /// Empty on an old receipt and on one that [`ReceiptStore::finalize`] had to create.
+    /// Such a receipt holds no `(source, sequence)` pair.
     #[serde(default)]
     pub source: String,
 
-    /// The sequence number this transaction consumes. For a fee-bump this is
-    /// the INNER transaction's sequence.
-    ///
-    /// Meaningful only when [`Self::source`] is non-empty.
+    /// Sequence number the transaction uses. For a fee bump it is that of the inner
+    /// transaction. Without a `source` it means nothing.
     #[serde(default)]
     pub sequence: i64,
 
-    /// Current state of the submission.
+    /// State of the submission.
     pub status: ReceiptStatus,
 
-    /// Ledger sequence in which the transaction was included (if known).
+    /// Ledger that included the transaction, when known.
     ///
-    /// `None` while `Pending`; `Some(ledger)` after terminal confirmation.
-    /// For `Reorged` receipts this field is `None` (the ledger was rewound);
-    /// use `prior_ledger` to access the pre-reorg confirmation ledger.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// An endpoint can confirm a transaction without naming its ledger. No ledger has the
+    /// sequence 0, so a stored 0 reads as `None`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_ledger",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ledger: Option<u32>,
 
-    /// Ledger sequence at which `try_begin` was called (the "recorded-at" ledger).
+    /// Ledger that the caller saw when it recorded or reserved the submission; `0` when
+    /// unknown.
     ///
-    /// Used by retention-aware polling: if `recorded_at_ledger` is below the
-    /// RPC's `oldest_ledger`, the transaction has fallen outside the retention
-    /// window.
+    /// If the endpoint's history starts later, its `NOT_FOUND` proves nothing.
     pub recorded_at_ledger: u32,
 
-    /// `TimeBounds.maxTime` from the envelope, in absolute unix seconds.
+    /// Time bound of the envelope in unix seconds; `0` means none or unknown. For a fee bump
+    /// it is that of the inner transaction.
     ///
-    /// `0` means no time bound (`Preconditions::None` or unbounded).
-    ///
-    /// Cited: `TimeBounds { minTime: TimePoint, maxTime: TimePoint }` in
-    /// `Stellar-transaction.x`, with `TimePoint` a `uint64`.
-    ///
-    /// A resubmit after `max_time` is structurally safe because the network
-    /// rejects the original as `tx_too_late`.
+    /// After it, the transaction can no longer apply. It can have applied before.
     pub max_time: u64,
 
-    /// Ledger sequence at which this receipt was previously `Success`, before
-    /// a ledger re-org evicted it.
-    ///
-    /// # Dual-state contract
-    ///
-    /// - When `status` is `Reorged`: `prior_ledger` holds the ledger sequence
-    ///   at which the transaction was previously confirmed (`Success`) before
-    ///   the re-org evicted it, and `ledger` is cleared to `None`.  This lets
-    ///   callers detect "it WAS confirmed in ledger N, then the chain re-orged
-    ///   it away" — distinguishable from a never-confirmed failure.
-    /// - All other states: `prior_ledger` is `None`.
-    ///
-    /// This field is additive and `skip_serializing_if = "Option::is_none"`,
-    /// so older serialised receipts deserialise cleanly with `prior_ledger = None`.
+    /// Ledger of the earlier confirmation of a `Reorged` receipt. An operator clear keeps
+    /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prior_ledger: Option<u32>,
 
-    /// Ledger at which the FIRST `NOT_FOUND` was observed during re-org
-    /// reconciliation.
+    /// Latest ledger of the endpoint when it first did not find a confirmed transaction.
     ///
-    /// `None` initially.  Set by `reconcile_receipt` on the first `NOT_FOUND`
-    /// response for a `Success` receipt, recording the RPC `latest_ledger`
-    /// at that moment.  A second `NOT_FOUND` at `latest_ledger ≥ first + 1`
-    /// (at least one ledger has closed since the first miss) promotes the
-    /// receipt to `Reorged`.  This 2-poll confirmation rule reduces false
-    /// positives from read-replica lag.
-    ///
-    /// Reset to `None` when the receipt is demoted (i.e. once `Reorged` is
-    /// written the field is no longer needed).
-    ///
-    /// This field is internal bookkeeping — `skip_serializing_if = "Option::is_none"`
-    /// keeps the persisted JSON clean; absent means "no pending first-miss".
+    /// `stellar_agent_network::reconcile_receipt` counts a second miss at a later ledger only,
+    /// because a lagging replica can miss a transaction once. Only a `Success` receipt uses
+    /// the value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_pending_at_ledger: Option<u32>,
 
     /// Whether the signed envelope may have left the wallet.
     ///
-    /// A new `Pending` receipt is written with `false`. A submission path sets
-    /// it to `true` through [`ReceiptStore::mark_submitted`] after recording
-    /// the receipt and before its first `sendTransaction` call. A path that
-    /// learns the envelope may have left the wallet by other means, such as
-    /// an exposed intent or a window record of exposure, sets it as well. A
-    /// receipt the store writes without a pending insert (a checked
-    /// projection, a recovery from a reservation, a finalize upsert) carries
-    /// `true`. `abandon_pre_submit`
-    /// removes the receipt only when this is `false`, preventing abandonment
-    /// of an already-submitted transaction.
+    /// A sender sets it with [`ReceiptStore::mark_submitted`] before its first send. A path
+    /// that learns of an earlier exposure uses
+    /// [`ReceiptStore::mark_submitted_after_exposure`], or claims with `true` in
+    /// [`ReceiptStore::begin_submission_to`].
     ///
-    /// # Safety invariant
-    ///
-    /// Once `submitted` is `true`, the transaction MAY have reached the
-    /// network.  Removing the receipt at that point would silently lose the
-    /// crash-recovery anchor, creating a double-apply window.
-    /// `abandon_pre_submit` enforces this by refusing to remove entries where
-    /// `submitted == true`.
-    ///
-    /// # Deserialisation default
-    ///
-    /// Absent or unknown receipts (e.g. written by an older binary that predates
-    /// this field) deserialise as `true`.  This is the conservative posture:
-    /// a receipt whose submission state is unknown is treated as already-sent,
-    /// making it un-abandonable.  `abandon_pre_submit` therefore removes only
-    /// a receipt whose stored entry records `submitted` as `false`.
-    ///
-    /// `false` IS written to disk when a fresh Pending entry is created: the
-    /// `skip_serializing_if` attribute is intentionally absent so
-    /// a fresh receipt reloaded after a crash keeps `submitted = false` and
-    /// remains a valid abandon candidate until `mark_submitted` flips it.
+    /// [`ReceiptStore::abandon_pre_submit`] removes a receipt only while this is `false`.
+    /// Without the receipt, the wallet could pay a second time. A stored receipt that lacks
+    /// the field therefore reads as `true`.
     #[serde(default = "receipt_submitted_default")]
     pub submitted: bool,
 
-    /// Approval reserved by this submission. Its presence prevents reuse even
-    /// when the approval-store tombstone is still owed.
+    /// Approval that this submission uses. While the receipt names it, another submission
+    /// cannot use the approval, even before the approval store records its use. The one
+    /// exception is [`SequenceReleases::carries_approval`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
 
-    /// The approval store durably contains the terminal consumption state.
+    /// Whether the approval store has durably recorded the approval as used.
     #[serde(default)]
     pub approval_consumed: bool,
 
-    /// Identity recovered from an authenticated spending-window reservation.
-    /// Approval metadata is unknown when the original receipt is absent.
+    /// Whether the receipt was rebuilt from a spending reservation. Its approval is then
+    /// unknown.
     #[serde(default)]
     pub recovered_from_reservation: bool,
 
-    /// The observation or accounting disposition recorded on an ambiguous
-    /// receipt.
+    /// What is known about an unknown outcome; display data only.
     ///
-    /// The release code is a display observation or accounting disposition.
-    /// Authenticated accounting expiry supplies its decision identifier.
-    /// Pending and ambiguous receipts also receive its accounting code. Audit
-    /// delivery reads authenticated state.
-    ///
-    /// It survives an operator clear and is dropped when a definitive network
-    /// answer replaces the status. `None` on a receipt whose retention window
-    /// closed; such a receipt reads as `Ambiguous` without evidence. Absent
-    /// from the serialized form when `None`, so a receipt without it keeps its
-    /// bytes.
+    /// An operator clear keeps it. A recorded `Success` or `Failed` removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_code: Option<ReleaseEvidence>,
 
-    /// The identifier of the authenticated decision projected onto this
-    /// receipt: an accounting expiry, or a checked recovery decision.
+    /// Identifier of the authenticated decision that was written onto this receipt.
     ///
-    /// This display identifier locates an authenticated decision. The
-    /// identifier alone supplies no settlement authority.
+    /// It helps to find the decision and proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_decision_id: Option<String>,
 
-    /// Complete payment provenance from the envelope or authenticated state.
-    ///
-    /// Payments sharing one M destination record it in `destination`.
-    /// A verified single SAC payment records its full C in `destination`.
-    /// Differing destinations with at least one M record every payment in `destinations`.
-    /// All-G payments and legacy records carry neither field.
-    /// Reservation, expiry, and checked recovery projections preserve this display data.
-    /// Unusable provenance projects none and never refuses a receipt read.
+    /// Payment destinations for display. Unusable stored data reads as none.
     #[serde(flatten, with = "ReceiptDestinations")]
     pub destinations: PaymentDestinations,
 }
 
-/// Serde default for [`SubmissionReceipt::submitted`].
-///
-/// Returns `true` so that a receipt deserialised from a JSON row that lacks the
-/// `"submitted"` field (written by an older binary) is treated as
-/// already-submitted, preventing `abandon_pre_submit` from removing it.
-/// This is the conservative posture for an unknown submission state.
 fn receipt_submitted_default() -> bool {
     true
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BeginOutcome
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The result of a [`ReceiptStore::try_begin`] call.
-///
-/// Exactly one concurrent caller is the winner for any given envelope hash;
-/// all others receive [`BeginOutcome::AlreadyPresent`].
+/// Answer of [`ReceiptStore::try_begin`]. Of several callers with one envelope hash, at
+/// most one wins while the claim remains recorded.
 #[non_exhaustive]
 #[derive(Debug)]
 #[allow(
@@ -895,117 +613,105 @@ fn receipt_submitted_default() -> bool {
     reason = "one outcome per claim; boxing the receipt would change a public variant"
 )]
 pub enum BeginOutcome {
-    /// The caller is the winner: a fresh `Pending` receipt was inserted.
-    ///
-    /// The winner MUST proceed to call `sendTransaction` and then
-    /// [`ReceiptStore::finalize`] with the terminal status.
+    /// The receipt was recorded. The caller must call [`ReceiptStore::mark_submitted`] and
+    /// then send, or remove the receipt with [`ReceiptStore::abandon_pre_submit`]. After a
+    /// send, it must record the final answer with [`ReceiptStore::finalize`].
     Winner,
 
-    /// The caller is a loser (or an idempotent hit): an entry already exists.
-    ///
-    /// The caller MUST NOT submit. It should poll the store (or
-    /// `getTransaction`) until the winner records a terminal status.
+    /// A receipt exists. The caller must not send. It polls the recorded transaction until
+    /// the outcome is known.
     AlreadyPresent(SubmissionReceipt),
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BeginSubmissionOutcome
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The result of a [`ReceiptStore::begin_submission`] call.
+/// Answer of [`ReceiptStore::begin_submission_to`] and its shorter forms.
 ///
-/// The variants are ordered by the checks that produce them: the replay
-/// identity is settled first, the envelope identity second.
-///
-/// Deliberately exhaustive: every caller decides whether to send on this
-/// answer, so a new variant has to make each of them fail to compile rather
-/// than fall into a catch-all whose disposition nobody chose.
+/// The enum is exhaustive on purpose: every caller decides from it whether to send, so a
+/// new variant must not fall into a wildcard arm.
 #[derive(Debug)]
 pub enum BeginSubmissionOutcome {
-    /// A fresh `Pending` receipt was written and the caller may send.
+    /// The receipt was recorded. The caller must not send before
+    /// [`ReceiptStore::mark_submitted`] has succeeded.
     Recorded,
 
-    /// A receipt already exists for this envelope hash. The caller MUST NOT
-    /// send; the carried receipt holds the outcome recorded for it.
+    /// This envelope is already recorded. The caller must not send.
     AlreadyPresent(SubmissionReceipt),
 
-    /// A pending receipt already holds this `(source, sequence)` pair under a
-    /// different envelope hash. The caller MUST NOT send: at most one
-    /// transaction per pair can apply, and the pending one may still be
-    /// in flight. The carried receipt names the transaction to reconcile.
+    /// The receipt holds the same `(source, sequence)` pair. The caller must not send and
+    /// must first settle that transaction.
     DuplicateSequence(SubmissionReceipt),
 
-    /// Another submission holds this approval nonce. The caller must reconcile
-    /// that submission and must not spend the approval again.
+    /// The receipt holds the same approval. The caller must not use the approval again and
+    /// must first settle that submission.
     DuplicateApproval(SubmissionReceipt),
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ReceiptStoreError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Errors produced by [`ReceiptStore`] operations.
+/// Why a receipt operation failed.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiptStoreError {
-    /// The receipt directory could not be created or written.
+    /// A file or directory could not be created, read, locked, or written. The text leaves
+    /// out the path.
     #[error("receipt store I/O error: {:?}", .source.kind())]
     Io {
-        /// The file system path that triggered the error.
+        /// The path that failed.
         path: PathBuf,
-        /// The underlying I/O error.
+        /// The cause.
         #[source]
         source: io::Error,
     },
 
-    /// The JSON serialisation or deserialisation step failed.
+    /// The file is not valid, a receipt stands under a wrong key, or encoding failed.
     #[error("receipt store JSON error: the store {detail}")]
     Json {
-        /// The file system path involved.
+        /// The store file.
         path: PathBuf,
-        /// Category and position of the failure.
+        /// The failure, without receipt data.
         detail: String,
     },
 
-    /// The in-memory Mutex was poisoned by a previous panic.
-    ///
-    /// This should not occur in production; it indicates a bug (a panic while
-    /// holding the lock). The store is unusable after this.
+    /// Another thread panicked during an operation. This store object stays unusable.
     #[error("receipt store mutex poisoned")]
     MutexPoisoned,
 
-    /// Another process held the sidecar write lock for the whole bounded
-    /// retry window.
+    /// Another writer held the sidecar lock during every try. Nothing was changed.
     #[error("receipt store writer is locked by another process")]
     WriterLocked,
 
-    /// A status transition the store refuses.
+    /// The store refuses this change of a receipt. Nothing was changed.
     ///
-    /// The receipt's recorded outcome may not be replaced by the requested
-    /// one: a receipt never returns to `Pending`, and a receipt whose outcome
-    /// is recorded as unknown moves only to `Success` or `Failed`.
+    /// The rules stand at [`ReceiptStore::finalize_to`], [`ReceiptStore::mark_submitted`], and
+    /// the other methods that return it.
     #[error("receipt status transition from '{from}' to '{to}' is refused")]
     InvalidTransition {
-        /// The status the receipt currently holds.
+        /// The stored status, or `absent` or `conflicting identity`.
         from: &'static str,
-        /// The status the caller asked to write.
+        /// The requested status or operation.
         to: &'static str,
+    },
+
+    /// The profile name is not safe as a path component. The name is not kept.
+    #[error("the profile name is not a valid profile name: {reason}")]
+    InvalidName {
+        /// Why it was rejected.
+        reason: &'static str,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ReceiptStore
-// ─────────────────────────────────────────────────────────────────────────────
+/// Reported as `from` when no receipt exists. No [`ReceiptStatus::label`] has this value.
+const ABSENT_RECEIPT: &str = "absent";
 
-/// Profile-local, in-memory-backed, file-persisted submission receipt store.
+/// Reported as `from` when the stored receipt contradicts the identity or the destinations
+/// of the request. It is a reason of a refusal and no stored status.
+const CONFLICTING_IDENTITY: &str = "conflicting identity";
+
+/// Reported as `to` when a receipt refuses the submitted mark. The mark is no
+/// [`ReceiptStatus`], so no label names it.
+const SUBMITTED_MARK: &str = "submitted";
+
+/// The submission receipts of one profile.
 ///
-/// Cheap to clone — the inner state is `Arc`-shared.
-///
-/// # Thread safety
-///
-/// All public methods acquire a `Mutex` guard for the duration of the
-/// operation, including the file write.  The lock is released before any
-/// async boundary.
+/// Clones share one state. Reading and writing receipts blocks on file access, and a write
+/// can also wait for the sidecar lock.
 #[derive(Debug, Clone)]
 pub struct ReceiptStore {
     state: Arc<Mutex<StoreState>>,
@@ -1013,61 +719,30 @@ pub struct ReceiptStore {
 
 #[derive(Debug)]
 struct StoreState {
-    /// In-memory map from `envelope_hash` to receipt, refreshed from the file
-    /// at the start of every operation.
     map: HashMap<String, SubmissionReceipt>,
-    /// `tx_hash` to `envelope_hash`, derived from `map`. A pending receipt
-    /// wins a transaction hash more than one receipt claims.
     by_tx_hash: HashMap<String, String>,
-    /// `(source, sequence)` to `envelope_hash`, derived from `map`. Holds
-    /// PENDING receipts only, and none whose `source` is empty. Serves
-    /// [`PairExclusionPolicy::Ordinary`]; [`PairExclusionPolicy::Checked`]
-    /// inspects every receipt claimant at `(source, sequence)` against
-    /// [`SequenceReleases`].
+    /// Pending receipts only. The claim does not use it; it scans `map` through
+    /// [`SubmissionReceipt::excludes_pair`].
     by_source_sequence: HashMap<(String, i64), String>,
-    /// Path to the persisted JSON file.
     file_path: PathBuf,
-    /// Path to the sidecar advisory-lock file.
     lock_path: PathBuf,
 }
 
 impl StoreState {
-    /// Rebuilds both secondary indexes from `map`.
+    /// Rebuilds both indexes. Call it after a change that adds or removes a receipt or sets
+    /// or ends `Pending`.
     ///
-    /// Called after every read from disk and after every mutation, so an
-    /// index entry can never outlive the receipt it points at.
-    ///
-    /// # One slot, several claimants
-    ///
-    /// Each index holds one envelope hash per key, and more than one receipt
-    /// can claim a key. Re-signing one transaction produces the same
-    /// transaction hash under a fresh envelope hash, and a settled submission
-    /// leaves its receipt behind when a replacement is built at the same
-    /// sequence. `map` is a `HashMap`, so which receipt a bare insert loop
-    /// leaves in the slot changes from one read to the next. Two rules make
-    /// the answer the same on every pass:
-    ///
-    /// - `by_source_sequence` indexes PENDING receipts only for
-    ///   [`PairExclusionPolicy::Ordinary`], where a settled receipt no longer
-    ///   holds its source account's sequence. Under
-    ///   [`PairExclusionPolicy::Checked`], pair exclusion scans every receipt
-    ///   claimant at `(source, sequence)` and refuses until [`SequenceReleases`]
-    ///   authenticates checked release evidence for that claimant.
-    /// - `by_tx_hash` indexes every receipt, because a settled one is what
-    ///   `tx status` reports on, and a pending claimant wins the slot: it is
-    ///   the one reconciliation still has work to do on. Equal claimants are
-    ///   ordered by envelope hash, which is unique.
+    /// Several receipts can share a key, for example two signed copies of one transaction.
+    /// The sorted order makes the answer the same on every read. For a transaction hash, a
+    /// pending receipt wins, because it still needs reconciliation.
     fn rebuild_indexes(&mut self) {
         let mut by_tx_hash: HashMap<String, String> = HashMap::new();
         let mut by_source_sequence: HashMap<(String, i64), String> = HashMap::new();
 
-        let mut envelope_hashes: Vec<&String> = self.map.keys().collect();
-        envelope_hashes.sort_unstable();
+        let mut receipts: Vec<(&String, &SubmissionReceipt)> = self.map.iter().collect();
+        receipts.sort_unstable_by_key(|(hash, _)| *hash);
 
-        for envelope_hash in envelope_hashes {
-            let Some(receipt) = self.map.get(envelope_hash) else {
-                continue;
-            };
+        for (envelope_hash, receipt) in receipts {
             if !receipt.tx_hash.is_empty() {
                 let held_is_pending = by_tx_hash
                     .get(&receipt.tx_hash)
@@ -1090,19 +765,11 @@ impl StoreState {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sidecar lock
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// An exclusive advisory lock over the receipt store's sidecar lock file.
+/// Exclusive lock on the sidecar file.
 ///
-/// The store file itself is never locked: `File::try_lock` maps to
-/// `LockFileEx` on Windows, whose exclusivity is enforced against all I/O
-/// through any other handle to the same file, which would make a concurrent
-/// reader fail. Locking a sidecar file keeps cross-process exclusivity
-/// without placing an OS lock on the data readers touch.
+/// The store file itself is not locked: on Windows such a lock would make a concurrent
+/// reader fail.
 struct ReceiptStoreLock {
-    /// The guard explicitly releases the lock on drop.
     _file: HeldFileLock,
 }
 
@@ -1113,24 +780,15 @@ impl std::fmt::Debug for ReceiptStoreLock {
 }
 
 impl ReceiptStoreLock {
-    /// Acquires the exclusive advisory lock, retrying a bounded number of
-    /// times while another holder owns it.
-    ///
-    /// Only contention is retried: any other failure to open or lock the file
-    /// is returned from the first attempt that produces it.
-    fn acquire_with_retry(
-        path: &Path,
-        attempts: u32,
-        backoff: Duration,
-    ) -> Result<Self, ReceiptStoreError> {
-        let attempts = attempts.max(1);
+    /// Only contention is retried. Any other failure returns at once.
+    fn acquire_with_retry(path: &Path) -> Result<Self, ReceiptStoreError> {
         let mut attempt = 0_u32;
         loop {
             attempt += 1;
             match Self::try_acquire(path) {
                 Ok(lock) => return Ok(lock),
-                Err(ReceiptStoreError::WriterLocked) if attempt < attempts => {
-                    std::thread::sleep(backoff);
+                Err(ReceiptStoreError::WriterLocked) if attempt < RECEIPT_LOCK_ATTEMPTS => {
+                    std::thread::sleep(RECEIPT_LOCK_BACKOFF);
                 }
                 Err(e) => return Err(e),
             }
@@ -1144,8 +802,6 @@ impl ReceiptStoreLock {
             OpenOptions::new()
                 .create(true)
                 .write(true)
-                // Do NOT truncate: the lock file is only an advisory-lock
-                // carrier; its content is irrelevant.
                 .truncate(false)
                 .mode(0o600)
                 .open(path)
@@ -1165,8 +821,6 @@ impl ReceiptStoreLock {
                 source: e,
             })?;
 
-        // Acquire the lock BEFORE any content check — a pre-lock check is a
-        // TOCTOU race.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => ReceiptStoreError::WriterLocked,
             std::fs::TryLockError::Error(io_err) => ReceiptStoreError::Io {
@@ -1179,76 +833,76 @@ impl ReceiptStoreLock {
     }
 }
 
-/// Derives the sidecar lock path for a store file: the store path with
-/// `.lock` appended, so it sits next to the file it protects.
-fn lock_path_for(file_path: &Path) -> PathBuf {
-    let mut p = file_path.to_path_buf();
-    let name = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("receipts.json")
-        .to_owned();
-    p.set_file_name(format!("{name}.lock"));
-    p
-}
-
-/// Reads the store file into a map. A missing file is an empty store.
+/// Reads the store file; a missing file is an empty store.
+///
+/// A receipt under a wrong key refuses the whole file. A lookup could otherwise miss a
+/// receipt and let its payment be sent again.
 pub(crate) fn read_map(
     file_path: &Path,
 ) -> Result<HashMap<String, SubmissionReceipt>, ReceiptStoreError> {
-    match std::fs::read_to_string(file_path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| ReceiptStoreError::Json {
-            path: file_path.to_path_buf(),
-            detail: crate::redact::describe_json_error(&e),
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(e) => Err(ReceiptStoreError::Io {
-            path: file_path.to_path_buf(),
-            source: e,
-        }),
+    let raw = match std::fs::read_to_string(file_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            return Err(ReceiptStoreError::Io {
+                path: file_path.to_path_buf(),
+                source: e,
+            });
+        }
+    };
+    let invalid = |detail| ReceiptStoreError::Json {
+        path: file_path.to_path_buf(),
+        detail,
+    };
+    let map: HashMap<String, SubmissionReceipt> =
+        serde_json::from_str(&raw).map_err(|e| invalid(crate::redact::describe_json_error(&e)))?;
+    if map
+        .iter()
+        .any(|(key, receipt)| *key != receipt.envelope_hash)
+    {
+        return Err(invalid(
+            "holds a receipt under another envelope hash".to_owned(),
+        ));
     }
+    Ok(map)
 }
 
-/// A store operation in progress: the in-process guard, and the sidecar lock
-/// when the operation mutates.
+/// An operation in progress. A read holds no sidecar lock.
 struct Session<'a> {
     guard: MutexGuard<'a, StoreState>,
-    /// Held for the operation's duration; `None` for read-only operations,
-    /// which never mutate and so need no cross-process exclusion.
     _lock: Option<ReceiptStoreLock>,
 }
 
-/// One attempt of an operation record, named by the signed envelope its
-/// exposure committed.
+/// Names one attempt of an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptRef {
-    /// The bytes of the `envelope_hash` key a [`SubmissionReceipt`] carries:
-    /// `SHA-256` over the submitted base64 envelope string. One envelope
-    /// string names one attempt.
+    /// The 32 bytes of [`SubmissionReceipt::envelope_hash`].
     EnvelopeHash([u8; 32]),
 }
 
-/// The envelope identity authenticated by a pair-release proof.
+/// The envelope that a release must match before it frees a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvelopeIdentity {
-    /// Canonical envelope with signatures removed.
+    /// Digest of the envelope without signatures.
     Unsigned([u8; 32]),
-    /// Verified signed identity of a legacy record without an unsigned digest.
+    /// Digest of the signed envelope, for an old receipt without an unsigned digest.
     LegacySigned([u8; 32]),
 }
 
-/// The evidence required to admit another transaction at a receipt's pair.
+/// Which receipts hold their `(source, sequence)` pair against a new submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairExclusionPolicy {
-    /// Ordinary submission semantics: only Pending receipts exclude the pair.
+    /// Only a `Pending` receipt without a proven release.
     Ordinary,
-    /// Every receipt excludes the pair until authenticated evidence releases it.
+    /// A receipt in any status, until authenticated evidence releases it. The status in the
+    /// file is not authenticated, so it cannot free the pair.
     Checked,
 }
 
 impl SubmissionReceipt {
-    /// The tagged identity this record requires; malformed digests release nothing.
+    /// The identity that a release must match. `None` when a digest used for the identity is
+    /// malformed, so such a receipt is never released under [`PairExclusionPolicy::Checked`].
     #[must_use]
     pub fn envelope_identity(&self) -> Option<EnvelopeIdentity> {
         if let Some(unsigned) = &self.unsigned_envelope_sha256 {
@@ -1256,20 +910,16 @@ impl SubmissionReceipt {
                 .ok()
                 .map(EnvelopeIdentity::Unsigned);
         }
-        let signed = self
-            .signed_envelope_sha256
-            .as_deref()
-            .unwrap_or(&self.envelope_hash);
-        if signed != self.envelope_hash {
-            return None;
-        }
-        crate::hex::decode_hex32(signed)
-            .ok()
-            .map(EnvelopeIdentity::LegacySigned)
+        // Callers may pass the key in either letter case; the bytes are what counts.
+        let key = crate::hex::decode_hex32(&self.envelope_hash).ok()?;
+        let signed = match &self.signed_envelope_sha256 {
+            Some(signed) => crate::hex::decode_hex32(signed).ok()?,
+            None => key,
+        };
+        (signed == key).then_some(EnvelopeIdentity::LegacySigned(key))
     }
 
-    /// Whether this receipt still excludes its source and sequence under `policy`.
-    /// Display status and a stored decision identifier authenticate no release.
+    /// Whether this receipt still holds its pair under `policy`.
     #[must_use]
     pub fn excludes_pair(
         &self,
@@ -1292,42 +942,36 @@ impl SubmissionReceipt {
     }
 }
 
-/// Reads whether a committed proof released an attempt's sequence.
+/// Reads from authenticated state what may be released.
 ///
-/// A receipt holds its source sequence until a release is proven. The
-/// window store that records operation attempts answers for them, and the
-/// caller holds that store's guard across the read.
+/// An implementation must answer `false` or `None` when it cannot find or read the
+/// evidence, so that a pair or an approval stays held. The caller must keep the lock of
+/// that state until the claim is written.
 pub trait SequenceReleases {
-    /// Reads checked, identity-bound release evidence in the reader's authenticated chain.
-    /// Missing readers or evidence hold the pair.
+    /// Whether evidence on the reader's chain releases this pair for exactly this envelope.
     fn pair_released(&self, source: &str, sequence: i64, identity: EnvelopeIdentity) -> bool {
         let _ = (source, sequence, identity);
         false
     }
 
-    /// The authenticated unsigned identity of a transaction at this exact pair.
+    /// Digest of the unsigned envelope that authenticated state holds for this transaction.
     fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
         let _ = (source, sequence, tx_hash);
         None
     }
-    /// Whether the attempt `attempt` names carries a committed sequence
-    /// release. An attempt the reader cannot find or read answers `false`,
-    /// so an unproven release keeps the sequence held.
+    /// Whether a committed proof releases the sequence of `attempt`.
     fn sequence_released(&self, attempt: &AttemptRef) -> bool;
 
-    /// Whether the attempt `holder` names, whose receipt already holds the
-    /// approval nonce of the claim, ended in a checked non-inclusion of the
-    /// operation the claim continues, so the nonce may carry the claim. An
-    /// attempt the reader cannot find or read answers `false`, so the nonce
-    /// stays held. The default answers `false` for every attempt.
+    /// Whether the approval of `holder` may serve the new claim.
+    ///
+    /// This holds when a checked decision found that `holder` never applied and the claim
+    /// continues the same operation.
     fn carries_approval(&self, holder: &AttemptRef) -> bool {
         let _ = holder;
         false
     }
 }
 
-/// Whether `receipt` holds `nonce` without `lineage` confirming it as a
-/// carrier of the claim's operation.
 fn holds_approval(
     receipt: &SubmissionReceipt,
     nonce: &str,
@@ -1336,6 +980,20 @@ fn holds_approval(
     receipt.approval_nonce.as_deref() == Some(nonce)
         && !crate::hex::decode_hex32(&receipt.envelope_hash)
             .is_ok_and(|hash| lineage.carries_approval(&AttemptRef::EnvelopeHash(hash)))
+}
+
+/// An empty source marks a receipt without a recorded pair and matches nothing.
+fn holds_pair(
+    receipt: &SubmissionReceipt,
+    policy: PairExclusionPolicy,
+    source: &str,
+    sequence: i64,
+    releases: &dyn SequenceReleases,
+) -> bool {
+    !source.is_empty()
+        && receipt.source == source
+        && receipt.sequence == sequence
+        && receipt.excludes_pair(policy, releases)
 }
 
 struct NoSequenceReleases;
@@ -1347,11 +1005,15 @@ impl SequenceReleases for NoSequenceReleases {
 }
 
 impl ReceiptStore {
-    /// Finds an unreleased claimant under the same classifier as atomic receipt admission.
-    /// Callers performing mint admission hold their policy-state writer lock across this read.
+    /// A receipt that would refuse a claim of this pair under `policy`.
+    ///
+    /// To act on the answer, hold the lock of the window store across this read and the
+    /// action.
     ///
     /// # Errors
-    /// Returns every receipt read error; an unreadable receipt store cannot admit a pair.
+    ///
+    /// Returns [`ReceiptStoreError`] when the store cannot be read. Treat the pair as held
+    /// then.
     pub fn find_unreleased_pair(
         &self,
         policy: PairExclusionPolicy,
@@ -1359,23 +1021,17 @@ impl ReceiptStore {
         sequence: i64,
         releases: &dyn SequenceReleases,
     ) -> Result<Option<SubmissionReceipt>, ReceiptStoreError> {
-        Ok(self.all()?.into_iter().find(|receipt| {
-            !source.is_empty()
-                && receipt.source == source
-                && receipt.sequence == sequence
-                && receipt.excludes_pair(policy, releases)
-        }))
+        Ok(self
+            .all()?
+            .into_iter()
+            .find(|receipt| holds_pair(receipt, policy, source, sequence, releases)))
     }
-    /// Opens (or creates) the receipt store for `profile_name` in the
-    /// OS-conventional profile directory.
-    ///
-    /// The file is located at `<canonical_data_root>/receipts/<profile_name>.json`.
-    /// If the file does not exist it is treated as an empty store.
+    /// [`Self::open_at`] in [`default_receipts_dir`].
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::Io`] if the receipts directory cannot be created.
-    /// - [`ReceiptStoreError::Json`] if an existing file contains invalid JSON.
+    /// As [`Self::open_at`], and [`ReceiptStoreError::Io`] when the platform names no data
+    /// directory.
     pub fn open(profile_name: &str) -> Result<Self, ReceiptStoreError> {
         let dir = default_receipts_dir().map_err(|e| ReceiptStoreError::Io {
             path: PathBuf::from("<receipts-dir>"),
@@ -1384,23 +1040,25 @@ impl ReceiptStore {
         Self::open_at(&dir, profile_name)
     }
 
-    /// Opens (or creates) the receipt store with an explicit directory path.
-    ///
-    /// The file is located at `<dir>/<profile_name>.json`.
-    /// Used in tests and for dependency-injection in the idempotent submit path.
+    /// Opens the store of a profile in `dir` and creates `dir` when it is missing.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::Io`] if `dir` cannot be created.
-    /// - [`ReceiptStoreError::Json`] if an existing file contains invalid JSON.
+    /// - [`ReceiptStoreError::InvalidName`] when `profile_name` is not safe as a path
+    ///   component. Nothing is created.
+    /// - [`ReceiptStoreError::Io`] when `dir` cannot be created or the file cannot be read.
+    /// - [`ReceiptStoreError::Json`] when the file is not valid or holds a receipt under a
+    ///   wrong key.
     pub fn open_at(dir: &Path, profile_name: &str) -> Result<Self, ReceiptStoreError> {
+        super::validate_path_component_ascii_safe(profile_name)
+            .map_err(|reason| ReceiptStoreError::InvalidName { reason })?;
         std::fs::create_dir_all(dir).map_err(|e| ReceiptStoreError::Io {
             path: dir.to_path_buf(),
             source: e,
         })?;
 
         let file_path = dir.join(format!("{profile_name}.json"));
-        let lock_path = lock_path_for(&file_path);
+        let lock_path = dir.join(format!("{profile_name}.json.lock"));
 
         let map = read_map(&file_path)?;
 
@@ -1418,33 +1076,23 @@ impl ReceiptStore {
         })
     }
 
-    /// Returns the stored receipt for `envelope_hash`, if any.
-    ///
-    /// Re-reads the store file first, so a receipt another process wrote is
-    /// visible.
+    /// The receipt with this key.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the internal lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] if the store
-    ///   file cannot be read.
+    /// Returns [`ReceiptStoreError`] when the store cannot be read. The caller must not take
+    /// that for an absent receipt.
     pub fn get(&self, envelope_hash: &str) -> Result<Option<SubmissionReceipt>, ReceiptStoreError> {
         let session = self.read_session()?;
         Ok(session.guard.map.get(envelope_hash).cloned())
     }
 
-    /// Returns the receipt whose `tx_hash` is `tx_hash`, if any.
-    ///
-    /// The transaction hash is the identity an agent holds after a timeout,
-    /// so this is how `stellar_transaction_status` and `tx status` reach the
-    /// record. The receipt comes from the map, so its status is the current
-    /// one however the index was built.
+    /// The receipt with this transaction hash. When several share it, a pending one is
+    /// returned first.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the internal lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] if the store
-    ///   file cannot be read.
+    /// As [`Self::get`].
     pub fn find_by_tx_hash(
         &self,
         tx_hash: &str,
@@ -1456,19 +1104,14 @@ impl ReceiptStore {
         Ok(session.guard.map.get(envelope_hash).cloned())
     }
 
-    /// Returns the `Pending` receipt holding `(source, sequence)`, if any.
+    /// The `Pending` receipt of this pair.
     ///
-    /// This helper reads only the ordinary pending-pair index. Checked mainnet
-    /// pair admission uses [`Self::find_unreleased_pair`] and
-    /// [`Self::begin_submission_to`] with [`PairExclusionPolicy::Checked`],
-    /// which exclude every receipt status until authenticated release evidence
-    /// clears that exact claimant.
+    /// It ignores releases and settled receipts, so do not decide from it whether a pair is
+    /// free; use [`Self::find_unreleased_pair`].
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the internal lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] if the store
-    ///   file cannot be read.
+    /// As [`Self::get`].
     pub fn find_pending_by_source_sequence(
         &self,
         source: &str,
@@ -1478,59 +1121,21 @@ impl ReceiptStore {
         Ok(find_pending_for_pair(&session.guard, source, sequence))
     }
 
-    /// Returns every receipt currently held, in unspecified order.
-    ///
-    /// Used by the operator-facing status verbs, which report on all of a
-    /// profile's outstanding submissions.
+    /// Every receipt, in no fixed order.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the internal lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] if the store
-    ///   file cannot be read.
+    /// As [`Self::get`].
     pub fn all(&self) -> Result<Vec<SubmissionReceipt>, ReceiptStoreError> {
         let session = self.read_session()?;
         Ok(session.guard.map.values().cloned().collect())
     }
 
-    /// Atomically inserts a `Pending` receipt for `envelope_hash` or returns the
-    /// existing entry.
-    ///
-    /// Winner/loser gate:
-    ///
-    /// - If no entry exists, inserts `Pending` (with `tx_hash`, `max_time`,
-    ///   `recorded_at_ledger`) and returns [`BeginOutcome::Winner`].  The
-    ///   caller MUST proceed to submit and then call [`Self::finalize`].
-    /// - If an entry already exists (any status), returns
-    ///   [`BeginOutcome::AlreadyPresent`].  The caller MUST NOT submit.
-    ///
-    /// The map update and file write happen under the same lock hold so that no
-    /// concurrent caller can observe the entry without the file also reflecting it.
-    /// The lock is not held across any I/O that could block for unbounded time.
+    /// [`Self::try_begin_to`] without payment destinations.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_core::profile::receipt::{BeginOutcome, ReceiptStore};
-    ///
-    /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
-    /// let store = ReceiptStore::open("default")?;
-    /// match store.try_begin("aabb...", "ccdd...", "GSOURCE", 7, 0, 100)? {
-    ///     BeginOutcome::Winner => { /* submit */ }
-    ///     BeginOutcome::AlreadyPresent(_r) => { /* return cached */ }
-    ///     _ => {}
-    /// }
-    /// # Ok(()) }
-    /// ```
+    /// As [`Self::try_begin_to`].
     pub fn try_begin(
         &self,
         envelope_hash: &str,
@@ -1551,15 +1156,20 @@ impl ReceiptStore {
         )
     }
 
-    /// The claim of [`Self::try_begin`] that also records complete payment
-    /// provenance, including a verified single SAC payment's C destination.
+    /// Records a submission unless its envelope is already recorded.
     ///
-    /// `destinations` is `None` without muxed payment or verified SAC provenance.
-    /// An existing receipt is returned unchanged.
+    /// It checks the envelope only, not the pair or the approval; use
+    /// [`Self::begin_submission_to`] for those. See [`BeginOutcome`] for what the caller must
+    /// do.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::try_begin`].
+    /// - [`ReceiptStoreError::WriterLocked`] when another writer keeps the lock.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] when the file cannot be
+    ///   read or written.
+    /// - [`ReceiptStoreError::MutexPoisoned`] after a panic in another thread.
+    ///
+    /// On any error the caller must not send.
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity and its destination are one atomic claim"
@@ -1576,7 +1186,6 @@ impl ReceiptStore {
     ) -> Result<BeginOutcome, ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        // Atomic check-and-insert under the lock.
         if let Some(existing) = session.guard.map.get(envelope_hash) {
             return Ok(BeginOutcome::AlreadyPresent(existing.clone()));
         }
@@ -1592,17 +1201,22 @@ impl ReceiptStore {
             recorded_at_ledger,
             None,
             destinations,
+            false,
         )?;
 
         Ok(BeginOutcome::Winner)
     }
 
-    /// Restores an absent receipt from a verified reservation after an operator
-    /// has checked `NOT_FOUND` beyond retention and acknowledged no value moved.
-    /// Existing matching receipts are returned without overwriting their state.
+    /// Restores a lost receipt from its reservation, as `Ambiguous`.
+    ///
+    /// The caller must take the values from the authenticated window store. A receipt that
+    /// already exists with the same identity is returned unchanged.
     ///
     /// # Errors
-    /// Returns a store error on read/write failure or a conflicting identity.
+    ///
+    /// - [`ReceiptStoreError::InvalidTransition`] when a receipt with this key has another
+    ///   identity.
+    /// - The errors of [`Self::try_begin_to`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the identity and provenance are restored together"
@@ -1626,7 +1240,7 @@ impl ReceiptStore {
                 || existing.recorded_at_ledger != recorded_at_ledger
             {
                 return Err(ReceiptStoreError::InvalidTransition {
-                    from: "conflicting identity",
+                    from: CONFLICTING_IDENTITY,
                     to: "recovered",
                 });
             }
@@ -1662,45 +1276,11 @@ impl ReceiptStore {
         Ok(receipt)
     }
 
-    /// Records a submission about to be sent, refusing exact replay, held
-    /// approval reuse, or an unresolved `(source, sequence)` claimant.
-    ///
-    /// The checks run under one write lock hold, in this order:
-    ///
-    /// 1. `envelope_hash`: an existing receipt for these exact bytes is the
-    ///    winner/loser gate, answered with
-    ///    [`BeginSubmissionOutcome::AlreadyPresent`] before approval or pair
-    ///    checks and without mutating persisted state.
-    /// 2. `approval_nonce`: another receipt holding the same nonce without
-    ///    confirmed carry lineage answers with
-    ///    [`BeginSubmissionOutcome::DuplicateApproval`].
-    /// 3. `(source, sequence)`: any receipt matching the pair that still
-    ///    excludes it under `policy` and `releases` answers with
-    ///    [`BeginSubmissionOutcome::DuplicateSequence`]. Under
-    ///    [`PairExclusionPolicy::Ordinary`], only unreleased `Pending`
-    ///    receipts exclude; under [`PairExclusionPolicy::Checked`], every
-    ///    status excludes until authenticated evidence releases that claimant.
-    ///
-    /// The order is load-bearing. Exact replay takes precedence over both
-    /// approval-holder and pair-exclusion refusals, and insertion happens only
-    /// after every check passes so a new submission never refuses itself.
-    ///
-    /// The replay identity is what the network enforces, so the refusal holds
-    /// whatever the fee or the byte layout: a rebuilt envelope for the same
-    /// intent picks up a fresh fee from live fee stats and hashes differently,
-    /// yet still cannot apply once the pending one has.
+    /// [`Self::begin_submission_to`] without approval, releases, or destinations.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
-    ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
-    ///   persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::begin_submission_to`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the claim binds its policy and complete transaction identity"
@@ -1727,14 +1307,11 @@ impl ReceiptStore {
         )
     }
 
-    /// Atomically reserves the submission identity and its approval nonce.
-    ///
-    /// The approval hold is durable before any bytes can leave. Concurrent
-    /// submissions using different source sequences still share this guard.
+    /// [`Self::begin_submission_to`] without releases or destinations.
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the identity cannot be read or persisted.
+    /// As [`Self::begin_submission_to`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity and approval are persisted atomically"
@@ -1763,12 +1340,11 @@ impl ReceiptStore {
         )
     }
 
-    /// Claims a receipt when every pending claimant at its pair has a committed sequence release.
-    /// Envelope and approval replay protection applies to released receipts too.
-    /// The caller holds the window guard before this method acquires the receipt guard.
+    /// [`Self::begin_submission_to`] without destinations.
     ///
     /// # Errors
-    /// Returns a receipt-store error when the claim cannot be read or persisted.
+    ///
+    /// As [`Self::begin_submission_to`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity and its release reader are one atomic claim"
@@ -1796,21 +1372,32 @@ impl ReceiptStore {
             approval_nonce,
             Some(releases),
             &PaymentDestinations::None,
+            false,
         )
     }
 
-    /// Claims a receipt as [`Self::begin_submission_releasing`] does and
-    /// records the original M or verified C destination on the new receipt.
+    /// Claims envelope, approval, and `(source, sequence)` pair for a submission.
     ///
-    /// `releases` of `None` admits no released claimant.
-    /// An approval nonce another receipt holds refuses as
-    /// [`BeginSubmissionOutcome::DuplicateApproval`] unless `releases`
-    /// confirms every such holder through
-    /// [`SequenceReleases::carries_approval`].
-    /// `destinations` records the envelope's complete payment provenance.
+    /// All checks and the write happen under one lock, in this order:
+    ///
+    /// 1. A receipt with this `envelope_hash` answers `AlreadyPresent`. It comes first, so a
+    ///    repeated call finds its own receipt and not a conflict with itself.
+    /// 2. A receipt with this approval answers `DuplicateApproval`, unless
+    ///    [`SequenceReleases::carries_approval`] confirms every such receipt. A released pair
+    ///    does not free the approval.
+    /// 3. A receipt that holds the pair under `policy` answers `DuplicateSequence`. The fee
+    ///    and the bytes do not matter, because a rebuilt envelope often has a new fee.
+    ///
+    /// Without `releases`, nothing counts as released. With them, the caller must hold the
+    /// lock of the window store during the call.
+    ///
+    /// `submitted` is the first value of [`SubmissionReceipt::submitted`]. Pass `true` when
+    /// signed material of the operation has already left the wallet. Otherwise a stop right
+    /// after the claim would leave a receipt that reads as unsent.
     ///
     /// # Errors
-    /// Returns a receipt-store error when the claim cannot be read or persisted.
+    ///
+    /// As [`Self::try_begin_to`]. On any error the caller must not send.
     #[allow(
         clippy::too_many_arguments,
         reason = "the receipt identity, its release reader and its destination are one atomic claim"
@@ -1827,6 +1414,7 @@ impl ReceiptStore {
         approval_nonce: Option<&str>,
         releases: Option<&dyn SequenceReleases>,
         destinations: &PaymentDestinations,
+        submitted: bool,
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         let releases = releases.unwrap_or(&NoSequenceReleases);
         let mut session = self.write_session()?;
@@ -1843,13 +1431,13 @@ impl ReceiptStore {
             return Ok(BeginSubmissionOutcome::DuplicateApproval(existing.clone()));
         }
 
-        if let Some(pending) = session.guard.map.values().find(|receipt| {
-            !source.is_empty()
-                && receipt.source == source
-                && receipt.sequence == sequence
-                && receipt.excludes_pair(policy, releases)
-        }) {
-            return Ok(BeginSubmissionOutcome::DuplicateSequence(pending.clone()));
+        if let Some(existing) = session
+            .guard
+            .map
+            .values()
+            .find(|receipt| holds_pair(receipt, policy, source, sequence, releases))
+        {
+            return Ok(BeginSubmissionOutcome::DuplicateSequence(existing.clone()));
         }
 
         insert_pending(
@@ -1863,19 +1451,19 @@ impl ReceiptStore {
             recorded_at_ledger,
             approval_nonce,
             destinations,
+            submitted,
         )?;
 
         Ok(BeginSubmissionOutcome::Recorded)
     }
 
-    /// Finds the submission that holds an approval, including an owed tombstone.
-    /// It returns the first holder only; the receipt gates use
-    /// [`Self::find_approval_holder`] and the claim applies the same check to
-    /// every holder.
+    /// A receipt that names this approval, whether or not it still blocks a claim.
+    ///
+    /// Use [`Self::find_approval_holder`] to decide whether the approval is free.
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the current file cannot be read.
+    /// As [`Self::get`].
     pub fn find_by_approval_nonce(
         &self,
         nonce: &str,
@@ -1886,13 +1474,11 @@ impl ReceiptStore {
             .find(|r| r.approval_nonce.as_deref() == Some(nonce)))
     }
 
-    /// Finds a submission that holds `nonce` and that `lineage` does not
-    /// confirm through [`SequenceReleases::carries_approval`]: the receipt a
-    /// new claim of the nonce would refuse on.
+    /// A receipt that would refuse a new claim of this approval.
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the current file cannot be read.
+    /// As [`Self::get`].
     pub fn find_approval_holder(
         &self,
         nonce: &str,
@@ -1904,23 +1490,20 @@ impl ReceiptStore {
             .find(|r| holds_approval(r, nonce, lineage)))
     }
 
-    /// Acknowledges a durably written approval tombstone.
+    /// Records that the approval store holds the approval as used.
+    ///
+    /// Call it only after that store has written the state to disk. Until then the receipt
+    /// shows that the write is still owed.
     ///
     /// # Errors
     ///
-    /// Returns a receipt-store error if the receipt is absent or cannot be persisted.
+    /// - [`ReceiptStoreError::InvalidTransition`] when the receipt is absent.
+    /// - The errors of [`Self::try_begin_to`].
     pub fn mark_approval_consumed(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
-        self.acknowledge_approval_consumption(envelope_hash)
-    }
-
-    fn acknowledge_approval_consumption(
-        &self,
-        envelope_hash: &str,
-    ) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
         let receipt = session.guard.map.get_mut(envelope_hash).ok_or(
             ReceiptStoreError::InvalidTransition {
-                from: "absent",
+                from: ABSENT_RECEIPT,
                 to: "approval_settled",
             },
         )?;
@@ -1928,48 +1511,11 @@ impl ReceiptStore {
         persist_locked(&mut session.guard)
     }
 
-    /// Updates or inserts a terminal receipt (upsert semantics).
-    ///
-    /// If an entry already exists for `envelope_hash`, its `status` and
-    /// `ledger` fields are updated.  If no entry exists, a minimal receipt is
-    /// inserted so that a winner's terminal status is never dropped when a
-    /// Pending row was lost (e.g. due to a failed `try_begin` persist).
-    ///
-    /// The upsert is performed under the mutex and the sidecar lock, and
-    /// persisted atomically (temp-file + fsync + rename) before both are
-    /// released.
-    ///
-    /// # Transition rule
-    ///
-    /// A receipt never returns to `Pending`, and a receipt whose outcome is
-    /// recorded as unknown (`Ambiguous`, `ClearedByOperator`) moves only to
-    /// `Success` or `Failed` ([`ReceiptStatus::is_definitive_outcome`]). The
-    /// rule checks statuses only; the caller holds the evidence for the
-    /// status it writes. A transition the rule refuses returns
-    /// [`ReceiptStoreError::InvalidTransition`] and leaves the receipt as it
-    /// stands; writing the status a receipt already holds is accepted and
-    /// refreshes its ledger.
-    ///
-    /// # Release evidence
-    ///
-    /// [`SubmissionReceipt::release_code`] stays consistent with the status:
-    /// writing `Ambiguous` keeps the evidence a receipt already carries, and
-    /// writing any other status drops it. [`Self::finalize_released`] and
-    /// [`Self::project_accounting_expiry`] set it, and the projection also
-    /// sets it on the receipt it reconstructs.
+    /// [`Self::finalize_to`] without payment destinations.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] if the transition is refused
-    ///   by the rule above.
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
-    ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::finalize_to`].
     pub fn finalize(
         &self,
         envelope_hash: &str,
@@ -1979,10 +1525,23 @@ impl ReceiptStore {
         self.finalize_to(envelope_hash, status, ledger, &PaymentDestinations::None)
     }
 
-    /// Finalizes a receipt, preserving provenance when an absent receipt is rebuilt.
+    /// Sets the status and ledger of a receipt.
+    ///
+    /// - `Reorged` is refused, also for an absent receipt. Among the finalization methods,
+    ///   only [`Self::finalize_reorged`] sets it, because it keeps the earlier ledger.
+    /// - No receipt returns to `Pending`.
+    /// - `Ambiguous` and `ClearedByOperator` change only to `Success` or `Failed`.
+    /// - `Success`, `Failed`, and `Reorged` do not change.
+    /// - Any other status that the receipt already has is accepted and sets the ledger again.
+    ///
+    /// The caller must have the evidence for the status; it is not checked here. An absent
+    /// receipt is created without transaction hash and pair, so that an outcome is not lost.
+    /// Only then are `destinations` used.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::finalize`].
+    ///
+    /// - [`ReceiptStoreError::InvalidTransition`] when these rules refuse the change.
+    /// - The errors of [`Self::try_begin_to`].
     pub fn finalize_to(
         &self,
         envelope_hash: &str,
@@ -1993,24 +1552,14 @@ impl ReceiptStore {
         self.finalize_with_release(envelope_hash, status, ledger, None, destinations)
     }
 
-    /// Records an observation on the receipt: the status becomes `Ambiguous`
-    /// and [`SubmissionReceipt::release_code`] carries `evidence`. The code
-    /// is display data and releases no reservation.
+    /// Sets the receipt to `Ambiguous` and records `evidence` for display.
     ///
-    /// Follows the transition rule of [`Self::finalize`]: a `Pending` receipt
-    /// and an `Ambiguous` one accept it, and a settled or cleared receipt
-    /// refuses it. The evidence is written once: a receipt that already
-    /// carries evidence keeps it. An absent receipt is inserted with the
-    /// minimal identity [`Self::finalize`] inserts; a caller that holds the
-    /// submission's identity records it first.
+    /// Earlier evidence stays, except that [`ReleaseEvidence::AccountingExpired`] replaces
+    /// it. Nothing is released.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::finalize`].
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::finalize_to`].
     pub fn finalize_released(
         &self,
         envelope_hash: &str,
@@ -2025,30 +1574,18 @@ impl ReceiptStore {
         )
     }
 
-    /// Projects an authenticated accounting expiry onto the receipt it names.
+    /// Writes a committed accounting expiry onto its receipt.
     ///
-    /// An absent receipt is reconstructed from the identity the projection
-    /// carries, recorded as `Ambiguous` and recovered from its reservation. A
-    /// `Pending` or `Ambiguous` receipt becomes `Ambiguous` with
-    /// [`ReleaseEvidence::AccountingExpired`]. A `ClearedByOperator`,
-    /// `Success`, `Failed` or `Reorged` receipt keeps its status and code.
-    /// Every receipt records the decision identifier in
-    /// [`SubmissionReceipt::settlement_decision_id`].
+    /// A `Pending` or `Ambiguous` receipt becomes `Ambiguous` with
+    /// [`ReleaseEvidence::AccountingExpired`]. A receipt in another status keeps it and only
+    /// gets the decision identifier. An absent receipt is rebuilt from the projection.
     ///
-    /// The receipt is display data. The caller reads the projection from
-    /// authenticated window state, and the receipt can be rebuilt from it.
+    /// A repeated call does not write again but still flushes the file. An earlier call can
+    /// have failed after its rename, before the change was durable.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
-    ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
-    ///   persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// The errors of [`Self::try_begin_to`].
     pub fn project_accounting_expiry(
         &self,
         projection: &AccountingExpiryProjection<'_>,
@@ -2066,7 +1603,7 @@ impl ReceiptStore {
                         || (receipt.status == ReceiptStatus::Ambiguous
                             && receipt.release_code == Some(ReleaseEvidence::AccountingExpired)))
                 {
-                    return Ok(());
+                    return confirm_durable(&session.guard);
                 }
                 if open {
                     receipt.status = ReceiptStatus::Ambiguous;
@@ -2107,36 +1644,20 @@ impl ReceiptStore {
         persist_locked(&mut session.guard)
     }
 
-    /// Replaces the receipt `projection` names with the receipt of its checked
-    /// decision.
+    /// Replaces a receipt with the result of a committed recovery decision.
     ///
-    /// Under the receipt write lock, a stored `ClearedByOperator` status and a
-    /// stored `approval_consumed = true` survive. A projection without a
-    /// destination keeps the stored destination. A receipt without provenance
-    /// takes the projection's authenticated value. Every other field comes from the projection. A merged
-    /// receipt equal to the stored one is not rewritten: the store confirms
-    /// the file and its directory durable
-    /// instead. Otherwise the receipt is replaced and the indexes rebuilt.
+    /// The projection overrides every earlier status except `ClearedByOperator`. A recorded
+    /// approval use stays, and so do stored destinations when the projection has none.
     ///
-    /// A checked projection takes precedence over reconciliation and
-    /// accounting expiry writes. The receipt stays display data and grants no
-    /// retry or settlement.
+    /// An equal receipt is not written again, but the file is still flushed. An earlier call
+    /// can have failed after its rename, before the change was durable.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] from `conflicting identity`
-    ///   if the projection carries a destination other than the stored one.
-    ///   Nothing is written.
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
-    ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read,
-    ///   persist or durability failure. A failure after the rename leaves the
-    ///   complete replacement readable.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`ReceiptStoreError::InvalidTransition`] when the projection names other
+    ///   destinations than the receipt. Nothing is written.
+    /// - The errors of [`Self::try_begin_to`]. When the last flush fails, the new receipt is
+    ///   already readable; call again.
     pub fn replace_checked(
         &self,
         projection: &CheckedReceiptProjection,
@@ -2151,7 +1672,7 @@ impl ReceiptStore {
                 && merged.destinations != existing.destinations
             {
                 return Err(ReceiptStoreError::InvalidTransition {
-                    from: "conflicting identity",
+                    from: CONFLICTING_IDENTITY,
                     to: "checked",
                 });
             }
@@ -2171,9 +1692,7 @@ impl ReceiptStore {
         persist_locked(&mut session.guard)
     }
 
-    /// The shared body of [`Self::finalize`] and [`Self::finalize_released`].
-    ///
-    /// `evidence` is `Some` only with `status == Ambiguous`.
+    /// `evidence` is `Some` only with `Ambiguous`.
     fn finalize_with_release(
         &self,
         envelope_hash: &str,
@@ -2184,17 +1703,10 @@ impl ReceiptStore {
     ) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        if let Some(existing) = session.guard.map.get(envelope_hash) {
-            check_transition(&existing.status, &status)?;
-        }
+        let stored = session.guard.map.get(envelope_hash);
+        check_transition(stored.map(|receipt| &receipt.status), &status)?;
         let keeps_evidence = status == ReceiptStatus::Ambiguous;
 
-        // Upsert: update existing entry or insert a minimal terminal receipt.
-        // Inserting is safe because terminal statuses carry no sub-fields that
-        // a Pending entry would have populated (tx_hash, max_time,
-        // recorded_at_ledger); the caller can always re-derive these from
-        // context if needed. A missing-entry-silent-noop would silently drop
-        // terminal status when a Pending row was lost after a failed persist.
         session
             .guard
             .map
@@ -2223,7 +1735,8 @@ impl ReceiptStore {
                 max_time: 0,
                 prior_ledger: None,
                 reorg_pending_at_ledger: None,
-                submitted: true, // upsert on finalize: sendTransaction has already been called
+                // Whether it was sent is unknown, so it counts as sent.
+                submitted: true,
                 approval_nonce: None,
                 approval_consumed: false,
                 recovered_from_reservation: false,
@@ -2237,42 +1750,22 @@ impl ReceiptStore {
         Ok(())
     }
 
-    /// Records the operator's release of a receipt the reconciliation pass
-    /// refuses or cannot finish.
+    /// Marks a receipt as cleared when its reservation has a time bound.
     ///
-    /// The accepted states are the ones [`ReceiptStatus::is_operator_clearable`]
-    /// names: any `Pending` receipt, and an `Ambiguous` one. A receipt that
-    /// records an outcome is refused, because it needs no acknowledgement.
+    /// Accepts what [`ReceiptStatus::is_operator_clearable`] accepts, also a receipt that was
+    /// never sent. A process can stop between the record and the send, and the receipt then
+    /// holds its pair.
     ///
-    /// An unsent `Pending` receipt is accepted as well as a sent one. A
-    /// submission the wallet recorded and then never sent — a process killed
-    /// between the two steps — holds its source account's sequence with
-    /// nothing else able to free it, and "the wallet never sent it and the
-    /// chain has never seen it" is the plainest case an operator can
-    /// acknowledge.
-    ///
-    /// This method reads the receipt and nothing else, so the chain-side half
-    /// of the rule belongs to the caller: `stellar-agent tx receipt clear`
-    /// asks the endpoint what became of the transaction and refuses a
-    /// `SUCCESS` or `FAILED` answer before it gets here, and refuses too when
-    /// the endpoint cannot answer at all. That caller also evaluates
-    /// [`ReceiptStatus::is_operator_clearable`] before it takes any other
-    /// step, so nothing is released and no row is written for a clear this
-    /// method will refuse.
+    /// The caller must have the operator's acknowledgement and must first ask the endpoint for
+    /// the outcome. It must refuse while the time bound is open. The bound and the kind of
+    /// reservation come from the authenticated window store, even when the receipt has no sent
+    /// mark.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt's status is
-    ///   not one the rule accepts.
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
-    ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
-    ///   persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`ReceiptStoreError::InvalidTransition`] when the receipt is absent or its status is
+    ///   not accepted.
+    /// - The errors of [`Self::try_begin_to`].
     pub fn clear_by_operator(
         &self,
         envelope_hash: &str,
@@ -2280,27 +1773,12 @@ impl ReceiptStore {
         self.clear_where(envelope_hash, ReceiptStatus::is_operator_clearable)
     }
 
-    /// Records the operator's clear of a receipt whose submission holds no
-    /// authenticated window reservation.
-    ///
-    /// The accepted states are the ones
-    /// [`ReceiptStatus::is_operator_clearable_without_hold`] names: the states
-    /// [`Self::clear_by_operator`] accepts and a `Failed` receipt. A `Failed`
-    /// status is no authenticated settlement: it can record an unauthenticated
-    /// endpoint report or an attempt that was never sent, so the operator's
-    /// acknowledgement is what closes such a receipt. The caller establishes
-    /// from the authenticated window that no reservation is held; this method
-    /// reads the receipt and nothing else.
+    /// [`Self::clear_by_operator`] for a receipt without a reservation, by the rule of
+    /// [`ReceiptStatus::is_operator_clearable_without_hold`].
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] if the receipt's status is
-    ///   not one the rule accepts.
-    /// - The store errors [`Self::clear_by_operator`] names.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::clear_by_operator`].
     pub fn clear_unheld_by_operator(
         &self,
         envelope_hash: &str,
@@ -2311,24 +1789,14 @@ impl ReceiptStore {
         )
     }
 
-    /// Records the operator's clear of a receipt whose submission holds an
-    /// authenticated window reservation with no execution bound.
+    /// [`Self::clear_by_operator`] for a reservation without a time bound, by the rule of
+    /// [`ReceiptStatus::is_clearable_with_unbounded_hold`].
     ///
-    /// The accepted states are the ones
-    /// [`ReceiptStatus::is_clearable_with_unbounded_hold`] names: every state
-    /// but `ClearedByOperator`. The caller establishes the untimed hold from
-    /// the authenticated window and holds both operator acknowledgements;
-    /// this method reads the receipt and nothing else.
+    /// The caller must also have both operator acknowledgements.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::InvalidTransition`] for an absent receipt or one
-    ///   already cleared.
-    /// - The store errors [`Self::clear_by_operator`] names.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::clear_by_operator`].
     pub fn clear_unbounded_by_operator(
         &self,
         envelope_hash: &str,
@@ -2339,8 +1807,6 @@ impl ReceiptStore {
         )
     }
 
-    /// Marks the receipt `ClearedByOperator` when `accepts` admits its
-    /// status.
     fn clear_where(
         &self,
         envelope_hash: &str,
@@ -2348,166 +1814,128 @@ impl ReceiptStore {
     ) -> Result<SubmissionReceipt, ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        let Some(existing) = session.guard.map.get(envelope_hash) else {
+        let Some(r) = session.guard.map.get_mut(envelope_hash) else {
             return Err(ReceiptStoreError::InvalidTransition {
-                from: "absent",
+                from: ABSENT_RECEIPT,
                 to: ReceiptStatus::ClearedByOperator.label(),
             });
         };
 
-        if !accepts(&existing.status) {
+        if !accepts(&r.status) {
             return Err(ReceiptStoreError::InvalidTransition {
-                from: existing.status.label(),
+                from: r.status.label(),
                 to: ReceiptStatus::ClearedByOperator.label(),
             });
         }
 
-        let cleared = {
-            let Some(r) = session.guard.map.get_mut(envelope_hash) else {
-                return Err(ReceiptStoreError::InvalidTransition {
-                    from: "absent",
-                    to: ReceiptStatus::ClearedByOperator.label(),
-                });
-            };
-            r.status = ReceiptStatus::ClearedByOperator;
-            r.ledger = None;
-            r.clone()
-        };
+        r.status = ReceiptStatus::ClearedByOperator;
+        r.ledger = None;
+        let cleared = r.clone();
 
         session.guard.rebuild_indexes();
         persist_locked(&mut session.guard)?;
         Ok(cleared)
     }
 
-    /// Demotes a previously-`Success` receipt to `Reorged`, preserving the
-    /// prior confirmation ledger in `prior_ledger`.
+    /// Changes a `Success` receipt to `Reorged` and keeps its ledger in `prior_ledger`.
     ///
-    /// Callers invoke this when `getTransaction` returns `NOT_FOUND` for a
-    /// receipt that was previously recorded as `Success` AND `get_health`
-    /// confirms the prior confirmation ledger is still within the live retention
-    /// window (i.e. the eviction is plausibly a genuine re-org, not a
-    /// retention-drop).
+    /// Call it only after a second miss at a later ledger, while the endpoint's history still
+    /// covers the confirmed ledger. Otherwise the transaction can simply be out of history.
     ///
-    /// The transition records:
-    /// - `status` → `Reorged`
-    /// - `ledger` → `None` (the confirmed ledger was rewound)
-    /// - `prior_ledger` → the ledger from the former `Success` state
-    ///
-    /// # Success-only guard
-    ///
-    /// Only receipts with `status == Success` are demotable to `Reorged`.
-    /// If the entry is missing **or** has any other status (`Pending`, `Failed`,
-    /// `Ambiguous`, already `Reorged`), this method is a **clean no-op** —
-    /// it returns `Ok(())` without modifying the store.  This ensures that
-    /// already-terminal non-Success states cannot be corrupted by a stale
-    /// reconciliation call.
+    /// A receipt that is absent or in another status stays as it is, without an error. For one
+    /// that is already `Reorged`, the file is flushed again, because the earlier call can have
+    /// failed after its rename.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::try_begin_to`].
     pub fn finalize_reorged(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        // Determine whether the entry is Success and capture the prior ledger
-        // before taking a mutable reference (borrow-split to allow persist_locked).
-        let prior = match session.guard.map.get(envelope_hash) {
-            Some(r) if r.status == ReceiptStatus::Success => r.ledger,
-            // Non-Success or missing: no-op.
-            _ => return Ok(()),
+        let Some(r) = session.guard.map.get_mut(envelope_hash) else {
+            return Ok(());
         };
-
-        // Apply the demotion.
-        if let Some(r) = session.guard.map.get_mut(envelope_hash) {
-            r.prior_ledger = prior;
-            r.status = ReceiptStatus::Reorged;
-            r.ledger = None;
+        match r.status {
+            ReceiptStatus::Success => {}
+            ReceiptStatus::Reorged => return confirm_durable(&session.guard),
+            _ => return Ok(()),
         }
+        r.prior_ledger = r.ledger;
+        r.status = ReceiptStatus::Reorged;
+        r.ledger = None;
 
         persist_locked(&mut session.guard)
     }
 
-    /// Marks the receipt for `envelope_hash` as submitted (sets `submitted = true`).
+    /// Marks a `Pending` receipt as submitted. Call it before the first send, and do not send
+    /// when it fails.
     ///
-    /// The mark records that the envelope may have left the wallet. A
-    /// submission path sets it after recording the receipt and **before** its
-    /// first `sendTransaction` call, and whenever it learns the envelope may
-    /// have reached the network by other means, so that crash-recovery can
-    /// distinguish "Pending but never sent" (safe to abandon) from "Pending and
-    /// possibly on the network" (must be polled / cannot be abandoned).
+    /// Another process can remove, clear, or settle the receipt before the send. Its sequence
+    /// may then be free for a rebuilt payment, and a send could pay twice. A path that has already exposed signed material uses
+    /// [`Self::mark_submitted_after_exposure`].
     ///
-    /// If the entry does not exist or is already in a terminal state, this is a
-    /// clean no-op.
+    /// A repeated mark is accepted and flushes the file again.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// - [`ReceiptStoreError::InvalidTransition`] when the receipt is absent or not `Pending`.
+    /// - The errors of [`Self::try_begin_to`].
     pub fn mark_submitted(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
-        let mut session = self.write_session()?;
-
-        let should_update = matches!(
-            session.guard.map.get(envelope_hash),
-            Some(r) if !r.submitted
-        );
-
-        if should_update {
-            if let Some(r) = session.guard.map.get_mut(envelope_hash) {
-                r.submitted = true;
-            }
-            persist_locked(&mut session.guard)?;
-        }
-
-        Ok(())
+        self.mark_submitted_where(envelope_hash, |status| *status == ReceiptStatus::Pending)
     }
 
-    /// Removes a `Pending` receipt that was never submitted to the network.
+    /// Marks a receipt in any status as submitted, because its envelope may already have left
+    /// the wallet.
     ///
-    /// Only receipts with `status == Pending` AND `submitted == false` are
-    /// eligible for removal.  If the entry does not exist, is non-Pending, or
-    /// has `submitted == true`, this is a clean no-op — the receipt is preserved.
-    ///
-    /// # Design invariant
-    ///
-    /// `submitted == false` means `send_transaction` was never called, so there
-    /// is no double-apply risk: the inner transaction was never exposed to the
-    /// network.  Removing the receipt allows a subsequent call for the same key
-    /// to re-enter as winner and retry (e.g. after a transient signing failure).
-    ///
-    /// `submitted == true` means the transaction MAY have reached the network;
-    /// removing the receipt would silently lose the crash-recovery anchor.
-    /// This method refuses to remove such entries.
+    /// It does not permit a send. The receipt may have been cleared or settled meanwhile, and
+    /// it must not read as unsent.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
+    /// - [`ReceiptStoreError::InvalidTransition`] when the receipt is absent.
+    /// - The errors of [`Self::try_begin_to`].
+    pub fn mark_submitted_after_exposure(
+        &self,
+        envelope_hash: &str,
+    ) -> Result<(), ReceiptStoreError> {
+        self.mark_submitted_where(envelope_hash, |_| true)
+    }
+
+    fn mark_submitted_where(
+        &self,
+        envelope_hash: &str,
+        accepts: fn(&ReceiptStatus) -> bool,
+    ) -> Result<(), ReceiptStoreError> {
+        let refused = |from| ReceiptStoreError::InvalidTransition {
+            from,
+            to: SUBMITTED_MARK,
+        };
+        let mut session = self.write_session()?;
+
+        let receipt = session
+            .guard
+            .map
+            .get_mut(envelope_hash)
+            .ok_or(refused(ABSENT_RECEIPT))?;
+        if !accepts(&receipt.status) {
+            return Err(refused(receipt.status.label()));
+        }
+        if receipt.submitted {
+            return confirm_durable(&session.guard);
+        }
+        receipt.submitted = true;
+        persist_locked(&mut session.guard)
+    }
+
+    /// Removes a `Pending` receipt that is not marked as submitted, so that the same envelope
+    /// can be tried again.
     ///
-    /// # Panics
+    /// Any other receipt stays, without an error. A marked one may be on the network, and
+    /// without it the wallet could pay a second time.
     ///
-    /// Never panics.
+    /// # Errors
     ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_core::profile::receipt::{BeginOutcome, ReceiptStore};
-    ///
-    /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
-    /// let store = ReceiptStore::open("default")?;
-    /// // Winner path: try_begin sets submitted=false.
-    /// // If signing fails before sendTransaction, abandon the Pending entry
-    /// // so a retry can be winner again.
-    /// store.abandon_pre_submit("aabb...")?;
-    /// # Ok(()) }
-    /// ```
+    /// As [`Self::try_begin_to`].
     pub fn abandon_pre_submit(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
@@ -2525,30 +1953,16 @@ impl ReceiptStore {
         Ok(())
     }
 
-    /// Removes a `Pending` receipt marked submitted whose transaction no
-    /// `sendTransaction` attempt carried.
+    /// Removes a `Pending` receipt that is marked as submitted although no send started.
     ///
-    /// The submit layer marks a receipt submitted immediately before the first
-    /// send attempt. When the send-by instant has passed by then, no attempt
-    /// starts and the bytes never leave the wallet, so the receipt holds a
-    /// sequence for a transaction that does not exist. Only a receipt with
-    /// `status == Pending`, `submitted == true` and no recorded approval
-    /// consumption is removed; every other entry, and an unknown hash, is a
-    /// clean no-op. [`Self::abandon_pre_submit`] remains the removal for a
-    /// receipt not yet marked submitted.
-    ///
-    /// The caller is the only party that knows no attempt started; a receipt
-    /// whose transaction may have reached the network must never be passed
-    /// here.
+    /// This happens when the send deadline passes between the mark and the first send. Only
+    /// the caller can know it. For a transaction that may have reached the network, the call
+    /// would remove the protection against a second payment. A receipt with a recorded
+    /// approval use stays, without an error.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::try_begin_to`].
     pub fn abandon_unsent(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
@@ -2566,26 +1980,15 @@ impl ReceiptStore {
         Ok(())
     }
 
-    /// Records the RPC `latest_ledger` at which the first `NOT_FOUND` re-org
-    /// check was observed for a `Success` receipt.
+    /// Records the first miss of a confirmed transaction; see
+    /// [`SubmissionReceipt::reorg_pending_at_ledger`].
     ///
-    /// Sets `reorg_pending_at_ledger = Some(latest_ledger_at_first_miss)` only
-    /// when the entry exists and currently has `status == Success` and
-    /// `reorg_pending_at_ledger == None`.  If the entry is missing, non-Success,
-    /// or already has a first-miss recorded, this is a clean no-op — idempotent.
-    ///
-    /// The stored value is used by `reconcile_receipt` (in `stellar-agent-network`) to require that at least
-    /// one ledger has closed between the first and second `NOT_FOUND` before
-    /// demoting to `Reorged`, reducing false positives from read-replica lag.
+    /// An earlier miss stays recorded. A receipt that is absent or not `Success` stays as it
+    /// is, without an error.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::try_begin_to`].
     pub fn mark_reorg_pending(
         &self,
         envelope_hash: &str,
@@ -2593,80 +1996,56 @@ impl ReceiptStore {
     ) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        let should_update = matches!(
-            session.guard.map.get(envelope_hash),
-            Some(r) if r.status == ReceiptStatus::Success && r.reorg_pending_at_ledger.is_none()
-        );
-
-        if should_update {
-            if let Some(r) = session.guard.map.get_mut(envelope_hash) {
-                r.reorg_pending_at_ledger = Some(latest_ledger_at_first_miss);
-            }
+        if let Some(r) = session.guard.map.get_mut(envelope_hash)
+            && r.status == ReceiptStatus::Success
+            && r.reorg_pending_at_ledger.is_none()
+        {
+            r.reorg_pending_at_ledger = Some(latest_ledger_at_first_miss);
             persist_locked(&mut session.guard)?;
         }
 
         Ok(())
     }
 
-    /// Clears the `reorg_pending_at_ledger` anchor on a `Success` receipt.
+    /// Forgets the first miss after the endpoint found the transaction again. A later single
+    /// miss would otherwise count as the second one.
     ///
-    /// Called by `reconcile_receipt` when `getTransaction` returns `SUCCESS`
-    /// for a receipt that had a first-miss anchor set by [`ReceiptStore::mark_reorg_pending`].
-    /// Clearing the anchor resets the 2-poll confirmation window so that a
-    /// future transient miss does not reuse a stale anchor and prematurely
-    /// demote to `Reorged`.
-    ///
-    /// No-op when:
-    /// - The entry does not exist.
-    /// - The entry is not `Success`.
-    /// - `reorg_pending_at_ledger` is already `None`.
+    /// A receipt that is absent or not `Success` stays as it is, without an error.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// As [`Self::try_begin_to`].
     pub fn clear_reorg_pending(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        let should_update = matches!(
-            session.guard.map.get(envelope_hash),
-            Some(r) if r.status == ReceiptStatus::Success && r.reorg_pending_at_ledger.is_some()
-        );
-
-        if should_update {
-            if let Some(r) = session.guard.map.get_mut(envelope_hash) {
-                r.reorg_pending_at_ledger = None;
-            }
+        if let Some(r) = session.guard.map.get_mut(envelope_hash)
+            && r.status == ReceiptStatus::Success
+            && r.reorg_pending_at_ledger.is_some()
+        {
+            r.reorg_pending_at_ledger = None;
             persist_locked(&mut session.guard)?;
         }
 
         Ok(())
     }
 
-    /// Returns the path to the backing JSON file (for tests and diagnostics).
+    /// Path of the store file.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
+    /// Returns [`ReceiptStoreError::MutexPoisoned`] after a panic in another thread.
     pub fn file_path(&self) -> Result<PathBuf, ReceiptStoreError> {
         Ok(self.lock()?.file_path.clone())
     }
 
-    /// Returns the path to the sidecar advisory-lock file (for tests and
-    /// diagnostics).
+    /// Path of the sidecar lock file.
     ///
     /// # Errors
     ///
-    /// - [`ReceiptStoreError::MutexPoisoned`] if the internal lock is poisoned.
+    /// Returns [`ReceiptStoreError::MutexPoisoned`] after a panic in another thread.
     pub fn lock_file_path(&self) -> Result<PathBuf, ReceiptStoreError> {
         Ok(self.lock()?.lock_path.clone())
     }
-
-    // ── Private ──────────────────────────────────────────────────────────────
 
     fn lock(&self) -> Result<MutexGuard<'_, StoreState>, ReceiptStoreError> {
         self.state
@@ -2674,9 +2053,8 @@ impl ReceiptStore {
             .map_err(|_| ReceiptStoreError::MutexPoisoned)
     }
 
-    /// Opens a mutating operation: in-process guard, sidecar lock with bounded
-    /// retry, then the file re-read so the mutation is applied to the state
-    /// every process shares.
+    /// The file is read after the lock is taken, so a change never overwrites what another
+    /// process wrote.
     fn write_session(&self) -> Result<Session<'_>, ReceiptStoreError> {
         let mut guard = self.lock()?;
         if let Some(parent) = guard.lock_path.parent() {
@@ -2685,11 +2063,7 @@ impl ReceiptStore {
                 source: e,
             })?;
         }
-        let lock = ReceiptStoreLock::acquire_with_retry(
-            &guard.lock_path,
-            RECEIPT_LOCK_ATTEMPTS,
-            RECEIPT_LOCK_BACKOFF,
-        )?;
+        let lock = ReceiptStoreLock::acquire_with_retry(&guard.lock_path)?;
         refresh_locked(&mut guard)?;
         Ok(Session {
             guard,
@@ -2697,9 +2071,6 @@ impl ReceiptStore {
         })
     }
 
-    /// Opens a read-only operation: in-process guard and the file re-read. No
-    /// sidecar lock is taken; the file is only ever replaced by an atomic
-    /// rename, so a reader observes one whole version of it.
     fn read_session(&self) -> Result<Session<'_>, ReceiptStoreError> {
         let mut guard = self.lock()?;
         refresh_locked(&mut guard)?;
@@ -2707,7 +2078,6 @@ impl ReceiptStore {
     }
 }
 
-/// Re-reads the store file into the guarded state and rebuilds the indexes.
 fn refresh_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptStoreError> {
     let map = read_map(&guard.file_path)?;
     guard.map = map;
@@ -2715,10 +2085,6 @@ fn refresh_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptS
     Ok(())
 }
 
-/// Returns the `Pending` receipt holding `(source, sequence)`, if any.
-///
-/// An empty `source` matches nothing: it marks a receipt whose replay identity
-/// was not recorded, and such a receipt must not stand in for another's.
 fn find_pending_for_pair(
     state: &StoreState,
     source: &str,
@@ -2730,16 +2096,9 @@ fn find_pending_for_pair(
     let envelope_hash = state
         .by_source_sequence
         .get(&(source.to_owned(), sequence))?;
-    let receipt = state.map.get(envelope_hash)?;
-    // The index holds pending receipts only; the status check restates that
-    // rather than relying on it.
-    (receipt.status == ReceiptStatus::Pending).then(|| receipt.clone())
+    state.map.get(envelope_hash).cloned()
 }
 
-/// Inserts a fresh `Pending` receipt, rebuilds the indexes, and persists.
-///
-/// Persisting under the same lock hold means no reader sees an in-memory entry
-/// without the file also reflecting it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the receipt identity and approval are persisted atomically"
@@ -2755,6 +2114,7 @@ fn insert_pending(
     recorded_at_ledger: u32,
     approval_nonce: Option<&str>,
     destinations: &PaymentDestinations,
+    submitted: bool,
 ) -> Result<(), ReceiptStoreError> {
     let receipt = SubmissionReceipt {
         unsigned_envelope_sha256: unsigned_identity.map(|hash| crate::hex::encode(&hash)),
@@ -2771,7 +2131,7 @@ fn insert_pending(
         max_time,
         prior_ledger: None,
         reorg_pending_at_ledger: None,
-        submitted: false,
+        submitted,
         approval_nonce: approval_nonce.map(str::to_owned),
         approval_consumed: false,
         recovered_from_reservation: false,
@@ -2785,61 +2145,44 @@ fn insert_pending(
     persist_locked(guard)
 }
 
-/// Applies the [`ReceiptStore::finalize`] transition rule.
-fn check_transition(from: &ReceiptStatus, to: &ReceiptStatus) -> Result<(), ReceiptStoreError> {
-    if from == to {
-        return Ok(());
-    }
-    let allowed = if *to == ReceiptStatus::Pending {
-        // A submission that has been recorded never becomes un-recorded.
-        false
-    } else {
-        match from {
-            // A receipt that has not settled yet accepts any recorded outcome.
-            ReceiptStatus::Pending => true,
-            // An unknown outcome moves only to a settled outcome.
-            ReceiptStatus::Ambiguous | ReceiptStatus::ClearedByOperator => {
-                to.is_definitive_outcome()
-            }
-            // A recorded outcome stands; a re-org demotion has its own
-            // entry point, which carries the prior ledger this one would drop.
-            ReceiptStatus::Success | ReceiptStatus::Failed { .. } | ReceiptStatus::Reorged => false,
+fn check_transition(
+    from: Option<&ReceiptStatus>,
+    to: &ReceiptStatus,
+) -> Result<(), ReceiptStoreError> {
+    let allowed = match from {
+        // This change would lose the earlier ledger; `finalize_reorged` keeps it.
+        _ if *to == ReceiptStatus::Reorged => false,
+        None => true,
+        Some(from) if from == to => true,
+        Some(_) if *to == ReceiptStatus::Pending => false,
+        Some(ReceiptStatus::Pending) => true,
+        Some(ReceiptStatus::Ambiguous | ReceiptStatus::ClearedByOperator) => {
+            to.is_definitive_outcome()
+        }
+        Some(ReceiptStatus::Success | ReceiptStatus::Failed { .. } | ReceiptStatus::Reorged) => {
+            false
         }
     };
     if allowed {
         Ok(())
     } else {
         Err(ReceiptStoreError::InvalidTransition {
-            from: from.label(),
+            from: from.map_or(ABSENT_RECEIPT, ReceiptStatus::label),
             to: to.label(),
         })
     }
 }
 
-/// Persists the current in-memory map to the backing file atomically.
+/// Writes the map to a temporary file, flushes it, and renames it over the store file.
 ///
-/// Writes to a temp file in the same directory, calls `sync_all` to flush
-/// kernel buffers to durable storage, then renames over the destination.
-///
-/// The `sync_all` call is critical for the crash-recovery invariant: the
-/// Pending receipt MUST be durable before `submit_transaction_idempotent`
-/// calls `sendTransaction`.  Without it, a power-loss between the write and
-/// the rename can silently lose the Pending row; a fresh-process invocation
-/// then has no stale-Pending guard and resubmits → double-apply window for
-/// envelopes with `max_time == 0`.
-///
-/// Note: `profile::loader::save` uses the same temp+rename pattern but omits
-/// `sync_all` because profile TOML files are not crash-recovery-critical
-/// (a lost profile write is a nuisance; a lost receipt is a safety invariant
-/// violation).  Consistency is intentionally asymmetric here.
-///
-/// Must be called with the guard already held.
+/// The flush must come before the rename and the return before any send. Otherwise a power
+/// loss could drop the receipt of a sent payment, and the wallet could pay again.
 fn persist_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptStoreError> {
     #[cfg(test)]
     tests::PERSIST_CALLS.set(tests::PERSIST_CALLS.get() + 1);
     let json = serde_json::to_string_pretty(&guard.map).map_err(|_| ReceiptStoreError::Json {
         path: guard.file_path.clone(),
-        detail: "could not be serialised".to_owned(),
+        detail: "could not be serialized".to_owned(),
     })?;
 
     let dir = guard
@@ -2859,9 +2202,6 @@ fn persist_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptS
             source: e,
         })?;
 
-    // Flush to durable storage before rename.  This ensures the Pending entry
-    // is on-disk before sendTransaction is called, making stale-Pending
-    // crash-recovery reliable (see module-level doc).
     tmp.as_file()
         .sync_all()
         .map_err(|e| ReceiptStoreError::Io {
@@ -2902,8 +2242,10 @@ fn persist_locked(guard: &mut MutexGuard<'_, StoreState>) -> Result<(), ReceiptS
     Ok(())
 }
 
-/// Confirms that the stored file and its directory are durable without
-/// rewriting the file.
+/// Flushes the stored file without a rewrite.
+///
+/// A repeated change must call it before it reports success, because the earlier write can
+/// have failed after its rename.
 fn confirm_durable(guard: &StoreState) -> Result<(), ReceiptStoreError> {
     open_for_flush(&guard.file_path)
         .and_then(|file| file.sync_all())
@@ -2918,15 +2260,10 @@ fn confirm_durable(guard: &StoreState) -> Result<(), ReceiptStoreError> {
     sync_directory(dir)
 }
 
-/// Opens the existing store file for a flush, without creating, truncating,
-/// or writing it.
+/// Opens the store file for a flush without changing it.
 ///
-/// On Windows the handle carries write access: `sync_all` calls
-/// `FlushFileBuffers`, which refuses a handle without `GENERIC_WRITE` with
-/// `ERROR_ACCESS_DENIED`. The default share mode admits concurrent readers
-/// and a later rename over the file. On every other platform the handle is
-/// read-only: `fsync` accepts a read-only descriptor, so an owner-read-only
-/// store file stays confirmable.
+/// Windows needs write access for a flush. Elsewhere read access is enough, so a
+/// read-only store file can be flushed too.
 fn open_for_flush(file_path: &Path) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -2935,7 +2272,7 @@ fn open_for_flush(file_path: &Path) -> io::Result<std::fs::File> {
     options.open(file_path)
 }
 
-/// Syncs the store directory, so a completed rename survives a crash.
+/// Makes a completed rename survive a crash. Does nothing outside Unix.
 fn sync_directory(dir: &Path) -> Result<(), ReceiptStoreError> {
     #[cfg(test)]
     if tests::DIRECTORY_SYNC_FAILS.get() {
@@ -2956,19 +2293,12 @@ fn sync_directory(dir: &Path) -> Result<(), ReceiptStoreError> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Directory helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the OS-conventional receipts directory.
-///
-/// `<canonical_data_root>/receipts` — see
-/// [`crate::profile::schema::canonical_data_root`] for the per-platform root.
+/// Default directory of the receipt files: `receipts` under
+/// [`crate::profile::schema::canonical_data_root`].
 ///
 /// # Errors
 ///
-/// Returns an [`io::Error`] when the platform directories library cannot
-/// determine the user's data directory (rare; typically means `$HOME` is unset).
+/// Returns an [`io::Error`] when the platform names no data directory.
 pub fn default_receipts_dir() -> Result<PathBuf, io::Error> {
     crate::profile::schema::canonical_data_root()
         .map(|root| root.join("receipts"))
@@ -2976,10 +2306,6 @@ pub fn default_receipts_dir() -> Result<PathBuf, io::Error> {
             io::Error::other("could not determine OS-conventional data directory for stellar-agent")
         })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -3124,17 +2450,19 @@ mod tests {
         assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), bytes);
     }
 
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            BEFORE_RENAME_FAILS.set(false);
+            DIRECTORY_SYNC_FAILS.set(false);
+        }
+    }
+
     /// A directory-sync failure after the rename leaves the complete
     /// replacement readable and refuses. An equal replacement keeps refusing
     /// while the sync fails, then confirms durability without a rewrite.
     #[test]
     fn replace_checked_retries_postrename_sync_failure() {
-        struct Disarm;
-        impl Drop for Disarm {
-            fn drop(&mut self) {
-                DIRECTORY_SYNC_FAILS.set(false);
-            }
-        }
         let (_dir, store) = open_temp_store();
         let projection = checked(
             ReceiptStatus::Failed {
@@ -3166,7 +2494,7 @@ mod tests {
     /// refuses as a conflicting identity and writes nothing.
     #[test]
     fn replace_checked_keeps_the_stored_destination() {
-        const MUXED: &str = "MA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAAAAAAAAAPCICBKU";
+        let muxed = destination_muxed(0);
         let (_dir, store) = open_temp_store();
         store
             .begin_submission_to(
@@ -3179,14 +2507,15 @@ mod tests {
                 90,
                 None,
                 None,
-                &PaymentDestinations::Single(MUXED.to_owned()),
+                &PaymentDestinations::Single(muxed.clone()),
+                false,
             )
             .unwrap();
         let projection = checked(ReceiptStatus::Success, Some(120));
         store.replace_checked(&projection).unwrap();
         assert_eq!(
             store.get(HASH_A).unwrap().unwrap().destinations,
-            PaymentDestinations::Single(MUXED.to_owned())
+            PaymentDestinations::Single(muxed)
         );
         let bytes = std::fs::read(store.file_path().unwrap()).unwrap();
         let mut other = projection;
@@ -3201,28 +2530,49 @@ mod tests {
         assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), bytes);
     }
 
+    /// A recovery that names the stored envelope hash with another transaction
+    /// hash refuses as a conflicting identity and writes nothing.
+    #[test]
+    fn recover_from_reservation_refuses_another_transaction_hash() {
+        const MAX_TIME: u64 = 1_700;
+        const RECORDED_AT_LEDGER: u32 = 90;
+        let (_dir, store) = open_temp_store();
+        store
+            .try_begin(
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                MAX_TIME,
+                RECORDED_AT_LEDGER,
+            )
+            .unwrap();
+        let bytes = std::fs::read(store.file_path().unwrap()).unwrap();
+        assert!(matches!(
+            store.recover_from_reservation(
+                HASH_A,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                MAX_TIME,
+                RECORDED_AT_LEDGER,
+                &PaymentDestinations::None,
+            ),
+            Err(ReceiptStoreError::InvalidTransition {
+                from: "conflicting identity",
+                to: "recovered",
+            })
+        ));
+        assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), bytes);
+    }
+
     /// A failure immediately before or after the rename preserves the
     /// destination across a restart and repeated checked replacements.
     #[test]
     fn replace_checked_destination_survives_rename_failures() {
-        struct Disarm;
-        impl Drop for Disarm {
-            fn drop(&mut self) {
-                BEFORE_RENAME_FAILS.set(false);
-                DIRECTORY_SYNC_FAILS.set(false);
-            }
-        }
         for id in [None, Some(0), Some(17)] {
             for after_rename in [false, true] {
-                let destination = id.map(|id| {
-                    format!(
-                        "{}",
-                        stellar_strkey::ed25519::MuxedAccount {
-                            ed25519: [0xb7; 32],
-                            id,
-                        }
-                    )
-                });
+                let destination = id.map(destination_muxed);
                 let (dir, store) = open_temp_store();
                 store
                     .begin_submission_to(
@@ -3239,6 +2589,7 @@ mod tests {
                             .clone()
                             .map(PaymentDestinations::Single)
                             .unwrap_or_default(),
+                        false,
                     )
                     .unwrap();
                 let before = std::fs::read(store.file_path().unwrap()).unwrap();
@@ -3393,6 +2744,24 @@ mod tests {
                 .contains("the store has a missing field or a field of the wrong type or value"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn receipt_under_another_envelope_hash_refuses_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("receipts.json");
+        let receipts = HashMap::from([(HASH_B, test_receipt())]);
+        std::fs::write(&file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+
+        let error = read_map(&file).unwrap_err();
+        for hash in [HASH_A, HASH_B] {
+            stellar_agent_test_support::rejected_value::assert_no_marker(&error, hash);
+        }
+        assert!(matches!(
+            error,
+            ReceiptStoreError::Json { detail, .. }
+                if detail == "holds a receipt under another envelope hash"
+        ));
     }
 
     #[test]
@@ -3603,7 +2972,6 @@ mod tests {
         store
             .finalize(HASH_A, ReceiptStatus::Success, Some(1))
             .unwrap();
-        // HASH_B is still Pending
         let rb = store.get(HASH_B).unwrap().unwrap();
         assert_eq!(rb.status, ReceiptStatus::Pending);
         let ra = store.get(HASH_A).unwrap().unwrap();
@@ -3618,11 +2986,9 @@ mod tests {
     #[test]
     fn finalize_unknown_hash_upserts_terminal_receipt() {
         let (_dir, store) = open_temp_store();
-        // No prior try_begin.
         store
             .finalize(HASH_A, ReceiptStatus::Success, Some(42))
             .unwrap();
-        // Upsert: a receipt now exists.
         let receipt = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(receipt.status, ReceiptStatus::Success);
         assert_eq!(receipt.ledger, Some(42));
@@ -3631,7 +2997,8 @@ mod tests {
         assert_eq!(receipt.recorded_at_ledger, 0);
     }
 
-    /// `ReceiptStatus::is_terminal()` correctly classifies each variant.
+    /// `ReceiptStatus::is_terminal()` classifies `Pending`, `Success`, `Failed`,
+    /// `Ambiguous`, and `Reorged`.
     #[test]
     fn receipt_status_is_terminal_classifications() {
         assert!(!ReceiptStatus::Pending.is_terminal());
@@ -3719,7 +3086,6 @@ mod tests {
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
             .unwrap();
 
-        // Initially false after try_begin.
         let before = store.get(HASH_A).unwrap().unwrap();
         assert!(!before.submitted, "try_begin must create submitted=false");
 
@@ -3730,50 +3096,121 @@ mod tests {
             after.submitted,
             "mark_submitted must flip submitted to true"
         );
-        // Status remains Pending — mark_submitted does not alter status.
+        // Status remains Pending: mark_submitted does not alter status.
         assert_eq!(after.status, ReceiptStatus::Pending);
     }
 
-    /// `mark_submitted` on an unknown hash is a clean no-op.
+    /// `mark_submitted` refuses an unknown hash and records nothing. Success
+    /// would be wrong here: the caller sends next, and that send would have no
+    /// receipt.
     #[test]
-    fn mark_submitted_unknown_hash_is_noop() {
+    fn mark_submitted_refuses_an_unknown_hash() {
         let (_dir, store) = open_temp_store();
-        // Must not error.
-        store.mark_submitted(HASH_A).unwrap();
-        // Still absent.
+        assert!(matches!(
+            store.mark_submitted(HASH_A),
+            Err(ReceiptStoreError::InvalidTransition {
+                from: "absent",
+                to: "submitted"
+            })
+        ));
         assert!(store.get(HASH_A).unwrap().is_none());
     }
 
-    /// `mark_submitted` on an already-submitted receipt is idempotent.
-    #[test]
-    fn mark_submitted_idempotent() {
-        let (_dir, store) = open_temp_store();
-        store
-            .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
-            .unwrap();
-        store.mark_submitted(HASH_A).unwrap();
-        // Second call must not error.
-        store.mark_submitted(HASH_A).unwrap();
-        let r = store.get(HASH_A).unwrap().unwrap();
-        assert!(r.submitted);
+    /// Runs `write` with a failing directory sync, so its first write renames
+    /// the file and then fails. The repeated `write` finds the state it wants
+    /// and still fails while the sync does. Once the sync works, it succeeds
+    /// without another write.
+    fn assert_repeat_confirms_durability(
+        store: &ReceiptStore,
+        write: impl Fn() -> Result<(), ReceiptStoreError>,
+    ) {
+        let disarm = Disarm;
+        DIRECTORY_SYNC_FAILS.set(true);
+        assert!(matches!(write(), Err(ReceiptStoreError::Io { .. })));
+        let stored = store.get(HASH_A).unwrap();
+        PERSIST_CALLS.set(0);
+        assert!(
+            matches!(write(), Err(ReceiptStoreError::Io { .. })),
+            "an equal state still confirms durability"
+        );
+        drop(disarm);
+        write().unwrap();
+        assert_eq!(PERSIST_CALLS.get(), 0, "durability needs no rewrite");
+        assert_eq!(store.get(HASH_A).unwrap(), stored);
     }
 
-    /// `mark_submitted` on a terminal (Success) receipt is a no-op.
+    /// A repeated `mark_submitted` confirms the stored mark durable.
     #[test]
-    fn mark_submitted_on_terminal_receipt_is_noop() {
+    fn mark_submitted_repeat_confirms_durability() {
         let (_dir, store) = open_temp_store();
         store
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
             .unwrap();
-        store
-            .finalize(HASH_A, ReceiptStatus::Success, Some(5))
-            .unwrap();
+        assert_repeat_confirms_durability(&store, || store.mark_submitted(HASH_A));
+        assert!(store.get(HASH_A).unwrap().unwrap().submitted);
+    }
 
-        // The finalize upsert writes submitted=true for an existing entry.
-        // Call mark_submitted again — should be a no-op and not error.
-        store.mark_submitted(HASH_A).unwrap();
-        let r = store.get(HASH_A).unwrap().unwrap();
-        assert_eq!(r.status, ReceiptStatus::Success);
+    /// Before a send, only a `Pending` receipt takes the mark: a settled or
+    /// operator-cleared receipt refuses and stays as it is. After an exposure
+    /// the same receipt takes the mark and keeps its status, which does not
+    /// make it sendable.
+    #[test]
+    fn only_a_pending_receipt_is_marked_before_a_send() {
+        type Settle = fn(&ReceiptStore);
+        let settled: [(&str, Settle); 5] = [
+            ("success", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(5))
+                    .unwrap();
+            }),
+            ("failed", |store| {
+                let code = "ledger.op_failed".to_owned();
+                store
+                    .finalize(HASH_A, ReceiptStatus::Failed { code }, Some(5))
+                    .unwrap();
+            }),
+            ("ambiguous", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Ambiguous, None)
+                    .unwrap();
+            }),
+            ("reorged", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(5))
+                    .unwrap();
+                store.finalize_reorged(HASH_A).unwrap();
+            }),
+            ("cleared_by_operator", |store| {
+                store.clear_by_operator(HASH_A).unwrap();
+            }),
+        ];
+        for (label, settle) in settled {
+            let (_dir, store) = open_temp_store();
+            store
+                .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+                .unwrap();
+            settle(&store);
+            let mut expected = store.get(HASH_A).unwrap().unwrap();
+            assert!(!expected.submitted, "{label}");
+            let assert_refused = || {
+                assert!(
+                    matches!(
+                        store.mark_submitted(HASH_A),
+                        Err(ReceiptStoreError::InvalidTransition { from, to: "submitted" })
+                            if from == label
+                    ),
+                    "{label}"
+                );
+            };
+
+            assert_refused();
+            assert_eq!(store.get(HASH_A).unwrap().as_ref(), Some(&expected));
+
+            store.mark_submitted_after_exposure(HASH_A).unwrap();
+            expected.submitted = true;
+            assert_eq!(store.get(HASH_A).unwrap().as_ref(), Some(&expected));
+            assert_refused();
+        }
     }
 
     /// `mark_submitted` result survives a store reload.
@@ -3801,9 +3238,8 @@ mod tests {
         store
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
             .unwrap();
-        // submitted is false after try_begin — eligible for abandonment.
+        // submitted is false after try_begin: eligible for abandonment.
         store.abandon_pre_submit(HASH_A).unwrap();
-        // Receipt must be gone.
         assert!(store.get(HASH_A).unwrap().is_none());
     }
 
@@ -3816,10 +3252,9 @@ mod tests {
             .unwrap();
         store.mark_submitted(HASH_A).unwrap();
 
-        // Attempt to abandon — must be a no-op.
+        // Abandoning a submitted receipt is a no-op.
         store.abandon_pre_submit(HASH_A).unwrap();
 
-        // Receipt must still be present with status Pending and submitted=true.
         let r = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(r.status, ReceiptStatus::Pending);
         assert!(r.submitted, "receipt must not have been removed");
@@ -3846,7 +3281,6 @@ mod tests {
 
         store.abandon_pre_submit(HASH_A).unwrap();
 
-        // Receipt must still be present.
         let r = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(r.status, ReceiptStatus::Success);
     }
@@ -3949,7 +3383,6 @@ mod tests {
             .unwrap();
         store.abandon_pre_submit(HASH_A).unwrap();
 
-        // Same envelope hash can now win again.
         let outcome = store
             .try_begin(HASH_A, TX_HASH_B, SOURCE_A, SEQ_A, 0, 101)
             .unwrap();
@@ -3958,7 +3391,6 @@ mod tests {
             "a second try_begin after abandon must win"
         );
         let r = store.get(HASH_A).unwrap().unwrap();
-        // The new winner used TX_HASH_B.
         assert_eq!(r.tx_hash, TX_HASH_B);
         assert_eq!(r.recorded_at_ledger, 101);
     }
@@ -4009,6 +3441,36 @@ mod tests {
             r.ledger, None,
             "ledger must be cleared after demotion to Reorged"
         );
+    }
+
+    /// `finalize` refuses `Reorged` for a pending, an absent and an already
+    /// `Reorged` receipt, and leaves the receipt as it is.
+    #[test]
+    fn finalize_refuses_reorged_for_every_receipt() {
+        let (_dir, store) = open_temp_store();
+        let assert_refused = |stored_label: &str| {
+            let before = store.get(HASH_A).unwrap();
+            let refusal = store.finalize(HASH_A, ReceiptStatus::Reorged, Some(42));
+            assert!(
+                matches!(
+                    refusal,
+                    Err(ReceiptStoreError::InvalidTransition { from, to: "reorged" })
+                        if from == stored_label
+                ),
+                "{stored_label}: {refusal:?}"
+            );
+            assert_eq!(store.get(HASH_A).unwrap(), before, "{stored_label}");
+        };
+        assert_refused("absent");
+        store
+            .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .unwrap();
+        assert_refused("pending");
+        store
+            .finalize(HASH_A, ReceiptStatus::Success, Some(42))
+            .unwrap();
+        store.finalize_reorged(HASH_A).unwrap();
+        assert_refused("reorged");
     }
 
     /// `finalize_reorged` on a Pending receipt is a no-op (guard: Success-only).
@@ -4084,10 +3546,9 @@ mod tests {
         assert!(store.get(HASH_A).unwrap().is_none());
     }
 
-    /// Calling `finalize_reorged` twice on a Success receipt is idempotent on the
-    /// second call (already Reorged, no-op).
+    /// A repeated `finalize_reorged` keeps the demotion and confirms it durable.
     #[test]
-    fn finalize_reorged_idempotent_second_call() {
+    fn finalize_reorged_repeat_confirms_durability() {
         let (_dir, store) = open_temp_store();
         store
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
@@ -4096,9 +3557,7 @@ mod tests {
             .finalize(HASH_A, ReceiptStatus::Success, Some(77))
             .unwrap();
 
-        store.finalize_reorged(HASH_A).unwrap();
-        // Second call — already Reorged, so this is a no-op.
-        store.finalize_reorged(HASH_A).unwrap();
+        assert_repeat_confirms_durability(&store, || store.finalize_reorged(HASH_A));
 
         let r = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(r.status, ReceiptStatus::Reorged);
@@ -4147,7 +3606,7 @@ mod tests {
             Some(200),
             "reorg_pending_at_ledger must hold the first-miss RPC latest_ledger"
         );
-        // Status is still Success — the first miss does not demote.
+        // Status is still Success: the first miss does not demote.
         assert_eq!(r.status, ReceiptStatus::Success);
     }
 
@@ -4210,7 +3669,7 @@ mod tests {
             .unwrap();
         store.mark_reorg_pending(HASH_A, 200).unwrap();
 
-        // Simulate getTransaction returning SUCCESS again — clear the anchor.
+        // Simulate getTransaction returning SUCCESS again and clear the anchor.
         store.clear_reorg_pending(HASH_A).unwrap();
 
         let r = store.get(HASH_A).unwrap().unwrap();
@@ -4218,7 +3677,6 @@ mod tests {
             r.reorg_pending_at_ledger, None,
             "clear_reorg_pending must reset the first-miss anchor to None"
         );
-        // Status unchanged.
         assert_eq!(r.status, ReceiptStatus::Success);
     }
 
@@ -4233,7 +3691,7 @@ mod tests {
             .finalize(HASH_A, ReceiptStatus::Success, Some(10))
             .unwrap();
 
-        // No mark_reorg_pending was called — reorg_pending_at_ledger is already None.
+        // No mark_reorg_pending was called: reorg_pending_at_ledger is already None.
         store.clear_reorg_pending(HASH_A).unwrap();
 
         let r = store.get(HASH_A).unwrap().unwrap();
@@ -4248,10 +3706,21 @@ mod tests {
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
             .unwrap();
 
+        {
+            let mut session = store.write_session().unwrap();
+            session
+                .guard
+                .map
+                .get_mut(HASH_A)
+                .unwrap()
+                .reorg_pending_at_ledger = Some(5);
+            persist_locked(&mut session.guard).unwrap();
+        }
         store.clear_reorg_pending(HASH_A).unwrap();
 
         let r = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(r.status, ReceiptStatus::Pending);
+        assert_eq!(r.reorg_pending_at_ledger, Some(5));
     }
 
     /// `clear_reorg_pending` on a missing hash is a no-op.
@@ -4274,13 +3743,13 @@ mod tests {
             .finalize(HASH_A, ReceiptStatus::Success, Some(110))
             .unwrap();
 
-        // Poll 1: NOT_FOUND — record first miss at RPC latest_ledger=112.
+        // Poll 1: NOT_FOUND, record first miss at RPC latest_ledger=112.
         store.mark_reorg_pending(HASH_A, 112).unwrap();
         let after_first = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(after_first.reorg_pending_at_ledger, Some(112));
         assert_eq!(after_first.status, ReceiptStatus::Success); // not yet demoted
 
-        // Poll 2: NOT_FOUND again at a later ledger — confirm re-org.
+        // Poll 2: NOT_FOUND again at a later ledger, confirm re-org.
         store.finalize_reorged(HASH_A).unwrap();
         let after_second = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(after_second.status, ReceiptStatus::Reorged);
@@ -4297,6 +3766,10 @@ mod tests {
         let store = ReceiptStore::open_at(dir.path(), "myprofile").unwrap();
         let fp = store.file_path().unwrap();
         assert_eq!(fp, dir.path().join("myprofile.json"));
+        assert_eq!(
+            store.lock_file_path().unwrap(),
+            dir.path().join("myprofile.json.lock")
+        );
     }
 
     // ── Clone / Arc-sharing ───────────────────────────────────────────────────
@@ -4318,30 +3791,42 @@ mod tests {
 
     // ── JSON round-trip of full receipt ───────────────────────────────────────
 
-    /// A `SubmissionReceipt` with all optional fields set round-trips through
-    /// JSON correctly, including `prior_ledger` and `reorg_pending_at_ledger`.
-    #[test]
-    fn submission_receipt_full_json_round_trip() {
-        let original = SubmissionReceipt {
+    fn test_receipt() -> SubmissionReceipt {
+        SubmissionReceipt {
             unsigned_envelope_sha256: None,
             signed_envelope_sha256: None,
             envelope_hash: HASH_A.to_owned(),
             tx_hash: TX_HASH_A.to_owned(),
             source: SOURCE_A.to_owned(),
             sequence: SEQ_A,
-            status: ReceiptStatus::Reorged,
+            status: ReceiptStatus::Pending,
             ledger: None,
-            recorded_at_ledger: 1234,
-            max_time: 9_999_999,
-            prior_ledger: Some(1200),
-            reorg_pending_at_ledger: Some(1210),
-            submitted: true,
+            recorded_at_ledger: 1,
+            max_time: 0,
+            prior_ledger: None,
+            reorg_pending_at_ledger: None,
+            submitted: false,
             approval_nonce: None,
             approval_consumed: false,
             recovered_from_reservation: false,
             release_code: None,
             settlement_decision_id: None,
             destinations: PaymentDestinations::None,
+        }
+    }
+
+    /// A `SubmissionReceipt` with `prior_ledger` and `reorg_pending_at_ledger`
+    /// set round-trips through JSON.
+    #[test]
+    fn submission_receipt_full_json_round_trip() {
+        let original = SubmissionReceipt {
+            status: ReceiptStatus::Reorged,
+            recorded_at_ledger: 1234,
+            max_time: 9_999_999,
+            prior_ledger: Some(1200),
+            reorg_pending_at_ledger: Some(1210),
+            submitted: true,
+            ..test_receipt()
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -4365,27 +3850,7 @@ mod tests {
     /// (skip_serializing_if = "Option::is_none").
     #[test]
     fn submission_receipt_none_fields_omitted_from_json() {
-        let r = SubmissionReceipt {
-            unsigned_envelope_sha256: None,
-            signed_envelope_sha256: None,
-            envelope_hash: HASH_A.to_owned(),
-            tx_hash: TX_HASH_A.to_owned(),
-            source: SOURCE_A.to_owned(),
-            sequence: SEQ_A,
-            status: ReceiptStatus::Pending,
-            ledger: None,
-            recorded_at_ledger: 1,
-            max_time: 0,
-            prior_ledger: None,
-            reorg_pending_at_ledger: None,
-            submitted: false,
-            approval_nonce: None,
-            approval_consumed: false,
-            recovered_from_reservation: false,
-            release_code: None,
-            settlement_decision_id: None,
-            destinations: PaymentDestinations::None,
-        };
+        let r = test_receipt();
 
         let json = serde_json::to_string(&r).unwrap();
         assert!(
@@ -4407,15 +3872,12 @@ mod tests {
     /// `ReceiptStatus` variants serialise with the correct `"state"` tag shapes.
     #[test]
     fn receipt_status_serde_tag_shapes() {
-        // Pending
         let json = serde_json::to_string(&ReceiptStatus::Pending).unwrap();
         assert_eq!(json, r#"{"state":"pending"}"#);
 
-        // Success
         let json = serde_json::to_string(&ReceiptStatus::Success).unwrap();
         assert_eq!(json, r#"{"state":"success"}"#);
 
-        // Failed
         let json = serde_json::to_string(&ReceiptStatus::Failed {
             code: "ledger.op_failed".to_owned(),
         })
@@ -4424,11 +3886,9 @@ mod tests {
         assert_eq!(v["state"], "failed");
         assert_eq!(v["code"], "ledger.op_failed");
 
-        // Ambiguous
         let json = serde_json::to_string(&ReceiptStatus::Ambiguous).unwrap();
         assert_eq!(json, r#"{"state":"ambiguous"}"#);
 
-        // Reorged
         let json = serde_json::to_string(&ReceiptStatus::Reorged).unwrap();
         assert_eq!(json, r#"{"state":"reorged"}"#);
     }
@@ -4455,7 +3915,7 @@ mod tests {
         assert!(r.signed_envelope_sha256.is_none());
     }
 
-    // ── finalize upsert — submitted=true in minimal receipt ───────────────────
+    // ── finalize upsert: submitted=true in minimal receipt ───────────────────
 
     /// A finalized-without-prior-begin minimal receipt has `submitted = true`
     /// (conservative posture: an unknown submission state is treated as
@@ -4498,10 +3958,20 @@ mod tests {
     fn open_at_creates_directory() {
         let base = tempfile::tempdir().unwrap();
         let new_dir = base.path().join("deep").join("path");
-        // Directory must not exist yet.
         assert!(!new_dir.exists());
         ReceiptStore::open_at(&new_dir, "x").unwrap();
         assert!(new_dir.exists(), "open_at must create the directory");
+    }
+
+    #[test]
+    fn open_at_refuses_a_name_that_leaves_the_directory_and_creates_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let error = ReceiptStore::open_at(&base.path().join("receipts"), "../x").unwrap_err();
+        assert!(
+            matches!(error, ReceiptStoreError::InvalidName { .. }),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
     }
 
     // ── Multiple distinct profiles in the same directory ──────────────────────
@@ -4519,15 +3989,12 @@ mod tests {
         s2.try_begin(HASH_B, TX_HASH_B, SOURCE_B, SEQ_B, 0, 2)
             .unwrap();
 
-        // s1 has only HASH_A.
         assert!(s1.get(HASH_A).unwrap().is_some());
         assert!(s1.get(HASH_B).unwrap().is_none());
 
-        // s2 has only HASH_B.
         assert!(s2.get(HASH_B).unwrap().is_some());
         assert!(s2.get(HASH_A).unwrap().is_none());
 
-        // File names are distinct.
         assert_ne!(s1.file_path().unwrap(), s2.file_path().unwrap());
     }
 
@@ -4602,6 +4069,18 @@ mod tests {
                 .is_none(),
             "another sequence on the same account is a different replay identity"
         );
+        store
+            .try_begin(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .unwrap();
+        assert_eq!(
+            store
+                .find_pending_by_source_sequence(SOURCE_A, SEQ_A)
+                .unwrap()
+                .unwrap()
+                .envelope_hash,
+            HASH_B,
+            "the greatest envelope hash wins a pending-pair tie"
+        );
     }
 
     /// A settled receipt does not hold its `(source, sequence)` pair: its
@@ -4644,6 +4123,23 @@ mod tests {
                 .is_none(),
             "an empty source matches nothing"
         );
+        for (policy, hash, tx_hash) in [
+            (PairExclusionPolicy::Ordinary, HASH_B, TX_HASH_B),
+            (PairExclusionPolicy::Checked, HASH_C, TX_HASH_C),
+        ] {
+            assert!(
+                store
+                    .find_unreleased_pair(policy, "", 0, &NoSequenceReleases)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                store
+                    .begin_submission(policy, hash, tx_hash, "", 0, 100, 1)
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+        }
     }
 
     // ── begin_submission ─────────────────────────────────────────────────
@@ -4677,7 +4173,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+    fn checked_pair_gate_covers_every_unresolved_receipt() {
         struct AllowAll;
         impl SequenceReleases for AllowAll {
             fn sequence_released(&self, _: &AttemptRef) -> bool {
@@ -4708,6 +4204,23 @@ mod tests {
                     receipt.status = status.clone();
                     receipt.settlement_decision_id = Some("unverified display field".to_owned());
                     persist_locked(&mut session.guard).unwrap();
+                }
+                for policy in [PairExclusionPolicy::Ordinary, PairExclusionPolicy::Checked] {
+                    let claimant = store
+                        .find_unreleased_pair(policy, SOURCE_A, SEQ_A, &NoSequenceReleases)
+                        .unwrap();
+                    assert_eq!(
+                        claimant.is_some(),
+                        policy == PairExclusionPolicy::Checked || status == ReceiptStatus::Pending
+                    );
+                    for (source, sequence) in [(SOURCE_B, SEQ_A), (SOURCE_A, SEQ_B)] {
+                        assert!(
+                            store
+                                .find_unreleased_pair(policy, source, sequence, &NoSequenceReleases)
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
                 }
                 let before = std::fs::read(store.file_path().unwrap()).unwrap();
                 let result = match wrapper {
@@ -4752,6 +4265,7 @@ mod tests {
                         None,
                         None,
                         &PaymentDestinations::None,
+                        false,
                     ),
                 }
                 .unwrap();
@@ -4860,22 +4374,159 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mainnet_pair_gate_checks_every_claimant_and_release() {
-        struct Releases(Vec<EnvelopeIdentity>);
-        impl SequenceReleases for Releases {
-            fn sequence_released(&self, _: &AttemptRef) -> bool {
-                false
-            }
-            fn pair_released(
-                &self,
-                source: &str,
-                sequence: i64,
-                identity: EnvelopeIdentity,
-            ) -> bool {
-                source == SOURCE_A && sequence == SEQ_A && self.0.contains(&identity)
+    struct PairReleases {
+        identities: Vec<EnvelopeIdentity>,
+        release_ordinary_sequence: bool,
+    }
+
+    impl PairReleases {
+        fn pair_only(identities: impl IntoIterator<Item = EnvelopeIdentity>) -> Self {
+            Self {
+                identities: identities.into_iter().collect(),
+                release_ordinary_sequence: false,
             }
         }
+
+        fn with_ordinary(identities: impl IntoIterator<Item = EnvelopeIdentity>) -> Self {
+            Self {
+                identities: identities.into_iter().collect(),
+                release_ordinary_sequence: true,
+            }
+        }
+    }
+
+    impl SequenceReleases for PairReleases {
+        fn sequence_released(&self, attempt: &AttemptRef) -> bool {
+            if !self.release_ordinary_sequence {
+                return false;
+            }
+            let AttemptRef::EnvelopeHash(hash) = attempt;
+            self.identities
+                .contains(&EnvelopeIdentity::LegacySigned(*hash))
+        }
+
+        fn pair_released(&self, source: &str, sequence: i64, identity: EnvelopeIdentity) -> bool {
+            source == SOURCE_A && sequence == SEQ_A && self.identities.contains(&identity)
+        }
+    }
+
+    /// A legacy signed identity is the key's 32 bytes, whatever the key's
+    /// letter case, for receipts from the store API, built directly, or read
+    /// from disk. Mismatched or malformed keys and digests release nothing.
+    #[test]
+    fn legacy_signed_identity_ignores_key_letter_case() {
+        const LOWER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const UPPER: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        const MIXED: &str = "0123456789aBcDeF0123456789AbCdEf0123456789abcdef0123456789ABCDEF";
+        let bytes = crate::hex::decode_hex32(LOWER).unwrap();
+        let identity = EnvelopeIdentity::LegacySigned(bytes);
+        let other = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_B).unwrap());
+        let assert_released_only_by_its_evidence = |receipt: &SubmissionReceipt, label: &str| {
+            assert_eq!(receipt.envelope_identity(), Some(identity), "{label}");
+            assert!(
+                !receipt.excludes_pair(
+                    PairExclusionPolicy::Checked,
+                    &PairReleases::pair_only([identity])
+                ),
+                "{label}: matching evidence must release the pair"
+            );
+            for releases in [
+                PairReleases::pair_only([]),
+                PairReleases::pair_only([other]),
+            ] {
+                assert!(
+                    receipt.excludes_pair(PairExclusionPolicy::Checked, &releases),
+                    "{label}: missing or other evidence must hold the pair"
+                );
+            }
+        };
+        for key in [LOWER, UPPER, MIXED] {
+            let (dir, store) = open_temp_store();
+            store
+                .try_begin(key, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                .unwrap();
+            let api = store.get(key).unwrap().unwrap();
+            assert_eq!(api.signed_envelope_sha256.as_deref(), Some(LOWER), "{key}");
+            assert_released_only_by_its_evidence(&api, key);
+            let reopened = ReceiptStore::open_at(dir.path(), "test")
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reopened.signed_envelope_sha256.as_deref(),
+                Some(LOWER),
+                "{key}"
+            );
+            assert_released_only_by_its_evidence(&reopened, key);
+
+            let direct = SubmissionReceipt {
+                envelope_hash: key.to_owned(),
+                signed_envelope_sha256: Some(LOWER.to_owned()),
+                ..api.clone()
+            };
+            assert_released_only_by_its_evidence(&direct, key);
+
+            let (dir, _) = open_temp_store();
+            let stored = HashMap::from([(key.to_owned(), direct)]);
+            std::fs::write(
+                dir.path().join("test.json"),
+                serde_json::to_string(&stored).unwrap(),
+            )
+            .unwrap();
+            let from_disk = ReceiptStore::open_at(dir.path(), "test")
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                from_disk.signed_envelope_sha256.as_deref(),
+                Some(LOWER),
+                "{key}"
+            );
+            assert_released_only_by_its_evidence(&from_disk, key);
+        }
+
+        let (_dir, store) = open_temp_store();
+        store
+            .try_begin(LOWER, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+            .unwrap();
+        let base = store.get(LOWER).unwrap().unwrap();
+        for (label, key, signed) in [
+            ("different bytes", UPPER, HASH_B),
+            ("short key", &UPPER[..62], LOWER),
+            (
+                "nonhex key",
+                "G123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+                LOWER,
+            ),
+            ("short digest", UPPER, &LOWER[..62]),
+            (
+                "nonhex digest",
+                UPPER,
+                "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            let receipt = SubmissionReceipt {
+                envelope_hash: key.to_owned(),
+                signed_envelope_sha256: Some(signed.to_owned()),
+                ..base.clone()
+            };
+            assert_eq!(receipt.envelope_identity(), None, "{label}");
+            for evidence in [identity, other] {
+                assert!(
+                    receipt.excludes_pair(
+                        PairExclusionPolicy::Checked,
+                        &PairReleases::pair_only([evidence])
+                    ),
+                    "{label}: no identity must release nothing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_pair_gate_checks_every_claimant_and_release() {
         let all_statuses = [
             ReceiptStatus::Pending,
             ReceiptStatus::Ambiguous,
@@ -4926,6 +4577,7 @@ mod tests {
                             None,
                             None,
                             &PaymentDestinations::None,
+                            false,
                         )
                         .unwrap(),
                     BeginSubmissionOutcome::DuplicateSequence(_)
@@ -4953,7 +4605,7 @@ mod tests {
                                     200,
                                     101,
                                     None,
-                                    &Releases(releases)
+                                    &PairReleases::pair_only(releases)
                                 )
                                 .unwrap(),
                             BeginSubmissionOutcome::DuplicateSequence(_)
@@ -4974,7 +4626,7 @@ mod tests {
                                 200,
                                 101,
                                 None,
-                                &Releases(vec![a, b])
+                                &PairReleases::pair_only([a, b])
                             )
                             .unwrap(),
                         BeginSubmissionOutcome::Recorded
@@ -4988,22 +4640,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
-        struct Releases(Vec<EnvelopeIdentity>);
-        impl SequenceReleases for Releases {
-            fn sequence_released(&self, attempt: &AttemptRef) -> bool {
-                let AttemptRef::EnvelopeHash(hash) = attempt;
-                self.0.contains(&EnvelopeIdentity::LegacySigned(*hash))
-            }
-            fn pair_released(
-                &self,
-                source: &str,
-                sequence: i64,
-                identity: EnvelopeIdentity,
-            ) -> bool {
-                source == SOURCE_A && sequence == SEQ_A && self.0.contains(&identity)
-            }
-        }
+    fn checked_pair_gate_preserves_replay_and_distinct_pairs() {
         let a_id = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_A).unwrap());
         for policy in [PairExclusionPolicy::Ordinary, PairExclusionPolicy::Checked] {
             for state in ["pending", "ambiguous", "released"] {
@@ -5022,9 +4659,9 @@ mod tests {
                                 .unwrap();
                         }
                         let releases = if state == "released" {
-                            Releases(vec![a_id])
+                            PairReleases::with_ordinary([a_id])
                         } else {
-                            Releases(vec![])
+                            PairReleases::with_ordinary([])
                         };
                         let path = store.file_path().unwrap();
                         let before = std::fs::read(&path).unwrap();
@@ -5050,6 +4687,7 @@ mod tests {
                                 nonce,
                                 Some(&releases),
                                 &PaymentDestinations::None,
+                                false,
                             ),
                         }
                         .unwrap();
@@ -5097,42 +4735,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn mainnet_pair_gate_exact_approval_replay_is_already_present() {
-        let (_dir, store) = open_temp_store();
-        store
-            .begin_submission_with_approval(
-                crate::profile::receipt::PairExclusionPolicy::Ordinary,
-                HASH_A,
-                TX_HASH_A,
-                SOURCE_A,
-                SEQ_A,
-                100,
-                1,
-                Some("original-approval"),
-            )
-            .unwrap();
-        let path = store.file_path().unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let replay = store
-            .begin_submission_with_approval(
-                crate::profile::receipt::PairExclusionPolicy::Ordinary,
-                HASH_A,
-                TX_HASH_A,
-                SOURCE_A,
-                SEQ_A,
-                100,
-                1,
-                Some("original-approval"),
-            )
-            .unwrap();
-        assert!(
-            matches!(replay, BeginSubmissionOutcome::AlreadyPresent(_)),
-            "exact replay must precede approval ownership: {replay:?}"
-        );
-        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     /// A second submission for a `(source, sequence)` a pending receipt holds
@@ -5699,6 +5301,7 @@ mod tests {
             .unwrap();
         holder.try_lock().expect("the holder must take the lock");
 
+        let started = std::time::Instant::now();
         let err = store
             .try_begin(HASH_B, TX_HASH_B, SOURCE_B, SEQ_B, 0, 100)
             .expect_err("a held lock must refuse the write");
@@ -5706,6 +5309,7 @@ mod tests {
             matches!(err, ReceiptStoreError::WriterLocked),
             "an exhausted retry surfaces as WriterLocked; got {err:?}"
         );
+        assert!(started.elapsed() >= RECEIPT_LOCK_BACKOFF * (RECEIPT_LOCK_ATTEMPTS - 1));
 
         drop(holder);
         store
@@ -5764,40 +5368,16 @@ mod tests {
         );
     }
 
-    /// The submitted flag survives the send marker, which is what makes a
-    /// timed-out submission un-abandonable.
-    #[test]
-    fn a_timed_out_submission_stays_pending_and_submitted() {
-        let (_dir, store) = open_temp_store();
-        store
-            .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
-            .unwrap();
-        store.mark_submitted(HASH_A).unwrap();
-
-        // A timeout settles nothing, so nothing is written.
-        let receipt = store.get(HASH_A).unwrap().unwrap();
-        assert_eq!(receipt.status, ReceiptStatus::Pending);
-        assert!(receipt.submitted);
-
-        store.abandon_pre_submit(HASH_A).unwrap();
-        assert!(
-            store.get(HASH_A).unwrap().is_some(),
-            "a submitted receipt is never abandoned"
-        );
-    }
-
     // ── index determinism ────────────────────────────────────────────────
 
     /// A third envelope at a pair one pending receipt holds is refused on
     /// every read, whichever envelope hash the settled receipt carries.
     ///
-    /// The index holds one envelope hash per pair and the store's map is a
-    /// `HashMap`, so a settled receipt sharing the pair would otherwise win
-    /// the slot on some reads and not others, and the refusal would turn on
-    /// iteration order. Both hash orderings are exercised: a rule that only
-    /// happened to prefer the lower hash would pass one and fail the other.
-    /// The store is re-opened on every iteration so each answer comes from a
-    /// fresh index build.
+    /// `find_pending_by_source_sequence` resolves through the pending pair
+    /// index, which holds one envelope hash per pair, while `begin_submission`
+    /// scans the store map for unreleased claimants. Both hash orderings are
+    /// exercised on fresh reopens so neither path depends on `HashMap`
+    /// iteration order.
     #[test]
     fn a_pair_a_pending_receipt_holds_is_refused_on_every_read() {
         for (settled_hash, settled_tx, pending_hash, pending_tx) in [
@@ -5988,6 +5568,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ReceiptStore::open_at(dir.path(), "approval-hold").unwrap();
         assert!(matches!(
+            store.mark_approval_consumed("absent"),
+            Err(ReceiptStoreError::InvalidTransition {
+                from: "absent",
+                to: "approval_settled",
+            })
+        ));
+        assert!(matches!(
             store
                 .begin_submission_with_approval(
                     crate::profile::receipt::PairExclusionPolicy::Ordinary,
@@ -6073,6 +5660,7 @@ mod tests {
                         Some("approval"),
                         Some(lineage),
                         &PaymentDestinations::None,
+                        false,
                     )
                     .unwrap()
             };
@@ -6146,8 +5734,8 @@ mod tests {
         assert_eq!(written, legacy, "the receipt keeps its serialized bytes");
     }
 
-    /// The evidence serializes as its wire code, the string the settled audit
-    /// row carries.
+    /// Sequence-consumed and time-bound-passed display observations serialize
+    /// as their wire codes.
     #[test]
     fn release_evidence_serializes_as_its_wire_code() {
         for (evidence, code) in [
@@ -6347,6 +5935,32 @@ mod tests {
         }
     }
 
+    /// A repeated accounting expiry projection confirms the stored receipt
+    /// durable, for a receipt the projection rebuilt and for a settled one.
+    #[test]
+    fn accounting_expiry_receipt_repeat_confirms_durability() {
+        for settled in [false, true] {
+            let (_dir, store) = open_temp_store();
+            if settled {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(9))
+                    .unwrap();
+            }
+            assert_repeat_confirms_durability(&store, || {
+                store.project_accounting_expiry(&AccountingExpiryProjection {
+                    destinations: Default::default(),
+                    envelope_hash: HASH_A,
+                    tx_hash: TX_HASH_A,
+                    source: SOURCE_A,
+                    sequence: SEQ_A,
+                    max_time: 77,
+                    recorded_at_ledger: 50,
+                    decision_id: "d1",
+                })
+            });
+        }
+    }
+
     /// A receipt without a hold that records a reported failure is
     /// clearable; one already cleared is not.
     #[test]
@@ -6419,7 +6033,7 @@ mod tests {
             Some(ReleaseEvidence::SequenceConsumed)
         );
 
-        // An operator clear keeps the reason the reservation was released.
+        // An operator clear keeps the display observation.
         let cleared = store.clear_by_operator(HASH_A).unwrap();
         assert_eq!(cleared.status, ReceiptStatus::ClearedByOperator);
         assert_eq!(

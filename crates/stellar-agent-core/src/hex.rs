@@ -1,53 +1,38 @@
-//! Typed hex-codec helpers.
-//!
-//! Centralises `encode` / `decode_hex32` for deployment, CLI, and test helpers,
-//! and `wasm_hash_first8_hex`, the first-8 rendering of a Wasm hash.
-//! No external `hex` crate is used; the implementation is self-contained to
-//! preserve the typed-error discipline and avoid an additional dependency.
+//! Hexadecimal text of hashes and other bytes: encoding, decoding and shortened
+//! forms for display.
 
 use thiserror::Error;
 
-// ── Error type ────────────────────────────────────────────────────────────────
+/// Hex digits of a SHA-256 digest: 32 bytes (FIPS 180-4).
+pub const SHA256_HEX_LEN: usize = 64;
 
-/// Errors from hex decoding operations.
-///
-/// Errors carry only lengths and positions, never input bytes.
+/// Transaction references use the canonical lowercase encoding of a SHA-256 digest.
+pub const TRANSACTION_HASH_INVALID: &str =
+    "the transaction hash must be 64 lowercase hex characters";
+
+/// Why a text is not the expected hex. It holds lengths and positions, never
+/// input bytes.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HexDecodeError {
-    /// Input length was not exactly `expected * 2` hex characters.
-    #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} chars", expected * 2)]
+    /// The input does not have two digits per expected byte.
+    #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} input bytes", expected * 2)]
     InvalidLength {
-        /// Expected number of output bytes (not hex chars).
+        /// The number of bytes to decode.
         expected: usize,
-        /// Actual number of input characters.
+        /// The length of the input in bytes.
         actual: usize,
     },
 
-    /// A character at `offset` is not a valid lowercase or uppercase hex digit.
-    ///
-    /// `offset` is the 0-based index into the hex string (not into the output).
+    /// The input holds a byte that is not an accepted hex digit.
     #[error("invalid hex digit at offset {offset}")]
     InvalidChar {
-        /// 0-based offset into the hex string.
+        /// The byte offset, from zero.
         offset: usize,
     },
 }
 
-// ── Public functions ──────────────────────────────────────────────────────────
-
-/// Encodes `bytes` as lowercase hex without external `hex` crate dependency.
-///
-/// Allocates exactly `bytes.len() * 2` chars.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::encode;
-///
-/// assert_eq!(encode(&[0x0f, 0xab]), "0fab");
-/// assert_eq!(encode(&[]), "");
-/// ```
+/// Encodes bytes as lowercase hex.
 #[must_use]
 pub fn encode(bytes: &[u8]) -> String {
     bytes
@@ -59,28 +44,76 @@ pub fn encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Decodes a 64-char hex string into exactly 32 bytes.
+/// Decodes a 64-digit hex literal of either letter case in a constant.
 ///
-/// Accepts both lowercase and uppercase hex digits.
+/// # Panics
 ///
-/// # Errors
-///
-/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64`.
-/// - [`HexDecodeError::InvalidChar`] if any character is not a valid hex digit.
+/// On another length or another byte, which stops the build when the call is in
+/// a constant. Run-time input goes to [`decode_hex32`].
 ///
 /// # Examples
 ///
 /// ```
-/// use stellar_agent_core::hex::decode_hex32;
+/// use stellar_agent_core::hex::decode_hex32_const;
 ///
-/// let result = decode_hex32("0000000000000000000000000000000000000000000000000000000000000000");
-/// assert_eq!(result.unwrap(), [0u8; 32]);
-///
-/// let err = decode_hex32("short");
-/// assert!(err.is_err());
+/// const ZERO: [u8; 32] =
+///     decode_hex32_const(b"0000000000000000000000000000000000000000000000000000000000000000");
+/// assert_eq!(ZERO, [0u8; 32]);
 /// ```
+#[must_use]
+#[allow(
+    clippy::panic,
+    reason = "const-eval assertion on compile-time 64-byte hex literals"
+)]
+pub const fn decode_hex32_const(hex: &[u8]) -> [u8; 32] {
+    assert!(
+        hex.len() == SHA256_HEX_LEN,
+        "expected 64 hex chars for 32 bytes"
+    );
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let Some(hi) = char_to_nibble(hex[i * 2]) else {
+            panic!("invalid hex nibble in compile-time hex literal");
+        };
+        let Some(lo) = char_to_nibble(hex[i * 2 + 1]) else {
+            panic!("invalid hex nibble in compile-time hex literal");
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+/// Decodes 64 hex digits of either letter case into 32 bytes.
+///
+/// Two texts can decode to the same bytes. Where the text itself is an identity,
+/// use [`decode_lower_hex32`].
+///
+/// # Errors
+///
+/// Returns [`HexDecodeError::InvalidLength`], or [`HexDecodeError::InvalidChar`]
+/// for the first byte that is no hex digit.
 pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
-    if hex.len() != 64 {
+    decode_hex32_with(hex, char_to_nibble)
+}
+
+/// Decodes 64 lowercase hex digits into 32 bytes, so each value has one text.
+///
+/// # Errors
+///
+/// The errors of [`decode_hex32`]; an uppercase digit is an invalid byte.
+pub fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
+    decode_hex32_with(hex, |b| {
+        char_to_nibble(b).filter(|_| !b.is_ascii_uppercase())
+    })
+}
+
+fn decode_hex32_with(
+    hex: &str,
+    nibble: impl Fn(u8) -> Option<u8>,
+) -> Result<[u8; 32], HexDecodeError> {
+    if hex.len() != SHA256_HEX_LEN {
         return Err(HexDecodeError::InvalidLength {
             expected: 32,
             actual: hex.len(),
@@ -88,55 +121,34 @@ pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     }
     let mut out = [0u8; 32];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let hi = char_to_nibble(chunk[0])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
-        let lo = char_to_nibble(chunk[1])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
+        let hi = nibble(chunk[0]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
+        let lo =
+            nibble(chunk[1]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
 }
 
-/// Renders the first 8 bytes of a 32-byte Wasm hash as 16 lowercase hex
-/// characters.
+/// Returns whether `s` is exactly `len` lowercase hex digits.
+#[must_use]
+pub fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Renders the first 8 bytes of a Wasm hash as 16 hex digits, for display.
 ///
-/// This is the encoding of every `*_first8` display value: audit fields,
-/// log fields and error details whose name carries the `first8` label. Two
-/// hashes that share their first eight bytes render equal, so a rendering
-/// identifies a hash for display only and never takes part in a pin
-/// comparison; pins compare all 32 bytes
-/// ([`crate::audit_log::WasmHashPin`]).
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::wasm_hash_first8_hex;
-///
-/// let mut hash = [0u8; 32];
-/// hash[..8].copy_from_slice(&[0x67, 0x80, 0x06, 0x90, 0x9b, 0x50, 0xc6, 0xc3]);
-/// assert_eq!(wasm_hash_first8_hex(&hash), "678006909b50c6c3");
-/// ```
+/// The text identifies no code: another hash can share these bytes. A pin
+/// compares all 32 bytes ([`crate::audit_log::WasmHashPin`]).
 #[must_use]
 pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
     encode(&hash[..8])
 }
 
-// ── Private helpers ───────────────────────────────────────────────────────────
-
-fn char_to_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Redacts a hex string to `"first8...last8"` form.
+/// Shortens a hex text to its first and last 8 characters, for logs and tables.
 ///
-/// Used for WASM hashes, transaction hashes, and salt values in audit-log
-/// entries and tracing events. Returns `"<short>"` for inputs shorter than
-/// 16 hex characters.
+/// A text below 16 characters gives `<short>`. A text of exactly 16 characters
+/// appears in full, so this hides nothing of a short secret. The input is not
+/// checked to be hex.
 ///
 /// # Examples
 ///
@@ -145,18 +157,25 @@ fn char_to_nibble(b: u8) -> Option<u8> {
 ///
 /// let h = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 /// assert_eq!(redact_hex_first8_last8(h), "00112233...ccddeeff");
-/// assert_eq!(redact_hex_first8_last8("short"), "<short>");
 /// ```
 #[must_use]
 pub fn redact_hex_first8_last8(hex: &str) -> String {
-    if hex.len() >= 16 {
-        format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
-    } else {
-        "<short>".to_owned()
+    if hex.chars().nth(15).is_none() {
+        return "<short>".to_owned();
     }
+    let prefix_end = hex.char_indices().nth(8).map_or(hex.len(), |(idx, _)| idx);
+    let suffix_start = hex.char_indices().rev().nth(7).map_or(0, |(idx, _)| idx);
+    format!("{}...{}", &hex[..prefix_end], &hex[suffix_start..])
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+const fn char_to_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -188,6 +207,29 @@ mod tests {
     }
 
     #[test]
+    fn decode_hex32_const_decodes_known_vector_and_case() {
+        const LOWER: [u8; 32] =
+            decode_hex32_const(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        const UPPER: [u8; 32] =
+            decode_hex32_const(b"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+        assert_eq!(LOWER, UPPER);
+        assert_eq!(LOWER[..8], [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected 64 hex chars")]
+    fn decode_hex32_const_panics_on_wrong_length() {
+        let _ = decode_hex32_const(b"00");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid hex nibble")]
+    fn decode_hex32_const_panics_on_invalid_nibble() {
+        let _ =
+            decode_hex32_const(b"zz00000000000000000000000000000000000000000000000000000000000000");
+    }
+
+    #[test]
     fn decode_hex32_all_zeros() {
         let hex = "0".repeat(64);
         assert_eq!(decode_hex32(&hex).unwrap(), [0u8; 32]);
@@ -203,6 +245,60 @@ mod tests {
     fn decode_hex32_uppercase_accepted() {
         let hex = "FF".repeat(32);
         assert_eq!(decode_hex32(&hex).unwrap(), [0xff_u8; 32]);
+    }
+
+    #[test]
+    fn decode_lower_hex32_vectors() {
+        let valid = "ab".repeat(32);
+        let uppercase = "FF".repeat(32);
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = format!("00g{}", "0".repeat(61));
+        let plus = format!("+{}", "0".repeat(63));
+        for (label, input, expected) in [
+            ("valid", valid.as_str(), Ok([0xab_u8; 32])),
+            (
+                "uppercase",
+                uppercase.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+            (
+                "63 chars",
+                short.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 63,
+                }),
+            ),
+            (
+                "65 chars",
+                long.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 65,
+                }),
+            ),
+            (
+                "empty",
+                "",
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 0,
+                }),
+            ),
+            (
+                "non-hex g",
+                non_hex.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 2 }),
+            ),
+            (
+                "plus sign",
+                plus.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+        ] {
+            assert_eq!(decode_lower_hex32(input), expected, "{label}");
+        }
     }
 
     #[test]
@@ -223,6 +319,16 @@ mod tests {
                 actual: 3
             }
         ));
+        for input in ["aabb".to_owned(), "a".repeat(63)] {
+            assert_eq!(
+                decode_hex32(&input),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: input.len()
+                }),
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -267,13 +373,13 @@ mod tests {
 
     #[test]
     fn hex_decode_error_display_invalid_length() {
-        let err = HexDecodeError::InvalidLength {
-            expected: 32,
-            actual: 10,
-        };
-        let s = format!("{err}");
-        assert!(s.contains("10"), "actual must appear: {s}");
-        assert!(s.contains("32"), "expected bytes must appear: {s}");
+        // "é" takes two UTF-8 bytes, so 62 characters are 63 input bytes.
+        let input = format!("é{}", "0".repeat(61));
+        let err = decode_hex32(&input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "hex input has wrong length: expected 32 bytes (64 hex chars), got 63 input bytes"
+        );
     }
 
     #[test]
@@ -350,5 +456,20 @@ mod tests {
             assert_no_marker(&error, CREDENTIAL_MARKER);
             assert_no_marker(&error, "'R'");
         }
+    }
+
+    #[test]
+    fn redact_hex_first8_last8_counts_characters_not_bytes() {
+        let input = "aaaaaaaéaaaaaaaa";
+        assert!(input.len() >= 16);
+        assert_eq!(redact_hex_first8_last8(input), "aaaaaaaé...aaaaaaaa");
+
+        let multibyte = "éabcdefghijklmno界";
+        assert_eq!(redact_hex_first8_last8(multibyte), "éabcdefg...ijklmno界");
+
+        let short_non_ascii = "é".repeat(8);
+        assert_eq!(short_non_ascii.len(), 16);
+        assert_eq!(short_non_ascii.chars().count(), 8);
+        assert_eq!(redact_hex_first8_last8(&short_non_ascii), "<short>");
     }
 }

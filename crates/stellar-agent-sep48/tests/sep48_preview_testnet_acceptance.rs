@@ -327,13 +327,15 @@ fn offline_render_approve_typed_args() {
 #[tokio::test]
 #[serial_test::serial]
 async fn sep48_acceptance_testnet_fetch_path() {
+    use stellar_agent_network::StellarRpcClient;
     use stellar_agent_sep48::{Sep48Error, fetch_contract_spec};
 
     const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 
     // The USDC SAC is a StellarAsset contract — it CANNOT have a contractspecv0
     // section. Attempting to fetch its spec verifies the SAC-detection error path.
-    let result = fetch_contract_spec(TESTNET_RPC_URL, TESTNET_USDC_SAC).await;
+    let client = StellarRpcClient::new(TESTNET_RPC_URL).expect("testnet RPC URL must be valid");
+    let result = fetch_contract_spec(&client, TESTNET_USDC_SAC).await;
 
     match result {
         Ok(entries) => {
@@ -372,11 +374,13 @@ async fn sep48_acceptance_testnet_fetch_path() {
 #[tokio::test]
 #[serial_test::serial]
 async fn sep47_acceptance_claim_discovery_usdc_sac() {
+    use stellar_agent_network::StellarRpcClient;
     use stellar_agent_sep48::discover_claimed_seps;
 
     const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 
-    let seps = match discover_claimed_seps(TESTNET_RPC_URL, TESTNET_USDC_SAC).await {
+    let client = StellarRpcClient::new(TESTNET_RPC_URL).expect("testnet RPC URL must be valid");
+    let seps = match discover_claimed_seps(&client, TESTNET_USDC_SAC).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!(

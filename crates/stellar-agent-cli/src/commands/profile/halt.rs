@@ -1,85 +1,23 @@
-//! `stellar-agent profile halt` and `stellar-agent profile resume`: the
-//! per-profile emergency stop.
+//! `profile halt` and `profile resume`: the emergency stop of one profile.
 //!
-//! `profile halt --profile <name> [--reason <text>]` writes the halt marker
-//! `<data_root>/profiles/<name>.halt`. From the next call on, every agent
-//! action on the profile refuses with `profile.halted`: every MCP tool that is
-//! not read-only, on a server already running or started later, and every CLI
-//! verb that signs or submits. The CLI verbs that only record or reconcile
-//! local state (`mpp receipt record`, `mpp settlement reconcile`,
-//! `mpp state prune`, `tx status`) stay usable for the operator. No restart,
-//! key change, or policy change is needed. `profile resume --profile <name>`
-//! removes the marker.
+//! [`stellar_agent_core::profile::halt`] owns the marker file, the list of what
+//! a halt stops, and the limits of its protection: a process that can write the
+//! data directory can remove the marker.
 //!
-//! The operator ceremonies stay usable while a profile is halted, so the
-//! operator can change the rules before resuming: `profile sign-policy`, the
-//! `profile enroll-*` and `profile rotate-*` commands, and the approval
-//! surfaces. Read-only commands and tools keep working.
+//! The commands for the rules, the keys and the approvals keep working, so that
+//! the operator can change the rules before the profile resumes.
 //!
-//! # Audit rows
+//! The two commands treat the audit log in opposite ways. A stop never waits
+//! for the log: the marker comes first, and a failed row is only reported. A
+//! resume gives power back, so its row comes first, and without the row the
+//! halt stays.
 //!
-//! `profile halt` writes the marker first and then a `profile_halted` row: a
-//! stop never waits on the audit log. A row that cannot be written leaves the
-//! halt in effect and reports `audit_row: "not_written"`.
-//!
-//! `profile resume` on a halted profile reads the marker, appends the
-//! `profile_resumed` row, and removes the marker only after the row is
-//! written or queued in the audit outbox. A row that cannot be appended
-//! keeps the halt:
-//!
-//! - a marker that cannot be read, such as a directory at its path, refuses
-//!   with `profile.halt_unreadable` and writes no row;
-//! - a row that cannot be appended refuses with its audit code and leaves the
-//!   marker in place;
-//! - a marker that cannot be removed after the row refuses with
-//!   `io.halt_marker`; the profile stays halted until a later resume removes
-//!   it.
-//!
-//! A `profile_resumed` row records that the command ran; the marker file
-//! decides the state. While the row is appended the marker still exists, so
-//! no agent action passes the halt check before the row is committed. An
-//! append that fails after its bytes landed leaves the profile halted with a
-//! row that records the attempt.
-//!
-//! A resume of a profile that is not halted removes nothing, so its row is
-//! written when the log is available and the command exits `0` either way.
-//!
-//! While an MCP server holds the profile's audit log, both rows are queued in
-//! the audit outbox, and the server appends them at its next audit write. The
-//! server also drains the outbox when it exits: on client EOF, on SIGINT, and
-//! on SIGTERM on Unix. A refused drain leaves the row queued and is logged. A
-//! row queued after that drain waits for the next draining writer.
-//!
-//! # Output (JSON envelope)
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "halted": true,
-//!     "halted_at": "2026-10-31T12:00:00Z",
-//!     "reason": "suspected prompt injection",
-//!     "audit_row": "written"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! `profile resume` reports `halted: false`, no `halted_at` or `reason`, and
-//! `was_halted`. `--output table` prints the same fields as `key  value`
-//! lines.
-//!
-//! # Errors
-//!
-//! Exit code `1` when the profile cannot be loaded (no marker is written and
-//! the reason is not examined), the reason is invalid, the marker cannot be
-//! written, or a resume of a halted profile cannot read the marker, record its
-//! row, or remove the marker. A resume that exits `1` leaves the marker in
-//! place.
+//! While an MCP server holds the log, a row goes to the audit outbox, and the
+//! server appends it at its next audit write or when it exits.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
+use stellar_agent_core::approval::OperatorRowSink;
 use stellar_agent_core::audit_log::AuditEntry;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{IoSource, ValidationError, WalletError};
@@ -87,145 +25,120 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::halt::{
     self, HaltError, HaltMarker, HaltState, validate_halt_reason,
 };
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::{Profile, canonical_data_root};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
-use crate::commands::value_audit::{append_value_audit_row_strict, audit_writer_open_failed};
-use crate::common::consent::{OperatorRowSink, acquire_operator_row_sink};
+use super::{key_ops::validate_nonblank_reason, profile_target};
+use crate::common::consent::{
+    OperatorRowOutcome, WriterHold, acquire_operator_row_sink, append_operator_row,
+};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::{render_json, sanitize_for_table};
+use crate::common::render::{print_error, print_success, sanitize_for_table};
 
-/// Arguments for `stellar-agent profile halt`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct HaltArgs {
-    /// Profile to halt, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
+    name: Option<String>,
 
-    /// Profile to halt, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
+    profile: Option<String>,
 
-    /// Why the profile is halted, recorded in the marker and the audit row.
-    ///
-    /// At most 128 characters, no control characters. Every refusal while
-    /// the profile is halted repeats it. Examined after the profile loads.
+    /// Why you halt it, at most 128 characters. Every refusal repeats it; a secret
+    /// key in it is replaced with `[REDACTED]`.
     #[arg(long)]
-    pub(crate) reason: Option<String>,
+    reason: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub(crate) output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 }
 
 impl HaltArgs {
-    /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Arguments for `stellar-agent profile resume`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResumeArgs {
-    /// Profile to resume, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
-    pub(crate) name: Option<String>,
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
+    name: Option<String>,
 
-    /// Profile to resume, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
-    pub(crate) profile: Option<String>,
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
+    profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
-    pub(crate) output: OutputFormat,
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
+    output: OutputFormat,
 }
 
 impl ResumeArgs {
-    /// Returns the resolved profile name; see [`HaltArgs::profile_name`].
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Where a command's audit row went.
+/// Where the audit row of a command went.
+///
+/// `NotWritten` is reported only where the outcome does not depend on the row:
+/// by a halt, and by a resume of a profile that is not halted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AuditRowOutcome {
-    /// Appended to the audit log through this process's writer.
     Written,
-    /// Queued in the audit outbox for the draining writer of another process.
     Queued,
-    /// Not written; the reason is logged. Only `profile halt` and a resume of
-    /// a profile that is not halted report this, because neither depends on
-    /// the row.
     NotWritten,
 }
 
 impl AuditRowOutcome {
     fn label(self) -> &'static str {
         match self {
-            Self::Written => "written",
-            Self::Queued => "queued",
+            Self::Written => OperatorRowOutcome::Written.label(),
+            Self::Queued => OperatorRowOutcome::Queued.label(),
             Self::NotWritten => "not_written",
         }
     }
 }
 
-/// Success payload of `profile halt` and `profile resume`.
+impl From<OperatorRowOutcome> for AuditRowOutcome {
+    fn from(outcome: OperatorRowOutcome) -> Self {
+        match outcome {
+            OperatorRowOutcome::Written => Self::Written,
+            OperatorRowOutcome::Queued => Self::Queued,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct HaltCommandData {
-    /// The profile the command acted on.
     profile: String,
-    /// Whether the profile is halted after the command.
     halted: bool,
-    /// The marker's timestamp, after a halt.
     #[serde(skip_serializing_if = "Option::is_none")]
     halted_at: Option<String>,
-    /// The marker's reason, after a halt that gave one.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-    /// Whether a marker existed before a resume.
+    /// Whether a marker existed before a resume. A halt leaves it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     was_halted: Option<bool>,
-    /// Where the command's audit row went.
     audit_row: AuditRowOutcome,
 }
 
-/// Halt state of a profile as `profile show` reports it.
+/// The halt state as `profile show` prints it.
 #[derive(Debug, Serialize)]
 pub(super) struct HaltStateView {
-    /// Whether agent actions on the profile refuse: a marker exists, valid or
-    /// not.
-    pub(super) halted: bool,
-    /// The marker's timestamp, when a valid marker exists.
-    pub(super) halted_at: Option<String>,
-    /// The marker's reason, when a valid marker carries one.
-    pub(super) halt_reason: Option<String>,
-    /// Why the marker cannot be read, when it exists and is not valid.
+    /// True for any marker, also for one that cannot be read: agent actions
+    /// refuse in both cases.
+    halted: bool,
+    halted_at: Option<String>,
+    halt_reason: Option<String>,
+    /// Why the marker cannot be read. The profile is halted all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) halt_marker_error: Option<String>,
+    halt_marker_error: Option<String>,
 }
 
 impl From<&HaltState> for HaltStateView {
@@ -242,14 +155,11 @@ impl From<&HaltState> for HaltStateView {
     }
 }
 
-/// Runs `stellar-agent profile halt`.
+/// Writes the halt marker, then its audit row.
 ///
-/// Returns `0` once the marker is written, `1` otherwise.
-///
-/// # Panics
-///
-/// Never panics.
-pub(crate) async fn run_halt(args: &HaltArgs) -> i32 {
+/// Returns `1` when nothing was halted, and also when the result of a completed
+/// halt cannot be printed. `profile show` tells the two apart.
+pub(super) fn run_halt(args: &HaltArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {
@@ -295,7 +205,7 @@ pub(crate) async fn run_halt(args: &HaltArgs) -> i32 {
     let audit_row = match operator_row_sink(&profile, name)
         .and_then(|sink| append_operator_row(&sink, name, entry))
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.into(),
         Err(error) => {
             tracing::warn!(
                 profile = %name,
@@ -308,29 +218,26 @@ pub(crate) async fn run_halt(args: &HaltArgs) -> i32 {
     };
 
     print_success(
-        &Envelope::ok(HaltCommandData {
+        &mut std::io::stdout(),
+        HaltCommandData {
             profile: name.to_owned(),
             halted: true,
             halted_at: Some(marker.halted_at),
             reason: marker.reason,
             was_halted: None,
             audit_row,
-        }),
+        },
         format,
-    );
-    0
+        |data| Ok(render_table(data)),
+    )
 }
 
-/// Runs `stellar-agent profile resume`.
+/// Records the resume, then removes the halt marker.
 ///
-/// Returns `0` when the profile is not halted afterwards. Returns `1` when the
-/// command refuses; a marker that existed then stays in place, so the profile
-/// stays halted.
-///
-/// # Panics
-///
-/// Never panics.
-pub(crate) async fn run_resume(args: &ResumeArgs) -> i32 {
+/// Every refusal leaves an existing marker in place. `1` also comes back when
+/// the result of a completed resume cannot be printed. A second run is safe:
+/// without a marker it only records another row.
+pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
     let format = args.output;
     let name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(name)) {
@@ -364,7 +271,7 @@ pub(crate) async fn run_resume(args: &ResumeArgs) -> i32 {
         operator_row_sink(&profile, name).and_then(|sink| append_operator_row(&sink, name, entry));
     if !was_halted {
         let audit_row = match recorded {
-            Ok(outcome) => outcome,
+            Ok(outcome) => outcome.into(),
             Err(error) => {
                 tracing::warn!(
                     profile = %name,
@@ -375,14 +282,12 @@ pub(crate) async fn run_resume(args: &ResumeArgs) -> i32 {
                 AuditRowOutcome::NotWritten
             }
         };
-        print_resumed(name, false, audit_row, format);
-        return 0;
+        return print_resumed(name, false, audit_row, format);
     }
 
-    // Halted: the row is committed while the marker still stops every agent
-    // action, and the marker is removed only after it.
+    // The row is committed while the marker still stops every agent action.
     let audit_row = match recorded {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.into(),
         Err(error) => {
             tracing::warn!(
                 profile = %name,
@@ -404,12 +309,11 @@ pub(crate) async fn run_resume(args: &ResumeArgs) -> i32 {
         return 1;
     }
     tracing::warn!(profile = %name, "profile resumed; agent actions are no longer refused");
-    print_resumed(name, true, audit_row, format);
-    0
+    print_resumed(name, true, audit_row, format)
 }
 
-/// The refusal for a marker that cannot be removed after the resume row is
-/// recorded: `io.halt_marker`, naming the repair and the rerun.
+/// Builds the refusal for a marker that stays after the resume row was written.
+/// The row then records an attempt, and the marker decides the state.
 fn marker_removal_error(name: &str, error: &HaltError) -> WalletError {
     match marker_io_error(error) {
         WalletError::Io {
@@ -419,7 +323,8 @@ fn marker_removal_error(name: &str, error: &HaltError) -> WalletError {
             source_kind,
             message: format!(
                 "{message}; the profile stays halted and the profile_resumed row records this attempt; \
-                 fix the marker file or its directory, then run \"stellar-agent profile resume --profile {name}\" again"
+                 fix the marker file or its directory, then run \"stellar-agent profile resume --profile {}\" again",
+                shell_word(name)
             )
             .into(),
         },
@@ -427,72 +332,48 @@ fn marker_removal_error(name: &str, error: &HaltError) -> WalletError {
     }
 }
 
-/// Prints the success envelope of `profile resume`.
-fn print_resumed(name: &str, was_halted: bool, audit_row: AuditRowOutcome, format: OutputFormat) {
+fn print_resumed(
+    name: &str,
+    was_halted: bool,
+    audit_row: AuditRowOutcome,
+    format: OutputFormat,
+) -> i32 {
     print_success(
-        &Envelope::ok(HaltCommandData {
+        &mut std::io::stdout(),
+        HaltCommandData {
             profile: name.to_owned(),
             halted: false,
             halted_at: None,
             reason: None,
             was_halted: Some(was_halted),
             audit_row,
-        }),
+        },
         format,
-    );
+        |data| Ok(render_table(data)),
+    )
 }
-/// Acquires the profile's operator-row sink: the keyed writer of this
-/// process, or the outbox of the draining writer that holds the log.
+
+/// Opens the way to record an operator row: the audit writer, or the outbox
+/// when an MCP server holds the log.
 fn operator_row_sink(profile: &Profile, name: &str) -> Result<OperatorRowSink, WalletError> {
     init_platform_keyring_store()?;
-    acquire_operator_row_sink(profile, name)
+    acquire_operator_row_sink(profile, name, WriterHold::Process)
 }
 
-/// Appends `entry` through `sink`.
-fn append_operator_row(
-    sink: &OperatorRowSink,
-    name: &str,
-    entry: AuditEntry,
-) -> Result<AuditRowOutcome, WalletError> {
-    match sink {
-        OperatorRowSink::Writer(writer) => {
-            let mut guard = writer.lock().map_err(|_| audit_writer_open_failed(name))?;
-            append_value_audit_row_strict(&mut guard, name, entry)?;
-            Ok(AuditRowOutcome::Written)
-        }
-        OperatorRowSink::Outbox(outbox) => {
-            outbox.append(&entry).map_err(|error| {
-                stellar_agent_core::audit_log::audit_writer_refusal(name, &error)
-            })?;
-            Ok(AuditRowOutcome::Queued)
-        }
-    }
-}
-
-/// The data root the marker lives under.
 fn data_root() -> Result<std::path::PathBuf, WalletError> {
     canonical_data_root().map_err(|_| marker_io_error(&HaltError::NoDataRoot))
 }
 
-/// The refusal for an operator reason that is empty, too long, or holds a
-/// control character.
 fn reason_refusal(reason: &str) -> Result<(), Envelope<()>> {
-    if reason.trim().is_empty() {
-        return Err(Envelope::<()>::err_raw(
-            "validation.reason_empty",
-            "--reason must contain non-whitespace text",
-        ));
-    }
+    validate_nonblank_reason(reason)?;
     validate_halt_reason(reason).map_err(|error| {
-        let detail = match error {
-            HaltError::InvalidReason(detail) => detail,
-            other => other.to_string(),
-        };
-        Envelope::<()>::err_raw("validation.reason_invalid", format!("--reason {detail}"))
+        Envelope::<()>::err_raw(
+            "validation.reason_invalid",
+            format!("--reason {}", error.detail()),
+        )
     })
 }
 
-/// Maps a marker write or removal failure to `io.halt_marker`.
 fn marker_io_error(error: &HaltError) -> WalletError {
     match error {
         HaltError::InvalidName { reason } => {
@@ -508,35 +389,6 @@ fn marker_io_error(error: &HaltError) -> WalletError {
     }
 }
 
-fn print_success(envelope: &Envelope<HaltCommandData>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            if let Some(data) = &envelope.data {
-                #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-                {
-                    println!("{}", render_table(data));
-                }
-            }
-        }
-        _ => render_json(envelope),
-    }
-}
-
-fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            if let Some(err) = &envelope.error {
-                #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-                {
-                    println!("Error: {}: {}", err.code, sanitize_for_table(&err.message));
-                }
-            }
-        }
-        _ => render_json(envelope),
-    }
-}
-
-/// Renders the command's result as `key  value` lines.
 fn render_table(data: &HaltCommandData) -> String {
     let mut rows = vec![
         ("profile", sanitize_for_table(&data.profile)),
@@ -558,12 +410,12 @@ fn render_table(data: &HaltCommandData) -> String {
         .join("\n")
 }
 
-/// Reads the halt state of `name` for display.
+/// Reads the halt state for display. `name` is the requested name, not one from
+/// the loaded profile.
 pub(super) fn halt_state_view(name: &str) -> HaltStateView {
     HaltStateView::from(&halt::halt_state(name))
 }
 
-/// Reads the halt state of `name` under `data_root` for display.
 #[cfg(test)]
 fn halt_state_view_in(data_root: &std::path::Path, name: &str) -> HaltStateView {
     HaltStateView::from(&halt::halt_state_in(data_root, name))
@@ -682,5 +534,20 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["halted"], true);
         assert!(json["halted_at"].is_null());
+    }
+
+    #[test]
+    fn a_marker_that_stays_names_a_quoted_resume_command() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let error = marker_removal_error(
+            NAME_TO_QUOTE,
+            &HaltError::Io {
+                path: "marker".into(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            },
+        );
+        assert_commands_quote_the_name(&error.to_string());
     }
 }

@@ -1,15 +1,13 @@
-//! URL redaction helpers for errors and operator-facing displays.
+//! Redaction of URLs and of JSON parse errors for error texts and displays.
 
-/// Redacts a URL to authority-only form for storage in typed network errors.
+const INVALID_URL: &str = "<invalid-url>";
+
+/// Reduces a URL to `scheme://host[:port]` for error texts and logs.
 ///
-/// The returned string is `scheme://host[:port]`. Credentials, path, query, and
-/// fragment are stripped so URLs such as
-/// `https://user:token@rpc.example.com/path?q=1` become
-/// `https://rpc.example.com`. Malformed URLs return `"<invalid-url>"`.
-///
-/// For operator-facing URL display where the full URL (minus credentials)
-/// must stay readable, use [`redact_url_userinfo`] instead. It strips only
-/// the userinfo component and preserves path and query.
+/// The result drops credentials, path, query, and fragment, any of which can
+/// hold a token. A URL that does not parse gives `<invalid-url>`, and one
+/// without a host gives `<unknown-host>` in place of the host. A port that is
+/// the default of the scheme is omitted.
 #[must_use]
 pub fn redact_url_authority(url: &str) -> String {
     url::Url::parse(url)
@@ -21,25 +19,18 @@ pub fn redact_url_authority(url: &str) -> String {
                 None => format!("{}://{}", u.scheme(), host),
             }
         })
-        .unwrap_or_else(|| "<invalid-url>".to_owned())
+        .unwrap_or_else(|| INVALID_URL.to_owned())
 }
 
-/// Strips userinfo (credentials) from a URL string before it enters an error
-/// message or operator-facing display.
+/// Removes the username and password from a URL and keeps the rest.
 ///
-/// This is defense-in-depth for code paths where URL validation may be bypassed
-/// (for example `--friendbot-url-unchecked` on the CLI).  If the URL cannot be parsed,
-/// the original string is returned unchanged. This function never panics.
+/// The path and query stay, so a token in either stays too. Use
+/// [`redact_url_authority`] where the text does not need them. The URL is
+/// returned in its normalized form.
 ///
-/// Unlike [`redact_url_authority`], the host, port, path, and query are
-/// preserved: this variant is for operator-facing display where the URL must
-/// stay actionable and only the credentials are sensitive.  For storage in
-/// typed network errors, prefer [`redact_url_authority`].
-///
-/// # Returns
-///
-/// A `String` with the username and password components removed, or the original
-/// string if the URL could not be parsed.
+/// Text that does not parse gives `<invalid-url>`. So does a URL that cannot
+/// carry credentials, because it has no host or uses the `file` scheme. `u:p@h`
+/// parses as such a URL, with the scheme `u`.
 ///
 /// # Examples
 ///
@@ -54,39 +45,32 @@ pub fn redact_url_authority(url: &str) -> String {
 ///     redact_url_userinfo("https://friendbot.stellar.org"),
 ///     "https://friendbot.stellar.org/",
 /// );
-/// // Malformed URLs are returned unchanged (never panics).
-/// assert_eq!(redact_url_userinfo("not-a-url"), "not-a-url");
+/// assert_eq!(redact_url_userinfo("not-a-url"), "<invalid-url>");
 /// ```
 #[must_use]
 pub fn redact_url_userinfo(url: &str) -> String {
     url::Url::parse(url)
         .ok()
-        .map(|mut u| {
-            if !u.username().is_empty() || u.password().is_some() {
-                // Schemes without credential support retain their serialization
-                // when the userinfo setters return an error.
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-            }
-            u.to_string()
+        .and_then(|mut u| {
+            u.set_username("").ok()?;
+            u.set_password(None).ok()?;
+            Some(u.to_string())
         })
-        .unwrap_or_else(|| url.to_string())
+        .unwrap_or_else(|| INVALID_URL.to_owned())
 }
 
 /// The refusal text for an RPC URL input that carries a username or a
 /// password. Each caller prefixes the name of its input.
 ///
 /// The text quotes no part of the refused value, so the credentials never
-/// reach an error message. Only a testnet profile file accepts an endpoint URL
-/// with userinfo; a mainnet profile refuses one at load.
+/// reach an error message.
 pub const CREDENTIALED_URL_INPUT_REFUSAL: &str = "never carries credentials; only a testnet \
      profile file may hold an endpoint URL with a username or password";
 
 /// Describes a `serde_json` parse failure by its category and position.
 ///
-/// A `serde_json` error quotes the value, variant or field it refused, so a
-/// file or request that failed to parse reports this text and never the
-/// error itself.
+/// A `serde_json` error can quote the value, variant, or field it refused. A
+/// caller that reports a parse failure uses this text instead of the error.
 ///
 /// # Examples
 ///
@@ -143,15 +127,20 @@ mod tests {
         let result = redact_url_userinfo("https://friendbot.stellar.org");
         assert_eq!(
             result, "https://friendbot.stellar.org/",
-            "clean URL without userinfo must pass through (normalised)"
+            "clean URL without userinfo must pass through (normalized)"
         );
     }
 
     #[test]
-    fn redact_url_userinfo_passes_malformed_url_unchanged_string() {
-        // Defensive: malformed input must never panic; returns original string.
-        let input = "not-a-url";
-        let result = redact_url_userinfo(input);
-        assert_eq!(result, input, "malformed URL must be returned unchanged");
+    fn redact_url_userinfo_replaces_a_url_it_cannot_redact() {
+        for input in [
+            "not-a-url",
+            "https://u:p@",
+            "https://u:p@h:99999/",
+            "u:p@h",
+            "file://h/x",
+        ] {
+            assert_eq!(redact_url_userinfo(input), "<invalid-url>", "{input}");
+        }
     }
 }

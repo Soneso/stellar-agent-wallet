@@ -6,11 +6,11 @@
 //! where the address is a G-key (`ScAddress::Account`) passed as a function
 //! argument.
 //!
-//! This means the Soroban host expects a `SorobanAuthorizationEntry` with:
-//! - `credentials: SorobanCredentials::Address { address: G_KEY, … }`
+//! This module therefore signs a `SorobanAuthorizationEntry` with:
+//! - `credentials: SorobanCredentials::AddressV2 { address: G_KEY, … }`
 //! - `root_invocation.function: ContractFn(timelock, "schedule"|"cancel"|"execute", args)`
-//! - Signature over `sha256(HashIdPreimageSorobanAuthorization { network_id, nonce,
-//!   signature_expiration_ledger, invocation })`.
+//! - Signature over `sha256(HashIdPreimageSorobanAuthorizationWithAddress {
+//!   network_id, nonce, signature_expiration_ledger, address, invocation })`.
 //!
 //! The submit flow used by [`crate::submit::submit_signed_invoke`] builds
 //! SMART-ACCOUNT auth entries (going through `build_authorization_entry` which
@@ -41,22 +41,23 @@
 //!
 //! # Auth preimage shape
 //!
-//! `HashIdPreimageSorobanAuthorization {`
+//! `HashIdPreimageSorobanAuthorizationWithAddress {`
 //! `  network_id: Hash(sha256(network_passphrase)),`
 //! `  nonce: <from simulate SorobanCredentials>,`
 //! `  signature_expiration_ledger: lower witnessed ledger + 100,`
+//! `  address: <the signer's G-key>,`
 //! `  invocation: <the wallet's own timelock call, no sub-invocations>,`
 //! `}`
 //!
 //! Every timelock authorization entry is validated before any signature.
-//! SourceAccount and signer Address credentials must name the wallet's exact
-//! invocation with no sub-invocations. Other credential variants are refused.
-//! The G-key signature is a classic-account Address authorization: no context
+//! Recorded SourceAccount and signer Address credentials must name the wallet's
+//! exact invocation with no sub-invocations. Other credential variants are refused.
+//! The wallet signs the signer's entry as AddressV2.
+//! The G-key signature is a classic-account address authorization: no context
 //! rule narrows it, and it is not bound to a transaction, so the wallet signs
 //! only the invocation it built.
-//! Canonical source: `stellar_xdr::HashIdPreimageSorobanAuthorization`
-//! (mirroring the preimage used in `managers/auth_entry.rs::compute_signature_payload`
-//! and `managers/auth_entry.rs::build_and_sign_delegated_g_key_entry`).
+//! Builder: `managers/auth_entry.rs::soroban_authorization_preimage`, which the
+//! smart-account and delegated G-key entries use as well.
 //!
 //! # Signature ScVal shape
 //!
@@ -69,25 +70,32 @@
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_network::{
-    StellarRpcClient, fetch_account, signing::Signer, signing::SorobanAuthPayload,
-    signing::envelope_signing::attach_signature, submit_transaction_and_wait_sent_by,
+    StellarRpcClient, fetch_account, quote_server_text,
+    signing::Signer,
+    signing::SorobanAuthPayload,
+    signing::envelope_signing::attach_signature,
+    simulated_resources::{
+        FeeCeiling, SimulatedResourcesError, check_simulated_resources, decode_simulation_results,
+    },
+    submit_transaction_and_wait_sent_by,
 };
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
 use stellar_rpc_client::Client;
 use stellar_xdr::{
-    AccountId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
-    InvokeContractArgs, InvokeHostFunctionOp, LedgerBounds, Limits, Operation, OperationBody,
-    Preconditions, PreconditionsV2, PublicKey as XdrPublicKey, ScAddress, ScVal,
-    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    AccountId, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, LedgerBounds, Limits,
+    Operation, OperationBody, Preconditions, PreconditionsV2, PublicKey as XdrPublicKey, ScAddress,
+    ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
     SorobanAuthorizedInvocation, SorobanCredentials, TransactionEnvelope, Uint256, VecM, WriteXdr,
 };
 
 use crate::SaError;
-use crate::managers::auth_entry::{PreSubmitBudget, bound_pre_submit_stage};
+use crate::managers::auth_entry::{
+    PreSubmitBudget, bound_pre_submit_stage, soroban_authorization_preimage,
+};
 use crate::managers::rules::{
-    BASE_FEE_STROOPS, SimulationFailure, fingerprint_invocation, parse_min_resource_fee,
+    BASE_FEE_STROOPS, SimulationFailure, fingerprint_invocation, simulated_resources_refusal,
     simulation_refusal, validate_latest_ledger,
 };
 use crate::signing::gate::{SignerMatch, SigningGate, SigningRequest};
@@ -96,40 +104,20 @@ use crate::signing::ledger_witness::{
     witness_signing_ledger,
 };
 use crate::submit::{
-    DeclaredSubInvocations, attribute_signed_tree_refusal, check_declared_sub_invocations,
-    check_simulated_root, map_sent_by_error, refuse_mainnet_sa,
+    DeclaredSubInvocations, SubmitInvokeResult, attribute_signed_tree_refusal,
+    check_declared_sub_invocations, check_simulated_root, map_sent_by_error,
+    simulate_within_budget,
 };
 use stellar_agent_network::{
     AuthSubject, IntentSubject, SignedIntentPlan, SignerDescriptor, SigningAdmission,
     SigningPayload,
 };
 
-// ── Public result type ────────────────────────────────────────────────────────
+// ── Crate-internal result type ────────────────────────────────────────────────
 
 /// A failed timelock submission: the text error every classifier reads and
 /// the error the wallet shows.
 pub(crate) type TimelockSubmitFailure = SimulationFailure;
-
-/// Result returned by [`submit_timelock_invoke_described`].
-///
-/// Mirrors the shape of `SubmitInvokeResult` from `submit.rs` for consistency
-/// across the timelock call sites.
-#[derive(Debug)]
-pub(crate) struct TimelockSubmitResult {
-    /// Predicted return `ScVal` from the accepted unsigned simulation, including recovery.
-    pub(crate) return_val: ScVal,
-    /// Confirmed transaction hash (64-character hex string).
-    pub(crate) tx_hash: String,
-    /// Ledger sequence in which the transaction was confirmed.
-    ///
-    /// Retained for future use (e.g. audit-log enrichment); callers that do
-    /// not yet need the confirmed ledger may ignore this field.
-    #[allow(
-        dead_code,
-        reason = "retained for future audit enrichment; read in unit tests"
-    )]
-    pub(crate) ledger: u32,
-}
 
 // ── Arguments struct ──────────────────────────────────────────────────────────
 
@@ -138,8 +126,9 @@ pub(crate) struct TimelockSubmitResult {
 /// Bundles all inputs required by the direct G-key auth submit path.
 /// Separate from `SubmitInvokeArgs` so the two paths remain independent.
 pub(crate) struct TimelockSubmitArgs<'a> {
-    /// The pre-built `InvokeContract` host function (timelock entrypoint).
-    pub(crate) host_function: HostFunction,
+    /// The timelock entrypoint call, submitted as an `InvokeContract` host
+    /// function.
+    pub(crate) invocation: InvokeContractArgs,
     /// The schedule identity computed from both checked endpoints before admission.
     pub(crate) schedule_identity: Option<(&'a str, [u8; 32])>,
     /// The signer whose G-key holds the required role (PROPOSER/CANCELLER/EXECUTOR).
@@ -265,9 +254,10 @@ fn validate_timelock_auth_entries(
 /// unexposed admission. Later failures retain its charge, including a failed
 /// signer call. A no-value admission keeps its count charge without binding.
 ///
+/// Callers refuse mainnet before invoking this function.
+///
 /// # Errors
 ///
-/// - [`SaError::MainnetWriteForbidden`] refuses mainnet before key access or RPC.
 /// - [`SaError::LedgerWitnessUnavailable`] refuses missing or stale observations
 ///   and an elapsed deadline before signing.
 /// - [`SaError::LedgerWitnessMismatch`] refuses inconsistent ledger observations.
@@ -286,14 +276,14 @@ fn validate_timelock_auth_entries(
 /// failure's text error and show its shown error.
 #[allow(
     clippy::too_many_lines,
-    reason = "seven-stage direct G-key auth flow; collapsing would obscure the sequential \
+    reason = "six-step direct G-key auth flow; collapsing would obscure the sequential \
               invariant ordering required for Soroban auth-entry construction"
 )]
 pub(crate) async fn submit_timelock_invoke_described(
     args: TimelockSubmitArgs<'_>,
-) -> Result<TimelockSubmitResult, TimelockSubmitFailure> {
-    refuse_mainnet_sa(args.network_passphrase, args.primary_rpc_url)?;
-    crate::submit::check_invoke_address_forms(&args.host_function)?;
+) -> Result<SubmitInvokeResult, TimelockSubmitFailure> {
+    let host_function = HostFunction::InvokeContract(args.invocation.clone());
+    crate::submit::check_invoke_address_forms(&host_function)?;
 
     // Every signature below rests on a second endpoint's ledger observation.
     let secondary_rpc_url = checked_secondary_rpc_url(
@@ -307,17 +297,14 @@ pub(crate) async fn submit_timelock_invoke_described(
         redacted_reason: reason,
     };
 
-    // ── Step 1: Fetch signer G-key and source account ─────────────────────────
+    // ── Fetch signer G-key and source account ─────────────────────────────────
     let pubkey = args.signer.public_key().await.map_err(|e| {
         auth_err(
             "auth_payload",
             format!("{}: signer public_key fetch failed: {e}", args.op_label),
         )
     })?;
-    let source_pubkey_strkey: String = stellar_strkey::ed25519::PublicKey(pubkey.0)
-        .to_string()
-        .as_str()
-        .to_owned();
+    let source_pubkey_strkey = pubkey.to_string();
 
     let primary_rpc_client = StellarRpcClient::new(args.primary_rpc_url).map_err(|e| {
         auth_err(
@@ -335,25 +322,13 @@ pub(crate) async fn submit_timelock_invoke_described(
             )
         })?;
 
-    // ── Step 2: Build simulation transaction (empty auth) ─────────────────────
-    let invoke = match &args.host_function {
-        HostFunction::InvokeContract(inv) => inv.clone(),
-        other => {
-            return Err(auth_err(
-                "auth_payload",
-                format!(
-                    "{}: expected InvokeContract host function, got {:?}",
-                    args.op_label, other
-                ),
-            )
-            .into());
-        }
-    };
+    // ── Build simulation transaction (empty auth) ─────────────────────────────
+    let invoke = &args.invocation;
 
     let op = Operation {
         source_account: None,
         body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-            host_function: HostFunction::InvokeContract(invoke.clone()),
+            host_function: host_function.clone(),
             auth: VecM::default(),
         }),
     };
@@ -372,23 +347,22 @@ pub(crate) async fn submit_timelock_invoke_described(
     let server = Client::new(args.primary_rpc_url).map_err(|e| {
         auth_err(
             "auth_payload",
-            format!("{}: RPC Client construction failed: {e}", args.op_label),
+            format!(
+                "{}: RPC Client construction failed: {}",
+                args.op_label,
+                quote_server_text(&e.to_string())
+            ),
         )
     })?;
 
-    let mut tx_builder =
-        TransactionBuilder::new(&mut source_account, args.network_passphrase, None);
-    tx_builder.fee(BASE_FEE_STROOPS);
-    tx_builder.add_operation(op);
-    let tx_for_simulate = tx_builder.build_for_simulation();
-
-    // ── Step 3: Simulate (empty auth) to get auth entry templates ─────────────
-    let sim_envelope = tx_for_simulate.to_envelope().map_err(|e| {
-        auth_err(
-            "auth_payload",
-            format!("{}: to_envelope failed: {e:?}", args.op_label),
-        )
-    })?;
+    // ── Simulate (empty auth) to get auth entry templates ─────────────────────
+    let sim_envelope = simulation_envelope(&mut source_account, args.network_passphrase, op)
+        .map_err(|e| {
+            auth_err(
+                "auth_payload",
+                format!("{}: to_envelope failed: {e:?}", args.op_label),
+            )
+        })?;
     let mut sim_response = stellar_agent_network::retry::retry_preflight_busy(None, || {
         server.simulate_transaction_envelope(&sim_envelope, None)
     })
@@ -403,6 +377,11 @@ pub(crate) async fn submit_timelock_invoke_described(
         )
     })?;
 
+    let refuse_resources = |error: &SimulatedResourcesError, simulation: &str| {
+        let simulation = format!("{}: {simulation}", args.op_label);
+        let missing = format!("{simulation} returned no min_resource_fee / transaction_data");
+        simulated_resources_refusal(error, &simulation, missing)
+    };
     let decode_simulation = |sim_response: &stellar_rpc_client::SimulateTransactionResponse| {
         if let Some(err) = &sim_response.error {
             return Err(simulation_refusal(
@@ -418,19 +397,12 @@ pub(crate) async fn submit_timelock_invoke_described(
                 },
             ));
         }
-        if sim_response.min_resource_fee == 0 || sim_response.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "{}: simulate returned no min_resource_fee / transaction_data",
-                    args.op_label
-                ),
-            }
-            .into());
+        let resources = check_simulated_resources(sim_response, BASE_FEE_STROOPS, FeeCeiling::Call);
+        if let Err(error @ SimulatedResourcesError::MissingFeeOrData) = &resources {
+            return Err(refuse_resources(error, "simulate").into());
         }
 
-        let sim_first_result = sim_response
-            .results()
+        let sim_first_result = decode_simulation_results(sim_response)
             .map_err(|e| SaError::DeploymentFailed {
                 phase: "simulate",
                 redacted_reason: format!("{}: simulate results decode failed: {e}", args.op_label),
@@ -443,6 +415,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             })?;
         let return_val = sim_first_result.xdr;
         check_schedule_prediction(args.schedule_identity, &return_val)?;
+        resources.map_err(|error| refuse_resources(&error, "simulate"))?;
         Ok((return_val, sim_first_result.auth))
     };
     // The deadline starts after the initial response is decoded;
@@ -453,10 +426,7 @@ pub(crate) async fn submit_timelock_invoke_described(
     // The witness, optional unsigned recovery, account re-fetches, signed
     // re-simulation, signatures and pre-send steps share its remaining budget.
     // Recovery uses this deadline and the same observation pair.
-    let pre_submit_budget = PreSubmitBudget {
-        deadline: tokio::time::Instant::now() + args.timeout,
-        total: args.timeout,
-    };
+    let pre_submit_budget = PreSubmitBudget::new(args.timeout);
     let witness_request = WitnessRequest {
         primary: &primary_rpc_client,
         secondary_rpc_url,
@@ -466,25 +436,15 @@ pub(crate) async fn submit_timelock_invoke_described(
     let simulation_witness = witness_signing_ledger(&witness_request).await?;
     validate_latest_ledger(sim_response.latest_ledger)?;
     if simulation_witness.is_behind(sim_response.latest_ledger) {
-        sim_response = bound_pre_submit_stage(
+        sim_response = simulate_within_budget(
+            &server,
+            &sim_envelope,
             pre_submit_budget,
             "simulate_recovery",
-            "auth_payload",
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || server.simulate_transaction_envelope(&sim_envelope, None),
-            ),
+            None,
+            "simulate_transaction_envelope failed",
         )
-        .await?
-        .map_err(|e| match e {
-            stellar_agent_network::retry::BusyRetryError::Rpc(e) => auth_err(
-                "auth_payload",
-                format!("simulate_transaction_envelope failed: {e}"),
-            ),
-            stellar_agent_network::retry::BusyRetryError::Expired => {
-                pre_submit_budget.elapsed("simulate_recovery", "auth_payload")
-            }
-        })?;
+        .await?;
         validate_latest_ledger(sim_response.latest_ledger)?;
         decoded_simulation = decode_simulation(&sim_response);
     }
@@ -493,18 +453,17 @@ pub(crate) async fn submit_timelock_invoke_described(
     let (return_val, auth_entries) = decoded_simulation?;
     let network_id: [u8; 32] = Sha256::digest(args.network_passphrase.as_bytes()).into();
 
-    // ── Step 4: Sign auth entries for the signer G-key ────────────────────────
+    // ── Sign auth entries for the signer G-key ────────────────────────────────
     //
     // The simulate response returns a list of `SorobanAuthorizationEntry` values
     // with placeholder (unsigned) credentials. For `require_auth()` on a G-key
     // `Address` argument, the host returns `SorobanCredentials::Address` whose
-    // `address` is that G-key.  We sign each entry whose address matches our
-    // signer's G-key.
+    // `address` is that G-key. Every Address entry names the signer's G-key
+    // (`validate_timelock_auth_entries` refuses any other address and any other
+    // credential variant), and each one is signed.
     //
-    // Auth preimage: `HashIdPreimageSorobanAuthorization { network_id, nonce,
-    // signature_expiration_ledger, invocation }` (same shape as
-    // `auth_entry.rs::compute_signature_payload`, which is canonical for all
-    // Soroban address-credential auth across the Stellar SDK ecosystem).
+    // The signed entry carries `AddressV2` credentials over the preimage of
+    // `auth_entry.rs::soroban_authorization_preimage`, which binds the G-key.
     //
     // Signature shape: `ScVal::Vec([ScVal::Map([{public_key, signature}])])`
     // (same encoding as `auth_entry.rs::build_and_sign_delegated_g_key_entry`;
@@ -513,19 +472,19 @@ pub(crate) async fn submit_timelock_invoke_described(
     // The invocation signed is the wallet's own timelock call, never the one
     // the simulation returned: an entry whose root differs from it is refused
     // below before any preimage is computed.
-    let wallet_root = SorobanAuthorizedInvocation {
-        function: SorobanAuthorizedFunction::ContractFn(invoke.clone()),
-        sub_invocations: VecM::default(),
-    };
     //
     // Every entry is checked before any is signed: a response whose first
     // entry is honest and whose second is not produces no signature at all.
     // The source account and this address derive from the same resolved key.
+    let wallet_root = SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::ContractFn(invoke.clone()),
+        sub_invocations: VecM::default(),
+    };
     let signer_address = ScAddress::Account(AccountId(XdrPublicKey::PublicKeyTypeEd25519(
         Uint256(pubkey.0),
     )));
     let checked_entries =
-        validate_timelock_auth_entries(auth_entries, &invoke, &signer_address, args.op_label)?;
+        validate_timelock_auth_entries(auth_entries, invoke, &signer_address, args.op_label)?;
 
     // The first signature is an entry's when the simulation asks the
     // signer's key for one, and the envelope's otherwise. The pair is readied
@@ -556,7 +515,7 @@ pub(crate) async fn submit_timelock_invoke_described(
         .collect::<Result<_, _>>()
         .map_err(|field| SaError::IntentBindingMismatch { field })?;
     let host_hash: [u8; 32] = Sha256::digest(
-        args.host_function
+        host_function
             .to_xdr(Limits::none())
             .map_err(|_| SaError::IntentBindingMismatch { field: "plan" })?,
     )
@@ -572,7 +531,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             subjects.clone(),
             signs_entries.then_some(signature_expiration_ledger),
         )
-        .and_then(|plan| plan.classify_purpose(&args.host_function, args.schedule_identity))
+        .and_then(|plan| plan.classify_purpose(&host_function, args.schedule_identity))
         .and_then(|plan| plan.with_envelope_max_ledger(envelope_max))
         .map_err(|error| crate::submit::map_admission_error(&error, args.op_label))
     };
@@ -580,8 +539,8 @@ pub(crate) async fn submit_timelock_invoke_described(
         .sequence_number
         .checked_add(1)
         .ok_or(SaError::IntentBindingMismatch { field: "plan" })?;
-    let mut gate = None;
-    if signs_entries {
+    // A plan with a signer-key entry is admitted before that entry's signature.
+    let entry_gate = if signs_entries {
         let plan = make_plan(frozen_sequence, signature_expiration_ledger)?
             .with_capability(ledger_bound.capability());
         let proof = args
@@ -589,94 +548,105 @@ pub(crate) async fn submit_timelock_invoke_described(
             .admit(&plan)
             .await
             .map_err(|error| crate::submit::map_admission_error(&error, args.op_label))?;
-        gate = Some(SigningGate::new(proof));
-    }
-    let signing_result = async {
-        if signs_entries {
-            ledger_bound.ensure_fresh(pre_submit_budget)?;
-        }
-        let mut signed_entries: Vec<SorobanAuthorizationEntry> =
-            Vec::with_capacity(checked_entries.len());
-        for checked in checked_entries {
-            let creds = match checked {
-                ValidatedTimelockAuth::SourceAccount => {
+        Some(SigningGate::new(proof))
+    } else {
+        None
+    };
+    let mut sent = false;
+    let prepared = async {
+        let signed_entries: Vec<SorobanAuthorizationEntry> = match &entry_gate {
+            Some(gate) => {
+                ledger_bound.ensure_fresh(pre_submit_budget)?;
+                let mut signed_entries = Vec::with_capacity(checked_entries.len());
+                for checked in checked_entries {
+                    let creds = match checked {
+                        ValidatedTimelockAuth::SourceAccount => {
+                            signed_entries.push(SorobanAuthorizationEntry {
+                                credentials: SorobanCredentials::SourceAccount,
+                                root_invocation: wallet_root.clone(),
+                            });
+                            continue;
+                        }
+                        ValidatedTimelockAuth::SignerKey(creds) => creds,
+                    };
+
+                    // Compute the auth preimage over the wallet's own invocation.
+                    // `signature_expiration_ledger` is the witnessed bound
+                    // (overrides the `0` placeholder the RPC returns).
+                    let preimage = soroban_authorization_preimage(
+                        &creds.address,
+                        network_id,
+                        creds.nonce,
+                        signature_expiration_ledger,
+                        wallet_root.clone(),
+                    );
+                    let signature_payload =
+                        SorobanAuthPayload::from_preimage(&preimage).map_err(|e| {
+                            auth_err(
+                                "auth_payload",
+                                format!("{}: auth preimage payload refused: {e}", args.op_label),
+                            )
+                        })?;
+
+                    // Sign with the Soroban-address-auth primitive, under the
+                    // deadline. A software key signs without yielding, so the
+                    // deadline is checked before the bounded signature as well.
+                    pre_submit_budget.check_at("sign_auth_entry", "auth_payload")?;
+                    gate.authorize(SigningRequest {
+                        subject: AuthSubject::account_key(&signer_address)
+                            .map_err(|field| SaError::IntentBindingMismatch { field })?,
+                        signer: SignerMatch::Exact(SignerDescriptor::AccountKey {
+                            public_key: pubkey.0,
+                        }),
+                        payload: SigningPayload::AddressPayload(*signature_payload.as_bytes()),
+                    })?;
+                    let signature_bytes = bound_pre_submit_stage(
+                        pre_submit_budget,
+                        "sign_auth_entry",
+                        "auth_payload",
+                        args.signer
+                            .sign_soroban_address_auth_payload(&signature_payload),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        auth_err(
+                            "auth_payload",
+                            format!("{}: G-key auth signing failed: {e}", args.op_label),
+                        )
+                    })?;
+
+                    // Build the single-Ed25519 standard Stellar signature ScVal:
+                    // `ScVal::Vec([ScVal::Map([{public_key: Bytes<32>, signature: Bytes<64>}])])`
+                    let signature_scval =
+                        crate::managers::auth_entry::build_classic_signature_scval(
+                            &pubkey.0,
+                            &signature_bytes,
+                        )
+                        .map_err(|e| auth_err("auth_payload", format!("{}: {e}", args.op_label)))?;
+
                     signed_entries.push(SorobanAuthorizationEntry {
-                        credentials: SorobanCredentials::SourceAccount,
+                        credentials: SorobanCredentials::AddressV2(SorobanAddressCredentials {
+                            address: creds.address,
+                            nonce: creds.nonce,
+                            signature_expiration_ledger,
+                            signature: signature_scval,
+                        }),
                         root_invocation: wallet_root.clone(),
                     });
-                    continue;
                 }
-                ValidatedTimelockAuth::SignerKey(creds) => creds,
-            };
+                signed_entries
+            }
+            // Without a signer-key entry, every entry is a SourceAccount entry.
+            None => checked_entries
+                .iter()
+                .map(|_| SorobanAuthorizationEntry {
+                    credentials: SorobanCredentials::SourceAccount,
+                    root_invocation: wallet_root.clone(),
+                })
+                .collect(),
+        };
 
-            // Compute the auth preimage over the wallet's own invocation.
-            // `signature_expiration_ledger` is the witnessed bound (overrides the
-            // `0` placeholder the RPC returns).
-            let preimage =
-                HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-                    network_id: Hash(network_id),
-                    nonce: creds.nonce,
-                    signature_expiration_ledger,
-                    invocation: wallet_root.clone(),
-                });
-            let signature_payload = SorobanAuthPayload::from_preimage(&preimage).map_err(|e| {
-                auth_err(
-                    "auth_payload",
-                    format!("{}: auth preimage payload refused: {e}", args.op_label),
-                )
-            })?;
-
-            // Sign with the Soroban-address-auth primitive, under the deadline.
-            // A software key signs without yielding, so the deadline is checked
-            // before the bounded signature as well.
-            pre_submit_budget.check_at("sign_auth_entry", "auth_payload")?;
-            gate.as_ref()
-                .ok_or(SaError::IntentBindingMismatch {
-                    field: "intent_state",
-                })?
-                .authorize(SigningRequest {
-                    subject: AuthSubject::account_key(&signer_address)
-                        .map_err(|field| SaError::IntentBindingMismatch { field })?,
-                    signer: SignerMatch::Exact(SignerDescriptor::AccountKey {
-                        public_key: pubkey.0,
-                    }),
-                    payload: SigningPayload::AddressPayload(*signature_payload.as_bytes()),
-                })?;
-            let signature_bytes = bound_pre_submit_stage(
-                pre_submit_budget,
-                "sign_auth_entry",
-                "auth_payload",
-                args.signer
-                    .sign_soroban_address_auth_payload(&signature_payload),
-            )
-            .await?
-            .map_err(|e| {
-                auth_err(
-                    "auth_payload",
-                    format!("{}: G-key auth signing failed: {e}", args.op_label),
-                )
-            })?;
-
-            // Build the single-Ed25519 standard Stellar signature ScVal:
-            // `ScVal::Vec([ScVal::Map([{public_key: Bytes<32>, signature: Bytes<64>}])])`
-            let signature_scval = crate::managers::auth_entry::build_classic_signature_scval(
-                &pubkey.0,
-                &signature_bytes,
-            )
-            .map_err(|e| auth_err("auth_payload", format!("{}: {e}", args.op_label)))?;
-
-            signed_entries.push(SorobanAuthorizationEntry {
-                credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                    address: creds.address,
-                    nonce: creds.nonce,
-                    signature_expiration_ledger,
-                    signature: signature_scval,
-                }),
-                root_invocation: wallet_root.clone(),
-            });
-        }
-
-        // ── Step 5: Re-simulate with signed auth entries ──────────────────────────
+        // ── Re-simulate with signed auth entries ──────────────────────────────────
         //
         // The first simulate ran with empty auth; its footprint omits the G-key
         // `require_auth` validation storage reads (the host skips that path when
@@ -697,7 +667,7 @@ pub(crate) async fn submit_timelock_invoke_described(
         let op_resim = Operation {
             source_account: None,
             body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-                host_function: HostFunction::InvokeContract(invoke.clone()),
+                host_function: host_function.clone(),
                 auth: auth_vecm,
             }),
         };
@@ -733,41 +703,28 @@ pub(crate) async fn submit_timelock_invoke_described(
             )
         })?;
 
-        let mut tx_builder2 =
-            TransactionBuilder::new(&mut source_account2, args.network_passphrase, None);
-        tx_builder2.fee(BASE_FEE_STROOPS);
-        tx_builder2.add_operation(op_resim);
-        let tx_resim = tx_builder2.build_for_simulation();
-
-        let mut resim_envelope = tx_resim.to_envelope().map_err(|e| {
-            auth_err(
-                "auth_payload",
-                format!("{}: to_envelope (resim) failed: {e:?}", args.op_label),
-            )
-        })?;
+        let mut resim_envelope =
+            simulation_envelope(&mut source_account2, args.network_passphrase, op_resim).map_err(
+                |e| {
+                    auth_err(
+                        "auth_payload",
+                        format!("{}: to_envelope (resim) failed: {e:?}", args.op_label),
+                    )
+                },
+            )?;
         set_envelope_max_ledger(&mut resim_envelope, signature_expiration_ledger)?;
-        let resim_response = bound_pre_submit_stage(
+        let resim_response = simulate_within_budget(
+            &server,
+            &resim_envelope,
             pre_submit_budget,
             "simulate_resim",
-            "auth_payload",
-            stellar_agent_network::retry::retry_preflight_busy(
-                Some(pre_submit_budget.deadline),
-                || server.simulate_transaction_envelope(&resim_envelope, None),
+            signs_entries.then_some(&mut sent),
+            &format!(
+                "{}: re-simulate simulate_transaction_envelope failed",
+                args.op_label
             ),
         )
-        .await?
-        .map_err(|e| match e {
-            stellar_agent_network::retry::BusyRetryError::Rpc(e) => auth_err(
-                "auth_payload",
-                format!(
-                    "{}: re-simulate simulate_transaction_envelope failed: {e}",
-                    args.op_label
-                ),
-            ),
-            stellar_agent_network::retry::BusyRetryError::Expired => {
-                pre_submit_budget.elapsed("simulate_resim", "auth_payload")
-            }
-        })?;
+        .await?;
 
         if let Some(err) = &resim_response.error {
             return Err(simulation_refusal(
@@ -784,8 +741,7 @@ pub(crate) async fn submit_timelock_invoke_described(
             ));
         }
         if args.schedule_identity.is_some() {
-            let prediction = resim_response
-                .results()
+            let prediction = decode_simulation_results(&resim_response)
                 .map_err(|_| SaError::IntentBindingMismatch { field: "purpose" })?
                 .into_iter()
                 .next()
@@ -793,18 +749,13 @@ pub(crate) async fn submit_timelock_invoke_described(
                 .xdr;
             check_schedule_prediction(args.schedule_identity, &prediction)?;
         }
-        if resim_response.min_resource_fee == 0 || resim_response.transaction_data.is_empty() {
-            return Err(SaError::DeploymentFailed {
-                phase: "simulate",
-                redacted_reason: format!(
-                    "{}: re-simulate returned no min_resource_fee / transaction_data",
-                    args.op_label
-                ),
-            }
-            .into());
+        let resources =
+            check_simulated_resources(&resim_response, BASE_FEE_STROOPS, FeeCeiling::Call);
+        if let Err(error @ SimulatedResourcesError::MissingFeeOrData) = &resources {
+            return Err(refuse_resources(error, "re-simulate").into());
         }
 
-        // ── Step 6: Build final transaction envelope ──────────────────────────────
+        // ── Build final transaction envelope ──────────────────────────────────────
         //
         // Fetch the source sequence again before building the final envelope.
         // A signed entry plan refuses a sequence other than the one it admits.
@@ -844,7 +795,8 @@ pub(crate) async fn submit_timelock_invoke_described(
             )
         })?;
 
-        let resource_fee = parse_min_resource_fee(&resim_response)?;
+        // A changed sequence refuses first: it invalidates the admitted plan.
+        let resources = resources.map_err(|error| refuse_resources(&error, "re-simulate"))?;
         let auth_vecm_final: VecM<SorobanAuthorizationEntry> =
             signed_entries.try_into().map_err(|e| {
                 auth_err(
@@ -862,23 +814,21 @@ pub(crate) async fn submit_timelock_invoke_described(
         let op_final = Operation {
             source_account: None,
             body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-                host_function: HostFunction::InvokeContract(invoke),
+                host_function: host_function.clone(),
                 auth: auth_vecm_final,
             }),
         };
 
         let mut tx_builder3 =
             TransactionBuilder::new(&mut source_account3, args.network_passphrase, None);
-        tx_builder3.fee(BASE_FEE_STROOPS.saturating_add(resource_fee));
+        tx_builder3.fee(resources.total_fee);
         tx_builder3.add_operation(op_final);
         let mut tx_final = tx_builder3.build_for_simulation();
 
         // Inject the soroban_data (resource footprint + refundable fee) from the
         // re-simulate response.  Transaction::soroban_data is serialised into
         // TransactionExt::V1(data) by `to_envelope()`.
-        if let Ok(data) = resim_response.transaction_data() {
-            tx_final.soroban_data = Some(data);
-        }
+        tx_final.soroban_data = Some(resources.transaction_data);
 
         let mut envelope = tx_final.to_envelope().map_err(|e| {
             auth_err(
@@ -894,13 +844,32 @@ pub(crate) async fn submit_timelock_invoke_described(
             )
         })?;
 
-        // ── Step 7: Attach source-account signature ───────────────────────────────
-        // Without a signed entry the envelope's is the first signature, and the
-        // two re-fetches and the re-simulation since the witness can outlast an
-        // observation: the pair is readied here.
-        if !signs_entries {
-            let sequence = source_view3
-                .sequence_number
+        Ok::<_, TimelockSubmitFailure>((
+            envelope,
+            envelope_xdr,
+            ready,
+            final_expiration,
+            source_view3.sequence_number,
+        ))
+    }
+    .await;
+    let (envelope, envelope_xdr, ready, final_expiration, source_sequence) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if let Some(gate) = &entry_gate {
+                crate::submit::cancel_unexposed_admission(&args.admission, gate).await;
+            }
+            return Err(error.after_simulation(sent.then_some(signature_expiration_ledger)));
+        }
+    };
+
+    // ── Attach source-account signature ───────────────────────────────────────
+    // Without a signer-key entry the envelope's is the first signature, and its
+    // plan is admitted here, with the pair readied for that signature above.
+    let gate = match entry_gate {
+        Some(gate) => gate,
+        None => {
+            let sequence = source_sequence
                 .checked_add(1)
                 .ok_or(SaError::IntentBindingMismatch { field: "plan" })?;
             let plan = make_plan(sequence, final_expiration)?.with_capability(ready.capability());
@@ -909,8 +878,10 @@ pub(crate) async fn submit_timelock_invoke_described(
                 .admit(&plan)
                 .await
                 .map_err(|error| crate::submit::map_admission_error(&error, args.op_label))?;
-            gate = Some(SigningGate::new(proof));
+            SigningGate::new(proof)
         }
+    };
+    let signing_result = async {
         ready.ensure_fresh_at(pre_submit_budget, final_check_instant())?;
         // The envelope is signed only while the deadline the witness rests on is
         // open, through the key read in step 1. A software key signs without
@@ -918,18 +889,14 @@ pub(crate) async fn submit_timelock_invoke_described(
         // well.
         pre_submit_budget.check_at("sign_envelope", "auth_payload")?;
         let envelope_signer = ResolvedKeySigner::with_key(args.signer, pubkey);
-        gate.as_ref()
-            .ok_or(SaError::IntentBindingMismatch {
-                field: "intent_state",
-            })?
-            .authorize(SigningRequest {
-                subject: AuthSubject::source(&source_pubkey_strkey)
-                    .map_err(|field| SaError::IntentBindingMismatch { field })?,
-                signer: SignerMatch::Exact(SignerDescriptor::AccountKey {
-                    public_key: pubkey.0,
-                }),
-                payload: SigningPayload::Envelope(&envelope),
-            })?;
+        gate.authorize(SigningRequest {
+            subject: AuthSubject::source(&source_pubkey_strkey)
+                .map_err(|field| SaError::IntentBindingMismatch { field })?,
+            signer: SignerMatch::Exact(SignerDescriptor::AccountKey {
+                public_key: pubkey.0,
+            }),
+            payload: SigningPayload::Envelope(&envelope),
+        })?;
         let final_signed_xdr = bound_pre_submit_stage(
             pre_submit_budget,
             "sign_envelope",
@@ -948,13 +915,11 @@ pub(crate) async fn submit_timelock_invoke_described(
     let final_signed_xdr = match signing_result {
         Ok(signed) => signed,
         Err(error) => {
-            if let Some(gate) = &gate {
-                crate::submit::cancel_unexposed_admission(&args.admission, gate).await;
-            }
-            return Err(error);
+            crate::submit::cancel_unexposed_admission(&args.admission, &gate).await;
+            return Err(error.after_simulation(sent.then_some(signature_expiration_ledger)));
         }
     };
-    // ── Step 8: Submit ────────────────────────────────────────────────────────
+    // ── Submit ────────────────────────────────────────────────────────────────
     // Nothing is sent after the deadline: the steps before `sendTransaction`
     // end at it, and no send attempt, a resend of the same bytes included,
     // starts after it. The confirmation poll keeps its own `args.timeout`
@@ -967,9 +932,7 @@ pub(crate) async fn submit_timelock_invoke_described(
         args.network_passphrase,
         None,
         args.admission.recorder(),
-        args.admission
-            .recorder()
-            .and_then(|_| gate.as_ref().and_then(SigningGate::exposure)),
+        args.admission.recorder().and_then(|_| gate.exposure()),
     )
     .await
     .map_err(|e| {
@@ -979,13 +942,16 @@ pub(crate) async fn submit_timelock_invoke_described(
             args.timeout,
             args.op_label,
             &final_signed_xdr,
+            final_expiration,
+            sent,
         )
     })?;
 
-    Ok(TimelockSubmitResult {
+    Ok(SubmitInvokeResult {
+        ledger: submission.ledger,
+        request: crate::submit::signed_envelope_request(final_expiration, &final_signed_xdr),
         return_val,
         tx_hash: submission.tx_hash,
-        ledger: submission.ledger,
     })
 }
 
@@ -994,46 +960,50 @@ pub(crate) async fn submit_timelock_invoke_described(
 #[cfg(test)]
 pub(crate) async fn submit_timelock_invoke_with_g_key_auth(
     args: TimelockSubmitArgs<'_>,
-) -> Result<TimelockSubmitResult, SaError> {
+) -> Result<SubmitInvokeResult, SaError> {
     submit_timelock_invoke_described(args)
         .await
         .map_err(TimelockSubmitFailure::into_shown)
 }
 
-/// Sets the exact exclusive ledger bound while preserving other preconditions.
+/// Builds the envelope that simulates `operation` from `source`, at the base
+/// fee and without preconditions.
+fn simulation_envelope(
+    source: &mut BaselibAccount,
+    network_passphrase: &str,
+    operation: Operation,
+) -> Result<TransactionEnvelope, Box<dyn std::error::Error>> {
+    let mut tx_builder = TransactionBuilder::new(source, network_passphrase, None);
+    tx_builder.fee(BASE_FEE_STROOPS);
+    tx_builder.add_operation(operation);
+    tx_builder.build_for_simulation().to_envelope()
+}
+
+/// Makes the exact exclusive ledger bound `max_ledger` the only precondition
+/// of `envelope`, a transaction envelope built for simulation without
+/// preconditions.
+///
+/// `max_ledger` is a witnessed signature expiration, never 0.
 fn set_envelope_max_ledger(
     envelope: &mut TransactionEnvelope,
     max_ledger: u32,
 ) -> Result<(), SaError> {
-    if max_ledger == 0 {
-        return Err(SaError::IntentBindingMismatch {
-            field: "expiration",
-        });
-    }
     let TransactionEnvelope::Tx(v1) = envelope else {
         return Err(SaError::IntentBindingMismatch {
             field: "expiration",
         });
     };
-    let mut conditions = match &v1.tx.cond {
-        Preconditions::V2(v2) => v2.clone(),
-        existing => PreconditionsV2 {
-            time_bounds: match existing {
-                Preconditions::Time(time) => Some(time.clone()),
-                _ => None,
-            },
-            ledger_bounds: None,
-            min_seq_num: None,
-            min_seq_age: stellar_xdr::Duration(0),
-            min_seq_ledger_gap: 0,
-            extra_signers: VecM::default(),
-        },
-    };
-    conditions.ledger_bounds = Some(LedgerBounds {
-        min_ledger: 0,
-        max_ledger,
+    v1.tx.cond = Preconditions::V2(PreconditionsV2 {
+        time_bounds: None,
+        ledger_bounds: Some(LedgerBounds {
+            min_ledger: 0,
+            max_ledger,
+        }),
+        min_seq_num: None,
+        min_seq_age: stellar_xdr::Duration(0),
+        min_seq_ledger_gap: 0,
+        extra_signers: VecM::default(),
     });
-    v1.tx.cond = Preconditions::V2(conditions);
     Ok(())
 }
 
@@ -1061,10 +1031,11 @@ async fn pair_for_first_signature(
     Ok(bound)
 }
 
-/// The instant the final freshness check of [`pair_for_first_signature`]
-/// judges the pair at: the clock, ahead by the lag a test case scopes with
-/// `FINAL_CHECK_LAG` under test, which stands for time passing between the
-/// pair's readiness and that check.
+/// The instant the final freshness checks judge the pair at, in
+/// [`pair_for_first_signature`] and before the envelope signature of
+/// [`submit_timelock_invoke_described`]: the clock, ahead by the lag a test
+/// case scopes with `FINAL_CHECK_LAG` under test, which stands for time
+/// passing between the pair's readiness and that check.
 fn final_check_instant() -> tokio::time::Instant {
     let now = tokio::time::Instant::now();
     #[cfg(test)]
@@ -1074,8 +1045,9 @@ fn final_check_instant() -> tokio::time::Instant {
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Within a test case's scope, how far the final freshness check of
-    /// [`pair_for_first_signature`] runs ahead of the clock.
+    /// Within a test case's scope, how far the final freshness checks of
+    /// [`pair_for_first_signature`] and of the envelope signature of
+    /// [`submit_timelock_invoke_described`] run ahead of the clock.
     static FINAL_CHECK_LAG: std::time::Duration;
 }
 
@@ -1141,11 +1113,11 @@ mod tests {
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let error = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
             schedule_identity: None,
-            host_function: HostFunction::InvokeContract(InvokeContractArgs {
+            invocation: InvokeContractArgs {
                 contract_address: stellar_agent_test_support::xdr_fixtures::muxed_contract_address(
                 ),
                 ..Default::default()
-            }),
+            },
             signer: &signer,
             primary_rpc_url: &endpoint,
             secondary_rpc_url: &secondary,
@@ -1167,39 +1139,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn mainnet_timelock_with_muxed_contract_refuses_mainnet_first() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (dir, admission) = no_value_fixture();
-        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([5; 32]);
-        let endpoint = format!("http://{}:9", std::net::Ipv4Addr::LOCALHOST);
-        let before = std::fs::read_dir(dir.path()).unwrap().count();
-        let error = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
-            schedule_identity: None,
-            host_function: HostFunction::InvokeContract(InvokeContractArgs {
-                contract_address: stellar_agent_test_support::xdr_fixtures::muxed_contract_address(
-                ),
-                ..Default::default()
-            }),
-            signer: &signer,
-            primary_rpc_url: &endpoint,
-            secondary_rpc_url: &endpoint,
-            network_passphrase: stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-            timeout: std::time::Duration::from_secs(1),
-            op_label: "schedule",
-            admission: stellar_agent_network::SigningAdmission::NoValue(&admission),
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.wire_code(), "network.mainnet_write_forbidden");
-        assert_eq!(signer.sign_calls(), 0);
-        assert_eq!(signer.key_accesses(), 0);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
-    }
-
     /// Verifies that `TimelockSubmitArgs` with a non-`InvokeContract` host function
     /// returns `AuthEntryConstructionFailed` before any network I/O.
     ///
@@ -1218,19 +1157,6 @@ mod tests {
         );
     }
 
-    /// Verifies the `TimelockSubmitResult` struct is constructable with expected fields.
-    #[test]
-    fn timelock_submit_result_fields() {
-        let result = TimelockSubmitResult {
-            return_val: ScVal::Void,
-            tx_hash: "a".repeat(64),
-            ledger: 42,
-        };
-        assert_eq!(result.ledger, 42);
-        assert_eq!(result.tx_hash.len(), 64);
-        assert!(matches!(result.return_val, ScVal::Void));
-    }
-
     /// Verifies `TimelockSubmitArgs` compiles with expected field types.
     #[test]
     fn timelock_submit_args_struct_compiles() {
@@ -1246,24 +1172,23 @@ mod tests {
         assert!(matches!(hf, HostFunction::InvokeContract(_)));
     }
 
-    // ── Mainnet refusal before the signer and the endpoint ──────────────────
-
-    /// Runs the submit for `network_passphrase` against a mock endpoint that
-    /// answers nothing, with a counting signer. Returns the result, the
-    /// signer's key accesses and the requests the endpoint received.
-    async fn submit_on(
-        network_passphrase: &str,
-    ) -> (Result<TimelockSubmitResult, SaError>, usize, usize) {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_testnet_submit_reaches_the_signer_and_the_endpoint() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let network_passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         let (_dir, admission) = no_value_fixture();
         let server = wiremock::MockServer::start().await;
         let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x51; 32]);
         let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
             schedule_identity: None,
-            host_function: HostFunction::InvokeContract(InvokeContractArgs {
+            invocation: InvokeContractArgs {
                 contract_address: ScAddress::Contract(ContractId(Hash([0x52; 32]))),
                 function_name: ScSymbol::try_from("schedule").unwrap(),
                 args: VecM::default(),
-            }),
+            },
             signer: &signer,
             primary_rpc_url: &server.uri(),
             secondary_rpc_url: &second_loopback_host(&server.uri()),
@@ -1274,17 +1199,7 @@ mod tests {
         })
         .await;
         let requests = server.received_requests().await.unwrap().len();
-        (result, signer.key_accesses(), requests)
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_testnet_submit_reaches_the_signer_and_the_endpoint() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (result, key_accesses, requests) =
-            submit_on(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE).await;
+        let key_accesses = signer.key_accesses();
 
         assert!(
             matches!(result, Err(SaError::AuthEntryConstructionFailed { .. })),
@@ -1294,23 +1209,6 @@ mod tests {
         assert!(requests > 0, "the endpoint is asked for the source account");
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_mainnet_submit_is_refused_before_the_signer_and_the_endpoint() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (result, key_accesses, requests) =
-            submit_on(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE).await;
-
-        assert!(
-            matches!(result, Err(SaError::MainnetWriteForbidden)),
-            "{result:?}"
-        );
-        assert_eq!(key_accesses, 0);
-        assert_eq!(requests, 0);
-    }
-
     // ── The signed invocation is the timelock call itself ────────────────────
 
     mod signed_root {
@@ -1318,33 +1216,34 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use serde_json::{Value, json};
-        use sha2::{Digest, Sha256};
         use stellar_agent_core::error::WalletError;
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
         use stellar_agent_network::signing::test_doubles::CountingSigner;
         use stellar_agent_network::signing::{
             MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
             WebAuthnAssertion,
         };
         use stellar_agent_test_support::second_loopback_host;
+        use stellar_agent_test_support::signed_auth::verified_address_v2;
         use stellar_agent_test_support::signed_envelope::{
             account_id_for_seed, get_network_result, ledger_entries_result_for,
             public_key_for_seed, send_transaction_hash_hex,
         };
         use stellar_xdr::{
-            AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-            HostFunction, Int128Parts, InvokeContractArgs, Limits, OperationBody,
-            PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScSymbol, ScVal,
+            AccountId, ContractId, Hash, HostFunction, Int128Parts, InvokeContractArgs, Limits,
+            OperationBody, PublicKey as XdrPublicKey, ReadXdr, ScAddress, ScSymbol, ScVal,
             SorobanAddressCredentials, SorobanAddressCredentialsWithDelegates,
             SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
-            SorobanCredentials, SorobanTransactionData, TransactionEnvelope, Uint256, VecM,
-            WriteXdr,
+            SorobanCredentials, TransactionEnvelope, Uint256, VecM, WriteXdr,
         };
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
         use super::super::{TimelockSubmitArgs, submit_timelock_invoke_with_g_key_auth};
         use crate::SaError;
         use crate::error::SimulationDivergenceSubCode;
-        use crate::signing::recovery_test_fixtures::{RecoveryCase, recovery_response};
+        use crate::signing::recovery_test_fixtures::{
+            RecoveryCase, numbered_transaction_data, recovery_response,
+        };
 
         const SEED: [u8; 32] = [0x51; 32];
 
@@ -1443,7 +1342,8 @@ mod tests {
             /// which need no signature of their own.
             source_account_auth: bool,
             final_sequence_bump: bool,
-            overflowing_final_fee: bool,
+            /// The simulation, counted from 1, whose field takes the value.
+            edited_simulation: Option<(usize, &'static str, &'static str)>,
             schedule_predictions: Option<[[u8; 32]; 2]>,
             /// The height `getLatestLedger` reports once this many reads
             /// were answered.
@@ -1469,7 +1369,7 @@ mod tests {
                     pre_send_delay: None,
                     source_account_auth: false,
                     final_sequence_bump: false,
-                    overflowing_final_fee: false,
+                    edited_simulation: None,
                     schedule_predictions: None,
                     ledger_after_reads: None,
                     refused_simulation: None,
@@ -1537,7 +1437,7 @@ mod tests {
                         {
                             return ResponseTemplate::new(200).set_body_json(json!({
                                 "jsonrpc": "2.0", "id": body["id"],
-                                "error": {"code": -32004, "message": "preflight queue full"}
+                                "error": {"code": -32004, "message": crate::managers::rules::event_reason_tests::long_endpoint_message()}
                             }));
                         }
                         let TransactionEnvelope::Tx(tx) = TransactionEnvelope::from_xdr_base64(
@@ -1606,10 +1506,7 @@ mod tests {
                         };
                         let mut response = json!({
                             "latestLedger": self.chain.simulated_ledger.unwrap_or(ledger),
-                            "minResourceFee": if self.chain.overflowing_final_fee && self.simulations.load(Ordering::SeqCst) >= 2 { "4294967296" } else { "1000" },
-                            "transactionData": SorobanTransactionData::default()
-                                .to_xdr_base64(Limits::none())
-                                .unwrap(),
+                            "minResourceFee": "1000",
                             "results": [{
                                 "auth": auth
                                     .iter()
@@ -1623,6 +1520,14 @@ mod tests {
                             - self.chain.busy_simulations.map_or(0, |(start, count)| {
                                 if number >= start + count { count } else { 0 }
                             });
+                        let data = numbered_transaction_data(number, 0);
+                        response["transactionData"] =
+                            json!(data.to_xdr_base64(Limits::none()).unwrap());
+                        if let Some((edited, field, value)) = self.chain.edited_simulation
+                            && edited == number
+                        {
+                            response[field] = json!(value);
+                        }
                         if self.chain.refused_simulation == Some(number) {
                             use crate::managers::rules::event_reason_tests::{
                                 RPC30_ERROR, encode, error_topics,
@@ -1766,7 +1671,7 @@ mod tests {
 
         struct Outcome {
             sent: Option<TransactionEnvelope>,
-            result: Result<super::super::TimelockSubmitResult, SaError>,
+            result: Result<super::super::SubmitInvokeResult, SaError>,
             signs: usize,
             auth_signs: usize,
             source_signs: usize,
@@ -1896,7 +1801,7 @@ mod tests {
             };
             let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                 schedule_identity: None,
-                host_function: HostFunction::InvokeContract(schedule()),
+                invocation: schedule(),
                 signer: &signer,
                 primary_rpc_url: &server.uri(),
                 secondary_rpc_url: &second_loopback_host(&server.uri()),
@@ -1999,12 +1904,6 @@ mod tests {
             let [signed] = outcome.resimulated.as_slice() else {
                 panic!("one signed entry: {:?}", outcome.resimulated)
             };
-            assert_eq!(signed.root_invocation, leaf(schedule()));
-            let SorobanCredentials::Address(creds) = &signed.credentials else {
-                panic!("address credentials")
-            };
-            assert_eq!(creds.address, operator());
-            assert_eq!(creds.nonce, NONCE);
             assert_signed_at(
                 signed,
                 schedule(),
@@ -2252,7 +2151,6 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
             use stellar_xdr::{LedgerBounds, Preconditions};
 
             let source = SorobanAuthorizationEntry {
@@ -2294,7 +2192,7 @@ mod tests {
                 };
                 let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                     schedule_identity: None,
-                    host_function: HostFunction::InvokeContract(schedule()),
+                    invocation: schedule(),
                     signer: &signer,
                     primary_rpc_url: &server.uri(),
                     secondary_rpc_url: &second_loopback_host(&server.uri()),
@@ -2397,55 +2295,20 @@ mod tests {
             }
         }
 
-        /// Asserts that `signed` expires at `expiration` and that its signature
-        /// verifies under the operator's key over the preimage of `call`, the
-        /// simulated nonce and `expiration`, built here from those values
-        /// alone.
+        /// Asserts that `signed` authorizes `call` for the operator under the
+        /// simulated nonce and `expiration`, and that the operator's key alone
+        /// signs it, once, over the type 10 payload of those values.
         fn assert_signed_at(
             signed: &SorobanAuthorizationEntry,
             call: InvokeContractArgs,
             expiration: u32,
         ) {
-            let SorobanCredentials::Address(creds) = &signed.credentials else {
-                panic!("address credentials")
-            };
+            assert_eq!(signed.root_invocation, leaf(call));
+            let creds =
+                verified_address_v2(signed, TESTNET_PASSPHRASE, &[public_key_for_seed(SEED)]);
+            assert_eq!(creds.address, operator());
+            assert_eq!(creds.nonce, NONCE);
             assert_eq!(creds.signature_expiration_ledger, expiration);
-            let preimage =
-                HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-                    network_id: Hash(
-                        Sha256::digest(
-                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.as_bytes(),
-                        )
-                        .into(),
-                    ),
-                    nonce: NONCE,
-                    signature_expiration_ledger: expiration,
-                    invocation: leaf(call),
-                });
-            let payload: [u8; 32] = Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
-            let ScVal::Vec(Some(signatures)) = &creds.signature else {
-                panic!("a signature vector: {:?}", creds.signature)
-            };
-            let [ScVal::Map(Some(fields))] = signatures.as_slice() else {
-                panic!("one signature map: {signatures:?}")
-            };
-            let field = |name: &str| -> Vec<u8> {
-                let entry = fields
-                    .iter()
-                    .find(|entry| entry.key == ScVal::Symbol(ScSymbol::try_from(name).unwrap()))
-                    .unwrap_or_else(|| panic!("the {name} field"));
-                let ScVal::Bytes(bytes) = &entry.val else {
-                    panic!("{name} is bytes")
-                };
-                bytes.to_vec()
-            };
-            assert_eq!(field("public_key"), public_key_for_seed(SEED).to_vec());
-            let signature = ed25519_dalek::Signature::from_slice(&field("signature"))
-                .unwrap_or_else(|err| panic!("a 64-byte signature: {err}"));
-            ed25519_dalek::VerifyingKey::from_bytes(&public_key_for_seed(SEED))
-                .unwrap()
-                .verify_strict(&payload, &signature)
-                .unwrap_or_else(|err| panic!("the signature covers the expected preimage: {err}"));
         }
 
         // ── The ledger witness ──────────────────────────────────────────────
@@ -2467,13 +2330,16 @@ mod tests {
                 TxSigningPayload,
             };
             use stellar_agent_test_support::second_loopback_host;
-            use stellar_xdr::{HostFunction, ScVal};
+            use stellar_xdr::ScVal;
             use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
             use super::super::super::{
-                TimelockSubmitArgs, TimelockSubmitResult, submit_timelock_invoke_with_g_key_auth,
+                SubmitInvokeResult, TimelockSubmitArgs, submit_timelock_invoke_with_g_key_auth,
             };
-            use super::{Chain, Rpc, SEED, assert_signed_at, leaf, schedule};
+            use super::{
+                Chain, Rpc, SEED, assert_signed_at, leaf, public_key_for_seed, schedule,
+                verified_address_v2,
+            };
             use crate::SaError;
             use crate::signing::recovery_test_fixtures::{REPLACEMENT_VALUE, RecoveryCase};
             use crate::timelock::{
@@ -2563,7 +2429,7 @@ mod tests {
 
             struct Outcome {
                 sent: Option<stellar_xdr::TransactionEnvelope>,
-                result: Result<TimelockSubmitResult, SaError>,
+                result: Result<SubmitInvokeResult, SaError>,
                 signs: usize,
                 resimulated: Vec<stellar_xdr::SorobanAuthorizationEntry>,
             }
@@ -2605,7 +2471,7 @@ mod tests {
                     schedule_identity: primary
                         .schedule_identity
                         .then_some((timelock.as_str(), [7; 32])),
-                    host_function: HostFunction::InvokeContract(schedule()),
+                    invocation: schedule(),
                     signer,
                     primary_rpc_url: &primary.uri(),
                     secondary_rpc_url: secondary,
@@ -2640,7 +2506,7 @@ mod tests {
                 let result =
                     super::super::super::submit_timelock_invoke_described(TimelockSubmitArgs {
                         schedule_identity: None,
-                        host_function: HostFunction::InvokeContract(schedule()),
+                        invocation: schedule(),
                         signer: &signer,
                         primary_rpc_url: &primary.uri(),
                         secondary_rpc_url: &secondary.witness_uri(),
@@ -2656,13 +2522,34 @@ mod tests {
                 (failure, signer.sign_calls(), primary.sends().await)
             }
 
+            fn assert_simulation_request(error: &SaError, ledger: Option<u32>) -> &SaError {
+                let request = ledger.map(|ledger| stellar_agent_core::error::SignedRequest {
+                    ledger: Some(ledger),
+                    tx_hash: None,
+                    envelope_hash: None,
+                });
+                assert_eq!(error.signed_request(), request.as_ref());
+                error.inner()
+            }
+
+            fn auth_payload_reason(error: &SaError) -> &str {
+                match error.inner() {
+                    SaError::AuthEntryConstructionFailed {
+                        stage: "auth_payload",
+                        redacted_reason,
+                    } => redacted_reason,
+                    other => panic!("expected an auth payload refusal, got {other:?}"),
+                }
+            }
+
             /// Asserts that `failure` keeps the host class in its text error
             /// and shows the event code with the same variant and phase.
             fn assert_described(
                 failure: crate::timelock_submit::TimelockSubmitFailure,
                 prefix: &str,
+                ledger: Option<u32>,
             ) {
-                match failure.text_error() {
+                match assert_simulation_request(failure.text_error(), ledger) {
                     SaError::DeploymentFailed {
                         phase: "simulate",
                         redacted_reason,
@@ -2675,13 +2562,13 @@ mod tests {
                 assert!(failure.is_described());
                 let shown = failure.into_shown();
                 assert_eq!(shown.wire_code(), "sa.deployment_failed");
-                match shown {
+                match assert_simulation_request(&shown, ledger) {
                     SaError::DeploymentFailed {
                         phase: "simulate",
                         redacted_reason,
                     } => assert_eq!(
                         redacted_reason,
-                        format!("{prefix}: Error(Contract, #4004) [OZ:Unauthorized]")
+                        &format!("{prefix}: Error(Contract, #4004) [OZ:Unauthorized]")
                     ),
                     other => panic!("expected the simulate refusal, got {other:?}"),
                 }
@@ -2703,13 +2590,13 @@ mod tests {
                 let _guard_home =
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 let (failure, signs, sends) = refusal_at(1).await;
-                assert_described(failure, "schedule simulation returned error");
+                assert_described(failure, "schedule simulation returned error", None);
                 assert_eq!(signs, 0);
                 assert_eq!(sends, 0);
             }
 
             /// The signed re-simulation refusal shows the code the timelock's
-            /// event confirms, without sending.
+            /// event confirms, before the transaction send.
             #[tokio::test]
             #[serial_test::serial]
             async fn signed_timelock_refusal_uses_response_events() {
@@ -2724,7 +2611,11 @@ mod tests {
                 let _guard_home =
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 let (failure, signs, sends) = refusal_at(2).await;
-                assert_described(failure, "schedule re-simulate returned error");
+                assert_described(
+                    failure,
+                    "schedule re-simulate returned error",
+                    Some(LEDGER + 100),
+                );
                 assert!(signs >= 1, "the entries are signed before re-simulation");
                 assert_eq!(sends, 0);
             }
@@ -2744,6 +2635,7 @@ mod tests {
                     stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
                 stellar_agent_test_support::keyring_mock::install().unwrap();
                 for stage in ["initial", "recovery", "resim"] {
+                    let ledger = (stage == "resim").then_some(LEDGER + 100);
                     for busy in [1, 4] {
                         let start = if stage == "initial" { 1 } else { 2 };
                         let primary = Endpoint::start(Chain {
@@ -2761,10 +2653,22 @@ mod tests {
                                 if stage == "recovery" { 4 } else { 3 }
                             );
                         } else {
-                            assert!(
-                                matches!(outcome.result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if redacted_reason.contains("simulate_transaction_envelope failed: ")),
-                                "{stage}: {:?}",
-                                outcome.result
+                            let error = outcome.result.as_ref().unwrap_err();
+                            assert_simulation_request(error, ledger);
+                            let words = match stage {
+                                "initial" => "schedule: simulate_transaction_envelope failed",
+                                "recovery" => "simulate_transaction_envelope failed",
+                                _ => "schedule: re-simulate simulate_transaction_envelope failed",
+                            };
+                            assert_eq!(
+                                auth_payload_reason(error),
+                                format!(
+                                    "{words}: {}",
+                                    crate::managers::rules::event_reason_tests::quoted_long_error(
+                                        -32004
+                                    )
+                                ),
+                                "{stage}"
                             );
                             assert_eq!(primary.simulations.load(Ordering::SeqCst), start + 3);
                             assert_eq!(primary.sends().await, 0);
@@ -2789,11 +2693,12 @@ mod tests {
                             Duration::from_secs(2),
                         )
                         .await;
-                        let budget = crate::managers::auth_entry::PreSubmitBudget {
-                            deadline: tokio::time::Instant::now(),
-                            total: Duration::from_secs(2),
-                        };
+                        let budget = crate::managers::auth_entry::PreSubmitBudget::from_deadline(
+                            tokio::time::Instant::now(),
+                            Duration::from_secs(2),
+                        );
                         let error = outcome.result.unwrap_err();
+                        assert_simulation_request(&error, ledger);
                         assert_eq!(
                             serde_json::to_value(error).unwrap(),
                             serde_json::to_value(budget.elapsed(
@@ -2886,17 +2791,12 @@ mod tests {
 
             /// Asserts the pre-submit deadline refusal of `stage`.
             fn assert_deadline_refusal(outcome: &Outcome, stage: &str) {
-                match &outcome.result {
-                    Err(SaError::AuthEntryConstructionFailed {
-                        stage: "auth_payload",
-                        redacted_reason,
-                    }) => assert!(
-                        redacted_reason
-                            .starts_with(&format!("{stage} exceeded collective pre-submit budget")),
-                        "{stage}: {redacted_reason}"
-                    ),
-                    other => panic!("expected the deadline refusal of {stage}, got {other:?}"),
-                }
+                let error = outcome.result.as_ref().unwrap_err();
+                let reason = auth_payload_reason(error);
+                assert!(
+                    reason.starts_with(&format!("{stage} exceeded collective pre-submit budget")),
+                    "{stage}: {reason}"
+                );
             }
 
             async fn submit_at(primary: u32, secondary: u32) -> Outcome {
@@ -3042,7 +2942,7 @@ mod tests {
                     };
                     let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                         schedule_identity: None,
-                        host_function: HostFunction::InvokeContract(schedule()),
+                        invocation: schedule(),
                         signer: &signer,
                         primary_rpc_url: &primary.uri(),
                         secondary_rpc_url: &secondary.witness_uri(),
@@ -3063,9 +2963,13 @@ mod tests {
                         assert_eq!(signer.source.sign_calls(), 1);
                         assert_eq!(recorder.cancels.load(Ordering::SeqCst), 0);
                     } else {
+                        let error = result.as_ref().unwrap_err();
+                        assert_simulation_request(error, Some(LEDGER + 100));
                         assert!(
-                            matches!(result, Err(SaError::AuthEntryConstructionFailed { stage: "auth_payload", ref redacted_reason }) if redacted_reason.starts_with("schedule: re-simulate simulate_transaction_envelope failed: ")),
-                            "{result:?}"
+                            auth_payload_reason(error).starts_with(
+                                "schedule: re-simulate simulate_transaction_envelope failed: "
+                            ),
+                            "{error:?}"
                         );
                         assert_eq!(signer.source.sign_calls(), 0);
                         assert_eq!(primary.sends().await, 0);
@@ -3118,7 +3022,7 @@ mod tests {
                     let before = {
                         let future = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                             schedule_identity: None,
-                            host_function: HostFunction::InvokeContract(schedule()),
+                            invocation: schedule(),
                             signer: &signer,
                             primary_rpc_url: &primary_url,
                             secondary_rpc_url: &secondary_url,
@@ -3323,7 +3227,7 @@ mod tests {
                     let timelock = stellar_strkey::Contract([0x52; 32]).to_string().to_string();
                     let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                         schedule_identity: Some((&timelock, [7; 32])),
-                        host_function: HostFunction::InvokeContract(schedule()),
+                        invocation: schedule(),
                         signer: &signer,
                         primary_rpc_url: &primary.uri(),
                         secondary_rpc_url: &secondary.witness_uri(),
@@ -3341,8 +3245,11 @@ mod tests {
                     if predictions[0] != predictions[1] {
                         assert!(
                             matches!(
-                                result,
-                                Err(SaError::IntentBindingMismatch { field: "purpose" })
+                                assert_simulation_request(
+                                    result.as_ref().unwrap_err(),
+                                    (signatures == 1).then_some(LEDGER + 100)
+                                ),
+                                SaError::IntentBindingMismatch { field: "purpose" }
                             ),
                             "{result:?}"
                         );
@@ -3368,6 +3275,102 @@ mod tests {
                         assert_eq!(loaded.query_window(&key, now).unwrap(), (1, 1));
                     }
                 }
+            }
+
+            /// A resource fee above the ceiling and data that does not decode
+            /// refuse on the unsigned simulation before any signature, and on
+            /// the signed one before the envelope's.
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn a_simulation_outside_the_fee_bound_signs_no_envelope() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                stellar_agent_test_support::keyring_mock::install().unwrap();
+                for (simulation, label) in [(1, "simulate"), (2, "re-simulate")] {
+                    for (field, value, reason) in [
+                        (
+                            "minResourceFee",
+                            "10000001",
+                            "the minimum resource fee exceeds the wallet's ceiling of 10000000 \
+                             stroops",
+                        ),
+                        (
+                            "transactionData",
+                            "AAAA",
+                            "transaction_data decode failed: ",
+                        ),
+                    ] {
+                        let case = format!("{field} on simulation {simulation}");
+                        let primary = Endpoint::start(Chain {
+                            edited_simulation: Some((simulation, field, value)),
+                            ..Chain::at(LEDGER)
+                        })
+                        .await;
+                        let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                        let signer = super::AuthAndSourceSigner {
+                            auth: CountingSigner::new(SEED),
+                            source: CountingSigner::new(SEED),
+                        };
+                        let outcome = submit_through(
+                            &primary,
+                            &secondary.witness_uri(),
+                            &signer,
+                            &signer.source,
+                            DEADLINE,
+                        )
+                        .await;
+                        let Err(error) = &outcome.result else {
+                            panic!("{case}: the submission went through")
+                        };
+                        let expiry = (simulation == 2).then_some(LEDGER + 100);
+                        let SaError::DeploymentFailed {
+                            phase: "simulate",
+                            redacted_reason,
+                        } = assert_simulation_request(error, expiry)
+                        else {
+                            panic!("{case}: {error:?}")
+                        };
+                        assert!(
+                            redacted_reason.starts_with(&format!("schedule: {label}: {reason}")),
+                            "{case}: {redacted_reason}"
+                        );
+                        assert_eq!(signer.auth.sign_calls(), simulation - 1, "{case}");
+                        assert_eq!(outcome.resimulated.len(), simulation - 1, "{case}");
+                        assert_eq!(outcome.signs, 0, "{case}: the envelope is not signed");
+                        assert!(outcome.sent.is_none(), "{case}: nothing is sent");
+                    }
+                }
+            }
+
+            /// The envelope pays 100 stroops plus the resource fee of the signed
+            /// simulation, here the ceiling, and carries the data of that
+            /// simulation. The endpoint embeds zero, and the data embeds the
+            /// resource fee.
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn the_sent_envelope_carries_the_base_fee_and_the_resource_fee() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                let primary = Endpoint::start(Chain {
+                    edited_simulation: Some((2, "minResourceFee", "10000000")),
+                    ..Chain::at(LEDGER)
+                })
+                .await;
+                let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                let outcome = submit(&primary, &secondary.witness_uri()).await;
+                assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+                let Some(stellar_xdr::TransactionEnvelope::Tx(sent)) = &outcome.sent else {
+                    panic!("one sent v1 envelope")
+                };
+                assert_eq!(sent.tx.fee, 10_000_100);
+                let data = crate::signing::recovery_test_fixtures::numbered_transaction_data(
+                    2, 10_000_000,
+                );
+                assert_eq!(sent.tx.ext, stellar_xdr::TransactionExt::V1(data));
             }
 
             #[tokio::test]
@@ -3428,7 +3431,11 @@ mod tests {
                     let primary = Endpoint::start_entries(
                         Chain {
                             final_sequence_bump: case.starts_with("sequence"),
-                            overflowing_final_fee: case == "sequence_fee",
+                            edited_simulation: (case == "sequence_fee").then_some((
+                                2,
+                                "minResourceFee",
+                                "10000001",
+                            )),
                             ..Chain::at(LEDGER)
                         },
                         Some(entries),
@@ -3488,7 +3495,7 @@ mod tests {
                     };
                     let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                         schedule_identity: None,
-                        host_function: HostFunction::InvokeContract(schedule()),
+                        invocation: schedule(),
                         signer: &signer,
                         primary_rpc_url: &primary.uri(),
                         secondary_rpc_url: &secondary.witness_uri(),
@@ -3518,10 +3525,13 @@ mod tests {
                     } else if case.starts_with("sequence") {
                         assert!(
                             matches!(
-                                result,
-                                Err(SaError::IntentBindingMismatch {
+                                assert_simulation_request(
+                                    result.as_ref().unwrap_err(),
+                                    Some(LEDGER + 100)
+                                ),
+                                SaError::IntentBindingMismatch {
                                     field: "envelope_sequence"
-                                })
+                                }
                             ),
                             "{result:?}"
                         );
@@ -3669,7 +3679,15 @@ mod tests {
                             .build(),
                     )
                     .await
-                    .err(),
+                    .err()
+                    .map(|failure| {
+                        assert_eq!(
+                            failure.operation.is_some(),
+                            failure.error.signed_request().is_some(),
+                            "{failure:?}"
+                        );
+                        failure.error
+                    }),
                     Verb::Cancel => cancel(
                         TimelockCancelArgs::builder()
                             .intent_admission(
@@ -3728,6 +3746,39 @@ mod tests {
                 }
             }
 
+            /// `schedule` names the signer's classic account as its proposer
+            /// and `cancel` as its canceller, the last argument of the signed
+            /// root call.
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn the_signer_account_is_the_proposer_and_the_canceller() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                stellar_agent_test_support::keyring_mock::install().unwrap();
+                for (verb, function) in [(Verb::Schedule, "schedule"), (Verb::Cancel, "cancel")] {
+                    let primary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let (error, _) = run(verb, &primary.uri(), &secondary.witness_uri()).await;
+                    let [entry] =
+                        <[_; 1]>::try_from(primary.resimulated()).unwrap_or_else(|entries| {
+                            panic!("{verb:?}: one signed entry, {entries:?}: {error:?}")
+                        });
+                    let stellar_xdr::SorobanAuthorizedFunction::ContractFn(call) =
+                        &entry.root_invocation.function
+                    else {
+                        panic!("{verb:?}: a contract call")
+                    };
+                    assert_eq!(call.function_name.0.as_slice(), function.as_bytes());
+                    assert_eq!(
+                        call.args.last(),
+                        Some(&ScVal::Address(super::operator())),
+                        "{verb:?}"
+                    );
+                }
+            }
+
             #[tokio::test]
             #[serial_test::serial]
             async fn allowed_skew_has_exact_bounded_expiry() {
@@ -3774,6 +3825,7 @@ mod tests {
                     stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
                 for case in [
                     RecoveryCase::Valid,
+                    RecoveryCase::Undecodable,
                     RecoveryCase::Behind,
                     RecoveryCase::ReplacementAhead,
                     RecoveryCase::Ahead,
@@ -3785,16 +3837,16 @@ mod tests {
                     .await;
                     let secondary = Endpoint::start(Chain::at(LEDGER)).await;
                     let outcome = submit(&primary, &secondary.witness_uri()).await;
-                    if case == RecoveryCase::Valid {
+                    if matches!(case, RecoveryCase::Valid | RecoveryCase::Undecodable) {
                         assert_eq!(
                             outcome.result.as_ref().unwrap().return_val,
                             ScVal::U32(REPLACEMENT_VALUE)
                         );
-                        let stellar_xdr::SorobanCredentials::Address(creds) =
-                            &outcome.resimulated[0].credentials
-                        else {
-                            panic!("address")
-                        };
+                        let creds = verified_address_v2(
+                            &outcome.resimulated[0],
+                            TESTNET_PASSPHRASE,
+                            &[public_key_for_seed(SEED)],
+                        );
                         assert_eq!(
                             creds.nonce,
                             i64::from(REPLACEMENT_VALUE),
@@ -3937,18 +3989,8 @@ mod tests {
 
                 let outcome = submit(&primary, &secondary.witness_uri()).await;
 
-                match &outcome.result {
-                    Err(SaError::AuthEntryConstructionFailed {
-                        stage: "auth_payload",
-                        redacted_reason,
-                    }) => assert!(
-                        redacted_reason.starts_with(
-                            "fetch_account_submit exceeded collective pre-submit budget"
-                        ),
-                        "{redacted_reason}"
-                    ),
-                    other => panic!("expected the final fetch's deadline refusal, got {other:?}"),
-                }
+                assert_deadline_refusal(&outcome, "fetch_account_submit");
+                assert_simulation_request(outcome.result.as_ref().unwrap_err(), Some(LEDGER + 100));
                 assert_eq!(outcome.signs, 1, "the authorization entry alone is signed");
                 assert_eq!(
                     outcome.resimulated.len(),
@@ -3980,6 +4022,15 @@ mod tests {
                 .await;
 
                 assert_deadline_refusal(&outcome, "sign_envelope");
+                assert!(
+                    outcome
+                        .result
+                        .as_ref()
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("A signed object left the wallet")
+                );
                 assert_eq!(outcome.signs, 1, "the authorization entry alone is signed");
                 assert_eq!(primary.sends().await, 0, "nothing is sent");
             }
@@ -4112,7 +4163,7 @@ mod tests {
                     }
                 }
 
-                for bound in [true, false] {
+                for (bound, source_only) in [(true, false), (false, false), (true, true)] {
                     stellar_agent_test_support::keyring_mock::install().unwrap();
                     let dir = tempfile::tempdir().unwrap();
                     let mut profile =
@@ -4196,7 +4247,11 @@ mod tests {
                         advance: Duration::from_secs(10),
                         seen: Mutex::new(None),
                     };
-                    let primary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let primary = Endpoint::start(Chain {
+                        source_account_auth: source_only,
+                        ..Chain::at(LEDGER)
+                    })
+                    .await;
                     let secondary = Endpoint::start(Chain::at(LEDGER)).await;
                     let signer = super::AuthAndSourceSigner {
                         auth: CountingSigner::new(SEED),
@@ -4204,7 +4259,7 @@ mod tests {
                     };
                     let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
                         schedule_identity: None,
-                        host_function: HostFunction::InvokeContract(schedule()),
+                        invocation: schedule(),
                         signer: &signer,
                         primary_rpc_url: &primary.uri(),
                         secondary_rpc_url: &secondary.witness_uri(),
@@ -4216,20 +4271,27 @@ mod tests {
                     .await;
                     tokio::time::resume();
 
-                    match &result {
-                        Err(SaError::AuthEntryConstructionFailed {
-                            stage: "auth_payload",
-                            redacted_reason,
-                        }) => assert!(
-                            redacted_reason.starts_with(
-                                "send_transaction exceeded collective pre-submit budget"
-                            ),
-                            "bound={bound}: {redacted_reason}"
-                        ),
-                        other => panic!(
-                            "bound={bound}: expected send_transaction budget refusal, got {other:?}"
-                        ),
+                    let error = result.as_ref().err().unwrap();
+                    assert_eq!(
+                        error
+                            .to_string()
+                            .contains("A signed object left the wallet"),
+                        !source_only,
+                        "{error}"
+                    );
+                    if !source_only {
+                        assert!(
+                            error
+                                .to_string()
+                                .contains(&format!("ledger {}", LEDGER + 100)),
+                            "{error}"
+                        );
                     }
+                    assert!(
+                        auth_payload_reason(error)
+                            .starts_with("send_transaction exceeded collective pre-submit budget"),
+                        "bound={bound}: {error:?}"
+                    );
                     let (tx_hash, envelope_hash) = recorder.seen.lock().unwrap().clone().unwrap();
                     assert_eq!(primary.sends().await, 0, "bound={bound}");
                     let receipt = receipts.get(&envelope_hash).unwrap().unwrap();

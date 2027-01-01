@@ -1,29 +1,4 @@
-//! Wallet lifecycle: clock-checked seed access and RAII disposal.
-//!
-//! The unlock window bounds when a wallet hands out its seed or transfers it
-//! to a signer. Expiry refuses access to the seed and its signing key. Both stay
-//! in one zeroize-on-drop page, locked when the lock succeeds, until the wallet
-//! or the receiving signer drops them. Mainnet refuses environment signers for
-//! transactions; an owner ceremony keeps its page for its operation.
-//! Testnet environment signers hold the page until the command drops them,
-//! which can outlast the unlock TTL.
-//!
-//! ```text
-//! Wallet::unlock(profile, &seed, ttl, mlock_required)
-//!   ↓
-//! zeroed home → lock → copy seed → build key in home
-//!   ↓
-//! Wallet { locked_seed, expires_at_unix_ms, … }
-//!   ↓ clock check                    ↓ clock check
-//! seed() borrows                into_locked_seed() transfers ownership
-//!   ↓                                ↓
-//! Wallet::dispose / Drop         signer's Drop
-//!   ↓                                ↓
-//! zeroize → unlock → free        zeroize → unlock → free
-//! ```
-//!
-//! Drop also zeroizes during panic unwind. Call [`Wallet::dispose`] to close
-//! access and release the seed before the wallet's scope ends.
+//! [`Wallet`]: clock-checked access to one seed.
 
 use std::sync::{
     Arc,
@@ -38,42 +13,38 @@ use super::{
     mlock::{LockedSeed, MlockDegradation},
 };
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-
-/// Default unlock-window duration in seconds.
+/// Default length of the unlock window, in seconds.
 pub const DEFAULT_TTL_SECONDS: u32 = 30;
 
-/// Maximum permitted TTL (600 seconds = 10 minutes).
-///
-/// The profile field `wallet.unlock_ttl_seconds` bounds seed access through
-/// the wallet. An owner that receives the seed controls its residency lifetime.
+/// Longest permitted unlock window, in seconds.
 pub const MAX_TTL_SECONDS: u32 = 600;
 
-// ── Wallet ────────────────────────────────────────────────────────────────────
+// Written by hand so that the output never includes the seed.
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("profile_name", &self.profile_name)
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field(
+                "disposed",
+                &self.disposed.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
 
-/// Short-in-memory-unlock window protecting a 32-byte signing seed.
+/// One unlocked seed, given out only until its window expires.
 ///
-/// The clock refuses seed access after `ttl_seconds`. The seed stays in its
-/// stable home until disposal or transfer to another owner. [`Drop`] calls
-/// [`Wallet::dispose`], including during panic unwind.
+/// Dropping the wallet clears the seed, also during a panic unwind. A seed that
+/// [`Self::into_locked_seed`] moved out lives as long as its new owner.
 ///
-/// # Construction
-///
-/// Use [`Wallet::unlock`]; direct struct construction is not part of the
-/// public API.
-///
-/// # Concurrency
-///
-/// `Wallet` is `Send + Sync` (auto-derived: the memory-lock guard and the
-/// clock handle are both thread-safe). Its methods take `&mut self` or
-/// consume state, so SHARED mutation still requires the caller to wrap it
-/// in `Arc<Mutex<Wallet>>` or use the MCP server's per-request ownership
-/// model; the common single-owner pattern needs neither.
+/// The type is `Send` and `Sync`, so threads can share it for reading.
+/// [`Self::dispose`] and [`Self::into_locked_seed`] need exclusive access. The
+/// caller synchronizes a shared wallet for them, or gives each request its own.
 ///
 /// # Examples
 ///
-/// This example is `no_run` because `Wallet::unlock` constructs a
-/// `LockedSeed` and may attempt OS memory locking.
+/// The example does not run, because an unlock can lock memory.
 ///
 /// ```no_run
 /// use stellar_agent_core::wallet::{Wallet, MlockRequired};
@@ -88,82 +59,40 @@ pub const MAX_TTL_SECONDS: u32 = 600;
 /// )?;
 ///
 /// let bytes: &[u8; 32] = wallet.seed()?;
-/// // … use bytes to sign …
+/// // ... use bytes to sign ...
 ///
 /// wallet.dispose();
 /// # Ok(())
 /// # }
 /// ```
-// Debug is implemented manually so the seed field is never exposed in debug
-// output (LockedSeed does not derive Debug for the same reason).
-impl std::fmt::Debug for Wallet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Wallet")
-            .field("profile_name", &self.profile_name)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field(
-                "disposed",
-                &self.disposed.load(std::sync::atomic::Ordering::Relaxed),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-/// Short-in-memory-unlock window protecting a 32-byte signing seed.
-///
-/// The clock bounds seed access to `ttl_seconds`. Disposal zeroizes the seed
-/// before releasing its lock. A transferred seed stays alive with its new owner.
 pub struct Wallet {
-    /// Profile this wallet is locked to (for tracing + audit-log correlation).
+    /// Names the wallet in log lines.
     profile_name: String,
-    /// The `mlock`-protected seed.  `None` after dispose.
+    /// `None` after disposal.
     locked_seed: Option<LockedSeed>,
-    /// Unix epoch in milliseconds when the TTL expires.
     expires_at_unix_ms: u64,
-    /// Set once the wallet is disposed or transfers its seed.
     disposed: AtomicBool,
-    /// Wall-clock source for TTL checks.
     clock: Arc<dyn Clock>,
-    /// Snapshot of [`LockedSeed::mlock_degradation`] taken at construction
-    /// time.
-    ///
-    /// Copied out (rather than read through `locked_seed`) so it remains
-    /// queryable after [`Wallet::dispose`] clears `locked_seed`, matching
-    /// `profile_name()` / `expires_at_unix_ms()`'s post-dispose availability.
+    /// A copy, so that it can still be read after disposal clears the seed.
     mlock_degradation: Option<MlockDegradation>,
 }
 
 impl Wallet {
-    /// Open a short-in-memory-unlock window for `profile_name`.
+    /// Opens a window of `ttl_seconds` on a copy of `seed`.
     ///
-    /// The caller borrows its seed, preferably from a `Zeroizing` buffer.
-    /// The wallet copies it into a stable home after the configured lock attempt.
-    /// Clock checks refuse seed access and ownership transfer after `ttl_seconds`.
-    /// The seed zeroizes when its owner disposes or drops it.
+    /// The caller keeps the original, holds it in a `Zeroizing` buffer, and
+    /// clears it. `profile_name` only labels log lines.
     ///
     /// # Errors
     ///
-    /// - [`WalletLifecycleError::TtlInvalid`] when `ttl_seconds == 0` or
-    ///   `ttl_seconds > 600`.
-    /// - [`WalletLifecycleError::MlockUnavailable`] when
-    ///   `mlock_required == MlockRequired::True` and the OS refuses the lock
-    ///   or its page size exceeds the 64 KiB alignment of the seed's home.
+    /// The wallet holds no copy of the seed after an error.
     ///
-    /// # Examples
-    ///
-    /// This example is `no_run` because `Wallet::unlock` constructs a
-    /// `LockedSeed` and may attempt OS memory locking.
-    ///
-    /// ```no_run
-    /// use stellar_agent_core::wallet::{Wallet, MlockRequired};
-    ///
-    /// # fn run() -> Result<(), stellar_agent_core::wallet::WalletLifecycleError> {
-    /// let seed = zeroize::Zeroizing::new([0u8; 32]);
-    /// let mut w = Wallet::unlock("default".to_owned(), &seed, 30, MlockRequired::False)?;
-    /// w.dispose();
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// - [`WalletLifecycleError::TtlInvalid`] when `ttl_seconds` is 0 or above
+    ///   [`MAX_TTL_SECONDS`]; the value is never clamped.
+    /// - [`WalletLifecycleError::MlockUnavailable`] when `mlock_required` is
+    ///   [`MlockRequired::True`] and the page cannot be locked.
+    /// - [`WalletLifecycleError::ClockError`] when the wall clock cannot be
+    ///   read.
     pub fn unlock(
         profile_name: String,
         seed: &[u8; 32],
@@ -179,25 +108,17 @@ impl Wallet {
         )
     }
 
-    /// Open a short-in-memory-unlock window using an injected wall-clock source.
-    ///
-    /// This constructor is equivalent to [`Wallet::unlock`] except the clock is
-    /// caller-supplied so tests can cover fail-closed clock-error paths.
+    /// [`Wallet::unlock`] with a clock of the caller, for tests.
     ///
     /// # Security
     ///
-    /// `Clock` impls run in-process with seed-access privilege; the injected
-    /// clock can return arbitrary `now_ms` values that affect TTL evaluation
-    /// (e.g. setting `now_ms = u64::MAX` would keep an expired wallet "live"
-    /// indefinitely; setting `now_ms = 0` would force an immediate fail-closed
-    /// expiry). This trait is intended for **in-process testing only**, not
-    /// for sandboxing untrusted time sources. Production code MUST use
-    /// [`Wallet::unlock`] which threads [`SystemClock`](crate::timefmt::SystemClock).
+    /// The clock decides when the window expires: one that stands still keeps it
+    /// open until the wallet is disposed. Production code uses
+    /// [`Wallet::unlock`].
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Wallet::unlock`], including clock errors from
-    /// the injected [`Clock`].
+    /// The errors of [`Wallet::unlock`].
     pub fn unlock_with_clock(
         profile_name: String,
         seed: &[u8; 32],
@@ -205,16 +126,13 @@ impl Wallet {
         mlock_required: MlockRequired,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, WalletLifecycleError> {
-        // ── Validate TTL ─────────────────────────────────────────────────────
         if ttl_seconds == 0 || ttl_seconds > MAX_TTL_SECONDS {
             return Err(WalletLifecycleError::TtlInvalid);
         }
 
-        // ── Construct the locked seed ────────────────────────────────────────
         let locked_seed = LockedSeed::new(seed, mlock_required, &profile_name)?;
         let mlock_degradation = locked_seed.mlock_degradation().cloned();
 
-        // ── Compute expiry ───────────────────────────────────────────────────
         let now_ms = clock.now_unix_ms()?;
         let expires_at_unix_ms = now_ms.saturating_add(u64::from(ttl_seconds) * 1_000);
 
@@ -228,23 +146,27 @@ impl Wallet {
         })
     }
 
-    /// Borrow the seed bytes if the wallet is still active.
+    /// Borrows the seed while the window is open.
     ///
-    /// Returns `Err(WalletLifecycleError::Disposed)` when:
-    /// - `dispose()` has been called, OR
-    /// - the TTL has expired (checked against the system clock).
+    /// The window is checked only at the call. A borrow taken before expiry stays
+    /// valid after it.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletLifecycleError::Disposed`] if the wallet is disposed
-    /// or TTL-expired.
+    /// - [`WalletLifecycleError::Disposed`] when the wallet is disposed or the
+    ///   window has expired.
+    /// - [`WalletLifecycleError::ClockError`] when the wall clock cannot be
+    ///   read.
     pub fn seed(&self) -> Result<&[u8; 32], WalletLifecycleError> {
+        self.live_seed().map(LockedSeed::seed)
+    }
+
+    #[allow(clippy::expect_used, reason = "live state retains its seed")]
+    fn live_seed(&self) -> Result<&LockedSeed, WalletLifecycleError> {
         if self.disposed.load(Ordering::Acquire) {
             return Err(WalletLifecycleError::Disposed);
         }
-        // TTL check: if the current time is past expires_at_unix_ms, treat as
-        // disposed.  On clock error, fail closed (return Disposed) so a broken
-        // clock cannot keep a past-TTL window open indefinitely.
+        // A clock that fails refuses, so it cannot keep an expired window open.
         let now_ms = match self.clock.now_unix_ms() {
             Ok(ms) => ms,
             Err(e) => {
@@ -259,40 +181,36 @@ impl Wallet {
         if now_ms >= self.expires_at_unix_ms {
             return Err(WalletLifecycleError::Disposed);
         }
-        match &self.locked_seed {
-            None => Err(WalletLifecycleError::Disposed),
-            Some(locked) => Ok(locked.seed()),
-        }
+        Ok(self.locked_seed.as_ref().expect("live wallet has a seed"))
     }
 
-    /// Borrow the signing key from the seed's home while the wallet is active.
-    ///
-    /// The clock is checked here; it does not revoke a borrow taken before expiry.
+    /// Borrows the signing key while the window is open, as [`Wallet::seed`]
+    /// does the seed.
     ///
     /// # Errors
     ///
-    /// Returns the same disposed, expiry, and clock errors as [`Wallet::seed`].
+    /// The errors of [`Wallet::seed`].
     pub fn signing_key(&self) -> Result<&ed25519_dalek::SigningKey, WalletLifecycleError> {
-        self.seed()?;
-        self.locked_seed
-            .as_ref()
-            .map(LockedSeed::signing_key)
-            .ok_or(WalletLifecycleError::Disposed)
+        self.live_seed().map(LockedSeed::signing_key)
     }
 
-    /// Transfer the seed's stable home to another owner during the unlock window.
+    /// Moves the seed and its page to another owner while the window is open.
     ///
-    /// The receiving owner controls the seed's lifetime, which can exceed the TTL.
+    /// From then on the owner decides how long the seed lives; the window no
+    /// longer applies. After an error the seed is cleared.
     ///
     /// # Errors
     ///
-    /// Returns the same disposed, expiry, and clock errors as [`Wallet::seed`].
+    /// The errors of [`Wallet::seed`].
+    #[allow(clippy::expect_used, reason = "live state retains its seed")]
+    #[allow(clippy::missing_panics_doc, reason = "live state owns its seed")]
     pub fn into_locked_seed(mut self) -> Result<LockedSeed, WalletLifecycleError> {
         self.seed()?;
         let seed = self
             .locked_seed
             .take()
-            .ok_or(WalletLifecycleError::Disposed)?;
+            // `seed` returned above, so the wallet still holds one.
+            .expect("live wallet has a seed");
         self.disposed.store(true, Ordering::Release);
         Ok(seed)
     }
@@ -309,15 +227,12 @@ impl Wallet {
             .zip(self.locked_seed.as_ref().and_then(LockedSeed::lock_len))
     }
 
-    /// Zeroize the seed, release its memory lock, and close access.
-    ///
-    /// Repeated disposal is a no-op. [`Drop`] performs the same cleanup.
+    /// Clears the seed and closes access. A second call does nothing.
     pub fn dispose(&mut self) {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
         self.disposed.store(true, Ordering::Release);
-        // LockedSeed zeroizes before unlocking and freeing its home.
         drop(self.locked_seed.take());
 
         tracing::debug!(
@@ -326,36 +241,33 @@ impl Wallet {
         );
     }
 
-    /// Return the profile name this wallet is bound to.
+    /// The name the wallet was unlocked under.
     pub fn profile_name(&self) -> &str {
         &self.profile_name
     }
 
-    /// Returns the `mlock` degradation details when `mlock` was attempted
-    /// and failed under `MlockRequired::Warn` — this wallet's unlock window
-    /// proceeded with unprotected (unpinned) memory.
+    /// Details of a lock failure that [`MlockRequired::Warn`] tolerated.
     ///
-    /// Returns `None` both when `mlock` succeeded and when
-    /// `MlockRequired::False` meant locking was never attempted. Remains
-    /// accurate after [`Wallet::dispose`]: the value is snapshotted at
-    /// construction time, independent of the disposed `locked_seed`.
-    ///
-    /// Callers that need to record a `WalletMlockFailed` audit-log entry
-    /// check this accessor before (or after) disposing the wallet.
+    /// `Some` means that the seed is held in memory that can be swapped out. The
+    /// caller records it as `WalletMlockFailed` where it holds an audit writer.
+    /// `None` means that the page is locked, or that [`MlockRequired::False`]
+    /// attempted no lock. The answer stays the same after disposal.
     #[must_use]
     pub fn mlock_degradation(&self) -> Option<&MlockDegradation> {
         self.mlock_degradation.as_ref()
     }
 
-    /// Return the Unix epoch milliseconds at which the TTL expires.
+    /// The end of the window, in Unix milliseconds.
     pub fn expires_at_unix_ms(&self) -> u64 {
         self.expires_at_unix_ms
     }
 
-    /// Return `true` if the wallet has been disposed or the TTL has expired.
+    /// Whether the wallet refuses access now: it is disposed, its window has
+    /// expired, or its clock fails.
     ///
-    /// On clock error, returns `true` (fails closed) so a broken clock cannot
-    /// keep a past-TTL window open indefinitely.
+    /// Only disposal is final. An expired window opens again if the wall clock
+    /// moves back, and a failing clock can recover. Call [`Self::dispose`] to
+    /// close access for good.
     pub fn is_disposed(&self) -> bool {
         if self.disposed.load(Ordering::Acquire) {
             return true;
@@ -363,8 +275,6 @@ impl Wallet {
         match self.clock.now_unix_ms() {
             Ok(now_ms) => now_ms >= self.expires_at_unix_ms,
             Err(e) => {
-                // Clock failure: fail closed rather than treating a past-TTL
-                // wallet as still active.
                 tracing::debug!(
                     profile = %self.profile_name,
                     error = %e,
@@ -381,8 +291,6 @@ impl Drop for Wallet {
         self.dispose();
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -413,19 +321,6 @@ mod tests {
         // Second dispose must be a no-op.
         w.dispose();
         assert!(w.is_disposed());
-    }
-
-    #[test]
-    fn seed_after_dispose_returns_disposed() {
-        let mut w = Wallet::unlock(
-            "test-profile".to_owned(),
-            &Zeroizing::new(TEST_SEED),
-            30,
-            MlockRequired::False,
-        )
-        .unwrap();
-        w.dispose();
-        assert!(matches!(w.seed(), Err(WalletLifecycleError::Disposed)));
     }
 
     #[test]
@@ -623,12 +518,10 @@ mod tests {
         )
         .unwrap();
 
-        // Confirm seed is readable before dispose.
         assert_eq!(w.seed().unwrap(), &TEST_SEED);
 
         w.dispose();
 
-        // After dispose, seed() must return Disposed.
         assert!(
             matches!(w.seed(), Err(WalletLifecycleError::Disposed)),
             "seed must not be accessible after dispose"
@@ -700,26 +593,12 @@ mod tests {
             MlockRequired::False,
         )
         .unwrap();
-        // Before dispose: seed is accessible.
         assert_eq!(w.seed().unwrap(), &seed);
         w.dispose();
-        // After dispose: seed returns Disposed.
         assert!(
             matches!(w.seed(), Err(WalletLifecycleError::Disposed)),
             "seed must not be accessible after dispose (no-residue gate)"
         );
-    }
-
-    #[test]
-    fn no_task_is_spawned_by_unlock() {
-        let wallet = Wallet::unlock(
-            "test".to_owned(),
-            &Zeroizing::new(TEST_SEED),
-            30,
-            MlockRequired::False,
-        )
-        .unwrap();
-        assert_eq!(wallet.seed().unwrap(), &TEST_SEED);
     }
 
     #[test]

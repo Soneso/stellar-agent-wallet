@@ -1,41 +1,10 @@
-//! `stellar-agent profile rotate-attestation-key <name>` — rotate the
-//! wallet-owned approval spine attestation HMAC key.
+//! `profile rotate-attestation-key`: replaces the key that authenticates
+//! approvals.
 //!
-//! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
-//! and atomically replaces the keyring entry identified by
-//! `profile.attestation_key_id`.
-//!
-//! # Impact on pending approvals
-//!
-//! Rotation changes the HMAC key used to sign attestation blobs at
-//! `stellar-agent approve` time.  Attestations minted under the old key fail
-//! HMAC verify at commit time, returning `policy.approval_required` — the
-//! operator (or the issuing agent) re-initiates the simulation + approval
-//! round trip for them.  Unattested pending requests can still be approved
-//! under the new key: a pending request carries no key binding, and
-//! `stellar-agent approve` attests it with the key that is current at that
-//! time.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "rotated": true,
-//!     "key_kind": "hmac_32_bytes"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded or the keyring
-//! operation fails.
+//! Approvals given under the old key fail at commit with
+//! `policy.approval_required` and must be requested again. A request that
+//! nobody has approved yet stays usable: it is bound to no key, and `approve`
+//! attests it with the key that is current then.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -44,87 +13,47 @@ use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::profile::{ResolvedProfileName, loader, owner_key};
+use stellar_agent_core::profile::{ResolvedProfileName, loader};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
-use crate::common::profile_access::{
-    injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
-};
+use crate::common::help;
+use crate::common::profile_access::injected_profile_load;
 use crate::common::render;
 
 use super::audit_emit::emit_keyring_key_written;
-use super::key_ops::rotate_hmac_like_key;
+use super::key_ops::{prepare_key_rotation, rotate_hmac_like_key};
+use super::profile_target;
 
-/// Arguments for `stellar-agent profile rotate-attestation-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct RotateAttestationKeyArgs {
-    /// Profile name whose attestation key should be rotated, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     pub(crate) name: Option<String>,
 
-    /// Profile name whose attestation key should be rotated, flag form; an
-    /// alternative to the positional `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     pub(crate) profile: Option<String>,
 }
 
 impl RotateAttestationKeyArgs {
-    /// Returns the resolved profile name.
-    ///
-    /// The clap arg group over the positional `NAME` and `--profile` is
-    /// `required` and mutually exclusive, so a parsed invocation sets exactly
-    /// one of the two fields; this returns whichever was supplied.
     pub(super) fn profile_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or_default()
+        profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `rotate-attestation-key` envelope.
 #[derive(Debug, Serialize)]
 struct RotateAttestationKeyData {
-    /// Name of the profile whose attestation key was rotated.
     profile: String,
-    /// Always `true` on success.
     rotated: bool,
-    /// Cryptographic primitive kind: `"hmac_32_bytes"` identifies the stored
-    /// bytes as a 32-byte HMAC key (not an ed25519 seed).
     key_kind: &'static str,
 }
 
-/// Runs `stellar-agent profile rotate-attestation-key <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Errors
-///
-/// Never returns `Err` — errors are captured into the exit code.
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn run(args: &RotateAttestationKeyArgs) -> i32 {
-    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
+pub(crate) fn run(args: &RotateAttestationKeyArgs) -> i32 {
+    run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser over a mock keyring store.
-async fn run_with_dependencies<LoadProfile, InitKeyring>(
+fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateAttestationKeyArgs,
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
@@ -133,54 +62,29 @@ where
     LoadProfile: FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
-    // ── Step 1: load the profile FIRST so a nonexistent profile never reaches
-    // the keyring init.  Eliminates the process-global keyring-store race.
-    // Reconciled in the CALLER of the injected loader: a check inside the
-    // closure would be bypassed by every test that supplies its own.
-    let profile = match reconcile_loaded_profile(
-        load_profile(args.profile_name()),
-        &ResolvedProfileName::from_flag(args.profile_name()),
+    let resolved = ResolvedProfileName::from_flag(args.profile_name());
+    let profile = match prepare_key_rotation(
+        &resolved,
+        load_profile,
+        init_keyring,
+        |p| &p.attestation_key_id,
+        ATTESTATION_KEY_FIELD,
     ) {
         Ok(p) => p,
         Err(e) => {
-            tracing::debug!(error = %e, "profile access refused");
-            render::render_json(&profile_access_envelope(&e));
+            render::render_json(&e.into_envelope(|err| {
+                tracing::debug!(error = %err, "profile access refused");
+            }));
             return 1;
         }
     };
 
-    // Step 2: installation and owner namespaces refuse before the keyring
-    // opens, so rotation preserves their reserved entries.
-    let entry_ref = &profile.attestation_key_id;
-    if let Err(e) = owner_key::refuse_installation_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD)
-    {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-    if let Err(e) = owner_key::refuse_owner_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD) {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-
-    // ── Step 3: initialise the platform keyring store.
-    if let Err(e) = init_keyring() {
-        render::render_json(&Envelope::err(&e));
-        return 1;
-    }
-
-    match rotate_hmac_like_key(entry_ref, "rotate_attestation_key") {
+    match write_attestation_key(
+        &profile,
+        args.profile_name(),
+        "profile_rotate_attestation_key",
+    ) {
         Ok(()) => {
-            let request_id = Uuid::new_v4().to_string();
-            emit_keyring_key_written(
-                &profile,
-                args.profile_name(),
-                "profile_rotate_attestation_key",
-                KeyPurpose::AttestationHmac,
-                entry_ref,
-                None,
-                &request_id,
-            );
-            // Info-level log omits the keyring service name to avoid leaking it.
             tracing::info!(
                 "attestation key rotated; attestations minted under the old key fail verification at commit"
             );
@@ -198,9 +102,28 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+/// Writes a new attestation key and records it in the audit log under `tool`.
+///
+/// Open the keyring store first. The audit row is best effort, so `Ok` proves
+/// the key write alone.
+pub(super) fn write_attestation_key(
+    profile: &Profile,
+    profile_name: &str,
+    tool: &str,
+) -> Result<(), WalletError> {
+    let entry_ref = &profile.attestation_key_id;
+    rotate_hmac_like_key(entry_ref, tool)?;
+    emit_keyring_key_written(
+        profile,
+        profile_name,
+        tool,
+        KeyPurpose::AttestationHmac,
+        entry_ref,
+        None,
+        &Uuid::new_v4().to_string(),
+    );
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -264,18 +187,18 @@ mod tests {
         }
     }
 
-    // Defensive #[serial] — see enroll_signer.rs for full rationale; the
+    // Defensive #[serial] (see enroll_signer.rs for full rationale): the
     // test binary observes a flaky race during parallel execution that
     // clobbers sibling #[serial] keyring tests' mock store.
-    #[tokio::test(flavor = "current_thread")]
+    #[test]
     #[serial]
-    async fn rotate_attestation_key_nonexistent_profile_returns_exit_1() {
+    fn rotate_attestation_key_nonexistent_profile_returns_exit_1() {
         let fixture = crate::common::refusal_fixture::RefusalFixture::new();
         let args = RotateAttestationKeyArgs {
             name: Some("__nonexistent_rotate_attestation_key__".to_owned()),
             profile: None,
         };
-        let code = run(&args).await;
+        let code = run(&args);
         assert_eq!(code, 1);
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
@@ -285,9 +208,9 @@ mod tests {
 
     /// An attestation-key coordinate in the owner key namespace refuses
     /// before the keyring opens, and the owner entry is not overwritten.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn an_owner_namespace_coordinate_refuses_the_rotation() {
+    fn an_owner_namespace_coordinate_refuses_the_rotation() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -296,7 +219,8 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let name = "rotate-attestation-owner";
         let owner = KeyringEntryRef::default_owner_key(name);
-        let owner_value = owner_key::encode_owner_public_key(&[0x5b; 32]);
+        let owner_value =
+            stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x5b; 32]);
         keyring_core::Entry::new(&owner.service, &owner.account)
             .unwrap()
             .set_password(&owner_value)
@@ -318,8 +242,7 @@ mod tests {
                 init_calls.set(init_calls.get() + 1);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(
             keyring_core::Entry::new(&owner.service, &owner.account)
                 .unwrap()
@@ -343,7 +266,7 @@ mod tests {
                     name: Some(name.to_owned()),
                     profile: None,
                 };
-                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init()).await
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || fixture.init())
             },
         )
         .await;

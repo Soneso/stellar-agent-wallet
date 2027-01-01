@@ -1,74 +1,34 @@
 //! Bundle aggregate amount cap criterion.
 //!
-//! [`BundleAggregateCapCriterion`] enforces that the total amount transferred
-//! across all [`crate::policy::v1::bundle::InnerOpDescriptor::TokenTransfer`]
-//! inners in a multicall bundle does not exceed a configured maximum.
-//!
-//! The cap can be asset-specific (`asset = Some("USDC:G…")`) or cross-asset
-//! (`asset = None`).  When cross-asset, all `TokenTransfer` inners contribute
-//! to the sum regardless of their asset.
-//!
-//! # Generic-inner coupling
-//!
-//! This criterion sums only [`InnerOpDescriptor::TokenTransfer`] inners; a
-//! [`InnerOpDescriptor::Generic`] inner contributes zero to the sum. A rule
-//! carrying this criterion therefore implicitly enforces
-//! [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]'s
-//! Generic-rejection check at evaluation time
-//! ([`crate::policy::v1::PolicyEngineV1::evaluate_bundle`]), independent of
-//! whether that criterion is configured on the rule. This guarantees that a
-//! bundle cannot bypass the cap by crafting an invocation whose ABI shape
-//! decodes as `Generic` but whose on-chain effect is a token transfer.
-//!
-//! # Overflow safety
-//!
-//! The running sum uses `i128::checked_add`.  Overflow returns
-//! [`crate::policy::PolicyError::CriterionEvaluationFailed`] rather than
-//! panicking or silently wrapping.
-//!
 //! # TOML shape
 //!
 //! ```toml
-//! # Asset-specific cap (USDC only):
+//! # One asset:
 //! { kind = "bundle_aggregate_cap", asset = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", max_amount = "50000000000" }
 //!
-//! # Cross-asset cap (all TokenTransfer inners):
+//! # All assets together:
 //! { kind = "bundle_aggregate_cap", max_amount = "100000000000" }
 //! ```
 //!
-//! `max_amount` is serialised as a decimal string because it is `i128` and TOML
-//! integers are limited to i64 range.
-//!
-//! # Single-tx path
-//!
-//! When `ctx.bundle` is `None`, the criterion passes unconditionally.
+//! `max_amount` is a decimal string because it is an `i128` and a TOML integer
+//! holds only the `i64` range.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::{DenyReason, PolicyError};
 
-/// Bundle aggregate amount cap criterion.
+/// Caps the total amount that the token transfers of one bundle move.
 ///
-/// Sums `TokenTransfer.amount` across all matching inners.  Returns
-/// [`DenyReason::BundleAggregateCapExceeded`] when the sum exceeds `max_amount`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::bundle_aggregate_cap::BundleAggregateCapCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let c = BundleAggregateCapCriterion {
-///     asset: Some("USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".into()),
-///     max_amount: 100_000_000_000_i128,
-/// };
-/// assert_eq!(c.kind(), "bundle_aggregate_cap");
-/// ```
+/// A single call has no bundle and passes. A [`InnerOpDescriptor::Generic`]
+/// inner adds nothing to the sum, although it may move tokens on chain.
+/// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] therefore refuses a
+/// bundle with a generic inner under any rule that carries this cap.
 #[derive(Debug)]
 pub struct BundleAggregateCapCriterion {
-    /// Asset filter.  `Some("CODE:GISSUER")` — only that asset contributes to
-    /// the sum.  `None` — all `TokenTransfer` inners contribute (cross-asset).
+    /// The asset that counts: a native alias, `CODE:GISSUER`, or a contract
+    /// address. `None` adds the raw amounts of all assets, whatever their
+    /// units.
     pub asset: Option<String>,
     /// Maximum aggregate transfer amount (`i128`; same scale as
     /// [`InnerOpDescriptor::TokenTransfer::amount`]).
@@ -80,38 +40,26 @@ impl Criterion for BundleAggregateCapCriterion {
         "bundle_aggregate_cap"
     }
 
-    /// Returns `true` — this criterion sums across all inners and must run once
-    /// at bundle-level with the full bundle available.  It is skipped at
-    /// per-inner evaluation; its `evaluate` already short-circuits with
-    /// `Ok(None)` when `ctx.bundle` is `None`.
+    /// `true`: the sum needs every inner of the bundle.
     fn is_bundle_level(&self) -> bool {
         true
     }
 
-    /// Evaluates the bundle aggregate cap.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)` — `ctx.bundle` is `None` (single-tx), or the sum of
-    ///   matching `TokenTransfer` amounts does not exceed `max_amount`.
-    /// - `Ok(Some(DenyReason::BundleAggregateCapExceeded { .. }))` — the sum
-    ///   exceeds `max_amount`.
+    /// Returns [`DenyReason::BundleAggregateCapExceeded`] when the matching
+    /// transfers sum to more than `max_amount`.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] if the running `i128`
-    /// sum overflows (checked_add overflow).
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the sum does not
+    /// fit `i128`.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let Some(view) = ctx.bundle else {
-            // Single-tx path: criterion does not apply.
             return Ok(None);
         };
 
         let mut sum: Option<i128> = Some(0);
         for descriptor in view.inners {
             if let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = descriptor {
-                // Apply asset filter: if `self.asset` is Some("X"), skip inners
-                // whose asset does not match.  None = cross-asset (match all).
                 let matches_asset = self.asset.as_deref().is_none_or(|configured_asset| {
                     crate::policy::v1::asset_equivalence::assets_equivalent(
                         configured_asset,
@@ -140,10 +88,6 @@ impl Criterion for BundleAggregateCapCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -153,65 +97,18 @@ mod tests {
     )]
 
     use super::*;
+    use crate::policy::DenyReason;
     use crate::policy::v1::bundle::{BundleStateOverlay, BundleView, InnerOpDescriptor};
     use crate::policy::v1::criteria::state_store::PolicyStateStore;
-    use crate::policy::{DenyReason, McpToolRegistration, ToolDescriptor};
-    use crate::profile::schema::Profile;
+    use crate::policy::v1::criteria::test_fixtures::{
+        USDC_ASSET, make_bundle_ctx as make_ctx_with_bundle, make_profile,
+        make_tool as make_named_tool, token_transfer,
+    };
 
-    const USDC_ASSET: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const EURC_ASSET: &str = "EURC:GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP";
-    // Canonical valid ed25519 G-strkeys from envelope_decode.rs fixtures.
-    const ADDR_FROM: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-    const ADDR_TO: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 
-    fn make_tool() -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name: "stellar_multicall",
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: crate::policy::ToolValueKind::ReadOnly,
-        })
-    }
-
-    fn make_profile() -> Profile {
-        Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build()
-    }
-
-    fn token_transfer(asset: &str, amount: i128) -> InnerOpDescriptor {
-        InnerOpDescriptor::TokenTransfer {
-            asset: asset.to_owned(),
-            from: ADDR_FROM.to_owned(),
-            to: ADDR_TO.to_owned(),
-            amount,
-        }
-    }
-
-    fn make_ctx_with_bundle<'a>(
-        tool: &'a ToolDescriptor,
-        profile: &'a Profile,
-        args: &'a serde_json::Value,
-        store: &'a PolicyStateStore,
-        view: Option<&'a BundleView<'a>>,
-    ) -> EvalContext<'a> {
-        EvalContext {
-            tool,
-            args,
-            profile_name: "alice",
-            profile,
-            value: crate::policy::v1::value::ValueClass::ReadOnly,
-            account_view: None,
-            identity_view: None,
-            quorum: None,
-            counterparty_cache: None,
-            sep10_sessions: None,
-            sep45_sessions: None,
-            state_store: store,
-            bundle: view,
-            policy_digest: [0; 32],
-            provisional: false,
-            now_ms: 1_700_000_000_000,
-        }
+    fn make_tool() -> crate::policy::ToolDescriptor {
+        make_named_tool("stellar_multicall")
     }
 
     /// Bundle with sum under cap passes.
@@ -390,7 +287,7 @@ mod tests {
         let args = serde_json::Value::Null;
         let criterion = BundleAggregateCapCriterion {
             asset: None,
-            max_amount: 0, // cap=0 — would deny any real bundle
+            max_amount: 0, // cap=0: refuses positive matching amounts
         };
 
         let ctx = make_ctx_with_bundle(&tool, &profile, &args, &store, None);

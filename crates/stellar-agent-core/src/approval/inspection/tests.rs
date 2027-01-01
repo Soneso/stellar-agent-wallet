@@ -6,15 +6,18 @@
 )]
 
 use super::*;
-use crate::approval::{fixtures, mainnet_fixtures::*, witness::*};
+use crate::approval::{
+    PENDING_ATTESTATION_VERSION, PROTECTED_ATTESTATION_VERSION,
+    PROTECTED_INTENT_ATTESTATION_VERSION, fixtures, protected_fixtures::*, witness::*,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serial_test::serial;
-use sha2::Digest as _;
 use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authenticator};
 
 const NAME: &str = "inspection-test";
 
-fn stale_profile_refuses(change: impl FnOnce(&MainnetConsentFixture, &mut Profile)) {
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+fn stale_profile_refuses(change: impl FnOnce(&ProtectedConsentFixture, &mut Profile)) {
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     assert!(load_policy(NAME, fixture.profile()).is_some());
     let mut persisted = fixture.profile().clone();
     change(&fixture, &mut persisted);
@@ -68,7 +71,7 @@ fn inspection_refuses_persisted_standard_with_stale_caller() {
 #[test]
 #[serial]
 fn inspection_refuses_caller_chain_mismatch() {
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     let mut caller = fixture.profile().clone();
     caller.chain_id = Caip2::Mainnet;
     assert!(load_policy(NAME, &caller).is_none());
@@ -77,7 +80,7 @@ fn inspection_refuses_caller_chain_mismatch() {
 #[test]
 #[serial]
 fn inspection_refuses_caller_protection_mismatch() {
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     let mut caller = fixture.profile().clone();
     caller.protections = Some(crate::profile::protections::ProtectionSetting::Standard);
     assert!(load_policy(NAME, &caller).is_none());
@@ -86,13 +89,14 @@ fn inspection_refuses_caller_protection_mismatch() {
 #[test]
 #[serial]
 fn inspection_uses_persisted_policy_bindings() {
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     let mut caller = fixture.profile().clone();
     caller.policy.engine = crate::profile::schema::PolicyEngineKind::Noop;
     caller.policy_owner_key_id.service.push_str("-stale");
     caller.rpc_url = "https://stale.example.invalid".to_owned();
-    let policy =
+    let (policy, persisted) =
         load_policy(NAME, &caller).expect("persisted authority supplies all policy bindings");
+    assert_eq!(persisted.rpc_url, fixture.profile().rpc_url);
     assert_eq!(policy.digest(), fixture.current_policy().digest());
 }
 
@@ -101,7 +105,7 @@ fn inspection_uses_persisted_policy_bindings() {
 fn protected_testnet_inspection_reverifies_retained_receipts() {
     use crate::profile::protections::ProtectionSetting;
     use crate::profile::schema::PolicyEngineKind;
-    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let fixture = ProtectedConsentFixture::on_chain(NAME, Caip2::Testnet);
     let entry = consent(&fixture, &fixture.payment(60_000));
     let now = entry
         .mainnet_presence
@@ -206,7 +210,7 @@ fn protected_testnet_inspection_reverifies_retained_receipts() {
     );
 }
 
-fn result(entry: &PendingApproval, now: u64, fixture: &MainnetConsentFixture) -> Inspection {
+fn result(entry: &PendingApproval, now: u64, fixture: &ProtectedConsentFixture) -> Inspection {
     inspect_stored_approval(
         InspectionEntry::Pending(entry),
         now,
@@ -217,7 +221,7 @@ fn result(entry: &PendingApproval, now: u64, fixture: &MainnetConsentFixture) ->
     .unwrap()
 }
 
-fn consent(fixture: &MainnetConsentFixture, entry: &PendingApproval) -> PendingApproval {
+fn consent(fixture: &ProtectedConsentFixture, entry: &PendingApproval) -> PendingApproval {
     let (store, _) = fixture.consent(entry);
     store.get(&entry.approval_nonce).unwrap().clone()
 }
@@ -239,7 +243,7 @@ fn resign(entry: &mut PendingApproval, binding: &AttestationBinding<'_>) {
 
 fn unsupported() -> Vec<PendingApproval> {
     let uid = "123".to_owned();
-    let rp = crate::approval::presence::MAINNET_APPROVAL_RP_ID.to_owned();
+    let rp = crate::approval::presence::PRESENCE_RP_ID.to_owned();
     vec![
         PendingApproval::new_passkey_pending(
             [0; 32],
@@ -292,7 +296,7 @@ fn unsupported() -> Vec<PendingApproval> {
 #[test]
 #[serial]
 fn approval_status_context_precedence() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let mut entry = consent(&fixture, &fixture.payment(60_000));
     let now = entry
         .mainnet_presence
@@ -333,12 +337,8 @@ fn approval_status_context_precedence() {
         );
     }
     let valid_blob = entry.attestation_blob_b64.clone();
-    for malformed in [
-        None,
-        Some("éø".into()),
-        Some(URL_SAFE_NO_PAD.encode([1; 31])),
-    ] {
-        entry.attestation_blob_b64 = malformed;
+    for malformed in ["éø".into(), URL_SAFE_NO_PAD.encode([1; 31])] {
+        entry.attestation_blob_b64 = Some(malformed);
         assert_eq!(
             result(&entry, now, &fixture).reason,
             InspectionReason::AttestationInvalid,
@@ -360,11 +360,11 @@ fn approval_status_context_precedence() {
         InspectionReason::AttestationInvalid,
         "reversed lifetime precedes unavailable provenance"
     );
-    entry.attestation_version = 5;
+    entry.attestation_version = PROTECTED_ATTESTATION_VERSION;
     let blob = entry.attestation_blob_b64.take();
     assert_eq!(
         result(&entry, now, &fixture).reason,
-        InspectionReason::AttestationInvalid
+        InspectionReason::NotAttested
     );
     entry.attestation_blob_b64 = blob;
     let receipt = entry.mainnet_presence.take();
@@ -389,7 +389,7 @@ fn approval_status_context_precedence() {
 #[test]
 #[serial]
 fn inspection_mainnet_context_requires_enablement_and_policy() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let entry = consent(&fixture, &fixture.payment(60_000));
     let now = entry
         .mainnet_presence
@@ -406,7 +406,7 @@ fn inspection_mainnet_context_requires_enablement_and_policy() {
     );
     std::fs::write(fixture.policy_path(), policy).unwrap();
     assert!(result(&entry, now, &fixture).valid);
-    let nonce = crate::profile::schema::mainnet_enablement_entry_ref(
+    let nonce = crate::profile::schema::protections_enablement_entry_ref(
         &fixture.profile().policy_window_state_key_id,
     );
     let nonce = keyring_core::Entry::new(&nonce.service, &nonce.account).unwrap();
@@ -423,12 +423,12 @@ fn inspection_mainnet_context_requires_enablement_and_policy() {
 #[test]
 #[serial]
 fn inspection_testnet_hmac_and_bindings() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let mut profile = fixture.profile().clone();
     profile.chain_id = Caip2::Testnet;
     for mut entry in supported_entries(&fixture, Caip2::Testnet) {
         entry.attested_approver = Some(AttestedApprover::Local);
-        entry.attestation_version = 4;
+        entry.attestation_version = PENDING_ATTESTATION_VERSION;
         let binding = AttestationBinding::new(NAME, profile.chain_id.caip2_str());
         let subject = approval_view_subject(&entry, &binding).unwrap();
         let blob = crate::approval::compute_attestation_v4(
@@ -470,33 +470,15 @@ fn inspection_testnet_hmac_and_bindings() {
 }
 
 fn x402(chain: Caip2) -> PendingApproval {
-    use stellar_xdr::*;
-    let account = |byte| {
-        ScVal::Address(ScAddress::Account(AccountId(
-            PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-        )))
-    };
-    let root = SorobanAuthorizedInvocation {
-        function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-            contract_address: ScAddress::Contract(ContractId(Hash([3; 32]))),
-            function_name: "transfer".try_into().unwrap(),
-            args: vec![account(4), account(5), ScVal::from(10_i128)]
-                .try_into()
-                .unwrap(),
-        }),
-        sub_invocations: vec![].try_into().unwrap(),
-    };
-    PendingApproval::new_x402_pending(
-        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
-        &root,
-        None,
-        crate::approval::process_uid_for_attestation().unwrap(),
+    fixtures::x402_pending_on_chain(
+        chain,
+        fixtures::sc_account(4),
+        fixtures::sc_account(5),
         60_000,
     )
-    .unwrap()
 }
 
-fn supported_entries(fixture: &MainnetConsentFixture, chain: Caip2) -> [PendingApproval; 4] {
+fn supported_entries(fixture: &ProtectedConsentFixture, chain: Caip2) -> [PendingApproval; 4] {
     let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
     let uid = crate::approval::process_uid_for_attestation().unwrap();
     [
@@ -510,17 +492,13 @@ fn supported_entries(fixture: &MainnetConsentFixture, chain: Caip2) -> [PendingA
 #[test]
 #[serial]
 fn inspection_crypto_and_reason_precedence() {
-    inspection_crypto_on_chain(Caip2::Mainnet);
-}
-
-#[test]
-#[serial]
-fn protected_testnet_inspection_crypto_and_reason_precedence() {
-    inspection_crypto_on_chain(Caip2::Testnet);
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        inspection_crypto_on_chain(chain);
+    }
 }
 
 fn inspection_crypto_on_chain(chain: Caip2) {
-    let mut fixture = MainnetConsentFixture::on_chain(NAME, chain);
+    let mut fixture = ProtectedConsentFixture::on_chain(NAME, chain);
     for pending in supported_entries(&fixture, chain) {
         let mut entry = consent(&fixture, &pending);
         let now = entry
@@ -567,16 +545,16 @@ fn inspection_crypto_on_chain(chain: Caip2) {
     );
 }
 
-fn durable(fixture: &MainnetConsentFixture, canonical: bool) -> (ApprovalFacts, u64) {
+fn durable(fixture: &ProtectedConsentFixture, canonical: bool) -> (ApprovalFacts, u64) {
     durable_kind(fixture, canonical, ApprovedKind::Payment)
 }
 
 fn durable_kind(
-    fixture: &MainnetConsentFixture,
+    fixture: &ProtectedConsentFixture,
     canonical: bool,
     kind: ApprovedKind,
 ) -> (ApprovalFacts, u64) {
-    use crate::approval::{ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact};
+    use crate::approval::{IntentAsset, IntentPayload};
     let index = match kind {
         ApprovedKind::Payment => 0,
         ApprovedKind::Claim => 1,
@@ -597,7 +575,7 @@ fn durable_kind(
             ApprovedKind::Claim | ApprovedKind::Trustline => {
                 let payload = if kind == ApprovedKind::Claim {
                     IntentPayload::Claim {
-                        balance_id: format!("00000000{}", crate::hex::encode(&[9; 32])),
+                        balance_id: fixtures::balance_ids([9; 32]).0,
                         asset: IntentAsset::Native,
                         amount_stroops: 10,
                         claimant: source.clone(),
@@ -609,18 +587,12 @@ fn durable_kind(
                         limit_stroops: 100,
                     }
                 };
-                ClassicIntent::new(
-                    IntentBase::new(
-                        Caip2::Mainnet.caip2_str().into(),
-                        source,
-                        fixture.current_policy().digest(),
-                        100,
-                        MemoFact::None,
-                    )
-                    .unwrap(),
+                fixtures::classic_intent_no_memo(
+                    Caip2::Mainnet,
+                    source,
+                    fixture.current_policy().digest(),
                     payload,
                 )
-                .unwrap()
             }
             ApprovedKind::X402Payment => panic!("x402 has no classic canonical intent"),
         };
@@ -675,7 +647,7 @@ fn durable_kind(
 #[test]
 #[serial]
 fn inspection_v6_rechecks_receipt_after_valid_hmac() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let (facts, now) = durable(&fixture, true);
     let mut record = facts.record().clone();
     let consent = record.consent.as_mut().unwrap();
@@ -722,7 +694,7 @@ fn inspection_v6_rechecks_receipt_after_valid_hmac() {
 #[test]
 #[serial]
 fn inspection_durable_proof_clocks_and_cleanup() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     for (canonical, kind) in [
         (false, ApprovedKind::Payment),
         (false, ApprovedKind::Claim),
@@ -863,7 +835,7 @@ fn inspection_durable_proof_clocks_and_cleanup() {
 #[test]
 #[serial]
 fn inspection_policy_kind_and_window_boundaries() {
-    let mut fixture = MainnetConsentFixture::new(NAME);
+    let mut fixture = ProtectedConsentFixture::new(NAME);
     let mut entry = consent(&fixture, &fixture.payment(60_000));
     let now = entry
         .mainnet_presence
@@ -898,7 +870,7 @@ fn inspection_policy_kind_and_window_boundaries() {
         "mainnet layout cannot verify on testnet"
     );
     let mut mismatched = entry.clone();
-    mismatched.attestation_version = 6;
+    mismatched.attestation_version = PROTECTED_INTENT_ATTESTATION_VERSION;
     assert_eq!(
         result(&mismatched, now, &fixture).reason,
         InspectionReason::CredentialRemoved,
@@ -912,7 +884,7 @@ fn inspection_policy_kind_and_window_boundaries() {
         .unwrap()
         .verified_at_unix_ms();
     let mut mismatched = entry.clone();
-    mismatched.attestation_version = 6;
+    mismatched.attestation_version = PROTECTED_INTENT_ATTESTATION_VERSION;
     assert_eq!(
         result(&mismatched, now, &fixture).reason,
         InspectionReason::KindMismatch,
@@ -984,7 +956,7 @@ fn inspection_read_lock_between_processes() {
         std::io::stdin().read_line(&mut String::new()).unwrap();
         return;
     }
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let entry = consent(&fixture, &fixture.payment(60_000));
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -1026,7 +998,7 @@ fn inspection_read_lock_between_processes() {
 #[test]
 #[serial]
 fn approval_status_consumes_nothing_and_compares_pin() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let entry = consent(&fixture, &fixture.payment(60_000));
     let now = entry
         .mainnet_presence
@@ -1137,7 +1109,7 @@ fn approval_status_consumes_nothing_and_compares_pin() {
 #[test]
 #[serial]
 fn approval_status_strict_open_first_duplicate_and_tombstones() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let entry = consent(&fixture, &fixture.payment(60_000));
     let mut second = entry.clone();
     second.kind = ApprovalKind::Rejected {
@@ -1146,7 +1118,7 @@ fn approval_status_strict_open_first_duplicate_and_tombstones() {
     second.attestation_blob_b64 = None;
     second.mainnet_presence = None;
     second.attested_approver = None;
-    second.attestation_version = 4;
+    second.attestation_version = PENDING_ATTESTATION_VERSION;
     #[derive(serde::Serialize)]
     struct File<'a> {
         pending: Vec<&'a PendingApproval>,
@@ -1254,7 +1226,7 @@ fn approval_status_open_failure_matrix() {
                 expected: 22,
                 actual: 1,
             },
-            "nonce decoding",
+            "approval ID decoding",
         ),
         (
             ApprovalError::Io {
@@ -1281,7 +1253,7 @@ fn approval_status_open_failure_matrix() {
 #[test]
 #[serial]
 fn inspection_capacity_preserves_lifecycle() {
-    let fixture = MainnetConsentFixture::new(NAME);
+    let fixture = ProtectedConsentFixture::new(NAME);
     let template = fixture.payment(60_000);
     let mut entries = Vec::new();
     for index in 0_u128..4096 {
